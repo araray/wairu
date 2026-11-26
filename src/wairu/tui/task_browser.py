@@ -27,7 +27,7 @@ from wairu.tui.worker_live_view import WorkerLiveDialog
 class TaskBrowser(Stack):
     def __init__(self, store, rows, close, open_council, review_comparison, review_edit=None, *,
                  review_page=None, review_before=None, review_result=None, review_batch=None, launch_swarm=None,
-                 draft_findings=None):
+                 draft_findings=None, focused_launch=False):
         self.store, self.close = store, close
         self.open_council = open_council
         self.review_comparison = review_comparison
@@ -35,6 +35,8 @@ class TaskBrowser(Stack):
         self.review_result = review_result
         self.review_batch = review_batch
         self.launch_swarm = launch_swarm
+        self.focused_launch = focused_launch
+        self.pending_launch = None
         self.draft_findings = draft_findings
         self.batch = self.worker = self.output = self.operation = None
         self.swarm_tree_view = self.tree_root = None
@@ -163,12 +165,21 @@ class TaskBrowser(Stack):
                     self._close_message()
             elif self.tree_root:
                 self._start(self._refresh_swarm, self.tree_root)
-            elif self.batch:
+            elif self.pending_launch is not None:
+                self._leave_launch()
+            elif self.batch and not self.focused_launch:
                 self._start(self._refresh_tasks)
             else:
                 self.close(self)
         elif self.output is not None or self.message_target is not None:
             return
+        elif self.pending_launch is not None:
+            if key == "r":
+                self._watch_launch()
+            elif key in ("o", "s") and (job := self.pending_launch[1]):
+                self._start(self._follow, job, "stderr" if key == "s" else "stdout")
+            else:
+                return
         elif self.launch_swarm is not None and self.batch is None and (key == "F2" or (key == "Enter" and not self.rows)):
             if self.operation is None or self.operation.done():
                 asyncio.get_running_loop().call_soon(self.launch_swarm, self)
@@ -295,6 +306,67 @@ class TaskBrowser(Stack):
     def refresh(self):
         self._start(self._refresh_tasks)
 
+    def follow_launch(self, batch, job):
+        if not self.mounted or self.pending_launch is not None:
+            return
+        self.pending_launch = (batch, job)
+        self.title.set_text(f"Background swarm {batch}")
+        self._menu([{"id": batch, "label": "Checking swarm admission…"}], batch)
+        self._show_detail(f"Job {job}" if job is not None else "")
+        self.hint.set_text(self._launch_actions())
+        self._focus(self.selection)
+        self._watch_launch()
+
+    def _launch_actions(self):
+        back = "Esc chat" if self.focused_launch else "Esc swarms" if self.launch_swarm is not None else "Esc tasks"
+        logs = "o stdout · s stderr · " if self.pending_launch[1] is not None else ""
+        return f"{logs}r refresh · {back}"
+
+    def _watch_launch(self):
+        if self.watch is None or self.watch.done():
+            self.watch = asyncio.create_task(self._follow_launch(self.pending_launch))
+
+    async def _follow_launch(self, target):
+        while self.pending_launch == target:
+            if self.output is None:
+                self._start(self._refresh_launch, *target)
+            await asyncio.sleep(0.3)
+
+    async def _refresh_launch(self, batch, job):
+        try:
+            row = await asyncio.to_thread(self.store.review_launch, batch, job) if job is not None else None
+            if row is None:
+                await self._refresh_swarm(batch)
+                self.pending_launch = None
+                return
+        except (OSError, ValueError, sqlite3.Error):
+            self._stop_watch()
+            raise
+        if not row["active"]:
+            self._stop_watch()
+        state = f"Waiting for swarm admission · {row['label']}" if row["active"] else f"Swarm launch stopped · {row['label']}"
+        if row["returncode"] is not None:
+            state += f" · exit {row['returncode']}"
+        self._menu([{"id": batch, "label": state}], batch)
+        self._show_detail(f"Job {job}")
+        self.hint.set_text(self._launch_actions())
+
+    def _stop_watch(self):
+        if self.watch is not None:
+            self.watch.cancel()
+            self.watch = None
+
+    def _leave_launch(self):
+        self.pending_launch = None
+        self._stop_watch()
+        if self.operation is not None and not self.operation.done():
+            self.operation.cancel()
+            self.operation = None
+        if self.focused_launch:
+            self.close(self)
+        else:
+            self._start(self._refresh_tasks)
+
     async def _run(self, action, *args):
         try:
             await action(*args)
@@ -319,9 +391,8 @@ class TaskBrowser(Stack):
         self.detail.scroll_to_line(0)
 
     def show_tasks(self, rows, *, previous=None):
-        if self.watch is not None:
-            self.watch.cancel()
-            self.watch = None
+        self._stop_watch()
+        self.pending_launch = None
         self.batch = self.worker = None
         self.tree_root = None
         self.has_review_tree = False
@@ -467,12 +538,12 @@ class TaskBrowser(Stack):
             for key, node in self.nodes.items()
         ], previous)
         self._show_detail(self._worker_detail(self.worker))
-        back = "Esc tasks"
+        back = "Esc chat" if self.focused_launch else "Esc tasks"
         if self.tree_root:
             back = "Esc root roster"
         elif self.review_page is not None:
             back = "Esc reviews"
-        elif self.launch_swarm is not None:
+        elif self.launch_swarm is not None and not self.focused_launch:
             back = "Esc swarms"
         actions = [back, "Enter details"]
         if self.has_review_tree:
@@ -863,7 +934,7 @@ class TaskBrowser(Stack):
         self.hint.set_text(status)
 
     def activate(self, key):
-        if self.retry_review is not None:
+        if self.retry_review is not None or self.pending_launch is not None:
             return
         if self.inbox_position is not None:
             self._start(self._read_inbox_message, self.inbox_position, key)
@@ -872,7 +943,9 @@ class TaskBrowser(Stack):
             self._show_detail(self._worker_detail(key))
             self._focus(self.detail)
         elif row := self.rows.get(key):
-            if row["kind"] == "swarm":
+            if row.get("unadmitted"):
+                asyncio.get_running_loop().call_soon(self.follow_launch, row["id"], row["job_id"])
+            elif row["kind"] == "swarm":
                 self._start(self._refresh_swarm, row["id"])
             elif row["kind"] == "review":
                 self.review_selection = key

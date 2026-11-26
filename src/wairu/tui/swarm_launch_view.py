@@ -743,12 +743,12 @@ class SwarmLaunchView(Stack):
                 if any(worktrees) or any(task in self.role_overrides for task in tasks):
                     options["member_roles"] = [None if checkout else self.role_overrides.get(task, self.launch.flags.role)
                                                for task, checkout in zip(tasks, worktrees, strict=True)]
-            report = await asyncio.to_thread(self.launch.queue, tasks, **options)
+            receipt = await asyncio.to_thread(self.launch.submit, tasks, **options)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self._reject(done, plain_output(str(exc)))
         else:
             done(True, "")
-            self.close(self, report)
+            self.close(self, receipt)
         finally:
             self.task = None
 

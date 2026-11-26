@@ -917,6 +917,7 @@ async def test_git_swarm_draft_previews_and_queues_the_captured_patch(tmp_path, 
     import subprocess
     from avui.runtime import Event
 
+    from wairu.sessions.journal import default_journal
     from wairu.sessions.process_jobs import ProcessJobs
 
     monkeypatch.chdir(tmp_path)
@@ -931,12 +932,14 @@ async def test_git_swarm_draft_previews_and_queues_the_captured_patch(tmp_path, 
     for path in files:
         path.write_text(f"captured text for {path.name}\n")
     jobs = []
+    start_job = ProcessJobs.start
 
-    def start(_jobs, argv, **options):
+    def start(store, argv, **options):
         jobs.append((argv, options))
-        return {"job_id": options["job_id"]}
+        return start_job(store, argv, **options)
 
     monkeypatch.setattr(ProcessJobs, "start", start)
+    monkeypatch.setattr(ProcessJobs, "_launch_supervisor", lambda *_: None)
     session = ReviewSession()
     session.session_id, session.config_path = "owner", None
     session.get_session_info = lambda: {"provider": "fixture", "model": "review"}
@@ -949,7 +952,7 @@ async def test_git_swarm_draft_previews_and_queues_the_captured_patch(tmp_path, 
 
     try:
         await wait_for(lambda: host.composer.tree is not None)
-        host.composer.set_text("/swarm launch --changes HEAD")
+        host.composer.set_text("/swarm launch --changes HEAD --watch")
         assert host.composer.submit()
         await wait_for(lambda: host.swarm_launch_view is not None and "Captured Git changes" in backend.plain_text())
         view = host.swarm_launch_view
@@ -971,6 +974,29 @@ async def test_git_swarm_draft_previews_and_queues_the_captured_patch(tmp_path, 
         first, second = options["swarm_input"]["items"]
         assert "+captured text for a.txt" in first and "+captured text for b.txt" in second
         assert "different working copy" not in first and not any("captured text" in part for part in argv)
+        await wait_for(lambda: "Waiting for swarm admission" in backend.plain_text())
+        job = options["job_id"]
+        store = ProcessJobs(default_journal(), tmp_path, session.session_id)
+        assert store.begin(job) is not None
+        diagnostic = b"Provider rejected this test launch.\n"
+        with store.output_connection() as connection:
+            store.output(connection, job, {1: b"", 2: diagnostic})
+        store.finish(job, "exited", returncode=2)
+        await wait_for(lambda: "Swarm launch stopped" in backend.plain_text() and "exit 2" in backend.plain_text())
+        key("s")
+        await wait_for(lambda: diagnostic.decode().strip() in backend.plain_text())
+        key("Esc")
+        await wait_for(lambda: host.task_browser.output is None)
+        key("Esc")
+        await wait_for(lambda: host.task_browser is None)
+        host.composer.set_text("/swarm")
+        assert host.composer.submit()
+        await wait_for(lambda: host.task_browser is not None
+                       and host.surface.tree.focused_widget is host.task_browser.selection
+                       and "Swarms" in backend.plain_text())
+        key("Enter")
+        await wait_for(lambda: host.task_browser.pending_launch == (options["swarm_review"]["batch"], job)
+                       and "Swarm launch stopped" in backend.plain_text())
     finally:
         host.app.stop(reason="test complete")
         await run

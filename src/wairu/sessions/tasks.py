@@ -125,6 +125,24 @@ class ConversationTasks:
             **({"job_id": job_id} if job_id is not None else {}),
         }
 
+    @staticmethod
+    def _launch_row(batch, job):
+        active = job["state"] in ACTIVE_JOB_STATES
+        return {
+            "kind": "swarm", "id": batch, "state": "awaiting admission" if active else "launch stopped",
+            "label": f"Job {job['state'].replace('_', ' ')}", "active": active, "created": job["created"],
+            "job_id": job["id"], "unadmitted": True, "returncode": job["returncode"],
+        }
+
+    def review_launch(self, batch, job_id):
+        """Read an owned launch until its bound batch is admitted."""
+        if self.jobs.swarm_review(job_id)["batch"] != batch:
+            raise ValueError("This job started a different swarm review.")
+        job = self.jobs.inspect(job_id)
+        if self._owns_background_swarm(batch, job_id=job_id):
+            return None
+        return self._launch_row(batch, job)
+
     def rows(self, *, swarms_only=False) -> list[dict]:
         rows, reviews = [], set()
         for job in self.jobs.list():
@@ -135,8 +153,10 @@ class ConversationTasks:
                 try:
                     if self._owns_background_swarm(batch, job_id=job["id"]):
                         rows.append(self._batch_row(batch, job["created"], job_id=job["id"]))
-                        reviews.add(batch)
-                        continue
+                    else:
+                        rows.append(self._launch_row(batch, job))
+                    reviews.add(batch)
+                    continue
                 except (OSError, ValueError, sqlite3.Error):
                     pass
             rows.append({

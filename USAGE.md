@@ -1479,6 +1479,14 @@ In AVUI, `/swarm` lists the conversation's recent review batches. Press **F2** t
 a new review draft, **Enter** to inspect an existing batch, or **Esc** to chat
 while the workers run. Press **r** to refresh the list.
 
+Add `--watch` to `/swarm launch` to open the review as soon as it is queued.
+For example, `/swarm launch --changes HEAD --watch` opens the captured Git
+draft and follows the selected reviewers after you submit it. The watch switches
+to the live roster when the batch is admitted. In the roster, select a completed
+reviewer and press **o** for its saved finding. If launch stops before admission,
+press **s** to read the job's stderr. **Esc** returns to chat while reviews continue.
+You can reopen queued or unsuccessful launches from `/swarm`.
+
 In AVUI, `/swarm launch` with no assignments opens a draft. Type or paste
 two or more distinct assignments separated by a blank line. Use Ctrl+J to
 insert newlines, Enter to queue the review and Esc to discard the draft.

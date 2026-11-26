@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import shlex
+from dataclasses import dataclass
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -37,8 +38,8 @@ from wairu.sessions.swarm_submissions import (
 async def operator_swarm_command(session, action: str, arguments: str) -> str:
     if action == "launch":
         launch = OperatorSwarmLaunch.for_session(session, arguments)
-        if launch.flags.draft:
-            raise ValueError("Open Wairu in AVUI to review a swarm draft.")
+        if launch.flags.draft or launch.flags.watch:
+            raise ValueError("Open Wairu in AVUI to use --draft or --watch.")
         await launch.capture_changes()
         return await asyncio.to_thread(launch.queue, tuple(launch.change_assignments) if launch.change_assignments else None)
     if action == "follow":
@@ -195,7 +196,8 @@ def retry_operator_swarm(arguments: str, *, owner: str, config_path, credential_
 
 _LAUNCH_USAGE = ('Use /swarm launch --task "PROMPT" [--task "PROMPT" ...], '
                  'add --continue-worker WORKER "INSTRUCTION" to include saved reviewers, '
-                 'or use --manifest PATH or --changes BASE[..HEAD]. Use --draft in AVUI to write fresh assignments.')
+                 'or use --manifest PATH or --changes BASE[..HEAD]. In AVUI, use --draft to write assignments '
+                 'and --watch to open the roster after launch.')
 
 LAUNCH_OPTIONS = {
     "--manifest": (1, False, "Read assignments from a local manifest"),
@@ -211,6 +213,7 @@ LAUNCH_OPTIONS = {
     "--model": (1, True, "Choose a worker route"),
     "--continue-worker": (2, True, "Continue a saved worker with a new assignment"),
     "--draft": (0, False, "Open an assignment draft in AVUI"),
+    "--watch": (0, False, "Follow the launch and open its roster in AVUI"),
 }
 
 
@@ -428,8 +431,11 @@ class OperatorSwarmLaunch:
         index = follow_review_index(jobs.session_journal, jobs.workspace, submission, args.get("code_index"))
         return budget, submission, index
 
-    def queue(self, assignments=None, *, member_models=None, member_roles=None, member_workers=None,
-              reviewed_worktrees=None, route_scopes=None) -> str:
+    def queue(self, assignments=None, **options) -> str:
+        return self.submit(assignments, **options).message()
+
+    def submit(self, assignments=None, *, member_models=None, member_roles=None, member_workers=None,
+               reviewed_worktrees=None, route_scopes=None) -> SwarmLaunchReceipt:
         if (assignments is not None) != self.guided or (
             not self.guided and any(value is not None for value in (member_models, member_roles, member_workers,
                                                                   reviewed_worktrees, route_scopes))
@@ -495,7 +501,7 @@ class OperatorSwarmLaunch:
             path=path, preset=self.flags.preset, code_index=self.flags.code_index, preflight=preflight, route_scopes=route_scopes,
             **({"large_inline": True} if self.change_assignments else {}),
         )
-        return _format_launch(receipt, budget=budget)
+        return SwarmLaunchReceipt(receipt["batch_id"], receipt.get("job_id"), budget)
 
 
 def _preset_inputs(path, workspace):
@@ -550,19 +556,27 @@ def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_
                           default_route: str | None = None) -> str:
     launch = OperatorSwarmLaunch(arguments, owner=owner, config_path=config_path,
                                  inherited_budget=inherited_budget, default_route=default_route)
-    if launch.flags.draft:
-        raise ValueError("Open Wairu in AVUI to review a swarm draft.")
+    if launch.flags.draft or launch.flags.watch:
+        raise ValueError("Open Wairu in AVUI to use --draft or --watch.")
     if launch.flags.changes is not None:
         asyncio.run(launch.capture_changes())
         return launch.queue(tuple(launch.change_assignments))
     return launch.queue()
 
 
+@dataclass(frozen=True)
+class SwarmLaunchReceipt:
+    batch: str
+    job: str | None
+    budget: str | None
+
+    def message(self) -> str:
+        binding = f"\nWorkspace budget {self.budget}." if self.budget else ""
+        if self.job is None:
+            return f"Swarm {self.batch} is already admitted. Use /swarm status {self.batch}.{binding}"
+        return (f"Background swarm {self.batch} · job {self.job}{binding}\n"
+                f"Use /swarm status {self.batch} after admission. Use /jobs read {self.job} stderr for launch errors.")
+
+
 def _format_launch(receipt, *, budget=None):
-    batch = receipt["batch_id"]
-    binding = f"\nWorkspace budget {budget}." if budget else ""
-    if receipt["state"] == "admitted":
-        return f"Swarm {batch} is already admitted. Use /swarm status {batch}.{binding}"
-    job = receipt["job_id"]
-    return (f"Background swarm {batch} · job {job}{binding}\n"
-            f"Use /swarm status {batch} after admission. Use /jobs read {job} stderr for launch errors.")
+    return SwarmLaunchReceipt(receipt["batch_id"], receipt.get("job_id"), budget).message()

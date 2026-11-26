@@ -38,6 +38,74 @@ from wairu.sessions.swarm_submissions import (
 from wairu.sessions.tasks import ConversationTasks
 
 
+def test_avui_watches_an_inline_launch_through_admission_and_reads_a_finding(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    held, release = threading.Event(), threading.Event()
+    finding = "The parser needs a boundary test."
+    parent_reply = "Chat is available while the second reviewer runs."
+
+    class WatchedReviews(Script):
+        def answer(self, body):
+            prompt = body["messages"][-1]["content"]
+            if prompt.endswith("Check parser boundaries."):
+                return finding + " GOAL_COMPLETE"
+            if prompt.endswith("Check formatter boundaries."):
+                def finish():
+                    held.set()
+                    if not release.wait(30):
+                        raise ValueError("The sibling was never released")
+                    return "The formatter needs a snapshot test. GOAL_COMPLETE"
+
+                return finish
+            assert prompt == "Continue the parent chat."
+            return parent_reply
+
+    with replacement.serve(script := WatchedReviews()) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
+        profile = tmp_path / "wairu.toml"
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        jobs = ProcessJobs(journal, tmp_path, "owner")
+        command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner",
+                   "--tui-backend", "avui"]
+        with Peer(command, env, tmp_path, 35, tmp_path / "watch.log") as peer:
+            try:
+                peer.terminal(b"Enter sends")
+                peer.send(b'/swarm launch --watch --task "Check parser boundaries." --task "Check formatter boundaries."\r')
+                peer.terminal(b"Background swarm")
+                assert held.wait(12)
+                peer.terminal(b"o result")
+                peer.send(b"\x1b[Bo")
+                peer.terminal(b"Result #")
+                peer.terminal(finding.encode())
+                [job] = jobs.list()
+                [first, second] = read_swarm(journal, str(tmp_path), job["swarm_batch"])["members"]
+                assert first["state"] == "completed" and second["state"] == "started"
+                peer.send(b"\x1b")
+                peer.terminal(b"Enter details")
+                peer.send(b"\x1b")
+                peer.terminal(b"after admission. Use /jobs read")
+                peer.send(b"Continue the parent chat.\r")
+                peer.terminal(parent_reply.encode())
+                assert jobs.inspect(job["id"])["state"] == "running"
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=8) == 0
+            finally:
+                release.set()
+        deadline = time.monotonic() + 12
+        while (state := jobs.inspect(job["id"]))["state"] in ACTIVE_JOB_STATES:
+            assert time.monotonic() < deadline
+            time.sleep(.025)
+        assert state["state"] == "exited" and state["returncode"] == 0
+    assert len(script.requests) == 3 and not script.failures
+
+
 def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")

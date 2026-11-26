@@ -1735,22 +1735,24 @@ class WairuAvui:
         if self.inspection is None or self.inspection.done():
             self.inspection = asyncio.create_task(self._open_tasks())
 
-    async def _open_tasks(self, *, reviews=False, before=None, swarms_only=False):
+    async def _open_tasks(self, *, reviews=False, before=None, swarms_only=False, launch=None):
         from wairu.sessions.tasks import ConversationTasks
         from wairu.tui.task_browser import TaskBrowser
 
         try:
             store = ConversationTasks.for_session(self.session)
-            rows = [] if reviews else await asyncio.to_thread(store.rows, swarms_only=swarms_only)
+            rows = [] if reviews or launch is not None else await asyncio.to_thread(store.rows, swarms_only=swarms_only)
             history = await asyncio.to_thread(store.jobs.review_history, before) if reviews else None
             if not self._closing:
                 browser = TaskBrowser(store, rows, self._close_tasks, self._tasks_council, self._review_swarm_comparison,
                                       review_edit=self._tasks_edit_council, review_page=history, review_before=before,
                                       review_result=self._tasks_result_council, review_batch=self._tasks_batch_council,
                                       launch_swarm=self._launch_from_tasks if swarms_only else None,
-                                      draft_findings=self._stage_task_findings)
+                                      draft_findings=self._stage_task_findings, focused_launch=launch is not None)
                 self._mount_view(browser, browser.selection)
                 self.task_browser = browser
+                if launch is not None:
+                    browser.follow_launch(launch.batch, launch.job)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self._show_report(str(exc), TranscriptStatus.FAILED)
 
@@ -2776,7 +2778,12 @@ class WairuAvui:
                         await asyncio.to_thread(launch.review_preset)
                     self._open_swarm_launch(launch)
                     return
-                report = await asyncio.to_thread(launch.queue)
+                receipt = await asyncio.to_thread(launch.submit)
+                report = receipt.message()
+                if launch.flags.watch:
+                    self._show_report(report)
+                    await self._open_tasks(swarms_only=True, launch=receipt)
+                    return
             else:
                 report = await operator_swarm_command(self.session, action, args)
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -2846,7 +2853,7 @@ class WairuAvui:
         self._mount_view(view, view.editor, covered=from_tasks)
         self.swarm_launch_view = view
 
-    def _close_swarm_launch(self, view, report=None, *, from_tasks=None):
+    def _close_swarm_launch(self, view, receipt=None, *, from_tasks=None):
         if self._closing or self.swarm_launch_view is not view or self.surface.tree is None:
             return
         self.swarm_launch_view = None
@@ -2858,10 +2865,15 @@ class WairuAvui:
             self.surface.set_tracks([Length.cells(0)] * 3 + [Length.fill()])
             from_tasks.set_visibility(Visibility.VISIBLE)
             tree.focus_manager.request_focus(from_tasks.selection, "swarm-launch-return")
-            if report:
+            if receipt and not view.launch.flags.watch:
                 from_tasks.refresh()
-        if report:
-            self._show_report(report)
+        if receipt:
+            self._show_report(receipt.message())
+            if view.launch.flags.watch:
+                if from_tasks is None:
+                    self.inspection = asyncio.create_task(self._open_tasks(swarms_only=True, launch=receipt))
+                else:
+                    from_tasks.follow_launch(receipt.batch, receipt.job)
 
     async def _copy_reply(self):
         from wairu.repl.transcript import copy_last_reply
