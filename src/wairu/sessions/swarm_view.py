@@ -412,11 +412,12 @@ def swarm_result_report(journal, workspace, batch, ordinal, *, generation=None, 
     return "\n".join(filter(None, (title, result.label, follow, reads, details, result.text, more)))
 
 
-def _node(identity, label, state, detail, *, parent=None, result=None):
+def _node(identity, label, state, detail, *, parent=None, result=None, worktree=False):
     return {
         "id": identity, "parent": parent, "label": clip_swarm_text(label, 512),
         "state": state, "detail": clip_swarm_text(detail, 4096),
         **({"result": result.coordinates()} if result else {}),
+        **({"worktree_edits": True} if result and worktree else {}),
     }
 
 
@@ -517,7 +518,7 @@ def project_swarm_view(batch, roster):
         label = member.get("worker_profile") or (role["name"] if role else None)
         title = f"{ordinal} · " + (f"{label} · " if label else "") + member["item"][:140]
         nodes.append(_node(owner, title, display, "\n".join(filter(None, detail)), parent=batch,
-                           result=worker_result_ref(batch, ordinal, member)))
+                           result=worker_result_ref(batch, ordinal, member), worktree=bool(member.get("worktree"))))
         for prior in member.get("history", [])[-5:]:
             number = prior["generation"]
             last_state = _summary(prior) or (
@@ -527,7 +528,7 @@ def project_swarm_view(batch, roster):
             nodes.append(_node(f"{owner}/generation/{number}", f"Generation {number} · {prior['state']}",
                                "failed" if prior["state"] == "started" else prior["state"],
                                "\n".join(filter(None, details)), parent=owner,
-                               result=worker_result_ref(batch, ordinal, prior)))
+                               result=worker_result_ref(batch, ordinal, prior), worktree=bool(member.get("worktree"))))
     return {
         "schema": SWARM_VIEW, "batch_id": batch, "generation": generation, "through_seq": roster["through_seq"],
         "nodes": nodes, "eligible": eligible, "retryable": retryable,

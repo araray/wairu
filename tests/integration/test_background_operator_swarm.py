@@ -50,6 +50,8 @@ def _session_only_reviewer(monkeypatch, profile, journal, base, *, instance="dee
 
 
 def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_path, monkeypatch):
+    from tempfile import TemporaryDirectory
+
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -150,6 +152,42 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
         selected = json.loads(diff.stdout)["selected"]
         assert selected["state"] == "applied" and "+after" in selected["reviewed_diff"]
         assert "later owner edit" not in selected["reviewed_diff"]
+
+        if sys.platform.startswith("linux"):
+            from tests.integration.test_companion_socket import local_host, ready_socket
+            from tests.unit.test_avui_app import run_terminal_case
+            from wairu.host.protocol import HostError
+            from wairu.sessions.swarm_diff import SWARM_DIFF_READ
+
+            observer = tmp_path / "observer-home"
+            observer.mkdir()
+            receipt = json.loads(diff.stdout)["receipt"]
+            batch = job["swarm_batch"]
+
+            async def verify_host(process, endpoint):
+                async with ready_socket(process, endpoint, origin) as client:
+                    assert SWARM_DIFF_READ in client.hello["capabilities"]
+                    assert "swarm.stop" not in client.hello["capabilities"]
+                    report = await client.read_swarm_diff(batch, 1, 1, receipt)
+                    assert report["selected"] == selected
+                    with pytest.raises(HostError, match="refused the requested operation"):
+                        await client.read_swarm_diff(batch, 1, 1, receipt + 1)
+
+            with TemporaryDirectory(prefix="wairu-sock-") as directory:
+                endpoint = Path(directory) / "host.sock"
+                with local_host(origin, Path(env["HOME"]), endpoint, "--read-only") as host:
+                    asyncio.run(verify_host(host, endpoint))
+                    command = [str(entry), "swarm", "attach", batch, "--socket", str(endpoint)]
+                    run_terminal_case(command, {**env, "HOME": str(observer)}, [
+                        (b"roster verified", b"\x1bOBo"),
+                        (b"Edited my checkout.", b"p"),
+                        (b"+after", b"\x1b"),
+                        (b"Edited my checkout.", b"\x1b"),
+                        (b"Ctrl+Q", b"p"),
+                        (b"+after", b"\x1b"),
+                        (b"Ctrl+Q", b"\x11"),
+                    ], cwd=origin, dimensions=(24, 106), line_input=False)
+            assert not (observer / ".local/share/wairu/journal").exists()
 
     assert (checkout / "source.txt").read_text() == "later owner edit\n"
     assert (origin / "source.txt").read_text() == "before\n" and not script.failures

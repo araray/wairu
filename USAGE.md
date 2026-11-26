@@ -5685,7 +5685,9 @@ continuation.
 In AVUI `/tasks`, open the swarm, select a writer, and press **p** to see its
 recorded edits. You can also press **p** inside a saved result after choosing
 its generation. The view shows each operation's reviewed diff, execution
-outcome and receipt. Later checkout edits do not change this view.
+outcome and receipt. Later checkout edits do not change this view. The same
+shortcut works in `wairu swarm attach`, including over a read-only shared host
+that supports worker diff review.
 
 ```sh
 wairu swarm diff BATCH_ID MEMBER --generation N --operation 1

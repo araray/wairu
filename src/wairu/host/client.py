@@ -551,6 +551,15 @@ class HostClient:
         """Read one immutable presentation across bounded frames on this pipe."""
         return await self._read_view("swarm.view", "swarm.view.page", batch_id=batch_id)
 
+    async def read_swarm_diff(self, batch_id, member, generation, receipt, *, operation=None, page=1):
+        from wairu.sessions.swarm_diff import SWARM_DIFF_PAGE, SWARM_DIFF_READ, decode_swarm_diff
+        from wairu.sessions.swarm_view import WorkerResultRef
+
+        ref = WorkerResultRef(UUID(batch_id).hex, member, generation, receipt)
+        fields = {"operation": operation} if operation is not None else {}
+        report = await self._read_view(SWARM_DIFF_READ, SWARM_DIFF_PAGE, **ref.coordinates(), page=page, **fields)
+        return decode_swarm_diff(report, ref, operation=operation, page=page)
+
     async def read_swarm_usage(self, batch_id: str, *, member=None, generation=None, details=False) -> dict[str, Any]:
         """Read one swarm's accounting report at a consistent journal snapshot."""
         batch = UUID(batch_id).hex

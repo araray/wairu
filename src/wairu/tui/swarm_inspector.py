@@ -9,6 +9,7 @@ import sqlite3
 import uuid
 from dataclasses import replace
 from functools import partial
+from pathlib import Path
 
 from avui import Application
 from avui.commands import CommandResult
@@ -36,6 +37,7 @@ from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_addresses import worker_message_args
 from wairu.sessions.swarm_broadcast import format_broadcast
+from wairu.sessions.swarm_diff import SWARM_DIFF_READ, format_swarm_diff, read_swarm_diff
 from wairu.sessions.swarm_peer_authority import (
     PEER_AUTHORITY_PLAN,
     PEER_CANDIDATES,
@@ -112,8 +114,9 @@ class _InspectorSurface(Stack):
 
 
 class _WorkerResultView(Stack):
-    def __init__(self, page, refs):
+    def __init__(self, page, refs, *, edits=False):
         self.refs = refs
+        self.edits = edits
         self.title = Label("")
         self.text = TextView(
             WidgetConfig("swarm-result-text", focusable=True),
@@ -137,7 +140,7 @@ class _WorkerResultView(Stack):
 
     def show_hint(self, prefix=""):
         hints = [prefix, "←/→ pages" if self.page.count > 1 else "",
-                 "[/] generations" if len(self.refs) > 1 else "", "Esc roster"]
+                 "[/] generations" if len(self.refs) > 1 else "", "p Edits" if self.edits else "", "Esc roster"]
         self.hint.set_text(" · ".join(filter(None, hints)))
 
 
@@ -175,6 +178,7 @@ class SwarmInspector(AgentTaskActionService):
         self.usage_dialog.set_body_widget(self.usage_view)
         self.result_view = None
         self.result_return_focus = None
+        self.diff_view = self.diff_return_focus = None
         self.wake_dialog = Dialog(WidgetConfig("wake-history"))
         self.wake_dialog.set_auto_open(False)
         self.wake_dialog.set_dismiss_policy("dismiss")
@@ -419,7 +423,7 @@ class SwarmInspector(AgentTaskActionService):
             if field:
                 self._unconfirmed[key] = command_id
             message = "Shared host disconnected" if method in (_TREE, _USAGE, _WAKE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
-                                                               _READ_PAGE, _READ_EVIDENCE, SWARM_RESULT_READ) else (
+                                                               _READ_PAGE, _READ_EVIDENCE, SWARM_RESULT_READ, SWARM_DIFF_READ) else (
                 "Shared host disconnected · action outcome unconfirmed"
             )
             raise HostConnectionError(message) from exc
@@ -490,6 +494,8 @@ class SwarmInspector(AgentTaskActionService):
             self.tree_view = None
 
     def _result_key(self, context):
+        if self.diff_view is not None:
+            return
         event = context.event
         key = event.payload.get("text" if event.type == "input.text" else "key")
         if self.result_view is not None:
@@ -505,11 +511,19 @@ class SwarmInspector(AgentTaskActionService):
                 index = view.refs.index(view.page.ref) + (1 if key == "]" else -1)
                 if 0 <= index < len(view.refs):
                     self._request_result(view.refs[index], 1, continuing=True)
+            elif key == "p" and self.result_view.edits:
+                self._request_diff(self.result_view.page.ref)
             else:
                 return
-        elif key == "o" and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}:
+        elif key in {"o", "p"} and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}:
             selected = self.graph.selected_node
-            if not self._permits(SWARM_RESULT_READ):
+            if key == "p":
+                ref = self._selected_result(selected.task_id) if selected else None
+                if ref and self._has_edits(ref):
+                    self._request_diff(ref)
+                else:
+                    self.status.set_text("Select a worktree worker with a saved result")
+            elif not self._permits(SWARM_RESULT_READ):
                 self.status.set_text("Result paging is unavailable on this host")
             elif selected and (ref := self._selected_result(selected.task_id)):
                 self._request_result(ref, 1)
@@ -524,6 +538,10 @@ class SwarmInspector(AgentTaskActionService):
     def _selected_result(self, node_id):
         node = next((item for item in self.last_roster["nodes"] if item["id"] == node_id), None)
         return self._result_ref(node) if node else None
+
+    def _has_edits(self, ref):
+        return any(node.get("worktree_edits") is True and self._result_ref(node) == ref
+                   for node in self.last_roster["nodes"])
 
     def _result_ref(self, node):
         data = node.get("result")
@@ -553,12 +571,13 @@ class SwarmInspector(AgentTaskActionService):
                     raise ValueError("The host returned a different page count for this result.")
                 view.show(result)
                 return
-            if self.tree_view is not None:
+            if self.tree_view is not None or self.diff_view is not None:
                 return
             refs = {ref}
             refs.update(candidate for node in self.last_roster["nodes"]
                         if (candidate := self._result_ref(node)) and candidate.ordinal == ref.ordinal)
-            view = _WorkerResultView(result, sorted(refs, key=lambda item: item.generation))
+            view = _WorkerResultView(result, sorted(refs, key=lambda item: item.generation),
+                                     edits=self._permits(SWARM_DIFF_READ) and self._has_edits(ref))
             self.result_return_focus = tree.focused_widget
             tree.mount(self.surface, view)
             self.surface.set_tracks([Length.cells(0), Length.fill()])
@@ -581,6 +600,59 @@ class SwarmInspector(AgentTaskActionService):
         self.result_return_focus = None
         tree.unmount(view.identifier)
         self.surface.set_tracks([Length.fill()])
+
+    def _request_diff(self, ref):
+        if not self._permits(SWARM_DIFF_READ):
+            target = self.result_view.hint if self.result_view is not None else self.status
+            target.set_text("Edit review is unavailable on this host")
+        elif SWARM_DIFF_READ not in self.pending and SWARM_RESULT_READ not in self.pending:
+            self.pending[SWARM_DIFF_READ] = asyncio.create_task(self._open_diff(ref))
+
+    async def _read_diff(self, ref, *, operation=None, page=1):
+        if self.connection is None:
+            return await asyncio.to_thread(read_swarm_diff, self.journal, self.workspace, ref.batch, ref.ordinal,
+                                           generation=ref.generation, receipt=ref.receipt, operation=operation, page=page)
+        options = {"operation": operation} if operation is not None else {}
+        return await self._action(SWARM_DIFF_READ, {**ref.coordinates(), "page": page, **options})
+
+    async def _open_diff(self, ref):
+        from wairu.tui.turn_diff_view import TurnDiffView
+
+        parent = self.result_view or self.root
+        try:
+            report = await self._read_diff(ref)
+            tree = self.surface.tree
+            if tree is None or self.tree_view is not None or parent is not (self.result_view or self.root):
+                return
+            if self.result_view and self.result_view.page.ref != ref:
+                return
+            if not report["operations"]:
+                raise ValueError("No recorded file edits for this worker result")
+            view = TurnDiffView(report, Path(report["checkout"]), partial(self._read_diff, ref), self._close_diff,
+                                formatter=format_swarm_diff, return_to="result" if self.result_view else "roster",
+                                read_async=True)
+            self.diff_return_focus = tree.focused_widget
+            tree.mount(self.surface, view)
+            parent.set_visibility(Visibility.HIDDEN)
+            self.diff_view = view
+            self.surface.set_tracks([*([Length.cells(0)] * (2 if self.result_view else 1)), Length.fill()])
+            tree.focus_manager.request_focus(view.list, "swarm-diff")
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            target = self.result_view.hint if self.result_view is not None else self.status
+            target.set_text(f"Cannot read worker edits · {exc}")
+        finally:
+            self.pending.pop(SWARM_DIFF_READ, None)
+
+    def _close_diff(self, view):
+        tree = self.surface.tree
+        if self.diff_view is not view or tree is None:
+            return
+        self.diff_view = None
+        (self.result_view or self.root).set_visibility(Visibility.VISIBLE)
+        tree.focus_manager.request_focus(self.diff_return_focus or self.graph, "swarm-diff-close")
+        self.diff_return_focus = None
+        tree.unmount(view.identifier)
+        self.surface.set_tracks([Length.cells(0), Length.fill()] if self.result_view else [Length.fill()])
 
     def _queue_peer_review(self, tokens, done):
         action, fields = _PEER_COMMANDS[tokens[0]]
@@ -924,12 +996,14 @@ class SwarmInspector(AgentTaskActionService):
     def _show_view(self, view: dict) -> None:
         previous = self.last_roster
         optional = {method for method in (_TREE, _USAGE, _WAKE_HISTORY, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE,
-                                          _READ_EVIDENCE, SWARM_RESULT_READ)
+                                          _READ_EVIDENCE, SWARM_RESULT_READ, SWARM_DIFF_READ)
                     if self._permits(method)}
         if previous == view and optional == self.optional_actions:
             return
         self.optional_actions = optional
         shortcut = "o Result · " if SWARM_RESULT_READ in optional else ""
+        if SWARM_DIFF_READ in optional and any(node.get("worktree_edits") is True for node in view["nodes"]):
+            shortcut += "p Edits · "
         self.graph_hint.set_text(shortcut + self.graph_help + " · Ctrl+Q")
         current = set()
         for item in view["nodes"]:
@@ -1000,7 +1074,10 @@ class SwarmInspector(AgentTaskActionService):
             if was_unavailable:
                 status = "Shared host connected · roster verified" if self.connection else "Roster refreshed"
                 self.status.set_text(status)
-                if self.result_view is not None:
+                if self.diff_view is not None:
+                    target = "result" if self.result_view else "roster"
+                    self.diff_view.hint.set_text(f"Shared host reconnected · ←/→ pages · Esc {target}")
+                elif self.result_view is not None:
                     self.result_view.show_hint("Shared host reconnected")
 
     async def _refresh(self) -> None:

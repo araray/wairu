@@ -14,12 +14,13 @@ from wairu.tui.trace_browser import TraceEntryList
 
 
 class TurnDiffView(Stack):
-    def __init__(self, report, workspace, read, close, *, undo=None, formatter=None, return_to="chat"):
+    def __init__(self, report, workspace, read, close, *, undo=None, formatter=None, return_to="chat", read_async=False):
         self.workspace, self.read, self.close = workspace, read, close
         self.report = report
         self.undo = undo
         self.formatter = formatter
         self.return_to = return_to
+        self.read_async = read_async
         self.undo_report = self.router = self.pending = None
         self.key_handlers = []
         self.list = TraceEntryList(self._activate, identifier="turn-diff-operations")
@@ -97,7 +98,10 @@ class TurnDiffView(Stack):
 
     async def _load(self, operation, page):
         try:
-            report = await asyncio.to_thread(self.read, operation=operation, page=page)
+            if self.read_async:
+                report = await self.read(operation=operation, page=page)
+            else:
+                report = await asyncio.to_thread(self.read, operation=operation, page=page)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.hint.set_text(str(exc))
         else:

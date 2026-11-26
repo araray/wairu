@@ -47,6 +47,8 @@ class SwarmConnection:
             try:
                 if method == "swarm.usage":
                     return await self._client.read_swarm_usage(**params)
+                if method == "swarm.diff":
+                    return await self._client.read_swarm_diff(**params)
                 return await self._client.call(method, **params)
             except OSError:
                 await self._close()

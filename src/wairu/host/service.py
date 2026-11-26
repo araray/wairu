@@ -52,6 +52,7 @@ from wairu.sessions.swarm_addresses import (
 from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_control import request_member_stop
+from wairu.sessions.swarm_diff import SWARM_DIFF_PAGE, SWARM_DIFF_READ, read_swarm_diff
 from wairu.sessions.swarm_inbox import submit_message, validate_message_id, validate_message_text
 from wairu.sessions.swarm_peer_authority import apply_peer_authority, peer_candidates, preview_peer_authority
 from wairu.sessions.swarm_reads import inspect_read_evidence, inspect_read_page
@@ -87,7 +88,8 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "question.pending", "question.read",
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
-         "swarm.list", "swarm.tree", "swarm.read", SWARM_RESULT_READ, "swarm.retry.status", "swarm.usage", "swarm.usage.page",
+         "swarm.list", "swarm.tree", "swarm.read", SWARM_RESULT_READ, SWARM_DIFF_READ, SWARM_DIFF_PAGE,
+         "swarm.retry.status", "swarm.usage", "swarm.usage.page",
          "swarm.address", "swarm.steer.status", "swarm.broadcast.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
          "swarm.peer_authority.candidates",
          "swarm.view", "swarm.view.page", "swarm.reads", "swarm.read.evidence", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
@@ -490,6 +492,21 @@ class HostService:
                 page = _number(params["page"], "page", 1)
                 self._scope("swarm", batch)
                 return read_worker_result_page(self.journal, self.workspace, ref, page).record()
+            case "swarm.diff":
+                require_fields(params, ("batch_id", "member", "generation", "receipt", "page"), ("operation",))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                self._scope("swarm", batch)
+                return self._open_view("swarm diff", read_swarm_diff(
+                    self.journal, self.workspace, batch, _number(params["member"], "member", 1, 128),
+                    generation=_number(params["generation"], "generation", 1),
+                    receipt=_number(params["receipt"], "receipt", 1),
+                    operation=_number(params["operation"], "operation", 1) if "operation" in params else None,
+                    page=_number(params["page"], "page", 1),
+                ))
+            case "swarm.diff.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                return self._view_page("swarm diff", _stream_id(params["snapshot_id"], "snapshot_id"),
+                                       _number(params["offset"], "offset", 1))
             case "swarm.usage":
                 require_fields(params, ("batch_id",), ("member", "generation", "details"))
                 batch = _stream_id(params["batch_id"], "batch_id")
