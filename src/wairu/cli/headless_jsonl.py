@@ -12,6 +12,7 @@ from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRE
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE
 from wairu.sessions.tool_outcomes import (
+    EXIT_OUTPUT_TRUNCATED,
     EXIT_TOOL_REJECTED,
     EXIT_TOOL_STALLED,
     detached_shell_summary,
@@ -83,12 +84,15 @@ class HeadlessJsonl:
             0: "ok", 3: "provider_unavailable", EXIT_INVALID_RESPONSE: "invalid_response",
             EXIT_TOOL_STALLED: "stalled",
             EXIT_TOOL_REJECTED: "invalid_tool_proposal",
+            EXIT_OUTPUT_TRUNCATED: "incomplete",
             EXIT_PROGRAM_APPROVAL_REQUIRED: "approval_required", 130: "interrupted",
         }
         fields = {"status": statuses.get(exit_code, "error"), "exit_code": exit_code}
         if exit_code == 1 and self.state is not None:
             fields.update(status="unsettled", state=self.state)
-        if exit_code in (0, 1, EXIT_INVALID_RESPONSE, EXIT_TOOL_STALLED, EXIT_TOOL_REJECTED) and self.payload is not None:
+        if self.payload is not None and exit_code in (
+            0, 1, EXIT_INVALID_RESPONSE, EXIT_TOOL_STALLED, EXIT_TOOL_REJECTED, EXIT_OUTPUT_TRUNCATED,
+        ):
             fields.update(result=self.payload, replayed=self.replayed)
         if exit_code == EXIT_PROGRAM_APPROVAL_REQUIRED:
             fields["approval"] = self.program_approval
@@ -152,7 +156,9 @@ class HeadlessJsonl:
                       request_not_sent=body["not_sent"], **origin)
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             step = body["step"]
-            self.emit("model.settled", step=step, recovered=kind == "attempt.reconciled", **origin)
+            ending = body.get("stream_finish_reason")
+            self.emit("model.settled", step=step, recovered=kind == "attempt.reconciled", **origin,
+                      **({"finish_reason": ending} if ending else {}))
             if rejected := body.get("tool_rejection"):
                 self.emit("tools.rejected", step=step, **rejected, **origin)
             for call in body["calls"]:

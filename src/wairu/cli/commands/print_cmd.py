@@ -29,6 +29,7 @@ Exit codes:
     3  provider / llmcore unavailable
     4  response schema validation failed
     5  a recorded program needs approval
+    8  the saved response is incomplete after reaching the model output limit
 """
 
 from __future__ import annotations
@@ -91,9 +92,12 @@ from wairu.sessions.tool_dispatch import (
 )
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS,
+    EXIT_OUTPUT_TRUNCATED,
     EXIT_TOOL_REJECTED,
     EXIT_TOOL_STALLED,
     HOST_TOOL_VALIDATION_POLICY,
+    OUTPUT_LIMIT_NOTICE,
+    OUTPUT_LIMIT_REDRAFT_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICY,
     TOOL_REJECTED,
@@ -493,6 +497,9 @@ def print_command(
                         version=version,
                         repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
                         host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
+                        **({"output_limit_redraft": OUTPUT_LIMIT_REDRAFT_POLICY}
+                           if stream and isinstance(protocol_section, dict) and protocol_section.get("stream_tools") is True
+                           and not moderation_guard and not response_schema and budget is None else {}),
                         **context_fields,
                         **({"program_profile_version": profile_version} if program_opt_in else {}),
                         **({"budget_id": budget} if budget is not None else {}),
@@ -757,6 +764,7 @@ async def _run_headless(
             tool_schema_budget=tool_schema_budget,
             max_tool_rounds=max_tool_rounds,
             tool_limit_synthesis=True,
+            stream_tools=bool(stream and receipts and receipts.opened.get("output_limit_redraft")),
             **({"on_stream_preview": stream.token} if stream and receipts and not moderation and not response_schema else {}),
             **({"on_token": stream.token} if stream and not receipts and not moderation and not response_schema else {}),
             **({"on_tool_activity": stream.tool_activity} if stream and not receipts else {}),
@@ -826,6 +834,7 @@ async def _run_headless(
                 "tokens_used": await _tokens_used(llmcore, dispatcher.session_id),
                 "tool_calls": _summarize_tool_calls(turn),
                 **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
+                **({"output_truncated": True} if turn.output_truncated else {}),
                 **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
             }
             if receipts:
@@ -870,6 +879,9 @@ def _emit_headless(payload: dict[str, Any], output_format: str, stream: Headless
             print(tool_limit_notice(limit), file=sys.stderr)
     if invalid:
         return EXIT_INVALID_RESPONSE
+    if payload.get("output_truncated"):
+        print(OUTPUT_LIMIT_NOTICE, file=sys.stderr)
+        return EXIT_OUTPUT_TRUNCATED
     return _tool_stop_code(payload.get("tool_stop"))
 
 

@@ -776,7 +776,7 @@ class CodingReceipts(JournalWriter):
                         or "submission_id" in body or "background_reply" in body):
                     raise ValueError("Invalid conversation goal round")
             if "output_limit_redraft" in body and (
-                version not in _INTERACTIVE_VERSIONS
+                version not in (*_INTERACTIVE_VERSIONS, *_HEADLESS_CODING_VERSIONS)
                 or type(body["output_limit_redraft"]) is not int
                 or body["output_limit_redraft"] != OUTPUT_LIMIT_REDRAFT_POLICY
                 or "plan_policy" in body or "response_schema" in body

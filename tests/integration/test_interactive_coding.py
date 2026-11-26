@@ -6,6 +6,7 @@ import multiprocessing
 import os
 import signal
 import socket
+import subprocess
 import sys
 import time
 from base64 import b64decode
@@ -2699,6 +2700,75 @@ def test_recorded_output_limit_redraft_reuses_the_settled_tools_after_restart(wo
     assert closing.get("output_truncated", False) is repeated
     assert final.steps[4]["stream_finish_reason"] == ("length" if repeated else "stop")
     assert not final.steps[4]["calls"]
+    assert (workspace / "checks").read_text() == "file checked\n"
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4 + ["redraft"]
+
+
+@pytest.mark.parametrize("repeated", [False, True], ids=["redrafted", "still-incomplete"])
+def test_headless_jsonl_replays_streamed_tools_and_repairs_clipped_output(workspace, repeated):
+    from llmcore.api import LLMCore
+
+    if not hasattr(LLMCore, "can_record_tool_stream"):
+        pytest.skip("requires llmcore native stream receipts")
+    (workspace / "output-limit").write_text("twice" if repeated else "once")
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("\n[wairu.protocol]\nstream_tools=true\n")
+    repo = str(Path(__file__).resolve().parents[2])
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, (repo, os.environ.get("PYTHONPATH"))))}
+    program = """\
+import sys
+from pathlib import Path
+from threading import Event
+from tests.integration.test_interactive_coding import _interactive_host
+_interactive_host(Path.cwd(), sys.argv[2:], sys.argv[1], Event(), None, False, terminal=True)
+"""
+    entry = [sys.executable, "-B", "-c", program]
+    options = ["--engine", "lite", "--allowed-tools", "patch_file,run_command", "--output-format", "jsonl"]
+    process = subprocess.Popen(
+        [*entry, "output-limit-settled", *options, "--record-turn", "-p", PROMPT],
+        env=env, cwd=workspace, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 40
+        while process.poll() is None and not (workspace / "length-saved").exists() and time.monotonic() < deadline:
+            time.sleep(0.025)
+    finally:
+        if process.poll() is None:
+            process.kill()
+        stdout, stderr = process.communicate(timeout=5)
+    assert (workspace / "length-saved").exists(), (stdout, stderr)
+    first = [json.loads(line) for line in stdout.splitlines()]
+    proposals = [event for event in first if event["type"] == "tool.proposed"]
+    assert [event["name"] for event in proposals] == ["read_file_lines", "patch_file", "run_command"]
+    for proposal in proposals:
+        settled = next(event for event in first if event["type"] == "model.settled" and event["step"] == proposal["step"])
+        started = next(event for event in first if event["type"] == "model.started" and event["step"] == proposal["step"])
+        assert settled["finish_reason"] == "tool_calls" and settled["seq"] < proposal["seq"]
+        assert any(event["type"] == "response.delta" and event["attempt_at"] == started["at"]
+                   and event["seq"] < settled["seq"] for event in first)
+    previous = _turn(workspace)
+    assert previous.steps[3]["stream_finish_reason"] == "length" and previous.closed is None
+    assert (workspace / "checks").read_text() == "file checked\n"
+
+    def resume():
+        result = subprocess.run([*entry, "", *options, "--resume-turn", previous.id], env=env, cwd=workspace,
+                                capture_output=True, timeout=40)
+        assert result.returncode == (8 if repeated else 0), (result.stdout, result.stderr)
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
+    events = resume()
+    assert events[-1]["status"] == ("incomplete" if repeated else "ok")
+    assert events[-1]["result"].get("output_truncated", False) is repeated
+    assert not events[-1]["replayed"]
+    assert events[-1]["result"]["response"] == (
+        "Clipped compact answer." if repeated else "The edit was applied and the verifier passed."
+    )
+    assert all(event["replayed"] for event in events if event["type"] == "tool.proposed")
+    assert [event["finish_reason"] for event in events if event["type"] == "model.settled"] == [
+        "tool_calls", "tool_calls", "tool_calls", "length", "length" if repeated else "stop",
+    ]
+    assert resume()[-1]["replayed"]
     assert (workspace / "checks").read_text() == "file checked\n"
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4 + ["redraft"]

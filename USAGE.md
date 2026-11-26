@@ -7303,6 +7303,16 @@ original workspace with the original approval flags and configuration.
 Unrecorded Lite exposes live text where supported and reports local
 tool activity. Darwin returns its final structured result.
 
+With `stream_tools = true` under `[wairu.protocol]`, a new direct, unbudgeted
+recorded Lite turn can stream through JSONL on routes with native llmcore
+stream receipts. Text arrives as provisional `response.delta` events.
+Wairu emits `tool.proposed` only after the provider's terminal frame and the
+tool group have been verified. `model.settled` includes the finish reason.
+If the answer is clipped, Wairu tries one shorter answer using the saved
+results with tools disabled. A still-incomplete answer exits with code 8
+and reports `status: incomplete` and `output_truncated: true`. This streaming
+option applies to plain answers without moderation or a response schema.
+
 In the Lite coding profile, two consecutive tool rounds with the same
 arguments and failures stop further tool calls for that turn. JSONL shows a
 `tools.stalled` receipt for recorded turns and a final `status: stalled`.
@@ -7998,6 +8008,7 @@ approved" tool result and still produces a final answer.
 | 3 | Provider / llmcore unavailable |
 | 6 | Coding loop stopped after two identical failed tool rounds |
 | 7 | Coding loop stopped on an invalid native tool proposal |
+| 8 | The saved response is incomplete after reaching the model output limit |
 | 130 | Interrupted (Ctrl-C) |
 
 ```bash

@@ -3835,7 +3835,9 @@ class ToolDispatcher:
 
     def _can_stream_recorded_tools(self, options: dict[str, Any], *, use_preferences: bool = True) -> bool:
         return (
-            (not use_preferences or (self._stream_tools and self._on_token is not None))
+            (not use_preferences or (
+                self._stream_tools and (self._on_token is not None or self._on_stream_preview is not None)
+            ))
             and self.coding_loop
             and self._member_route is None and self._request_schedule is None and self._spend_guard is None
             and (bool(options.get("tools")) or bool(options.get("required_tool_result_ids")))
@@ -3844,7 +3846,8 @@ class ToolDispatcher:
         )
 
     def _can_stream_recorded_text(self, options: dict[str, Any], *, use_preferences: bool = True) -> bool:
-        return (self._can_stream_chat(options, use_preferences=use_preferences)
+        preview = self._stream_tools and self._on_stream_preview is not None
+        return (self._can_stream_chat(options, use_preferences=use_preferences and not preview)
                 and self._can_seal_direct_stream(options))
 
     def _can_seal_direct_stream(self, options: dict[str, Any]) -> bool:

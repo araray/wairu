@@ -14,6 +14,7 @@ TOOL_LIMIT_SYNTHESIS_POLICY = 1
 HOST_TOOL_REJECTION = "host_validation"
 EXIT_TOOL_STALLED = 6
 EXIT_TOOL_REJECTED = 7
+EXIT_OUTPUT_TRUNCATED = 8
 TOOL_STALLED = "repeated_tool_failure"
 TOOL_REJECTED = "invalid_tool_proposal"
 TOOL_STALL_MESSAGE = "Tool loop stopped after two identical failed rounds."
