@@ -885,7 +885,14 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
             peer.terminal(b"Keyring")
             peer.send(b"\x1b")
             peer.terminal(b"Credential setup cancelled")
-            peer.send(b"/provider openai\r")
+            if backend == "avui":
+                peer.send(b"/provider\r")
+                peer.terminal(b"Filter providers")
+                peer.send(b"openai missing")
+                peer.terminal(b"1 matching provider")
+                peer.send(b"\r")
+            else:
+                peer.send(b"/provider openai\r")
             peer.terminal(b"Keyring")
             if backend == "classic":
                 peer.send(b"\t\r")
@@ -1182,6 +1189,7 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
     from avui.render import Attr
     from avui.runtime import EventEmitter, VirtualClock
 
+    from wairu import credentials
     from wairu.repl import model_catalog
     from wairu.repl.commands import REPLCommandHandler
     from wairu.tui.avui_app import WairuAvui
@@ -1191,6 +1199,8 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
     session = picker_session(monkeypatch)
     session._llmcore.config = {"providers": {"openrouter": {"type": "openrouter"}}}
     fetch = AsyncMock(return_value={"thinkingmachines/inkling-2-mini": ("none", "high")})
+    register = AsyncMock(return_value=(False, "Credential setup cancelled."))
+    monkeypatch.setattr(credentials, "register_provider_credential", register)
     session._llmcore.get_provider("openrouter").get_supported_parameters = lambda model: {
         "effort": {}, "reasoning_effort": {},
     }
@@ -1221,7 +1231,26 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         canvas = backend.committed_canvas
         assert not canvas.cell(Point(0, ready_row)).style.attrs & Attr.DIM
         assert canvas.cell(Point(0, missing_row)).style.attrs & Attr.DIM
-        assert host.route_picker.list.activate_cursor()
+        provider_filter = host.route_picker.route_search
+        assert provider_filter.tree.focused_widget is provider_filter
+        backend.push_event(emitter.emit("input.text", {"text": "miss"}))
+        await until(lambda: "1 matching provider" in backend.plain_text()
+                    and "openrouter · environment" not in backend.plain_text())
+        missing_row = next(i for i, line in enumerate(backend.plain_text().splitlines())
+                           if "missing · missing · add key" in line)
+        assert backend.committed_canvas.cell(Point(0, missing_row)).style.attrs & Attr.DIM
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Enter", "repeat": False}))
+        await until(lambda: "Credential setup cancelled" in backend.plain_text())
+        register.assert_awaited_once_with(session, "missing", allow_session=True)
+        assert session.model == "fixture-override"
+        provider_filter.set_value("no-such-provider")
+        await until(lambda: "0 matching providers" in backend.plain_text())
+        assert not provider_filter.submit()
+        provider_filter.set_value("ENV openr")
+        await until(lambda: "1 matching provider" in backend.plain_text()
+                    and "openrouter · environment" in backend.plain_text())
+        assert "missing · missing · add key" not in backend.plain_text()
+        assert provider_filter.submit()
         await until(lambda: host.route_picker is None)
         assert session.model == "fixture-default"
 
@@ -1229,7 +1258,7 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         assert host.composer.submit()
         await until(lambda: "Choose a model on openrouter" in backend.plain_text()
                     and "Filter models" in backend.plain_text())
-        search = host.route_picker.model_search
+        search = host.route_picker.route_search
         assert search.tree.focused_widget is search
         fetch.assert_not_awaited()
         search.set_value("no-such-id")
@@ -1284,7 +1313,7 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         await until(lambda: "Choose a worker provider" in backend.plain_text() and not host.route_picker.pending)
         assert host.route_picker.list.activate_cursor()
         await until(lambda: "Choose a model on openrouter" in backend.plain_text())
-        search = host.route_picker.model_search
+        search = host.route_picker.route_search
         search.set_value("=other-team/second-model")
         assert search.submit()
         await until(lambda: host.route_picker is None)

@@ -4216,7 +4216,9 @@ When present, the CLI uses the tokenizer files in the virtual environment’s
 Type `/provider` to choose a configured provider and switch to its default
 model. Ready entries appear first. Choose an entry marked as missing to
 enter a key in a hidden prompt. If a keyring is available, the picker first
-lets you choose session-only or keyring storage. Type `/provider list` to
+lets you choose session-only or keyring storage. In AVUI, type to filter by
+provider name or key status, such as `openr`, `environment`, or `missing`.
+Use the arrow keys and Enter to choose a match. Type `/provider list` to
 inspect the same entries, or `/provider openai` to select one directly.
 
 Add an OpenAI-compatible endpoint to the active TOML profile with

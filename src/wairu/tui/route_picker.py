@@ -71,13 +71,12 @@ class _DimRows:
         self.painter.write_text(point, text, style, policy)
 
 
-class _ModelSearch(TextInput):
-    def __init__(self, model_list, submit):
-        super().__init__(WidgetConfig("model-search", tab_index=2))
-        self.model_list = model_list
-        self.select_model = submit
+class _RouteSearch(TextInput):
+    def __init__(self, route_list, submit):
+        super().__init__(WidgetConfig("route-search", tab_index=2))
+        self.route_list = route_list
+        self.submit_query = submit
         self._navigation = None
-        self.set_placeholder("Filter models")
         self.set_max_length(4096)
 
     def on_mount(self):
@@ -95,9 +94,9 @@ class _ModelSearch(TextInput):
     def _navigate(self, context):
         key = context.event.payload.get("key")
         if key in {"Up", "Down"}:
-            self.model_list.move_cursor(-1 if key == "Up" else 1)
+            self.route_list.move_cursor(-1 if key == "Up" else 1)
         elif key in {"PageUp", "PageDown"}:
-            self.model_list.move_cursor_page(-1 if key == "PageUp" else 1)
+            self.route_list.move_cursor_page(-1 if key == "PageUp" else 1)
         else:
             return
         context.mark_handled()
@@ -105,7 +104,7 @@ class _ModelSearch(TextInput):
         context.stop_propagation()
 
     def submit(self):
-        return self.select_model(self.value)
+        return self.submit_query(self.value)
 
 
 class RoutePicker:
@@ -121,15 +120,16 @@ class RoutePicker:
         self.title = Label("")
         self.hint = Label("")
         self.list = _RouteMenu()
-        self.model_search = _ModelSearch(self.list, self._submit_model_search)
-        self.model_search.value_property.add_observer(self._model_search_changed)
+        self.route_search = _RouteSearch(self.list, self._submit_search)
+        self.route_search.value_property.add_observer(self._search_changed)
+        self.provider_page = None
         self.model_page = None
-        self.model_matches = 0
+        self.matches = 0
         self.search = AgentComposer(
             WidgetConfig("route-entry", focusable=True, tab_index=3),
             AgentComposerConfig(persist_history=False),
         )
-        self.root = Stack(self.title, self.list, self.hint, self.search, self.model_search, id="route-picker")
+        self.root = Stack(self.title, self.list, self.hint, self.search, self.route_search, id="route-picker")
         if start_add:
             self.add_endpoint()
         elif start_saved:
@@ -165,8 +165,8 @@ class RoutePicker:
         self.list.move_cursor_edge(False)
 
     def _menu(self, title, choices, *, search=None, back=None, subdued=()):
-        self.model_page = None
-        self.model_search.set_visibility(Visibility.HIDDEN)
+        self.provider_page = self.model_page = None
+        self.route_search.set_visibility(Visibility.HIDDEN)
         self.title.set_text(title)
         self._options(choices, back=back, subdued=subdued)
         self.hint.set_text("↑↓ Choose · Enter selects · Esc cancels" + (
@@ -188,19 +188,33 @@ class RoutePicker:
         try:
             await self.close_draft()
             rows = await provider_choices(self.session)
-            choices = [(str(row), partial(self.select_provider, row.name)) for row in rows]
-            if not self.worker and not self.assignment:
-                choices.append(("Add OpenAI-compatible endpoint", self.add_endpoint))
-                if not self.provider_only:
-                    choices.append(("Saved routes", self.saved_routes))
-            subdued = {i for i, row in enumerate(rows) if row.needs_key or row.credential == "external setup"
-                       or (self.assignment and row.credential == "session key")}
-            self._menu(f"Choose a {target} · {current}" if choices else "No configured providers · Check /auth",
-                       choices, subdued=subdued)
+            self._show_filter("Filter providers", "")
+            self.provider_page = (f"Choose a {target} · {current}", rows)
+            self._render_provider_matches("")
         except ValueError as exc:
             self.hint.set_text(str(exc))
         finally:
             self.pending = None
+
+    def _render_provider_matches(self, query):
+        title, rows = self.provider_page
+        terms = query.casefold().split()
+        visible = [row for row in rows if all(term in f"{row.name} {row.credential}".casefold() for term in terms)]
+        self.matches = len(visible)
+        choices = [(str(row), partial(self.select_provider, row.name)) for row in visible]
+        subdued = {i for i, row in enumerate(visible) if row.needs_key or row.credential == "external setup"
+                   or (self.assignment and row.credential == "session key")}
+        if not self.worker and not self.assignment:
+            choices.append(("Add OpenAI-compatible endpoint", self.add_endpoint))
+            if not self.provider_only:
+                choices.append(("Saved routes", self.saved_routes))
+        if terms:
+            title = f"{self.matches} matching {'provider' if self.matches == 1 else 'providers'} · {title}"
+        elif not choices:
+            title = "No configured providers · Check /auth"
+        self.title.set_text(title)
+        self._options(choices, subdued=subdued)
+        self.hint.set_text("Type to filter by name or key status · ↑↓ Choose · Enter selects · Esc cancels")
 
     def saved_routes(self):
         self._menu("Loading saved routes…", [], back=self.providers)
@@ -310,17 +324,25 @@ class RoutePicker:
         models = route_candidates(self.session, provider, draft_client=self.draft_client)
         listed = discovered_models(self.session, provider, self.draft_client)
         status = catalog_status(self.session, provider, self.draft_client)
-        self.model_page = None
-        self.model_search.set_value(query)
+        self._show_filter("Filter models", query)
         self.model_page = (provider, models, listed, status)
         self._render_model_matches(query, notice)
-        self.search.set_visibility(Visibility.HIDDEN)
-        self.model_search.set_visibility(Visibility.VISIBLE)
-        self.root.set_tracks([Length.cells(1), Length.fill(), Length.cells(1), Length.cells(0), Length.cells(1)])
-        self._focus(self.model_search)
 
-    def _model_search_changed(self, _old, query):
-        if self.model_page is not None and self.pending is None:
+    def _show_filter(self, placeholder, query):
+        self.provider_page = self.model_page = None
+        self.route_search.set_placeholder(placeholder)
+        self.route_search.set_value(query)
+        self.search.set_visibility(Visibility.HIDDEN)
+        self.route_search.set_visibility(Visibility.VISIBLE)
+        self.root.set_tracks([Length.cells(1), Length.fill(), Length.cells(1), Length.cells(0), Length.cells(1)])
+        self._focus(self.route_search)
+
+    def _search_changed(self, _old, query):
+        if self.pending is not None:
+            return
+        if self.provider_page is not None:
+            self._render_provider_matches(query)
+        elif self.model_page is not None:
             self._render_model_matches(query)
 
     def _render_model_matches(self, query, notice=""):
@@ -332,7 +354,7 @@ class RoutePicker:
         choices = [(f"{model} · {source}" if model in listed else model,
                     partial(self.select_model, provider, model)) for model in matches]
         count = len(choices)
-        self.model_matches = count
+        self.matches = count
         suffix = f" · {count} {'match' if count == 1 else 'matches'} for {query}" if query and not special else ""
         choices.append(("Refresh from provider", partial(self.refresh, provider, query)))
         title = f"Choose a model on {provider}{suffix}"
@@ -344,8 +366,15 @@ class RoutePicker:
         self._options(choices, back=self.providers)
         self.hint.set_text(notice or "Type to filter · ↑↓ Choose · Enter selects · :refresh lists · =MODEL enters an ID")
 
-    def _submit_model_search(self, query):
-        if self.model_page is None or self.pending is not None:
+    def _submit_search(self, query):
+        if self.pending is not None:
+            return False
+        if self.provider_page is not None:
+            if self.matches or not query.strip():
+                return self.list.activate_cursor()
+            self.hint.set_text("No matching providers · Edit or clear the filter")
+            return False
+        if self.model_page is None:
             return False
         provider = self.model_page[0]
         query = query.strip()
@@ -353,7 +382,7 @@ class RoutePicker:
             self._activate(partial(self.select_model, provider, query[1:].strip()))
         elif query == ":refresh":
             self._activate(partial(self.refresh, provider, ""))
-        elif self.model_matches:
+        elif self.matches:
             return self.list.activate_cursor()
         else:
             self.hint.set_text("No matching models · Edit the filter, use :refresh or enter =MODEL")
@@ -384,7 +413,7 @@ class RoutePicker:
         self._menu(
             f"{provider}:{model} · Choose effort",
             [(effort, partial(self.apply, provider, model, effort)) for effort in choices],
-            back=partial(self.models, provider, self.model_search.value),
+            back=partial(self.models, provider, self.route_search.value),
         )
         current = current_route(self.session)
         if (provider, model) == (current.provider, current.model) and current.effort in choices:
