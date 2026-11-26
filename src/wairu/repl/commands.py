@@ -1970,7 +1970,7 @@ class REPLCommandHandler:
             "/swarm lineage WORKER [--capture FILE ...] | tree BATCH [--before SEQUENCE]\n"
             "/swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] "
             "[--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] "
-            "[--route INSTANCE/MODEL|pool:NAME] [--role ROLE] | off\n"
+            "[--route INSTANCE/MODEL|pool:NAME] [--role ROLE] [--code-index COLLECTION] | off\n"
             "/swarm presets [NAME] | roles [ID]\n"
             '/swarm launch [--task "PROMPT"] [--continue-worker WORKER "INSTRUCTION"] [--draft]\n'
             "/swarm stop MEMBER [MEMBER …] | stop all | steer MEMBER TEXT | broadcast TEXT | address WORKER\n"
@@ -2178,7 +2178,7 @@ class REPLCommandHandler:
                 budget_id, allow_fork, allow_peers, accept_retries = None, False, False, False
                 accept_wakes = guarded_streams = False
                 peer_group = board = None
-                preset_selector = None
+                preset_selector = code_index = None
                 nested_reviewers = nested_depth = None
                 routes, roles, worktrees = [], [], []
                 try:
@@ -2202,6 +2202,8 @@ class REPLCommandHandler:
                             guarded_streams = True
                         elif option == "--preset" and preset_selector is None and tokens and not tokens[0].startswith("-"):
                             preset_selector = tokens.pop(0)
+                        elif option == "--code-index" and code_index is None and tokens and not tokens[0].startswith("-"):
+                            code_index = tokens.pop(0)
                         elif option == "--nested-reviewers" and nested_reviewers is None and tokens:
                             nested_reviewers = int(tokens.pop(0))
                         elif option == "--nested-depth" and nested_depth is None and tokens:
@@ -2213,7 +2215,7 @@ class REPLCommandHandler:
                         elif option == "--worktree" and tokens and not tokens[0].startswith("-"):
                             worktrees.append(tokens.pop(0))
                         else:
-                            raise ValueError("Usage: /swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT]")
+                            raise ValueError("Usage: /swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT] [--code-index COLLECTION]")
                     preset = None
                     if preset_selector is not None:
                         from wairu.sessions.swarm_presets import resolve_swarm_preset
@@ -2245,6 +2247,7 @@ class REPLCommandHandler:
                         **({"nested_reviewers": nested_reviewers} if nested_reviewers is not None else {}),
                         **({"nested_depth": nested_depth} if nested_depth is not None else {}),
                         **({"worker_preset": preset} if preset else {}),
+                        **({"code_index": code_index} if code_index is not None else {}),
                     )
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     console.print(str(exc), markup=False)
@@ -2276,6 +2279,8 @@ class REPLCommandHandler:
                 console.print("Idle AVUI can activate queued wakes for this parent.")
             if swarm.enabled and (preset := getattr(swarm, "worker_preset", None)):
                 console.print(f"Worker preset {preset['name']} (default {preset['default']}).", markup=False)
+            if swarm.enabled and isinstance(collection := getattr(swarm, "code_index", None), str):
+                console.print(f"New review batches pin code index {collection}.", markup=False)
             console.print(f"Local swarm {'on' if swarm.enabled else 'off'}.")
         return True
 

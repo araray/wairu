@@ -63,6 +63,7 @@ from wairu.sessions.session_plans import (
     valid_pin,
 )
 from wairu.sessions.session_tasks import TASK_TURN_VERSION, valid_task_policy
+from wairu.sessions.swarm_index import INDEX_READER
 from wairu.sessions.swarm_job_notices import notice_tip, valid_notice_selection
 from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
@@ -78,7 +79,7 @@ from wairu.sessions.tool_routes import ToolRoute
 from wairu.sessions.turn_usage import valid_model_usage
 
 CODING_RECEIPT_VERSION = 2
-WORKER_SEARCH_TOOLS = frozenset({"glob", "grep"})
+WORKER_SEARCH_TOOLS = frozenset({"glob", "grep", INDEX_READER})
 WORKER_REPEATABLE_READS = WORKER_SEARCH_TOOLS | {"read_file_lines"}
 EDITOR_HANDOFF_VERSION = 1
 EDITOR_HANDOFF_DIFF_LIMIT = 120 * 1024

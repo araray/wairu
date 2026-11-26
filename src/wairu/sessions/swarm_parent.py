@@ -6,6 +6,7 @@ import json
 from uuid import uuid4
 
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_index import reviewed_index, validate_index_collection
 from wairu.sessions.swarm_nested import (
     NESTED_COMPACTION_VERSION,
     NESTED_PEER_VERSION,
@@ -30,7 +31,7 @@ def validate_swarm_scope(scope, session):
     selectors = {"peer_group", "budget_id"}
     optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "nested_compaction",
                 "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
-                "worker_preset", "worker_preset_routes", "worker_default"}
+                "worker_preset", "worker_preset_routes", "worker_default", "code_index"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
     if "worker_compaction" in scope:
@@ -47,6 +48,10 @@ def validate_swarm_scope(scope, session):
             raise ValueError("Invalid recorded worktree grants")
     if any(type(scope[key]) is not bool for key in flags):
         raise ValueError("Invalid recorded swarm switches")
+    if "code_index" in scope:
+        validate_index_collection(scope["code_index"])
+        if "worktree_grants" in scope or "nested_reviewers" in scope:
+            raise ValueError("Recorded swarm code search requires independent read-only reviewers")
     if "task_board" in scope:
         from wairu.sessions.swarm_tasks import validate_binding
 
@@ -212,6 +217,9 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
         raise ValueError("Swarm batch is outside the recorded parent call")
     if opened is not None:
         scope = parent_scope["swarm_scope"]
+        index = reviewed_index(opened)
+        if (index and index["collection"]) != scope.get("code_index"):
+            raise ValueError("Worker code index differs from the recorded parent grant")
         if (opened.get("worker_compaction") or {}).get("policy") != scope.get("worker_compaction"):
             raise ValueError("Worker compaction differs from the recorded parent grant")
         if any(opened.get(field) != scope.get(field) for field in ("nested_reviewers", "nested_depth")):

@@ -844,8 +844,9 @@ class WorkspaceCodeIndex:
         retrieval_config: dict | None,
         api_factory: Callable[[], Awaitable[Any]] | None = None,
         generation: str | None = None,
+        journal: SessionJournal | None = None,
     ) -> dict:
-        journal = default_journal()
+        journal = journal if journal is not None else default_journal()
         report = _search_report(query, collection, strategy)
         if generation is not None:
             if not isinstance(generation, str) or not _GENERATION.fullmatch(generation):

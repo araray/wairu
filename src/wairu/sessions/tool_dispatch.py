@@ -4010,8 +4010,10 @@ class ToolDispatcher:
 
     def _local_read_eligible(self, definition, source, receipts=None):
         from wairu.sessions.session_plans import trusted_plan_read
+        from wairu.sessions.swarm_index import is_review_index_reader
 
-        if isinstance(receipts, RecordedWorkerTurn):
+        worker = isinstance(receipts, RecordedWorkerTurn)
+        if worker:
             from wairu.subagents import ScopedToolSource
 
             if (
@@ -4025,7 +4027,7 @@ class ToolDispatcher:
             definition is not None and definition.idempotent is True
             and definition.risk_level == "low" and getattr(definition, "exclusive", False) is not True
             and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
-            and trusted_plan_read(definition)
+            and (trusted_plan_read(definition) or (worker and is_review_index_reader(definition)))
         )
 
     def _job_wait_eligible(self, definition, source, receipts):

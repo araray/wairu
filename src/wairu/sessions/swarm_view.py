@@ -438,6 +438,8 @@ def _node(identity, label, state, detail, *, parent=None, result=None, worktree=
 
 def _batch_detail(batch, roster, requests):
     lines = [f"Batch {batch}", f"{roster['state']} · journal event {roster['through_seq']}"]
+    if index := roster.get("code_index_grant"):
+        lines.append(f"Code index {index['collection']} · generation {index['generation']} · {index['source_root']}")
     if ancestry := roster.get("wake_ancestry"):
         lines.append(f"Wake of nested reviewer {ancestry['original_batch']}/{ancestry['original_member']} · depth {ancestry['depth']}")
         lines.append(f"Approved review root {ancestry['root_batch']}")

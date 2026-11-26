@@ -1082,6 +1082,18 @@ Use `/swarm on` for a grant that stays active across turns. A one-turn task
 reuses an existing grant, including its roles and routes. Use `/swarm task TEXT`
 when the task starts with a swarm subcommand such as `status`.
 
+Use `wairu index build --keyword-only --collection review --foreground` to publish a local code index,
+then `/swarm on --code-index review` before asking independent read-only
+workers to review code. Each approved batch pins one generation. Workers use
+`search_review_index` to find current excerpts from it, then pass the returned
+`next_read` arguments to `read_file_lines` to verify the exact file revision.
+The indexed directory must fit within their numbered file grants. This lookup
+uses local keywords and works in buffered and guarded recorded workers.
+
+`/swarm status BATCH` shows the admitted code index. A rebuild can publish a
+new generation while workers run. Pruning skips generations held by running
+batches, and retry uses the original generation as long as it is retained.
+
 In an ACP editor, send `/swarm task TEXT` or `/swarm TEXT` and review the batch
 through the editor's permission prompt. The grant lasts one recorded turn.
 The editor receives a tool row for each worker after admission and updates it

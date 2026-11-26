@@ -1,0 +1,97 @@
+"""Give a read-only review batch one revision-checked keyword index."""
+
+from __future__ import annotations
+
+import re
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from wairu.plugins.base import ToolDefinition
+from wairu.plugins.code_index import WorkspaceCodeIndex, _keyword_path
+from wairu.sessions.session_plans import trusted_plan_read
+from wairu.workspace_instructions import instruction_scope
+
+INDEX_READER = "search_review_index"
+
+
+def validate_index_collection(collection):
+    if not isinstance(collection, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}", collection):
+        raise ValueError("Choose a valid swarm code index collection")
+
+
+def reviewed_index(opened):
+    grant = opened.get("code_index_grant")
+    if grant is None and "code_index_grant" not in opened:
+        return None
+    if (not isinstance(grant, dict) or set(grant) != {"collection", "generation", "source_root"}
+            or not isinstance(grant["generation"], str) or not re.fullmatch(r"[a-f0-9]{32}", grant["generation"])
+            or not isinstance(grant["source_root"], str) or not grant["source_root"]
+            or Path(grant["source_root"]).is_absolute() or ".." in Path(grant["source_root"]).parts
+            or not (opened.get("worker_checkpoint") or opened.get("worker_transport"))
+            or any(name in opened for name in ("worktree_binding", "nested_binding", "wake_ancestry"))):
+        raise ValueError("Invalid recorded swarm code index grant")
+    validate_index_collection(grant["collection"])
+    return grant
+
+
+@asynccontextmanager
+async def bind_review_index(journal, workspace, scoped, *, collection, saved=None):
+    definition = next((td for td, source in scoped if source is None and td.name == "read_file_lines"
+                       and trusted_plan_read(td)), None)
+    if definition is None:
+        raise ValueError("Swarm code search requires the native numbered file reader")
+    cwd = Path(workspace)
+    root, _ = instruction_scope(cwd)
+    index = WorkspaceCodeIndex(root, cwd, definition.handler.__self__.allowed_dirs)
+    pin = index._pin_active(journal, collection) if saved is None else index._pin_retained(
+        journal, collection, saved["generation"],
+    )
+    async with pin as generation:
+        if generation is None or not generation.keyword_index or not _keyword_path(journal, generation.generation).is_file():
+            raise ValueError("The swarm requires a retained keyword index in this checkout and collection")
+        source = root / generation.source_root
+        if not index._allowed(source) or source.resolve(strict=True) != source or not source.is_dir():
+            raise ValueError("The indexed directory must be within the worker's numbered file grants")
+        grant = {"collection": collection, "generation": generation.generation, "source_root": generation.source_root}
+        if saved is not None and grant != saved:
+            raise ValueError("The admitted swarm code index changed")
+        yield ReviewIndexReader(journal, index, grant)
+
+
+class ReviewIndexReader:
+    def __init__(self, journal, index, grant):
+        self.journal = journal
+        self.index = index
+        self.grant = grant
+
+    def definition(self):
+        return ToolDefinition(
+            name=INDEX_READER,
+            description=(
+                f"Search the pinned keyword index {self.grant['collection']} at generation {self.grant['generation']}. "
+                "Returns current source spans with revision-bound next_read arguments for read_file_lines."
+            ),
+            parameters={
+                "type": "object", "additionalProperties": False, "required": ["query"],
+                "properties": {
+                    "query": {"type": "string", "minLength": 1, "maxLength": 512},
+                    "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 10},
+                },
+            },
+            handler=self.search, risk_level="low", idempotent=True, requires_approval=False, execution_target="local",
+        )
+
+    async def search(self, query: str, top_k: int = 10) -> dict:
+        if not isinstance(query, str) or not query.strip() or len(query) > 512:
+            return {"status": "error", "error": "Use a nonempty query of up to 512 characters"}
+        if type(top_k) is not int or not 1 <= top_k <= 20:
+            return {"status": "error", "error": "Choose 1 to 20 results"}
+        return await self.index.search(
+            None, query, self.grant["collection"], top_k=top_k, strategy="sparse", retrieval_config=None,
+            generation=self.grant["generation"], journal=self.journal,
+        )
+
+
+def is_review_index_reader(definition):
+    return (definition.name == INDEX_READER and type(getattr(definition.handler, "__self__", None)) is ReviewIndexReader
+            and getattr(definition.handler, "__func__", None) is ReviewIndexReader.search)

@@ -1000,6 +1000,121 @@ def pinned_routes(routes):
 
 
 @pytest.mark.parametrize(("routes", "guarded"), [("budgeted", True), ("unbudgeted", False)], indirect=["routes"])
+async def test_review_workers_hold_and_recover_their_original_code_index(pinned_routes, guarded):
+    import sqlite3
+
+    from wairu.plugins.code_index import WorkspaceCodeIndex
+    from wairu.repl.commands import REPLCommandHandler
+    from wairu.sessions.code_index_job import prepare_index_request, run_index_build
+    from wairu.sessions.swarm_index import INDEX_READER
+    from wairu.sessions.swarm_submissions import OperatorSubmission, operator_parent
+
+    config, calls = pinned_routes
+    workspace = config.parent
+    source = workspace / "main.py"
+    source.write_text("def journal_checkpoint(): return 'original'\n")
+    index = WorkspaceCodeIndex(workspace, workspace, ())
+    request = prepare_index_request(config, collection="review", keyword_only=True)
+    initial = await run_index_build(request)
+    assert initial["status"] == "success", initial
+    generation = initial["generation"]
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls.stream_workers = guarded
+    calls.http_failure = lambda wire: (401, "auth") if wire["model"] == "deepseek-fixture" else None
+
+    async def park_sibling(wire, reply):
+        assert wire["model"] == "kimi-fixture"
+        entered.set()
+        await release.wait()
+        return reply
+
+    calls.scripted_reply = park_sibling
+    budget = create("0.001") if guarded else None
+    journal = default_journal()
+    parent = operator_parent(str(workspace))
+    args = dict(description="Inspect", prompt_template="Review {{item}}", items=["one", "two"], member_models=[DEEP, KIMI])
+    submission = OperatorSubmission.bind(str(workspace), None, args, budget)
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, journal, budget, parent, "deepseek", 2)
+        swarm.dispatcher.coding_loop = True
+        commands = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite"))
+        spending = f" --budget {budget} --guarded-stream" if guarded else ""
+        assert await commands.handle(f"/swarm on --code-index review --route {DEEP} --route {KIMI}{spending}")
+        assert swarm.recorded_scope()["code_index"] == "review"
+        assert INDEX_READER in swarm.get_tool_definitions()[0].description
+        async with asyncio.TaskGroup() as group:
+            work = group.create_task(swarm.run(**args, _operator_submission=submission))
+            try:
+                await asyncio.wait_for(entered.wait(), 8)
+                (workspace / "new.py").write_text("def journal_checkpoint(): return 'replacement'\n")
+                latest = await run_index_build(request)
+                assert latest["status"] == "success" and latest["generation"] != generation
+                blocked = await index.prune(None, "review", keep=1)
+                assert blocked["generations"] == [{"generation": generation, "vector_index": False, "status": "in_use"}]
+            finally:
+                release.set()
+        assert [member["ok"] for member in work.result()["members"]] == [False, True]
+    finally:
+        await client.close()
+
+    report = read_swarm(journal, str(workspace), submission.batch)
+    assert report["code_index_grant"] == {"collection": "review", "generation": generation, "source_root": "."}
+    opened = journal.events(str(workspace), "swarm", submission.batch, limit=1)[0]["body"]
+    old_protocol = {key: opened[key] for key in ("worker_transport", "steering", "guarded_inputs") if key in opened}
+    if checkpoint := opened.get("worker_checkpoint"):
+        old_protocol["worker_checkpoint"] = checkpoint["version"]
+    with pytest.raises(sqlite3.IntegrityError, match="original code index grant"):
+        journal.append(workspace=str(workspace), parent=parent, category="swarm", stream=submission.batch,
+                       command="unsupported-resume", kind="batch.resumed", expected_tail=report["through_seq"],
+                       body={"ordinals": [1], "generation": 2, **old_protocol})
+    calls.http_failure = None
+    observed = []
+
+    async def recover(wire, default):
+        assert wire["model"] == "deepseek-fixture"
+        feedback = [message for message in wire["messages"] if message["role"] == "tool"]
+        if len(feedback) == 2:
+            assert json.loads(feedback[-1]["content"])["lines"] == ["1|def journal_checkpoint(): return 'original'"]
+            return default
+        if feedback:
+            report = json.loads(feedback[0]["content"])
+            assert report["generation"] == generation
+            [hit] = report["results"]
+            assert hit["file_path"] == "main.py"
+            observed.append(hit)
+            name, arguments = "read_file_lines", hit["next_read"]
+        else:
+            tools = {tool["function"]["name"]: tool["function"] for tool in wire["tools"]}
+            assert generation in tools[INDEX_READER]["description"]
+            assert set(tools[INDEX_READER]["parameters"]["properties"]) == {"query", "top_k"}
+            name, arguments = INDEX_READER, {"query": "journal checkpoint"}
+        return {"role": "assistant", "content": None, "tool_calls": [{
+            "id": name, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)},
+        }]}
+
+    calls.scripted_reply = recover
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, journal, budget, parent, "deepseek", 2)
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, budget_id=budget, guarded_streams=guarded, routes=[DEEP, KIMI])
+        result = await swarm.resume(submission.batch, members=[1], generation=1, retry_unknown=True)
+        assert result["ok"] and len(observed) == 1, result
+        restricted = workspace / "subdir"
+        restricted.mkdir()
+        swarm.plugin._review_reader_roots = {"read_file_lines": [str(restricted)]}
+        swarm.set_enabled(True, code_index="review", budget_id=budget, guarded_streams=guarded, routes=[DEEP, KIMI])
+        starts = len(calls)
+        denied = await swarm.run(**args, _operator_submission=OperatorSubmission.bind(str(workspace), None, args, budget))
+        assert not denied["ok"] and "numbered file grants" in denied["error"]
+        assert len(calls) == starts
+        assert (await index.prune(None, "review", keep=1))["generations"][0]["status"] == "pruned"
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(("routes", "guarded"), [("budgeted", True), ("unbudgeted", False)], indirect=["routes"])
 async def test_swarm_usage_shows_rejected_route_and_successful_sibling(pinned_routes, guarded):
     from wairu.sessions.swarm_submissions import OperatorSubmission, operator_parent
     from wairu.sessions.swarm_usage import read_swarm_usage, valid_swarm_provider_requests

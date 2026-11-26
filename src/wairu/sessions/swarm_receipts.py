@@ -14,6 +14,7 @@ from wairu.sessions.journal import JournalWriter, SessionJournal, contract_diges
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
+from wairu.sessions.swarm_index import reviewed_index
 from wairu.sessions.swarm_nested import (
     nested_binding,
     nested_parent_start,
@@ -74,6 +75,7 @@ class SwarmReceipts(JournalWriter):
         claim = None
         worktrees = []
         if kind == "batch.opened":
+            reviewed_index(body)
             packets = manifest_roles(body)
             worktrees = member_worktrees(body)
             routes = manifest_routes(body)
@@ -162,6 +164,12 @@ class SwarmReceipts(JournalWriter):
                       AND kind='batch.opened' AND json_extract(body,'$.worker_checkpoint.version') IS NOT NULL
                       AND json_extract(body,'$.worker_checkpoint.version') IS NOT json_extract(NEW.body,'$.worker_checkpoint'))
                     BEGIN SELECT RAISE(ABORT,'This batch requires the recorded buffered worker checkpoint'); END""")
+            if kind == "batch.opened" and "code_index_grant" in body:
+                db.execute("""CREATE TRIGGER IF NOT EXISTS require_swarm_code_index BEFORE INSERT ON events
+                    WHEN NEW.kind='batch.resumed' AND EXISTS(SELECT 1 FROM events WHERE stream=NEW.stream
+                      AND kind='batch.opened' AND json_extract(body,'$.code_index_grant') IS NOT NULL
+                      AND json_extract(body,'$.code_index_grant') IS NOT json_extract(NEW.body,'$.code_index_grant'))
+                    BEGIN SELECT RAISE(ABORT,'This batch requires the original code index grant'); END""")
             if kind == "batch.opened" and "worker_compaction_binding" in body:
                 db.execute("""CREATE TRIGGER IF NOT EXISTS require_worker_compaction_binding BEFORE INSERT ON events
                     WHEN NEW.kind='batch.resumed' AND EXISTS(SELECT 1 FROM events WHERE stream=NEW.stream
@@ -479,6 +487,7 @@ def read_swarm(
         raise ValueError("Missing swarm admission record")
     opened = events[0]["body"]
     transport = opened.get("worker_transport")
+    index = reviewed_index(opened)
     operator = operator_admission(opened, workspace)
     checkpoint = _buffered_checkpoint(opened)
     compaction = _worker_compaction(opened)
@@ -550,6 +559,7 @@ def read_swarm(
                 or body.get("pool_binding") != pool_binding
                 or body.get("worktree_binding") != opened.get("worktree_binding")
                 or body.get("worker_checkpoint") != (checkpoint or {}).get("version")
+                or body.get("code_index_grant") != index
                 or body.get("worker_compaction_binding") != opened.get("worker_compaction_binding")
                 or body.get("nested_binding") != nesting
                 or body.get("task_board") != board
@@ -669,6 +679,7 @@ def read_swarm(
     effect = opened.get("parent_effect") or {}
     workflow = effect.get("workflow")
     return {
+        **({"code_index_grant": index} if index else {}),
         **({"submission": "tower" if operator.get("tower") else "operator"} if operator else {}),
         **({"worker_preset": opened["worker_preset"]} if profiles else {}),
         **({"workflow": {"run": workflow, "step": opened["parent_effect"]["step"]}} if workflow else {}),

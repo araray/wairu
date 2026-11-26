@@ -11,6 +11,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Awaitable
+from contextlib import AsyncExitStack
 from copy import deepcopy
 from dataclasses import asdict, replace
 from functools import partial
@@ -31,6 +32,7 @@ from wairu.sessions.swarm_continuations import (
 )
 from wairu.sessions.swarm_control import member_stops, request_member_stop, request_members_stop
 from wairu.sessions.swarm_history import ParentHistory
+from wairu.sessions.swarm_index import bind_review_index, reviewed_index, validate_index_collection
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
 from wairu.sessions.swarm_parent import recorded_swarm_result, require_parent_effect, validate_swarm_scope
 from wairu.sessions.swarm_nested import (
@@ -193,6 +195,7 @@ class LocalSwarm:
         self.worker_preset: dict | None = None
         self._preset_routes: dict[str, WorkerRoute] = {}
         self.worktree_grants: tuple[str, ...] = ()
+        self.code_index: str | None = None
         self.dispatcher = dispatcher
         self.plugin = plugin
         self.journal = journal or default_journal()
@@ -274,10 +277,15 @@ class LocalSwarm:
         worker_preset: dict | None = None,
         worker_preset_routes: list[dict] | None = None,
         worker_default: str | dict | None = None,
+        code_index: str | None = None,
     ) -> None:
         from wairu.sessions.swarm_compaction import worker_compaction_policy
 
         compaction = worker_compaction_policy(self._worker_compaction_config) if enabled else None
+        if enabled and code_index is not None:
+            validate_index_collection(code_index)
+            if not self.dispatcher.coding_loop or worktree_grants or nested_reviewers:
+                raise ValueError("Swarm code search requires independent read-only reviewers in the Lite coding loop")
         profiles = worker_profiles(worker_preset) if worker_preset is not None else {}
         if profiles:
             preset_routes, preset_roles = preset_grants(profiles)
@@ -376,6 +384,7 @@ class LocalSwarm:
         self.budget_id = budget_id if enabled else None
         self.guarded_streams = enabled and guarded_streams
         self.worktree_grants = tuple(dict.fromkeys(worktree_grants or [])) if enabled else ()
+        self.code_index = code_index if enabled else None
         self._enabled_for = self.dispatcher.session_id if enabled else None
         self.allow_fork = enabled and allow_fork
         self._history = None
@@ -651,6 +660,7 @@ class LocalSwarm:
             "allow_fork": self.allow_fork, "allow_peers": self.allow_peers, "peer_group": self.peer_group,
             "budget_id": self.budget_id, "routes": list(self.route_grants), "roles": list(self.role_grants),
             "guarded_streams": self.guarded_streams, "history": history,
+            **({"code_index": self.code_index} if self.code_index else {}),
             **({"worker_preset": deepcopy(self.worker_preset),
                 "worker_preset_routes": [route.record() for route in self._preset_routes.values()]} if self.worker_preset else {}),
             **({"worker_default": self.worker_default.record()} if self.worker_default else {}),
@@ -682,7 +692,14 @@ class LocalSwarm:
             raise ValueError("The recorded swarm grant changed")
 
     def get_tool_definitions(self) -> list[ToolDefinition]:
-        return [self._tool] if self.enabled else []
+        if not self.enabled:
+            return []
+        if self.code_index:
+            return [replace(self._tool, description=(
+                f"{self._tool.description} Independent reviewers can use search_review_index to search "
+                f"the batch's pinned keyword generation from collection {self.code_index}."
+            ))]
+        return [self._tool]
 
     async def execute(self, tool_name: str, arguments: dict[str, Any]) -> Any:
         if tool_name != self._tool.name:
@@ -1119,7 +1136,8 @@ class LocalSwarm:
                 _operator_submission.batch if _operator_submission else _parent_effect["batch"] if _parent_effect else None,
                 goal_at=_goal_at,
             )
-            with receipt.claim():
+            async with AsyncExitStack() as batch_scope:
+                batch_scope.enter_context(receipt.claim())
                 if _operator_submission and await asyncio.to_thread(
                     operator_manifest, self.journal, receipt.workspace, receipt.id, submission=_operator_submission,
                 ):
@@ -1129,12 +1147,22 @@ class LocalSwarm:
                         and policy["readers"] != _operator_submission.readers):
                     raise ValueError("The approved background reader scope changed")
                 worker_store = None
-                if (_parent_effect or assignments or _operator_submission) and not (
+                if (_parent_effect or assignments or _operator_submission or self.code_index) and not (
                     budget_id or self.allow_peers or self.peer_group or _wake_request
                 ):
                     worker_store = self.plugin.buffered_worker_store()
                 if _operator_submission and not (guarded or worker_store):
                     raise ValueError("Operator swarms require a persistent llmcore session store for recovery")
+                index_reader = None
+                if self.code_index:
+                    if not (guarded or worker_store) or assignments or workflow_review or goal_round or nested_parent or _wake_request:
+                        raise ValueError("Swarm code search requires recoverable independent read-only workers")
+                    if self.dispatcher.tool_allowlist is not None and "search_code" not in self.dispatcher.tool_allowlist:
+                        raise ValueError("The active persona does not grant code search")
+                    index_reader = await batch_scope.enter_async_context(bind_review_index(
+                        self.journal, receipt.workspace, scoped, collection=self.code_index,
+                    ))
+                    scoped = [*scoped, (index_reader.definition(), None)]
                 checkout_mounts, worktree_scope, worktree_manifest = {}, None, {}
                 if any(selected_roles) or requests or worker_store or nested_limit or nested_parent:
                     scoped = freeze_readers(scoped)
@@ -1309,6 +1337,7 @@ class LocalSwarm:
                     {
                         "version": SWARM_POOL_VERSION if pooled else 4 if role_manifest else 3 if sources else 2 if routes else 1,
                         **role_manifest,
+                        **({"code_index_grant": index_reader.grant} if index_reader else {}),
                         **worktree_manifest,
                         **nested,
                         **(
@@ -1460,7 +1489,8 @@ class LocalSwarm:
             manifest = first[0]["body"]
             if manifest["session_id"] != receipt.parent:
                 raise ValueError("Attach to the original parent session before resuming the batch")
-            with receipt.claim():
+            async with AsyncExitStack() as batch_scope:
+                batch_scope.enter_context(receipt.claim())
                 roster = await asyncio.to_thread(
                     read_swarm, self.journal, receipt.workspace, receipt.id
                 )
@@ -1483,6 +1513,13 @@ class LocalSwarm:
                 if reviewed_at is not None and reviewed_at != roster["through_seq"]:
                     raise ValueError("The reviewed roster has changed")
                 scoped, policy = await asyncio.to_thread(self.plugin.review_scope)
+                if index_grant := reviewed_index(manifest):
+                    if self.dispatcher.tool_allowlist is not None and "search_code" not in self.dispatcher.tool_allowlist:
+                        raise ValueError("The active persona does not grant code search")
+                    index_reader = await batch_scope.enter_async_context(bind_review_index(
+                        self.journal, receipt.workspace, scoped, collection=index_grant["collection"], saved=index_grant,
+                    ))
+                    scoped = [*scoped, (index_reader.definition(), None)]
                 checkpoint = manifest.get("worker_checkpoint")
                 if checkpoint:
                     scoped = freeze_readers(scoped)
@@ -1692,6 +1729,7 @@ class LocalSwarm:
                             **({"member_control": 1} if controls else {}),
                             **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
                             **({"worker_checkpoint": checkpoint["version"], "restart": restart} if checkpoint else {}),
+                            **({"code_index_grant": index_grant} if index_grant else {}),
                             **({"worker_compaction_binding": manifest["worker_compaction_binding"]}
                                if "worker_compaction_binding" in manifest else {}),
                             **({"nested_binding": manifest["nested_binding"]} if "nested_binding" in manifest else {}),
