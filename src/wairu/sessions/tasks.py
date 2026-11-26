@@ -21,6 +21,7 @@ from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
 from wairu.sessions.swarm_addresses import submit_worker_message
 from wairu.sessions.swarm_continuations import WorkerAddress, member_ref
 from wairu.sessions.swarm_control import request_worker_stop
+from wairu.sessions.swarm_follow_up import can_follow_review
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import request_retry
 from wairu.sessions.swarm_submissions import operator_manifest, operator_parent
@@ -172,9 +173,7 @@ class ConversationTasks:
         view["retry_pending"] = any(request["state"] == "queued" for request in roster["retry_requests"])
         view["follow_targets"] = {
             member["id"]: WorkerAddress(member["agent_id"], member["id"], member.get("generation", 1))
-            for member in roster["members"] if background and member["state"] in {"completed", "failed"}
-            and (member.get("result") or {}).get("transcript") and not member.get("continued_as")
-            and not member.get("stop_requested_at") and all(m["state"] == "delivered" for m in member.get("messages", []))
+            for member in roster["members"] if background and can_follow_review(member)
         }
         view["council_targets"] = {
             row["id"]: (member["ordinal"], contract_digest(row), roster.get("budget_id"))

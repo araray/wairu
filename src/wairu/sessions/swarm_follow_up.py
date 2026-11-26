@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -14,6 +15,47 @@ from wairu.sessions.swarm_submissions import (
     operator_parent,
     validate_submission,
 )
+
+
+@dataclass(frozen=True)
+class SavedReviewer:
+    pin: dict
+    item: str
+    summary: str
+    route: str
+
+
+def can_follow_review(row):
+    return (row.get("state") in {"completed", "failed"}
+            and bool((row.get("result") or {}).get("transcript"))
+            and not row.get("continued_as") and not row.get("stop_requested_at")
+            and all(message["state"] == "delivered" for message in row.get("messages", ())))
+
+
+def recent_saved_reviewers(jobs):
+    """List settled background reviewer heads from this conversation's recent jobs."""
+    journal, workspace = jobs.session_journal, jobs.workspace
+    reviewers, seen = [], set()
+    for job in jobs.list():
+        if not (batch := job.get("swarm_batch")) or batch in seen:
+            continue
+        try:
+            opening = operator_manifest(journal, workspace, batch)
+            if not opening or (marker := opening["operator_submission"])["version"] == 2:
+                continue
+            if jobs.swarm_review(job["id"]) != {"batch": batch, "sha256": marker["sha256"]}:
+                continue
+            roster = read_swarm(journal, workspace, batch)
+        except (OSError, ValueError, sqlite3.Error):
+            continue
+        seen.add(batch)
+        for member in roster["members"]:
+            if can_follow_review(member):
+                result = member["result"]
+                pin = source_pin(member["agent_id"], member["id"], member.get("generation", 1), result["transcript"])
+                route = (member.get("requested_route") or {}).get("grant", "")
+                reviewers.append(SavedReviewer(pin, member["item"], result.get("summary", ""), route))
+    return reviewers
 
 
 @dataclass(frozen=True)
@@ -122,11 +164,9 @@ def _settled_reviewer(journal, workspace, agent, *, jobs=None):
         raise ValueError("Use a read-only operator review worker with swarm follow")
     roster = read_swarm(journal, workspace, batch)
     row = roster["members"][ordinal - 1]
-    history = (row.get("result") or {}).get("transcript")
-    if (row["agent_id"] != agent or row.get("continued_as") or row.get("stop_requested_at")
-            or row["state"] not in {"completed", "failed"} or not history):
+    if row["agent_id"] != agent or not can_follow_review(row):
         raise ValueError("Wait for the selected reviewer to settle with a saved conversation before following up")
-    return marker, roster.get("budget_id"), row, source_pin(agent, head, row.get("generation", 1), history)
+    return marker, roster.get("budget_id"), row, source_pin(agent, head, row.get("generation", 1), row["result"]["transcript"])
 
 
 def _bound_follow_up(reviewers):

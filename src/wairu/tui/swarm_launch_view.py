@@ -27,6 +27,9 @@ class SwarmLaunchView(Stack):
         self.worker_tasks = ()
         self.choice_worker = None
         self.choice_values = []
+        self.saved_reviewers = None
+        self.saved_rows = []
+        self.saved_index = None
         self.model_overrides = {}
         self.role_overrides = {}
         self.profile_overrides = {}
@@ -40,13 +43,10 @@ class SwarmLaunchView(Stack):
         self.status = Label(self._editor_hint())
         routes = launch.flags.model or [launch.default_route or "Choose with F2"]
         self.selection = Label(self._selection_text(routes))
-        budget = f"Workspace budget {launch.budget}" if launch.budget else "No workspace budget selected"
-        guidance = "Separate at least two distinct reviewer assignments with a blank line."
-        if launch.continued:
-            guidance = f"Continuing {len(launch.continued)} saved · separate fresh assignments with a blank line."
+        self.budget_label, self.guidance = Label(""), Label("")
+        self._update_sources()
         self.compose = Stack(
-            Label("Launch review swarm"), self.selection, Label(plain_output(budget)),
-            Label(guidance),
+            Label("Launch review swarm"), self.selection, self.budget_label, self.guidance,
             self.count, self.editor, self.status, id="review-composer",
         )
         self.compose.set_tracks([*([Length.cells(1)] * 5), Length.fill(), Length.cells(1)])
@@ -56,12 +56,30 @@ class SwarmLaunchView(Stack):
         self.options = Stack(self.roster_title, self.roster, self.roster_hint, id="review-worker-options")
         self.options.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
         self.options.set_visibility(Visibility.HIDDEN)
-        super().__init__(self.compose, self.options, id="swarm-launch")
-        self.set_tracks([Length.fill(), Length.cells(0)])
+        self.follow_editor = AgentComposer(
+            WidgetConfig("review-follow-up", focusable=True, tab_index=1),
+            AgentComposerConfig(persist_history=False),
+        )
+        self.follow_editor.set_submission_handler(self._submit_follow)
+        self.follow_source, self.follow_summary, self.follow_status = Label(""), Label(""), Label("")
+        self.follow_panel = Stack(
+            self.follow_source, self.follow_summary, self.follow_editor, self.follow_status, id="review-follow-editor",
+        )
+        self.follow_panel.set_tracks([Length.cells(1), Length.cells(1), Length.fill(), Length.cells(1)])
+        self.follow_panel.set_visibility(Visibility.HIDDEN)
+        super().__init__(self.compose, self.options, self.follow_panel, id="swarm-launch")
+        self.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
 
     def _editor_hint(self):
         workers = "F2 worker profiles · F5 reload preset" if self.launch.reviewed_preset else "F2 worker models & roles"
-        return f"Ctrl+J newline · Enter launches · {workers} · Esc cancels"
+        return f"Enter launches · F4 saved reviewers · {workers} · Ctrl+J newline · Esc cancels"
+
+    def _update_sources(self):
+        budget = self.launch.budget
+        self.budget_label.set_text(plain_output(f"Workspace budget {budget}" if budget else "No workspace budget selected"))
+        count = len(self.launch.continued)
+        self.guidance.set_text(f"Continuing {count} saved · separate fresh assignments with a blank line." if count else
+                               "Separate at least two distinct reviewer assignments with a blank line.")
 
     def _selection_text(self, routes=()):
         if preset := self.launch.reviewed_preset:
@@ -72,7 +90,7 @@ class SwarmLaunchView(Stack):
         return plain_output(selection)
 
     def _show_page(self, page, focus):
-        children = [self.compose, self.options]
+        children = [self.compose, self.options, self.follow_panel]
         if self.model_picker is not None:
             children.append(self.model_picker.root)
         for child in children:
@@ -141,12 +159,94 @@ class SwarmLaunchView(Stack):
             self.roster.move_cursor(selected)
 
     def _choose_worker(self, index):
-        if self.choice_worker is not None:
+        if self.saved_reviewers is not None:
+            self._open_follow_editor(index)
+        elif self.choice_worker is not None:
             self._apply_worker_choice(index)
         elif self.launch.reviewed_preset is not None:
             self._open_profiles(index)
         elif self._picker_cleanup is None or self._picker_cleanup.done():
             self._open_model_picker(index)
+
+    def _open_saved_reviewers(self):
+        self.status.set_text("Loading saved reviewers…")
+        self.task = asyncio.create_task(self._read_saved_reviewers())
+
+    async def _read_saved_reviewers(self):
+        try:
+            rows = await asyncio.to_thread(self.launch.saved_reviewers)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.status.set_text(plain_output(str(exc)))
+        else:
+            self.saved_reviewers = {row.pin["agent_id"]: row for row in rows}
+            self._show_saved_reviewers()
+        finally:
+            self.task = None
+
+    def _show_saved_reviewers(self, selected=0):
+        self.saved_index = None
+        continued = self.launch.continued
+        self.saved_rows = list(dict.fromkeys((*continued, *self.saved_reviewers)))
+        labels = []
+        for worker in self.saved_rows:
+            reviewer = self.saved_reviewers.get(worker)
+            if reviewer is None:
+                labels.append(f"Selected · {worker} · source unavailable in recent jobs")
+                continue
+            pin = reviewer.pin
+            position = pin["source_id"]
+            status = "Selected · " if worker in continued else ""
+            item = " ".join(reviewer.item.split())[:100]
+            labels.append(f"{status}{item} · {reviewer.route} · {position[:8]}/{position.split('/')[-1]} g{pin['generation']}")
+        title = "Saved reviewers" if labels else "No saved reviewers in recent conversation jobs"
+        index = min(selected, max(0, len(labels) - 1))
+        self._show_options(title, "Enter follow-up · Delete removes · Esc assignments", labels, index)
+        self._show_page(self.options, self.roster)
+
+    def _open_follow_editor(self, index):
+        worker = self.saved_rows[index]
+        reviewer = self.saved_reviewers.get(worker)
+        if reviewer is None:
+            self.roster_hint.set_text("Source unavailable in recent jobs · Delete removes this selection")
+            return
+        self.saved_index = index
+        self.follow_source.set_text(plain_output(f"Follow up · {' '.join(reviewer.item.split())[:90]}"))
+        self.follow_summary.set_text(plain_output(" ".join(reviewer.summary.split())[:170]))
+        self.follow_editor.set_text(self.launch.continued.get(worker, ""))
+        self.follow_status.set_text("Enter adds to batch · Esc reviewers")
+        self._show_page(self.follow_panel, self.follow_editor)
+
+    def _submit_follow(self, draft, done):
+        if self.task is not None:
+            done(False, "Wait for the current draft action.")
+            return
+        if self.follow_editor.paste_region and self.follow_editor.paste_region.transport_truncated:
+            done(False, "The terminal truncated the follow-up. Use a smaller draft.")
+            return
+        worker = self.saved_rows[self.saved_index]
+        reviewer = self.saved_reviewers[worker]
+        self.task = asyncio.create_task(self._save_follow(reviewer, draft.strip(), done))
+
+    async def _save_follow(self, reviewer, instruction, done):
+        try:
+            await asyncio.to_thread(self.launch.select_reviewer, reviewer, instruction)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            message = plain_output(str(exc))
+            self.follow_status.set_text(message)
+            done(False, message)
+        else:
+            done(True, "")
+            self._update_sources()
+            self._show_saved_reviewers(self.saved_index)
+        finally:
+            self.task = None
+
+    def _remove_follow(self, index):
+        worker = self.saved_rows[index]
+        if worker in self.launch.continued:
+            self.launch.remove_reviewer(worker)
+            self._update_sources()
+            self._show_saved_reviewers(index)
 
     def _open_model_picker(self, index):
         from wairu.tui.route_picker import RoutePicker
@@ -241,16 +341,28 @@ class SwarmLaunchView(Stack):
         if key in ("Esc", "Escape"):
             if self.model_picker is not None:
                 action = partial(self.model_picker.close, None)
+            elif self.task is not None:
+                action = None
+            elif self.saved_index is not None:
+                action = partial(self._show_saved_reviewers, self.saved_index)
+            elif self.saved_reviewers is not None:
+                action = self._return_to_editor
             elif self.choice_worker is not None:
                 action = partial(self._show_workers, self.choice_worker)
             elif self.worker_tasks:
                 action = self._return_to_editor
-            elif self.task is not None:
-                action = None
             else:
                 action = partial(self.close, self)
+        elif self.saved_reviewers is not None:
+            if (key == "Delete" and self.task is None and self.saved_index is None
+                    and isinstance(index := self.roster.cursor_key, int)):
+                action = partial(self._remove_follow, index)
+            else:
+                return
         elif key == "F2" and not self.worker_tasks and self.task is None:
             action = self._open_workers
+        elif key == "F4" and not self.worker_tasks and self.task is None:
+            action = self._open_saved_reviewers
         elif key == "F5" and self.launch.reviewed_preset and not self.worker_tasks and self.task is None:
             action = self._reload_preset
         elif (self.worker_tasks and self.model_picker is None and self.choice_worker is None
@@ -261,6 +373,8 @@ class SwarmLaunchView(Stack):
                 action = partial(self._reset_worker, index)
             else:
                 return
+        elif key == "Enter" and self.launch.continued and self.task is None and not _assignments(self.editor.value):
+            action = partial(self._submit, "", lambda *_: None)
         else:
             return
         context.mark_handled()
@@ -298,6 +412,7 @@ class SwarmLaunchView(Stack):
 
     def _return_to_editor(self):
         self.worker_tasks = ()
+        self.saved_reviewers = self.saved_index = None
         self._changed(None)
         self.status.set_text(self._editor_hint())
         self._show_page(self.compose, self.editor)
@@ -312,7 +427,7 @@ class SwarmLaunchView(Stack):
             self._reject(done, "Wait for the current draft action.")
         elif self.editor.paste_region and self.editor.paste_region.transport_truncated:
             self._reject(done, "The terminal truncated the paste. Use a smaller draft or --manifest.")
-        elif not tasks:
+        elif not tasks and not self.launch.continued:
             self._reject(done, "Enter a fresh assignment.")
         elif len(tasks) < 2 and not self.launch.continued:
             self._reject(done, "Enter at least two assignments separated by a blank line.")

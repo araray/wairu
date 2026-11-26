@@ -89,34 +89,43 @@ def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
         profile = tmp_path / "wairu.toml"
         prefix = ["--config", str(profile)]
-        manifest = tmp_path / "original.json"
-        manifest.write_text(json.dumps({
-            "description": "Original review", "prompt_template": "{{item}}", "items": [old_prompt, sibling_prompt],
-            "model": f"deepseek:{replacement.MODEL}",
-        }))
-        code, expired, output, error = replacement.invoke(
-            entry, [*prefix, "swarm", "run", "--manifest", str(manifest)], env, tmp_path, 25,
-        )
-        assert code == 0 and not expired, error.decode(errors="replace")
-        source = json.loads(output)["members"][0]["agent_id"]
         workspace = str(tmp_path.resolve())
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         jobs = ProcessJobs(journal, workspace, "owner")
         request = uuid4().hex
-        continuation = shlex.join(["--continue-worker", source, follow_prompt])
         command = [str(entry), *prefix, "run", "--engine", "lite", "--session", "owner", "--record-turns",
                    "--tui-backend", "avui", "--provider", "deepseek", "--model", replacement.MODEL]
-        with Peer(command, env, tmp_path, 65, tmp_path / "mixed-review.log") as peer:
-            peer.terminal(b"Enter sends")
-            peer.send(f"/swarm launch --draft {continuation} --request-id {request}\r".encode())
-            peer.terminal(b"Continuing 1 saved")
-            peer.send(f"{new_prompt}\r".encode())
-            peer.terminal(b"Background swarm")
-            [job] = jobs.list()
+
+        def settled(job):
             deadline = time.monotonic() + 30
             while asyncio.run(wait_for_swarm(journal, jobs, job["id"], [1, 2], 10, mode="all"))["timed_out"]:
                 assert time.monotonic() < deadline, script.failures
-            roster = read_swarm(journal, workspace, job["swarm_batch"])
+            return read_swarm(journal, workspace, job["swarm_batch"])
+
+        with Peer(command, env, tmp_path, 90, tmp_path / "mixed-review.log") as peer:
+            peer.terminal(b"Enter sends")
+            first = shlex.join(["--task", old_prompt, "--task", sibling_prompt])
+            peer.send(f"/swarm launch {first}\r".encode())
+            peer.terminal(b"Background swarm")
+            [original] = jobs.list()
+            source = settled(original)["members"][0]["agent_id"]
+            continuation = shlex.join(["--continue-worker", source, follow_prompt])
+
+            peer.send(f"/swarm launch --request-id {request}\r".encode())
+            peer.terminal(b"F4 saved reviewers")
+            peer.send(b"\x1bOS")
+            peer.terminal(old_prompt.encode())
+            peer.terminal(b"Delete removes")
+            peer.send(b"\r")
+            peer.terminal(earlier.encode())
+            peer.send(f"{follow_prompt}\r".encode())
+            peer.terminal(b"Selected")
+            peer.send(b"\x1b")
+            peer.terminal(b"Continuing 1 saved")
+            peer.send(f"{new_prompt}\r".encode())
+            peer.terminal(b"Background swarm")
+            job = next(row for row in jobs.list() if row["id"] != original["id"])
+            roster = settled(job)
             continued, fresh = roster["members"]
             assert continued["agent_id"] == source and fresh["agent_id"] != source
             assert "Continued reviewer completed" in continued["result"]["summary"]
@@ -134,7 +143,7 @@ def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp
             assert code == 0 and not expired, error.decode(errors="replace")
             peer.send(f"{new_prompt}\r".encode())
             peer.terminal(b"A reviewer advanced")
-            assert [row["id"] for row in jobs.list()] == [job["id"]]
+            assert {row["id"] for row in jobs.list()} == {job["id"], original["id"]}
             peer.send(b"\x1b")
             peer.terminal(b"Enter sends")
             peer.send(b"/quit\r")

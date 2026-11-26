@@ -1275,9 +1275,13 @@ fresh tasks.
 ```
 
 In AVUI, `--draft` lets you add and configure fresh assignments before you
-queue the batch. If a saved reviewer advances while the draft is open, reopen
-the draft to use its latest settled result. A queued job also checks the saved
-positions again before dispatch.
+queue the batch. From any launch draft, press **F4** to pick a reviewer from
+the current conversation's recent background jobs. The follow-up editor shows
+the earlier finding. Enter adds the instruction and returns to the list.
+Delete removes a selected reviewer. Esc returns to the assignment editor,
+where Enter can launch the selected reviewers with or without fresh tasks.
+If a reviewer advances while selected, reopen the picker and select its latest
+settled result. The queued job checks the saved positions again before dispatch.
 
 The launch uses the budget from an active `/swarm on --budget ID` grant,
 falling back to the conversation's workspace budget. Use `--budget ID` to

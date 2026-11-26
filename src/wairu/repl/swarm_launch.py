@@ -19,7 +19,11 @@ from wairu.sessions.operator_swarm_jobs import (
     require_detached_credentials,
 )
 from wairu.sessions.process_jobs import ProcessJobs
-from wairu.sessions.swarm_follow_up import bind_operator_follow, follow_reader_grants
+from wairu.sessions.swarm_follow_up import (
+    bind_operator_follow,
+    follow_reader_grants,
+    recent_saved_reviewers,
+)
 from wairu.sessions.swarm_retry import parse_retry_options
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
@@ -177,7 +181,7 @@ class OperatorSwarmLaunch:
         self.owner = owner
         self.config_path = config_path
         self.default_route = default_route
-        self.budget = self.flags.budget or inherited_budget
+        self.budget = self._fresh_budget = self.flags.budget or inherited_budget
         self.session = session
         self.reviewed_preset = None
         self.continued = dict(self.flags.continue_worker)
@@ -193,7 +197,8 @@ class OperatorSwarmLaunch:
 
     @property
     def guided(self):
-        return self.flags.manifest is None and self.flags.task is None and (self.flags.draft or not self.continued)
+        return (self.flags.manifest is None and self.flags.task is None
+                and (self.flags.draft or not self.flags.continue_worker))
 
     def models_for(self, count):
         if self.flags.model and len(self.flags.model) > 1:
@@ -214,10 +219,29 @@ class OperatorSwarmLaunch:
         self.budget, submission = self._bind_follow_up(jobs, args)
         self.reviewed_sources = submission.source_pins
 
-    def _bind_follow_up(self, jobs, args):
+    def saved_reviewers(self):
+        return recent_saved_reviewers(ProcessJobs(default_journal(), self.workspace, self.owner))
+
+    def select_reviewer(self, reviewer, instruction):
+        worker = reviewer.pin["agent_id"]
+        continued = {**self.continued, worker: instruction}
+        pins = {pin["agent_id"]: pin for pin in self.reviewed_sources or ()}
+        pins[worker] = reviewer.pin
+        jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
+        args = _inline_submission(self.flags, self.default_route, (), continued)
+        budget, submission = self._bind_follow_up(jobs, args, expected_pins=list(pins.values()))
+        self.continued, self.reviewed_sources, self.budget = continued, submission.source_pins, budget
+
+    def remove_reviewer(self, worker):
+        self.continued.pop(worker)
+        self.reviewed_sources = [pin for pin in self.reviewed_sources if pin["agent_id"] != worker] or None
+        if not self.continued:
+            self.budget = self._fresh_budget
+
+    def _bind_follow_up(self, jobs, args, *, expected_pins=None):
         budget, submission = bind_operator_follow(
             jobs.session_journal, jobs.workspace, args, self.request, budget=self.flags.budget,
-            expected_pins=self.reviewed_sources,
+            expected_pins=self.reviewed_sources if expected_pins is None else expected_pins,
         )
         follow_reader_grants(jobs.session_journal, jobs.workspace, submission)
         return budget, submission
@@ -249,7 +273,7 @@ class OperatorSwarmLaunch:
 
         def preflight():
             preset = None
-            if self.reviewed_preset is not None:
+            if self.reviewed_preset is not None and "preset" in args:
                 preset = _configured_preset(self.config_path, self.workspace, args["preset"])
                 profiles = {worker["name"] for worker in preset["workers"]}
                 if any(name not in profiles for name in args.get("member_workers", ())):
