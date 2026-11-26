@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import logging
 import math
+from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
@@ -103,6 +105,40 @@ def format_reported_fees(total: float | None, reported: int, calls: int) -> str 
 
 
 @dataclass
+class TokenDetails:
+    """Optional provider counts and their independent sample coverage."""
+
+    tokens: Counter[str] = field(default_factory=Counter)
+    samples: Counter[str] = field(default_factory=Counter)
+    cache_read_input: int = 0
+
+    @classmethod
+    def observed(cls, usage: Mapping) -> TokenDetails:
+        result = cls()
+        for key, total in (
+            ("cached_tokens", "prompt_tokens"),
+            ("cache_write_tokens", None),
+            ("reasoning_tokens", "completion_tokens"),
+        ):
+            value = usage.get(key)
+            if type(value) is not int or value < 0:
+                continue
+            subtotal = usage.get(total) if total else None
+            if total and (type(subtotal) is not int or value > subtotal):
+                continue
+            result.tokens[key] = value
+            result.samples[key] = 1
+            if key == "cached_tokens":
+                result.cache_read_input = subtotal
+        return result
+
+    def merge(self, other: TokenDetails) -> None:
+        self.tokens.update(other.tokens)
+        self.samples.update(other.samples)
+        self.cache_read_input += other.cache_read_input
+
+
+@dataclass
 class RouteUsage:
     input_tokens: int = 0
     output_tokens: int = 0
@@ -113,6 +149,7 @@ class RouteUsage:
     cost_usd: float = 0.0
     reported_fees_usd: float = 0.0
     fee_calls: int = 0
+    token_details: TokenDetails = field(default_factory=TokenDetails)
 
     def merge(self, other: RouteUsage) -> None:
         self.input_tokens += other.input_tokens
@@ -124,6 +161,7 @@ class RouteUsage:
         self.cost_usd += other.cost_usd
         self.reported_fees_usd += other.reported_fees_usd
         self.fee_calls += other.fee_calls
+        self.token_details.merge(other.token_details)
 
 
 @dataclass
@@ -177,6 +215,8 @@ class UsageTally:
     fee_calls: int = 0
     turn_reported_fees_usd: float = 0.0
     turn_fee_calls: int = 0
+    token_details: TokenDetails = field(default_factory=TokenDetails)
+    turn_token_details: TokenDetails = field(default_factory=TokenDetails)
 
     @property
     def total_tokens(self) -> int:
@@ -210,6 +250,7 @@ class UsageTally:
         self.turn_partial_calls = 0
         self.turn_reported_fees_usd = 0.0
         self.turn_fee_calls = 0
+        self.turn_token_details = TokenDetails()
         self.turn_routes.clear()
         self.turn_provider_tools.clear()
 
@@ -277,6 +318,15 @@ class UsageTally:
         if route is not None:
             self._record_route(route, RouteUsage(reported_fees_usd=fee, fee_calls=1))
 
+    def record_token_details(self, usage: Mapping, *, route: UsageRoute | None = None) -> None:
+        details = TokenDetails.observed(usage)
+        if not details.samples:
+            return
+        self.token_details.merge(details)
+        self.turn_token_details.merge(details)
+        if route is not None:
+            self._record_route(route, RouteUsage(token_details=details))
+
     def _record_route(self, route: UsageRoute, usage: RouteUsage) -> None:
         self.routes.setdefault(route, RouteUsage()).merge(usage)
         self.turn_routes.setdefault(route, RouteUsage()).merge(usage)
@@ -304,6 +354,7 @@ class UsageTally:
         self.reported_fees_usd += other.reported_fees_usd
         self.fee_calls += other.fee_calls
         self.partial_calls += other.partial_calls
+        self.token_details.merge(other.token_details)
         for route, usage in other.routes.items():
             self.routes.setdefault(route, RouteUsage()).merge(usage)
         for name, count in other.provider_tools.items():

@@ -4447,8 +4447,11 @@ or the recorded adapter's card when the instance has no card. Provider-reported
 fees are shown separately from estimates. OpenRouter's reported fee is the
 gateway charge in USD-denominated credits. `/usage run`, `/usage last` during
 an active turn, and `/status` show fees for replies settled in this run and
-provider-backed tools, including calls without token counts. Reasoning counts
-appear within the recorded output total when reported by the provider. In the
+provider-backed tools, including calls without token counts. Live reports also
+show cache reads, cache writes and reasoning counts from verified replies and
+provider tools that supply those fields. Each count includes its call coverage.
+The cache-read percentage uses input from the calls with known cache reads.
+Reasoning counts appear within output. In the
 saved views, each model route shows its token sources, estimate and reported fee coverage.
 An unknown token count is labeled separately from a recorded zero. `/status` shows
 the selected and last saved routes, engine, workspace, context and session

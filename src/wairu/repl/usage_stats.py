@@ -17,7 +17,7 @@ from wairu import __version__
 from wairu.sessions.context_observation import read_live_context, read_saved_context
 from wairu.sessions.provider_tool_usage import saved_provider_usage
 from wairu.sessions.usage import (
-    UsageRoute, UsageTally, estimate_route_cost, format_reported_fees, format_token_sources, nonnegative_usd,
+    TokenDetails, UsageRoute, UsageTally, estimate_route_cost, format_reported_fees, format_token_sources, nonnegative_usd,
 )
 
 logger = logging.getLogger(__name__)
@@ -138,6 +138,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     usage = []
     if run is not None:
         usage.append(("This run · Lite", _usage_summary(run)))
+        usage.extend(_live_token_detail_rows("This run", run.token_details, run.calls + run.unmetered_calls))
         if fees := format_reported_fees(run.reported_fees_usd, run.fee_calls, run.calls + run.unmetered_calls):
             usage.append(("This run · provider-reported fees", fees))
         if run.provider_tools:
@@ -1058,6 +1059,23 @@ def _provider_tool_counts(counts: Mapping[str, int]) -> str:
     return " · ".join(f"{name} {count:,}" for name, count in sorted(counts.items()))
 
 
+def _live_token_detail_rows(label: str, details: TokenDetails, calls: int) -> Rows:
+    rows = []
+    for field, metric in (
+        ("cached_tokens", "cache read"), ("cache_write_tokens", "cache write"), ("reasoning_tokens", "reasoning output"),
+    ):
+        if coverage := details.samples[field]:
+            count = details.tokens[field]
+            value = f"{count:,} tokens"
+            if field == "reasoning_tokens":
+                value += " within output"
+            value += f" · {coverage:,}/{calls:,} calls"
+            if field == "cached_tokens" and details.cache_read_input:
+                value += f" · {count / details.cache_read_input:.1%} of input where known"
+            rows.append((f"{label} · {metric}", value))
+    return rows
+
+
 def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Rows:
     tally = _tally(session)
     rows: Rows = []
@@ -1070,6 +1088,7 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
             ("This run · estimate", _live_cost(run.cost_usd, run.priced_calls, calls)),
             ("Live accounting scope", "Lite counts include local estimates, side questions, merged workers and resumed conversations"),
         ])
+        rows.extend(_live_token_detail_rows("This run", run.token_details, calls))
         if fees := format_reported_fees(run.reported_fees_usd, run.fee_calls, calls):
             rows.append(("This run · provider-reported fees", fees))
         if side is not None:
@@ -1084,6 +1103,7 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
             counts = f"in {tally.turn_input_tokens:,} / out {tally.turn_output_tokens:,}"
             counts += f" · {_calls(tally.turn_calls, tally.turn_unmetered_calls)} calls"
             rows.append((f"{name} · Lite", counts))
+            rows.extend(_live_token_detail_rows(name, tally.turn_token_details, calls))
             rows.append((f"{name} · estimate", _live_cost(
                 tally.turn_cost_usd, tally.turn_priced_calls, calls,
             )))
@@ -1121,6 +1141,7 @@ def _live_route_rows(label, routes, calls, partial_calls) -> Rows:
         if fees := format_reported_fees(usage.reported_fees_usd, usage.fee_calls, total):
             detail += f" · Provider fees {fees}"
         rows.append((f"{label} · {route}", detail))
+        rows.extend(_live_token_detail_rows(f"{label} · {route}", usage.token_details, total))
     if covered < calls:
         rows.append((f"{label} · serving route coverage", f"{covered:,}/{calls:,} calls"))
     return rows

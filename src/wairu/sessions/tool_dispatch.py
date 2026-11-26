@@ -3060,10 +3060,8 @@ class ToolDispatcher:
                         raise
                     state = "budget_unconfirmed" if guarded_worker else "worker_receipt_unavailable"
                     raise UnsettledTurn(state, "The worker could not commit its saved reply and read evidence") from exc
-                if "reported_cost_usd" in usage_fields:
-                    self._usage_tally.record_reported_fee(usage_fields["reported_cost_usd"], route=UsageRoute.observed(
-                        usage_fields.get("provider"), usage_fields.get("model"), usage_fields.get("configured_instance"),
-                    ))
+                if usage_fields:
+                    self._record_provider_usage_details(usage_fields)
                 if saved:
                     if self._recorder:
                         self._recorder.receipt("attempt.reconciled", receipts.tail)
@@ -6035,6 +6033,11 @@ class ToolDispatcher:
             return self._provider_attempts.options(method, options)
         return options
 
+    def _record_provider_usage_details(self, fields) -> None:
+        route = UsageRoute.observed(fields.get("provider"), fields.get("model"), fields.get("configured_instance"))
+        self._usage_tally.record_token_details(fields, route=route)
+        self._usage_tally.record_reported_fee(fields.get("reported_cost_usd"), route=route)
+
     def _record_usage(self, usage: Any, *, trace_usage: bool = True, provider_tool: str | None = None) -> None:
         """Fold one ``ChatUsage``-shaped object into the tally (F12).
 
@@ -6062,6 +6065,9 @@ class ToolDispatcher:
             self._usage_tally.record_provider_tool(provider_tool)
         route = UsageRoute.observed(provider, service.get("model"), service.get("configured_instance"))
         if provider_tool is not None:
+            from wairu.sessions.provider_tool_usage import provider_tool_usage_fields
+
+            self._usage_tally.record_token_details(provider_tool_usage_fields(usage), route=route)
             self._usage_tally.record_reported_fee(getattr(usage, "reported_cost_usd", None), route=route)
         prompt = getattr(usage, "prompt_tokens", None)
         completion = getattr(usage, "completion_tokens", None)

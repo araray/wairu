@@ -272,11 +272,16 @@ async def test_live_route_coverage_uses_served_usage_and_keeps_child_charges_out
     dispatcher._record_usage(SimpleNamespace(**route, prompt_tokens=100, completion_tokens=20))
     tally.record_reported_fee(0, route=UsageRoute("alpha", "working", "served"))
     dispatcher._record_usage(SimpleNamespace(**route, prompt_tokens=12))
-    dispatcher._record_usage(SimpleNamespace(**route, reported_cost_usd=0.005), provider_tool="generate_speech")
+    dispatcher._record_usage(
+        SimpleNamespace(**route, reported_cost_usd=0.005, cache_write_tokens=0, cached_tokens=50),
+        provider_tool="generate_speech",
+    )
     dispatcher._record_usage(SimpleNamespace(prompt_tokens=6, completion_tokens=1))
     worker = UsageTally()
     worker_route = UsageRoute("beta", "worker")
     worker.record_call(40, 5, route=worker_route)
+    worker.record_token_details({"prompt_tokens": 40, "cached_tokens": 10, "completion_tokens": 5,
+                                 "reasoning_tokens": 6}, route=worker_route)
     worker.record_reported_fee(0.0125, route=worker_route)
     tally.merge_session(worker)
 
@@ -287,6 +292,9 @@ async def test_live_route_coverage_uses_served_usage_and_keeps_child_charges_out
     assert run["This run · beta/worker"].startswith("1 calls · 40 in / 5 out · Unavailable")
     assert run["This run · serving route coverage"] == "4/5 calls"
     assert run["This run · token coverage"] == "1/5 calls have only one token count"
+    assert run["This run · cache read"] == "10 tokens · 1/5 calls · 25.0% of input where known"
+    assert run["This run · cache write"] == "0 tokens · 1/5 calls"
+    assert "This run · reasoning output" not in run
     assert run["This run · provider-reported fees"] == "$0.017500 USD · 3/5 reported"
     assert run["This run · beta/worker"].endswith("Provider fees $0.012500 USD · 1/1 reported")
     assert dict(await status_rows(owner))["This run · provider-reported fees"] == run["This run · provider-reported fees"]
@@ -294,6 +302,8 @@ async def test_live_route_coverage_uses_served_usage_and_keeps_child_charges_out
 
     last = dict(await usage_rows(owner, "last"))
     assert last["Last turn · serving route coverage"] == "3/4 calls"
+    assert last["Last turn · cache write"] == "0 tokens · 1/4 calls"
+    assert "Last turn · cache read" not in last
     assert "1/3 priced · before cache adjustments" in last["Last turn · served/working"]
     assert last["Last turn · provider-reported fees"] == "$0.005000 USD · 2/4 reported"
     assert last["Last turn · served/working"].endswith("Provider fees $0.005000 USD · 2/3 reported")
@@ -302,6 +312,7 @@ async def test_live_route_coverage_uses_served_usage_and_keeps_child_charges_out
     tally.begin_turn()
     assert "Last turn · served/working" not in dict(await usage_rows(owner, "last"))
     assert "Last turn · provider-reported fees" not in dict(await usage_rows(owner, "last"))
+    assert "Last turn · cache write" not in dict(await usage_rows(owner, "last"))
     assert "This run · served/working" in dict(await usage_rows(owner, "run"))
 
 

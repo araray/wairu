@@ -57,6 +57,7 @@ def stream_response(body, answer, *, fault, usage_total=25):
         frames.append({"choices": [], "usage": {
             "prompt_tokens": 20, "completion_tokens": 5, "total_tokens": usage_total,
             "cost": 0.0000125, "completion_tokens_details": {"reasoning_tokens": 2},
+            "prompt_tokens_details": {"cached_tokens": 12},
         }})
     return "text/event-stream", "".join(
         f"data: {json.dumps({**envelope, **frame})}\n\n" for frame in frames
@@ -155,6 +156,8 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                 peer.send(b"/usage last\r")
                 peer.terminal("Provider-reported fees · $0.000025 USD · 2/2 reported".encode())
                 peer.send(b"/status\r")
+                peer.terminal("This run · cache read · 24 tokens · 2/2 calls · 60.0% of input where known".encode())
+                peer.terminal("This run · reasoning output · 4 tokens within output · 2/2 calls".encode())
                 peer.terminal("This run · provider-reported fees · $0.000025 USD · 2/2 reported".encode())
                 peer.kill()
             assert (workspace / "quote.py").read_text() == replacement.ORIGINAL and not executions.exists()
@@ -171,8 +174,10 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                 peer.terminal(replacement.FINAL.encode())
                 peer.terminal(b"turn 1")
                 peer.send(b"/usage run\r")
+                peer.terminal("This run · cache read · 24 tokens · 2/2 calls · 60.0% of input where known".encode())
                 peer.terminal("This run · provider-reported fees · $0.000025 USD · 2/2 reported".encode())
                 peer.send(b"/usage session\r")
+                peer.terminal(b"48 tokens")
                 peer.terminal(b"8 tokens within output")
                 peer.terminal(b"$0.000050 USD")
                 peer.terminal(f"{provider}/{MODEL} · 4 records".encode())
