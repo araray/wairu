@@ -75,6 +75,7 @@ async def test_durable_approval_does_not_authorize_a_changed_preview(tmp_path):
     assert resumed.tail == 2
     with pytest.raises(UnsettledTurn, match="approval decision changed"):
         await resumed.approval("candidate", False, accepted)
-    with pytest.raises(UnsettledTurn, match="file preview"):
+    with pytest.raises(UnsettledTurn) as stale:
         await resumed.approval("candidate", True, MutationPreview(path="/different"))
+    assert stale.value.state == "approval_changed"
     assert resumed.tail == 2
