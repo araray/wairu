@@ -20,6 +20,17 @@ if TYPE_CHECKING:
 
 _MAX = 2**63 - 1
 _HOLD_STATES = ("reserved", "started", "unknown")
+SPEND_WORKLOAD_LABELS = {
+    "coding": "Coding turns",
+    "swarm": "Swarm workers",
+    "council": "Councils",
+    "handoff": "Compaction",
+    "btw": "Side questions",
+    "prompt-prediction": "Prompt predictions",
+    "workflow": "Workflows",
+    "tower-draft": "Tower drafts",
+    "other": "Other attempts",
+}
 
 
 @dataclass
@@ -206,15 +217,19 @@ class BudgetLedger:
             totals.add(state, ceiling, amount)
         return totals
 
-    def status(self, budget: str, *, attempts: bool = False, owner_prefix: str | None = None) -> dict:
+    def status(
+        self, budget: str, *, attempts: bool = False, owner_prefix: str | None = None, by_workload: bool = False,
+    ) -> dict:
         with self.journal.transaction() as db:
             db.execute("BEGIN")
-            return self.status_in(db, budget, attempts=attempts, owner_prefix=owner_prefix)
+            return self.status_in(db, budget, attempts=attempts, owner_prefix=owner_prefix, by_workload=by_workload)
 
-    def status_in(self, db, budget: str, *, attempts: bool = False, owner_prefix: str | None = None) -> dict:
+    def status_in(
+        self, db, budget: str, *, attempts: bool = False, owner_prefix: str | None = None, by_workload: bool = False,
+    ) -> dict:
         """Read the shared balance and optionally project operation-scoped attempt receipts."""
         row = self._budget(db, budget)
-        summary = self._balance(db, row)
+        summary = self._balance(db, row, by_workload=by_workload)
         if attempts:
             query = "SELECT * FROM spend_attempts WHERE budget=?"
             params = (budget,)
@@ -247,8 +262,32 @@ class BudgetLedger:
             pass
         return []
 
-    def _balance(self, db, row):
-        totals = self._totals(db, row["id"])
+    @staticmethod
+    def _workload_totals(db, budget):
+        totals = _SpendTotals()
+        workloads = {}
+        for owner, state, ceiling, amount in db.execute(
+            "SELECT owner,state,ceiling,amount FROM spend_attempts WHERE budget=?", (budget,),
+        ):
+            kind, separator, _ = owner.partition("/")
+            if owner.startswith("btw-"):
+                kind = "btw"
+            elif not separator or kind not in SPEND_WORKLOAD_LABELS:
+                kind = "other"
+            if kind not in workloads:
+                workloads[kind] = _SpendTotals()
+            workloads[kind].add(state, ceiling, amount)
+            totals.add(state, ceiling, amount)
+        return totals, {
+            kind: {"attempts": subtotal.attempts, **subtotal.report()}
+            for kind in SPEND_WORKLOAD_LABELS if (subtotal := workloads.get(kind)) is not None
+        }
+
+    def _balance(self, db, row, *, by_workload=False):
+        if by_workload:
+            totals, workloads = self._workload_totals(db, row["id"])
+        else:
+            totals = self._totals(db, row["id"])
         return {
             "budget_id": row["id"],
             "unit": "nanoUSD",
@@ -256,6 +295,7 @@ class BudgetLedger:
             **totals.report(),
             "available": 0 if totals.quote_breached else max(0, row["cap"] - totals.held - totals.settled),
             "output_token_limit": row["output_limit"],
+            **({"workloads": workloads} if by_workload else {}),
         }
 
     def recovery_balance_in(self, db, budget, owner):

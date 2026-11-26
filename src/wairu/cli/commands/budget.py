@@ -28,11 +28,15 @@ def create(
 
 
 @app.command("show")
-def show(budget_id: str, attempts: bool = False) -> None:
-    """Read the remaining budget and optionally each wire attempt without network access."""
+def show(
+    budget_id: str, attempts: bool = False, by_workload: bool = typer.Option(
+        False, "--by-workload", help="Break down settled and held amounts by workload.",
+    ),
+) -> None:
+    """Read the remaining budget, workload totals, and optional wire attempts."""
     try:
         ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
-        typer.echo(json.dumps(ledger.status(budget_id, attempts=attempts)))
+        typer.echo(json.dumps(ledger.status(budget_id, attempts=attempts, by_workload=by_workload)))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

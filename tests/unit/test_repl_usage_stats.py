@@ -484,6 +484,61 @@ async def test_saved_swarm_usage_checks_background_job_bindings_and_counts_ledge
     assert ledger.status(budget, attempts=True) == before
 
 
+async def test_workspace_budget_usage_reconciles_workloads_without_a_provider(tmp_path, monkeypatch):
+    from llmcore.routing.reservations import SpendQuote
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.spending import BudgetLedger
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    journal = default_journal()
+    ledger = BudgetLedger(journal, str(tmp_path.resolve()))
+    budget = ledger.create(1_000_000_000, 10)
+    foreign = BudgetLedger(journal, str(tmp_path / "different-checkout")).create(1_000_000_000, 10)
+    quote = SpendQuote("deepseek", "review-model", "fixture", 20, 10, 1_000_000, 2_000_000)
+    for owner, tokens in (("coding/turn", 5), ("council/panel/seat/a", 3)):
+        ledger.reserve(budget, owner, owner, quote, dispatch=True)
+        ledger.finish(budget, owner, owner, {"prompt_tokens": tokens, "completion_tokens": 2}, quote.model)
+    swarm = "swarm/batch/generation/1/member/2"
+    ledger.reserve(budget, swarm, "waiting", quote, dispatch=True)
+    ledger.reserve(budget, swarm, "reserved", quote)
+    ledger.reserve(budget, swarm, "unknown", quote, dispatch=True)
+    ledger.finish(budget, swarm, "unknown", None, quote.model)
+    ledger.reserve(budget, "fixture", "released", quote)
+    ledger.transition_reserved(budget, "fixture", "released", release=True)
+
+    client = StoredUsage()
+    current = session(client, _recorded_budget=budget)
+    rows = dict(await usage_rows(current, "budget"))
+    assert rows["Workspace budget"] == budget
+    assert rows["Workspace spending · USD"] == "$0.864 available · $0.12 held · $0.016 settled"
+    assert rows["Coding turns"] == "$0.009 settled · $0 held · 1 attempt"
+    assert rows["Councils"] == "$0.007 settled · $0 held · 1 attempt"
+    assert rows["Swarm workers"] == "$0 settled · $0.12 held · 3 attempts"
+    assert rows["Swarm workers · Reserved before dispatch"] == "$0.04 held · 1 attempt"
+    assert rows["Swarm workers · Dispatched, awaiting receipt"] == "$0.04 held · 1 attempt"
+    assert rows["Swarm workers · Outcome unknown"] == "$0.04 held · 1 attempt"
+    assert rows["Other attempts"] == "$0 settled · $0 held · 1 attempt"
+    assert dict(await usage_rows(session(), f"budget {budget}")) == rows
+    inventory = dict(await usage_rows(session(), "budget list"))
+    assert budget in inventory and foreign not in inventory
+    with pytest.raises(ValueError, match="Unknown budget in this workspace"):
+        await usage_rows(current, f"budget {foreign}")
+    assert not client.session_reads and not client.price_checks
+
+    listed = CliRunner().invoke(app, ["budget", "show", budget, "--by-workload", "--attempts"])
+    assert listed.exit_code == 0, listed.output
+    report = json.loads(listed.stdout)
+    groups = report.pop("workloads")
+    assert report == ledger.status(budget, attempts=True)
+    assert sum(group["attempts"] for group in groups.values()) == len(report["attempts"])
+    for key in ("settled", "held"):
+        assert sum(group[key] for group in groups.values()) == report[key]
+
+
 async def test_usage_last_attributes_legacy_steps_to_the_bound_storage_and_current_conversation(tmp_path, monkeypatch):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import default_journal

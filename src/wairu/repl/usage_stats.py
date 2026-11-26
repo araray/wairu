@@ -43,6 +43,10 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         if len(fields) > 2:
             raise ValueError("Use /usage account [INSTANCE].")
         return await account_balance_rows(session, fields[1] if len(fields) == 2 else None)
+    if fields and fields[0].lower() == "budget":
+        if len(fields) > 2:
+            raise ValueError("Use /usage budget [BUDGET_ID|list].")
+        return await _budget_usage_rows(session, fields[1] if len(fields) == 2 else None)
     if len(fields) == 2 and fields[0].lower() == "turn":
         try:
             turn_id = UUID(fields[1]).hex
@@ -51,7 +55,8 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         return await _last_turn_usage_rows(session, turn_id=turn_id, explicit=True)
     scope = args.strip().lower()
     if scope not in {"", "session", "run", "last", "recorded"}:
-        raise ValueError("Use /usage [session|run|last|recorded], /usage turn TURN_ID, or /usage account [INSTANCE].")
+        raise ValueError("Use /usage [session|run|last|recorded], /usage turn TURN_ID, "
+                         "/usage budget [BUDGET_ID|list], or /usage account [INSTANCE].")
 
     if scope == "recorded":
         client = getattr(session, "_llmcore", None)
@@ -554,6 +559,48 @@ async def _workspace_budget_rows(budget: str, scope: str = "Workspace") -> Rows:
     rows = [(f"{scope} spending · USD", _format_balance(balance))]
     if balance is not None:
         rows.extend(_hold_rows(balance["holds"], scope))
+    return rows
+
+
+async def _budget_usage_rows(session, selector: str | None) -> Rows:
+    from wairu.repl.swarm_launch import background_swarm_budget
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.spending import BudgetLedger, SPEND_WORKLOAD_LABELS, format_usd
+
+    ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
+    if selector is None:
+        selector = _text(getattr(session, "_recorded_budget", None)) or _text(background_swarm_budget(session))
+    try:
+        if selector is None or selector.casefold() == "list":
+            balances = await asyncio.to_thread(ledger.list_balances)
+            if not balances:
+                return [("Workspace budgets", "No budgets in this workspace")]
+            rows = [("Inspect a budget", "/usage budget BUDGET_ID")]
+            rows.extend((balance["budget_id"], _format_balance(balance)) for balance in balances[:20])
+            if len(balances) > 20:
+                rows.append(("All workspace budgets", "wairu budget list"))
+            return rows
+        try:
+            budget = UUID(selector).hex
+        except ValueError:
+            raise ValueError("Use /usage budget BUDGET_ID or /usage budget list.") from None
+        balance = await asyncio.to_thread(ledger.status, budget, by_workload=True)
+    except (OSError, sqlite3.Error) as exc:
+        raise ValueError("Could not read spending receipts in this workspace.") from exc
+
+    rows = [
+        ("Workspace budget", budget),
+        ("Workspace spending · USD", _format_balance(balance)),
+        ("Limits", f"{format_usd(balance['limit'])} total · {balance['output_token_limit']:,} output tokens per call"),
+    ]
+    for kind, usage in balance["workloads"].items():
+        label = SPEND_WORKLOAD_LABELS[kind]
+        count = usage["attempts"]
+        rows.append((label, f"{format_usd(usage['settled'])} settled · {format_usd(usage['held'])} held "
+                           f"· {count:,} {'attempt' if count == 1 else 'attempts'}"))
+        rows.extend(_hold_rows(usage["holds"], label))
+    if not balance["workloads"]:
+        rows.append(("Recorded spending", "No attempts on this budget"))
     return rows
 
 

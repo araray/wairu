@@ -4890,6 +4890,14 @@ dispatched attempts awaiting a receipt, and attempts whose outcome was marked
 unknown. A dispatched hold can survive a process exit. Settled USD is
 calculated from the admitted rates and the saved usage receipt.
 
+`/usage budget` shows how the active budget is split among coding turns,
+swarm workers, councils, compaction, side questions, and other work. Each
+workload shows settled USD, holds by state, and the number of recorded attempts.
+Use `/usage budget list` to find other budgets, and `/usage budget BUDGET_ID` to
+inspect one after a restart or from another conversation in the same checkout.
+`wairu budget show BUDGET_ID --by-workload` returns the same breakdown in nanoUSD
+as JSON. These figures come from the local budget ledger.
+
 `/usage session` also shows the conversation's recorded guarded coding spend
 across the budgets pinned when its turns opened. Each budget row shows that
 conversation's settled and held amounts. To inspect individual holds in the
