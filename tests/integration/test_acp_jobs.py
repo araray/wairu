@@ -496,10 +496,13 @@ async def test_native_terminal_approval_input_and_restart(plan_host, cut):
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
-@pytest.mark.parametrize("cut", ["after_admission", "after_approval"])
-async def test_approved_code_index_job_is_adopted_once_after_editor_restart(plan_host, cut):
+@pytest.mark.parametrize(("cut", "keyword_only"), [
+    ("after_admission", False), ("after_approval", False), ("after_admission", True),
+], ids=["admitted-vector", "approved-vector", "admitted-keyword"])
+async def test_approved_code_index_job_is_adopted_once_after_editor_restart(plan_host, cut, keyword_only):
     pytest.importorskip("semantiscan.api")
-    pytest.importorskip("chromadb")
+    if not keyword_only:
+        pytest.importorskip("chromadb")
     workspace, connect, model, transport, command, env = plan_host
     target = workspace / "index source"
     await asyncio.to_thread(target.mkdir)
@@ -508,9 +511,12 @@ async def test_approved_code_index_job_is_adopted_once_after_editor_restart(plan
     await asyncio.to_thread((workspace / ".git").mkdir)
     profile = Path(command[-1])
     config = await asyncio.to_thread(profile.read_text)
-    await asyncio.to_thread(profile.write_text, config.replace(
-        '[storage.vector]\ntype=""', '[storage.vector]\ntype="chromadb"',
-    ) + '\n[wairu.plugins.jobs]\nenabled=true\n[wairu.plugins.semantiscan]\ncollection="review"\n')
+    if keyword_only:
+        await asyncio.to_thread((target / "sample.py").write_text, "def verifiedIndex(): return 1\n")
+    else:
+        config = config.replace('[storage.vector]\ntype=""', '[storage.vector]\ntype="chromadb"')
+    await asyncio.to_thread(profile.write_text,
+                            config + '\n[wairu.plugins.jobs]\nenabled=true\n[wairu.plugins.semantiscan]\ncollection="review"\n')
     returned = []
 
     def answer(body):
@@ -523,7 +529,10 @@ async def test_approved_code_index_job_is_adopted_once_after_editor_restart(plan
         assert {"start_code_index", "search_code", "read_job", "wait_jobs"}.issubset(
             row["function"]["name"] for row in body["tools"]
         )
-        return "build", "start_code_index", {"target_path": "selected"}
+        return "build", "start_code_index", {
+            "target_path": "selected",
+            **({"keyword_only": True} if keyword_only else {}),
+        }
 
     model.answer = answer
     editor = EditorClient(workspace)
@@ -544,6 +553,8 @@ async def test_approved_code_index_job_is_adopted_once_after_editor_restart(plan
     [review] = editor.permissions
     assert review.title == "start_code_index"
     assert str(target) in review.content[0].content.text and '"collection": "review"' in review.content[0].content.text
+    if keyword_only:
+        assert '"keyword_only": true' in review.content[0].content.text
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
     jobs = ProcessJobs(journal, workspace, session)
     if cut == "after_approval":
@@ -575,6 +586,8 @@ async def test_approved_code_index_job_is_adopted_once_after_editor_restart(plan
     _, output = await asyncio.to_thread(jobs.read, admitted["id"], "stdout", 0, 8000)
     build = json.loads(output.splitlines()[-1])
     assert (build["event"], build["status"], build["collection"]) == ("index.finished", "success", "review")
+    if keyword_only:
+        assert build["vector_index"] is False and build["chunks_stored"] == 1 and build["chunks_embedded"] == 0
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)

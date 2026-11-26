@@ -151,9 +151,10 @@ def _valid_index_review(value: object) -> bool:
     if not isinstance(value, dict) or set(value) != {"command_sha256", "arguments"}:
         return False
     args = value["arguments"]
+    fields = {"target_path", "collection", "timeout_seconds"}
     return (
         _valid_digest(value["command_sha256"]) and isinstance(args, dict)
-        and set(args) == {"target_path", "collection", "timeout_seconds"}
+        and (set(args) == fields or (set(args) == fields | {"keyword_only"} and args["keyword_only"] is True))
         and isinstance(args["target_path"], str) and Path(args["target_path"]).is_absolute()
         and isinstance(args["collection"], str) and 1 <= len(args["collection"]) <= 63
         and type(args["timeout_seconds"]) is int and 1 <= args["timeout_seconds"] <= 86400

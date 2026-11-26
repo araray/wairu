@@ -190,7 +190,13 @@ from wairu.sessions.tool_outcomes import (
     tool_failure,
     tool_outcome_ok,
 )
-from wairu.sessions.tool_routes import ToolRoute, capture_provider_tool_usage, provider_tool_problem, provider_tool_scope
+from wairu.sessions.tool_routes import (
+    ToolRoute,
+    capture_provider_tool_usage,
+    provider_tool_budgeted,
+    provider_tool_problem,
+    provider_tool_scope,
+)
 from wairu.sessions.tower_findings import (
     FINDING_INBOX,
     FINDING_TOOL,
@@ -570,8 +576,9 @@ def _legacy_search_names(tools) -> set[str]:
 
 
 def _historical_coding_catalogs(advertised, system_prompt, job_waits):
-    from wairu.plugins.builtin.jobs import PRE_MIXED_SWARM_DESCRIPTION
+    from wairu.plugins.builtin.jobs import PRE_KEYWORD_START_INDEX_DESCRIPTION, PRE_MIXED_SWARM_DESCRIPTION
     from wairu.plugins.builtin.managed_jobs import PRE_ARTIFACT_START_DESCRIPTION, PRE_WORKSPACE_START_DESCRIPTION
+    from wairu.plugins.builtin.semantiscan import PRE_KEYWORD_INDEX_DESCRIPTION
     from wairu.plugins.registry import format_tool_for_prompt
     from wairu.sessions.process_jobs import START_SWARM_REVIEW
 
@@ -642,6 +649,26 @@ def _historical_coding_catalogs(advertised, system_prompt, job_waits):
             yield legacy_patch, prompt
             catalogs.append((without_patch, prompt))
             yield without_patch, prompt
+    for active, prompt in tuple(catalogs):
+        prior = []
+        prior_prompt = prompt
+        for tool in active:
+            description = None
+            if tool.name == START_CODE_INDEX and _native_job_plugin(tool, START_CODE_INDEX):
+                description = PRE_KEYWORD_START_INDEX_DESCRIPTION
+            elif tool.name == "index_code" and _is_builtin_code_tool(tool, "index_code"):
+                description = PRE_KEYWORD_INDEX_DESCRIPTION
+            if description and "keyword_only" in tool.parameters:
+                old = replace(tool, description=description, parameters={
+                    name: schema for name, schema in tool.parameters.items() if name != "keyword_only"
+                })
+                prior_prompt = prior_prompt.replace(format_tool_for_prompt(tool), format_tool_for_prompt(old))
+                prior.append(old)
+            else:
+                prior.append(tool)
+        if any(current is not old for current, old in zip(active, prior, strict=True)):
+            catalogs.append((prior, prior_prompt))
+            yield prior, prior_prompt
     for active, prompt in catalogs:
         for prior in _historical_file_catalogs(active):
             prior_prompt = prompt
@@ -693,13 +720,13 @@ def _is_builtin_file_reader(tool) -> bool:
     )
 
 
-def _is_builtin_code_search(tool) -> bool:
+def _is_builtin_code_tool(tool, method) -> bool:
     from wairu.plugins.builtin.semantiscan import SemantiscanPlugin
 
     handler = tool.handler
     return (
         type(getattr(handler, "__self__", None)) is SemantiscanPlugin
-        and getattr(handler, "__func__", None) is SemantiscanPlugin.search_code
+        and getattr(handler, "__func__", None) is getattr(SemantiscanPlugin, method)
     )
 
 
@@ -4652,6 +4679,20 @@ class ToolDispatcher:
                         "tool_name": call["name"], "call_id": call["id"], **tool_failure("unavailable", problem),
                     })
                     continue
+            if (
+                tool_source is None and tool_def.name == "index_code"
+                and provider_tool_budgeted() and execution_arguments.get("keyword_only") is not True
+                and _is_builtin_code_tool(tool_def, "index_code")
+            ):
+                from wairu.plugins.builtin.semantiscan import KEYWORD_ONLY_REQUIRED
+
+                if recorder:
+                    recorder.tool_event("call.blocked", ref)
+                await self._emit_tool_activity(call["name"], call["arguments"], "error")
+                round_results.append({
+                    "tool_name": call["name"], "call_id": call["id"], **tool_failure("denied", KEYWORD_ONLY_REQUIRED),
+                })
+                continue
             approved_arguments_sha256 = None
             expected_post = None
             preview = None
@@ -5174,7 +5215,7 @@ class ToolDispatcher:
                 exec_result["file_page"] = True
             if (
                 receipts and tool_source is None and call["name"] == "search_code"
-                and _is_builtin_code_search(tool_def) and exec_result["success"]
+                and _is_builtin_code_tool(tool_def, "search_code") and exec_result["success"]
             ):
                 exec_result["workspace_search"] = True
             if undo_snapshot is not None and not _mutation_succeeded(exec_result):

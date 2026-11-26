@@ -109,6 +109,14 @@ class _CodeToolClient:
         return await provider_tool_chat(self.client, *args, tool=tool_name, **kwargs)
 
 
+PRE_KEYWORD_INDEX_DESCRIPTION = (
+    "Index a codebase directory into the vector store for semantic "
+    "search. This must be run before search_code or get_context "
+    "can return results for a given codebase."
+)
+KEYWORD_ONLY_REQUIRED = "Budgeted turns can only build local indexes. Set keyword_only=true."
+
+
 class SemantiscanPlugin(WairuPlugin):
     """Built-in plugin for RAG-based code intelligence via semantiscan.
 
@@ -295,9 +303,9 @@ class SemantiscanPlugin(WairuPlugin):
 
     @tool(
         description=(
-            "Index a codebase directory into the vector store for semantic "
-            "search. This must be run before search_code or get_context "
-            "can return results for a given codebase."
+            "Build a code index in this checkout. Set keyword_only=true for a "
+            "local BM25 index without embeddings, then use sparse search_code. "
+            "Budgeted turns require keyword_only=true. Prefer start_code_index for a background build."
         ),
         requires_approval=True,
         risk_level="medium",
@@ -306,6 +314,7 @@ class SemantiscanPlugin(WairuPlugin):
         self,
         target_path: str = "",
         collection: str = "",
+        keyword_only: bool = False,
     ) -> dict[str, Any]:
         """Index a codebase for semantic search.
 
@@ -315,6 +324,7 @@ class SemantiscanPlugin(WairuPlugin):
         Args:
             target_path: Path to the directory to index (default: configured path).
             collection: Collection name (default: configured collection).
+            keyword_only: Build a local keyword index without embeddings.
 
         Returns:
             Dict with ``status``, ``files_processed``, ``chunks_stored``,
@@ -322,12 +332,18 @@ class SemantiscanPlugin(WairuPlugin):
         """
         path = target_path or self.target_path
         target = collection or self.collection
+        if type(keyword_only) is not bool:
+            return {"status": "error", "error": "Set keyword_only to true or false."}
+        if provider_tool_budgeted() and not keyword_only:
+            return {"status": "error", "error": KEYWORD_ONLY_REQUIRED}
         if self._workspace_index is not None:
             try:
-                return await self.build_workspace_index(path, target)
+                return await self.build_workspace_index(path, target, keyword_only=keyword_only)
             except Exception as exc:
                 logger.error("Workspace indexing failed: %s", type(exc).__name__)
                 return {"status": "error", "error": str(exc), "collection": target}
+        if keyword_only:
+            return {"status": "error", "error": "Keyword-only index builds require a workspace."}
         resolved = Path(path).resolve()  # noqa: ASYNC240
 
         if not resolved.is_dir():

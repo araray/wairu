@@ -29,6 +29,11 @@ PRE_MIXED_SWARM_DESCRIPTION = (
     "template. Choose one configured INSTANCE:MODEL or a member_models list, or inherit the serving model. "
     "After approval, use the returned job ID with wait_swarm. The reviews can outlive this turn."
 )
+PRE_KEYWORD_START_INDEX_DESCRIPTION = (
+    "Start a background keyword and semantic index rebuild in this checkout. "
+    "Returns a job ID immediately. Use read_job to find the published generation and "
+    "wait_jobs or stop_job to control the rebuild. Search keeps serving the latest published generation."
+)
 
 
 class ProcessJobsPlugin(WairuPlugin):
@@ -155,15 +160,15 @@ class ProcessJobsPlugin(WairuPlugin):
         return {"job_id": job_id, "signal": signal}
 
     @tool(
-        description="Start a background keyword and semantic index rebuild in this checkout. "
-        "Returns a job ID immediately. Use read_job to find the published generation and "
-        "wait_jobs or stop_job to control the rebuild. Search keeps serving the latest published generation.",
+        description=PRE_KEYWORD_START_INDEX_DESCRIPTION + " "
+        "Set keyword_only=true for a local build without embeddings. Budgeted turns require this mode.",
         requires_approval=True,
         risk_level="medium",
         execution_target="local",
     )
     async def start_code_index(
         self, target_path: str = "", collection: str = "", timeout_seconds: int = 1800,
+        keyword_only: bool = False,
     ) -> dict:
         from wairu.sessions.code_index_job import approved_index_launch
 

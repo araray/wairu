@@ -441,3 +441,51 @@ def test_headless_index_uses_the_session_config_layers(plan_host):
     assert settled(jobs, job["job_id"])["returncode"] == 0
     _, body = jobs.read(job["job_id"], "stdout", 0, 8000)
     assert json.loads(body.splitlines()[-1])["collection"] == "from-user-layer"
+
+
+@pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
+@pytest.mark.parametrize("tool", ["start_code_index", "index_code"], ids=["background", "synchronous"])
+def test_budgeted_turn_only_admits_keyword_index_builds(plan_host, tool):
+    pytest.importorskip("semantiscan.retrieval.keyword_snapshot")
+    workspace, _, model, transport, command, env = plan_host
+    (workspace / ".git").mkdir()
+    profile = Path(command[-1])
+    profile.write_text(profile.read_text() + "\n[wairu.plugins.jobs]\nenabled=true\n")
+    admitted = []
+
+    def cli(*args):
+        result = subprocess.run([*command, *args], cwd=workspace, env=env, text=True,
+                                capture_output=True, timeout=55)
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
+
+    def answer(body):
+        messages = body["messages"]
+        if feedback := transport.native_feedback(messages, "local"):
+            admitted.append(json.loads(feedback[1][1]))
+            return "The local index build was admitted."
+        if feedback := transport.native_feedback(messages, "paid"):
+            assert "Set keyword_only=true" in feedback[1][1]
+            return "local", tool, {"keyword_only": True}
+        return "paid", tool, {}
+
+    model.answer = answer
+    response = cli("-p", "Build the index.", "--engine", "lite", "--record-turn", "--budget", budget,
+                   "--output-format", "json", "--allowed-tools", tool)
+    [result] = admitted
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    jobs = ProcessJobs(journal, workspace, f"headless-{response['turn_id']}")
+    if tool == "start_code_index":
+        job_id = result["job_id"]
+        assert [row["id"] for row in jobs.list()] == [job_id]
+        assert settled(jobs, job_id)["returncode"] == 0
+        _, output = jobs.read(job_id, "stdout", 0, 8000)
+        build = json.loads(output.splitlines()[-1])
+    else:
+        assert not jobs.list()
+        build = result
+    assert build["vector_index"] is False and build["chunks_embedded"] == 0 and build["chunks_stored"] >= 1
+    charges = cli("budget", "show", budget, "--attempts")["attempts"]
+    assert len(charges) == len(model.requests) == 3 and all(row["state"] == "settled" for row in charges)

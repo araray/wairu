@@ -6718,6 +6718,11 @@ The build publishes a generation with verified source coordinates. Hybrid
 search uses keyword results for that generation and reports its coverage.
 Use a regular build when you want vector retrieval as well.
 
+The agent can request `start_code_index` with `keyword_only: true` to build
+the same index in an approved background job. The approval shows the mode,
+and recovery reuses the recorded job. `index_code` offers the same option
+for synchronous builds. Budgeted turns require keyword-only mode for both tools.
+
 In AVUI, Enter inspects a match and Space adds its exact excerpt to the draft.
 Wairu rechecks the file revision and the exact excerpt against its recorded
 line and column range. A dependency hit also rechecks the imported files.

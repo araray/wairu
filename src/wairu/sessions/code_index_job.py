@@ -69,6 +69,7 @@ class IndexLaunch:
                 "target_path": self.request.target,
                 "collection": self.request.collection,
                 "timeout_seconds": self.timeout_seconds,
+                **({"keyword_only": True} if self.request.keyword_only else {}),
             },
         }
 
@@ -196,22 +197,30 @@ def _backend_stamp(client, settings: dict, *, create_key: bool = False) -> str:
 def prepare_session_index(
     client, bound_settings: dict, arguments: dict, *, scope: str
 ) -> IndexLaunch:
+    from wairu.sessions.tool_routes import provider_tool_budgeted
+
     timeout = arguments.get("timeout_seconds", 1800)
     if type(timeout) is not int or not 1 <= timeout <= 86400:
         raise IndexRequestError("Choose a whole-second job timeout from 1 to 86400.")
+    keyword_only = arguments.get("keyword_only", False)
+    if type(keyword_only) is not bool:
+        raise IndexRequestError("Set keyword_only to true or false.")
+    if provider_tool_budgeted() and not keyword_only:
+        raise IndexRequestError("Budgeted turns can only start local index builds. Set keyword_only=true.")
     request, _, settings = _prepare(
         client.get_config_file_path(),
         arguments.get("target_path", ""),
         arguments.get("collection", ""),
         scope,
+        keyword_only=keyword_only,
     )
     if settings != bound_settings:
         raise IndexRequestError(
             "The indexing settings differ from the session. Reopen it before starting a rebuild."
         )
-    return IndexLaunch(
-        replace(request, backend_stamp=_backend_stamp(client, settings, create_key=True)), timeout
-    )
+    if not keyword_only:
+        request = replace(request, backend_stamp=_backend_stamp(client, settings, create_key=True))
+    return IndexLaunch(request, timeout)
 
 
 async def _client(config: str | Path | None, effective: dict):
