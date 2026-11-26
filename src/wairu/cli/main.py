@@ -769,6 +769,7 @@ def run(
         help="Override the profile setting for recording recoverable Lite conversation turns.",
     ),
     resume_turn: str | None = typer.Option(None, "--resume-turn", help="Reopen a recorded interactive turn."),
+    response_schema: Path | None = typer.Option(None, "--response-schema", help="Require a JSON Schema for new recorded Lite turns."),
     continue_session: bool = typer.Option(
         False, "--continue", help="Reopen the latest recorded conversation in this workspace.",
     ),
@@ -811,6 +812,7 @@ def run(
         wairu run --engine darwin
     """
     from wairu.cli.commands.run import record_turns_enabled, run_command
+    from wairu.repl.session import normalize_engine
 
     config_path = ctx.obj.get("config_path") if ctx.obj else None
     early_config = ctx.obj.get("early_config", {}) if ctx.obj else {}
@@ -828,6 +830,18 @@ def run(
     )
     if trace_dir is not None and not (recording or resume_turn or reopening_conversation):
         raise typer.BadParameter("--trace-dir requires recording or a saved conversation to reopen.")
+    schema = None
+    if response_schema is not None:
+        from wairu.sessions.response_schema import ResponseSchema
+
+        if resume_turn is not None or record_turns is False or not (recording or reopening_conversation):
+            raise typer.BadParameter("Use --response-schema with new recorded Lite turns. A pending turn uses its saved schema.")
+        if engine is not None and normalize_engine(engine) != "lite":
+            raise typer.BadParameter("--response-schema requires the Lite engine.")
+        try:
+            schema = ResponseSchema.read(response_schema.expanduser())
+        except (OSError, ValueError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
     run_command(
         config=config_path,
         provider=provider,
@@ -847,6 +861,7 @@ def run(
         **({"pool": pool} if pool is not None else {}),
         **({"effort": effort} if effort is not None else {}),
         **({"route": route} if route is not None else {}),
+        **({"response_schema": schema} if schema is not None else {}),
         **trace_options,
     )
 

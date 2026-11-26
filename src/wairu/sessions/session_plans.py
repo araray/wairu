@@ -374,7 +374,7 @@ async def record_plan_proposal(receipts, step, call):
     from wairu.sessions.coding_receipts import pending_interactive_in
     from wairu.sessions.turn_cancellation import require_no_cancel
 
-    payload = _submitted_proposal(call["arguments"], criteria_allowed=receipts.opened.get("version") == CRITERIA_PLAN_TURN_VERSION)
+    payload = _submitted_proposal(call["arguments"], criteria_allowed=receipts.session_profile == CRITERIA_PLAN_TURN_VERSION)
     journal, workspace, session = receipts.journal, receipts.workspace, receipts.parent
     view = await asyncio.to_thread(read_plan, journal, workspace, session)
     if view.get("turn") == receipts.id:

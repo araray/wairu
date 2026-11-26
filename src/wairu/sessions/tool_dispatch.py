@@ -2398,7 +2398,7 @@ class ToolDispatcher:
 
             if not self.supports_planning():
                 raise UnsettledTurn("contract_changed", "Planning requires recorded native tool feedback")
-            plan_tool = plan_proposal_tool(receipts.opened["version"])
+            plan_tool = plan_proposal_tool(receipts.session_profile)
         tool_entries = await asyncio.to_thread(
             self._aggregate_tools, **({"guarded_peers": True} if guarded_peers else {}),
             **({"local_only": True} if planning else {}),
@@ -2856,7 +2856,7 @@ class ToolDispatcher:
                 guard = self._spend_guard if steered else None
                 admissions = guard.admissions if guard else None
                 self._observe_result_ids = tuple(pending_reads)
-                self._suppress_model_text = tool_stall is not None
+                self._suppress_model_text = tool_stall is not None or response_schema is not None
                 if repair_tools and llmcore_tools:
                     self._tool_proposal_validator = partial(
                         _valid_retained_proposal, catalog={tool.name: tool.parameters for tool in llmcore_tools},
@@ -4130,7 +4130,7 @@ class ToolDispatcher:
         ):
             from wairu.sessions.session_plans import plan_proposal_tool, record_plan_proposal
 
-            if definition is not plan_proposal_tool(receipts.opened["version"]):
+            if definition is not plan_proposal_tool(receipts.session_profile):
                 raise UnsettledTurn("contract_changed", "The plan proposal handler changed")
             if receipts.budget_id:
                 await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)

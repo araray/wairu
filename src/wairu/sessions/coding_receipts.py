@@ -94,6 +94,7 @@ POOLED_INTERACTIVE_RECEIPT_VERSION = 13
 SWARM_INTERACTIVE_RECEIPT_VERSION = 14
 HEADLESS_CONTEXT_TURN_VERSION = 24
 HEADLESS_ROUTE_TURN_VERSION = 25
+STRUCTURED_INTERACTIVE_TURN_VERSION = 26
 # Older readers must refuse these profiles before resuming a turn with an output contract.
 STRUCTURED_CODING_VERSIONS = {
     CODING_RECEIPT_VERSION: 15,
@@ -453,6 +454,17 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = body.get("version")
+            structured_interactive = version == STRUCTURED_INTERACTIVE_TURN_VERSION
+            if structured_interactive:
+                version = body.get("response_schema_profile_version")
+                repair = body.get("response_repair_instruction")
+                if (self.stream_category != "coding" or not body.get("parent_session")
+                        or version not in (*_INTERACTIVE_VERSIONS, *PLAN_TURN_VERSIONS, TASK_TURN_VERSION,
+                                           SWARM_INTERACTIVE_RECEIPT_VERSION, PROGRAM_TURN_VERSION, ACP_PROGRAM_TURN_VERSION)
+                        or not isinstance(repair, str) or not repair.strip() or len(repair.encode()) > 65_536):
+                    raise ValueError("Invalid interactive response schema profile")
+            elif {"response_schema_profile_version", "response_repair_instruction"} & body.keys():
+                raise ValueError("Unsupported interactive response schema profile")
             if version == HEADLESS_ROUTE_TURN_VERSION:
                 from wairu.repl.startup_route import read_route_record
 
@@ -534,7 +546,7 @@ class CodingReceipts(JournalWriter):
                 *_BUDGETED_VERSIONS, *_INTERACTIVE_VERSIONS,
             ):
                 raise ValueError("Unsupported coding turn receipt version")
-            if version in STRUCTURED_CODING_VERSIONS.values():
+            if structured_interactive or version in STRUCTURED_CODING_VERSIONS.values():
                 self.response_schema = ResponseSchema.from_record(body.get("response_schema"))
             elif "response_schema" in body:
                 raise ValueError("Unexpected recorded response schema")
@@ -1867,6 +1879,9 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid task admission")
             body["task_profile_version"] = version
             version = TASK_TURN_VERSION
+        if "response_schema" in body:
+            body["response_schema_profile_version"] = version
+            version = STRUCTURED_INTERACTIVE_TURN_VERSION
 
         followup = submission if isinstance(submission, BackgroundFollowup) else None
         local_followup = submission if isinstance(submission, Followup) else None
@@ -1946,14 +1961,18 @@ class CodingReceipts(JournalWriter):
     @property
     def version(self) -> int | None:
         for key in ("swarm_profile", "program_profile_version", "plan_profile_version", "task_profile_version",
-                    "headless_context_profile_version", "headless_route_profile_version", "version"):
+                    "headless_context_profile_version", "headless_route_profile_version", "response_schema_profile_version", "version"):
             if key in self.opened:
                 return self.opened[key]
         return None
 
     @property
     def planning(self) -> bool:
-        return self.opened.get("version") in PLAN_TURN_VERSIONS
+        return self.session_profile in PLAN_TURN_VERSIONS
+
+    @property
+    def session_profile(self) -> int | None:
+        return self.opened.get("response_schema_profile_version", self.opened.get("version"))
 
     @property
     def interactive(self) -> bool:

@@ -477,7 +477,8 @@ def recorded_display_turns(journal, workspace: str, parent: str, session_id: str
                 SELECT s.id AS turn_id, opening.at AS asked_at, closing.at AS answered_at,
                        json_extract(opening.body,'$.display_prompt') AS prompt,
                        json_type(opening.body,'$.background_reply') IS NOT NULL AS background,
-                       json_extract(closing.body,'$.response') AS response
+                       json_extract(closing.body,'$.response') AS response,
+                       json_extract(closing.body,'$.response_validation.reason') AS response_validation_reason
                 FROM streams s
                 JOIN events opening ON opening.stream=s.id AND opening.seq=1
                 JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
@@ -509,6 +510,7 @@ def recorded_transcript_ranges(journal, workspace: str, parent: str, session_id:
                        json_extract(opening.body,'$.display_prompt') AS prompt,
                        json_type(opening.body,'$.background_reply') IS NOT NULL AS background,
                        json_extract(closing.body,'$.response') AS response,
+                       json_extract(closing.body,'$.response_validation.reason') AS response_validation_reason,
                        json_extract(attempt.body,'$.fork_boundary.count') AS end,
                        json_extract(attempt.body,'$.fork_boundary.assistant_id') AS assistant_id,
                        json_extract(attempt.body,'$.fork_boundary.digest') AS digest,

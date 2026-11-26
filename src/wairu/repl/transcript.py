@@ -7,6 +7,7 @@ from typing import Any
 
 from wairu.sessions.background_questions import background_answer_text
 from wairu.sessions.journal import contract_bytes
+from wairu.sessions.response_schema import response_failure_text
 
 
 def _role(message) -> str:
@@ -40,8 +41,11 @@ def recorded_turn_rows(turn: dict) -> Iterable[dict]:
         yield tool_text_row(message, turn["turn_id"])
     for message in turn.get("steering", ()):
         yield steering_row(message, turn["turn_id"])
-    if turn["response"]:
-        yield _row("assistant", turn["response"], turn["answered_at"])
+    response = turn["response"]
+    if reason := turn.get("response_validation_reason"):
+        response = response_failure_text(reason)
+    if response:
+        yield _row("assistant", response, turn["answered_at"])
 
 
 async def copy_last_reply(rows: list[dict], *, suspend=None) -> str:

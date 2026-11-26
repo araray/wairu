@@ -886,6 +886,26 @@ class REPLCommandHandler:
         console.print("[green]✓ Session saved[/green]")
         return True
 
+    @command("schema", options=("off",), help="Show, set or clear the response schema for new turns. /schema [FILE|off]")
+    async def _cmd_schema(self, args: str) -> bool:
+        from wairu.sessions.response_schema import ResponseSchema
+
+        try:
+            parts = shlex.split(args)
+            if len(parts) > 1:
+                raise ValueError("Use /schema [FILE|off]. Quote paths containing spaces.")
+            if parts == ["off"]:
+                self.session.response_schema = None
+            elif parts:
+                if getattr(self.session, "_record_coding_turns", False) is not True or self.session.active_engine != "lite":
+                    raise ValueError("Response schemas require recorded Lite. Start Wairu with --record-turns.")
+                self.session.response_schema = await asyncio.to_thread(ResponseSchema.read, Path(parts[0]).expanduser())
+            schema = getattr(self.session, "response_schema", None)
+            console.print(f"Response schema {schema.digest} for new turns" if schema else "Response schema off for new turns")
+        except (OSError, ValueError) as exc:
+            console.print(str(exc), markup=False)
+        return True
+
     @command(
         "model",
         aliases=("models",),

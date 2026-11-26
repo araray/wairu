@@ -133,3 +133,8 @@ class ResponseSchema:
             "structured_response": check.value,
             "response_validation": {"status": "valid", **metadata},
         }
+
+
+def response_failure_text(reason: str) -> str:
+    label = reason.replace("_", " ")
+    return f"The model did not produce a valid structured response ({label})."

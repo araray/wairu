@@ -1149,6 +1149,105 @@ def test_uncommitted_shell_spill_is_inaccessible_after_a_hard_kill(workspace):
     assert (workspace / "checks").read_text() == "file checked\n"
 
 
+def test_interactive_schema_keeps_tool_feedback_and_repairs_after_process_death(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.repl.transcript import recorded_turn_rows
+    from wairu.sessions.session_history import recorded_transcript_ranges
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    # Stop after the repair is committed, before the replacement model request.
+    program = """import os
+from wairu.cli.main import app
+from wairu.sessions.coding_receipts import CodingReceipts
+add = CodingReceipts.add
+async def interrupted(self, kind, command, **body):
+    result = await add(self, kind, command, **body)
+    if kind == 'response.repair_requested':
+        os._exit(73)
+    return result
+CodingReceipts.add = interrupted
+app()
+"""
+    source = tmp_path / "source.txt"
+    source.write_text("Verified fixture value\n")
+    schema_path = tmp_path / "report schema.json"
+    schema = {"type": "object", "required": ["finding"], "additionalProperties": False,
+              "properties": {"finding": {"type": "string"}}}
+    schema_path.write_text(json.dumps(schema))
+    structured = {"finding": "GOAL_COMPLETE is literal JSON text."}
+
+    class StructuredScript(Script):
+        def answer(self, body):
+            messages = body["messages"]
+            history = json.dumps(messages)
+            if replacement.TITLE in history and not body.get("tools"):
+                return "Structured fixture"
+            feedback = [row for row in messages if row["role"] == "tool"]
+            if "Record a repeated validation failure" in history:
+                return "UNVALIDATED_PRIVATE_CANDIDATE"
+            if not feedback:
+                assert body.get("tools") and "validates against the following JSON Schema" in history
+                return "read-source", "read_file_lines", {"path": source.name, "limit": 1}
+            assert "Verified fixture value" in feedback[-1]["content"]
+            if body.get("tools"):
+                return '{"wrong":"UNVALIDATED_PRIVATE_CANDIDATE"}'
+            return json.dumps(structured)
+
+    fixture = StructuredScript()
+    with replacement.serve(fixture) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color")
+        profile = tmp_path / "wairu.toml"
+        cli = ["--config", str(profile), "run", "--engine", "lite", "--tui-backend", "avui"]
+        original = [sys.executable, "-c", program, *cli, "--record-turns", "--response-schema", str(schema_path)]
+        with Peer(original, env, tmp_path, 65, tmp_path / "schema-cut.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Collect a verified finding.\r")
+            assert peer.process.wait(timeout=25) == 73
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [row] = journal.streams(str(tmp_path), "coding")
+        turn = CodingReceipts(journal, str(tmp_path), row["id"])
+        turn.load()
+        assert turn.interactive and turn.response_schema.document == schema
+        assert turn.response_repair == {"step": 2, "reason": "schema_mismatch"}
+        assert turn.closed is None and len(turn.results) == 1
+        schema_path.unlink()
+        launcher = Path(sys.executable).with_name("wairu")
+        with Peer([str(launcher), *cli, "--resume-turn", turn.id], env, tmp_path, 75,
+                  tmp_path / "schema-resume.log") as peer:
+            peer.terminal(b"GOAL_COMPLETE is literal JSON text.")
+            peer.terminal(b"turn 1")
+            schema_path.write_text(json.dumps(schema))
+            peer.send(f"/schema {shlex.quote(str(schema_path))}\r".encode())
+            peer.terminal(b"for new turns")
+            peer.send(b"Record a repeated validation failure.\r")
+            peer.terminal(b"The model did not produce a valid structured response")
+            peer.terminal(b"turn 2")
+            peer.send(b"/schema off\r")
+            peer.terminal(b"Response schema off for new turns")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=12) == 0
+        turn.load()
+        assert turn.closed["structured_response"] == structured and len(turn.results) == 1
+        assert turn.closed["response_validation"]["repair_attempts"] == 1
+        newest = journal.streams(str(tmp_path), "coding")[0]
+        failed = CodingReceipts(journal, str(tmp_path), newest["id"])
+        failed.load()
+        assert failed.closed["response_validation"]["status"] == "invalid_response"
+        assert failed.closed["response_validation"]["repair_attempts"] == 1
+        ranges = recorded_transcript_ranges(
+            journal, str(tmp_path), failed.opened["parent_session"], failed.opened["llmcore_session_id"],
+        )
+        failed_range = next(row for row in ranges if row["turn_id"] == failed.id)
+        assert "valid structured response" in list(recorded_turn_rows(failed_range))[-1]["content"]
+        assert b"UNVALIDATED_PRIVATE_CANDIDATE" not in (tmp_path / "schema-resume.log").read_bytes()
+        assert not fixture.failures
+
+
 def test_installed_next_delivers_the_verifier_tail_in_first_feedback(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     from benchmarks import replacement

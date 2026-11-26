@@ -287,7 +287,7 @@ Provider: [cyan]{provider}[/cyan] | Model: [cyan]{model}[/cyan]"""
     )
 
 
-def display_assistant_message(message: str) -> None:
+def display_assistant_message(message: str, *, literal: bool = False) -> None:
     """
     Display an assistant message with markdown rendering.
 
@@ -296,8 +296,9 @@ def display_assistant_message(message: str) -> None:
     """
     console.print()
 
-    # Check if message contains code blocks
-    if "```" in message:
+    if literal:
+        console.print(Text.assemble(("Wairu: ", "bold cyan"), message))
+    elif "```" in message:
         # Render as markdown for proper code highlighting
         console.print(Markdown(message))
     else:

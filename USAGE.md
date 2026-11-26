@@ -7011,6 +7011,13 @@ Resume a recorded run with its saved schema and the original approval flags.
 You can omit `--response-schema` on resume, even if the file has moved. If you
 provide the file, its canonical schema digest must match the recorded one.
 
+For an interactive session, use `wairu run --record-turns --response-schema
+./report.schema.json`. In AVUI or the classic terminal, `/schema FILE` selects
+a schema for new turns, `/schema` shows the current selection, and `/schema off`
+clears it. The terminal shows the validated JSON or a validation failure after
+the one correction opportunity. A recorded turn resumes with its original
+schema and correction instruction even if the schema file has moved.
+
 ### Attach a companion client to a recorded turn
 
 Launch `wairu host` in the same workspace as a recorded turn. The process

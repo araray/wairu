@@ -35,6 +35,7 @@ from wairu.tui.components import display_error, display_welcome
 
 if TYPE_CHECKING:
     from wairu.repl.startup_route import StartupRoute
+    from wairu.sessions.response_schema import ResponseSchema
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -117,6 +118,7 @@ def run_command(
     next_profile: bool = False,
     effort: str | None = None,
     route: str | None = None,
+    response_schema: "ResponseSchema | None" = None,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -212,6 +214,12 @@ def run_command(
     if early_config is None:
         early_config = _load_config_early(config)
     record_turns = record_turns_enabled(early_config, record_turns, next_profile=next_profile, engine=engine)
+    if response_schema is not None and not record_turns:
+        raise ConfigurationError("Interactive response schemas require recorded Lite turns.")
+    if response_schema is not None:
+        if engine is not None and normalize_engine(engine) != "lite":
+            raise ConfigurationError("Interactive response schemas require the Lite engine.")
+        engine = "lite"
     if next_profile and engine is None:
         engine = "lite"
     if budget is not None and (not record_turns or resume_turn is not None):
@@ -265,6 +273,7 @@ def run_command(
                 **({"conversation_resume": True} if continue_session or resume_session is not None else {}),
                 **({"budget": budget} if budget is not None else {}),
                 **({"pool": pool} if pool is not None else {}),
+                **({"response_schema": response_schema} if response_schema is not None else {}),
                 **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
                 **({"trace_workers": True} if trace_workers else {}),
                 **({"trace_http": True} if trace_http else {}),
@@ -332,6 +341,7 @@ async def _run_interactive(
     launch_effort: str | None = None,
     named_launch_route: "StartupRoute | None" = None,
     resume_draft: str = "",
+    response_schema: "ResponseSchema | None" = None,
 ) -> SessionSelection | FreshConversation | None:
     """
     Run the interactive session.
@@ -493,6 +503,7 @@ async def _run_interactive(
         **({"startup_route": startup_route} if startup_route else {}),
         **({"startup_route_is_explicit": True} if named_launch_route is not None else {}),
         **({"record_turns": True} if record_turns else {}),
+        **({"response_schema": response_schema} if response_schema is not None else {}),
         **({"resume_turn": receipts} if receipts else {}),
         **({"budget": budget} if budget is not None else {}),
         **({"pool": pool} if pool and receipts is None else {}),

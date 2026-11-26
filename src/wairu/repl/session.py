@@ -59,6 +59,7 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.deferred_tools import tool_schema_budget_from_config
 from wairu.sessions.journal import contract_digest, default_journal
+from wairu.sessions.response_schema import ResponseSchema, response_failure_text
 from wairu.sessions.session_plans import format_plan, plan_command, plan_document, plan_pin, planning_instruction, read_plan
 from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule, require_guarded_chat
 from wairu.sessions.swarm_scheduling import recorded_capacity_schedule
@@ -243,11 +244,13 @@ class REPLSession:
         restore_session_route: bool = False,
         launch_effort: str | None = None,
         startup_route_is_explicit: bool = False,
+        response_schema: ResponseSchema | None = None,
     ):
         from wairu.repl.recovery import TurnRecovery
 
         self.config_path = config_path
         self.turn_recovery = TurnRecovery(self)
+        self.response_schema = response_schema
         self._owns_provider_keys = provider_keys is None
         self._session_provider_keys = provider_keys if provider_keys is not None else SessionProviderKeys()
         self.provider = provider
@@ -855,6 +858,8 @@ class REPLSession:
             if response:
                 if self._ui is not None:
                     self._ui.assistant_message(response)
+                elif self.response_schema is not None:
+                    display_assistant_message(response, literal=True)
                 else:
                     display_assistant_message(response)
                 self._record_turn("assistant", response)
@@ -1369,6 +1374,12 @@ class REPLSession:
             stream=submission.turn_id if submission is not None else None,
         )
         async with AsyncExitStack() as capture, receipts.coordinate_interactive():
+            response_fields = {}
+            if schema := self.response_schema:
+                runtime = self._require_grimoire_runtime()
+                system_prompt += "\n\n" + runtime.render("wairu/headless/response_schema", schema=schema.text)
+                response_fields = {"response_schema": schema.record,
+                                   "response_repair_instruction": runtime.render("wairu/headless/response_repair")}
             plan = await self._session_plan(execution=True)
             planning = plan_pin(plan)
             accepted = plan.get("execution")
@@ -1460,6 +1471,7 @@ class REPLSession:
                 persona=self._active_persona.name if self._active_persona else None,
                 display_prompt=display_prompt, prompt=prompt, system_prompt=system_prompt,
                 options=options, binding_policy=RECORDED_PROJECT_BINDING,
+                **response_fields,
                 local_skills=GRIMOIRE_SKILLDOC_PROFILE,
                 **({"tool_schema_budget": self._tool_dispatcher.tool_schema_budget}
                    if not planning and self._tool_dispatcher.tool_schema_budget else {}),
@@ -1676,9 +1688,14 @@ class REPLSession:
             dispatcher.capture(recorder) if recorder else nullcontext(),
             capacity,
         ):
+            response_options = {
+                "response_schema": receipts.response_schema,
+                "response_repair_instruction": opened["response_repair_instruction"],
+            } if receipts.response_schema is not None else {}
             while True:
                 turn = await dispatcher.run_turn(
                     opened["prompt"], opened["system_prompt"], receipts=receipts, **opened["options"],
+                    **response_options,
                     **({"swarm_retry": swarm_retry} if swarm_retry else {}),
                     **({"question_prompt": self._prompt_recorded_question} if receipts.interactive_questions else {}),
                 )
@@ -1686,7 +1703,9 @@ class REPLSession:
                     from wairu.sessions.reactive_compaction import publish_recovered_handoff
 
                     await publish_recovered_handoff(self._llmcore, receipts)
-                response = clean_assistant_text(turn.response_text)
+                if receipts.response_schema and turn.structured_output is None:
+                    raise ValueError("The structured turn produced no validated outcome")
+                answer = turn.structured_output or {"response": clean_assistant_text(turn.response_text)}
 
                 def close_turn(db):
                     if receipts.steering_enabled:
@@ -1696,7 +1715,7 @@ class REPLSession:
 
                 try:
                     await receipts.add(
-                        "turn.closed", "", response=response, turn_id=receipts.id, session_id=self.llmcore_session_id,
+                        "turn.closed", "", turn_id=receipts.id, session_id=self.llmcore_session_id, **answer,
                         **({"budget_id": receipts.budget_id} if receipts.budget_id else {}),
                         **receipts.question_markers,
                         **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
@@ -1709,7 +1728,14 @@ class REPLSession:
                     self._recorded_notice(tool_limit_notice(turn.tool_round_limit_reached))
                 if receipts.planning and (await self._session_plan()).get("turn") == receipts.id:
                     self._recorded_notice("Plan ready for review. Use /plan show to inspect the exact revision.")
-                return _UnavailableReply(response) if turn.tool_stop else response
+                return self._recorded_display_answer(receipts.closed)
+
+    @staticmethod
+    def _recorded_display_answer(closing):
+        if reason := closing.get("response_validation", {}).get("reason"):
+            return _UnavailableReply(response_failure_text(reason))
+        response = closing["response"]
+        return _UnavailableReply(response) if closing.get("tool_stop") else response
 
     @property
     def has_turn_to_resume(self) -> bool:
@@ -1785,7 +1811,8 @@ class REPLSession:
                 if receipts.closed is not None:
                     if recorder:
                         recorder.receipt("turn.replayed", receipts.tail)
-                    response = receipts.closed["response"]
+                    response = (self._recorded_display_answer(receipts.closed) if receipts.response_schema
+                                else receipts.closed["response"])
                     if receipts.steering_steps:
                         await self._record_delivered_steering(receipts)
                 else:
@@ -1800,10 +1827,12 @@ class REPLSession:
                     response = await self._drive_recorded_turn(receipts, recorder, swarm_retry=swarm_retry)
             if response:
                 self._record_turn("assistant", response)
-                if self._ui is None:
-                    display_assistant_message(response)
-                else:
+                if self._ui is not None:
                     self._ui.assistant_message(response)
+                elif receipts.response_schema is not None:
+                    display_assistant_message(response, literal=True)
+                else:
+                    display_assistant_message(response)
             self._show_usage_footer()
             return not isinstance(response, _UnavailableReply)
         except UnsettledTurn as exc:
