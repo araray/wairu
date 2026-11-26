@@ -7717,6 +7717,11 @@ in a UTF-8 JSON file of up to 8 KiB. Use `{"success":true,"result":VALUE}` for
 a returned result or `{"success":false,"error":"MESSAGE"}` for a reported
 failure. Wairu labels the result as your observation in model feedback.
 
+In AVUI, open `/recovery pick` and choose **Supply result** for the pending
+MCP effect. Enter the file path, review the JSON and choose **Record
+observation**. Choose **Resume saved turn** when ready. Wairu records the
+previewed JSON even if the file changes after you open it.
+
 `wairu turn recovery TURN_ID` shows the pending effect number and review
 cursor. Record the observation with this command.
 

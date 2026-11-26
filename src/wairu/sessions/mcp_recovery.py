@@ -38,7 +38,7 @@ def _check_size(observation):
         raise ValueError("The observed MCP result must be at most 8 KiB of JSON.")
 
 
-def _read_observation(path):
+def read_mcp_observation(path):
     path = Path(path).expanduser()
     if not path.is_file():
         raise ValueError("Choose a JSON file containing the observed MCP result.")
@@ -99,10 +99,16 @@ def validate_mcp_owner_result(turn, body, sequence):
 
 
 def resolve_mcp_result(turn, effect, at, path):
+    """Attach a result read from an operator-supplied JSON file."""
+    return record_mcp_observation(turn, effect, at, read_mcp_observation(path))
+
+
+def record_mcp_observation(turn, effect, at, observation):
     """Record the supplied result without opening a connector or sending to a model."""
     from wairu.sessions.turn_cancellation import require_no_cancel
 
-    observation = _read_observation(path)
+    _validate_observation(observation)
+    _check_size(observation)
     with turn.claim():
         turn.load()
         parent = turn.opened.get("parent_session", "")

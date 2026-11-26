@@ -3,16 +3,29 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import sqlite3
 from functools import partial
 
+from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
-from avui.widgets import Label, Stack, TextView, TextWrap
+from avui.widgets import Label, Stack, TextInput, TextView, TextWrap
 
 from wairu.host.job_access import plain_output
 from wairu.sessions.turn_recovery import format_turn_recovery, resend_cursor
 from wairu.tui.trace_browser import TraceEntryList
+
+
+class _ResultPath(TextInput):
+    def __init__(self):
+        super().__init__(WidgetConfig("recovery-result-path", tab_index=3))
+        self.set_max_length(4096)
+        self.set_placeholder("Path to observed result JSON")
+        self.on_submit = None
+
+    def submit(self):
+        return self.on_submit(self.value) if self.on_submit else False
 
 
 class RecoveryView(Stack):
@@ -27,11 +40,12 @@ class RecoveryView(Stack):
         self.details = TextView(WidgetConfig("recovery-details", focusable=True, tab_index=2))
         self.details.set_wrap(TextWrap.WORD)
         self.details.set_selectable(True)
+        self.result_path = _ResultPath()
         self.hint = Label("")
-        super().__init__(self.title, self.selection, self.details, self.hint, id="recovery-view")
+        super().__init__(self.title, self.selection, self.details, self.result_path, self.hint, id="recovery-view")
         self.show_summary()
 
-    def _show(self, title, details, choices, *, confirming=False):
+    def _show(self, title, details, choices, *, confirming=False, result_path=None):
         self.confirming = confirming
         self.title.set_text(title)
         self.details.set_text(plain_output(details))
@@ -39,10 +53,15 @@ class RecoveryView(Stack):
         self.actions = {index: action for index, (_, action) in enumerate(choices)}
         self.selection.model.replace_all([{"id": i, "label": label} for i, (label, _) in enumerate(choices)])
         self.selection.move_cursor_edge(False)
-        self.set_tracks([Length.cells(1), Length.cells(len(choices)), Length.fill(), Length.cells(1)])
-        self.hint.set_text("Enter selects · Tab to details · Esc goes back")
+        self.result_path.on_submit = result_path
+        self.result_path.set_value("")
+        self.result_path.set_visibility(Visibility.VISIBLE if result_path else Visibility.HIDDEN)
+        self.set_tracks([Length.cells(1), Length.cells(min(len(choices), 8)), Length.fill(),
+                         Length.cells(int(result_path is not None)), Length.cells(1)])
+        self.hint.set_text("Enter previews · Esc goes back" if result_path else
+                           "Enter selects · Tab to details · Esc goes back")
         if self.tree is not None:
-            self.tree.focus_manager.request_focus(self.selection, "recovery")
+            self.tree.focus_manager.request_focus(self.result_path if result_path else self.selection, "recovery")
 
     def show_summary(self):
         snapshot, review = self.snapshot, self.review
@@ -58,6 +77,11 @@ class RecoveryView(Stack):
                     choices.append((f"Set key for {provider}", partial(self._start, self._configure_provider, review, change=True)))
                 if resend_cursor(snapshot):
                     choices.append(("Review provider resend", self._review_resend))
+                if snapshot["phase"] == "effects":
+                    for effect in snapshot["effects"]:
+                        if effect.get("mcp_result_allowed"):
+                            sequence, tool = effect["sequence"], plain_output(effect["tool"])
+                            choices.append((f"Supply result · #{sequence} · {tool}", partial(self._choose_mcp_path, effect)))
                 if snapshot["phase"] not in {"archive_pending", "context_stopped", "closed", "archived"}:
                     choices.append(("Resume saved turn", partial(self._start, self._resume, review, change=True)))
                 choices.append(("Review archive", partial(self._start, self._review_archive, review, change=True)))
@@ -120,6 +144,40 @@ class RecoveryView(Stack):
 
     async def _configure_provider(self, review):
         message = await self.recovery.configure_provider(review)
+        await self._refresh()
+        self.hint.set_text(plain_output(message))
+
+    def _choose_mcp_path(self, effect):
+        label = f"{effect['tool']} · effect #{effect['sequence']} · step {effect['step'] + 1}"
+        self._show(
+            "Open observed MCP result",
+            f"{label}\nEnter the path to a UTF-8 JSON file with the outcome you verified.",
+            [], confirming=True, result_path=partial(self._open_mcp_result, self.review, effect["sequence"], label),
+        )
+
+    def _open_mcp_result(self, review, effect, label, path):
+        if not path:
+            self.hint.set_text("Enter a path to the result JSON.")
+            return False
+        self._start(self._preview_mcp_result, review, effect, label, path, change=True)
+        return True
+
+    async def _preview_mcp_result(self, review, effect, label, path):
+        observation = await self.recovery.preview_mcp_result(review, path)
+        payload = json.dumps(observation, ensure_ascii=True, separators=(",", ": "))
+        self._show(
+            "Review observed MCP result",
+            f"{label}\nReviewed through #{review.cursor}\n\n{payload}\n\n"
+            "Record your observation, then resume separately when ready.",
+            [
+                ("Back to recovery", self.show_summary),
+                ("Record observation", partial(self._start, self._record_mcp_result, review, effect, observation, change=True)),
+            ],
+            confirming=True,
+        )
+
+    async def _record_mcp_result(self, review, effect, observation):
+        message = await self.recovery.record_mcp_result(review, effect, observation)
         await self._refresh()
         self.hint.set_text(plain_output(message))
 

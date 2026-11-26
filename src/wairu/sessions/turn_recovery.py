@@ -236,7 +236,7 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         if row.get("mcp_result_allowed") and not live and phase == "effects":
             if surface == "cli":
                 lines.append(f"wairu turn resolve-mcp {ident} {row['sequence']} --at {at} --result RESULT.json")
-            elif surface in {"owner", "picker"}:
+            elif surface == "owner":
                 lines.append(f"/resolve-mcp {ident} {row['sequence']} {at} RESULT.json")
     if settled := snapshot.get("settled_tools"):
         lines.append(f"Settled tool results · {settled:,}")

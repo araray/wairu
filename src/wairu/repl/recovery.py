@@ -124,7 +124,7 @@ class TurnRecovery:
         return f"Authorization #{receipt['sequence']} is already recorded. Use /recovery for the current step."
 
     async def resolve_mcp(self, args: str) -> str:
-        from wairu.sessions.mcp_recovery import resolve_mcp_result
+        from wairu.sessions.mcp_recovery import read_mcp_observation
 
         try:
             ident, effect, cursor, path = shlex.split(args)
@@ -134,7 +134,21 @@ class TurnRecovery:
         except ValueError:
             raise ValueError("Use /resolve-mcp TURN_ID EFFECT CURSOR RESULT_FILE from /recovery.") from None
         review = RecoveryReview(str(Path.cwd().resolve()), turn_id, int(cursor))
-        receipt = await asyncio.to_thread(resolve_mcp_result, self._turn(review), int(effect), review.cursor, path)
+        observation = await asyncio.to_thread(read_mcp_observation, path)
+        return await self.record_mcp_result(review, int(effect), observation)
+
+    async def preview_mcp_result(self, review: RecoveryReview, path: str) -> dict:
+        from wairu.sessions.mcp_recovery import read_mcp_observation
+
+        turn = await self._pending(review)
+        if await asyncio.to_thread(turn.claimed):
+            raise ValueError("Another coordinator owns this turn.")
+        return await asyncio.to_thread(read_mcp_observation, path)
+
+    async def record_mcp_result(self, review: RecoveryReview, effect: int, observation: dict) -> str:
+        from wairu.sessions.mcp_recovery import record_mcp_observation
+
+        receipt = await asyncio.to_thread(record_mcp_observation, self._turn(review), effect, review.cursor, observation)
         return f"Recorded operator-observed MCP outcome at #{receipt['result_sequence']}. Use /resume-turn to continue."
 
     async def archive(self, review: RecoveryReview) -> str:

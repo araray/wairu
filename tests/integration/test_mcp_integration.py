@@ -17,6 +17,7 @@ import json
 import os
 import signal
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
@@ -178,6 +179,90 @@ class TestMCPEndToEnd:
         assert [json.loads(line) for line in calls.read_text().splitlines()] == [
             [mode, {}], ["record_message", {"text": "run after confirmation"}],
         ]
+        assert len(fixture.requests) == 2 and not fixture.failures
+
+    def test_avui_reviews_the_exact_observed_mcp_result_before_resuming(self, tmp_path, monkeypatch):
+        from benchmarks import replacement
+        from tests.integration.test_repl_route_picker import Script
+        from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive
+        from wairu.sessions.journal import SessionJournal
+
+        pytest.importorskip("avui")
+        entry = Path(sys.executable).with_name("wairu-next")
+        if not entry.is_file():
+            pytest.skip("Requires the installed NEXT entry point")
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+        from replacement_interactive import Peer
+
+        class InterruptedCall(Script):
+            def answer(self, body):
+                if len(self.requests) == 1:
+                    return "lost-result", "fixture__disconnect", {}
+                assert len(self.requests) == 2
+                call, reply = replacement.native_feedback(body["messages"], "lost-result")
+                assert call == ("call", "fixture__disconnect") and reply[0] == "reply"
+                assert json.loads(reply[1]) == {"source": "operator_observation", "result": "saved remote result"}
+                return "Used the reviewed result."
+
+        fixture = InterruptedCall()
+        calls = tmp_path / "mcp-calls.jsonl"
+        observed = tmp_path / "observed result.json"
+        observed.write_text("{bad-json")
+        with replacement.serve(fixture) as endpoint:
+            env, _ = replacement.configure("wairu", tmp_path, endpoint)
+            env["TERM"] = "xterm-256color"
+            config = tmp_path / "wairu.toml"
+            with config.open("a") as profile:
+                profile.write(f'\n[wairu.mcp.servers.fixture]\ncommand={json.dumps(sys.executable)}\n'
+                              f'args={json.dumps([str(CATALOG_SERVER), str(calls), "disconnect"])}\n'
+                              'allow=["disconnect"]\n')
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
+            workspace = str(tmp_path.resolve())
+            with Peer([str(entry), "--config", str(config), "run", "--session", "owner"], env, tmp_path, 70,
+                      tmp_path / "mcp-recovery.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"Run the requested MCP call.\r")
+                peer.terminal(b"has no confirmed result")
+                identifier = pending_interactive(journal, workspace, "owner")
+                assert identifier and len(fixture.requests) == 1
+                turn = CodingReceipts(journal, workspace, identifier, parent="owner")
+                turn.load()
+                cursor = turn.tail
+                assert len(turn.effects) == 1 and not turn.results
+
+                peer.send(b"/recovery pick\r")
+                peer.terminal(b"Supply result")
+                peer.send(b"\r")
+                peer.terminal(b"Path to observed result JSON")
+                peer.send(observed.name.encode() + b"\r")
+                peer.terminal(b"Use valid UTF-8 JSON")
+                observed.write_text('{"success":true,"result":"saved remote result"}')
+                peer.send(b"\r")
+                peer.terminal(b"saved remote result")
+                turn.load()
+                assert turn.tail == cursor and len(fixture.requests) == 1
+
+                observed.write_text('{"success":true,"result":"unreviewed replacement"}')
+                peer.send(b"\x1b[B\r")
+                peer.terminal(b"Recorded operator-observed MCP outcome")
+                turn.load()
+                [result] = turn.results.values()
+                assert result["result"]["result"]["result"] == "saved remote result"
+                assert result["mcp_owner_result"]["reviewed_at"] == cursor
+                assert len(fixture.requests) == 1
+                peer.send(b"\r")
+                peer.terminal(b"Used the reviewed result.")
+                turn.load()
+                while not turn.closed:
+                    assert peer.process.poll() is None and time.monotonic() < peer.deadline
+                    time.sleep(0.02)
+                    turn.load()
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+
+        turn.load()
+        assert turn.closed["response"] == "Used the reviewed result."
+        assert [json.loads(line) for line in calls.read_text().splitlines()] == [["disconnect", {}]]
         assert len(fixture.requests) == 2 and not fixture.failures
 
     @pytest.mark.parametrize("committed", [True, False], ids=["settled", "unsettled"])
