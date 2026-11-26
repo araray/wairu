@@ -2930,6 +2930,9 @@ def test_avui_tool_stall_pauses_followups_at_turn_settlement(workspace, monkeypa
         peer.terminal(b"Enter sends")
         assert queue.entries() == [paused]
         assert not (workspace / "owner-prompts").exists()
+        peer.send(b"/trace loops\r")
+        peer.terminal(b"Wairu stopped after identical failed rounds")
+        peer.terminal(f"receipt #{turn.tool_stall['sequence']}".encode())
         peer.send(b"/queue resume\r")
         peer.terminal(b"Local draft completed.")
         peer.send(b"/quit\r")

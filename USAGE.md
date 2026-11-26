@@ -3277,6 +3277,29 @@ what the audit can conclude about additions and removals. Council seats and
 rounds have separate comparison histories. The audit reads private capture
 metadata and omits raw schemas, extension names, and fingerprint values.
 
+### Diagnose repeated tool work
+
+Run `/trace loops` in AVUI or the classic terminal to inspect the pending or
+most recent recorded turn in your conversation. Supply `--turn TURN_ID` or a
+private coding-turn capture to inspect another turn from this workspace.
+
+```sh
+wairu trace loops --turn TURN_ID --tree
+wairu trace loops capture.jsonl
+```
+
+The report verifies the turn's journal receipts, so it covers recorded work
+across restarts and works without a capture file. It shows the saved stop
+receipt when Wairu halted after two identical failed rounds. For advisory
+patterns, it reports equal tool inputs and outcomes across at least three
+model steps within 20 proposals. Steering and a missing tool result start a
+new window. Completed shell commands compare by their outcome without local
+job IDs or elapsed time. An equal outcome can be a valid recheck. Inspect the
+cited steps and result sequences with `/trace timeline --turn TURN_ID`.
+
+JSON is the shell default. Both forms show coverage and omit tool arguments,
+result bodies, extension names and equality fingerprints.
+
 ### Save private notes and reopen their trace checkpoint
 
 Use a native capture in the workspace where you want to keep the notes.

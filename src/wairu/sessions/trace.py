@@ -1052,6 +1052,18 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
         if len(parts) not in (2, 3):
             raise ValueError("Use /trace explain FILE [CALL]")
         return format_trace_explanation(explain_trace_call(*parts[1:]))
+    if parts[:1] == ["loops"]:
+        from wairu.sessions.trace_loops import format_trace_loops, inspect_trace_loops
+
+        if len(parts) == 1:
+            report = inspect_trace_loops(conversation=conversation)
+        elif len(parts) == 2 and not parts[1].startswith("--"):
+            report = inspect_trace_loops(path=parts[1])
+        elif len(parts) == 3 and parts[1] == "--turn":
+            report = inspect_trace_loops(turn_id=parts[2])
+        else:
+            raise ValueError("Use /trace loops [FILE | --turn TURN_ID]")
+        return format_trace_loops(report)
     if parts and parts[0] in ("find", "queries"):
         from wairu.sessions.trace_find import trace_find_command
 

@@ -2446,7 +2446,7 @@ class WairuAvui:
                 self._mount_trace_browser(first.report, follower=follower, update=first)
                 return
             if text is None:
-                text = await asyncio.to_thread(inspect_trace_command, args)
+                text = await asyncio.to_thread(inspect_trace_command, args, conversation=conversation)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self._show_report(str(exc), TranscriptStatus.FAILED)
         else:

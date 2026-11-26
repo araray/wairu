@@ -1772,7 +1772,7 @@ class REPLCommandHandler:
 
     @command(
         "trace", options=("ancestry", "body", "checkpoint", "diff", "effect", "explain", "find", "http", "inputs",
-                          "latest", "note", "notes", "open", "queries", "recent", "timeline", "timing", "tools"),
+                          "latest", "loops", "note", "notes", "open", "queries", "recent", "timeline", "timing", "tools"),
         help=("Inspect private or shareable traces\n"
               "/trace                             Inspect the pending or newest turn from the journal\n"
               "/trace timeline [--turn TURN_ID]   Open a recorded turn and its linked captures\n"
@@ -1783,6 +1783,7 @@ class REPLCommandHandler:
               "/trace open CAPTURE_ID             Open a capture from the list\n"
               "/trace diff FILE LEFT RIGHT         Compare prepared inputs\n"
               "/trace explain FILE [CALL]                     Follow a tool call and its receipts\n"
+              "/trace loops [FILE | --turn ID]     Inspect repeated tools and saved stalls\n"
               "/trace find FILE [FILE ...] --where CONDITION   Search captured attempts\n"
               "/trace find --recent [--where CONDITION]        Search this conversation's captures\n"
               "/trace find --where CONDITION --save NAME      Save a workspace predicate\n"

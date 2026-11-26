@@ -501,11 +501,10 @@ def inspect_local_timeline(paths: list[Path], *, turn_id: str | None = None, par
     return report
 
 
-def inspect_conversation_timeline(conversation: str | None) -> dict:
+def conversation_timeline_turn(journal, workspace, conversation: str | None) -> str:
     """Open the pending recorded turn, or the newest turn owned by the current conversation."""
     if not conversation:
         raise ValueError("No open Wairu conversation")
-    journal, workspace = default_journal(), str(Path.cwd().resolve())
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
@@ -522,6 +521,11 @@ def inspect_conversation_timeline(conversation: str | None) -> dict:
         turn = None
     if turn is None:
         raise ValueError("No recorded coding turns in this conversation.")
+    return turn
+
+
+def inspect_conversation_timeline(conversation: str | None) -> dict:
+    turn = conversation_timeline_turn(default_journal(), str(Path.cwd().resolve()), conversation)
     return inspect_local_timeline([], turn_id=turn, parent=conversation)
 
 
