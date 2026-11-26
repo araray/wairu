@@ -884,8 +884,8 @@ For Wairu it also checks the durable retry receipt and replays the closed
 turn. Pass the executable and build label for each arm you want to compare.
 Use `post-edit-429-restart` or `post-verifier-429-restart` with `--wairu`
 alone to kill the host after it commits the retry receipt. The grader opens
-the saved turn with the original route and approval options and verifies that
-the same request waits for the saved deadline. It also checks that the edit
+the turn with its saved route and original tool approval options and verifies
+that the same request waits for the saved deadline. It also checks that the edit
 and verifier each run once and that replay sends no new request.
 
 From the owner terminal, `/recovery` shows the pending turn's journal cursor,
@@ -4735,10 +4735,11 @@ wairu --record-turn -p 'Review the current changes' --model deepseek:deepseek-v4
 models whose bundled metadata doesn't cover the selected effort, startup
 checks the provider's model listing before accepting the route. If validation
 fails, the terminal explains why and lets you choose another route. A headless
-recorded run saves the exact provider, model and effort before sending. Resume
-with `wairu --resume-turn ID` and the original approval options. If the provider
-destination changed, Wairu stops before resending. `wairu turn show ID` shows the
-saved selection.
+recorded Lite run saves the exact provider, model and effort before sending when
+you choose a direct route, including with `--provider INSTANCE --model MODEL`.
+Resume with `wairu --resume-turn ID` and the original approval options. If the
+provider destination changed, Wairu stops before resending. Use `wairu turn
+show ID` to see the saved selection.
 
 These switches apply to the current conversation. `/model ... --effort LEVEL`
 selects an explicit supported effort in Lite. Wairu remembers explicit route

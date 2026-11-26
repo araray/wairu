@@ -231,7 +231,7 @@ def test_installed_next_provider_flag_uses_the_instance_default(tmp_path, monkey
     assert request["body"]["model"] == model and not fixture.failures
 
 
-@pytest.mark.parametrize("selection", ["explicit", "named", "provider-default", "legacy"])
+@pytest.mark.parametrize("selection", ["explicit", "named", "provider-default", "split-flags", "legacy"])
 def test_headless_route_is_pinned_through_process_death(tmp_path, monkeypatch, selection):
     fixture = Script(use_tool=True)
     with replacement.serve(fixture) as base:
@@ -243,9 +243,18 @@ def test_headless_route_is_pinned_through_process_death(tmp_path, monkeypatch, s
             .replace('[providers.deepseek]', '[providers.alt]\ntype="deepseek"')
             + f'\n[wairu]\ndefault_model="{profile_model}"\n'
         )
+        if selection == "legacy":
+            profile_text = profile_text.replace('default_provider="deepseek"', 'default_provider="alt"')
+        if selection == "split-flags":
+            profile_text += (
+                f'\n[providers.fallback]\ntype="deepseek"\nbase_url="{base}/fallback/v1"\n'
+                f'api_key="{replacement.KEY}"\ndefault_model="alternate-model"\n'
+                '\n[routing]\nenabled=true\ndefault_pool="review"\n'
+                '[routing.pools.review]\ntargets=["deepseek:alternate-model#fallback"]\n'
+            )
         profile.write_text(profile_text)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
-        model = profile_model if selection == "legacy" else instance_model
+        model = {"legacy": profile_model, "split-flags": "example-team/a-model:tag"}.get(selection, instance_model)
         effort = "max" if selection in {"explicit", "named"} else None
         if selection == "named":
             scope = startup_route.session_provider_scope(SimpleNamespace(config_path=profile), "alt")
@@ -258,6 +267,8 @@ def test_headless_route_is_pinned_through_process_death(tmp_path, monkeypatch, s
             route_flags = ("--model", f"alt:{model}", "--effort", effort)
         elif selection == "provider-default":
             route_flags = ("--provider", "alt")
+        elif selection == "legacy":
+            route_flags = ("--model", model)
         else:
             route_flags = ("--provider", "alt", "--model", model)
         (tmp_path / "source.txt").write_text("Fixture evidence.\n")
@@ -304,7 +315,11 @@ main()
         assert len(fixture.requests) == 1
 
         profile.write_text(profile_text.replace(instance_model, profile_model)
-                           if selection == "provider-default" else profile_text)
+                           if selection in {"provider-default", "split-flags"} else profile_text)
+        if selection == "split-flags":
+            wrong_model = run(["-m", "wairu.cli.main"], "--resume-turn", turn.id, "--model", "different-model")
+            assert wrong_model.returncode == 1 and json.loads(wrong_model.stdout)["state"] == "contract_changed"
+            assert len(fixture.requests) == 1
         if selection == "named":
             startup_route._write_named_route(
                 profile, "deep", startup_route.StartupRoute(RouteChoice("alt", "deepseek-chat"), scope),
@@ -318,6 +333,8 @@ main()
     assert len(fixture.requests) == 2 and not fixture.failures
     for request in fixture.requests:
         assert request["body"]["model"] == model
+        if selection == "split-flags":
+            assert request["path"] == "/v1/chat/completions"
         if effort is not None:
             assert request["body"]["reasoning_effort"] == effort
             assert request["body"]["thinking"] == {"type": "enabled"}

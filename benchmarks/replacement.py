@@ -588,7 +588,7 @@ def resume_cooldown(command, flags, env, root, script, timeout):
         and pending.get("authorization_sequence") == sequence and len(script.requests) == script.step + 1
     )
     mtime = (script.workspace / "quote.py").stat().st_mtime_ns
-    resume = [*flags[:2], "--engine", "lite", "--provider", "deepseek", "--model", MODEL,
+    resume = [*flags[:2], "--engine", "lite",
               "--allowed-tools", ",".join(TOOLS["wairu"]), "--output-format", "json",
               "--resume-turn", turn, "--trace-file", str(root / "restored.jsonl")]
     outcome = invoke(command, resume, env, script.workspace, timeout)

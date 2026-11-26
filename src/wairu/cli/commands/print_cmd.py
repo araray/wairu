@@ -281,7 +281,7 @@ def print_command(
             return EXIT_FATAL
     direct_route = (
         resume_turn is None and effective_engine == "lite" and budget is None
-        and (qualified or effort is not None or provider_default_model)
+        and (qualified or effort is not None or provider_default_model or (record_turn and provider is not None))
     )
 
     # F6: the memory plugin resolves its [wairu.memory] long_term gate from
