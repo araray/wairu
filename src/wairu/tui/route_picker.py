@@ -27,6 +27,7 @@ from wairu.repl.route_picker import (
     detached_route_choice,
     effort_choices,
     local_model_routes,
+    matching_local_routes,
     matching_model_ids,
     model_preview,
     prepare_provider_selection,
@@ -389,19 +390,19 @@ class RoutePicker:
 
     def _render_local_matches(self, query):
         rows = self.local_models_page
-        matches = matching_model_ids(rows, query)
+        matches = matching_local_routes(rows, query)
         self.matches = len(matches)
         choices = []
         subdued = []
         for reference in matches:
-            row = rows[reference]
+            row = rows[reference].provider
             if row.needs_key or row.credential == "external setup":
                 subdued.append(len(choices))
             _, _, model = reference.partition(":")
             choices.append((f"{reference} · {row.credential_label}", partial(self._open_local_model, row.name, model)))
         self.title.set_text(f"Find a model across providers · {self.matches} of {len(rows)} local routes")
         self._options(choices, back=self.providers, subdued=set(subdued))
-        self.hint.set_text("Type a provider or model · ↑↓ Choose · Enter selects · Esc cancels")
+        self.hint.set_text("Filter by name or has:vision · ↑↓ Choose · Enter selects · Esc cancels")
 
     def _open_local_model(self, provider, model):
         self.hint.set_text("Preparing provider…")

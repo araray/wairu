@@ -1300,7 +1300,20 @@ async def test_classic_model_pick_opens_the_requested_provider(monkeypatch, caps
     assert prompt.await_count == 3
 
 
-async def test_classic_model_find_uses_local_route_and_confirms_before_switch(monkeypatch):
+def _install_capable_model(session, model):
+    from llmcore.model_cards import ModelCard
+    from llmcore.model_cards.schema import ModelCardSummary
+
+    card = ModelCard.model_validate({
+        "model_id": model, "provider": "openrouter", "model_type": "chat", "source": "user",
+        "capabilities": {"tool_use": True, "vision": True, "structured_output": True},
+    })
+    session._llmcore.list_chat_model_cards = lambda provider: [ModelCardSummary.from_card(card)]
+    session._llmcore.get_chat_model_card = lambda provider, name: card if name == model else None
+
+
+@pytest.mark.parametrize("query", ["team chat:2026", "team has:vision has:tools"])
+async def test_classic_model_find_uses_local_route_and_confirms_before_switch(monkeypatch, query):
     import prompt_toolkit
 
     from wairu import credentials
@@ -1311,6 +1324,7 @@ async def test_classic_model_find_uses_local_route_and_confirms_before_switch(mo
     session._prompt_session = object()
     provider = session._llmcore.get_provider("openrouter")
     provider.default_model = "team/chat:2026"
+    _install_capable_model(session, provider.default_model)
     monkeypatch.setattr(credentials, "configured_providers", lambda session, **kwargs: {
         "missing": {"type": "openai", "default_model": provider.default_model},
     })
@@ -1325,11 +1339,11 @@ async def test_classic_model_find_uses_local_route_and_confirms_before_switch(mo
 
     prompt = AsyncMock(side_effect=answer)
     monkeypatch.setattr(prompt_toolkit, "PromptSession", lambda: SimpleNamespace(prompt_async=prompt))
-    await REPLCommandHandler(session).handle("/models find team chat:2026")
+    await REPLCommandHandler(session).handle(f"/models find {query}")
 
     results, selected = (call.args[0] for call in prompt.await_args_list)
     assert "1. openrouter:team/chat:2026 · environment" in results
-    assert "2. missing:team/chat:2026 · missing · add key" in results
+    assert ("2. missing:team/chat:2026 · missing · add key" in results) == ("has:" not in query)
     assert "Choose reasoning effort" in selected and "openrouter:team/chat:2026" in selected
     assert session.model == "team/chat:2026"
     register.assert_not_awaited()
@@ -1527,6 +1541,7 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         await until(lambda: host.composer.value.endswith("--effort high "))
         fetch.assert_awaited_once()
 
+        _install_capable_model(session, session.model)
         host.composer.set_text("/models find inkling MINI")
         assert host.composer.submit()
         await until(lambda: host.route_picker is not None and "2 of " in backend.plain_text()
@@ -1535,11 +1550,15 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         assert picker.list.model.at(0)["label"] == "openrouter:thinkingmachines/inkling-2-mini · environment"
         assert picker.list.model.at(1)["subdued"]
         assert register.await_count == 1
+        picker.route_search.set_value("inkling has:reasoning")
+        await until(lambda: "0 of " in backend.plain_text())
+        assert not picker.route_search.submit()
         picker.route_search.set_value("missing INKLING")
         assert picker.route_search.submit()
         await until(lambda: register.await_count == 2 and "Credential setup cancelled" in backend.plain_text())
         assert session.provider == "openrouter" and session.reasoning_effort == "high"
-        picker.route_search.set_value("openrouter MINI")
+        picker.route_search.set_value("MINI HAS:VISION has:schemas")
+        await until(lambda: "1 of " in backend.plain_text())
         assert picker.route_search.submit()
         await until(lambda: "Choose effort" in backend.plain_text())
         assert picker.list.model.at(picker.list.cursor_key)["label"] == "high"
@@ -1549,7 +1568,7 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         await until(lambda: picker.list.model.at(picker.list.cursor_key)["label"] == "Back")
         keypress("Enter")
         await until(lambda: "Find a model across providers" in backend.plain_text())
-        assert picker.route_search.value == "openrouter MINI"
+        assert picker.route_search.value == "MINI HAS:VISION has:schemas"
         assert picker.route_search.submit()
         await until(lambda: "Choose effort" in backend.plain_text())
         keypress("Enter")

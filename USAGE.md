@@ -4542,6 +4542,12 @@ providers at once. For example, `/model find openrouter inkling` matches the
 provider and model together. The search uses local catalogs and cards, puts
 ready providers first, and opens key setup only if you choose a route that
 needs it. Confirm the model and effort to switch.
+
+Use `/model find has:vision has:tools` to require both capabilities. You can
+also filter with `has:schemas` for structured output and `has:reasoning` for
+reasoning. Combine these terms with names in either picker. Capability
+matches require a local model card that declares every requested feature.
+
 A typed route uses `INSTANCE:MODEL`, so slashes in model IDs are
 preserved. The older `INSTANCE/MODEL` spelling also works for configured
 instances.

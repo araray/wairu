@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from contextlib import suppress
 from dataclasses import dataclass, replace
 from typing import Any
@@ -26,6 +26,7 @@ from wairu.repl.model_catalog import (
 _INSTANCE = re.compile(r"[\w.-]+")
 _PAGE = 24
 _CARD_LABELS = {"builtin": "bundled card", "user": "local card", "api": "API card"}
+_CAPABILITY_FILTERS = "has:tools, has:vision, has:schemas, has:reasoning"
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,12 @@ class ProviderChoice:
         return f"{self.name} · {self.credential_label}"
 
 
+@dataclass(frozen=True)
+class LocalModelRoute:
+    provider: ProviderChoice
+    capabilities: tuple[str, ...]
+
+
 def current_route(session) -> RouteChoice:
     info = session.get_session_info()
     return RouteChoice(info["provider"], info["model"], getattr(session, "reasoning_effort", None))
@@ -70,6 +77,18 @@ def _card(llm, provider, model):
     if lookup := getattr(llm, "get_chat_model_card", None):
         return lookup(provider, model)
     return llm.get_model_card(provider.get_name(), model)
+
+
+def _model_capabilities(card) -> tuple[str, ...]:
+    if card is None:
+        return ()
+    caps = card.capabilities
+    return tuple(label for label, supported in (
+        ("tools", caps.function_calling or caps.tool_use),
+        ("vision", caps.vision),
+        ("schemas", caps.structured_output),
+        ("reasoning", caps.reasoning),
+    ) if supported)
 
 
 def model_preview(session, provider: str, model: str, *, draft_client=None) -> tuple[str, ...]:
@@ -89,13 +108,7 @@ def model_preview(session, provider: str, model: str, *, draft_client=None) -> t
         limits = "input limit unknown"
     if card.context and card.context.max_output_tokens and card.context.max_output_tokens > 0:
         limits += f" · {card.context.max_output_tokens:,} output tokens"
-    caps = card.capabilities
-    features = [label for label, supported in (
-        ("tools", caps.function_calling or caps.tool_use),
-        ("vision", caps.vision),
-        ("schemas", caps.structured_output),
-        ("reasoning", caps.reasoning),
-    ) if supported]
+    features = _model_capabilities(card)
     capabilities = f"Card lists {', '.join(features)}" if features else "Capabilities unknown"
 
     pricing = card.pricing
@@ -115,10 +128,11 @@ def route_candidates(
 ) -> list[str]:
     """Read configured providers or selectable model IDs in picker order."""
     if provider is not None:
-        return list(_model_sources(
+        models, _ = _model_inventory(
             session, provider, draft_client=draft_client, configured=configured,
             model_types=model_types, include_retired=include_retired,
-        ))
+        )
+        return list(models)
 
     from wairu.credentials import configured_providers
 
@@ -129,10 +143,10 @@ def route_candidates(
     return sorted(current_instances | inventory.keys(), key=lambda name: (name != current, name))
 
 
-def _model_sources(
+def _model_inventory(
     session, provider: str, *, draft_client=None, configured=None, model_types=CHAT_TYPES, include_retired=False,
-) -> dict[str, tuple[str, ...]]:
-    """Project the picker inventory with all known sources for each ID."""
+) -> tuple[dict[str, tuple[str, ...]], Callable[[str], Any]]:
+    """Project selectable models and a lookup for their full local cards."""
     from wairu.credentials import configured_providers
 
     llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
@@ -150,6 +164,9 @@ def _model_sources(
                        for card in registry.list_cards(provider=name)}
         cards = list(cards_by_id.values())
         default = entry.get("default_model")
+
+        def find_card(model):
+            return registry.get(provider, model) or (registry.get(adapter, model) if adapter != provider else None)
     else:
         _, instance = _provider(llm, provider)
         if listing := getattr(llm, "list_chat_model_cards", None):
@@ -157,6 +174,10 @@ def _model_sources(
         else:
             cards = llm.list_model_cards(provider_name=instance.get_name())
         default = instance.default_model
+
+        def find_card(model):
+            return _card(llm, instance, model)
+
     models = {
         c.model_id: getattr(c, "source", None) for c in cards
         if c.model_type in model_types and (include_retired or getattr(c, "status", None) != "retired")
@@ -170,12 +191,13 @@ def _model_sources(
     listing = status["source"] if status else None
     ordered = [*defaults, *sorted(listed.difference(defaults), key=str.casefold),
                *sorted(models.keys() - listed - set(defaults), key=str.casefold)]
-    return {model: tuple(label for label in (
+    sources = {model: tuple(label for label in (
         "current route" if model == active else None,
         "provider default" if model == default else None,
         listing if model in listed else None,
         _CARD_LABELS.get(models[model], "model card") if model in models else None,
     ) if label) for model in ordered}
+    return sources, find_card
 
 
 def model_catalog_rows(session, tokens: list[str]) -> list[str]:
@@ -186,7 +208,7 @@ def model_catalog_rows(session, tokens: list[str]) -> list[str]:
     instance = provider_instance_name(tokens[0])
     if instance is None:
         raise ValueError("Use /provider list INSTANCE [QUERY].")
-    models = _model_sources(session, instance)
+    models, _ = _model_inventory(session, instance)
     preferred = load_provider_model_preference(session.config_path, instance, session_provider_scope(session, instance))
     if preferred:
         models = {preferred: ("saved preference", *models.pop(preferred, ())), **models}
@@ -213,18 +235,32 @@ async def provider_choices(session, *, configured=None) -> list[ProviderChoice]:
     return sorted(choices, key=lambda row: row.needs_key or row.credential == "external setup")
 
 
-async def local_model_routes(session) -> dict[str, ProviderChoice]:
+async def local_model_routes(session) -> dict[str, LocalModelRoute]:
     """List exact chat routes and credential states without preparing a provider."""
     from wairu.credentials import configured_providers
 
-    configured = configured_providers(session)
+    configured = await asyncio.to_thread(configured_providers, session)
     providers = await provider_choices(session, configured=configured)
-    return {
-        f"{row.name}:{model}": row
-        for row in providers
-        for model in route_candidates(session, row.name, configured=configured)
-        if MODEL_ID.fullmatch(model) and model.isprintable()
-    }
+
+    def collect():
+        rows = {}
+        for provider in providers:
+            models, find_card = _model_inventory(session, provider.name, configured=configured)
+            rows.update({
+                f"{provider.name}:{model}": LocalModelRoute(provider, _model_capabilities(find_card(model)))
+                for model in models if MODEL_ID.fullmatch(model) and model.isprintable()
+            })
+        return rows
+
+    return await asyncio.to_thread(collect)
+
+
+def matching_local_routes(rows: dict[str, LocalModelRoute], query: str) -> list[str]:
+    terms = query.casefold().split()
+    required = {term.removeprefix("has:") for term in terms if term.startswith("has:")}
+    names = [term for term in terms if not term.startswith("has:")]
+    return [reference for reference in matching_model_ids(rows, " ".join(names))
+            if required.issubset(rows[reference].capabilities)]
 
 
 async def ensure_provider_credential(session, name: str, *, detached=False) -> None:
@@ -619,9 +655,9 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
     """Select a route with a numbered picker on a prompt-toolkit terminal."""
     if not worker and getattr(session, "recorded_pool_name", None):
         raise ValueError("Start a new run to change the route of a guarded model pool.")
-    async def choose(title: str, choices: list[str], *, labels=None, refresh=None, preview=None, notice="",
-                     query="") -> str | None:
-        matches = matching_model_ids(choices, query)
+    async def choose(title: str, choices: Collection[str], *, labels=None, refresh=None, preview=None, notice="",
+                     query="", match=matching_model_ids) -> str | None:
+        matches = match(choices, query)
         while True:
             visible = matches[:_PAGE]
             lines = [title, *(f"  {n}. {labels[row] if labels else row}" for n, row in enumerate(visible, 1))]
@@ -652,7 +688,7 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
                 continue
             if reply in choices:
                 return reply
-            matches = matching_model_ids(choices, reply)
+            matches = match(choices, reply)
 
     draft_client = None
     try:
@@ -661,12 +697,13 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
             if not rows:
                 raise ValueError("No local models found. Use /model pick INSTANCE or /model INSTANCE:MODEL.")
             reference = await choose(
-                "Find a model across providers", list(rows), query=model_query,
-                labels={key: f"{key} · {row.credential_label}" for key, row in rows.items()},
+                "Find a model across providers", rows, query=model_query, notice=f"Filter by {_CAPABILITY_FILTERS}.",
+                labels={key: f"{key} · {row.provider.credential_label}" for key, row in rows.items()},
+                match=matching_local_routes,
             )
             if reference is None:
                 return None
-            provider, effort_model = rows[reference].name, reference.split(":", 1)[1]
+            provider, effort_model = rows[reference].provider.name, reference.split(":", 1)[1]
         if provider is None:
             providers = {row.name: str(row) for row in await provider_choices(session)}
             if not providers:

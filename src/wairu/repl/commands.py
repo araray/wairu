@@ -969,6 +969,7 @@ class REPLCommandHandler:
             "Choose a provider, model and reasoning effort\n"
             "/model [pick [INSTANCE]]                     Open the picker\n"
             "/model find [QUERY]                          Search local models across providers\n"
+            "                                             Filters: has:tools, has:vision, has:schemas, has:reasoning\n"
             "/model show                                 Show the active route\n"
             "/model MODEL or /model INSTANCE:MODEL        Set the exact route\n"
             "Add --effort LEVEL to set a supported reasoning level.\n"
