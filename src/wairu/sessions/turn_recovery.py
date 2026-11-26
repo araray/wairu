@@ -219,17 +219,22 @@ def _tool_text(value):
 
 
 def _recorded_work(turn):
-    """Summarize edit post-images and shell exits without showing private tool inputs."""
+    """Summarize started edits and checks, keeping pending inputs in their review."""
     from wairu.sessions.tool_outcomes import shell_exit_details
     from wairu.sessions.turn_checks import recorded_shell_calls, recorded_shell_outcome
     from wairu.sessions.turn_diff import turn_edit_entries
 
-    edits, checks = turn_edit_entries(turn), recorded_shell_calls(turn)
+    edits = [edit for edit, _ in turn_edit_entries(turn) if edit["effect_sequence"] is not None]
+    checks = []
+    for number, (step, call) in enumerate(recorded_shell_calls(turn), 1):
+        key = turn.call_key(step, call["id"])
+        if key in turn.effect_sequences:
+            checks.append((number, step, key))
     if not (edits or checks):
         return None
     workspace = Path(turn.workspace)
     edit_rows = []
-    for edit, _ in edits[-_WORK_PREVIEW_LIMIT:]:
+    for edit in edits[-_WORK_PREVIEW_LIMIT:]:
         files = []
         for file in edit["files"][:_EDIT_FILE_PREVIEW_LIMIT]:
             path = Path(file["path"])
@@ -240,12 +245,11 @@ def _recorded_work(turn):
             "files": files, "file_count": len(edit["files"]),
         })
     check_rows = []
-    for number, (step, call) in enumerate(checks[-_WORK_PREVIEW_LIMIT:], max(1, len(checks) - _WORK_PREVIEW_LIMIT + 1)):
-        key = turn.call_key(step, call["id"])
+    for number, step, key in checks[-_WORK_PREVIEW_LIMIT:]:
         state, execution = recorded_shell_outcome(turn, key)
         check_rows.append({
             "number": number, "step": step, "state": state,
-            "effect_sequence": turn.effect_sequences.get(key), "result_sequence": turn.result_sequences.get(key),
+            "effect_sequence": turn.effect_sequences[key], "result_sequence": turn.result_sequences.get(key),
             **shell_exit_details("run_command", execution),
         })
     return {"edit_count": len(edits), "check_count": len(checks), "edits": edit_rows, "checks": check_rows}
@@ -271,10 +275,11 @@ def _recorded_work_lines(work, turn_id, surface):
         if earlier := count - len(rows):
             lines.append(f"{earlier:,} earlier {label.lower()} operation(s)")
     commands = []
-    if surface in {"owner", "picker", "cli"} and work["edits"]:
-        commands.append(f"{'wairu turn diff' if surface == 'cli' else '/diff'} {turn_id}")
-    if surface in {"owner", "picker"} and work["checks"]:
-        commands.append(f"/tools checks {turn_id}")
+    if surface in {"owner", "picker", "cli"} and (edits := work["edits"]):
+        command = "wairu turn diff" if surface == "cli" else "/diff"
+        commands.append(f"{command} {turn_id} --operation {edits[-1]['operation']}")
+    if surface in {"owner", "picker"} and (checks := work["checks"]):
+        commands.append(f"/tools checks {turn_id} {checks[-1]['number']}")
     if commands:
         lines.append("Details · " + " · ".join(commands))
     return lines

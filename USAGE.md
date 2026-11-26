@@ -877,8 +877,9 @@ holds alongside the available workspace balance. `/status` shows the current
 recovery phase. Use `wairu turn recovery TURN_ID --json` for the same local
 report in scripts, including on recorded headless turns.
 
-Recovery shows recent recorded edits and shell checks with their journal
-receipts. A file's confirmed post-image describes the saved edit result.
+Recovery shows recent edits and shell checks once a journal receipt records
+their start. Inspect proposals awaiting approval in their approval view.
+A file's confirmed post-image describes the saved edit result.
 Shell checks show an exit code, timeout, or unconfirmed outcome as recorded.
 Use `/diff TURN_ID` and `/tools checks TURN_ID` to inspect the underlying
 diffs and command output.

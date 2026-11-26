@@ -662,6 +662,7 @@ def test_interactive_edit_approved_by_second_client_recovers_without_reexecution
             report = _command(["turn", "recovery", turn.id, "--json"])
             assert report["phase"] == "approval" and report["coordinator_active"]
             assert report["approvals"] == [{k: pending[k] for k in ("sequence", "step", "tool")}]
+            assert "recorded_work" not in report
             assert "answer.py" not in json.dumps(report) and "value = 2" not in json.dumps(report)
             session = SimpleNamespace(
                 session_id="owner", _record_coding_turns=True,
@@ -699,6 +700,10 @@ def test_interactive_edit_approved_by_second_client_recovers_without_reexecution
         assert report["phase"] == "effects" and not report["coordinator_active"]
         [effect] = report["effects"]
         assert effect["tool"] == "patch_file" and effect["sequence"] == pending_turn.effect_sequences["1/wire/id"]
+        [edit] = report["recorded_work"]["edits"]
+        assert edit["operation"] == 1 and edit["effect_sequence"] == effect["sequence"]
+        assert edit["state"] == "outcome unconfirmed" and edit["result_sequence"] is None
+        assert edit["files"] == [{"path": "answer.py", "state": "unknown"}]
     resume = ["run", "--engine", "lite", "--no-tui", "--resume-turn", turn.id]
     text = _complete(workspace, resume)
     assert "Verified the edit." in text
