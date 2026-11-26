@@ -509,6 +509,7 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
 ):
     from llmcore.providers import openai_provider, openrouter_provider
 
+    from wairu.cli.commands.print_cmd import print_command
     from wairu.repl.startup_route import (
         named_route_command,
         read_startup_route,
@@ -689,7 +690,19 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
         finally:
             await launched.cleanup()
 
-    assert not fake.failures and len(fake.requests) == (6 if record else 5)
+        before, before_list = len(fake.requests), len(catalog_requests)
+        levels[:] = ["low"]
+        options = {"config": config, "route": "reason", "prompt": "Use the saved route for this headless prompt."}
+        assert await asyncio.to_thread(print_command, **options) == 1
+        assert "no longer offers that saved effort" in capsys.readouterr().err
+        assert len(catalog_requests) == before_list + 1 and len(fake.requests) == before
+        levels[:] = ["high"]
+        assert await asyncio.to_thread(print_command, **options) == 0
+        assert len(catalog_requests) >= before_list + 2
+        [request] = fake.requests[before:]
+        assert request["body"]["model"] == model and request["body"]["reasoning_effort"] == "high"
+
+    assert not fake.failures and len(fake.requests) == (7 if record else 6)
 
 
 @pytest.mark.parametrize(("provider", "env_name", "separator", "model"), [

@@ -21,7 +21,7 @@ import logging
 import sqlite3
 import sys
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from rich.console import Console
 from rich.markup import escape
@@ -32,6 +32,9 @@ from wairu.exceptions import ConfigurationError, SessionError
 from wairu.repl.session import FreshConversation, REPLSession, normalize_engine
 from wairu.sessions.session_history import SessionSelection
 from wairu.tui.components import display_error, display_welcome
+
+if TYPE_CHECKING:
+    from wairu.repl.startup_route import StartupRoute
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -113,6 +116,7 @@ def run_command(
     resume_session: str | None = None,
     next_profile: bool = False,
     effort: str | None = None,
+    route: str | None = None,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -122,6 +126,7 @@ def run_command(
         provider: LLM provider override
         model: Model ID or INSTANCE:MODEL override
         effort: Explicit reasoning effort for a new direct Lite session
+        route: Profile-local named provider, model and effort
         session: Session ID to resume
         tui: Tri-state interface selector (F2 "Full"). ``True`` (``--tui``)
             launches the full-screen Textual app; ``False`` (``--no-tui``) uses
@@ -152,7 +157,7 @@ def run_command(
             raise ConfigurationError(
                 f"{selector} requires recorded Lite. Omit --no-record-turns and choose the Lite engine."
             )
-        if any(value is not None for value in (provider, model, persona, budget, pool, effort)):
+        if any(value is not None for value in (provider, model, persona, budget, pool, effort, route)):
             raise ConfigurationError(
                 f"{selector} loads the saved conversation. Omit route, persona, and budget options."
             )
@@ -184,12 +189,25 @@ def run_command(
             raise ConfigurationError(f"Choose --effort from default, {', '.join(EFFORTS)}.")
         if is_auto_model(model) or resume_turn is not None or budget is not None or pool is not None:
             raise ConfigurationError("--effort requires a new direct route. Choose the effort in a saved or budgeted route.")
+    named_launch_route = None
     try:
-        provider, model, qualified = parse_launch_model(config, provider, model)
+        if route is None:
+            provider, model, qualified = parse_launch_model(config, provider, model)
+        else:
+            from wairu.repl.startup_route import read_named_launch_route
+
+            if any(value is not None for value in (provider, model, effort, resume_turn, budget, pool)):
+                raise ValueError("Use --route without --provider, --model, --effort, --resume-turn, --budget or --pool.")
+            named_launch_route = read_named_launch_route(config, route)
+            qualified = False
     except ValueError as exc:
         raise ConfigurationError(str(exc)) from None
     # A provider-qualified model called 'auto' is still an exact model ID.
     exact_launch = effort is not None or qualified
+    if named_launch_route is not None:
+        if engine is not None and normalize_engine(engine) != "lite":
+            raise ConfigurationError("--route requires the Lite engine.")
+        engine = "lite"
     # Use provided early_config or load fresh (for direct invocation without CLI)
     if early_config is None:
         early_config = _load_config_early(config)
@@ -240,6 +258,7 @@ def run_command(
                 engine=engine,
                 launch_textual=launch_textual,
                 **({"launch_effort": effort or "default"} if exact_launch and resume_turn is None and budget is None else {}),
+                **({"named_launch_route": named_launch_route} if named_launch_route is not None else {}),
                 **({"launch_avui": True} if launch_avui else {}),
                 **({"record_turns": True} if record_turns else {}),
                 **({"resume_turn": resume_turn} if resume_turn else {}),
@@ -276,6 +295,7 @@ async def _run_conversations(**options) -> None:
             options.update(session_id=selection.session_id, resume_turn=selection.turn_id, record_turns=True,
                            engine="lite", provider=None, model=None, persona=None, budget=None, pool=None,
                            launch_effort=None, conversation_resume=True)
+            options.pop("named_launch_route", None)
             if selection.turn_id is None:
                 options.update(launch_route)
     finally:
@@ -307,6 +327,7 @@ async def _run_interactive(
     provider_keys: SessionProviderKeys | None = None,
     conversation_resume: bool = False,
     launch_effort: str | None = None,
+    named_launch_route: "StartupRoute | None" = None,
 ) -> SessionSelection | FreshConversation | None:
     """
     Run the interactive session.
@@ -324,6 +345,7 @@ async def _run_interactive(
         provider, model, persona, engine = fresh.provider, fresh.model, fresh.persona, fresh.engine
         record_turns, budget, pool = fresh.record_turns, fresh.budget, fresh.pool
         launch_effort = None
+        named_launch_route = None
     elif session_id is not None and resume_turn is None:
         from wairu.sessions.journal import default_journal
         from wairu.sessions.session_forks import read_rewind_guard
@@ -333,13 +355,15 @@ async def _run_interactive(
             if (budget is not None and budget != guard["budget"]) or (pool is not None and pool != guard["pool"]):
                 raise ConfigurationError("Open this branch under its recorded budget and provider pool.")
             budget, pool = guard["budget"], guard["pool"]
+            if named_launch_route is not None:
+                raise ConfigurationError("Open this guarded branch without --route.")
             if engine is not None and normalize_engine(engine) != "lite":
                 raise ConfigurationError("Open this guarded branch in recorded Lite.")
             if pool is not None and any(value is not None for value in (provider, model, launch_effort)):
                 raise ConfigurationError("Open this guarded branch without route overrides.")
             engine, record_turns = "lite", True
 
-    explicit_launch_route = provider is not None or model is not None or launch_effort is not None
+    explicit_launch_route = any(value is not None for value in (provider, model, launch_effort, named_launch_route))
     receipts = None
     if resume_turn:
         from wairu.sessions.coding_receipts import CodingReceipts
@@ -388,7 +412,7 @@ async def _run_interactive(
     # (never routed — same rule as `wairu fly`); the special value
     # `--model auto` instead opts in to routing for this session.
     router_enabled = fresh.router_enabled if fresh is not None else None
-    explicit_model = provider is not None or model is not None or launch_effort is not None
+    explicit_model = any(value is not None for value in (provider, model, launch_effort, named_launch_route))
     if launch_effort is None and is_auto_model(model):
         model = None
         explicit_model = False
@@ -396,7 +420,7 @@ async def _run_interactive(
     if pool:
         router_enabled = False
 
-    startup_route, startup_notice = None, ""
+    startup_route, startup_notice = named_launch_route, ""
     if (fresh is None and session_id is None and receipts is None and budget is None and not pool
             and not explicit_model and router_enabled is not True):
         from wairu.repl.startup_route import read_startup_route
@@ -410,6 +434,8 @@ async def _run_interactive(
     wairu_config = early_config.get("wairu", {})
     llmcore_config = early_config.get("llmcore", {})
 
+    if named_launch_route is not None:
+        provider, model = named_launch_route.choice.provider, named_launch_route.choice.model
     effective_provider = (
         provider
         or wairu_config.get("default_provider")
@@ -457,6 +483,7 @@ async def _run_interactive(
         **({"launch_effort": launch_effort} if launch_effort is not None else {}),
         **({"restore_session_route": True} if restore_session_route else {}),
         **({"startup_route": startup_route} if startup_route else {}),
+        **({"startup_route_is_explicit": True} if named_launch_route is not None else {}),
         **({"record_turns": True} if record_turns else {}),
         **({"resume_turn": receipts} if receipts else {}),
         **({"budget": budget} if budget is not None else {}),

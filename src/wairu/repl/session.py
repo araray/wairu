@@ -240,6 +240,7 @@ class REPLSession:
         provider_keys: SessionProviderKeys | None = None,
         restore_session_route: bool = False,
         launch_effort: str | None = None,
+        startup_route_is_explicit: bool = False,
     ):
         from wairu.repl.recovery import TurnRecovery
 
@@ -257,6 +258,7 @@ class REPLSession:
         self.reasoning_effort: str | None = saved_route.get("effort")
         self.listed_effort_required = saved_route.get("listed_effort") is True
         self._startup_route = startup_route
+        self._startup_route_is_explicit = startup_route_is_explicit
         self._launch_effort = launch_effort
         self._restore_session_route = restore_session_route
         self.startup_route_notice = ""
@@ -3423,6 +3425,9 @@ class REPLSession:
 
             reason = await apply_startup_route(self, self._startup_route)
             if reason is None:
+                return
+            if self._startup_route_is_explicit:
+                self.startup_route_notice = f"Could not use the requested launch route. {reason}"
                 return
             self.startup_route_notice = f"Using the configured startup route. {reason}"
 

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -104,13 +105,23 @@ def test_headless_qualified_model_uses_the_named_instance_and_keeps_the_namespac
     assert request["body"]["model"] == "example-team/a-model" and not fixture.failures
 
 
-def test_headless_effort_and_destination_are_pinned_through_process_death(tmp_path):
+@pytest.mark.parametrize("named", [False, True], ids=["explicit", "named"])
+def test_headless_effort_and_destination_are_pinned_through_process_death(tmp_path, monkeypatch, named):
     fixture = Script(use_tool=True)
     with replacement.serve(fixture) as base:
         env, _ = replacement.configure("wairu", tmp_path, base)
         profile = tmp_path / "wairu.toml"
         profile_text = profile.read_text().replace('[providers.deepseek]', '[providers.alt]\ntype="deepseek"')
         profile.write_text(profile_text)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        route_flags = ("--model", "alt:deepseek-v4-flash", "--effort", "max")
+        if named:
+            scope = startup_route.session_provider_scope(SimpleNamespace(config_path=profile), "alt")
+            monkeypatch.setattr(startup_route, "default_journal", lambda: journal)
+            startup_route._write_named_route(
+                profile, "deep", startup_route.StartupRoute(RouteChoice("alt", "deepseek-v4-flash", "max"), scope),
+            )
+            route_flags = ("--route", "DEEP")
         (tmp_path / "source.txt").write_text("Fixture evidence.\n")
         crash_after_tool = """
 import os
@@ -134,10 +145,8 @@ main()
                 cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=25,
             )
 
-        start = run(["-c", crash_after_tool], "--record-turn", "-p", "Read source.txt and report.",
-                    "--model", "alt:deepseek-v4-flash", "--effort", "max")
+        start = run(["-c", crash_after_tool], "--record-turn", "-p", "Read source.txt and report.", *route_flags)
         assert start.returncode == 86, start.stderr
-        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         [entry] = journal.streams(str(tmp_path), "coding")
         from wairu.sessions.coding_receipts import CodingReceipts
 
@@ -148,9 +157,16 @@ main()
         profile.write_text(profile_text.replace("/v1", "/other/v1"))
         changed = run(["-m", "wairu.cli.main"], "--resume-turn", turn.id)
         assert changed.returncode == 1 and json.loads(changed.stdout)["state"] == "contract_changed"
+        if named:
+            stale = run(["-m", "wairu.cli.main"], "--route", "deep", "-p", "Do not send this.")
+            assert stale.returncode == 1 and "The saved provider configuration changed" in stale.stderr
         assert len(fixture.requests) == 1
 
         profile.write_text(profile_text)
+        if named:
+            startup_route._write_named_route(
+                profile, "deep", startup_route.StartupRoute(RouteChoice("alt", "deepseek-chat"), scope),
+            )
         resumed = run(["-m", "wairu.cli.main"], "--resume-turn", turn.id)
         assert resumed.returncode == 0, resumed.stderr
         assert json.loads(resumed.stdout)["response"] == "Wairu route verified."
@@ -346,8 +362,9 @@ def test_installed_avui_reuses_named_routes_across_workspaces(tmp_path, monkeypa
         profile = tmp_path / "wairu.toml"
         original = profile.read_bytes().replace(replacement.MODEL.encode(), b"deepseek-chat")
         profile.write_bytes(original)
-        run = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--tui-backend", "avui",
-               "--provider", "deepseek", "--model", "deepseek-chat"]
+        command = [str(entry), "--config", str(profile)]
+        interactive = [*command, "run", "--engine", "lite", "--tui-backend", "avui"]
+        run = [*interactive, "--provider", "deepseek", "--model", "deepseek-chat"]
 
         with Peer(run, env, tmp_path, 65, tmp_path / "save-named.log") as peer:
             peer.terminal(b"Enter sends")
@@ -363,6 +380,14 @@ def test_installed_avui_reuses_named_routes_across_workspaces(tmp_path, monkeypa
 
         workspace = tmp_path / "second-workspace"
         workspace.mkdir()
+        with Peer([*interactive, "--route", "deep"], env, workspace, 45, tmp_path / "route-flag.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/model show\r")
+            peer.terminal(b"Current route")
+            peer.terminal(b"deepseek:deepseek-v4-flash")
+            peer.terminal(b"effort max")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
         with Peer(run, env, workspace, 65, tmp_path / "open-named.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/model saved\r")

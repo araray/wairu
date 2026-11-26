@@ -119,6 +119,7 @@ class TestRunCommand:
 
     @pytest.mark.parametrize(("flags", "engine", "recorded"), [
         (["--provider", "fixture", "--model", "team/model"], "lite", True),
+        (["--route", "deep"], "lite", True),
         (["run", "--no-tui", "--budget", "workspace"], "lite", True),
         (["run", "--no-tui", "--no-record-turns"], "lite", False),
         (["run", "--no-tui", "--engine", "darwin"], "darwin", False),
@@ -126,6 +127,12 @@ class TestRunCommand:
     def test_next_entry_point_selects_recording_and_honors_flags(self, tmp_path, monkeypatch, flags, engine, recorded):
         run = AsyncMock(return_value=None)
         monkeypatch.setattr("wairu.cli.commands.run._run_interactive", run)
+        if "--route" in flags:
+            from wairu.repl.route_picker import RouteChoice
+            from wairu.repl.startup_route import StartupRoute
+
+            selected = StartupRoute(RouteChoice("fixture", "team/model", "max"), "a" * 64)
+            monkeypatch.setattr("wairu.repl.startup_route.read_named_launch_route", lambda *_: selected)
         profile = tmp_path / "profile.toml"
         profile.write_text('[wairu.interactive]\nrecord_turns=false\ntui=true\ntui_backend="textual"\n')
 
@@ -139,6 +146,8 @@ class TestRunCommand:
         assert not options.get("launch_avui") and not options.get("launch_textual")
         if "--provider" in flags:
             assert (options["provider"], options["model"]) == ("fixture", "team/model")
+        if "--route" in flags:
+            assert options["named_launch_route"] == selected
         if "--budget" in flags:
             assert options["budget"] == "workspace"
 
@@ -280,8 +289,10 @@ class TestRunCommand:
         (["run", "--continue", "--no-record-turns"], "--continue requires recorded Lite"),
         (["run", "--continue", "--engine", "darwin"], "--continue requires recorded Lite"),
         (["run", "--continue", "--model", "auto"], "Omit route, persona, and budget options"),
+        (["run", "--continue", "--route", "deep"], "Omit route, persona, and budget options"),
         (["--resume", "saved", "--continue"], "Use either --continue or --resume."),
         (["--resume", "saved", "-p", "new task"], "Use wairu --resume SESSION_ID on its own"),
+        (["--resume", "saved", "--route", "deep"], "Use wairu --resume SESSION_ID on its own"),
         (["run", "--resume", "saved", "--session", "other"], "--resume conflicts with --session"),
         (["run", "--resume", "saved", "--no-record-turns"], "--resume requires recorded Lite"),
         (["run", "--resume", "saved", "--provider", "other"], "Omit route, persona, and budget options"),

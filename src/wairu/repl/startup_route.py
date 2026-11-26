@@ -9,6 +9,7 @@ import sqlite3
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.config import get_user_config_path
@@ -17,6 +18,7 @@ from wairu.repl.model_catalog import (
     discovered_efforts,
     provider_config_scope,
     refresh_catalogs,
+    session_provider_scope,
 )
 from wairu.repl.route_picker import (
     _INSTANCE,
@@ -220,6 +222,23 @@ def read_named_routes(config_path) -> dict[str, StartupRoute]:
         raise ValueError("Could not read the named routes for this config profile.") from None
 
 
+def read_named_launch_route(config_path, name: str) -> StartupRoute:
+    """Resolve an explicit launch by name and check its destination before opening a client."""
+    name = name.lower()
+    if not _ROUTE_NAME.fullmatch(name):
+        raise ValueError("Use --route NAME with a name from /model saved.")
+    selection = read_named_routes(config_path).get(name)
+    if selection is None:
+        raise ValueError("No route saved under that name for this config profile. Use /model saved to list routes.")
+    try:
+        scope = session_provider_scope(SimpleNamespace(config_path=config_path), selection.choice.provider)
+    except Exception:
+        raise ValueError("Could not check the saved provider configuration.") from None
+    if scope != selection.scope:
+        raise ValueError("The saved provider configuration changed. Select the route and save it again.")
+    return selection
+
+
 def _write_named_route(config_path, name, selection):
     profile = _stream(config_path)
     stream = uuid5(NAMESPACE_URL, f"wairu:named-route:{profile}:{name}").hex
@@ -269,7 +288,7 @@ async def apply_startup_route(session, saved: StartupRoute) -> str | None:
 
 async def validate_launch_route(
     session, client, provider: str, model: str | None, effort: str | None, *,
-    scope: str | None = None, listed_effort: bool = False,
+    scope: str | None = None, listed_effort: bool = False, verify_listed_effort: bool = False,
 ) -> tuple[RouteChoice, bool]:
     """Check a submitted route or revalidate the binding of a saved route."""
     if scope is not None and provider_config_scope(client, provider) != scope:
@@ -289,6 +308,12 @@ async def validate_launch_route(
             listed_effort = effort in (discovered_efforts(session, provider, model, client) or ())
     if listed_effort:
         route_request(client, provider, model, effort, listed_effort=True)
+        if verify_listed_effort:
+            [result] = await refresh_catalogs(session, provider, client=client)
+            if result.problem:
+                raise ValueError(f"Could not verify the saved effort. {result.problem}")
+            if effort not in effort_choices(session, provider, model, draft_client=client):
+                raise ValueError("The provider catalog no longer offers that saved effort. Select the route and save it again.")
         return replace(route, effort=effort), True
     return _validate_route(session, client, previous, provider, model, effort), False
 

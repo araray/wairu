@@ -49,7 +49,12 @@ from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.plugins.mcp_bridge import build_mcp_sources, load_mcp_config
 from wairu.repl.model_catalog import EFFORTS, provider_config_scope
 from wairu.repl.route_picker import parse_launch_model
-from wairu.repl.startup_route import StartupRoute, read_route_record, validate_launch_route
+from wairu.repl.startup_route import (
+    StartupRoute,
+    read_named_launch_route,
+    read_route_record,
+    validate_launch_route,
+)
 from wairu.sessions.approval_policy import build_approval_callback, parse_allowed_tools
 from wairu.sessions.coding_pool import bind_coding_pool
 from wairu.sessions.coding_program_contract import (
@@ -138,6 +143,7 @@ def print_command(
     stream: HeadlessJsonl | None = None,
     response_schema_path: Path | None = None,
     effort: str | None = None,
+    route: str | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -148,6 +154,7 @@ def print_command(
         provider: LLM provider override.
         model: Model override.
         effort: Reasoning effort for a direct Lite route.
+        route: Profile-local named provider, model and effort.
         output_format: ``"text"``, ``"json"`` or ``"jsonl"``.
         allowed_tools: Comma-separated tool names auto-approved by policy.
         permission_mode: See :data:`wairu.sessions.approval_policy.PERMISSION_MODES`.
@@ -195,8 +202,15 @@ def print_command(
     if pool is not None and (not budget or not pool.strip() or provider is not None or model is not None):
         print("Error: --pool requires --budget and selects the route for this recorded turn", file=sys.stderr)
         return EXIT_FATAL
+    named_launch_route = None
     try:
-        provider, model, qualified = parse_launch_model(config, provider, model)
+        if route is None:
+            provider, model, qualified = parse_launch_model(config, provider, model)
+        else:
+            if any(value is not None for value in (provider, model, effort, resume_turn, budget, pool)):
+                raise ValueError("Use --route without --provider, --model, --effort, --resume-turn, --budget or --pool.")
+            named_launch_route = read_named_launch_route(config, route)
+            provider, model, qualified = named_launch_route.choice.provider, named_launch_route.choice.model, True
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
@@ -251,6 +265,11 @@ def print_command(
     )
     if not isinstance(darwin_section, dict):
         darwin_section = {}
+    if named_launch_route is not None:
+        if engine not in (None, "lite"):
+            print("Error: --route requires the Lite engine.", file=sys.stderr)
+            return EXIT_FATAL
+        engine = "lite"
     effective_engine = engine or str(darwin_section.get("engine", "") or "").strip() or "lite"
     if effort is not None:
         effort = effort.casefold()
@@ -361,7 +380,7 @@ def print_command(
         return EXIT_FATAL
     recorder = None
     receipts = None
-    saved_route = None
+    saved_route = named_launch_route
     direct_opening = None
     exit_code = EXIT_FATAL
     try:
@@ -631,14 +650,16 @@ async def _run_headless(
             provider = provider or llmcore.config.get("llmcore.default_provider")
             if not provider:
                 raise ValueError("Select a provider with --provider or --model INSTANCE:MODEL")
+            recovering_route = saved_route is not None and receipts is not None and direct_opening is None
             try:
                 choice, listed_effort = await validate_launch_route(
                     catalog, llmcore, provider, model, saved_route.choice.effort if saved_route else effort,
                     scope=saved_route.scope if saved_route else None,
                     listed_effort=saved_route.listed_effort if saved_route else False,
+                    verify_listed_effort=saved_route is not None and not recovering_route,
                 )
             except ValueError as exc:
-                if saved_route:
+                if recovering_route:
                     raise UnsettledTurn("contract_changed", str(exc)) from None
                 raise
             provider, model = choice.provider, choice.model

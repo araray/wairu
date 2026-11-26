@@ -4308,6 +4308,12 @@ the name. Named routes stay available across workspaces using the same
 config profile. They keep a fingerprint of the provider configuration so
 selecting one after an endpoint change asks you to choose and save it again.
 
+Launch in Lite with a named route using `wairu-next --route deep` or
+`wairu run --route deep`. For one headless turn, use
+`wairu --route deep -p 'Review this change'`. The name supplies the provider,
+model and effort together. A recorded turn saves the resolved route, so resume
+by turn ID alone even if you have since removed or updated the name.
+
 Use `/model default save` to use the selected provider, model and effort in
 future interactive launches of this config profile. `/model default` shows
 the saved choice. `/model default clear` restores configuration-based startup.

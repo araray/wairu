@@ -335,6 +335,7 @@ def main_callback(
     effort: str | None = typer.Option(
         None, "--effort", help="Reasoning effort for a new direct Lite route.",
     ),
+    route: str | None = typer.Option(None, "--route", metavar="NAME", help="Launch with a route saved by /model save NAME."),
     engine: Optional[str] = typer.Option(
         None,
         "--engine",
@@ -374,13 +375,15 @@ def main_callback(
         raise typer.BadParameter("Use either --continue or --resume.")
     if continue_session or resume_session is not None:
         if any(value is not None for value in (
-            ctx.invoked_subcommand, print_prompt, resume_turn, provider, model, engine, effort,
+            ctx.invoked_subcommand, print_prompt, resume_turn, provider, model, engine, effort, route,
         )):
             selector = "--continue" if continue_session else "--resume SESSION_ID"
             raise typer.BadParameter(f"Use wairu {selector} on its own, or wairu run {selector} with run options.")
 
     if effort is not None and ctx.invoked_subcommand is not None:
         raise typer.BadParameter("Place --effort after the run subcommand, or use it with --print.")
+    if route is not None and ctx.invoked_subcommand is not None:
+        raise typer.BadParameter("Place --route after the run subcommand, or use it with --print.")
 
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if record_turn and print_prompt is None:
@@ -423,6 +426,7 @@ def main_callback(
                 provider=provider,
                 model=model,
                 **({"effort": effort} if effort is not None else {}),
+                **({"route": route} if route is not None else {}),
                 output_format=output_format,
                 **({"response_schema_path": response_schema} if response_schema is not None else {}),
                 allowed_tools=allowed_tools,
@@ -457,6 +461,7 @@ def main_callback(
             **({"next_profile": True} if next_profile else {}),
             **({"engine": engine} if engine is not None or next_profile else {}),
             **({"effort": effort} if effort is not None else {}),
+            **({"route": route} if route is not None else {}),
             **({"continue_session": True} if continue_session else {}),
             **({"resume_session": resume_session} if resume_session is not None else {}),
         )
@@ -724,6 +729,7 @@ def run(
         help="Model ID or INSTANCE:MODEL. Use 'auto' to enable smart routing.",
     ),
     effort: str | None = typer.Option(None, "--effort", help="Reasoning effort for a new direct Lite route."),
+    route: str | None = typer.Option(None, "--route", metavar="NAME", help="Launch with a route saved by /model save NAME."),
     session: Optional[str] = typer.Option(
         None,
         "--session",
@@ -830,6 +836,7 @@ def run(
         **({"budget": budget} if budget is not None else {}),
         **({"pool": pool} if pool is not None else {}),
         **({"effort": effort} if effort is not None else {}),
+        **({"route": route} if route is not None else {}),
         **trace_options,
     )
 
