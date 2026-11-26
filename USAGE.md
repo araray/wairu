@@ -1152,9 +1152,10 @@ with `[wairu.subagents] max_parallel`. Results preserve input order and include
 the member's actual tool usage and completion status. The owning AVUI terminal
 shows live swarm progress above the composer. Press F2 or enter `/swarm watch`
 to open the active roster. Use the arrow keys and Enter for worker details,
-`o` for a saved result, and Esc or F2 to return to your draft. Use
-`/swarm watch BATCH` to open a saved batch and `/swarm off` to close new
-admissions. Switching engine or attaching
+`o` for a saved result, and Esc or F2 to return to your draft. Press `c` to
+stop the highlighted worker, or use Space to mark several workers first.
+`/swarm watch BATCH` opens a saved batch for inspection. `/swarm off` closes
+new admissions. Switching engine or attaching
 to another session clears the setting. The journal records local review progress
 across restarts.
 

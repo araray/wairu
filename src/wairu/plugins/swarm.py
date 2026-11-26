@@ -610,6 +610,15 @@ class LocalSwarm:
         return asyncio.to_thread(request_members_stop, self.journal, receipt.workspace, receipt.id,
                                  receipt.generation, ordinals)
 
+    def stop_roster_members(self, batch: str, generation: int, members: list[int] | None) -> Awaitable[dict]:
+        """Bind a roster action to the foreground batch and its displayed generation."""
+        if self._active_batch is None:
+            raise ValueError("This swarm is no longer active in this terminal")
+        receipt, _ = self._active_batch
+        if (receipt.id, receipt.generation) != (batch, generation):
+            raise ValueError("The active swarm or its generation changed. Inspect the current roster before stopping workers.")
+        return self.stop_active_members(members)
+
     def steer_active_member(self, ordinal: int, text: str) -> Awaitable[dict]:
         if not self.enabled or self._active_batch is None:
             raise ValueError("No active swarm in this session")

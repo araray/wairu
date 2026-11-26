@@ -2138,12 +2138,12 @@ async def test_inspection_reports_durable_workers_and_funds_during_a_running_tur
         cursor = host.composer.cursor
         emitter = EventEmitter(lambda: 1, VirtualClock(), "owner-swarm-roster")
         backend.push_event(emitter.emit("input.key.pressed", {"key": "F2", "repeat": False}))
-        await wait_for(lambda: host.swarm_roster is not None and "Read-only roster" in backend.plain_text())
+        await wait_for(lambda: host.swarm_roster is not None and "c Stop selected members" in backend.plain_text())
         view = host.swarm_roster
         [batch] = journal.streams(str(tmp_path), "swarm")
         assert view.batch == batch["id"]
         assert "alpha" in backend.plain_text() and "beta" in backend.plain_text()
-        assert not view._permits("swarm.stop") and not host.turn.done()
+        assert view._permits("swarm.stop") and not view._permits("swarm.retry") and not host.turn.done()
         advance.set()
         key = f"{batch['id']}/1"
         await wait_for(lambda: "First worker finished." in view.graph.model.node(key).detail)
@@ -2162,7 +2162,10 @@ async def test_inspection_reports_durable_workers_and_funds_during_a_running_tur
         await run
 
 
-async def test_busy_composer_stops_one_selected_review_at_80_columns(tmp_path, monkeypatch):
+@pytest.mark.parametrize("control", ["composer", "roster"])
+async def test_owner_stops_one_selected_review_at_80_columns(tmp_path, monkeypatch, control):
+    from avui.runtime import EventEmitter, VirtualClock
+
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.plugins.builtin.subagents import SubagentsPlugin
     from wairu.plugins.swarm import LocalSwarm
@@ -2173,6 +2176,7 @@ async def test_busy_composer_stops_one_selected_review_at_80_columns(tmp_path, m
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     entered = asyncio.Event()
+    release_stop = asyncio.Event()
     calls = []
 
     class Provider:
@@ -2215,13 +2219,53 @@ async def test_busy_composer_stops_one_selected_review_at_80_columns(tmp_path, m
         await wait_for(lambda: "Swarm · 0/2 completed · 1 running · 1 queued" in backend.plain_text())
         await submit("/swarm status")
         await wait_for(lambda: "Member 1" in backend.plain_text() and "alpha" in backend.plain_text())
-        await submit("/swarm stop 1")
+        if control == "roster":
+            draft = "Keep this draft while stopping one worker."
+            host.composer.set_text(draft)
+            emitter = EventEmitter(lambda: 1, VirtualClock(), "owner-roster-stop")
+
+            def keypress(key):
+                backend.push_event(emitter.emit("input.key.pressed", {"key": key, "repeat": False}))
+
+            keypress("F2")
+            await wait_for(lambda: host.swarm_roster is not None and "c Stop selected members" in backend.plain_text())
+            view = host.swarm_roster
+            with pytest.raises(ValueError, match="generation changed"):
+                await view._action("swarm.stop", {"member": 1, "generation": 2})
+            submitted = asyncio.Event()
+            stop = session._swarm.stop_roster_members
+
+            def stop_after_close(*args):
+                request = stop(*args)
+
+                async def send():
+                    submitted.set()
+                    await release_stop.wait()
+                    return await request
+
+                return send()
+
+            monkeypatch.setattr(session._swarm, "stop_roster_members", stop_after_close)
+            keypress("Down")
+            await wait_for(lambda: view.graph.selected_node.task_id == f"{view.batch}/1")
+            keypress("Space")
+            await wait_for(lambda: view.graph.selected_task_ids == (f"{view.batch}/1",))
+            backend.push_event(emitter.emit("input.text", {"text": "c"}))
+            await asyncio.wait_for(submitted.wait(), timeout=4)
+            keypress("Esc")
+            await wait_for(lambda: host.swarm_roster is None)
+            assert host.composer.value == draft
+            release_stop.set()
+        else:
+            await submit("/swarm stop 1")
         await wait_for(lambda: host.turn.done())
-        await wait_for(lambda: "Stop requested for member 1" in backend.plain_text())
+        if control == "composer":
+            await wait_for(lambda: "Stop requested for member 1" in backend.plain_text())
         assert calls == ["alpha", "beta"]
         roster = read_swarm(default_journal(), str(tmp_path), session.result["batch_id"])
         assert [m["state"] for m in roster["members"]] == ["cancelled", "completed"]
     finally:
+        release_stop.set()
         host.app.stop(reason="test complete")
         await mounted
 

@@ -91,6 +91,7 @@ _USAGE = "swarm.usage"
 _USAGE_ROW_LIMIT = 512
 _READ_PAGE = "swarm.reads"
 _READ_EVIDENCE = "swarm.read.evidence"
+_STOPS = {"swarm.stop", "swarm.stop.members"}
 _PEER_COMMANDS = {
     "/peer-group-create": ("create_group", ()),
     "/link-peers": ("link", ("sender", "recipient")),
@@ -160,12 +161,13 @@ class _WorkerResultView(Stack):
 
 class SwarmInspector(AgentTaskActionService):
     def __init__(self, journal: SessionJournal | None, workspace: str, batch: str, *, socket_path=None, backend=None,
-                 close=None):
+                 close=None, owner=None):
         self.journal = journal
         self.workspace = workspace
         self.batch = batch
         self.connection = SwarmConnection(socket_path, workspace) if socket_path is not None else None
         self.embedded_close = close
+        self.owner = owner
         self._service = HostService(journal, workspace, read_only=close is not None) if self.connection is None else None
         self.eligible: dict[str, tuple[int, int]] = {}
         self.retryable: dict[str, tuple[int, bool]] = {}
@@ -436,6 +438,9 @@ class SwarmInspector(AgentTaskActionService):
 
     def _permits(self, method):
         if self.embedded_close is not None and self._service is not None:
+            if method in _STOPS:
+                return (not self.read_error and self.owner is not None
+                        and self.owner.active_batch_scope() == (self.journal, self.workspace, self.batch))
             return not self.read_error and method in self._service.capabilities
         if method == SWARM_LIVE and self.connection is None:
             return not self.read_error and live_response_supported()
@@ -444,6 +449,9 @@ class SwarmInspector(AgentTaskActionService):
     async def _action(self, method, params):
         if not self._permits(method):
             raise ValueError("This attachment cannot issue that action")
+        if self.owner is not None and method in _STOPS:
+            members = [params["member"]] if method == "swarm.stop" else params["members"]
+            return await self.owner.stop_roster_members(self.batch, params["generation"], members)
         field = _COMMAND_IDS.get(method)
         key = json.dumps([method, params], sort_keys=True) if field else None
         if field:
@@ -587,6 +595,14 @@ class SwarmInspector(AgentTaskActionService):
               and not self.graph.detail_focused
               and self.surface.tree.focused_widget in (self.graph, self.graph.tree_view, self.composer)):
             asyncio.get_running_loop().call_soon(self.embedded_close, self)
+        elif (self.owner is not None and key == "c"
+              and self.surface.tree.focused_widget in (self.graph, self.graph.tree_view)
+              and self._permits("swarm.stop")):
+            selected = self.graph.selected_node
+            if selected is not None and self.can_cancel(selected, None):
+                self.cancel(selected, None)
+            else:
+                self.status.set_text("Select queued or running workers with no stop already pending")
         elif key in {"i", "m", "o", "p", "L", "l"} and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}:
             selected = self.graph.selected_node
             if key == "l":
@@ -1192,7 +1208,7 @@ class SwarmInspector(AgentTaskActionService):
         self.optional_actions = optional
         navigation = ["↑↓ Select", "Enter Details"]
         if "swarm.stop" in optional:
-            if self.supports_actions:
+            if self.supports_actions or self.owner is not None:
                 navigation.extend(("Space Mark", "c Stop selected members"))
             else:
                 navigation.append("wairu swarm stop")
@@ -1245,6 +1261,11 @@ class SwarmInspector(AgentTaskActionService):
                 if item["id"] not in current:
                     self.graph.model.remove_node(item["id"])
         self.eligible = {key: tuple(value) for key, value in view["eligible"].items()}
+        if self.owner is not None and (marked := self.graph.selected_task_ids):
+            if previous is not None and view["generation"] != previous["generation"]:
+                self.graph.tree_view.clear_selection()
+            else:
+                self.graph.tree_view.replace_selection(tuple(key for key in marked if key in self.eligible))
         self.retryable = {key: tuple(value) for key, value in view["retryable"].items()}
         self.last_roster = view
         if (notice := view["retry_notice"]) and notice != (previous or {}).get("retry_notice"):
@@ -1298,8 +1319,9 @@ class SwarmInspector(AgentTaskActionService):
             await self._refresh()
         finally:
             pending = tuple(self.pending.values())
-            for read in pending:
-                read.cancel()
+            if self.owner is None:
+                for read in pending:
+                    read.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def run(self) -> None:

@@ -2610,13 +2610,18 @@ class WairuAvui:
             tokens = shlex.split(args)
             if len(tokens) > 1:
                 raise ValueError("Use /swarm watch [BATCH]")
+            active = self._active_swarm_scope()
             if tokens:
-                scope = default_journal(), str(Path.cwd().resolve()), UUID(tokens[0]).hex
+                batch = UUID(tokens[0]).hex
+                scope = active if active is not None and active[2] == batch else (
+                    default_journal(), str(Path.cwd().resolve()), batch,
+                )
             if scope is None:
-                scope = self._active_swarm_scope()
+                scope = active
             if scope is None:
                 raise ValueError("No active swarm. Use /swarm watch BATCH to inspect a saved batch.")
-            view = SwarmInspector(*scope, close=self._close_swarm_roster)
+            owner = self.session._swarm if scope == active else None
+            view = SwarmInspector(*scope, close=self._close_swarm_roster, owner=owner)
             await view._update()
             if self._closing:
                 return
