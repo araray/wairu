@@ -1,10 +1,14 @@
 """Freeze anonymous swarm findings and keep their attribution local to the council."""
 
+import re
+
 from wairu.sessions.journal import contract_digest
 
 # Older hosts must refuse to replay a brief whose order they cannot reproduce.
 BLIND_SWARM_PROTOCOL = 11
 _SCHEMA = "wairu.council.blind-swarm.v1"
+_MULTI_SCHEMA = "wairu.council.blind-swarm.v2"
+_SAVED_ID = re.compile(r"([0-9a-f]{32})/[1-9][0-9]{0,2}@([1-9][0-9]{0,11})")
 _PROVENANCE = "Worker-reported findings. Refer to findings by ID. Source freshness is unverified."
 
 
@@ -56,33 +60,61 @@ def freeze_blind_swarm(packet):
     members = packet["members"]
     if not members or not all(completed_finding(row) for row in members):
         raise ValueError("Use --member to select completed reviewers with saved findings for blind review")
-    seed = contract_digest({"schema": _SCHEMA, "source_sha256": packet["sha256"]})
+    sources = packet.get("sources")
+    schema = _SCHEMA if sources is None else _MULTI_SCHEMA
+    seed = contract_digest({"schema": schema, "source_sha256": packet["sha256"]})
     findings, attribution = [], []
     for row in members:
         identifier = _finding_id(seed, row["id"])
         findings.append({"id": identifier, "summary": row["summary"]})
         attribution.append({"finding_id": identifier, **{key: value for key, value in row.items() if key != "summary"}})
-    evidence = {"schema": _SCHEMA, "findings": findings, "provenance": _PROVENANCE}
+    evidence = {"schema": schema, "findings": findings, "provenance": _PROVENANCE}
     private = {
-        "seed": seed, "batch_id": packet["batch_id"], "through_seq": packet["through_seq"],
-        "source_sha256": packet["sha256"], "members": attribution,
+        "seed": seed, "source_sha256": packet["sha256"], "members": attribution,
+        **({"sources": sources} if sources is not None else {
+            "batch_id": packet["batch_id"], "through_seq": packet["through_seq"],
+        }),
     }
     sealed = {**private, "sha256": contract_digest({"evidence": evidence, "attribution": private})}
     validate_blind_swarm(evidence, sealed)
     return evidence, sealed
 
 
+def _validate_source_sequences(schema, private, members):
+    if schema == _MULTI_SCHEMA:
+        batches = {}
+        seen = set()
+        for member in members:
+            match = _SAVED_ID.fullmatch(member["id"])
+            sequence = member["result_sequence"]
+            if match is None or int(match[2]) != member["generation"] or type(sequence) is not int or sequence < 1:
+                raise ValueError("Invalid cross-batch swarm result")
+            batch = match[1]
+            if (batch, sequence) in seen:
+                raise ValueError("Repeated swarm result receipt")
+            seen.add((batch, sequence))
+            batches[batch] = max(sequence, batches.get(batch, 0))
+        expected = [{"batch_id": batch, "through_seq": batches[batch]} for batch in sorted(batches)]
+        if len(expected) < 2 or private["sources"] != expected or "batch_id" in private or "through_seq" in private:
+            raise ValueError("Invalid swarm source cursors")
+        return
+    if "sources" in private:
+        raise ValueError("Unexpected cross-batch swarm attribution")
+    sequences = [member.get("result_sequence") for member in members]
+    if any("result_sequence" in member for member in members) and (
+        not all(type(sequence) is int and sequence > 0 for sequence in sequences)
+        or len(set(sequences)) != len(sequences)
+        or max(sequences) != private["through_seq"]
+    ):
+        raise ValueError("Invalid swarm result sequence")
+
+
 def validate_blind_swarm(evidence, private):
     try:
         members = private["members"]
-        sequences = [member.get("result_sequence") for member in members]
-        if any("result_sequence" in member for member in members) and (
-            not all(type(sequence) is int and sequence > 0 for sequence in sequences)
-            or len(set(sequences)) != len(sequences)
-            or max(sequences) != private["through_seq"]
-        ):
-            raise ValueError("Invalid swarm result sequence")
-        seed = contract_digest({"schema": _SCHEMA, "source_sha256": private["source_sha256"]})
+        schema = evidence["schema"]
+        _validate_source_sequences(schema, private, members)
+        seed = contract_digest({"schema": schema, "source_sha256": private["source_sha256"]})
         findings = evidence["findings"]
         pairs = [
             entry["id"] == member["finding_id"] == _finding_id(seed, member["id"])
@@ -91,7 +123,7 @@ def validate_blind_swarm(evidence, private):
         ]
         if (
             evidence.keys() == {"schema", "findings", "provenance"}
-            and evidence["schema"] == _SCHEMA and evidence["provenance"] == _PROVENANCE
+            and schema in (_SCHEMA, _MULTI_SCHEMA) and evidence["provenance"] == _PROVENANCE
             and pairs and all(pairs) and len({entry["id"] for entry in findings}) == len(pairs)
             and private["seed"] == seed and private["sha256"] == contract_digest({
                 "evidence": evidence, "attribution": {key: value for key, value in private.items() if key != "sha256"},

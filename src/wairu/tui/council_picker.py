@@ -681,8 +681,15 @@ class CouncilPicker:
     def _finding_read_scope(self, finding):
         if finding is None:
             return self.read_batch, None, None
-        member, _ = parse_worker_result_selector(str(finding))
-        return self.finding_batch, member, self.finding_rows[finding]["generation"]
+        row = self.finding_rows[finding]
+        batch, _, position = row["id"].rpartition("/")
+        member, _ = parse_worker_result_selector(position)
+        return batch, member, row["generation"]
+
+    def _finding_label(self, selector):
+        reference = str(selector)
+        batch, sep, member = reference.partition(":")
+        return f"{member} · batch {batch[:8]}" if sep else reference
 
     def choose_reads(self, after=0, *, finding=None):
         self.menu("Loading worker reads", [])
@@ -807,7 +814,7 @@ class CouncilPicker:
             if selected := self.findings.get(ordinal):
                 state = "selected" if selected == contract_digest(row) else "changed · review again"
             item = " ".join(plain_output(row["item"]).split())[:52]
-            choices.append((f"Worker {ordinal} · {state} · {item}", partial(self.open_finding, ordinal)))
+            choices.append((f"Worker {self._finding_label(ordinal)} · {state} · {item}", partial(self.open_finding, ordinal)))
         if self.findings:
             choices.append(("Clear selected findings", self.clear_findings))
         batch_label = "Change batch and clear selection" if self.findings else "Change batch"
@@ -836,7 +843,8 @@ class CouncilPicker:
         choices.extend((("Back to findings", partial(self.findings_menu, ordinal)), ("Back to brief", self.brief)))
         if completed_finding(row):
             choices.append(("Browse confirmed reads", partial(self.choose_reads, finding=ordinal)))
-        header = f"Worker {ordinal} · generation {row['generation']} · {row['state']} · {self.finding_batch}"
+        batch, member, generation = self._finding_read_scope(ordinal)
+        header = f"Worker {member} · generation {generation} · {row['state']} · {batch}"
         if sequence := row.get("result_sequence"):
             header += f" · result #{sequence}"
         summary = plain_output(row["summary"]) if completed_finding(row) else "No completed finding is available."
@@ -1005,11 +1013,12 @@ class CouncilPicker:
                     read_swarm_evidence, self.finding_batch, [] if self.saved_findings else selected_workers,
                     blind=True, **({"saved": selected_workers} if self.saved_findings else {}),
                 )
-                observed = {
-                    row["id"].rsplit("/", 1)[-1] if self.saved_findings else int(row["id"].rsplit("/", 1)[-1]):
-                        contract_digest(row)
-                    for row in selected["members"]
-                }
+                qualified = self.saved_findings and any(":" in key for key in selected_workers)
+                observed = {}
+                for row in selected["members"]:
+                    batch, _, position = row["id"].rpartition("/")
+                    key = f"{batch}:{position}" if qualified else position if self.saved_findings else int(position)
+                    observed[key] = contract_digest(row)
                 if observed != self.findings:
                     raise CouncilEvidenceChanged("A selected swarm finding changed. Review it again under Blind swarm findings.")
                 swarm, blind = freeze_blind_swarm(selected)
@@ -1119,9 +1128,14 @@ class CouncilPicker:
             if selectors:
                 lines.extend(["", "Common voting instructions", report["ballot_instructions"]])
             if blind:
-                lines.extend(("", f"Blind swarm findings · {blind['batch_id']} through #{blind['through_seq']}"))
+                lines.append("")
+                for source in blind.get("sources") or [blind]:
+                    lines.append(f"Blind swarm findings · {source['batch_id']} through #{source['through_seq']}")
                 for row in blind["members"]:
+                    batch = row["id"].partition("/")[0]
                     worker = row["id"].rsplit("/", 1)[-1]
+                    if "sources" in blind:
+                        worker += f" · batch {batch[:8]}"
                     lines.append(f"{row['finding_id']} · worker {worker} · generation {row['generation']}"
                                  f" · result #{row['result_sequence']}")
             if self.worker_edit:

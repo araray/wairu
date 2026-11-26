@@ -568,6 +568,53 @@ def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch):
         ]
 
 
+def test_blind_council_uses_exact_findings_from_multiple_batches(tmp_path, monkeypatch):
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    journal = default_journal()
+    batches = ["a" * 32, "b" * 32]
+    for number, batch in enumerate(batches, 1):
+        scope = {"stream": batch, "workspace": str(tmp_path), "parent": "parent", "category": "swarm"}
+        journal.append(**scope, expected_tail=0, command="open", kind="batch.opened", body={
+            "version": 1, "session_id": "parent", "description": "Review", "items": [f"private assignment {number}"],
+        })
+        journal.append(**scope, expected_tail=1, command="result", kind="member.result", body={
+            "ordinal": 1, "result": {"ok": True, "summary": f"Finding from review {number}."},
+        })
+        journal.append(**scope, expected_tail=2, command="close", kind="batch.closed", body={"state": "completed"})
+
+    seats = ["one=p/a", "two=q/b"]
+    outcomes = {"p:a#p": ("A", "a"), "q:b#q": ("B", "b")}
+    flags = ["--blind-swarm", "--finding", f"{batches[1]}:1@1", "--finding", f"{batches[0]}:1@1", "--record"]
+    result, provider = run_council(tmp_path, monkeypatch, seats, outcomes, *flags, "--preview-roster")
+    assert result.exit_code == 0 and not provider.calls, result.output
+    preview = json.loads(result.stdout)["evidence_preview"]
+    assert preview["swarm"]["sources"] == [{"batch_id": batch, "through_seq": 2} for batch in batches]
+    assert [row["result_sequence"] for row in preview["swarm"]["members"]] == [2, 2]
+    result, provider = run_council(tmp_path, monkeypatch, seats, outcomes, *flags, "--expect-evidence", preview["sha256"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    report = json.loads(result.stdout)
+    assert report["blind_swarm"]["sources"] == preview["swarm"]["sources"]
+    assert len({row["finding_id"] for row in report["blind_swarm"]["members"]}) == 2
+    assert len(provider.calls) == 2
+    for outgoing, _, _ in provider.calls:
+        assert all(batch not in outgoing for batch in batches) and "private assignment" not in outgoing
+        wire = json.loads(outgoing)["review_evidence"]
+        assert wire["schema"] == "wairu.council.blind-swarm.v2"
+        assert {row["summary"] for row in wire["findings"]} == {"Finding from review 1.", "Finding from review 2."}
+    opened = CliRunner().invoke(app, ["council", "show", report["council_id"]])
+    assert json.loads(opened.stdout) == report
+
+    with journal.transaction(write=True) as db:
+        for number, batch in enumerate(batches, 1):
+            db.execute("UPDATE events SET body=json_set(body,'$.budget_id',?) WHERE stream=? AND seq=1",
+                       (f"budget-{number}", batch))
+    refused, provider = run_council(tmp_path, monkeypatch, seats, outcomes, *flags)
+    assert refused.exit_code == 2 and "different spending budgets" in refused.output and not provider.calls
+
+
 def test_council_uses_selected_swarm_evidence_and_sealed_previous_round(tmp_path, monkeypatch):
     import asyncio
     import shlex

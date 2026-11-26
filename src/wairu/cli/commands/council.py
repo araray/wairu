@@ -136,27 +136,60 @@ def _saved_findings(roster: dict, selectors: list[str]) -> list[dict]:
     return findings
 
 
-def saved_swarm_findings(batch: str, selectors: list[str]) -> tuple[list[dict], str | None]:
+def _saved_finding_selection(batch: str | None, selectors: list[str]):
+    from uuid import UUID
+
+    groups = {}
+    for selector in selectors:
+        prefix, sep, position = selector.partition(":")
+        source = prefix if sep else batch
+        try:
+            source = UUID(source).hex
+        except (AttributeError, TypeError, ValueError):
+            raise ValueError("Use --finding BATCH:MEMBER@GENERATION or supply --swarm-evidence BATCH.") from None
+        groups.setdefault(source, []).append(position if sep else selector)
+    findings, sources, budget = [], [], None
+    for source, positions in sorted(groups.items()):
+        roster = _evidence_roster(source, include_result_sequences=True)
+        rows = _saved_findings(roster, positions)
+        source_budget = roster.get("budget_id")
+        if source_budget is not None and (not isinstance(source_budget, str) or not source_budget):
+            raise ValueError("A source swarm has an invalid spending limit.")
+        if budget is not None and source_budget not in (None, budget):
+            raise ValueError("The selected swarms use different spending budgets. Select reports bound to one budget.")
+        budget = budget or source_budget
+        findings.extend(rows)
+        sources.append({"batch_id": source, "through_seq": max(row["result_sequence"] for row in rows)})
+    return findings, sources, budget
+
+
+def saved_swarm_findings(batch: str | None, selectors: list[str]) -> tuple[list[dict], str | None]:
     """Browse exact saved findings before limiting the evidence sent to voters."""
-    roster = _evidence_roster(batch, include_result_sequences=True)
-    return _saved_findings(roster, selectors), roster.get("budget_id")
+    rows, _, budget = _saved_finding_selection(batch, selectors)
+    return rows, budget
 
 
 def read_swarm_evidence(
-    batch: str, ordinals: list[int], *, blind: bool = False, saved: list[str] | None = None,
+    batch: str | None, ordinals: list[int], *, blind: bool = False, saved: list[str] | None = None,
 ) -> tuple[dict, str | None]:
     """Read the selected evidence and its budget from the same swarm snapshot."""
     if saved and (ordinals or not blind):
         raise ValueError("Use --finding with --blind-swarm and without --member.")
-    roster = _evidence_roster(batch, include_result_sequences=blind)
     if saved:
-        findings = _saved_findings(roster, saved)
-    else:
-        members = {m["ordinal"]: m for m in roster["members"]}
-        selected = set(ordinals)
-        if len(selected) != len(ordinals) or selected - members.keys():
-            raise ValueError("Select each existing swarm ordinal at most once.")
-        findings = [swarm_finding(members[ordinal]) for ordinal in sorted(selected or members)]
+        findings, sources, budget = _saved_finding_selection(batch, saved)
+        packet = {
+            **(sources[0] if len(sources) == 1 else {"sources": sources}),
+            "members": findings, "provenance": "worker-reported; source freshness unverified",
+        }
+        return _seal_swarm_packet(packet), budget
+    if not batch:
+        raise ValueError("Choose a swarm batch or use a qualified saved finding.")
+    roster = _evidence_roster(batch, include_result_sequences=blind)
+    members = {m["ordinal"]: m for m in roster["members"]}
+    selected = set(ordinals)
+    if len(selected) != len(ordinals) or selected - members.keys():
+        raise ValueError("Select each existing swarm ordinal at most once.")
+    findings = [swarm_finding(members[ordinal]) for ordinal in sorted(selected or members)]
     through = roster["through_seq"]
     if blind and findings and all(map(completed_finding, findings)):
         # Bind the results the owner reviewed. Later events belonging to other
@@ -791,11 +824,11 @@ async def consult_options(
         raise ValueError("Use --min-votes and --require-seat with an explicit voting roster.")
     if decision_method is not None and (preset or worktree is not None or review_between_rounds or order or knowledge):
         raise ValueError("A decision method supplies its own stages and order. Supply explicit seats and options.")
-    if blind_swarm and not swarm:
-        raise ValueError("--blind-swarm requires --swarm-evidence")
+    if blind_swarm and not (swarm or finding):
+        raise ValueError("--blind-swarm requires --swarm-evidence or a qualified --finding")
     if finding and (not blind_swarm or member):
         raise ValueError("Use --finding with --blind-swarm and without --member.")
-    if swarm_edit and (swarm or worktree):
+    if swarm_edit and (swarm or finding or worktree):
         raise ValueError("Choose a recorded swarm edit, swarm findings, or a verified worktree candidate.")
     if trace_context and (trace_file is None or preview_only):
         raise ValueError("--trace-context requires a traced council run")
@@ -804,7 +837,7 @@ async def consult_options(
     if trace_http_bodies is not None and (trace_file is None or preview_only):
         raise ValueError("--trace-http-bodies requires a traced council run")
     if worktree is not None:
-        if swarm:
+        if swarm or finding:
             raise ValueError("Choose either worktree or swarm evidence for the council")
         if not preview_only and (worktree_base is None or worktree_head is None):
             raise ValueError("--worktree requires --base and --head")
@@ -884,7 +917,7 @@ async def consult_options(
     anonymous_sources = None
     evidence, source_budget = None, None
     try:
-        if swarm:
+        if swarm or finding:
             evidence, source_budget = await asyncio.to_thread(
                 read_swarm_evidence, swarm, member, blind=blind_swarm, **({"saved": finding} if finding else {}),
             )
@@ -1750,7 +1783,7 @@ def run(
         [], "--member", help="Include this swarm ordinal. Repeat to select a subset."
     ),
     finding: list[str] = typer.Option(
-        [], "--finding", help="Include one saved MEMBER@GENERATION in blind review. Repeat to select reports."
+        [], "--finding", help="Include MEMBER@GENERATION or BATCH:MEMBER@GENERATION in blind review. Repeat for more."
     ),
     swarm_edit: str | None = typer.Option(
         None, "--swarm-edit", help="Review one saved BATCH/MEMBER@GENERATION:OPERATION preview and outcome.",
@@ -1967,7 +2000,9 @@ def format_memo(report: dict) -> str:
         lines.append(f"Recorded worker edit · {evidence['batch_id']}/{edit['member']}@{edit['generation']}"
                      f" · result #{edit['receipt']} · operation {edit['operation']} · {edit['state']}")
     if attribution := report.get("blind_swarm"):
-        lines.append(f"Blind swarm findings · {attribution['batch_id']} through #{attribution['through_seq']}")
+        sources = attribution.get("sources") or [attribution]
+        for source in sources:
+            lines.append(f"Blind swarm findings · {source['batch_id']} through #{source['through_seq']}")
         for row in attribution["members"]:
             finding = f"  {row['finding_id']} · worker {row['id']} · generation {row['generation']}"
             if sequence := row.get("result_sequence"):
@@ -2212,7 +2247,7 @@ async def council_command(
             "Use /council workgroup PARENT NAME --member SEAT --invite NAME=PROVIDER/MODEL to appoint future voters. "
             "/council workgroups PARENT lists them. Use --workgroup NAME when opening a poll. "
             "Use --worktree ID --base SHA --head SHA --verification SEQ for a pinned patch review. "
-            "Use --finding MEMBER@GENERATION with --swarm-evidence BATCH --blind-swarm to review exact saved reports. "
+            "Use --blind-swarm --finding BATCH:MEMBER@GENERATION to review exact saved reports across batches. "
             "Use --swarm-evidence BATCH with --member and optional --blind-swarm. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for source lines or --cite-json SEAT=PATH#POINTER for a JSON value. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/#SEQUENCE or SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     if tokens[0].casefold() == "history":

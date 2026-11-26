@@ -4255,6 +4255,14 @@ routes and price. If a selected finding changes, reopen it and choose
 **Select updated finding** to review that generation. **Worker reads** can
 still grant exact file passages to individual seats in the same council.
 
+Press **v** in a saved swarm comparison to open a council with both completed
+reports selected, including a continued worker's predecessor. From the CLI,
+repeat `--finding BATCH:MEMBER@GENERATION` with `--blind-swarm` to combine
+reports across batches. Each finding keeps its exact batch and result receipt
+in the private memo. Voters see anonymous finding IDs and summaries. If the
+selected swarms have a spending budget, the council inherits it. Findings
+bound to different budgets require separate councils.
+
 Add `--record` to retain the brief, seat responses, round cutoffs and final memo
 in the private local journal. From the same working directory, `wairu council list`
 finds prior requests and `wairu council show COUNCIL_ID` reopens a memo or shows

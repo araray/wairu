@@ -1829,16 +1829,18 @@ class WairuAvui:
             return False
         return True
 
-    def _comparison_is_open(self, view, browser):
+    def _comparison_is_open(self, view, browser, roster=None):
         if browser is not None:
             return self.task_browser is browser and browser.comparison is view
+        if roster is not None:
+            return self.swarm_roster is roster and roster.comparison_view is view
         return self.swarm_comparison is view
 
-    def _review_swarm_comparison(self, view, *, browser=None):
-        if self._comparison_is_open(view, browser) and self._can_open_swarm_council(view.hint):
+    def _review_swarm_comparison(self, view, *, browser=None, roster=None):
+        if self._comparison_is_open(view, browser, roster) and self._can_open_swarm_council(view.hint):
             batch = view.reports[0].page.ref.batch
             self.turn = asyncio.create_task(self._open_picker(
-                read_args=batch, from_tasks=browser, from_comparison=view,
+                read_args=batch, from_tasks=browser, from_comparison=view, from_roster=roster,
             ))
 
     async def _job_command(self, args):
@@ -2277,7 +2279,7 @@ class WairuAvui:
 
     async def _open_picker(
         self, prior=None, reason=None, *, read_args="", findings=None, finding_budget=None,
-        from_tasks=None, from_comparison=None, from_edit=None, from_result=None, from_batch=(),
+        from_tasks=None, from_comparison=None, from_edit=None, from_result=None, from_batch=(), from_roster=None,
     ) -> None:
         from wairu.cli.main import _load_toml_config
         from wairu.sessions.council_presets import council_presets_for_profile
@@ -2327,12 +2329,19 @@ class WairuAvui:
             if refs:
                 from wairu.cli.commands.council import saved_swarm_findings
 
-                bound = {f"{ref.ordinal}@{ref.generation}": ref.receipt for ref in refs}
+                qualified = len({ref.batch for ref in refs}) > 1
+                bound = {
+                    (f"{ref.batch}:" if qualified else "") + f"{ref.ordinal}@{ref.generation}": ref.receipt
+                    for ref in refs
+                }
                 rows, finding_budget = await asyncio.to_thread(saved_swarm_findings, batch, list(bound))
-                saved_findings = {row["id"].rsplit("/", 1)[-1]: row for row in rows}
+                saved_findings = {
+                    (row["id"].replace("/", ":", 1) if qualified else row["id"].rsplit("/", 1)[-1]): row for row in rows
+                }
                 if {key: row["result_sequence"] for key, row in saved_findings.items()} != bound:
                     raise ValueError("A saved report changed. Open the result again.")
-                if self._closing or (from_comparison is not None and not self._comparison_is_open(from_comparison, from_tasks)):
+                if self._closing or (from_comparison is not None and
+                                     not self._comparison_is_open(from_comparison, from_tasks, from_roster)):
                     return
             picker = CouncilPicker(
                 self.session, section, self._close_picker, read_batch=batch, source_ref=source_ref,
@@ -2355,13 +2364,16 @@ class WairuAvui:
                 else:
                     self._finish_tasks(from_tasks)
             elif from_comparison is not None:
-                self._close_swarm_comparison(from_comparison)
+                if from_roster is not None:
+                    self._leave_roster_for_chat(from_roster)
+                else:
+                    self._close_swarm_comparison(from_comparison)
             self._mount_view(picker.root, picker.list, covered=origin)
             self.picker = picker
             self._council_task_source = origin
         except Exception as exc:
             message = f"Could not open council picker. {exc}"
-            if from_comparison is not None and self._comparison_is_open(from_comparison, from_tasks):
+            if from_comparison is not None and self._comparison_is_open(from_comparison, from_tasks, from_roster):
                 from_comparison.hint.set_text(plain_output(message))
             elif from_edit is not None and self.task_browser is from_tasks and from_tasks.worker_diff is from_edit:
                 from_edit.hint.set_text(plain_output(message))
@@ -2669,7 +2681,8 @@ class WairuAvui:
             owner = self.session._swarm if scope == active else None
             view = SwarmInspector(*scope, close=self._close_swarm_roster, owner=owner,
                                   close_label="Esc history" if history is not None else "Esc chat",
-                                  stage_comparison=self._stage_roster_comparison)
+                                  stage_comparison=self._stage_roster_comparison,
+                                  review_comparison=self._review_swarm_comparison)
             await view._update()
             if self._closing or (history is not None and self.swarm_history is not history):
                 return
@@ -2796,10 +2809,13 @@ class WairuAvui:
         if self._closing or self.swarm_roster is not roster or roster.comparison_view is not view:
             return
         if self._add_swarm_findings(tuple(row.page for row in view.reports), view.hint):
-            self._close_swarm_roster(roster)
-            if self.swarm_history is not None:
-                self._finish_swarm_history(self.swarm_history)
+            self._leave_roster_for_chat(roster)
             self.notices.announce("Swarm findings added to draft · Enter sends")
+
+    def _leave_roster_for_chat(self, roster):
+        self._close_swarm_roster(roster)
+        if self.swarm_history is not None:
+            self._finish_swarm_history(self.swarm_history)
 
     def _launch_from_tasks(self, browser):
         from wairu.repl.swarm_launch import OperatorSwarmLaunch
@@ -3242,12 +3258,14 @@ class WairuAvui:
                              f" · operation {edit['operation']} · {edit['state']}")
                 lines.extend(f"  {file['path']} · {file['state']}" for file in edit["files"])
             else:
-                members = ", ".join(
-                    f"{row['id'].rsplit('/', 1)[-1]} ({row['state']}, result #{row['result_sequence']})"
-                    if "result_sequence" in row else f"{row['id'].rsplit('/', 1)[-1]} ({row['state']})"
-                    for row in swarm["members"]
-                )
-                lines.append(f"All voters · swarm {swarm['batch_id']} through #{swarm['through_seq']} · members {members}")
+                for source in swarm.get("sources") or [swarm]:
+                    members = ", ".join(
+                        f"{row['id'].rsplit('/', 1)[-1]} ({row['state']}, result #{row['result_sequence']})"
+                        if "result_sequence" in row else f"{row['id'].rsplit('/', 1)[-1]} ({row['state']})"
+                        for row in swarm["members"]
+                        if "sources" not in swarm or row["id"].partition("/")[0] == source["batch_id"]
+                    )
+                    lines.append(f"All voters · swarm {source['batch_id']} through #{source['through_seq']} · members {members}")
             if swarm.get("blind"):
                 lines.append("Blind findings · separate order per seat · attribution in the saved memo")
         sources = evidence.get("sources") or {}

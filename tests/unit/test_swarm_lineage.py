@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 
 import pytest
 
@@ -156,12 +157,19 @@ async def test_compare_continued_worker_reopens_the_admitted_result_and_can_draf
     from avui.core import Size
     from avui.runtime import EventEmitter, VirtualClock
 
+    from tests.cli.test_council import Provider
     from tests.unit.test_avui_app import ReviewSession, wait_for
+    from wairu.sessions.council import Seat
     from wairu.tui.avui_app import WairuAvui
 
     monkeypatch.setattr("wairu.tui.avui_app.default_journal", lambda: journal)
+    monkeypatch.setattr("wairu.cli.commands.council.default_journal", lambda: journal)
     backend = HeadlessBackend(HeadlessConfig(Size(116, 26)))
-    host = WairuAvui(ReviewSession(), backend)
+    session = ReviewSession()
+    session.config_path = Path(workspace) / "wairu.toml"
+    session.config_path.write_text("[wairu.council]\n")
+    session._llmcore = Provider({})
+    host = WairuAvui(session, backend)
     run = asyncio.create_task(host.run())
     emitter = EventEmitter(lambda: 1, VirtualClock(), "swarm-comparison")
 
@@ -189,15 +197,29 @@ async def test_compare_continued_worker_reopens_the_admitted_result_and_can_draf
         press("Esc")
         await wait_for(lambda: roster.comparison_view is None and "b Compare predecessor" in backend.plain_text())
         press("b")
-        await wait_for(lambda: "a draft both" in backend.plain_text())
-        press("a")
-        await wait_for(lambda: host.swarm_roster is None)
-        assert left.page.quote() in host.composer.value and right.page.quote() in host.composer.value
+        await wait_for(lambda: roster.comparison_view is not None and "v council" in backend.plain_text())
+        press("v")
+        await wait_for(lambda: host.picker is not None and host.swarm_roster is None)
+        picker = host.picker
+        expected = {f"{successor.batch}:1@1": current, f"{source.batch}:2@1": previous}
+        assert set(picker.findings) == expected.keys()
+        for key, ref in expected.items():
+            assert picker.finding_rows[key]["result_sequence"] == ref.receipt
+            assert picker._finding_read_scope(key) == (ref.batch, ref.ordinal, ref.generation)
+        picker.question = "Should we accept the follow-up?"
+        picker.options = ["accept", "review again"]
+        picker.seats = [Seat.from_spec("reader=p/a"), Seat.from_spec("critic=q/b")]
+        picker.start_preview()
+        await wait_for(lambda: "Review council" in backend.plain_text())
+        picker.list.actions[2]()
+        await wait_for(lambda: host.picker is None and "--expect-evidence" in host.composer.value)
+        assert all(f"--finding {key}" in host.composer.value for key in expected)
+        assert not session._llmcore.calls
 
         host.composer.set_text(f"/swarm compare {successor.batch} 1@1 previous")
         assert host.composer.submit()
         await wait_for(lambda: host.swarm_comparison is not None and "a draft both" in backend.plain_text())
-        assert host.swarm_comparison.review is None
+        assert host.swarm_comparison.review is not None
         press("a")
         await wait_for(lambda: host.swarm_comparison is None)
         draft = host.composer.value

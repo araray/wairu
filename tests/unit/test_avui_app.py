@@ -3385,7 +3385,7 @@ async def test_council_finding_opens_and_grants_reads_from_its_exact_generation(
     prepare(1, 2, "retry.txt")
 
     picker = council_picker.CouncilPicker(ReviewSession(), {}, lambda _: None, read_batch=batch, saved_findings={
-        "1@1": {"generation": 1, "state": "completed", "summary": "Original finding."},
+        "1@1": {"id": f"{batch}/1@1", "generation": 1, "state": "completed", "summary": "Original finding."},
     })
     picker.read_batch = "another-batch"
     picker.seats = [Seat.from_spec("reader=fixture/model"), Seat.from_spec("critic=fixture/model")]

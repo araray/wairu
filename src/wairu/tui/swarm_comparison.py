@@ -16,8 +16,7 @@ class SwarmComparison(Stack):
         self.reports = list(reports)
         self.load_page, self.close = load_page, close
         completed = all(row.page.state == "completed" for row in reports)
-        same_batch = len({row.page.ref.batch for row in reports}) == 1
-        self.review = review if completed and same_batch else None
+        self.review = review if completed else None
         self.stage = stage if completed else None
         self.task = self.router = None
         self.key_handlers = []

@@ -164,7 +164,7 @@ class _WorkerResultView(Stack):
 
 class SwarmInspector(AgentTaskActionService):
     def __init__(self, journal: SessionJournal | None, workspace: str, batch: str, *, socket_path=None, backend=None,
-                 close=None, owner=None, close_label="Esc chat", stage_comparison=None):
+                 close=None, owner=None, close_label="Esc chat", stage_comparison=None, review_comparison=None):
         self.journal = journal
         self.workspace = workspace
         self.batch = batch
@@ -173,6 +173,7 @@ class SwarmInspector(AgentTaskActionService):
         self.close_label = close_label
         self.owner = owner
         self.stage_comparison = stage_comparison
+        self.review_comparison = review_comparison
         self._service = HostService(journal, workspace, read_only=close is not None) if self.connection is None else None
         self.eligible: dict[str, tuple[int, int]] = {}
         self.retryable: dict[str, tuple[int, bool]] = {}
@@ -822,6 +823,7 @@ class SwarmInspector(AgentTaskActionService):
             view = SwarmComparison(
                 reports, partial(read_worker_result_page, self.journal, self.workspace), self._close_comparison,
                 stage=partial(self.stage_comparison, self) if self.stage_comparison is not None else None,
+                review=partial(self.review_comparison, roster=self) if self.review_comparison is not None else None,
             )
             tree.mount(self.surface, view)
             self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.fill()])
