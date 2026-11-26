@@ -1149,9 +1149,11 @@ while the original prompt runs.
 Each worker receives its own expanded prompt, session and permitted local file readers. A batch
 of entirely new reviewers takes 2–128 distinct items. The default concurrency is three, configurable
 with `[wairu.subagents] max_parallel`. Results preserve input order and include
-the member's actual tool usage and completion status. Use `/swarm status` and
-`/swarm off` to inspect and close new admissions. Switching engine or attaching
-to another session clears the setting. The journal records local review progress across restarts.
+the member's actual tool usage and completion status. The owning AVUI terminal
+shows live swarm progress above the composer. Use `/swarm status` for member
+details and `/swarm off` to close new admissions. Switching engine or attaching
+to another session clears the setting. The journal records local review progress
+across restarts.
 
 When you enable a local review swarm, Wairu saves its approved template, item order,
 worker summaries and reported usage in a private SQLite journal under the Wairu data

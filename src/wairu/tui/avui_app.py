@@ -159,9 +159,10 @@ class WairuAvui:
         self.inline_view.set_visibility(Visibility.HIDDEN)
         self.followup_status = Label("")
         self.image_status = Label("")
+        self.swarm_progress = Label("")
         self.slash_menu = SlashMenu()
         self._inline_lines = 0
-        self.root = Stack(self.transcript, self.inline_view, self.followup_status, self.image_status,
+        self.root = Stack(self.transcript, self.inline_view, self.followup_status, self.image_status, self.swarm_progress,
                           self.slash_menu, self.status, self.composer)
         self._layout_chat()
         self.notices = ActivityNotices(review_history=True)
@@ -1281,7 +1282,8 @@ class WairuAvui:
     def _layout_chat(self):
         self.root.set_tracks([Length.fill(), Length.cells(self._inline_lines),
                               Length.cells(int(bool(self.followup_status.text))),
-                              Length.cells(int(bool(self.image_status.text))), Length.cells(self.slash_menu.rows),
+                              Length.cells(int(bool(self.image_status.text))),
+                              Length.cells(int(bool(self.swarm_progress.text))), Length.cells(self.slash_menu.rows),
                               Length.cells(1), Length.cells(3)])
 
     def _ready_followup(self):
@@ -1869,6 +1871,20 @@ class WairuAvui:
                 except (OSError, ValueError, sqlite3.Error):
                     pass
             await asyncio.sleep(0.4)
+
+    async def _follow_swarm_progress(self):
+        cursor = None
+        while True:
+            swarm = getattr(self.session, "_swarm", None)
+            refresh = getattr(swarm, "active_progress", None)
+            try:
+                cursor, text = await refresh(cursor) if callable(refresh) else (None, "")
+                if text is not None and text != self.swarm_progress.text:
+                    self.swarm_progress.set_text(text)
+                    self._layout_chat()
+            except (OSError, ValueError, sqlite3.Error):
+                pass
+            await asyncio.sleep(0.25)
 
     def _background_enabled(self):
         return getattr(self.session, "accepts_background_replies", False) is True
@@ -3416,6 +3432,7 @@ class WairuAvui:
         follow_prompts = asyncio.create_task(self._follow_attached_prompts())
         follow_questions = asyncio.create_task(self._follow_question_offers())
         follow_jobs = asyncio.create_task(self._follow_jobs())
+        follow_swarm = asyncio.create_task(self._follow_swarm_progress())
         try:
             if getattr(self.session, "has_turn_to_resume", False):
                 self._start_foreground_chat(self._resume_with_draft, draft)
@@ -3433,7 +3450,9 @@ class WairuAvui:
             follow_prompts.cancel()
             follow_questions.cancel()
             follow_jobs.cancel()
-            await asyncio.gather(follow_retries, follow_prompts, follow_questions, follow_jobs, return_exceptions=True)
+            follow_swarm.cancel()
+            await asyncio.gather(follow_retries, follow_prompts, follow_questions, follow_jobs, follow_swarm,
+                                 return_exceptions=True)
             if self.followup_action is not None:
                 await asyncio.gather(self.followup_action, return_exceptions=True)
             if self.picker is not None:

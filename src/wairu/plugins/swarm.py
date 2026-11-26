@@ -475,6 +475,24 @@ class LocalSwarm:
                                        self.dispatcher.session_id, board)
         return format_board(view)
 
+    async def active_progress(
+        self, after: tuple[str, int, int] | None = None,
+    ) -> tuple[tuple[str, int, int] | None, str | None]:
+        """Read a new foreground roster projection when the coordinator advances."""
+        active = self._active_batch
+        if active is None:
+            return None, ""
+        receipt, _ = active
+        cursor = (receipt.id, receipt.generation, receipt.tail)
+        if cursor == after:
+            return cursor, None
+        roster = await asyncio.to_thread(read_swarm, self.journal, receipt.workspace, receipt.id)
+        if self._active_batch is not active or roster["state"] != "open" or roster["generation"] != receipt.generation:
+            return None, ""
+        from wairu.sessions.swarm_view import format_swarm_progress
+
+        return cursor, format_swarm_progress(roster)
+
     async def status_text(self) -> str:
         """Snapshot the active batch and workspace ledger without taking the coordinator lease."""
         from wairu.sessions.swarm_view import format_route_capacity

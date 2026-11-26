@@ -16,9 +16,19 @@ from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import batch_retries
-from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
-from wairu.tui.swarm_inspector import SwarmInspector
+from wairu.sessions.swarm_view import format_swarm_progress, project_swarm_view, read_swarm_roster
 from wairu.subagents import SubagentResult
+from wairu.tui.swarm_inspector import SwarmInspector
+
+
+def test_progress_keeps_settled_siblings_and_counts_only_current_worker_activity():
+    roster = {"generation": 2, "members": [
+        {"state": "completed", "generation": 1},
+        {"state": "started", "generation": 1},
+        {"state": "started", "generation": 2},
+        {"state": "saved tool request", "generation": 2},
+    ]}
+    assert format_swarm_progress(roster) == "Swarm g2 · 1/4 completed · 1 running · 1 queued · 1 unconfirmed"
 
 
 def test_full_batch_keeps_selected_worker_across_generation_change_and_history_rollover(tmp_path):

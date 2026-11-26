@@ -2078,9 +2078,11 @@ async def test_inspection_reports_durable_workers_and_funds_during_a_running_tur
     from wairu.plugins.swarm import LocalSwarm
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.spending import BudgetLedger
+    from wairu.subagents import SubagentResult
 
     monkeypatch.chdir(tmp_path)
     admitted = asyncio.Event()
+    advance = asyncio.Event()
 
     class Workers:
         def review_scope(self):
@@ -2092,6 +2094,9 @@ async def test_inspection_reports_durable_workers_and_funds_during_a_running_tur
                 "request", SpendQuote("fixture", "review", "rev", 9, 1, 1, 1)
             )
             admitted.set()
+            await advance.wait()
+            await observe_member(1, SubagentResult(ok=True, summary="First worker finished."))
+            await observe_member(2, None)
             await asyncio.Event().wait()
 
     class Session(ReviewSession):
@@ -2117,13 +2122,21 @@ async def test_inspection_reports_durable_workers_and_funds_during_a_running_tur
         await wait_for(lambda: "Earlier message" in backend.plain_text())
         await submit("Review both")
         await asyncio.wait_for(admitted.wait(), timeout=4)
+        await wait_for(lambda: "Swarm · 0/2 completed · 1 running · 1 queued" in backend.plain_text())
+        assert host.composer.tree.focused_widget is host.composer
         await submit("/swarm status")
         await wait_for(lambda: "1 queued, 1 started" in backend.plain_text())
         assert "$0.00000001 available" in backend.plain_text()
         assert "$0.00000001 held" in backend.plain_text()
         assert not host.turn.done()
+        draft = "Keep this follow-up draft."
+        host.composer.set_text(draft)
+        advance.set()
+        await wait_for(lambda: "Swarm · 1/2 completed · 1 running" in backend.plain_text())
+        assert host.composer.value == draft and host.composer.tree.focused_widget is host.composer
         await submit("/cancel")
         await wait_for(lambda: host.turn.cancelled())
+        await wait_for(lambda: host.swarm_progress.text == "")
         assert ledger.status(budget_id)["held"] == 10
         [batch] = journal.streams(str(tmp_path), "swarm")
         assert batch["id"] in backend.plain_text()
@@ -2182,6 +2195,7 @@ async def test_busy_composer_stops_one_selected_review_at_80_columns(tmp_path, m
         await wait_for(lambda: "Earlier message" in backend.plain_text())
         await submit("Review both")
         await asyncio.wait_for(entered.wait(), 5)
+        await wait_for(lambda: "Swarm · 0/2 completed · 1 running · 1 queued" in backend.plain_text())
         await submit("/swarm status")
         await wait_for(lambda: "Member 1" in backend.plain_text() and "alpha" in backend.plain_text())
         await submit("/swarm stop 1")

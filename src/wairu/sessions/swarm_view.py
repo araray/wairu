@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +28,32 @@ _RESULT_SCHEMA = "wairu.swarm.result.page.v1"
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _RESULT_PAGE_CHARS = 1800
 
+
+
+def format_swarm_progress(roster: dict) -> str:
+    """Show the current generation's activity and its settled siblings."""
+    generation = roster["generation"]
+    members = roster["members"]
+    states = Counter()
+    for member in members:
+        state = member["state"]
+        pending = state in {"started", "queued", "saved tool request", "stop_requested"}
+        if pending and member.get("generation", 1) != generation:
+            state = "unconfirmed"
+        states[state] += 1
+    title = "Swarm" if generation == 1 else f"Swarm g{generation}"
+    parts = [title, f"{states['completed']}/{len(members)} completed"]
+    for count, label in (
+        (states["started"], "running"),
+        (states["queued"] + states["saved tool request"], "queued"),
+        (states["stop_requested"], "stopping"),
+        (states["failed"], "failed"),
+        (states["cancelled"], "cancelled"),
+        (states["stop_unconfirmed"] + states["unconfirmed"], "unconfirmed"),
+    ):
+        if count:
+            parts.append(f"{count} {label}")
+    return " · ".join(parts)
 
 
 def read_swarm_roster(journal, workspace, batch, *, include_result_sequences=False) -> dict:
