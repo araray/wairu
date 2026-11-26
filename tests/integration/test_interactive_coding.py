@@ -1336,6 +1336,8 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
 def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch, stream_tools):
     from llmcore.api import LLMCore
 
+    from wairu.sessions.tool_inventory_receipts import read_tool_inventory
+
     if not hasattr(LLMCore, "get_saved_chat_completion"):
         pytest.skip("requires llmcore saved completions")
     if stream_tools and not hasattr(LLMCore, "can_record_tool_stream"):
@@ -1374,11 +1376,18 @@ def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch,
         assert request["tool"] == "patch_file" and request["step"] == 1
         [reconciled] = pending.status()["reconciled_model_steps"]
         assert reconciled["step"] == 1 and reconciled["sequence"] < request["sequence"]
+        attempt = reconciled["attempt_sequence"]
+        report = read_tool_inventory(pending.journal, str(workspace), pending.id, attempt)
+        execution = report["tool_execution"]
+        assert execution["proposal_sequence"] == reconciled["sequence"]
+        assert execution["calls"] == [{"ordinal": 1, "tool": "patch_file", "state": "awaiting approval",
+                                       "receipts": {"approval_request": request["sequence"]}}]
         if stream_tools:
             assert reconciled["stream_finish_reason"] == "tool_calls"
 
             async def replay():
                 async with connect_host(workspace, command=HOST, read_only=True) as client:
+                    assert await client.turn_tools(turn.id, attempt=attempt) == report
                     return [row async for page in client.conversation_pages(turn.id, include_tool_text=True)
                             for row in page["records"]]
 
@@ -1422,8 +1431,13 @@ def test_saved_interactive_patch_still_requires_approval(workspace, monkeypatch,
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    turn.load()
+    [call] = read_tool_inventory(turn.journal, str(workspace), turn.id, attempt)["tool_execution"]["calls"]
+    assert call["state"] == "succeeded" and call["executed"] is True
+    assert call["receipts"]["approval_request"] == request["sequence"]
+    assert list(call["receipts"].values()) == sorted(call["receipts"].values())
+    assert set(call["receipts"]) == {"approval_request", "approval_decision", "effect_start", "result"}
     if stream_tools:
-        turn.load()
         assert [s["stream_finish_reason"] for s in turn.steps.values()] == ["tool_calls"] * 3 + ["stop"]
         assert len({step["request_id"] for step in turn.steps.values() if step["calls"]}) == 3
         _complete(workspace, ["run", "--engine", "lite", "--no-tui", "--session", "owner"],

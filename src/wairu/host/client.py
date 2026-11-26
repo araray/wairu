@@ -252,7 +252,7 @@ class HostClient:
     async def turn_tools(self, turn_id: str, *, attempt: int | None = None) -> dict[str, Any]:
         """Read prepared tool definitions and source readiness for a saved model attempt."""
         from wairu.sessions.recorded_provider import valid_provider_outcome
-        from wairu.sessions.tool_inventory_receipts import ATTEMPT_OUTCOMES, valid_tool_inventory
+        from wairu.sessions.tool_inventory_receipts import ATTEMPT_OUTCOMES, valid_tool_execution, valid_tool_inventory
 
         turn = UUID(turn_id).hex
         scope = {"turn_id": turn, **({"attempt": attempt} if attempt is not None else {})}
@@ -277,6 +277,9 @@ class HostClient:
             or (outcome != "unconfirmed" and (
                 sequence is None or type(result_sequence) is not int or not sequence < result_sequence <= tail
             ))
+            or ("tool_execution" in view and (outcome != "reply recorded" or not valid_tool_execution(
+                view["tool_execution"], proposal=result_sequence, through=tail,
+            )))
         ):
             raise HostConnectionError("Invalid tool-inventory view")
         return view

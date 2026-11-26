@@ -1065,6 +1065,12 @@ def test_recorded_tool_effects_join_their_own_journal_and_export_without_private
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(workspace))
     from wairu.cli.main import app
+    from wairu.sessions.tool_inventory_receipts import read_tool_inventory
+
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    attempts = {row["step"]: row["sequence"] for row in read_tool_inventory(
+        journal, str(workspace), report["turn_id"],
+    )["attempts"]}
 
     for link in links:
         sequence = str(link["journal_seq"])
@@ -1074,14 +1080,21 @@ def test_recorded_tool_effects_join_their_own_journal_and_export_without_private
         assert detail["step"] == link["step"]
         assert inspect_trace_command(f'effect "{trace}" {sequence}') == format_effect_link(detail)
         assert not any(secret in result.stdout for secret in ("wire/id", "verify.py", "answer.py", "file checked"))
+        selected = CliRunner().invoke(app, ["turn", "tools", report["turn_id"], "--attempt", str(attempts[link["step"]])])
+        assert selected.exit_code == 0, selected.output
+        execution = json.loads(selected.stdout)["tool_execution"]
+        [call] = execution["calls"]
+        assert execution["proposal_sequence"] == link["proposal_sequence"]
+        assert not any(secret in selected.stdout for secret in ("wire/id", "verify.py", "answer.py", "file checked"))
     if denied:
         assert detail["tool"] == "patch_file" and detail["disposition"] == "Denied before execution"
         assert (workspace / "answer.py").read_text() == "value = 1\n"
         assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
+        assert call["state"] == "denied" and call["executed"] is False and "effect_start" not in call["receipts"]
     else:
         assert detail["tool"] == "run_command" and detail["disposition"] == "Failed"
         assert detail["exit_code"] == 7 and detail["timed_out"] is False
-        journal = SessionJournal(workspace / ".local/share/wairu/journal")
+        assert call["state"] == "failed" and call["executed"] is True and call["exit_code"] == 7
         wrong_step = {**links[-1], "proposal_sequence": links[1]["proposal_sequence"]}
         with pytest.raises(ValueError, match="settled proposal"):
             inspect_effect_link(journal, str(workspace), report["turn_id"], wrong_step)
@@ -1137,11 +1150,18 @@ def test_shell_spill_read_is_scoped_to_the_settled_turn(workspace, monkeypatch):
 
 
 def test_uncommitted_shell_spill_is_inaccessible_after_a_hard_kill(workspace):
+    from wairu.sessions.tool_inventory_receipts import read_tool_inventory
+
     script = workspace / "verify.py"
     script.write_text(script.read_text() + 'print("x " * 30000 + "tail")\n')
     turn = interrupted(workspace, "shell-before-receipt")
     (published,) = turn.output_directory.glob("*.bin")
     assert list(turn.output_records()) == []
+    observed = read_tool_inventory(turn.journal, str(workspace), turn.id)
+    attempt = next(row["sequence"] for row in observed["attempts"] if row["step"] == 2)
+    [call] = read_tool_inventory(turn.journal, str(workspace), turn.id, attempt)["tool_execution"]["calls"]
+    assert call["tool"] == "run_command" and call["state"] == "outcome unconfirmed"
+    assert "effect_start" in call["receipts"] and "result" not in call["receipts"] and "executed" not in call
     with pytest.raises(ValueError, match="not linked"):
         turn.read_output(published.stem, 0, 20)
     code, outcome, _ = run_host(workspace, ["--resume-turn", turn.id])

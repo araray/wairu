@@ -9,6 +9,10 @@ from uuid import UUID
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.recorded_provider import provider_outcomes_in
+from wairu.sessions.tool_outcomes import (
+    HOST_TOOL_REJECTION, TOOL_ERROR_CODES, shell_detached, shell_exit_details, shell_exit_label, tool_error_summary,
+    tool_outcome_ok,
+)
 
 _VERSION = 1
 _ROW_LIMIT = 128
@@ -24,6 +28,9 @@ _NOT_SENT = (
 )
 _REPLY = ("attempt.settled", "attempt.reconciled")
 ATTEMPT_OUTCOMES = frozenset({"unconfirmed", "reply recorded", "rate limited", "not sent", "context rejected"})
+_TOOL_STATES = frozenset({"succeeded", "failed", "denied", "skipped", "detached", "effect pending",
+                          "outcome unconfirmed", "not run", "approved", "awaiting approval", "proposed"})
+_REJECTIONS = frozenset({"malformed", "rejected", HOST_TOOL_REJECTION})
 
 
 def _label(value: str) -> str:
@@ -120,7 +127,7 @@ def _event_body(event) -> dict:
     return json.loads(payload)
 
 
-def _selected_outcome(db, turn: str, selected: int, step: int) -> dict:
+def _selected_outcome(db, turn: str, selected: int, step: int) -> tuple[dict, dict | None]:
     related = (*_NOT_SENT, *_REPLY, "attempt.context_rejected", "attempt.throttled_retry")
     kinds = ",".join("?" for _ in related)
     event = db.execute(
@@ -130,7 +137,7 @@ def _selected_outcome(db, turn: str, selected: int, step: int) -> dict:
         (turn, selected, *related, step, turn, selected),
     ).fetchone()
     if event is None:
-        return {"outcome": "unconfirmed", "outcome_sequence": None}
+        return {"outcome": "unconfirmed", "outcome_sequence": None}, None
     body = _event_body(event)
     if event["kind"] in _REPLY:
         outcome = "reply recorded"
@@ -140,7 +147,120 @@ def _selected_outcome(db, turn: str, selected: int, step: int) -> dict:
         outcome = "not sent"
     else:
         outcome = "context rejected"
-    return {"outcome": outcome, "outcome_sequence": event["seq"]}
+    return {"outcome": outcome, "outcome_sequence": event["seq"]}, body if event["kind"] in _REPLY else None
+
+
+def _call_outcome(turn, key, tool, *, live, ended):
+    denied = turn.approvals.get(key, {}).get("approved") is False
+    if saved := turn.results.get(key):
+        result, executed = saved["result"], saved["executed"]
+        error = tool_error_summary(result)
+        if not executed:
+            state = "denied" if denied or error.get("error_code") == "denied" else "skipped"
+        elif error.get("error_code") == "outcome_unknown":
+            state = "outcome unconfirmed"
+        elif shell_detached(tool, result):
+            state = "detached"
+        else:
+            state = "succeeded" if tool_outcome_ok(tool, result) else "failed"
+        return {"state": state, "executed": executed, **error, **shell_exit_details(tool, result)}
+    if key in turn.effects:
+        return {"state": "effect pending" if live else "outcome unconfirmed"}
+    if denied:
+        return {"state": "denied"}
+    if ended:
+        return {"state": "not run"}
+    if key in turn.approvals:
+        return {"state": "approved"}
+    return {"state": "awaiting approval" if key in turn.requests else "proposed"}
+
+
+def _execution(db, journal, workspace, turn_id, parent, step, sequence, proposal):
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    rejection = proposal.get("tool_rejection")
+    if (isinstance(rejection, dict) and isinstance(reason := rejection.get("reason"), str)
+            and reason in _REJECTIONS and type(rejection.get("repair")) is bool):
+        return {"state": "rejected", "proposal_sequence": sequence, "reason": reason, "repair": rejection["repair"]}
+    if not proposal.get("calls"):
+        return None
+    turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
+    try:
+        turn.load_in(db)
+        if turn.step_sequences.get(step) != sequence:
+            raise ValueError("The selected reply is not the recorded tool proposal for this step")
+    except (KeyError, TypeError, ValueError):
+        return {"state": "unavailable", "proposal_sequence": sequence}
+    ended = bool(turn.closed or turn.archive_request or turn.archived or turn.cancelled)
+    live = not ended and turn.claimed()
+    calls = turn.steps[step]["calls"]
+    rows = []
+    for ordinal, call in enumerate(calls[:_ROW_LIMIT], 1):
+        key = turn.call_key(step, call["id"])
+        receipts = {
+            "approval_request": turn.requests.get(key, {}).get("sequence"),
+            "approval_decision": turn.approval_sequences.get(key),
+            "effect_start": turn.effect_sequences.get(key),
+            "result": turn.result_sequences.get(key),
+        }
+        rows.append({"ordinal": ordinal, "tool": _label(call["name"]),
+                     "receipts": {name: seq for name, seq in receipts.items() if seq is not None},
+                     **_call_outcome(turn, key, call["name"], live=live, ended=ended)})
+    return {"state": "observed", "proposal_sequence": sequence, "count": len(calls), "calls": rows}
+
+
+def tool_execution_lines(execution):
+    state, sequence = execution["state"], execution["proposal_sequence"]
+    if state == "unavailable":
+        yield f"Tool execution · receipt #{sequence} · could not verify call history"
+    elif state == "rejected":
+        reason = execution["reason"].replace("_", " ")
+        yield f"Tool proposal rejected · receipt #{sequence} · {reason}"
+    else:
+        yield f"Tool execution · proposal #{sequence} · {execution['count']} calls"
+        for call in execution["calls"]:
+            details = [call["state"]]
+            if "exit_code" in call:
+                details.append(shell_exit_label(call))
+            if code := call.get("error_code"):
+                details.append(code.replace("_", " "))
+            details.extend(f"{name.replace('_', ' ')} #{seq}" for name, seq in call["receipts"].items())
+            yield f"  {call['ordinal']}. {call['tool']} · " + " · ".join(details)
+        if extra := execution["count"] - len(execution["calls"]):
+            yield f"  … {extra} additional calls"
+
+
+def valid_tool_execution(view, *, proposal, through):
+    if (not isinstance(view, dict) or type(view.get("proposal_sequence")) is not int
+            or type(proposal) is not int or view["proposal_sequence"] != proposal or not 1 < proposal <= through):
+        return False
+    base = {"state", "proposal_sequence"}
+    state = view.get("state")
+    if state == "unavailable":
+        return view.keys() == base
+    if state == "rejected":
+        return (view.keys() == base | {"reason", "repair"} and isinstance(view["reason"], str)
+                and view["reason"] in _REJECTIONS and type(view["repair"]) is bool)
+    if state != "observed" or view.keys() != base | {"count", "calls"}:
+        return False
+    rows, count = view["calls"], view["count"]
+    if type(count) is not int or count < 1 or not isinstance(rows, list) or len(rows) != min(count, _ROW_LIMIT):
+        return False
+    required = {"ordinal", "tool", "state", "receipts"}
+    for ordinal, row in enumerate(rows, 1):
+        if (not isinstance(row, dict) or not required <= row.keys() <= required | {
+            "executed", "exit_code", "timed_out", "error_code",
+        } or type(row["ordinal"]) is not int or row["ordinal"] != ordinal or not _valid_label(row["tool"])
+                or not isinstance(row["state"], str) or row["state"] not in _TOOL_STATES):
+            return False
+        receipts = row["receipts"]
+        if (not isinstance(receipts, dict) or receipts.keys() - {"approval_request", "approval_decision", "effect_start", "result"}
+                or any(type(seq) is not int or not proposal < seq <= through for seq in receipts.values())
+                or ("executed" in row and (type(row["executed"]) is not bool or "result" not in receipts))
+                or ("exit_code" in row and (type(row["exit_code"]) is not int or type(row.get("timed_out")) is not bool))
+                or ("error_code" in row and (not isinstance(row["error_code"], str) or row["error_code"] not in TOOL_ERROR_CODES))):
+            return False
+    return True
 
 
 def read_tool_inventory(journal, workspace: str, turn_id: str, attempt: int | None = None) -> dict:
@@ -150,7 +270,7 @@ def read_tool_inventory(journal, workspace: str, turn_id: str, attempt: int | No
     with journal.transaction() as db:
         db.execute("BEGIN")
         stream = db.execute(
-            "SELECT tail FROM streams WHERE workspace=? AND id=? AND category='coding'", (workspace, turn),
+            "SELECT tail, parent FROM streams WHERE workspace=? AND id=? AND category='coding'", (workspace, turn),
         ).fetchone()
         if stream is None:
             raise ValueError("Unknown coding turn in this workspace.")
@@ -186,7 +306,11 @@ def read_tool_inventory(journal, workspace: str, turn_id: str, attempt: int | No
                 raise ValueError("The tool-inventory receipt failed verification.")
             view.update(state="captured", inventory=inventory)
         step = body["step"]
-        view.update(selected_step=step, **_selected_outcome(db, turn, selected, step))
+        outcome, proposal = _selected_outcome(db, turn, selected, step)
+        view.update(selected_step=step, **outcome)
+        if proposal and (execution := _execution(db, journal, workspace, turn, stream["parent"], step,
+                                                 outcome["outcome_sequence"], proposal)):
+            view["tool_execution"] = execution
         if observation := provider_outcomes_in(db, turn, attempt_sequence=selected, step=step):
             view["provider_outcome"] = observation
         return view

@@ -12,7 +12,7 @@ from pathlib import Path
 from wairu.plugins.mcp_bridge import load_mcp_config, load_mcp_server_configs
 from wairu.sessions.journal import default_journal
 from wairu.sessions.recorded_provider import provider_outcome_lines
-from wairu.sessions.tool_inventory_receipts import read_tool_inventory
+from wairu.sessions.tool_inventory_receipts import read_tool_inventory, tool_execution_lines
 
 
 @dataclass(frozen=True)
@@ -184,6 +184,8 @@ def _saved_report(session, query: str) -> str:
         lines.extend([f"Attempt receipt · {view['selected_attempt']}", f"Attempt outcome · {view['outcome']}"])
     observed = view.get("provider_outcome")
     outcomes = list(provider_outcome_lines(observed)) if observed else []
+    if execution := view.get("tool_execution"):
+        lines.extend(tool_execution_lines(execution))
     if view["state"] == "unobserved":
         return "\n".join([*lines, "No tool inventory was captured for this attempt.", *outcomes])
     inventory = view["inventory"]

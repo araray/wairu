@@ -7810,6 +7810,10 @@ recorded reply, a known no-send, a rate limit, a context rejection, or an
 unconfirmed attempt. When available, the same report shows the selected
 attempt's observed provider routes, HTTP status, and timings, even after a
 later retry has succeeded.
+For accepted tool calls, the same view lists approval, effect-start, and
+result receipt numbers in proposal order, with states such as denied,
+detached, or outcome unconfirmed. Shell results show the recorded exit code.
+The view keeps tool arguments and output contents out of this report.
 Recorded REPL and ACP turns also include locally observed source readiness.
 For schemas observed at the provider boundary, use the optional native trace.
 
