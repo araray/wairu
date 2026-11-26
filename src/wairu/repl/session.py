@@ -1554,11 +1554,19 @@ class REPLSession:
     async def _execute_recorded_turn(
         self, receipts: CodingReceipts, recorder: "TraceRecorder | None" = None, *, spending=None, swarm_retry=None,
     ) -> str:
+        from wairu.credentials import missing_provider_credential
         from wairu.sessions.turn_steering import SteeringAdvanced, require_steering_drained
 
         opened = receipts.opened
         dispatcher = self._tool_dispatcher
-        if dispatcher is None or dispatcher.session_id != opened["llmcore_session_id"]:
+        if dispatcher is None:
+            provider = opened.get("provider") if not receipts.pool_name else None
+            if provider and await asyncio.to_thread(missing_provider_credential, self, provider):
+                raise UnsettledTurn(
+                    "provider_credentials_required", f"API key required for {provider}. Use /auth or /recovery pick.",
+                )
+            raise UnsettledTurn("runtime_unavailable", "The recorded Lite runtime is unavailable. Check its profile and provider settings.")
+        if dispatcher.session_id != opened["llmcore_session_id"]:
             raise UnsettledTurn("session_changed", "The admitted llmcore session is unavailable")
         frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
         binding_options = {"frozen_swarm_preset": frozen_swarm_preset,

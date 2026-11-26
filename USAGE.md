@@ -38,11 +38,12 @@ enable them per run, per session, or in `~/.config/wairu/config.toml`.
 
 1. Python 3.11 or later.
 2. `llmcore >= 0.49.14` (installed with wairu).
-3. At least one LLM provider configured via its API-key environment variable.
+3. A configured LLM provider and any credentials it requires.
 
 ### Provider configuration
 
-API keys are always read from the environment — wairu never stores them.
+Provider keys can come from environment variables, a session-only key, or
+the system keyring. Use `/auth` to inspect the credential sources.
 
 ```bash
 export ANTHROPIC_API_KEY=sk-ant-...
@@ -824,6 +825,9 @@ report in scripts, including on recorded headless turns.
 In AVUI, `/recovery pick` opens the report with actions for the current turn.
 **Review provider resend** opens the authorization for the displayed request.
 **Resume saved turn** reopens the turn and checks for a saved reply first.
+If the recorded provider needs a key, **Set key for PROVIDER** opens the
+hidden input and refreshes the recovery panel. It preserves the saved route
+and leaves any provider resend authorization for you to review separately.
 **Review archive** shows how much history will be kept and which effects remain
 unresolved before you decide whether to keep that prefix. Use **Refresh recovery** after
 the turn advances and Esc to leave a review without authorizing anything.

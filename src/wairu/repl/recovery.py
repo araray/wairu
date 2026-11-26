@@ -66,7 +66,32 @@ class TurnRecovery:
             read_turn_recovery, default_journal(), workspace, parent=self._session.session_id,
         )
         review = RecoveryReview(workspace, snapshot["turn_id"], snapshot["through_seq"]) if snapshot else None
+        if snapshot and not snapshot["coordinator_active"]:
+            provider = snapshot.get("recorded_route", {}).get("provider")
+            if requirement := await self._credential_requirement(provider):
+                snapshot["credential_required"] = requirement
         return snapshot, review
+
+    async def _credential_requirement(self, provider):
+        from wairu.credentials import missing_provider_credential
+
+        if isinstance(provider, str) and provider:
+            return await asyncio.to_thread(missing_provider_credential, self._session, provider)
+        return None
+
+    async def configure_provider(self, observed: RecoveryReview) -> str:
+        from wairu.credentials import register_provider_credential
+
+        turn = await self._pending(observed)
+        if turn is None:
+            return "No pending recorded turn in this conversation."
+        if await asyncio.to_thread(turn.claimed):
+            raise ValueError("Another coordinator owns this turn.")
+        requirement = await self._credential_requirement(turn.opened.get("provider") if not turn.pool_name else None)
+        if requirement is None:
+            return "The recorded provider has no missing key. Refresh recovery for the current state."
+        _, message = await register_provider_credential(self._session, requirement["provider"], allow_session=True)
+        return message
 
     async def _review_resend(self) -> str:
         self._resend = None

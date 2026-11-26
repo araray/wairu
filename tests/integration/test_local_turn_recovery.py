@@ -19,6 +19,87 @@ from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_submissions import operator_parent
 
 
+def test_avui_recovers_the_recorded_provider_after_its_key_is_lost(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    started, release = threading.Event(), threading.Event()
+
+    class UnansweredRequest(Script):
+        def answer(self, body):
+            if len(self.requests) == 1:
+                def hold():
+                    started.set()
+                    release.wait(20)
+                    return None
+
+                return hold
+            return "The recorded request completed."
+
+    script = UnansweredRequest()
+    with replacement.serve(script) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        key_variable = "WAIRU_RECOVERY_FIXTURE_KEY"
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", **{key_variable: replacement.KEY})
+        config = tmp_path / "wairu.toml"
+        config.write_text(config.read_text().replace(
+            f'api_key="{replacement.KEY}"', f'api_key_env_var="{key_variable}"',
+        ) + "stream_tools=false\n")
+        command = [str(entry), "--config", str(config), "run", "--engine", "lite"]
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        workspace = str(tmp_path.resolve())
+        with Peer([*command, "--no-tui", "--session", "owner", "--record-turns"], env, tmp_path, 65,
+                  tmp_path / "original.log") as peer:
+            try:
+                peer.terminal(b"wairu [")
+                peer.send(b"Recover this same request after reconnecting.\r")
+                assert started.wait(12)
+                identifier = pending_interactive(journal, workspace, "owner")
+                assert identifier and len(script.requests) == 1
+                turn = CodingReceipts(journal, workspace, identifier, parent="owner")
+                turn.load()
+                assert turn.inflight == 0 and turn.provider_retry_eligible
+                peer.kill()
+            finally:
+                release.set()
+
+        del env[key_variable]
+        terminal = tmp_path / "recovery.log"
+        new_key = b"test-only-rotated-loopback-key"
+        with Peer([*command, "--tui-backend", "avui", "--resume-turn", identifier], env, tmp_path, 95, terminal) as peer:
+            peer.terminal(b"API key required for deepseek")
+            assert len(script.requests) == 1
+            turn.load()
+            assert turn.blocked["state"] == "provider_credentials_required" and turn.pending_provider_retry is None
+            cursor = turn.tail
+            peer.send(b"/recovery pick\r")
+            peer.terminal(b"Set key for deepseek")
+            peer.terminal(key_variable.encode())
+            peer.send(b"\r")
+            peer.terminal(b"Enter session-only key for deepseek")
+            peer.send(new_key + b"\r")
+            peer.terminal(b"Key available for deepseek")
+            turn.load()
+            assert turn.tail == cursor and not turn.pending_provider_retry and len(script.requests) == 1
+            peer.send(b"\r")
+            peer.terminal(b"Authorize one resend")
+            peer.send(b"\x1b[B\r")
+            peer.terminal(b"Resend authorized")
+            assert len(script.requests) == 1
+            peer.send(b"\r")
+            peer.terminal(b"The recorded request completed.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+        turn.load()
+        assert turn.closed["response"] == "The recorded request completed."
+        assert len(script.requests) == 2 and script.requests[0]["body"] == script.requests[1]["body"]
+        assert new_key not in terminal.read_bytes()
+
+
 @pytest.mark.parametrize(("action", "picker"), [
     ("retry", False), ("archive", False), ("retry", True), ("archive", True),
 ], ids=["typed-retry", "typed-archive", "picker-retry", "picker-archive"])

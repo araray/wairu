@@ -52,6 +52,10 @@ class RecoveryView(Stack):
         else:
             details = format_turn_recovery(snapshot, surface="picker")
             if not snapshot["coordinator_active"] and self.can_change():
+                requirement = snapshot.get("credential_required")
+                if requirement:
+                    provider = plain_output(requirement["provider"])
+                    choices.append((f"Set key for {provider}", partial(self._start, self._configure_provider, review, change=True)))
                 if resend_cursor(snapshot):
                     choices.append(("Review provider resend", self._review_resend))
                 if snapshot["phase"] not in {"archive_pending", "context_stopped", "closed", "archived"}:
@@ -113,6 +117,11 @@ class RecoveryView(Stack):
     async def _resume(self, review):
         if message := await self.resume(review):
             self.hint.set_text(plain_output(message))
+
+    async def _configure_provider(self, review):
+        message = await self.recovery.configure_provider(review)
+        await self._refresh()
+        self.hint.set_text(plain_output(message))
 
     async def _review_archive(self, review):
         details, archive = await self.recovery.inspect_archive(review)

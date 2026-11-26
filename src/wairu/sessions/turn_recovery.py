@@ -103,6 +103,13 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         approvals=approvals, approved=approved, questions=questions, effects=effects,
         context=context, blocked=blocked, settled_tools=len(turn.results),
     )
+    if turn.pool_name:
+        snapshot["recorded_route"] = {"pool": turn.pool_name}
+    elif turn.interactive and isinstance(provider := turn.opened.get("provider"), str) and provider:
+        route = {"provider": provider}
+        if isinstance(model := turn.opened.get("model"), str) and model:
+            route["model"] = model
+        snapshot["recorded_route"] = route
     if attempt := turn.provider_attempt:
         if outcome := provider_outcomes_in(db, turn.id, attempt_sequence=attempt["sequence"], step=attempt["step"]):
             snapshot["provider_outcome"] = outcome
@@ -166,6 +173,19 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     phase = snapshot.get("phase", "provider" if snapshot.get("recovery") else "ready")
     live = snapshot.get("coordinator_active")
     lines = [f"Turn {ident} · review through #{at}", describe_recovery_phase(snapshot)]
+    if route := snapshot.get("recorded_route"):
+        if pool := route.get("pool"):
+            lines.append(f"Recorded pool · {_tool_text(pool)}")
+        else:
+            selection = _tool_text(route["provider"])
+            if model := route.get("model"):
+                selection += f":{_tool_text(model)}"
+            lines.append(f"Recorded route · {selection}")
+    if requirement := snapshot.get("credential_required"):
+        detail = f"API key required for {_tool_text(requirement['provider'])}"
+        if env := requirement.get("environment_variable"):
+            detail += f" · {_tool_text(env)}"
+        lines.append(detail)
     if recovery := snapshot.get("recovery"):
         lines.append(f"Model step {recovery['step'] + 1} · request #{recovery['attempt_sequence']}")
         state, source = recovery["state"], recovery.get("source")

@@ -599,6 +599,26 @@ def _has_authenticated_client(session, name: str) -> bool:
     )
 
 
+def missing_provider_credential(session: Any, provider: str) -> dict[str, str] | None:
+    """Report credential metadata for a provider that needs local setup."""
+    if _has_authenticated_client(session, provider):
+        return None
+    try:
+        settings = _provider_settings(session).get(provider)
+    except (CredentialError, ImportError):
+        return None
+    if settings is None:
+        return None
+    rows, _ = _credential_rows({provider: settings}, SecretServiceKeyring(), getattr(session, "_session_provider_keys", None))
+    source, binding = rows[provider]
+    if source not in NEEDS_PROVIDER_KEY:
+        return None
+    requirement = {"provider": provider}
+    if binding and (env := next(iter(binding.env_names), None)):
+        requirement["environment_variable"] = env
+    return requirement
+
+
 def mark_private_provider_credentials(client, bindings: Mapping[str, _Binding]) -> None:
     """Record the source on the adapter that received the private key."""
     if bindings:
