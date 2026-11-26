@@ -1510,6 +1510,10 @@ class REPLCommandHandler:
     async def _cmd_retry_provider(self, args: str) -> bool:
         return await self._run_recovery_command("retry-provider", args)
 
+    @command("resolve-mcp", help="Attach an observed result. /resolve-mcp TURN_ID EFFECT CURSOR RESULT_FILE")
+    async def _cmd_resolve_mcp(self, args: str) -> bool:
+        return await self._run_recovery_command("resolve-mcp", args)
+
     @command("resume-turn", help="Reopen the pending recorded turn in this terminal")
     async def _cmd_resume_turn(self, args: str) -> bool:
         return await self._run_recovery_command("resume-turn", args)

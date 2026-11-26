@@ -4043,8 +4043,8 @@ class ToolDispatcher:
                 tools_executed.append(saved["result"])
             if saved["pending"]:
                 pending_approvals.append(saved["pending"])
-            if self._recorder and "shell_completion" in saved:
-                self._recorder.receipt("effect.reconciled", saved["sequence"])
+            if self._recorder and ("shell_completion" in saved or "mcp_owner_result" in saved):
+                self._recorder.receipt("effect.reconciled", receipts.result_sequences[key])
             return saved["result"]
 
         executed: list[dict[str, Any]] = []

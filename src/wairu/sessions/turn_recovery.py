@@ -8,6 +8,7 @@ from contextlib import suppress
 from wairu.sessions.coding_archive import archive_provider_lines
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
 from wairu.sessions.journal import UninitializedJournal
+from wairu.sessions.mcp_recovery import resolvable_mcp_effect
 from wairu.sessions.recorded_provider import provider_outcome_lines, provider_outcomes_in
 from wairu.sessions.recorded_throttle import throttle_retry_status
 from wairu.sessions.spending import BudgetLedger, format_usd
@@ -50,7 +51,8 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
     unresolved = turn.effects.keys() - turn.results.keys()
     effects = [
         {"tool": call["name"], "step": step["step"], "sequence": turn.effect_sequences[key],
-         "editor": "editor_handoff" in (turn.effects[key].get("proof") or {})}
+         "editor": "editor_handoff" in (turn.effects[key].get("proof") or {}),
+         **({"mcp_result_allowed": True} if resolvable_mcp_effect(turn, step["step"], key) else {})}
         for step in turn.steps.values() for call in step["calls"]
         if (key := turn.call_key(step["step"], call["id"])) in unresolved
     ] if unresolved else []
@@ -212,6 +214,11 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     for row in snapshot.get("effects", [])[:4]:
         state = "Editor acknowledgement pending" if row["editor"] else "Tool result pending"
         lines.append(f"{state} · #{row['sequence']} · step {row['step'] + 1} · {_tool_text(row['tool'])}")
+        if row.get("mcp_result_allowed") and not live and phase == "effects":
+            if surface == "cli":
+                lines.append(f"wairu turn resolve-mcp {ident} {row['sequence']} --at {at} --result RESULT.json")
+            elif surface in {"owner", "picker"}:
+                lines.append(f"/resolve-mcp {ident} {row['sequence']} {at} RESULT.json")
     if settled := snapshot.get("settled_tools"):
         lines.append(f"Settled tool results · {settled:,}")
     if context := snapshot.get("context"):

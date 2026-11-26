@@ -207,6 +207,24 @@ def retry_provider(
     typer.echo(json.dumps(result))
 
 
+@app.command("resolve-mcp")
+def resolve_mcp(
+    turn_id: str,
+    effect: int = typer.Argument(..., min=1, help="Pending MCP effect receipt from turn recovery."),
+    at: int = typer.Option(..., "--at", min=1, help="Reviewed through_seq from turn recovery."),
+    result: Path = typer.Option(..., "--result", help="JSON file with the outcome you observed."),
+) -> None:
+    """Record an observed MCP result for a pending effect without repeating the call."""
+    from wairu.sessions.mcp_recovery import resolve_mcp_result
+
+    try:
+        turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn_id)
+        receipt = resolve_mcp_result(turn, effect, at, result)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt, ensure_ascii=False))
+
+
 @app.command("archive")
 def archive(
     ctx: typer.Context,

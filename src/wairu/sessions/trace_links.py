@@ -134,11 +134,23 @@ def _reconciled(kind, body, sequence):
         tool, disposition = "agent_swarm", "Saved swarm effect start"
     elif kind == "tool.result" and body.get("executed") is True:
         result = body.get("result")
-        if not isinstance(result, dict) or result.get("success") is not True:
+        if not isinstance(result, dict) or type(result.get("success")) is not bool:
             raise ValueError("Invalid recovered tool result")
         tool = result.get("tool_name")
         completion = body.get("shell_completion")
-        if tool in ("patch_file", "edit_file", "write_file") and result.get("recovery") == "post_image_observed":
+        if "mcp_owner_result" in body:
+            from wairu.sessions.mcp_recovery import MCP_OWNER_RESULT
+
+            observation = body["mcp_owner_result"]
+            if (not isinstance(observation, dict) or observation.keys() != {"effect_sequence", "reviewed_at"}
+                    or not _cursor(observation["effect_sequence"]) or observation["effect_sequence"] >= sequence
+                    or observation["reviewed_at"] != sequence - 1 or step is None
+                    or not isinstance(tool, str) or not tool or result.get("recovery") != MCP_OWNER_RESULT):
+                raise ValueError("Recovery receipt lacks an operator-observed MCP result")
+            disposition = "Operator-observed MCP result reused" if result["success"] else "Operator-observed MCP failure reused"
+        elif result["success"] is not True:
+            raise ValueError("Invalid recovered tool result")
+        elif tool in ("patch_file", "edit_file", "write_file") and result.get("recovery") == "post_image_observed":
             disposition = "Approved post-image observed"
         elif tool == PATCH_FILES and result.get("recovery") == PATCH_OBSERVED and step is not None:
             disposition = "Patch file states observed"

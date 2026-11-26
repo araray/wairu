@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
@@ -134,6 +135,46 @@ async def test_recovery_diagnostic_does_not_consume_the_pending_approval(tmp_pat
     receipt = decide_interactive_approval(journal, workspace, turn.id, "owner", "pending", cursor, True)
     assert receipt["reviewed_at"] == cursor and receipt["sequence"] == cursor + 1
     assert decide_interactive_approval(journal, workspace, turn.id, "owner", "pending", cursor, True) == receipt
+
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["owner", "cancellation-wins"])
+async def test_chat_mcp_observation_respects_owner_and_cancellation(tmp_path, monkeypatch, cancelled):
+    from wairu.repl.recovery import TurnRecovery
+    from wairu.sessions.turn_cancellation import queue_cancel
+
+    monkeypatch.chdir(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path.resolve())
+    monkeypatch.setattr("wairu.repl.recovery.default_journal", lambda: journal)
+    turn = CodingReceipts(journal, workspace, parent="owner")
+    await turn.open_interactive(llmcore_session_id="owner")
+    call = {"id": "call", "name": "fixture__write", "arguments": {}}
+    await turn.add("attempt.settled", "0", step=0, calls=[call])
+    await turn.add_call("effect.started", 0, "call", call_id="call", proof={"mcp_contract": "a" * 64})
+    effect = turn.tail
+    await turn.add("recovery.blocked", str(turn.tail), state="outcome_unknown", detail="Reply lost")
+    at = turn.tail
+    observed = tmp_path / "proved outcome.json"
+    observed.write_text('{"success":true,"result":{"saved":true}}')
+    command = f'{turn.id} {effect} {at} "{observed}"'
+    with pytest.raises(ValueError, match="different interactive session"):
+        await TurnRecovery(SimpleNamespace(session_id="other")).command("resolve-mcp", command)
+    recovery = TurnRecovery(SimpleNamespace(session_id="owner"))
+    if cancelled:
+        queue_cancel(journal, workspace, turn.id, uuid4().hex, at)
+        with pytest.raises(JournalConflict, match="Cancellation is queued"):
+            await recovery.command("resolve-mcp", command)
+        turn.load()
+        assert turn.tail == at and not turn.results
+    else:
+        assert f"at #{at + 1}" in await recovery.command("resolve-mcp", command)
+        turn.load()
+        assert turn.status()["calls"][0]["mcp_owner_result"] == {
+            "effect_sequence": effect, "reviewed_at": at, "result_sequence": at + 1,
+        }
+        observed.write_text('{"success":true,"result":{"saved":1}}')
+        with pytest.raises(ValueError, match="already has a recorded result"):
+            await recovery.command("resolve-mcp", command)
 
 
 @pytest.mark.parametrize("approved", [True, False])

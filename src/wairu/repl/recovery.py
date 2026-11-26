@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import re
+import shlex
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import UUID
 
 from wairu.sessions.coding_archive import archive_turn, describe_archive, inspect_archive
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
@@ -123,6 +125,20 @@ class TurnRecovery:
             return f"Resend authorized · journal #{receipt['sequence']}. Use /resume-turn to continue."
         return f"Authorization #{receipt['sequence']} is already recorded. Use /recovery for the current step."
 
+    async def resolve_mcp(self, args: str) -> str:
+        from wairu.sessions.mcp_recovery import resolve_mcp_result
+
+        try:
+            ident, effect, cursor, path = shlex.split(args)
+            turn_id = UUID(ident).hex
+            if not all(re.fullmatch(r"[1-9][0-9]{0,18}", value) and int(value) < 2**63 for value in (effect, cursor)):
+                raise ValueError
+        except ValueError:
+            raise ValueError("Use /resolve-mcp TURN_ID EFFECT CURSOR RESULT_FILE from /recovery.") from None
+        review = RecoveryReview(str(Path.cwd().resolve()), turn_id, int(cursor))
+        receipt = await asyncio.to_thread(resolve_mcp_result, self._turn(review), int(effect), review.cursor, path)
+        return f"Recorded operator-observed MCP outcome at #{receipt['result_sequence']}. Use /resume-turn to continue."
+
     async def archive(self, review: RecoveryReview) -> str:
         from wairu.config import llmcore_config_path
 
@@ -165,6 +181,8 @@ class TurnRecovery:
                         if self._archive else detail)
             case "retry-provider":
                 return await self.authorize(_checked_review(self._resend, args, "retry-provider", "recovery"))
+            case "resolve-mcp":
+                return await self.resolve_mcp(args)
             case "archive":
                 return await self.archive(_checked_review(self._archive, args, "archive", "archive-review"))
             case "resume-turn":

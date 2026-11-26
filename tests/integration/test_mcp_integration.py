@@ -80,8 +80,10 @@ class TestMCPEndToEnd:
         from benchmarks import replacement
         from tests.integration.test_repl_route_picker import Script
         from wairu.sessions.coding_receipts import CodingReceipts
-        from wairu.sessions.journal import SessionJournal
-        from wairu.sessions.turn_recovery import read_turn_recovery
+        from wairu.sessions.journal import JournalConflict, SessionJournal
+        from wairu.sessions.mcp_recovery import resolve_mcp_result
+        from wairu.sessions.trace_links import inspect_effect_link
+        from wairu.sessions.turn_recovery import format_turn_recovery, read_turn_recovery
 
         entry = Path(sys.executable).with_name("wairu")
         if not entry.is_file():
@@ -89,14 +91,28 @@ class TestMCPEndToEnd:
         calls = tmp_path / "calls.jsonl"
         tool = f"fixture__{mode}"
         sibling = "fixture__record_message"
+        success = mode == "disconnect"
+        observation = {"success": True, "result": {"recorded": True}} if success else {"success": False, "error": "Rejected."}
 
-        class CallOnce(Script):
+        class InterruptedGroup(Script):
+            resolved = False
+
             def answer(self, body):
-                assert len(self.requests) == 1, "An unconfirmed MCP action advanced the model"
+                if self.resolved:
+                    result = replacement.native_feedback(body["messages"], "remote-action")[-1][1]
+                    if success:
+                        assert json.loads(result) == {"source": "operator_observation", "result": {"recorded": True}}
+                    else:
+                        assert result == "Error: Operator-observed MCP failure: Rejected."
+                    assert json.loads(replacement.native_feedback(body["messages"], "sibling")[-1][1]) == {
+                        "text": "Received record_message",
+                    }
+                    return "Used the operator's observation and finished the remaining work."
+                assert len(self.requests) == 1
                 assert {tool, sibling} <= {row["function"]["name"] for row in body["tools"]}
-                return [("remote-action", tool, {}), ("sibling", sibling, {"text": "should not run"})]
+                return [("remote-action", tool, {}), ("sibling", sibling, {"text": "run after confirmation"})]
 
-        fixture = CallOnce()
+        fixture = InterruptedGroup()
         with replacement.serve(fixture) as endpoint:
             env, _ = replacement.configure("wairu", tmp_path, endpoint)
             config = tmp_path / "wairu.toml"
@@ -120,15 +136,49 @@ class TestMCPEndToEnd:
             assert turn.blocked == {"state": "outcome_unknown", "detail": stopped["detail"]}
             recovery = read_turn_recovery(journal, str(tmp_path), turn.id)
             assert recovery["phase"] == "effects" and recovery["blocked"] == "outcome_unknown"
-            assert [effect["tool"] for effect in recovery["effects"]] == [tool]
+            [effect] = recovery["effects"]
+            assert effect["tool"] == tool and effect["mcp_result_allowed"] is True
+            at, sequence = recovery["through_seq"], effect["sequence"]
+            assert f"resolve-mcp {turn.id} {sequence} --at {at}" in format_turn_recovery(recovery, surface="cli")
             code, timed_out, output, error = replacement.invoke(
                 entry, [*flags, "--resume-turn", turn.id], env, tmp_path, 30,
             )
             assert code == 1 and not timed_out, error.decode()
             assert json.loads(output) == stopped
-            assert read_turn_recovery(journal, str(tmp_path), turn.id)["through_seq"] == recovery["through_seq"]
-        assert [json.loads(line) for line in calls.read_text().splitlines()] == [[mode, {}]]
-        assert len(fixture.requests) == 1 and not fixture.failures
+            assert read_turn_recovery(journal, str(tmp_path), turn.id)["through_seq"] == at
+            assert [json.loads(line) for line in calls.read_text().splitlines()] == [[mode, {}]]
+            assert len(fixture.requests) == 1
+
+            observed = tmp_path / "observed result.json"
+            observed.write_text(json.dumps(observation))
+            with pytest.raises(JournalConflict, match="Turn changed"):
+                resolve_mcp_result(turn, sequence, at - 1, observed)
+            code, timed_out, output, error = replacement.invoke(
+                entry, ["--config", str(config), "turn", "resolve-mcp", turn.id, str(sequence),
+                        "--at", str(at), "--result", str(observed)], env, tmp_path, 30,
+            )
+            assert code == 0 and not timed_out, error.decode()
+            saved = json.loads(output)
+            assert saved["result_sequence"] == at + 1 and saved["success"] is success
+            assert resolve_mcp_result(turn, sequence, at, observed) == saved
+            link = inspect_effect_link(journal, str(tmp_path), turn.id,
+                                       {"kind": "effect.reconciled", "journal_seq": saved["result_sequence"]})
+            assert link["tool"] == tool and link["disposition"].startswith("Operator-observed MCP")
+            assert read_turn_recovery(journal, str(tmp_path), turn.id)["phase"] == "ready"
+            assert len(fixture.requests) == 1
+
+            fixture.resolved = True
+            code, timed_out, output, error = replacement.invoke(
+                entry, [*flags, "--resume-turn", turn.id], env, tmp_path, 30,
+            )
+            assert code == 0 and not timed_out, error.decode()
+            assert json.loads(output)["response"] == "Used the operator's observation and finished the remaining work."
+            turn.load()
+            assert turn.closed and len(turn.effects) == len(turn.results) == 2
+        assert [json.loads(line) for line in calls.read_text().splitlines()] == [
+            [mode, {}], ["record_message", {"text": "run after confirmation"}],
+        ]
+        assert len(fixture.requests) == 2 and not fixture.failures
 
     @pytest.mark.parametrize("committed", [True, False], ids=["settled", "unsettled"])
     def test_oversized_native_result_reopens_without_reinvoking_mcp(self, tmp_path, committed):

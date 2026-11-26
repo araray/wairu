@@ -34,6 +34,7 @@ from wairu.sessions.journal import (
     contract_digest,
 )
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION, valid_mcp_output
+from wairu.sessions.mcp_recovery import MCP_OWNER_RESULT, validate_mcp_owner_result
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
 from wairu.sessions.patch_undo import single_edit_undo_token
 from wairu.sessions.batch_patch import PATCH_FILES, valid_patch_manifest, valid_patch_proof
@@ -1383,6 +1384,8 @@ class CodingReceipts(JournalWriter):
         elif kind == "tool.result":
             result = body["result"]
             key = self.call_key(body.get("step"), result["call_id"])
+            if "mcp_owner_result" in body or result.get("recovery") == MCP_OWNER_RESULT:
+                validate_mcp_owner_result(self, body, sequence)
             if "mcp_output" in result and (
                 self.opened.get("mcp_output") != MCP_OUTPUT_VERSION or not self.step_scoped
                 or key not in self.effects or key in self.results or body.get("executed") is not True
@@ -2423,6 +2426,8 @@ class CodingReceipts(JournalWriter):
                     item["shell_completion"] = {
                         "effect_sequence": saved["shell_completion"], "result_sequence": saved["sequence"],
                     }
+                if "mcp_owner_result" in saved:
+                    item["mcp_owner_result"] = {**saved["mcp_owner_result"], "result_sequence": self.result_sequences[key]}
                 calls.append(item)
         outputs = [public_output_record(record) for record in self.output_records()]
         instructions = self.opened.get("workspace_instructions")

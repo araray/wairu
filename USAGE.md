@@ -7689,6 +7689,28 @@ resources. The namespaced list tools return up to 20 entries and a
 inventory or reconnects. The read tool takes either a listed `uri` or a
 listed `uri_template` with a `variables` object.
 
+#### Continue after verifying a lost MCP result
+
+Use the server's records to check the original action. Save what you observed
+in a UTF-8 JSON file of up to 8 KiB. Use `{"success":true,"result":VALUE}` for
+a returned result or `{"success":false,"error":"MESSAGE"}` for a reported
+failure. Wairu labels the result as your observation in model feedback.
+
+`wairu turn recovery TURN_ID` shows the pending effect number and review
+cursor. Record the observation with this command.
+
+```sh
+wairu turn resolve-mcp TURN_ID EFFECT --at CURSOR --result observed.json
+```
+
+In the original chat, `/recovery` shows the equivalent command
+`/resolve-mcp TURN_ID EFFECT CURSOR observed.json`. Then use `/resume-turn` in
+chat or `--resume-turn TURN_ID` with the original launch options from the CLI.
+The journal keeps both the original admission and the observation. Resuming
+uses the saved result for that call and applies normal tool permissions to
+the remaining work. If you cannot verify what happened, the outcome stays
+pending and you can archive the interactive turn with `/archive-review`.
+
 #### Read a retained MCP result
 
 New recorded Lite turns return normalized MCP results inline up to 8 KiB of
