@@ -241,9 +241,9 @@ def print_command(
         or wairu_config.get("default_provider")
         or llmcore_config.get("default_provider")
     )
-    effective_model = (
-        model or wairu_config.get("default_model") or llmcore_config.get("default_model")
-    )
+    configured_model = wairu_config.get("default_model") or llmcore_config.get("default_model")
+    provider_default_model = provider is not None and model is None
+    effective_model = None if provider_default_model else model or configured_model
 
     # R-2: [wairu.protocol] tool_role guard ("auto" default).
     protocol_section = (
@@ -279,9 +279,10 @@ def print_command(
         if effective_engine != "lite" or resume_turn is not None or budget is not None:
             print("Error: --effort requires a new direct Lite route", file=sys.stderr)
             return EXIT_FATAL
-        if provider is not None and model is None:
-            effective_model = None  # Resolve the selected instance's default after loading it.
-    direct_route = resume_turn is None and effective_engine == "lite" and budget is None and (qualified or effort is not None)
+    direct_route = (
+        resume_turn is None and effective_engine == "lite" and budget is None
+        and (qualified or effort is not None or provider_default_model)
+    )
 
     # F6: the memory plugin resolves its [wairu.memory] long_term gate from
     # this run's effective config (which honors --config), not from its own
@@ -454,6 +455,11 @@ def print_command(
                 }
                 binding = contract_digest(binding_fields)
                 if resume_turn is not None:
+                    if binding != receipts.opened["binding"] and provider_default_model and saved_route is None:
+                        # Older turns may have admitted the profile model with --provider alone.
+                        legacy_binding = contract_digest({**binding_fields, "model": configured_model})
+                        if legacy_binding == receipts.opened["binding"]:
+                            binding, effective_model = legacy_binding, configured_model
                     if receipts.opened["binding"] != binding:
                         raise UnsettledTurn(
                             "contract_changed",

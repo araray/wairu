@@ -127,23 +127,70 @@ def test_headless_qualified_model_uses_the_named_instance_and_keeps_the_namespac
     assert request["body"]["model"] == "example-team/a-model" and not fixture.failures
 
 
-@pytest.mark.parametrize("named", [False, True], ids=["explicit", "named"])
-def test_headless_effort_and_destination_are_pinned_through_process_death(tmp_path, monkeypatch, named):
+def test_installed_next_provider_flag_uses_the_instance_default(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    fixture = Script()
+    with replacement.serve(fixture) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", WAIRU_NEXT_FIXTURE_KEY=replacement.KEY)
+        profile = tmp_path / "wairu.toml"
+        model = "deepseek-v4-flash"
+        profile.write_text(
+            profile.read_text().replace(replacement.MODEL, model)
+            .replace('[providers.deepseek]', '[providers.alt]\ntype="deepseek"')
+            .replace(f'api_key="{replacement.KEY}"', 'api_key_env_var="WAIRU_NEXT_FIXTURE_KEY"')
+            + '\n[wairu]\ndefault_provider="deepseek"\ndefault_model="deepseek-chat"\n'
+        )
+        with Peer([str(entry), "--config", str(profile), "--provider", "alt"], env, tmp_path, 50,
+                  tmp_path / "provider-default.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/model show\r")
+            peer.terminal(f"alt:{model}".encode())
+            assert not fixture.requests
+            peer.send(b"Reply using the selected provider default.\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    [request] = fixture.requests
+    assert request["body"]["model"] == model and not fixture.failures
+
+
+@pytest.mark.parametrize("selection", ["explicit", "named", "provider-default", "legacy"])
+def test_headless_route_is_pinned_through_process_death(tmp_path, monkeypatch, selection):
     fixture = Script(use_tool=True)
     with replacement.serve(fixture) as base:
         env, _ = replacement.configure("wairu", tmp_path, base)
         profile = tmp_path / "wairu.toml"
-        profile_text = profile.read_text().replace('[providers.deepseek]', '[providers.alt]\ntype="deepseek"')
+        profile_model, instance_model = "deepseek-chat", "deepseek-v4-flash"
+        profile_text = (
+            profile.read_text().replace(replacement.MODEL, instance_model)
+            .replace('[providers.deepseek]', '[providers.alt]\ntype="deepseek"')
+            + f'\n[wairu]\ndefault_model="{profile_model}"\n'
+        )
         profile.write_text(profile_text)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
-        route_flags = ("--model", "alt:deepseek-v4-flash", "--effort", "max")
-        if named:
+        model = profile_model if selection == "legacy" else instance_model
+        effort = "max" if selection in {"explicit", "named"} else None
+        if selection == "named":
             scope = startup_route.session_provider_scope(SimpleNamespace(config_path=profile), "alt")
             monkeypatch.setattr(startup_route, "default_journal", lambda: journal)
             startup_route._write_named_route(
-                profile, "deep", startup_route.StartupRoute(RouteChoice("alt", "deepseek-v4-flash", "max"), scope),
+                profile, "deep", startup_route.StartupRoute(RouteChoice("alt", model, effort), scope),
             )
             route_flags = ("--route", "DEEP")
+        elif selection == "explicit":
+            route_flags = ("--model", f"alt:{model}", "--effort", effort)
+        elif selection == "provider-default":
+            route_flags = ("--provider", "alt")
+        else:
+            route_flags = ("--provider", "alt", "--model", model)
         (tmp_path / "source.txt").write_text("Fixture evidence.\n")
         crash_after_tool = """
 import os
@@ -174,22 +221,26 @@ main()
 
         turn = CodingReceipts(journal, str(tmp_path), entry["id"])
         turn.load()
-        assert turn.status()["headless_route"] == {"provider": "alt", "model": "deepseek-v4-flash", "effort": "max"}
+        expected_route = None if selection == "legacy" else {"provider": "alt", "model": model, "effort": effort}
+        assert turn.status().get("headless_route") == expected_route
         assert len(turn.results) == 1 and not turn.closed and len(fixture.requests) == 1
-        profile.write_text(profile_text.replace("/v1", "/other/v1"))
-        changed = run(["-m", "wairu.cli.main"], "--resume-turn", turn.id)
+        resume_flags = ("--provider", "alt") if selection == "legacy" else ()
+        profile.write_text(profile_text.replace(profile_model, "changed-model") if selection == "legacy"
+                           else profile_text.replace("/v1", "/other/v1"))
+        changed = run(["-m", "wairu.cli.main"], "--resume-turn", turn.id, *resume_flags)
         assert changed.returncode == 1 and json.loads(changed.stdout)["state"] == "contract_changed"
-        if named:
+        if selection == "named":
             stale = run(["-m", "wairu.cli.main"], "--route", "deep", "-p", "Do not send this.")
             assert stale.returncode == 1 and "The saved provider configuration changed" in stale.stderr
         assert len(fixture.requests) == 1
 
-        profile.write_text(profile_text)
-        if named:
+        profile.write_text(profile_text.replace(instance_model, profile_model)
+                           if selection == "provider-default" else profile_text)
+        if selection == "named":
             startup_route._write_named_route(
                 profile, "deep", startup_route.StartupRoute(RouteChoice("alt", "deepseek-chat"), scope),
             )
-        resumed = run(["-m", "wairu.cli.main"], "--resume-turn", turn.id)
+        resumed = run(["-m", "wairu.cli.main"], "--resume-turn", turn.id, *resume_flags)
         assert resumed.returncode == 0, resumed.stderr
         assert json.loads(resumed.stdout)["response"] == "Wairu route verified."
         turn.load()
@@ -197,9 +248,10 @@ main()
 
     assert len(fixture.requests) == 2 and not fixture.failures
     for request in fixture.requests:
-        assert request["body"]["model"] == "deepseek-v4-flash"
-        assert request["body"]["reasoning_effort"] == "max"
-        assert request["body"]["thinking"] == {"type": "enabled"}
+        assert request["body"]["model"] == model
+        if effort is not None:
+            assert request["body"]["reasoning_effort"] == effort
+            assert request["body"]["thinking"] == {"type": "enabled"}
 
 
 def test_startup_route_is_scoped_to_the_config_profile_and_can_be_cleared(tmp_path, monkeypatch):

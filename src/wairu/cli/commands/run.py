@@ -385,6 +385,10 @@ async def _run_interactive(
         model = model if model is not None else receipts.opened["model"]
         persona = persona if persona is not None else receipts.opened["persona"]
 
+    if fresh is None and receipts is None and provider is not None and model is None and launch_effort is None:
+        # A provider-only selection uses the instance default, like /provider.
+        launch_effort = "default"
+
     # F2 "Full": if the full-screen app was requested but textual is not
     # installed, degrade gracefully to the standard REPL with a clear message
     # (never crash — the minimal-deps install has no textual).

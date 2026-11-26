@@ -60,6 +60,8 @@ wairu, e.g. `set -a; . ./.env; set +a`.
 Pick a provider/model per invocation with `--provider` / `--model`, or set a
 default in config (`wairu init` writes a starter file). The shipped
 `default_provider` is `ollama`; change it to your preferred provider.
+Passing `--provider INSTANCE` alone uses that instance's default model for
+interactive chat and headless prompts. Add `--model` to choose a different model.
 
 ### First run
 
