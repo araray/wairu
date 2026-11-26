@@ -7,6 +7,7 @@ from llmcore.routing.reservations import SpendQuote
 
 from wairu.sessions.council_usage import (
     council_budget_snapshot,
+    format_council_usage,
     read_conversation_council_usage,
     read_council_usage,
 )
@@ -83,6 +84,43 @@ def test_unmetered_history_counts_returned_usage_without_pricing_or_carries(tmp_
     assert not report["metered"] and report["settled"] is report["held"] is None
     assert [row["sequence"] for row in report["observations"]] == [2, 4]
     assert (report["input_tokens"], report["output_tokens"], report["usage_samples"]) == (11, 3, 1)
+
+
+def test_unmetered_usage_keeps_unconfirmed_starts_when_a_revised_brief_returns(tmp_path, monkeypatch):
+    from wairu.repl.usage_stats import _saved_council_rows
+
+    workspace, council = str(tmp_path), uuid4().hex
+    journal = SessionJournal(tmp_path / "journal")
+    start = {"round": 1, "seat": "analyst", "requested": "fixture:original"}
+    ballot = {"seat": "analyst", "status": "voted", "resolved": "fixture:team/model:tag",
+              "configured_instance": "lab", "usage": {"prompt_tokens": 11, "completion_tokens": 3}}
+    events = [
+        ("council.opened", {"conversation_id": "owner"}),
+        ("seat.started", start),
+        ("seat.started", {**start, "brief_revision": 2}),
+        ("seat.returned", {"round": 1, "brief_revision": 2, "record": ballot}),
+        ("council.closed", {}),
+    ]
+    for pos, (kind, body) in enumerate(events):
+        append(journal, workspace, council, pos, kind, body)
+
+    report = read_council_usage(journal, workspace, council, details=True)
+    original, revised = report["observations"]
+    assert (original["sequence"], original["started_sequence"], original["state"]) == (2, 2, "unconfirmed")
+    assert original["usage"] is None and "provider" not in original
+    assert (revised["sequence"], revised["started_sequence"], revised["brief_revision"]) == (4, 3, 2)
+    assert revised["model"] == "team/model:tag"
+    text = format_council_usage(report)
+    assert "requested fixture:original · journal #2 · unconfirmed" in text
+    assert "lab/team/model:tag · journal #4 · voted" in text
+
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+    rows = dict(_saved_council_rows(workspace, "owner"))
+    assert rows["Saved councils"] == "1 council · 11 in / 3 out · 1/2 records"
+    assert rows["Saved councils unresolved"] == "1 record"
+    assert rows["Saved councils · Serving route unavailable"] == "Tokens unavailable · 1 record"
+    assert rows["Saved councils · lab/team/model:tag"] == "11 in / 3 out · 1/1 records"
+    assert _saved_council_rows(workspace, "other") == []
 
 
 def test_conversation_usage_joins_legacy_history_and_uses_one_source_per_council(tmp_path):

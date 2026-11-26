@@ -327,9 +327,14 @@ def test_killed_request_needs_fresh_owner_consent_for_each_unknown(workspace):
     second_cut = workspace / "second killed facilitator.jsonl"
     first, cmd = open_council(opening)
     show = ["council", "show", first["council_id"]]
+    usage = ["council", "usage", first["council_id"], "--round", "2", "--attempts"]
     with stopped_command(workspace, [*cmd, "--trace-file", str(first_cut)], "moderator"):
         wait_for_trace(first_cut, "facilitator.started")
         assert invoke(cmd)["status"] == "running"
+        live = invoke(usage)
+        assert live["states"] == {"unconfirmed": 1} and live["usage_samples"] == 0
+        [first_attempt] = live["observations"]
+        assert first_attempt["request_attempt"] == 1 and first_attempt["role"] == "facilitator"
         invoke(
             [*cmd[:3], "redirect", *cmd[4:8], "--question", "Wait?", "--reason", "Check"],
             error="no available owner-review boundary",
@@ -350,6 +355,9 @@ def test_killed_request_needs_fresh_owner_consent_for_each_unknown(workspace):
         assert len(sent(workspace)) == 4
     next_state = invoke(show)
     assert next_state["unconfirmed"][0]["attempt"] == 2
+    interrupted = invoke(usage)
+    assert interrupted["states"] == {"unconfirmed": 2} and interrupted["usage_samples"] == 0
+    assert interrupted["observations"][0] == first_attempt
     invoke(cmd + retry, error="later dispatch")
     trace_path = workspace / "trace.jsonl"
     final = invoke(
@@ -364,6 +372,12 @@ def test_killed_request_needs_fresh_owner_consent_for_each_unknown(workspace):
     assert final == invoke(show) == invoke(cmd + retry)
     assert final["rounds"][0] == first["rounds"][0]
     assert final["facilitation"]["attempt"] == 3
+    settled = invoke(usage)
+    attempts = [row for row in settled["observations"] if row["role"] == "facilitator"]
+    assert attempts[:2] == interrupted["observations"]
+    assert (attempts[2]["request_attempt"], attempts[2]["state"]) == (3, "published")
+    assert settled["states"] == {"unconfirmed": 2, "published": 1, "voted": 2}
+    assert (settled["input_tokens"], settled["output_tokens"], settled["usage_samples"]) == (9, 6, 3)
     assert sorted(sent(workspace)) == ["moderator"] * 3 + ["one"] * 2 + ["two"] * 2
     from wairu.sessions.journal import default_journal
 

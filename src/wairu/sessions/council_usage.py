@@ -46,30 +46,44 @@ def _activity(row: dict, owner_prefix: str) -> dict:
     }
 
 
-def _observations(db, council_id, *, include_routes=False):
+def _observations(db, council_id):
     events = db.execute(
         "SELECT seq, kind, body FROM events WHERE stream=? "
-        "AND kind IN ('seat.returned', 'facilitator.returned') ORDER BY seq",
+        "AND kind IN ('seat.started', 'seat.returned', 'facilitator.started', 'facilitator.returned') ORDER BY seq",
         (council_id,),
     )
+    pending = {}
+    observations = []
     for event in events:
-        kind, body = event["kind"], json.loads(event["body"])
-        if kind == "seat.returned":
-            record, number = body["record"], body["round"]
-        else:
-            record, number = body, body["for_round"]
-        seat = record.get("seat")
+        role, phase = event["kind"].split(".")
+        body = json.loads(event["body"])
+        record = body["record"] if event["kind"] == "seat.returned" else body
+        number = body["round"] if role == "seat" else body["for_round"]
+        seat, revision = record.get("seat"), body.get("brief_revision", 1)
+        attempt = body.get("attempt", record.get("attempt", 1))
+        key = (role, seat, number, revision, attempt)
+        sequence = event["seq"]
         entry = {
-            "round": number, "brief_revision": body.get("brief_revision", 1), "seat": seat,
-            "role": "facilitator" if seat is None else "seat", "sequence": event["seq"],
-            "request_attempt": body.get("attempt", record.get("attempt", 1)),
-            "state": record["status"], "usage": record.get("usage"),
+            "round": number, "brief_revision": revision, "seat": seat, "role": role,
+            "sequence": sequence, "request_attempt": attempt,
         }
-        if include_routes and isinstance(resolved := record.get("resolved"), str):
+        if isinstance(requested := record.get("requested"), str) and requested:
+            entry["requested"] = requested
+        if phase == "started":
+            pending[key] = {**entry, "state": "unconfirmed", "usage": None, "started_sequence": sequence}
+            continue
+        if started := pending.pop(key, None):
+            entry["started_sequence"] = started["sequence"]
+            if "requested" in started:
+                entry.setdefault("requested", started["requested"])
+        if isinstance(resolved := record.get("resolved"), str):
             provider, _, model = resolved.partition(":")
             if provider and model:
                 entry.update(provider=provider, model=model, instance=record.get("configured_instance"))
-        yield entry
+        observations.append({**entry, "state": record["status"], "usage": record.get("usage")})
+    # A retry or redirect doesn't settle the preceding provider request. Its
+    # original start remains visible until a return for that exact attempt.
+    return sorted([*observations, *pending.values()], key=lambda row: row["sequence"])
 
 
 def _total(rows: list[dict], metered: bool) -> dict:
@@ -164,7 +178,7 @@ def read_conversation_council_usage(journal, workspace: str, parent: str) -> dic
                 if budget := council["budget"]:
                     billed.extend(_ledger_activity(db, journal, workspace, budget, council["id"]))
                 else:
-                    observed.extend(_observations(db, council["id"], include_routes=True))
+                    observed.extend(_observations(db, council["id"]))
     except (FileNotFoundError, UninitializedJournal):
         return None
     if not councils:
@@ -215,5 +229,12 @@ def format_council_usage(report: dict) -> str:
         position = f"Round {row['round']} · {who} · attempt {row['request_attempt']}" if who else "Unattributed"
         lines.append(f"  {position} · {route} · {row['state']} · {row['id']}")
     for row in report.get("observations", ()):
-        lines.append(f"  {row['seat'] or row['role']} · journal #{row['sequence']} · {row['state']}")
+        who = row["seat"] or row["role"]
+        position = f"Round {row['round']} · {who} · attempt {row['request_attempt']}"
+        route = ""
+        if row.get("provider"):
+            route = f" · {row.get('instance') or row['provider']}/{row['model']}"
+        elif requested := row.get("requested"):
+            route = f" · requested {requested}"
+        lines.append(f"  {position}{route} · journal #{row['sequence']} · {row['state']}")
     return "\n".join(lines)

@@ -3,7 +3,7 @@
 `wairu council usage ID` reads a recorded council in the current workspace.
 `/council usage ID` opens the same view in AVUI and the REPL. `--round N`
 selects one round. `--attempts` includes individual request receipts or
-observed replies. All of these reads are local.
+recorded request observations. All of these reads are local.
 
 ## Metered councils
 
@@ -33,8 +33,12 @@ the usage view while the sealed memo still records the original liability.
 
 The usage view counts token quantities from recorded replies, including a
 facilitator reply when present. A ballot carried forward references its
-original response. Currency fields are `null` for an unmetered council.
-`--attempts` shows the recorded reply sequences and states in this case.
+original response. A recorded start without a matching return is unconfirmed.
+It adds to the coverage count and has no token observation. A later retry's
+return applies to that retry alone. Currency fields are `null` for an
+unmetered council. `--attempts` shows the round, participant, request number,
+and journal sequence. It labels the requested route when the serving route
+is unavailable.
 
 Qualification includes two councils sharing a real local ledger, a killed
 synthesis, an authorized retry, a later settlement, an older unmetered
@@ -48,6 +52,6 @@ route. A new council opening records the Wairu conversation ID even when its
 llmcore history later changes. Older records are attributed through a unique
 history binding or the original conversation ID in the same workspace.
 Archive destinations count as history bindings. The view uses a budgeted
-council's ledger attempts, or its returned ballots and facilitator replies
-when it has no budget. It reports the council subtotal separately from the
-shared workspace budget.
+council's ledger attempts, or its recorded voter and facilitator requests
+when it has no budget. The unresolved count includes starts without a return.
+The council subtotal appears separately from the shared workspace budget.

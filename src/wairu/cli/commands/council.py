@@ -367,7 +367,7 @@ def _workspace_usage(council_id: str, number: int | None, details: bool) -> dict
 def usage(
     council_id: str,
     number: int | None = typer.Option(None, "--round", min=1),
-    details: bool = typer.Option(False, "--attempts", help="Include individual metered attempts or observed replies."),
+    details: bool = typer.Option(False, "--attempts", help="Include individual metered attempts and recorded requests."),
 ) -> None:
     """Inspect local spend and known token usage for one recorded council."""
     try:
