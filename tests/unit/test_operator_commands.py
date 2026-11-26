@@ -208,6 +208,7 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert [text for text, _ in complete(continuation + " --ta")] == [continuation + " --task"]
     assert not complete('/swarm launch --task "Still typing --mo')
     assert not complete(swarm + " --budget workspace --bu")
+    assert not complete(continuation + " --code-in")
     council = '/council run --question "Which route?"'
     assert [text for text, _ in complete(council + " --seat reviewer=openrouter:think")] == [
         f"{council} --seat reviewer=openrouter:{route}",

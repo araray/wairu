@@ -62,6 +62,21 @@ def background_swarm_budget(session) -> str | None:
     return getattr(session, "_recorded_budget", None)
 
 
+def list_operator_indexes(config, workspace, *, before=None, prefix=""):
+    """List keyword snapshots within the operator workers' numbered file scope."""
+    from wairu.plugins.code_index import WorkspaceCodeIndex
+    from wairu.workspace_instructions import instruction_scope
+
+    files = config.get("wairu", {}).get("plugins", {}).get("files", {})
+    roots = workspace_reader_roots(files, workspace)
+    if not roots or not files.get("enabled", True):
+        raise ValueError("Keyword indexes require a numbered file reader in this workspace.")
+    root, _ = instruction_scope(workspace)
+    return WorkspaceCodeIndex(root, workspace, roots).list_keyword_generations(
+        default_journal(), before=before, prefix=prefix,
+    )
+
+
 def _conversation_route(session) -> str | None:
     info = session.get_session_info()
     provider, model = info["provider"], info["model"]
@@ -265,16 +280,9 @@ class OperatorSwarmLaunch:
 
     def available_indexes(self, *, before=None):
         from wairu.config.resolver import resolve_config
-        from wairu.plugins.code_index import WorkspaceCodeIndex
-        from wairu.workspace_instructions import instruction_scope
 
         config = resolve_config(self.config_path, scope="runtime", workspace=self.workspace).values
-        files = config.get("wairu", {}).get("plugins", {}).get("files", {})
-        roots = workspace_reader_roots(files, self.workspace)
-        if not roots or not files.get("enabled", True):
-            raise ValueError("Keyword indexes require a numbered file reader in this workspace.")
-        root, _ = instruction_scope(self.workspace)
-        return WorkspaceCodeIndex(root, self.workspace, roots).list_keyword_generations(default_journal(), before=before)
+        return list_operator_indexes(config, self.workspace, before=before)
 
     def choose_index(self, reference):
         if self.continued:

@@ -141,7 +141,20 @@ async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypa
     restricted = WorkspaceCodeIndex(workspace, workspace, (str(workspace / "other"),))
     assert restricted.list_keyword_generations(journal)["generations"] == []
 
-    handler = REPLCommandHandler(SimpleNamespace(config_path=None))
+    session = SimpleNamespace(config_path=None, _config={})
+    handler = REPLCommandHandler(session)
+    complete = handler.registry.complete
+    launch = "/swarm launch --code-index"
+    assert complete(f"{launch} def") == [
+        (f"{launch} default@{latest['generation']}", "Active keyword index"),
+        (f"{launch} default@{older}", "Retained keyword index"),
+    ]
+    assert complete(f"{launch}=default@{older}") == [
+        (f"{launch}=default@{older}", "Retained keyword index"),
+    ]
+    session._config = {"wairu": {"plugins": {"files": {"allowed_dirs": [str(workspace / "other")]}}}}
+    assert not complete(f"{launch} def")
+    session._config = {}
     assert await handler.handle("/index list --limit 1")
     rendered = capsys.readouterr().out
     assert latest["generation"] in rendered and "--before" in rendered
@@ -173,6 +186,7 @@ async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypa
     inventory = code_index_job.run_index_list(None)
     assert [row["generation"] for row in inventory["generations"]] == [latest["generation"]]
     assert [row["generation"] for row in index.list_keyword_generations(journal)["generations"]] == [latest["generation"]]
+    assert complete(f"{launch} default@{older}") == []
     missing = await code_index_job.run_index_search(None, "durable receipt", generation=older)
     assert missing["status"] == "generation_unavailable" and missing["generation"] == older
     assert missing["results"] == []

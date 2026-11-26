@@ -10,6 +10,7 @@ _NAME = re.compile(r"[\w.-]{1,64}")
 _BATCH_ID = re.compile(r"[a-f0-9]{32}")
 _BATCH_PREFIX = re.compile(r"[a-f0-9]{0,32}")
 _SWARM_BATCH_ACTIONS = {"compare", "diff", "result", "status", "timeline", "tree", "usage", "watch"}
+_INDEX_PREFIX = re.compile(r"(?:[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}(?:@[a-fA-F0-9]{0,32})?)?")
 
 
 @lru_cache(maxsize=1)
@@ -61,6 +62,17 @@ def _scan_options(tokens, fields):
 
 
 def _value_options(session, command, flag, fragment):
+    if flag == "--code-index":
+        from wairu.repl.swarm_launch import list_operator_indexes
+
+        config = getattr(session, "_config", None)
+        if not isinstance(config, dict) or not _INDEX_PREFIX.fullmatch(fragment):
+            return []
+        report = list_operator_indexes(config, Path.cwd().resolve(), prefix=fragment)
+        return [
+            (f"{row['collection']}@{row['generation']}", "Active keyword index" if row["active"] else "Retained keyword index")
+            for row in report["generations"]
+        ]
     if flag == "--preset":
         return _preset_options(session, command)
     if flag == "--method":
@@ -146,6 +158,10 @@ def multi_agent_completions(session, command, suffix):
             return []
         used, pending = parsed
         flag, equals, value = fragment.partition("=")
+        if command == "swarm" and "--continue-worker" in used:
+            fields = {name: spec for name, spec in fields.items() if name != "--code-index"}
+            if pending == "--code-index":
+                return []
         if pending is not None:
             options = _value_options(session, command, pending, fragment)
         elif equals and fields.get(flag, (0,))[0] == 1 and (flag not in used or fields[flag][1]):

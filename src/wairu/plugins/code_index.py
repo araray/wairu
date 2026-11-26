@@ -371,7 +371,9 @@ class WorkspaceCodeIndex:
             return ["."]
         return [path.relative_to(self.root).as_posix() for path in self.allowed_dirs if path.is_relative_to(self.root)]
 
-    def list_keyword_generations(self, journal: SessionJournal, *, before: int | None = None) -> dict:
+    def list_keyword_generations(
+        self, journal: SessionJournal, *, before: int | None = None, prefix: str = "",
+    ) -> dict:
         """Page through local keyword generations across this checkout's collections."""
         limit = 20
         try:
@@ -382,9 +384,12 @@ class WorkspaceCodeIndex:
                               events.seq=streams.tail AS active FROM events JOIN streams ON events.stream=streams.id
                        WHERE streams.workspace=? AND streams.category=? AND events.kind='code-index.published'
                          AND json_type(events.body,'$.keyword_index')='true'
-                         AND (? IS NULL OR events.rowid < ?)"""
+                         AND (? IS NULL OR events.rowid < ?)
+                         AND substr(streams.parent || '@' || json_extract(events.body,'$.generation'),
+                                    1, length(?)) = ? COLLATE NOCASE"""
                     + _exclude_pruned(db) + _GRANTED_SOURCES + " ORDER BY events.rowid DESC LIMIT ?",
-                    (str(self.root), _CATEGORY, before, before, json.dumps(self._source_grants()), limit + 1),
+                    (str(self.root), _CATEGORY, before, before, prefix, prefix,
+                     json.dumps(self._source_grants()), limit + 1),
                 ).fetchall()
         except (FileNotFoundError, UninitializedJournal):
             rows = []

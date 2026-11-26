@@ -1105,8 +1105,10 @@ uses local keywords and works in buffered and guarded recorded workers.
 
 Use `/swarm on --code-index review@GENERATION` to choose an exact retained
 generation for new batches. Find IDs with `/index list --collection review`
-or `wairu index list --collection review`. The list shows active and retained
-generations in the file scope, along with source directories, chunk counts
+or `wairu index list --collection review`. In either terminal, type
+`/swarm launch --code-index review@` and use Tab to select an available
+generation. The index listing shows active and retained generations in the
+file scope, along with source directories, chunk counts
 and keyword snapshot availability. Use the reported cursor with `--before`
 for older generations. If the selected snapshot is unavailable, Wairu
 refuses the batch before dispatch.
