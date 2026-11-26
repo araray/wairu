@@ -6,7 +6,7 @@ import asyncio
 import inspect
 from uuid import uuid4
 
-from wairu.sessions.coding_receipts import PROVIDER_NO_SEND_SOURCES, history_receipt
+from wairu.sessions.coding_receipts import PROVIDER_NO_SEND_SOURCES, UnsettledTurn, history_receipt
 from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.process_jobs import TERMINAL_CONTROL_TOOLS
 from wairu.sessions.swarm_history import content_digest
@@ -22,6 +22,34 @@ def storage_binding(client):
     if settings.get("path") == ":memory:":
         raise ValueError("Recorded history requires persistent llmcore session storage")
     return contract_digest(settings)
+
+
+async def read_bound_saved_completion(client, binding, session_id):
+    """Verify a saved reply against the request's pinned history and store."""
+    from llmcore.exceptions import LLMCoreError, SessionInputChanged
+    from llmcore.sessions import SessionInputPin
+
+    lookup = getattr(client, "get_saved_chat_completion", None)
+    if not callable(lookup):
+        raise UnsettledTurn("contract_changed", "The unanswered step requires llmcore saved completion support")
+    if binding.get("stream") and getattr(client, "supports_saved_text_streams", False) is not True:
+        raise UnsettledTurn("contract_changed", "The unanswered step requires llmcore stream completion support")
+    if binding.get("tool_stream") and not callable(getattr(client, "can_record_tool_stream", None)):
+        raise UnsettledTurn("contract_changed", "The unanswered step requires llmcore native tool streaming")
+    try:
+        pin = SessionInputPin(**binding["session"])
+        if session_id != pin.session_id or storage_binding(client) != binding["store"]:
+            raise UnsettledTurn("history_changed", "The saved model reply belongs to a different session or store")
+        reply = await lookup(pin, binding["key"])
+        if reply is not None and bool(getattr(reply, "stream_finish_reason", None)) != bool(binding.get("stream")):
+            raise UnsettledTurn("history_changed", "The saved model reply belongs to a different request mode")
+        return reply
+    except SessionInputChanged as exc:
+        raise UnsettledTurn("history_changed", "The saved session differs from the input and the recorded attempt") from exc
+    except UnsettledTurn:
+        raise
+    except (ValueError, LLMCoreError) as exc:
+        raise UnsettledTurn("history_unavailable", "The saved model reply could not be checked") from exc
 
 
 async def _history(client, session_id):

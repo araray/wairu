@@ -789,16 +789,17 @@ def _provider_tool_rows(observations, client) -> Rows:
 
 async def _last_turn_usage_rows(session, *, turn_id: str | None = None) -> Rows:
     from wairu.sessions.journal import default_journal
-    from wairu.sessions.turn_usage import read_last_turn_usage
+    from wairu.sessions.turn_usage import read_last_turn_usage, read_pending_model_usage
 
     title = "Current recorded turn" if turn_id else "Last recorded turn"
     parent = _text(session.get_session_info().get("session_id"))
     if parent is None:
         return []
     workspace = str(Path.cwd().resolve())
+    journal = default_journal()
     try:
         report = await asyncio.to_thread(
-            read_last_turn_usage, default_journal(), workspace, parent, turn_id=turn_id,
+            read_last_turn_usage, journal, workspace, parent, turn_id=turn_id,
         )
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
         logger.debug("Saved turn usage unavailable (%s)", type(exc).__name__)
@@ -815,28 +816,45 @@ async def _last_turn_usage_rows(session, *, turn_id: str | None = None) -> Rows:
     calls = []
     for step in report["steps"]:
         if "fields" in step:
-            fields = step["fields"]
-            calls.append(_Call.from_record(fields, None, source=step["source"],
-                                           observed=fields if step["source"] == "provider-reported" else None))
+            calls.append(_model_usage_call(step))
         else:
             calls.append(by_id.pop(step["assistant_id"], None) or _Call.from_record({}, None, source="unavailable"))
     rows = [(title, f"{report['turn_id']} · #{report['through_seq']} · {report['phase']}")]
-    rows.extend(_model_request_rows(report["model_requests"]))
+    counts = report["model_requests"]
+    reply = await read_pending_model_usage(client, journal, workspace, parent, report)
+    if reply:
+        counts["unconfirmed"] -= 1
+        counts["reply saved"] += 1
+    rows.extend(_model_request_rows(counts))
     if calls:
         rows.extend(_saved_usage_rows("Saved model steps", calls, client))
     else:
         rows.append(("Saved model steps", "No settled model usage observed yet"))
+    if reply:
+        call = _model_usage_call(reply)
+        source = call.source if call.counted else "usage incomplete"
+        tokens = f"{_tokens(call.prompt)} in / {_tokens(call.completion)} out"
+        item = f"{_route(call.instance or call.provider, call.model)} · {tokens} · {source}"
+        if call.reported_usd is not None:
+            item += f" · provider fee ${call.reported_usd:.6f} USD"
+        rows.append(("Saved reply awaiting recovery", item))
     rows.extend(_provider_tool_rows(report["tools"], client))
     rows.extend(_turn_spending_rows(report["budget_id"], report["spending"]))
     rows.extend(await asyncio.to_thread(_turn_swarm_rows, workspace, parent, report["turn_id"]))
     return rows
 
 
+def _model_usage_call(receipt: Mapping) -> _Call:
+    source, fields = receipt["source"], receipt["fields"]
+    return _Call.from_record(fields, None, source=source, observed=fields if source == "provider-reported" else None)
+
+
 def _model_request_rows(counts: Mapping[str, int]) -> Rows:
     if not counts:
         return []
     details = [f"{sum(counts.values()):,} recorded"]
-    for label in ("settled", "waiting to send", "in progress", "not sent", "rate limited", "context rejected", "unconfirmed"):
+    for label in ("settled", "reply saved", "waiting to send", "in progress", "not sent", "rate limited",
+                  "context rejected", "unconfirmed"):
         if count := counts.get(label):
             details.append(f"{count:,} {label}")
     return [("Model requests", " · ".join(details))]

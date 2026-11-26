@@ -2817,8 +2817,7 @@ def test_owner_avui_pages_past_the_legacy_cap_and_withdraws_the_selected_window(
     assert not (workspace / "requests").exists()
 
 
-@pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "buffered-adapter"])
-def test_reopen_an_exact_saved_text_reply_without_sending_again(workspace, streamed):
+def _save_text_reply_for_resume(workspace, streamed):
     from llmcore.api import LLMCore
 
     if not getattr(LLMCore, "supports_saved_text_streams", False):
@@ -2833,9 +2832,44 @@ def test_reopen_an_exact_saved_text_reply_without_sending_again(workspace, strea
         _stop(process, output)
     turn = _turn(workspace)
     assert turn.inflight == 0 and turn.provider_attempt["completion"].get("stream", False) is streamed
+    return turn
+
+
+@pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "buffered-adapter"])
+def test_avui_usage_reads_a_saved_reply_before_recovery(workspace, monkeypatch, streamed):
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    turn = _save_text_reply_for_resume(workspace, streamed)
     session_file = workspace / "sessions/owner.json"
     original = session_file.read_bytes()
+    boundary = turn.tail
+    with terminal("saved-usage.log", "--session", "owner", "--record-turns", "--persona", "advice") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(b"/usage last\r")
+        peer.terminal(b"1 reply saved")
+        peer.terminal(b"Saved reply awaiting recovery")
+        peer.terminal(b"locally estimated")
+        turn.load()
+        assert turn.tail == boundary and not turn.steps and session_file.read_bytes() == original
+        changed = json.loads(original)
+        changed["messages"][-1]["content"] = "Externally changed."
+        session_file.write_text(json.dumps(changed))
+        try:
+            peer.send(b"/usage last\r")
+            peer.terminal(b"1 unconfirmed")
+        finally:
+            session_file.write_bytes(original)
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+    turn.load()
+    assert turn.tail == boundary and not turn.steps and session_file.read_bytes() == original
+    assert (workspace / "requests").read_text().splitlines() == ["after archive"]
 
+
+@pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "buffered-adapter"])
+def test_reopen_an_exact_saved_text_reply_without_sending_again(workspace, streamed):
+    turn = _save_text_reply_for_resume(workspace, streamed)
+    session_file = workspace / "sessions/owner.json"
+    original = session_file.read_bytes()
     # A saved reply can be consumed by an entry point whose renderer does not stream.
     result = _complete(workspace, ["run", "--no-tui", "--resume-turn", turn.id])
     assert "Verified conversation continued." in " ".join(result.split())

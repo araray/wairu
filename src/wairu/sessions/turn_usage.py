@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
 from collections import Counter
 from collections.abc import Mapping
 
@@ -136,6 +138,11 @@ def read_last_turn_usage(journal, workspace, parent, *, turn_id=None):
             turn = CodingReceipts(journal, workspace, row["id"], parent=parent)
             turn.load_in(db)
             snapshot = turn_recovery_in(db, turn, live=turn.claimed())
+            requests = model_request_counts(db, turn, snapshot)
+            pending = turn.recoverable_provider_attempt if (
+                not snapshot["coordinator_active"] and snapshot["phase"] == "provider" and requests.get("unconfirmed")
+                and not (snapshot["recovery"] or {}).get("source")
+            ) else None
             tools = []
             for result in turn.results.values():
                 if "provider_tool_usage" in result:
@@ -144,8 +151,41 @@ def read_last_turn_usage(journal, workspace, parent, *, turn_id=None):
             return {
                 "turn_id": turn.id, "through_seq": turn.tail, "phase": describe_recovery_phase(snapshot),
                 "session_id": turn.opened.get("llmcore_session_id"), "steps": list(_model_steps(db, turn)),
-                "model_requests": model_request_counts(db, turn, snapshot),
+                "model_requests": requests,
+                "pending_completion": pending["completion"] if pending else None,
                 "tools": tools, "budget_id": turn.budget_id, "spending": snapshot.get("spending"),
             }
     except (FileNotFoundError, UninitializedJournal):
         return None
+
+
+def _same_reply_boundary(journal, workspace, parent, report):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.turn_cancellation import cancellation_requested_in
+
+    turn = CodingReceipts(journal, workspace, report["turn_id"], parent=parent)
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        row = db.execute(
+            "SELECT tail FROM streams WHERE workspace=? AND parent=? AND category='coding' AND id=?",
+            (workspace, parent, turn.id),
+        ).fetchone()
+        return (row is not None and row["tail"] == report["through_seq"] and not turn.claimed()
+                and not cancellation_requested_in(db, workspace, turn.id))
+
+
+async def read_pending_model_usage(client, journal, workspace, parent, report):
+    """Read usage evidence for one saved reply still awaiting Wairu settlement."""
+    from wairu.sessions.coding_archive import read_bound_saved_completion
+
+    binding = report.get("pending_completion")
+    if client is None or binding is None:
+        return None
+    try:
+        reply = await read_bound_saved_completion(client, binding, report["session_id"])
+        if (reply is not None and bool(getattr(reply, "spend_attempt_id", None)) == bool(binding.get("spend"))
+                and await asyncio.to_thread(_same_reply_boundary, journal, workspace, parent, report)):
+            return capture_model_usage(reply)
+    except (OSError, ValueError, sqlite3.Error):
+        pass
+    return None

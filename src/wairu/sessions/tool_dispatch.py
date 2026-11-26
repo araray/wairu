@@ -3689,42 +3689,19 @@ class ToolDispatcher:
             ))
 
     async def _lookup_saved_completion(self, receipts):
+        from wairu.sessions.coding_archive import read_bound_saved_completion
+
         attempt = receipts.recoverable_provider_attempt
         if attempt is None:
             return None
         receipts.check_pending(allow_saved_completion=True)
-        lookup = getattr(self._llmcore, "get_saved_chat_completion", None)
-        if not callable(lookup):
-            raise UnsettledTurn("contract_changed", "The unanswered step requires llmcore saved completion support")
-
-        from llmcore.exceptions import LLMCoreError, SessionInputChanged
-        from llmcore.sessions import SessionInputPin
-
-        from wairu.sessions.coding_archive import storage_binding
-
         binding = attempt["completion"]
-        if binding.get("stream") and getattr(self._llmcore, "supports_saved_text_streams", False) is not True:
-            raise UnsettledTurn("contract_changed", "The unanswered step requires llmcore stream completion support")
-        if binding.get("tool_stream") and not callable(getattr(self._llmcore, "can_record_tool_stream", None)):
-            raise UnsettledTurn("contract_changed", "The unanswered step requires llmcore native tool streaming")
-        try:
-            pin = SessionInputPin(**binding["session"])
-            if self._session_id != pin.session_id or storage_binding(self._llmcore) != binding["store"]:
-                raise UnsettledTurn("history_changed", "The saved model reply belongs to a different session or store")
-            saved = await lookup(pin, binding["key"])
-            if saved is not None and bool(getattr(saved, "stream_finish_reason", None)) != bool(binding.get("stream")):
-                raise UnsettledTurn("history_changed", "The saved model reply belongs to a different request mode")
-            if saved is not None:
-                if binding.get("spend"):
-                    self._recorded_spending(saved, binding["key"], receipts)
-                elif getattr(saved, "spend_attempt_id", None) is not None:
-                    raise UnsettledTurn("budget_unconfirmed", "The saved reply belongs to an unexpected spending attempt")
-        except SessionInputChanged as exc:
-            raise UnsettledTurn("history_changed", "The saved session differs from the input and the recorded attempt") from exc
-        except UnsettledTurn:
-            raise
-        except (ValueError, LLMCoreError) as exc:
-            raise UnsettledTurn("history_unavailable", "The saved model reply could not be checked") from exc
+        saved = await read_bound_saved_completion(self._llmcore, binding, self._session_id)
+        if saved is not None:
+            if binding.get("spend"):
+                self._recorded_spending(saved, binding["key"], receipts)
+            elif getattr(saved, "spend_attempt_id", None) is not None:
+                raise UnsettledTurn("budget_unconfirmed", "The saved reply belongs to an unexpected spending attempt")
         return (attempt, saved) if saved else None
 
     async def _confirmed_completion_session(self, saved):
