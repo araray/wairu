@@ -1379,7 +1379,7 @@ class REPLSession:
             observation = (
                 bind_recall(*memory_recall, prompt=prompt, system_prompt=system_prompt) if memory_recall else None
             )
-            compaction = compaction_policy(self._wairu_config_section("compaction"))
+            compaction = compaction_policy(self._wairu_config_section("compaction"), admit_feedback_retry=True)
             spending = None
             budget_fields = {}
             if self._recorded_budget is not None:

@@ -4,6 +4,9 @@ import asyncio
 import inspect
 import json
 import multiprocessing
+import re
+import shlex
+import sys
 from unittest.mock import AsyncMock
 
 import pytest
@@ -24,6 +27,115 @@ class _ExitPrompt:
 
     async def prompt_async(self, label):
         return "/quit"
+
+
+@pytest.mark.parametrize(("routes", "guarded"), [("unbudgeted", False), ("budgeted", True)], indirect=["routes"])
+@pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
+def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verifier(routes, monkeypatch, guarded):
+    from llmcore.api import LLMCore
+    from llmcore.memory.manager import MemoryManager
+
+    from wairu.repl import session
+    from wairu.sessions import reactive_compaction
+    from wairu.sessions.journal import JournalWriter, default_journal
+
+    if "context_recovery" not in inspect.signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore native context recovery")
+    if guarded and not getattr(LLMCore, "supports_guarded_context_recovery", False):
+        pytest.skip("requires llmcore guarded context recovery")
+    config, calls = routes
+    root = config.parent
+    profile = config.read_text() + '\n[wairu.compaction]\nauto="literal"\nreactive=true\n'
+    config.write_text(profile)
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=24_000))
+    calls.stream_workers = guarded
+    budget = create("0.001") if guarded else None
+    (root / "verifier.py").write_text(
+        'from pathlib import Path\nwith Path("checks").open("a") as record: record.write("once\\n")\n'
+        'print("BEGIN\\n" + "noise " * 1500 + "END")\n',
+    )
+    prompt = "Run the local verifier and report its result."
+
+    class Prompts(_ExitPrompt):
+        def __init__(self, **kwargs):
+            self.prompts = iter((prompt, "y", "/quit"))
+
+        async def prompt_async(self, label):
+            return next(self.prompts)
+
+    monkeypatch.setattr(session, "PromptSession", Prompts)
+
+    def tool_call(identifier, name, arguments):
+        function = {"name": name, "arguments": json.dumps(arguments)}
+        return {"role": "assistant", "content": None,
+                "tool_calls": [{"id": identifier, "type": "function", "function": function}]}
+
+    async def reply(wire, _message):
+        feedback = [row for row in wire["messages"] if row["role"] == "tool"]
+        if not feedback:
+            return tool_call("verifier", "run_command", {"command": shlex.join([sys.executable, "verifier.py"])})
+        if feedback[-1]["tool_call_id"] == "verifier":
+            match = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", feedback[-1]["content"])
+            assert match, feedback[-1]["content"][:100]
+            return tool_call("page", "read_tool_output", {"artifact_id": match[1], "offset": 6, "limit": 6})
+        assert json.loads(feedback[-1]["content"])["data"] == "noise "
+        return {"role": "assistant", "content": "Verified without repeating the check."}
+
+    calls.scripted_reply = reply
+    calls.http_failure = lambda wire: (400, "context_length_exceeded") if any(
+        row.get("tool_call_id") == "verifier" for row in wire["messages"]
+    ) else None
+    base = ["--config", str(config), "run", "--engine", "lite", "--no-tui"]
+    start = [*base, "--record-turns", "--session", "owner", "--provider", "deepseek", "--model", "deepseek-fixture"]
+    if budget:
+        start.extend(["--budget", budget])
+    context = multiprocessing.get_context("fork")
+    reached = context.Event()
+    rejected = root / "rejected-feedback.json"
+    record = JournalWriter.record
+
+    async def cut_after_preparation(self, command, kind, body, **kwargs):
+        seq = await record(self, command, kind, body, **kwargs)
+        if kind == "context.retry.prepared":
+            rejected.write_text(json.dumps(calls[-1][1]))
+            reached.set()
+            await asyncio.Event().wait()
+        return seq
+
+    with monkeypatch.context() as cut:
+        cut.setattr(JournalWriter, "record", cut_after_preparation)
+        host = context.Process(target=run, args=(start,))
+        host.start()
+        try:
+            assert reached.wait(15), f"host did not prepare a feedback retry, exit code {host.exitcode}"
+        finally:
+            if host.is_alive():
+                host.kill()
+            host.join(10)
+
+    assert host.exitcode == -9
+    journal, workspace = default_journal(), str(root)
+    [turn] = journal.streams(workspace, "coding")
+    report = inspect_context_recovery(journal, workspace, "owner", "owner", turn["id"])
+    assert "Context retry · prepared · shortened tool feedback · 1 result" in report
+    assert (root / "checks").read_text() == "once\n"
+    calls.http_failure = None
+    monkeypatch.setattr(session, "PromptSession", _ExitPrompt)
+    monkeypatch.setattr(reactive_compaction, "_candidate", AsyncMock(side_effect=AssertionError("Repeated compaction")))
+    assert "Verified without repeating the check." in " ".join(run([*base, "--resume-turn", turn["id"]]).split())
+    [(_, retry), (_, followup)] = calls
+    original = json.loads(rejected.read_text())
+    assert original["model"] == retry["model"]
+    assert original["messages"][-3] == retry["messages"][-3]
+    assert original["messages"][-2]["tool_call_id"] == retry["messages"][-2]["tool_call_id"] == "verifier"
+    assert len(retry["messages"][-2]["content"]) < len(original["messages"][-2]["content"])
+    assert followup["messages"][-2]["tool_call_id"] == "page"
+    assert (root / "checks").read_text() == "once\n"
+    status = _command(["turn", "show", turn["id"]])
+    assert status["closed"] and status["context_retry"]["feedback_calls"] == 1
+    if budget:
+        charges = _command(["budget", "show", budget, "--attempts"])["attempts"]
+        assert [charge["state"] for charge in charges] == ["settled", "unknown", "settled", "settled"]
 
 
 def prepare_reactive(

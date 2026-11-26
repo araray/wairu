@@ -3370,7 +3370,7 @@ class ToolDispatcher:
                 input_options = prepared_options if receipts.steering_enabled or reviews is not None else options
                 request = request_fingerprint(request_text, runtime_digest, input_options)
                 compact_feedback = None
-                if receipts.headless_context and input_options.get("required_tool_result_ids"):
+                if receipts.feedback_context_retry and input_options.get("required_tool_result_ids"):
                     compact_feedback = partial(
                         self._compact_recorded_feedback, receipts, step, input_options,
                         output_reader=output_reader, file_reader=file_reader,

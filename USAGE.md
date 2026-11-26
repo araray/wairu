@@ -694,12 +694,18 @@ estimated input ceiling. `wairu turn show "$turn"` reports the decision,
 the estimates, and the handoff pinned for replay. The provider still applies
 its actual context limit.
 
-Add `reactive = true` under the same section to allow one history retry per
+Add `reactive = true` under the same section to allow one context retry per
 recorded turn after a definitive native Kimi or DeepSeek chat completions
 rejection. This requires an llmcore build with native context recovery. Wairu
 preserves the active tool exchange and uses the rejected route. The provider
 adapter sends the retry only when the prepared native input is smaller.
 `turn show` lists the rejection, the saved comparison, and any stop reason.
+
+If there is no smaller history handoff, a newly recorded interactive turn can
+shorten the active shell result or a revision-bound file page and retry on the
+same route. The retry uses the existing tool call and receipt. The model can
+page through the retained result with the available reader. `/context --recovery`
+shows the saved feedback projection, which `/resume-turn` reuses after a restart.
 
 With `wairu run --budget`, the same recovery works for recorded text turns on
 a pinned Kimi or DeepSeek destination or on a configured pool of those routes.

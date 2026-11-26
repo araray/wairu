@@ -132,8 +132,13 @@ def _turn_rows(turn):
             yield "Prepared input · " + counts
     if retry := turn.context_retry:
         settled = "settled" if retry["step"] in turn.steps else "prepared"
-        change = (_text(retry["target"]) if "target" in retry
-                  else "shorter history · " + _estimate(retry["handoff"].get("estimate", {})))
+        if "target" in retry:
+            change = _text(retry["target"])
+        elif "feedback" in retry:
+            count = len(retry["feedback"])
+            change = f"shortened tool feedback · {count:,} {'result' if count == 1 else 'results'}"
+        else:
+            change = "shorter history · " + _estimate(retry["handoff"].get("estimate", {}))
         yield (f"Context retry · {settled} · {change} · receipt {retry['sequence']}"
                f" · from rejection {retry['rejection_sequence']}")
     if stop := turn.context_retry_stop:

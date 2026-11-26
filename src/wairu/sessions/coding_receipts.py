@@ -969,7 +969,8 @@ class CodingReceipts(JournalWriter):
                 valid = body.get("target") == authorized and not {"handoff", "feedback"} & body.keys()
             elif "feedback" in body:
                 valid = (
-                    self.headless_context and not {"target", "handoff"} & body.keys()
+                    self.feedback_context_retry and not {"target", "handoff"} & body.keys()
+                    and not (rejected or {}).get("request_not_sent")
                     and self._has_compact_feedback_sources(body.get("step"), body["feedback"])
                 )
             else:
@@ -2040,6 +2041,10 @@ class CodingReceipts(JournalWriter):
     @property
     def reactive_context(self) -> bool:
         return self.headless_context or self.opened.get("profile_version", self.version) in _REACTIVE_VERSIONS
+
+    @property
+    def feedback_context_retry(self) -> bool:
+        return self.headless_context or self.opened.get("compaction", {}).get("feedback_retry") == 1
 
     def _has_compact_feedback_sources(self, step, projection):
         if type(step) is not int or step < 1 or not isinstance(projection, dict) or not projection:

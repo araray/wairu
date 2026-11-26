@@ -191,7 +191,7 @@ async def recovery_options(client, receipts, step, request, options, *, compact_
                 except UnsettledTurn:
                     raise
                 except ValueError as exc:
-                    feedback = await asyncio.to_thread(compact_feedback) if compact_feedback else None
+                    feedback = await asyncio.to_thread(compact_feedback) if compact_feedback and not image_rejection else None
                     if not feedback:
                         await stop_context_retry(receipts, step, str(exc))
                     projection = {"feedback": feedback}
