@@ -1661,9 +1661,10 @@ class REPLCommandHandler:
 
     @command(
         "trace", options=("ancestry", "body", "checkpoint", "diff", "effect", "explain", "find", "http", "inputs",
-                          "latest", "note", "notes", "open", "queries", "recent", "timeline", "tools"),
+                          "latest", "note", "notes", "open", "queries", "recent", "timeline", "timing", "tools"),
         help=("Inspect private or shareable traces\n"
               "/trace FILE                        Show the trace\n"
+              "/trace timing FILE                 Break down observed elapsed time\n"
               "/trace recent                      List captures for this conversation\n"
               "/trace latest                      Open the most recent capture\n"
               "/trace open CAPTURE_ID             Open a capture from the list\n"

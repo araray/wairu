@@ -2911,7 +2911,15 @@ detachment. The job's final exit and output are available independently.
 wairu -p "Fix the test and verify it" --engine lite --trace-file run.jsonl
 wairu trace show run.jsonl
 wairu trace show run.jsonl --tree
+wairu trace timing run.jsonl --tree
 ```
+
+`/trace timing FILE` and `wairu trace timing FILE --tree` break down an original
+private capture into model requests, provider adapter time, approval waits, and
+tool invocations. The wall time merges overlapping windows, while combined time
+adds each measured duration. The report separates unmeasured windows and time
+outside known categories. Omit `--tree` for JSON with the longest windows and
+their capture-relative offsets.
 
 The recorder exclusively creates a private file. Numbered records correlate each
 model call observed at the Wairu boundary with tool proposals, decisions and

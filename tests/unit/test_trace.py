@@ -200,6 +200,73 @@ def test_provider_projection_preserves_gaps_and_incomplete_attempts(tmp_path):
         inspect_trace(path)
 
 
+def test_trace_timing_counts_overlapping_windows_and_explicit_gaps(tmp_path):
+    import shlex
+
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+    from wairu.sessions.trace import inspect_trace_command
+    from wairu.sessions.trace_export import export_shareable_trace
+    from wairu.sessions.trace_timing import inspect_trace_timing
+
+    ms = 1_000_000
+    base = {"schema": "wairu.trace.v3", "run": "a" * 32}
+    provider = {
+        "provider_request": "b" * 32, "provider_attempt": "c" * 32, "route_ordinal": 1,
+        "dropped_before": 0, "streaming": False, "attempt": 1,
+    }
+    rows = [
+        (1, 0, "run.started", {}),
+        (2, 10, "attempt.started", {"attempt": 1}),
+        (3, 20, "provider.observation", {**provider, "observation_sequence": 1, "observed_ns": 0,
+                                        "phase": "adapter_entered"}),
+        (4, 60, "provider.observation", {**provider, "observation_sequence": 2, "observed_ns": 40 * ms,
+                                        "phase": "finished", "outcome": "returned"}),
+        (5, 70, "attempt.returned", {"attempt": 1}),
+        (6, 80, "effect.started", {"call": 1, "tool": "read_file_lines"}),
+        (7, 90, "effect.started", {"call": 2, "tool": "read_file_lines"}),
+        (8, 120, "effect.succeeded", {"call": 1}),
+        (9, 130, "effect.succeeded", {"call": 2}),
+        (10, 140, "approval.requested", {"call": 3, "tool": "patch_file"}),
+        (11, 170, "approval.denied", {"call": 3}),
+        (12, 180, "effect.started", {"call": 4}),
+        (14, 200, "effect.failed", {"call": 4}),
+        (15, 210, "attempt.started", {"attempt": 2}),
+        (16, 250, "run.closed", {"dropped": 1}),
+    ]
+    lines = [json.dumps({**base, "seq": seq, "elapsed_ns": elapsed * ms, "kind": kind, **fields}) + "\n"
+             for seq, elapsed, kind, fields in rows]
+    path = tmp_path / "measured run.jsonl"
+    path.write_text("".join(lines))
+    cli = CliRunner().invoke(app, ["trace", "timing", str(path)])
+    assert cli.exit_code == 0, (cli.output, cli.exception)
+    report = json.loads(cli.stdout)
+    assert report["capture_span_ns"] == 250 * ms and report["missing_events"] == 1
+    assert report["observed_wall_ns"] == 140 * ms and report["outside_measured_windows_ns"] == 110 * ms
+    categories = report["categories"]
+    tools = categories["tool_invocation"]
+    assert (tools["wall_ns"], tools["sum_ns"], tools["measured"], tools["unmeasured"]) == (50 * ms, 80 * ms, 2, 1)
+    assert categories["model_request"]["wall_ns"] == 60 * ms and categories["model_request"]["unmeasured"] == 1
+    assert categories["provider_adapter"]["wall_ns"] == 40 * ms and categories["approval_wait"]["wall_ns"] == 30 * ms
+    assert tools["longest"][0]["reference"] == "Tool call 1 · read_file_lines"
+    text = inspect_trace_command(f"timing {shlex.quote(str(path))}")
+    assert "Tool invocations · 50.0 ms wall · 80.0 ms combined" in text
+
+    shareable = tmp_path / "summary.jsonl"
+    export_shareable_trace(path, shareable)
+    with pytest.raises(ValueError, match="original private capture"):
+        inspect_trace_timing(shareable)
+    path.write_text("".join(lines[:-1]))
+    interrupted = inspect_trace_timing(path)
+    assert not interrupted["capture_closed"] and interrupted["capture_span_ns"] is None
+    assert interrupted["outside_measured_windows_ns"] is None and interrupted["observed_wall_ns"] == 140 * ms
+    backwards = {**json.loads(lines[-1]), "elapsed_ns": 100 * ms}
+    path.write_text("".join(lines[:-1]) + json.dumps(backwards) + "\n")
+    with pytest.raises(ValueError, match="elapsed clock moved backwards"):
+        inspect_trace_timing(path)
+
+
 @pytest.mark.parametrize(("scope", "basis", "error"), [
     ({"participant": "seat", "seat": 1}, {}, "admission boundary"),
     ({"round": 3}, {}, "different source round"),

@@ -1040,6 +1040,12 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
     from wairu.sessions.trace_export import format_trace_report, read_trace_report
 
     parts = shlex.split(args)
+    if parts[:1] == ["timing"]:
+        from wairu.sessions.trace_timing import format_trace_timing, inspect_trace_timing
+
+        if len(parts) != 2:
+            raise ValueError("Use /trace timing FILE")
+        return format_trace_timing(inspect_trace_timing(Path(parts[1]).expanduser()))
     if parts[:1] == ["explain"]:
         from wairu.sessions.trace_explain import explain_trace_call, format_trace_explanation
 
@@ -1093,7 +1099,7 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
         size = f" · {result['retained']} retained bytes" if "retained" in result else ""
         return f"HTTP {direction} body · attempt {result['attempt']} · exchange {exchange} · {state}{size}"
     if len(parts) != 1:
-        raise ValueError("Usage: /trace FILE, /trace diff FILE LEFT RIGHT, /trace tools FILE [ATTEMPT], "
+        raise ValueError("Usage: /trace FILE, /trace timing FILE, /trace diff FILE LEFT RIGHT, /trace tools FILE [ATTEMPT], "
                          "/trace {ancestry,inputs,http} FILE ATTEMPT, "
                          "/trace effect FILE JOURNAL_SEQUENCE, /trace timeline FILE [FILE ...], "
                          "or /trace body FILE ATTEMPT EXCHANGE DIRECTION")

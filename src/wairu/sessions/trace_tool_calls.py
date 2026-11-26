@@ -26,12 +26,25 @@ def observed_call(row):
     return call if row["kind"] in TOOL_CALL_LABELS and type(call) is int and 0 < call < 2**63 else None
 
 
-@dataclass
-class _Boundary:
+@dataclass(frozen=True)
+class TraceBoundary:
     sequence: int
     elapsed_ns: int
     gaps: int
     attempt: int | None
+
+    @classmethod
+    def read(cls, row, gaps):
+        elapsed = row.get("elapsed_ns")
+        if type(elapsed) is int and 0 <= elapsed < 2**63:
+            return cls(row["seq"], elapsed, gaps, row.get("attempt"))
+
+
+def observed_interval(start: TraceBoundary | None, end: TraceBoundary | None) -> tuple[int, int] | None:
+    if (start is None or end is None or start.sequence >= end.sequence or start.elapsed_ns > end.elapsed_ns
+            or start.gaps != end.gaps or start.attempt != end.attempt):
+        return None
+    return start.elapsed_ns, end.elapsed_ns
 
 
 @dataclass
@@ -39,32 +52,28 @@ class ToolTraceCall:
     call: int
     tool: str = "other"
     last_observation: str = ""
-    boundaries: dict[str, _Boundary | None] = field(default_factory=dict)
+    boundaries: dict[str, TraceBoundary | None] = field(default_factory=dict)
 
     def observe(self, row, gaps):
         self.last_observation = kind = row["kind"]
         if isinstance(tool := row.get("tool"), str) and tool in PUBLIC_TOOLS:
             self.tool = tool
-        elapsed = row.get("elapsed_ns")
-        valid = type(elapsed) is int and 0 <= elapsed < 2**63 and kind not in self.boundaries
-        self.boundaries[kind] = _Boundary(row["seq"], elapsed, gaps, row.get("attempt")) if valid else None
+        self.boundaries[kind] = TraceBoundary.read(row, gaps) if kind not in self.boundaries else None
 
     def _interval(self, opening, endings):
         start = self.boundaries.get(opening)
         finish = [self.boundaries[kind] for kind in endings if kind in self.boundaries]
-        if start is None or len(finish) != 1 or finish[0] is None:
-            return None
-        end = finish[0]
-        if (start.sequence >= end.sequence or start.elapsed_ns > end.elapsed_ns
-                or start.gaps != end.gaps or start.attempt != end.attempt):
-            return None
-        return end.elapsed_ns - start.elapsed_ns
+        return observed_interval(start, finish[0]) if len(finish) == 1 else None
 
-    def timings(self):
+    def intervals(self):
         return {
             "approval_wait_ns": self._interval("approval.requested", ("approval.granted", "approval.denied")),
             "invocation_ns": self._interval("effect.started", ("effect.succeeded", "effect.failed")),
         }
+
+    def timings(self):
+        return {key: interval[1] - interval[0] if interval is not None else None
+                for key, interval in self.intervals().items()}
 
     def snapshot(self):
         return {

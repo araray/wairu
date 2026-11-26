@@ -610,6 +610,11 @@ def trace(
         if action == "show" and left is None and right is None:
             summary = read_trace_report(path)
             typer.echo(format_trace_report(summary) if tree else json.dumps(summary, indent=2))
+        elif action == "timing" and left is None and right is None:
+            from wairu.sessions.trace_timing import format_trace_timing, inspect_trace_timing
+
+            timing = inspect_trace_timing(path)
+            typer.echo(format_trace_timing(timing) if tree else json.dumps(timing, indent=2))
         elif action == "explain" and right is None:
             from wairu.sessions.trace_explain import explain_trace_call, format_trace_explanation
 
@@ -651,7 +656,7 @@ def trace(
             timeline = inspect_local_timeline(paths)
             typer.echo(format_timeline(timeline) if tree else json.dumps(timeline, indent=2))
         else:
-            raise ValueError("Choose a trace action such as show, find, queries, diff, timeline, or export.")
+            raise ValueError("Choose a trace action such as show, timing, find, queries, diff, timeline, or export.")
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
