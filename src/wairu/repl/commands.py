@@ -283,6 +283,12 @@ class REPLCommandHandler:
                 from wairu.repl.multi_agent_completion import multi_agent_completions
 
                 return multi_agent_completions(self.session, command, suffix)
+            if command == "usage":
+                action, space, prefix = suffix.partition(" ")
+                if action.casefold() == "budget" and space:
+                    from wairu.repl.usage_stats import budget_id_completions
+
+                    return [(f"{action} {budget}", hint) for budget, hint in budget_id_completions(prefix)]
             from wairu.repl.route_completion import route_argument_completions
 
             return route_argument_completions(self.session, command, suffix)

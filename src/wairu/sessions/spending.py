@@ -250,14 +250,32 @@ class BudgetLedger:
             ]
         return summary
 
-    def list_balances(self) -> list[dict]:
+    def list_balances(self, *, limit: int | None = None) -> list[dict]:
         """Read this workspace's budgets and available balances from one snapshot."""
         try:
             with self.journal.transaction() as db:
                 db.execute("BEGIN")
                 if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='budgets'").fetchone():
-                    rows = db.execute("SELECT * FROM budgets WHERE workspace=? ORDER BY rowid DESC", (self.workspace,))
+                    rows = db.execute(
+                        "SELECT * FROM budgets WHERE workspace=? ORDER BY rowid DESC LIMIT ?",
+                        (self.workspace, -1 if limit is None else limit),
+                    )
                     return [self._balance(db, row) for row in rows]
+        except (FileNotFoundError, UninitializedJournal):
+            pass
+        return []
+
+    def budget_refs(self, prefix: str) -> list[tuple[str, int]]:
+        """Complete recent budget IDs and their caps without reading attempt data."""
+        try:
+            with self.journal.transaction() as db:
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='budgets'").fetchone():
+                    rows = db.execute(
+                        """SELECT id,cap FROM budgets WHERE workspace=? AND substr(id,1,length(?))=?
+                           ORDER BY rowid DESC LIMIT 20""",
+                        (self.workspace, prefix, prefix),
+                    )
+                    return [(row["id"], row["cap"]) for row in rows]
         except (FileNotFoundError, UninitializedJournal):
             pass
         return []

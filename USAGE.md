@@ -4895,6 +4895,8 @@ swarm workers, councils, compaction, side questions, and other work. Each
 workload shows settled USD, holds by state, and the number of recorded attempts.
 Use `/usage budget list` to find other budgets, and `/usage budget BUDGET_ID` to
 inspect one after a restart or from another conversation in the same checkout.
+Tab completes workspace budget IDs in `/usage budget`,
+`/swarm launch --budget` and `/council run --budget`.
 `wairu budget show BUDGET_ID --by-workload` returns the same breakdown in nanoUSD
 as JSON. These figures come from the local budget ledger.
 

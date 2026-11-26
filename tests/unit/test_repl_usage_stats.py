@@ -489,6 +489,7 @@ async def test_workspace_budget_usage_reconciles_workloads_without_a_provider(tm
     from typer.testing import CliRunner
 
     from wairu.cli.main import app
+    from wairu.repl.commands import REPLCommandHandler
     from wairu.sessions.journal import default_journal
     from wairu.sessions.spending import BudgetLedger
 
@@ -525,6 +526,12 @@ async def test_workspace_budget_usage_reconciles_workloads_without_a_provider(tm
     assert dict(await usage_rows(session(), f"budget {budget}")) == rows
     inventory = dict(await usage_rows(session(), "budget list"))
     assert budget in inventory and foreign not in inventory
+    complete = REPLCommandHandler(current).registry.complete
+    for stem, separator in (("/usage budget", " "), ("/swarm launch --budget", " "), ("/council run --budget", "=")):
+        assert complete(f"{stem}{separator}{budget[:8]}") == [
+            (f"{stem}{separator}{budget}", "Workspace budget · $1 cap"),
+        ]
+        assert complete(f"{stem}{separator}{foreign}") == []
     with pytest.raises(ValueError, match="Unknown budget in this workspace"):
         await usage_rows(current, f"budget {foreign}")
     assert not client.session_reads and not client.price_checks

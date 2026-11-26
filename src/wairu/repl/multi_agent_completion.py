@@ -62,6 +62,10 @@ def _scan_options(tokens, fields):
 
 
 def _value_options(session, command, flag, fragment):
+    if flag == "--budget":
+        from wairu.repl.usage_stats import budget_id_completions
+
+        return budget_id_completions(fragment)
     if flag == "--code-index":
         from wairu.repl.swarm_launch import list_operator_indexes
 
@@ -159,8 +163,9 @@ def multi_agent_completions(session, command, suffix):
         used, pending = parsed
         flag, equals, value = fragment.partition("=")
         if command == "swarm" and "--continue-worker" in used:
-            fields = {name: spec for name, spec in fields.items() if name != "--code-index"}
-            if pending == "--code-index":
+            pinned = {"--budget", "--code-index"}
+            fields = {name: spec for name, spec in fields.items() if name not in pinned}
+            if pending in pinned:
                 return []
         if pending is not None:
             options = _value_options(session, command, pending, fragment)

@@ -572,7 +572,7 @@ async def _budget_usage_rows(session, selector: str | None) -> Rows:
         selector = _text(getattr(session, "_recorded_budget", None)) or _text(background_swarm_budget(session))
     try:
         if selector is None or selector.casefold() == "list":
-            balances = await asyncio.to_thread(ledger.list_balances)
+            balances = await asyncio.to_thread(ledger.list_balances, limit=21)
             if not balances:
                 return [("Workspace budgets", "No budgets in this workspace")]
             rows = [("Inspect a budget", "/usage budget BUDGET_ID")]
@@ -602,6 +602,18 @@ async def _budget_usage_rows(session, selector: str | None) -> Rows:
     if not balance["workloads"]:
         rows.append(("Recorded spending", "No attempts on this budget"))
     return rows
+
+
+def budget_id_completions(fragment: str) -> Rows:
+    from string import hexdigits
+
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.spending import BudgetLedger, format_usd
+
+    if len(fragment) > 32 or any(char not in hexdigits for char in fragment):
+        return []
+    ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
+    return [(budget, f"Workspace budget · {format_usd(cap)} cap") for budget, cap in ledger.budget_refs(fragment.lower())]
 
 
 async def _background_swarm_budget_rows(session, conversation_budget) -> Rows:
