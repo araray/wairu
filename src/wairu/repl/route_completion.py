@@ -163,7 +163,7 @@ def route_argument_completions(session, command, suffix):
     elif command == "provider" and context and context[0].casefold() == "edit":
         options = _provider_edit_options(session, context, providers, configured)
     elif ((command in {"provider", "login", "logout"} and not context)
-            or (command == "provider" and len(context) == 1 and context[0].casefold() in {"default", "list", "refresh"})
+            or (command == "provider" and len(context) == 1 and context[0].casefold() in {"check", "default", "list", "refresh"})
             or (command == "auth" and len(context) == 1 and context[0] in AUTH_PROVIDER_OPERATIONS)):
         reserved = {"add", "default", "edit", "list", "pick", "refresh"} if command == "provider" and not context else set()
         options = ((name, "Provider client loaded" if name in loaded else "Configured provider")

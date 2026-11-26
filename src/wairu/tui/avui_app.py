@@ -571,6 +571,12 @@ class WairuAvui:
             parts = command.split(maxsplit=1)
             args = parts[1] if len(parts) == 2 else ""
             self.inspection = asyncio.create_task(self._inspect_statistics(token, args))
+        elif token in {"provider", "providers"} and command.casefold().split(maxsplit=2)[1:2] == ["check"]:
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            _, _, *args = command.split(maxsplit=2)
+            self.inspection = asyncio.create_task(self._inspect_provider_check(args[0] if args else ""))
         elif token == "diff":
             if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
                 done(False, "Close the current inspection view first")
@@ -2451,6 +2457,17 @@ class WairuAvui:
             self._show_report(str(exc), TranscriptStatus.FAILED)
         else:
             self._show_report(text)
+
+    async def _inspect_provider_check(self, args: str) -> None:
+        from wairu.repl.provider_check import check_provider_command, format_provider_check
+
+        try:
+            report = await check_provider_command(self.session, shlex.split(args))
+        except (OSError, ValueError) as exc:
+            self._show_report(str(exc), TranscriptStatus.FAILED)
+        else:
+            status = TranscriptStatus.FAILED if report["status"] != "responded" else TranscriptStatus.COMPLETE
+            self._show_report(format_provider_check(report), status)
 
     async def _open_trace_browser(self, args: str) -> None:
         from wairu.sessions.trace_follow import start_trace_follow

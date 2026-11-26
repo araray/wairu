@@ -266,14 +266,46 @@ async def _fetch(name, settings, *, client=None, session_keys=None):
         return _text_models(details, namespaces, native_openrouter=adapter == "openrouter" and not custom_openrouter)
 
 
+def listing_failure(exc):
+    """Classify a catalog error without rendering the exception or response body."""
+    status = None
+    timed_out = connection = False
+    current = exc
+    for _ in range(6):
+        if not isinstance(current, BaseException):
+            break
+        code = getattr(current, "status_code", None) or getattr(getattr(current, "response", None), "status_code", None)
+        if type(code) is int and 400 <= code <= 599:
+            status = code
+            break
+        timed_out |= isinstance(current, TimeoutError) or type(current).__name__ in {"APITimeoutError", "ConnectTimeout", "ReadTimeout"}
+        connection |= isinstance(current, OSError) or type(current).__name__ in {"APIConnectionError", "ConnectError"}
+        current = current.__cause__ or current.__context__
+    if status == 401:
+        return "authentication_rejected", status
+    if status == 403:
+        return "access_denied", status
+    if status == 404:
+        return "listing_unavailable", status
+    if status == 429:
+        return "rate_limited", status
+    if status is not None:
+        return ("provider_error" if status >= 500 else "request_rejected"), status
+    if timed_out:
+        return "timed_out", None
+    if connection:
+        return "connection_failed", None
+    return "failed", None
+
+
 def _listing_problem(exc):
-    cause = exc.__cause__ or exc.__context__
-    status = getattr(exc, "status_code", None) or getattr(cause, "status_code", None)
-    status = status or getattr(getattr(cause, "response", None), "status_code", None)
+    _, status = listing_failure(exc)
     if status in (401, 403):
         return "Model listing was rejected. Check /auth."
     if status == 404:
         return "The configured endpoint has no model listing."
+    if status == 429:
+        return "The provider rate-limited model listing."
     return "Could not load models from the configured provider."
 
 

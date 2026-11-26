@@ -145,6 +145,84 @@ async def test_failed_route_activation_preserves_startup_state(tmp_path, monkeyp
             await session.cleanup()
 
 
+async def test_provider_check_uses_the_exported_key_and_keeps_the_chat_route(tmp_path, monkeypatch, capsys):
+    from typer.testing import CliRunner
+
+    from wairu import credentials
+    from wairu.cli.main import app
+
+    fake = Script()
+    authorization = []
+    model = "team/diagnostic-model"
+    key = "fixture-provider-check-key"
+    rejected = "fixture-rejected-key"
+    private_reply = "private rejection payload"
+
+    class MissingVault:
+        def persistent_collection(self):
+            raise credentials.CredentialError("Test vault unavailable")
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            if self.command != "GET":
+                return True
+            assert self.path == "/v1/models"
+            auth = self.headers.get("Authorization")
+            authorization.append(auth)
+            if auth != f"Bearer {key}":
+                self.send(401, "application/json", json.dumps({"error": {"message": private_reply}}))
+            else:
+                self.send(200, "application/json", json.dumps({
+                    "object": "list", "data": [{"object": "model", "id": model, "owned_by": "fixture"}],
+                }))
+            return False
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    monkeypatch.setattr(credentials, "SecretServiceKeyring", MissingVault)
+    with replacement.serve(fake) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="offline-startup", name="gateway",
+                                 adapter="openai", model=model)
+        original = config.read_bytes()
+        monkeypatch.setenv("WAIRU_PICKER_FIXTURE_KEY", key)
+        session = REPLSession(config_path=config, provider="offline-startup", enable_tui=False)
+        await session.initialize()
+        try:
+            assert session._llmcore is None
+            previous = current_route(session)
+            await session.process_input(f"/provider check gateway:{model}")
+            output = capsys.readouterr().out
+            assert "Model catalog answered" in output and f"{model} · listed" in output
+            assert "Credential source · environment" in output and key not in output
+            assert current_route(session) == previous and session._llmcore is None
+            assert not has_current_catalog(session, "gateway")
+
+            def run_status(*args):
+                return CliRunner().invoke(app, ["--config", str(config), "status", *args, "--json"])
+
+            offline = await asyncio.to_thread(run_status, "--provider", "gateway")
+            assert offline.exit_code == 0 and json.loads(offline.output)["backend"] == "untested"
+            assert authorization == [f"Bearer {key}"]
+            different = await asyncio.to_thread(run_status, "--check-provider", "gateway:team/other")
+            assert different.exit_code == 0 and json.loads(different.output)["model_listing"] == "not_listed"
+            monkeypatch.setenv("WAIRU_PICKER_FIXTURE_KEY", rejected)
+            result = await asyncio.to_thread(run_status, "--check-provider", f"gateway:{model}")
+            report = json.loads(result.output)
+            assert result.exit_code == 1 and report["http_status"] == 401
+            assert report["status"] == "authentication_rejected" and report["inference"] == "untested"
+            assert rejected not in result.output and private_reply not in result.output
+
+            for variable in ("WAIRU_PICKER_FIXTURE_KEY", "OPENAI_API_KEY", "GATEWAY_API_KEY"):
+                monkeypatch.delenv(variable, raising=False)
+            missing = await asyncio.to_thread(run_status, "--check-provider", "gateway")
+            assert missing.exit_code == 1 and json.loads(missing.output)["status"] == "missing_credentials"
+            assert authorization == [f"Bearer {key}", f"Bearer {key}", f"Bearer {rejected}"]
+            assert config.read_bytes() == original and fake.requests == []
+        finally:
+            await session.cleanup()
+
+
 async def test_cancelling_route_activation_releases_unpublished_resources(tmp_path, monkeypatch):
     from wairu.plugins.registry import PluginRegistry
 

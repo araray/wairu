@@ -1095,7 +1095,7 @@ class REPLCommandHandler:
     @command(
         "provider",
         aliases=("providers",),
-        options=("add", "default", "edit", "list", "refresh"),
+        options=("add", "check", "default", "edit", "list", "refresh"),
         help=(
             "Choose a provider, with key setup for missing credentials\n"
             "/provider             Open the provider picker\n"
@@ -1103,6 +1103,7 @@ class REPLCommandHandler:
             "/provider list        List configured providers\n"
             "/provider list INSTANCE [QUERY]    Filter local models by name or a capability such as has:vision\n"
             "/provider default [INSTANCE [MODEL|--clear]]    Show, save or clear a preferred model\n"
+            "/provider check [INSTANCE[:MODEL]]    Test the configured model catalog without running inference\n"
             "/provider refresh [INSTANCE]    Fetch one provider's model list or all ready lists\n"
             "/provider add                  Open guided endpoint setup\n"
             "/provider add NAME BASE_URL MODEL [--protocol openai-chat|openai-responses]\n"
@@ -1123,6 +1124,11 @@ class REPLCommandHandler:
                 from wairu.repl.startup_route import provider_default_command
 
                 console.print(Text(await provider_default_command(self.session, parts[1:])))
+            elif parts and parts[0].casefold() == "check":
+                from wairu.repl.provider_check import check_provider_command, format_provider_check
+
+                report = await check_provider_command(self.session, parts[1:])
+                console.print(Text(format_provider_check(report)))
             elif parts and parts[0].casefold() == "edit":
                 from wairu.config.provider_setup import edit_provider
 

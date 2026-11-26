@@ -408,11 +408,11 @@ def _provider_settings(session: Any, *, config=None) -> dict[str, dict[str, Any]
             if settings["type"] in PROVIDER_MAP}
 
 
-def provider_inventory(session: Any, *, instance: str | None = None) -> dict[str, dict[str, Any]]:
+def provider_inventory(session: Any, *, instance: str | None = None, config=None) -> dict[str, dict[str, Any]]:
     """Read provider definitions and keyring metadata without returning private configuration."""
     from llmcore.providers.manager import PROVIDER_MAP
 
-    entries = _provider_entries(_load_provider_config(session))
+    entries = _provider_entries(_load_provider_config(session) if config is None else config)
     known = {name: settings for name, settings in entries.items()
              if settings["type"] in PROVIDER_MAP and (instance is None or instance == name)}
     sources, _ = _credential_rows(known, SecretServiceKeyring(), getattr(session, "_session_provider_keys", None))

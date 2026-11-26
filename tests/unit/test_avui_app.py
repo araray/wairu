@@ -1303,10 +1303,16 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
         return {"is_available": True, "balance_infos": [{"currency": "USD", "total_balance": "14.00"}]}
 
     session._llmcore = SimpleNamespace(
-        config={"providers": {"fixture": {"type": "deepseek"}}},
+        config={"providers": {"fixture": {"type": "deepseek", "api_key": "probe-fixture"}}},
         get_available_providers=lambda: ["fixture"],
         get_provider=lambda name: SimpleNamespace(get_balance=get_balance),
     )
+
+    async def list_models(name, settings, *, session_keys):
+        assert name == "fixture"
+        return {"text": None}
+
+    monkeypatch.setattr("wairu.repl.provider_check._fetch", list_models)
     session._tool_dispatcher = SimpleNamespace(
         usage_tally=tally, session_id="owner", inspect_tool_catalog=lambda: ([{
             "name": "read_file_lines", "source": "files", "exposure": "persona blocked",
@@ -1360,6 +1366,9 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
         backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
         await wait_for(lambda: host._stream_report is None)
         await inspect("/usage account", "Available balance · USD · 14.00")
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
+        await wait_for(lambda: host._stream_report is None)
+        await inspect("/provider check", "Model · text · listed")
         backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
         await wait_for(lambda: host._stream_report is None)
         await inspect("/tools explain read_file_lines", "Catalog · persona blocked")

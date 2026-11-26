@@ -4580,6 +4580,13 @@ Start the local build with `/av/venvs/wairu/bin/wairu-next` for the AVUI
 pickers. If the startup route is unavailable, use `/model INSTANCE:MODEL`
 to select a route with an exported key, or `/provider` to set up a key.
 `/status providers INSTANCE` shows the local configuration and key source.
+Use `/provider check INSTANCE[:MODEL]` to test reachability and see whether
+the exact model appears in the endpoint's text catalog. Without an argument,
+it checks the current direct route. The check reports missing credentials,
+rejected authentication, rate limits, and endpoint failures when observed.
+It leaves the selected route and saved catalog untouched. A public listing
+can answer even when a key is unusable for chat. Use `/provider refresh`
+when you want to update the picker from the listing.
 When present, the CLI uses the tokenizer files in the virtual environment’s
 `share/tiktoken` directory. `TIKTOKEN_CACHE_DIR` can select another location.
 
@@ -5147,6 +5154,7 @@ wairu goal clear
 wairu status [--verbose/-V]
 wairu status --providers
 wairu status --provider openai --json
+wairu status --check-provider openrouter:team/chat-model --json
 ```
 
 The full report includes configuration, providers, storage and sessions.
@@ -5159,8 +5167,10 @@ launch configuration and returns structured metadata under `wairu.dev/providers`
 The inventory separates configured instances, registered llmcore adapters,
 credential sources and locally known model cards. A key from the environment
 or the system keyring reports its source. Wairu reads keyring metadata for this
-report. Backend reachability and authentication remain untested. Use
-`/provider refresh INSTANCE` to ask a supported provider for its model list.
+report. The default inventory leaves backend reachability and authentication
+untested. `--check-provider INSTANCE[:MODEL]` contacts only the configured
+model catalog and exits with status 1 when the check fails or is unavailable.
+No chat request is sent.
 
 ### config
 
