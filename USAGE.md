@@ -5848,6 +5848,30 @@ keeps its original approvals and plan. Use `workflow cancel RUN` to stop
 that run separately. If the worker reports a configuration block, restore
 the enrolled runtime policy and use `workflow run RUN` to resume it.
 
+#### Send a scheduled result to a webhook
+
+Put your webhook URL in an environment variable available to both the command
+that enrolls the schedule and its daemon or worker. Enrollment pins that
+destination. The private journal stores the variable name and a digest of the
+URL. Use HTTPS, or HTTP with a literal loopback IP for a local receiver.
+
+```sh
+wairu workflow schedule create team/check-files --every 3600 --webhook-env CHECKS_WEBHOOK
+wairu workflow schedule notifications "$schedule"
+wairu workflow schedule notify "$schedule" --revision "$revision" --webhook-env NEW_CHECKS_WEBHOOK
+wairu workflow schedule notify "$schedule" --revision "$revision" --clear
+```
+
+The worker POSTs one terminal outcome per enrolled occurrence. Its JSON contains
+the schema, run ID, schedule ID, UTC due time and outcome. Receivers can
+deduplicate retries using the `Idempotency-Key` header, which is the run ID.
+Network errors, HTTP 408 and 429, and 5xx responses retry with backoff.
+The history reports delivery, failure, and the next retry time. If the URL
+disappears or changes, delivery waits for the enrolled destination to return.
+Replacing or clearing the webhook revokes outstanding deliveries and applies
+to future occurrences. A request already in flight may reach the receiver.
+Run the same Wairu version for enrollment and scheduled delivery.
+
 #### Preview cron and RRULE schedules
 
 Both `workflow schedule` and `worktree handoff schedule` accept these

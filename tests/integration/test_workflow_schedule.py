@@ -10,7 +10,9 @@ import tempfile
 import threading
 import time
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -47,6 +49,99 @@ JournalWriter.record = cut_reply
 SessionJournal.append_in_transaction = cut_delivery
 main()
 """
+
+
+def test_workflow_webhook_survives_worker_restart_and_destination_change(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+    from wairu.sessions import workflow_notifications
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (root / "source.txt").write_text("Private report text.\n")
+    overlay = tmp_path / "grimoire"
+    (overlay / "rituals").mkdir(parents=True)
+    (overlay / "grimoire.yaml").write_text("name: team\nversion: 1.0.0\nritual_paths: [rituals/]\n")
+    (overlay / "rituals" / "check.ritual.yaml").write_text("""\
+id: team/check
+steps:
+  - id: check
+    wairu:
+      tool: files.read_file_lines
+      arguments: {path: source.txt}
+      exports: [text]
+""")
+    config = tmp_path / "wairu.toml"
+    config.write_text(f"[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
+    clock = [1800000000]
+    monkeypatch.setattr(workflow_notifications, "time", SimpleNamespace(time=lambda: clock[0]))
+    requests = []
+
+    class Receiver(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, self.headers.get("Idempotency-Key"), body))
+            self.send_response(503 if len(requests) == 1 else 204)
+            self.end_headers()
+
+    runner = CliRunner()
+
+    def cli(*args):
+        result = runner.invoke(app, ["--config", str(config), "workflow", "schedule", *args])
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert "private-fixture-hook" not in result.output
+        return json.loads(result.stdout) if result.stdout else None
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Receiver) as server:
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        try:
+            base = f"http://127.0.0.1:{server.server_port}"
+            url = f"{base}/private-fixture-hook"
+            monkeypatch.setenv("WAIRU_FIXTURE_HOOK", url)
+            first = cli("create", "team/check", "--at", "2020-01-01T00:00:00Z", "--webhook-env", "WAIRU_FIXTURE_HOOK")
+            schedule = first["id"]
+            assert cli("notifications", schedule) == [] and requests == []
+            run = cli("worker", "--once")
+            assert run["state"] == "completed"
+            pending, = cli("notifications", schedule)
+            assert pending["state"] == "retrying" and pending["http_status"] == 503 and pending["attempts"] == 1
+
+            clock[0] = pending["next_retry_utc"]
+            monkeypatch.setenv("WAIRU_FIXTURE_HOOK", f"{base}/changed")
+            assert cli("worker", "--once") is None
+            waiting, = cli("notifications", schedule)
+            assert waiting["state"] == "waiting_for_destination" and len(requests) == 1
+
+            clock[0] = waiting["next_retry_utc"]
+            monkeypatch.setenv("WAIRU_FIXTURE_HOOK", url)
+            assert cli("worker", "--once") is None
+            delivered, = cli("notifications", schedule)
+            assert delivered["state"] == "delivered" and delivered["attempts"] == 2
+            assert cli("worker", "--once") is None
+            assert requests == [("/private-fixture-hook", run["id"], {
+                "schema": "wairu.workflow.notification.v1", "run_id": run["id"], "schedule_id": schedule,
+                "outcome": "completed", "due_utc": first["next_due_utc"],
+            })] * 2
+
+            next_schedule = cli("create", "team/check", "--at", "2020-01-01T00:00:01Z",
+                                "--webhook-env", "WAIRU_FIXTURE_HOOK")
+            monkeypatch.delenv("WAIRU_FIXTURE_HOOK")
+            assert cli("worker", "--once")["state"] == "completed"
+            cleared = cli("notify", next_schedule["id"], "--revision", str(next_schedule["revision"]), "--clear")
+            assert "webhook" not in cleared
+            revoked, = cli("notifications", next_schedule["id"])
+            assert revoked["state"] == "revoked" and revoked["attempts"] == 0
+            assert len(requests) == 2
+        finally:
+            server.shutdown()
+            worker.join()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="exercises the daemon and cold process recovery")

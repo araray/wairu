@@ -76,6 +76,9 @@ WorkerTraceBodies = Annotated[
 WorkflowSocket = Annotated[
     Path | None, typer.Option("--socket", help="Use this companion host in the current workspace.")
 ]
+WebhookEnv = Annotated[
+    str | None, typer.Option("--webhook-env", metavar="VARIABLE", help="Enroll the webhook URL in this environment variable.")
+]
 
 
 class Decision(str, Enum):
@@ -458,16 +461,20 @@ def create_schedule(
     jobs: Jobs = 1,
     cron: Cron = None,
     rrule: RRule = None,
+    webhook_env: WebhookEnv = None,
 ) -> None:
     """Enroll a pinned ritual and timing rule without executing its steps."""
     rule = timing_rule(at, every, local_time, timezone, weekday, cron=cron, rrule=rrule)
 
     async def admit():
+        from wairu.sessions.workflow_notifications import enroll_webhook
+
+        webhook = enroll_webhook(webhook_env) if webhook_env is not None else None
         definition = await _prepare(
             ctx, ritual, inputs, model_route, budget, model_tokens, council_preset, jobs
         )
         _require_preview(definition, expect)
-        return await asyncio.to_thread(local_schedules().create, definition, rule, approval_ttl)
+        return await asyncio.to_thread(local_schedules().create, definition, rule, approval_ttl, webhook=webhook)
 
     _operate(admit)
 
@@ -518,6 +525,32 @@ def schedule_history(
 ) -> None:
     """Read durable schedule revisions, deliveries and omitted occurrences."""
     _operate(local_schedules().history, schedule, after, limit)
+
+
+@schedule_app.command("notify")
+def change_schedule_webhook(
+    schedule: str, revision: Revision, webhook_env: WebhookEnv = None,
+    clear: Annotated[bool, typer.Option(help="Revoke the webhook and its outstanding notifications.")] = False,
+) -> None:
+    """Set or revoke the webhook for future workflow occurrences."""
+    from wairu.sessions.workflow_notifications import enroll_webhook
+
+    if clear == (webhook_env is not None):
+        raise typer.BadParameter("Choose --webhook-env VARIABLE or --clear")
+
+    def change():
+        webhook = enroll_webhook(webhook_env) if webhook_env is not None else None
+        return local_schedules().set_webhook(schedule, revision, webhook)
+
+    _operate(change)
+
+
+@schedule_app.command("notifications")
+def schedule_notifications(
+    schedule: str, limit: Annotated[int, typer.Option(min=1, max=500)] = 50,
+) -> None:
+    """Inspect webhook delivery outcomes and retry times."""
+    _operate(local_schedules().notifications, schedule, limit)
 
 
 @schedule_app.command("pause")

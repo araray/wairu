@@ -7,6 +7,7 @@ import pytest
 from tests.unit.test_workflows import plan, step
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.schedule_rules import ScheduleRule, scheduled_time
+from wairu.sessions.workflow_notifications import enroll_webhook
 from wairu.sessions.workflow_plan import PATCH, READ
 from wairu.sessions.workflow_schedules import WorkflowSchedules
 from wairu.sessions.workflows import Workflows, WorkflowTools
@@ -24,7 +25,11 @@ def schedules(tmp_path):
 async def test_workflow_schedule_atomic_delivery_and_overlap(schedules, monkeypatch):
     host = await WorkflowTools.load(Path(schedules.workspace), {})
     definition = plan(host, [step("read", READ, {"path": "source.txt"})])
-    spec = schedules.create(definition, ScheduleRule(anchor_utc=10, interval_seconds=5), 300, now=9)
+    monkeypatch.setenv("WAIRU_TEST_HOOK", "http://127.0.0.1:1/unused")
+    spec = schedules.create(
+        definition, ScheduleRule(anchor_utc=10, interval_seconds=5), 300, now=9,
+        webhook=enroll_webhook("WAIRU_TEST_HOOK"),
+    )
 
     with monkeypatch.context() as cut:
 
@@ -37,6 +42,7 @@ async def test_workflow_schedule_atomic_delivery_and_overlap(schedules, monkeypa
             schedules.deliver(21)
     assert schedules.show(spec["id"])["last_run"] is None
     assert schedules.workflows.list(10) == []
+    assert schedules.notifications(spec["id"], 10) == []
 
     with ThreadPoolExecutor(2) as workers:
         list(workers.map(schedules.deliver, [21, 21]))
@@ -44,6 +50,8 @@ async def test_workflow_schedule_atomic_delivery_and_overlap(schedules, monkeypa
     assert current["last_due_utc"] == 20 and current["coalesced"] == 2
     ((run_id, cursor),) = schedules.due(21)
     assert current["last_run"] == run_id and cursor == 1
+    queued, = schedules.notifications(spec["id"], 10)
+    assert queued["run_id"] == run_id and queued["state"] == "pending"
     schedules.deliver(25)
     assert schedules.show(spec["id"])["overlap_skipped"] == 1
     finished = await schedules.workflows.run(run_id, host, worker_cursor=cursor)
@@ -72,6 +80,17 @@ async def test_workflow_schedule_atomic_delivery_and_overlap(schedules, monkeypa
     latest = schedules.workflows.show(replaced_run)
     assert latest["plan"] == replacement and latest["schedule"]["revision"] == 4
     assert schedules.workflows.show(run_id)["plan"] == definition
+
+
+@pytest.mark.parametrize("url", [
+    "http://webhook.example/path", "https://user:secret@webhook.example/path",
+    "https://webhook.example/path#secret", "file:///local/path",
+])
+def test_workflow_webhook_requires_a_safe_destination_without_echoing_it(monkeypatch, url):
+    monkeypatch.setenv("WAIRU_TEST_HOOK", url)
+    with pytest.raises(ValueError) as rejected:
+        enroll_webhook("WAIRU_TEST_HOOK")
+    assert url not in str(rejected.value)
 
 
 async def test_workflow_calendar_edit_fences_old_deliveries_and_preserves_finite_count(schedules):

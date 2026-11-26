@@ -13,11 +13,18 @@ from wairu.sessions.council_search import SEARCH_CATEGORY
 from wairu.sessions.journal import CoordinatorBusy, UninitializedJournal
 from wairu.sessions.schedule_recurrence import RecurrenceCatchupLimit
 from wairu.sessions.schedule_rules import MAX_APPROVAL_TTL, ScheduleRule, local_owner_uid
+from wairu.sessions.workflow_notifications import (
+    deliver_notifications,
+    enqueue_notification,
+    notification_history,
+    revoke_notifications,
+)
 from wairu.sessions.workflows import ACTIVE_STATES, WORKER_BLOCKED, YIELDED, Workflows
 from wairu.sessions.workflows import CATEGORY as WORKFLOW
 
 CATEGORY = "workflow-schedule"
 BATCH_SIZE = 20
+_WEBHOOK_PROTOCOL = 3
 _SCHEDULES = """SELECT s.id, s.tail, last.body FROM streams s
     JOIN events last ON last.stream=s.id AND last.seq=s.tail
     WHERE s.workspace=? AND s.category=?"""
@@ -41,7 +48,7 @@ class WorkflowSchedules:
     @staticmethod
     def _definition(payload: str) -> dict:
         definition = json.loads(payload)
-        if definition.get("version") not in (1, 2):
+        if definition.get("version") not in (1, 2, _WEBHOOK_PROTOCOL):
             raise ValueError("Unsupported workflow schedule protocol")
         definition.pop("plan", None)
         return definition
@@ -60,7 +67,8 @@ class WorkflowSchedules:
         )
 
     def create(
-        self, plan: dict, rule: ScheduleRule, approval_ttl: int, *, now: int | None = None
+        self, plan: dict, rule: ScheduleRule, approval_ttl: int, *, now: int | None = None,
+        webhook: dict | None = None,
     ) -> dict:
         if not 1 <= approval_ttl <= MAX_APPROVAL_TTL:
             raise ValueError(
@@ -70,7 +78,7 @@ class WorkflowSchedules:
         first = rule.anchor_utc if rule.anchor_utc is not None else now
         schedule = uuid.uuid4().hex
         definition = {
-            "version": rule.protocol_version,
+            "version": _WEBHOOK_PROTOCOL if webhook is not None else rule.protocol_version,
             "revision": 1,
             "state": "active",
             "owner_uid": local_owner_uid(),
@@ -84,6 +92,7 @@ class WorkflowSchedules:
             "last_run": None,
             "coalesced": 0,
             "overlap_skipped": 0,
+            **({"webhook": webhook} if webhook is not None else {}),
         }
         with self.journal.transaction(write=True) as db:
             self._write(db, schedule, 0, "opened", definition, plan=plan)
@@ -122,17 +131,41 @@ class WorkflowSchedules:
     def history(self, schedule: str, after: int, limit: int) -> list[dict]:
         return self.journal.events(self.workspace, CATEGORY, schedule, after=after, limit=limit)
 
+    def notifications(self, schedule: str, limit: int) -> list[dict]:
+        self.show(schedule)
+        return notification_history(self.journal, self.workspace, schedule, limit)
+
+    def set_webhook(self, schedule: str, revision: int, webhook: dict | None) -> dict:
+        with self.journal.transaction(write=True) as db:
+            definition, tail = self._read(db, schedule)
+            self._require_change(definition, revision)
+            if webhook == definition.get("webhook"):
+                return self._present(schedule, tail, definition)
+            revoke_notifications(db, self.workspace, schedule)
+            if webhook is None:
+                definition.pop("webhook")
+            else:
+                definition["webhook"] = webhook
+                definition["version"] = _WEBHOOK_PROTOCOL
+            definition["revision"] += 1
+            self._write(db, schedule, tail, "notification_changed", definition)
+        return self._present(schedule, tail + 1, definition)
+
+    @staticmethod
+    def _require_change(definition, revision):
+        if definition["owner_uid"] != local_owner_uid():
+            raise ValueError("This workflow schedule belongs to a different local operator")
+        if definition["revision"] != revision:
+            raise ValueError("Workflow schedule revision changed. Inspect it before editing.")
+        if definition["state"] == "deleted":
+            raise ValueError("This workflow schedule was deleted")
+
     def change(self, schedule, revision, action, *, rule=None, plan=None, now=None) -> dict:
         now = int(time.time()) if now is None else now
         with self.journal.transaction(write=True) as db:
             definition, tail = self._read(db, schedule)
-            if definition["owner_uid"] != local_owner_uid():
-                raise ValueError("This workflow schedule belongs to a different local operator")
-            if definition["revision"] != revision:
-                raise ValueError("Workflow schedule revision changed. Inspect it before editing.")
+            self._require_change(definition, revision)
             state = definition["state"]
-            if state == "deleted":
-                raise ValueError("This workflow schedule was deleted")
             if action == "edit" and rule is not None:
                 definition.update(rule=rule.record(), version=max(definition["version"], rule.protocol_version))
                 if plan is not None:
@@ -148,6 +181,8 @@ class WorkflowSchedules:
                 definition["state"] = "active"
             elif action == "delete":
                 definition["state"] = "deleted"
+                if definition.pop("webhook", None) is not None:
+                    revoke_notifications(db, self.workspace, schedule)
             else:
                 raise ValueError("This transition is unavailable for the workflow schedule")
             last = self._last_run(db, definition["last_run"])
@@ -256,6 +291,8 @@ class WorkflowSchedules:
             },
         )
         definition["last_run"] = run
+        if webhook := definition.get("webhook"):
+            enqueue_notification(db, self.workspace, schedule, run, due, definition["owner_uid"], webhook)
         return "delivered"
 
     def due(self, now: int) -> list[tuple[str, int]]:
@@ -315,3 +352,5 @@ class WorkflowSchedules:
                 yield result
             except CoordinatorBusy:
                 continue
+        if may_start is None or may_start():
+            await deliver_notifications(self.journal, self.workspace, may_start=may_start)
