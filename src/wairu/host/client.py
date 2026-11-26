@@ -281,6 +281,23 @@ class HostClient:
             raise HostConnectionError("Invalid tool-inventory view")
         return view
 
+    async def read_turn_attempts(self, turn_id: str, *, anchor_turn_id=None, limit=12, before=None) -> dict[str, Any]:
+        """Read one page of recorded request boundaries and provider observations."""
+        from wairu.sessions.recorded_provider import valid_turn_attempts
+
+        if "turn.attempts" not in self.hello["capabilities"]:
+            raise HostConnectionError("Request history is unavailable on this host")
+        turn = UUID(turn_id).hex
+        scope = {"turn_id": turn, "limit": limit}
+        if anchor_turn_id is not None:
+            scope["anchor_turn_id"] = UUID(anchor_turn_id).hex
+        if before is not None:
+            scope["before"] = before
+        report = await self._read_view("turn.attempts", "turn.attempts.page", **scope)
+        if not valid_turn_attempts(report, turn, before=before, limit=limit):
+            raise HostConnectionError("Invalid request history snapshot")
+        return report
+
     def conversation_pages(
         self, anchor_turn_id: str, *, after_position: int = 0, limit: int = 50, follow: bool = False,
         include_tool_text: bool = False,

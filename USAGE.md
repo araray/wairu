@@ -4700,6 +4700,13 @@ workspace. This shows requests refused before sending and requests still
 unconfirmed, alongside any saved route and HTTP observations. Each page
 starts with the newest request. Use `--before RECEIPT` with the displayed
 older-requests cursor to continue and `--limit N` to set the page size.
+To inspect the same history from a companion terminal, add `--socket PATH`
+to `wairu turn attempts`, or run `/status attempts` in `wairu turn attach`.
+The attached view starts at the turn ID supplied to `attach`. With
+`--conversation`, add `--turn TURN_ID` to inspect a different turn from that
+conversation. Use `]` for older requests, `[` to return to a newer page, `r`
+to refresh the current page and Escape to return to the transcript. These
+reads work with a read-only host.
 
 `/usage last` shows the active recorded turn's settled model steps, provider-tool
 calls and spending holds, including receipts from before a restart. While idle

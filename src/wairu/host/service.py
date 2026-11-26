@@ -94,7 +94,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "conversation.transcript", "conversation.usage", "conversation.usage.page",
          "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
-         "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page",
+         "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.attempts", "turn.attempts.page",
          "question.pending", "question.read",
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
@@ -232,6 +232,28 @@ class HostService:
                 require_fields(params, ("snapshot_id", "offset"))
                 snapshot = _stream_id(params["snapshot_id"], "snapshot_id")
                 return self._view_page("turn tools", snapshot, _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
+            case "turn.attempts":
+                from wairu.sessions.recorded_provider import read_turn_attempts
+
+                require_fields(params, ("turn_id",), ("anchor_turn_id", "before", "limit"))
+                turn = _stream_id(params["turn_id"], "turn_id")
+                limit = _number(params.get("limit", 12), "limit", 1, 50)
+                before = _number(params["before"], "before", 1) if "before" in params else None
+                parent = None
+                if "anchor_turn_id" in params:
+                    anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
+                    parent = self._parent(anchor)
+                    if turn != anchor and self._parent(turn) != parent:
+                        raise HostError("not_found", "Unknown recorded turn in this conversation")
+                else:
+                    self._scope("coding", turn)
+                return self._open_view("turn attempts", read_turn_attempts(
+                    self.journal, self.workspace, turn, parent=parent, limit=limit, before=before,
+                ))
+            case "turn.attempts.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                return self._view_page("turn attempts", _stream_id(params["snapshot_id"], "snapshot_id"),
+                                       _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
             case "session.read" | "swarm.read":
                 category, field = ("coding", "turn_id") if method == "session.read" else ("swarm", "batch_id")
                 require_fields(params, (field,), ("after_seq", "limit"))

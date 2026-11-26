@@ -24,6 +24,7 @@ from wairu.sessions.trace_provider import provider_fields
 logger = logging.getLogger(__name__)
 _active: ContextVar[ProviderObservation | None] = ContextVar("recorded_provider_observation", default=None)
 _LIMIT = 8
+TURN_ATTEMPTS_SCHEMA = "wairu.turn.attempts.v1"
 _LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+#-]{0,199}")
 _OUTCOMES = {
     "returned": "returned", "failed": "failed", "cancelled": "cancelled", "closed": "stream closed",
@@ -323,6 +324,31 @@ def conversation_provider_attempts(journal, workspace, parent, *, instance=None,
     return attempts
 
 
+def parse_turn_attempt_options(terms, *, default_turn=None):
+    usage = "Use /status attempts [--turn TURN_ID] [--before RECEIPT] [--limit N]."
+    fields = {"--turn": "turn_id", "--limit": "limit", "--before": "before"}
+    options = {}
+    if len(terms) % 2:
+        raise ValueError(usage)
+    for flag, value in zip(terms[::2], terms[1::2], strict=True):
+        key = fields.get(flag)
+        if key is None or key in options:
+            raise ValueError(usage)
+        if key == "turn_id":
+            try:
+                options[key] = UUID(value).hex
+            except ValueError:
+                raise ValueError("Enter a recorded turn ID after --turn") from None
+        elif len(value) <= (2 if key == "limit" else 19) and value.isascii() and value.isdecimal():
+            options[key] = int(value)
+        else:
+            raise ValueError(usage)
+    options.setdefault("turn_id", default_turn)
+    if options["turn_id"] is None or not 1 <= options.get("limit", 12) <= 50 or options.get("before", 1) < 1:
+        raise ValueError(usage)
+    return options
+
+
 def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, before=None):
     """Read request boundaries and optional transport evidence from the same journal snapshot."""
     from wairu.sessions.coding_receipts import CodingReceipts
@@ -355,11 +381,40 @@ def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, be
                 if outcome := provider_outcomes_in(db, turn.id, attempt_sequence=row["request_sequence"], step=row["step"]):
                     row["provider_outcome"] = outcome
             return {
-                "schema": "wairu.turn.attempts.v1", "turn_id": turn.id, "through_seq": turn.tail,
+                "schema": TURN_ATTEMPTS_SCHEMA, "turn_id": turn.id, "through_seq": turn.tail,
                 "requests": page, "next_before": page[-1]["request_sequence"] if more else None,
             }
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("Unknown recorded turn in this workspace") from None
+
+
+def valid_turn_attempts(report, turn_id, *, before, limit):
+    from wairu.sessions.turn_usage import MODEL_REQUEST_STATES
+
+    tail, rows, next_before = report.get("through_seq"), report.get("requests"), report.get("next_before")
+    if (report.keys() != {"schema", "turn_id", "through_seq", "requests", "next_before"}
+            or report["schema"] != TURN_ATTEMPTS_SCHEMA or report["turn_id"] != turn_id
+            or type(tail) is not int or tail < 1 or not isinstance(rows, list) or len(rows) > limit
+            or (before is not None and before > tail)):
+        return False
+    previous = tail + 1 if before is None else before
+    for row in rows:
+        required = {"request_sequence", "step", "state", "started_at"}
+        if (not isinstance(row, dict) or not required <= row.keys() <= required | {
+                "boundary", "boundary_sequence", "provider_outcome"}):
+            return False
+        sequence, step, state = row["request_sequence"], row["step"], row["state"]
+        if (type(sequence) is not int or not 1 < sequence < previous or type(step) is not int or step < 0
+                or not isinstance(state, str) or state not in MODEL_REQUEST_STATES
+                or not isinstance(row["started_at"], str)):
+            return False
+        boundary = row.get("boundary_sequence")
+        if "boundary_sequence" in row and (type(boundary) is not int or not sequence < boundary <= tail):
+            return False
+        if "provider_outcome" in row and not valid_provider_outcome(row["provider_outcome"], attempt_sequence=sequence, step=step):
+            return False
+        previous = sequence
+    return next_before is None or (type(next_before) is int and len(rows) == limit and next_before == previous)
 
 
 def turn_attempt_rows(report):

@@ -164,12 +164,23 @@ def turn_attempts(
     limit: int = typer.Option(12, "--limit", min=1, max=50),
     before: int | None = typer.Option(None, "--before", min=1, help="Read requests older than this receipt."),
     json_output: bool = typer.Option(False, "--json"),
+    socket_path: ArtifactSocket = None,
 ) -> None:
     """Inspect all kinds of recorded model requests and their provider observations."""
     from wairu.sessions.recorded_provider import read_turn_attempts, turn_attempt_rows
 
     try:
-        result = read_turn_attempts(default_journal(), str(Path.cwd().resolve()), turn_id, limit=limit, before=before)
+        workspace = Path.cwd().resolve()
+        if socket_path is None:
+            result = read_turn_attempts(default_journal(), str(workspace), turn_id, limit=limit, before=before)
+        else:
+            from wairu.host.client import attach_host
+
+            async def read_attached():
+                async with attach_host(socket_path, workspace=workspace) as client:
+                    return await client.read_turn_attempts(turn_id, limit=limit, before=before)
+
+            result = asyncio.run(read_attached())
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(result, ensure_ascii=False) if json_output else

@@ -29,6 +29,7 @@ _REQUEST_BOUNDARIES = {
     "attempt.context_rejected": "context rejected",
     "context.retry.stopped": "not sent",
 }
+MODEL_REQUEST_STATES = frozenset({"unconfirmed", "in progress", "waiting to send", *_REQUEST_BOUNDARIES.values()})
 
 
 def capture_model_usage(reply):

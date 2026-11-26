@@ -133,18 +133,22 @@ def test_socket_refuses_to_replace_an_unrelated_path(tmp_path):
         assert endpoint.read_text() == "existing file"
 
 
-async def test_read_only_socket_usage_matches_the_local_journal(tmp_path, monkeypatch):
+async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_path, monkeypatch):
     from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.recorded_provider import _record
 
     workspace, home, observer_home = (tmp_path / name for name in ("project", "owner-home", "observer-home"))
     for folder in (workspace, home, observer_home):
         folder.mkdir()
     journal = SessionJournal(home / ".local/share/wairu/journal")
 
-    async def close_turn(parent, input_tokens, *, directory=workspace):
+    async def close_turn(parent, input_tokens, *, directory=workspace, retry=False):
         turn = CodingReceipts(journal, str(directory), parent=parent)
         await turn.open_interactive(llmcore_session_id=parent, display_prompt="Private fixture prompt")
         await turn.add("attempt.started", "0", step=0)
+        if retry:
+            await turn.add("attempt.not_sent", "0", step=0, required_input_tokens=100, available_input_tokens=80)
+            await turn.add("attempt.started", "0/1", step=0)
         await turn.add("attempt.settled", "0", step=0, text="Private fixture answer", calls=[], model_usage={
             "version": 1, "source": "provider-reported", "fields": {
                 "provider": "openrouter", "configured_instance": "research", "model": "team/chat-model",
@@ -153,15 +157,22 @@ async def test_read_only_socket_usage_matches_the_local_journal(tmp_path, monkey
             },
         })
         await turn.add("turn.closed", "", response="Private fixture answer")
+        if retry:
+            _record(journal, str(directory), turn.id, 4, {
+                "step": 0, "attempt_sequence": 4, "observed_routes": 2, "routes": [
+                    {"instance": "primary", "model": "team/chat-model", "outcome": "failed", "status_code": 429},
+                    {"instance": "research", "model": "team/chat-model", "outcome": "returned", "status_code": 200},
+                ],
+            })
         return turn.id
 
-    anchor = await close_turn("owner", 12)
-    await close_turn("neighbor", 10000)
+    anchor = await close_turn("owner", 12, retry=True)
+    neighbor = await close_turn("neighbor", 10000)
     outside = await close_turn("owner", 10000, directory=tmp_path)
 
-    def usage_cli(*args, user_home):
+    def read_cli(*args, user_home):
         return json.loads(subprocess.check_output(
-            [sys.executable, "-c", "from wairu.cli.main import main; main()", "session", "usage", *args],
+            [sys.executable, "-c", "from wairu.cli.main import main; main()", *args],
             cwd=workspace, env={**os.environ, "HOME": str(user_home)}, timeout=25,
         ))
 
@@ -183,14 +194,30 @@ async def test_read_only_socket_usage_matches_the_local_journal(tmp_path, monkey
                 assert current["routes"][0]["model"] == "team/chat-model"
                 assert "Private fixture" not in json.dumps(current)
                 local, remote = await asyncio.gather(
-                    asyncio.to_thread(usage_cli, "owner", user_home=home),
-                    asyncio.to_thread(usage_cli, anchor, "--socket", str(endpoint), user_home=observer_home),
+                    asyncio.to_thread(read_cli, "session", "usage", "owner", user_home=home),
+                    asyncio.to_thread(read_cli, "session", "usage", anchor, "--socket", str(endpoint), user_home=observer_home),
                 )
                 assert current == local == remote
+                for turn, scope in ((outside, {}), (neighbor, {"anchor_turn_id": anchor})):
+                    with pytest.raises(HostError) as issue:
+                        await client.read_turn_attempts(turn, **scope)
+                    assert issue.value.error["code"] == "not_found"
+                latest = await client.read_turn_attempts(anchor, anchor_turn_id=anchor, limit=1)
+                [returned] = latest["requests"]
+                assert returned["state"] == "settled" and latest["next_before"] == 4
+                assert [r["status_code"] for r in returned["provider_outcome"]["routes"]] == [429, 200]
+                older = await client.read_turn_attempts(anchor, limit=1, before=latest["next_before"])
+                [unsent] = older["requests"]
+                assert unsent["state"] == "not sent" and older["next_before"] is None
+                assert "provider_outcome" not in unsent and "Private fixture" not in json.dumps(latest)
+                cli = await asyncio.to_thread(read_cli, "turn", "attempts", anchor, "--json", "--limit", "1",
+                                              "--socket", str(endpoint), user_home=observer_home)
+                assert cli == latest
 
             if find_spec("avui") is not None:
                 from avui.backend import HeadlessBackend, HeadlessConfig
                 from avui.core import Size
+                from avui.runtime import EventEmitter, VirtualClock
 
                 from wairu.tui.turn_observer import TurnObserver
 
@@ -198,18 +225,35 @@ async def test_read_only_socket_usage_matches_the_local_journal(tmp_path, monkey
                 backend = HeadlessBackend(HeadlessConfig(Size(105, 24)))
                 observer = TurnObserver(endpoint, str(workspace), anchor, conversation=True, backend=backend)
                 run = asyncio.create_task(observer.run())
-                try:
+                emitter = EventEmitter(lambda: 1, VirtualClock(), "attached-attempts-test")
+
+                async def until(check):
                     async with asyncio.timeout(8):
-                        while observer.client is None or observer.composer.tree is None:
+                        while not check():
                             await asyncio.sleep(0.01)
-                        observer.composer.set_text("/usage")
-                        assert observer.composer.submit()
-                        while "Journaled conversation usage" not in backend.plain_text():
-                            await asyncio.sleep(0.01)
+
+                def keypress(key):
+                    backend.push_event(emitter.emit("input.key.pressed", {"key": key, "repeat": False}))
+
+                try:
+                    await until(lambda: observer.client is not None and observer.composer.tree is not None)
+                    observer.composer.set_text("/usage")
+                    assert observer.composer.submit()
+                    await until(lambda: "Journaled conversation usage" in backend.plain_text())
                     text = backend.plain_text()
                     assert "2/2 turns verified" in text and "Input tokens · 20" in text
                     assert "Cache read tokens · 4" in text
                     assert "Provider-reported fees · $0.000000 USD" in text
+                    observer.composer.set_text("/status attempts --limit 1")
+                    assert observer.composer.submit()
+                    await until(lambda: "HTTP 429" in backend.plain_text())
+                    assert "HTTP 200" in backend.plain_text()
+                    keypress("]")
+                    await until(lambda: "not sent · receipt #3" in backend.plain_text())
+                    keypress("[")
+                    await until(lambda: "HTTP 429" in backend.plain_text())
+                    keypress("Esc")
+                    await until(lambda: observer.attempt_view is None and observer.composer.tree.focused_widget is observer.composer)
                 finally:
                     observer.app.stop(reason="test complete")
                     await run

@@ -287,6 +287,7 @@ async def _provider_attempt_history(session, args: str) -> Rows:
     from wairu.sessions.recorded_provider import (
         conversation_provider_attempts,
         format_route_outcome,
+        parse_turn_attempt_options,
         read_turn_attempts,
         turn_attempt_rows,
     )
@@ -294,6 +295,19 @@ async def _provider_attempt_history(session, args: str) -> Rows:
     usage = ("Use /status attempts [INSTANCE] [--limit N] or "
              "/status attempts --turn TURN_ID [--before RECEIPT] [--limit N] with N between 1 and 50.")
     terms = args.split()[1:]
+    parent = _text(session.get_session_info().get("session_id"))
+    if terms[:1] == ["--turn"]:
+        options = parse_turn_attempt_options(terms)
+        if parent is None:
+            raise ValueError("No recorded conversation is selected")
+        try:
+            report = await asyncio.to_thread(
+                read_turn_attempts, default_journal(), str(Path.cwd().resolve()), parent=parent, **options,
+            )
+        except (OSError, sqlite3.Error) as exc:
+            logger.debug("Recorded turn attempts unavailable (%s)", type(exc).__name__)
+            raise ValueError("Could not read recorded requests for this turn") from None
+        return turn_attempt_rows(report)
     limit = 12
     if terms[-2:-1] == ["--limit"]:
         value = terms[-1]
@@ -302,31 +316,6 @@ async def _provider_attempt_history(session, args: str) -> Rows:
         limit, terms = int(value), terms[:-2]
     if not 1 <= limit <= 50:
         raise ValueError(usage)
-    parent = _text(session.get_session_info().get("session_id"))
-    if terms[:1] == ["--turn"]:
-        before = None
-        if len(terms) == 4 and terms[2] == "--before":
-            value = terms[3]
-            if len(value) > 19 or not value.isascii() or not value.isdecimal() or int(value) < 1:
-                raise ValueError(usage)
-            before = int(value)
-        elif len(terms) != 2:
-            raise ValueError(usage)
-        if parent is None:
-            raise ValueError("No recorded conversation is selected")
-        try:
-            turn_id = UUID(terms[1]).hex
-        except ValueError:
-            raise ValueError("Enter a recorded turn ID after --turn") from None
-        try:
-            report = await asyncio.to_thread(
-                read_turn_attempts, default_journal(), str(Path.cwd().resolve()), turn_id,
-                parent=parent, limit=limit, before=before,
-            )
-        except (OSError, sqlite3.Error) as exc:
-            logger.debug("Recorded turn attempts unavailable (%s)", type(exc).__name__)
-            raise ValueError("Could not read recorded requests for this turn") from None
-        return turn_attempt_rows(report)
     instance = provider_instance_name(terms[0]) if terms else None
     if len(terms) > 1 or (terms and instance is None):
         raise ValueError(usage)
