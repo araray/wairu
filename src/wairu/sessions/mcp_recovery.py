@@ -2,10 +2,17 @@
 
 import asyncio
 import json
+from hashlib import sha256
 from pathlib import Path
 
 from wairu.sessions.journal import JournalConflict, contract_digest
-from wairu.sessions.mcp_output import MCP_INLINE_BYTES
+from wairu.sessions.mcp_output import (
+    MCP_ARTIFACT_BYTES,
+    MCP_INLINE_BYTES,
+    MCP_OUTPUT_VERSION,
+    retain_mcp_output,
+    valid_mcp_output,
+)
 
 MCP_OWNER_RESULT = "mcp_operator_observation"
 _SOURCE = "operator_observation"
@@ -29,13 +36,16 @@ def _validate_observation(observation):
     raise ValueError('Use {"success":true,"result":VALUE} or {"success":false,"error":"MESSAGE"}.')
 
 
-def _check_size(observation):
+def _check_size(observation, *, inline=False):
     try:
         encoded = json.dumps(observation, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     except (TypeError, ValueError, RecursionError):
         raise ValueError("Use valid, finite UTF-8 JSON for the observed MCP result.") from None
-    if len(encoded) > MCP_INLINE_BYTES:
+    if len(encoded) > MCP_INLINE_BYTES and (inline or observation["success"] is False):
         raise ValueError("The observed MCP result must be at most 8 KiB of JSON.")
+    if len(encoded) > MCP_ARTIFACT_BYTES:
+        raise ValueError("The observed MCP result must be at most 16 MiB of JSON.")
+    return len(encoded)
 
 
 def read_mcp_observation(path):
@@ -43,9 +53,9 @@ def read_mcp_observation(path):
     if not path.is_file():
         raise ValueError("Choose a JSON file containing the observed MCP result.")
     with path.open("rb") as source:
-        data = source.read(MCP_INLINE_BYTES + 1)
-    if len(data) > MCP_INLINE_BYTES:
-        raise ValueError("The observed MCP result must be at most 8 KiB of JSON.")
+        data = source.read(MCP_ARTIFACT_BYTES + 1)
+    if len(data) > MCP_ARTIFACT_BYTES:
+        raise ValueError("The observed MCP result must be at most 16 MiB of JSON.")
     try:
         observation = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields)
     except (ValueError, RecursionError):
@@ -55,6 +65,19 @@ def read_mcp_observation(path):
     return observation
 
 
+def format_mcp_observation(observation) -> str:
+    """Render a bounded, terminal-safe preview while retaining the full reviewed object."""
+    payload = json.dumps(observation, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+    def display(data):
+        return data.decode("utf-8", errors="replace").encode("ascii", errors="backslashreplace").decode("ascii")
+
+    if len(payload) <= MCP_INLINE_BYTES:
+        return display(payload)
+    return (f"{len(payload):,} bytes of JSON · full result retained on record\n\n"
+            f"Opening excerpt\n{display(payload[:512])}\n\nClosing excerpt\n{display(payload[-512:])}")
+
+
 def _result(call, observation):
     success = observation["success"]
     return {
@@ -62,6 +85,27 @@ def _result(call, observation):
         "result": {"source": _SOURCE, "result": observation["result"]} if success else None,
         **({} if success else {"error": _ERROR_PREFIX + observation["error"]}),
     }
+
+
+def _retain_observation(turn, call, key, result):
+    if turn.opened.get("mcp_output") != MCP_OUTPUT_VERSION:
+        raise ValueError("This turn supports inline MCP observations up to 8 KiB.")
+    contract = turn.effects[key]["proof"]["mcp_contract"]
+    retained = retain_mcp_output(turn, call["name"], contract, result)
+    if "mcp_output" not in retained:
+        if retained["result"].get("gap") == "size_limit":
+            raise ValueError("The normalized MCP observation exceeds the 16 MiB output limit.")
+        raise ValueError("Could not retain the MCP observation. Check local tool output storage and quota.")
+    retained["result"]["source"] = _SOURCE
+    return retained
+
+
+def _same_observation(saved, result):
+    if (artifact := saved.get("mcp_output")) and result["success"]:
+        data = json.dumps(result["result"], ensure_ascii=False, sort_keys=True,
+                          separators=(",", ":"), allow_nan=False).encode("utf-8")
+        return artifact["retained_bytes"] == len(data) and artifact["sha256"] == sha256(data).hexdigest()
+    return contract_digest(saved) == contract_digest(result)
 
 
 def resolvable_mcp_effect(turn, step, key):
@@ -86,6 +130,14 @@ def validate_mcp_owner_result(turn, body, sequence):
             or not call or not resolvable_mcp_effect(turn, step, key)):
         raise ValueError("The operator observation does not match a pending recorded MCP effect.")
     payload = result.get("result")
+    if "mcp_output" in result:
+        if (set(result) != {"tool_name", "call_id", "success", "recovery", "result", "mcp_output"}
+                or result.get("tool_name") != call["name"] or result.get("success") is not True
+                or result.get("recovery") != MCP_OWNER_RESULT or turn.opened.get("mcp_output") != MCP_OUTPUT_VERSION
+                or not valid_mcp_output(result["mcp_output"], payload) or payload.get("source") != _SOURCE
+                or turn.effects[key]["proof"] != {"mcp_contract": result["mcp_output"]["source_contract"]}):
+            raise ValueError("The retained MCP observation has invalid provenance.")
+        return
     error = result.get("error")
     observation = {"success": result.get("success")}
     if isinstance(payload, dict) and "result" in payload:
@@ -93,7 +145,7 @@ def validate_mcp_owner_result(turn, body, sequence):
     if isinstance(error, str) and error.startswith(_ERROR_PREFIX):
         observation["error"] = error.removeprefix(_ERROR_PREFIX)
     _validate_observation(observation)
-    _check_size(observation)
+    _check_size(observation, inline=True)
     if result != _result(call, observation):
         raise ValueError("The owner-recovered MCP result has invalid provenance.")
 
@@ -108,7 +160,7 @@ def record_mcp_observation(turn, effect, at, observation):
     from wairu.sessions.turn_cancellation import require_no_cancel
 
     _validate_observation(observation)
-    _check_size(observation)
+    size = _check_size(observation)
     with turn.claim():
         turn.load()
         parent = turn.opened.get("parent_session", "")
@@ -125,11 +177,18 @@ def record_mcp_observation(turn, effect, at, observation):
         existing = turn.results.get(key)
         if existing is not None:
             if (existing.get("mcp_owner_result") != metadata
-                    or contract_digest(existing["result"]) != contract_digest(result)):
+                    or not _same_observation(existing["result"], result)):
                 raise ValueError("This tool effect already has a recorded result.")
+            result = existing["result"]
         else:
             if turn.tail != at:
                 raise JournalConflict("Turn changed. Inspect its current recovery cursor.")
+            if not resolvable_mcp_effect(turn, step, key):
+                raise ValueError("Choose a pending recorded MCP effect.")
+            if size > MCP_INLINE_BYTES:
+                with turn.journal.transaction() as db:
+                    require_no_cancel(db, turn.workspace, turn.id, "effect.started")
+                result = _retain_observation(turn, call, key, result)
             fields = {"result": result, "executed": True, "pending": None, "mcp_owner_result": metadata}
             validate_mcp_owner_result(turn, {**fields, "step": step}, at + 1)
 
@@ -138,4 +197,5 @@ def record_mcp_observation(turn, effect, at, observation):
 
             asyncio.run(turn.add_call("tool.result", step, call["id"], before_insert=before_insert, **fields))
         return {"turn_id": turn.id, "tool": call["name"], "effect_sequence": effect,
-                "result_sequence": turn.result_sequences[key], "success": result["success"]}
+                "result_sequence": turn.result_sequences[key], "success": result["success"],
+                **({"artifact_id": result["mcp_output"]["artifact_id"]} if "mcp_output" in result else {})}

@@ -76,8 +76,9 @@ class ScriptedLLMCore:
 
 
 class TestMCPEndToEnd:
-    @pytest.mark.parametrize("mode", ["disconnect", "stall"])
-    def test_headless_turn_keeps_a_lost_mcp_result_unconfirmed(self, tmp_path, mode):
+    @pytest.mark.parametrize(("mode", "large"), [("disconnect", False), ("stall", False), ("disconnect", True)],
+                             ids=["inline-success", "inline-failure", "retained-success"])
+    def test_headless_turn_keeps_a_lost_mcp_result_unconfirmed(self, tmp_path, mode, large):
         from benchmarks import replacement
         from tests.integration.test_repl_route_picker import Script
         from wairu.sessions.coding_receipts import CodingReceipts
@@ -93,7 +94,8 @@ class TestMCPEndToEnd:
         tool = f"fixture__{mode}"
         sibling = "fixture__record_message"
         success = mode == "disconnect"
-        observation = {"success": True, "result": {"recorded": True}} if success else {"success": False, "error": "Rejected."}
+        observed_result = {"recorded": "x" * 10_000 + " remote proof"} if large else {"recorded": True}
+        observation = {"success": True, "result": observed_result} if success else {"success": False, "error": "Rejected."}
 
         class InterruptedGroup(Script):
             resolved = False
@@ -101,8 +103,20 @@ class TestMCPEndToEnd:
             def answer(self, body):
                 if self.resolved:
                     result = replacement.native_feedback(body["messages"], "remote-action")[-1][1]
-                    if success:
-                        assert json.loads(result) == {"source": "operator_observation", "result": {"recorded": True}}
+                    if large:
+                        summary = json.loads(result)
+                        assert summary["source"] == "operator_observation" and summary["retained_bytes"] > 8192
+                        if len(self.requests) == 2:
+                            assert "read_mcp_output" in {row["function"]["name"] for row in body["tools"]}
+                            return "read-proof", "read_mcp_output", {"artifact_id": summary["artifact_id"],
+                                                                     "offset": summary["retained_bytes"] - 32}
+                        page = json.loads(replacement.native_feedback(body["messages"], "read-proof")[-1][1])
+                        assert page["end"] == summary["retained_bytes"] and page["next_offset"] is None
+                        expected = json.dumps({"source": "operator_observation", "result": observed_result},
+                                              sort_keys=True, separators=(",", ":"))
+                        assert page["data"] == expected[-32:]
+                    elif success:
+                        assert json.loads(result) == {"source": "operator_observation", "result": observed_result}
                     else:
                         assert result == "Error: Operator-observed MCP failure: Rejected."
                     assert json.loads(replacement.native_feedback(body["messages"], "sibling")[-1][1]) == {
@@ -122,8 +136,9 @@ class TestMCPEndToEnd:
                               f'args={json.dumps([str(CATALOG_SERVER), str(calls), mode])}\n')
                 if mode == "stall":
                     profile.write("call_timeout_seconds=1\n")
+            allowed = [tool, sibling, *(["read_mcp_output"] if large else [])]
             flags = ["--config", str(config), "--provider", "deepseek", "--model", replacement.MODEL,
-                     "--allowed-tools", f"{tool},{sibling}", "--output-format", "json"]
+                     "--allowed-tools", ",".join(allowed), "--output-format", "json"]
             code, timed_out, output, error = replacement.invoke(
                 entry, [*flags, "--record-turn", "-p", "Run the one requested action."], env, tmp_path, 30,
             )
@@ -162,6 +177,13 @@ class TestMCPEndToEnd:
             saved = json.loads(output)
             assert saved["result_sequence"] == at + 1 and saved["success"] is success
             assert resolve_mcp_result(turn, sequence, at, observed) == saved
+            if large:
+                turn.load()
+                [record] = turn.output_records()
+                assert record["artifact_id"] == saved["artifact_id"] and record["observed_bytes"] > 8192
+                observed.write_text(json.dumps({"success": True, "result": {"recorded": "different"}}))
+                with pytest.raises(ValueError, match="already has a recorded result"):
+                    resolve_mcp_result(turn, sequence, at, observed)
             link = inspect_effect_link(journal, str(tmp_path), turn.id,
                                        {"kind": "effect.reconciled", "journal_seq": saved["result_sequence"]})
             assert link["tool"] == tool and link["disposition"].startswith("Operator-observed MCP")
@@ -175,11 +197,12 @@ class TestMCPEndToEnd:
             assert code == 0 and not timed_out, error.decode()
             assert json.loads(output)["response"] == "Used the operator's observation and finished the remaining work."
             turn.load()
-            assert turn.closed and len(turn.effects) == len(turn.results) == 2
+            assert turn.closed and len(turn.effects) == 2
+            assert len(turn.results) == (3 if large else 2)
         assert [json.loads(line) for line in calls.read_text().splitlines()] == [
             [mode, {}], ["record_message", {"text": "run after confirmation"}],
         ]
-        assert len(fixture.requests) == 2 and not fixture.failures
+        assert len(fixture.requests) == (3 if large else 2) and not fixture.failures
 
     def test_avui_reviews_the_exact_observed_mcp_result_before_resuming(self, tmp_path, monkeypatch):
         from benchmarks import replacement
@@ -194,6 +217,8 @@ class TestMCPEndToEnd:
         monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
         from replacement_interactive import Peer
 
+        reviewed = "saved remote result " + "x" * 10_000 + " closing signature"
+
         class InterruptedCall(Script):
             def answer(self, body):
                 if len(self.requests) == 1:
@@ -201,7 +226,8 @@ class TestMCPEndToEnd:
                 assert len(self.requests) == 2
                 call, reply = replacement.native_feedback(body["messages"], "lost-result")
                 assert call == ("call", "fixture__disconnect") and reply[0] == "reply"
-                assert json.loads(reply[1]) == {"source": "operator_observation", "result": "saved remote result"}
+                summary = json.loads(reply[1])
+                assert summary["source"] == "operator_observation" and "closing signature" in summary["tail"]
                 return "Used the reviewed result."
 
         fixture = InterruptedCall()
@@ -236,7 +262,7 @@ class TestMCPEndToEnd:
                 peer.terminal(b"Path to observed result JSON")
                 peer.send(observed.name.encode() + b"\r")
                 peer.terminal(b"Use valid UTF-8 JSON")
-                observed.write_text('{"success":true,"result":"saved remote result"}')
+                observed.write_text(json.dumps({"success": True, "result": reviewed}))
                 peer.send(b"\r")
                 peer.terminal(b"saved remote result")
                 turn.load()
@@ -247,7 +273,9 @@ class TestMCPEndToEnd:
                 peer.terminal(b"Recorded operator-observed MCP outcome")
                 turn.load()
                 [result] = turn.results.values()
-                assert result["result"]["result"]["result"] == "saved remote result"
+                artifact = result["result"]["mcp_output"]
+                _, payload = turn.read_output(artifact["artifact_id"], 0, artifact["retained_bytes"])
+                assert json.loads(payload) == {"source": "operator_observation", "result": reviewed}
                 assert result["mcp_owner_result"]["reviewed_at"] == cursor
                 assert len(fixture.requests) == 1
                 peer.send(b"\r")

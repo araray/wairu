@@ -7863,12 +7863,16 @@ listed `uri_template` with a `variables` object.
 #### Continue after verifying a lost MCP result
 
 Use the server's records to check the original action. Save what you observed
-in a UTF-8 JSON file of up to 8 KiB. Use `{"success":true,"result":VALUE}` for
-a returned result or `{"success":false,"error":"MESSAGE"}` for a reported
-failure. Wairu labels the result as your observation in model feedback.
+in a UTF-8 JSON file. Use `{"success":true,"result":VALUE}` for a returned
+result or `{"success":false,"error":"MESSAGE"}` for a reported failure. Inline
+observations and failure messages have an 8 KiB limit. On turns with MCP output
+retention, a larger success is stored as private JSON under the 16 MiB
+per-result limit and the usual output quotas. Wairu labels the result as your
+observation in model feedback. The model can page retained bytes with
+`read_mcp_output` when its tool policy permits it.
 
 In AVUI, open `/recovery pick` and choose **Supply result** for the pending
-MCP effect. Enter the file path, review the JSON and choose **Record
+MCP effect. Enter the file path, review the JSON or excerpts and choose **Record
 observation**. Choose **Resume saved turn** when ready. Wairu records the
 previewed JSON even if the file changes after you open it.
 

@@ -137,8 +137,8 @@ async def test_recovery_diagnostic_does_not_consume_the_pending_approval(tmp_pat
     assert decide_interactive_approval(journal, workspace, turn.id, "owner", "pending", cursor, True) == receipt
 
 
-@pytest.mark.parametrize("cancelled", [False, True], ids=["owner", "cancellation-wins"])
-async def test_chat_mcp_observation_respects_owner_and_cancellation(tmp_path, monkeypatch, cancelled):
+@pytest.mark.parametrize("condition", ["owner", "cancellation-wins", "retention-fails"])
+async def test_chat_mcp_observation_respects_owner_and_cancellation(tmp_path, monkeypatch, condition):
     from wairu.repl.recovery import TurnRecovery
     from wairu.sessions.turn_cancellation import queue_cancel
 
@@ -155,14 +155,26 @@ async def test_chat_mcp_observation_respects_owner_and_cancellation(tmp_path, mo
     await turn.add("recovery.blocked", str(turn.tail), state="outcome_unknown", detail="Reply lost")
     at = turn.tail
     observed = tmp_path / "proved outcome.json"
-    observed.write_text('{"success":true,"result":{"saved":true}}')
+    if condition == "retention-fails":
+        def fail_retention(*args):
+            raise OSError("test quota")
+
+        monkeypatch.setattr("wairu.sessions.mcp_output.publish_snapshot", fail_retention)
+        observed.write_text('{"success":true,"result":"' + "x" * 10_000 + '"}')
+    else:
+        observed.write_text('{"success":true,"result":{"saved":true}}')
     command = f'{turn.id} {effect} {at} "{observed}"'
     with pytest.raises(ValueError, match="different interactive session"):
         await TurnRecovery(SimpleNamespace(session_id="other")).command("resolve-mcp", command)
     recovery = TurnRecovery(SimpleNamespace(session_id="owner"))
-    if cancelled:
+    if condition == "cancellation-wins":
         queue_cancel(journal, workspace, turn.id, uuid4().hex, at)
         with pytest.raises(JournalConflict, match="Cancellation is queued"):
+            await recovery.command("resolve-mcp", command)
+        turn.load()
+        assert turn.tail == at and not turn.results
+    elif condition == "retention-fails":
+        with pytest.raises(ValueError, match="Could not retain"):
             await recovery.command("resolve-mcp", command)
         turn.load()
         assert turn.tail == at and not turn.results

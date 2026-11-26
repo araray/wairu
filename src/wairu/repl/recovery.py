@@ -161,7 +161,8 @@ class TurnRecovery:
         from wairu.sessions.mcp_recovery import record_mcp_observation
 
         receipt = await asyncio.to_thread(record_mcp_observation, self._turn(review), effect, review.cursor, observation)
-        return f"Recorded operator-observed MCP outcome at #{receipt['result_sequence']}. Use /resume-turn to continue."
+        artifact = f" Full JSON retained as {receipt['artifact_id']}." if "artifact_id" in receipt else ""
+        return f"Recorded operator-observed MCP outcome at #{receipt['result_sequence']}.{artifact} Use /resume-turn to continue."
 
     async def archive(self, review: RecoveryReview) -> str:
         from wairu.config import llmcore_config_path

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import sqlite3
 from functools import partial
 
@@ -164,8 +163,10 @@ class RecoveryView(Stack):
         return True
 
     async def _preview_mcp_result(self, review, effect, label, path):
+        from wairu.sessions.mcp_recovery import format_mcp_observation
+
         observation = await self.recovery.preview_mcp_result(review, path)
-        payload = json.dumps(observation, ensure_ascii=True, separators=(",", ": "))
+        payload = await asyncio.to_thread(format_mcp_observation, observation)
         self._show(
             "Review observed MCP result",
             f"{label}\nReviewed through #{review.cursor}\n\n{payload}\n\n"
