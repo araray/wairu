@@ -1092,9 +1092,11 @@ uses local keywords and works in buffered and guarded recorded workers.
 
 `/swarm status BATCH` shows the admitted code index. A rebuild can publish a
 new generation while workers run. Pruning preserves the admitted generation
-until the batch closes, including after a coordinator crash. Pruning reports
-`retained_for_swarm` and the batch ID when an open batch needs that generation.
-A retry of a closed batch can use the original generation while it is still retained.
+after a coordinator crash and after an unsuccessful batch closes. The report
+shows the batch ID and either `retained_for_swarm` for an open batch or
+`retained_for_swarm_retry` for a closed one. Add
+`--discard-closed-swarm-retries` to `wairu index prune` if you want to reclaim
+the indexes for closed batches at the cost of losing their retries.
 
 In an ACP editor, send `/swarm task TEXT` or `/swarm TEXT` and review the batch
 through the editor's permission prompt. The grant lasts one recorded turn.

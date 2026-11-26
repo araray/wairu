@@ -543,11 +543,11 @@ async def test_prune_keeps_a_swarm_generation_without_a_live_lease(
     journal = SessionJournal(tmp_path / "journal")
     grant = {"collection": "review", "generation": older, "source_root": "."}
 
-    def record(batch, workspace, tail, kind):
+    def record(batch, workspace, tail, kind, *, state="completed"):
         return journal.append(
             stream=batch, workspace=str(workspace), parent="session", category="swarm",
             expected_tail=tail, command=f"{kind}/{tail}", kind=kind,
-            body={"code_index_grant": grant} if kind != "batch.closed" else {},
+            body={"code_index_grant": grant} if kind != "batch.closed" else {"state": state},
         )
 
     tail = record("review-batch", nested, 0, "batch.opened")
@@ -560,12 +560,22 @@ async def test_prune_keeps_a_swarm_generation_without_a_live_lease(
     assert old_keyword.is_file()
     assert f"wairu-code-{older}" in await backend.list_collections()
 
-    tail = record("review-batch", nested, tail, "batch.closed")
+    tail = record("review-batch", nested, tail, "batch.closed", state="partial")
+    report = await plugin.prune_workspace_index("review", keep=1, dry_run=False)
+    assert report["generations"] == [{**retained, "status": "retained_for_swarm_retry"}]
+    report = await plugin.prune_workspace_index(
+        "review", keep=1, dry_run=True, discard_closed_swarm_retries=True,
+    )
+    assert report["generations"] == [{"generation": older, "status": "eligible"}]
     tail = record("review-batch", nested, tail, "batch.resumed")
-    report = await plugin.prune_workspace_index("review", keep=1, dry_run=False)
+    report = await plugin.prune_workspace_index(
+        "review", keep=1, dry_run=False, discard_closed_swarm_retries=True,
+    )
     assert report["generations"] == [retained]
-    record("review-batch", nested, tail, "batch.closed")
-    report = await plugin.prune_workspace_index("review", keep=1, dry_run=False)
+    record("review-batch", nested, tail, "batch.closed", state="failed")
+    report = await plugin.prune_workspace_index(
+        "review", keep=1, dry_run=False, discard_closed_swarm_retries=True,
+    )
     assert report["generations"] == [{"generation": older, "status": "pruned", "keyword_removed": True}]
     assert not old_keyword.exists()
 

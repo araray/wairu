@@ -134,6 +134,13 @@ async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypa
     assert cli.exit_code == 0, cli.output
     exact = json.loads(cli.stdout)
     assert exact["generation"] == older and exact["results"] == report["results"]
+    preview = await asyncio.to_thread(
+        CliRunner().invoke, app, ["index", "prune", "--keep", "1", "--dry-run", "--discard-closed-swarm-retries"],
+    )
+    assert preview.exit_code == 0, preview.output
+    assert json.loads(preview.stdout)["generations"] == [
+        {"generation": older, "vector_index": False, "status": "eligible"},
+    ]
     pruned = await code_index_job.run_index_prune(None, collection="", keep=1, dry_run=False)
     assert pruned["active_generation"] == latest["generation"] and pruned["status"] == "success"
     assert not (directory / f"{original['generation']}.sqlite3").exists()

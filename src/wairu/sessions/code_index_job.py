@@ -356,6 +356,7 @@ async def run_index_prune(
     collection: str,
     keep: int,
     dry_run: bool,
+    discard_closed_swarm_retries: bool = False,
 ) -> dict:
     from wairu.plugins.builtin.semantiscan import SemantiscanPlugin
 
@@ -364,7 +365,9 @@ async def run_index_prune(
     await plugin.initialize()
     client = None
     try:
-        preview = await plugin.prune_workspace_index(collection, keep=keep, dry_run=True)
+        preview = await plugin.prune_workspace_index(
+            collection, keep=keep, dry_run=True, discard_closed_swarm_retries=discard_closed_swarm_retries,
+        )
         eligible = [row for row in preview["generations"] if row["status"] == "eligible"]
         if dry_run or not eligible:
             if not dry_run and preview["generations"]:
@@ -377,7 +380,9 @@ async def run_index_prune(
                 pass
             else:
                 plugin.set_llmcore(client)
-        return await plugin.prune_workspace_index(collection, keep=keep, dry_run=False)
+        return await plugin.prune_workspace_index(
+            collection, keep=keep, dry_run=False, discard_closed_swarm_retries=discard_closed_swarm_retries,
+        )
     finally:
         try:
             await plugin.shutdown()

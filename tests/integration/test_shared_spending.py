@@ -1060,6 +1060,11 @@ async def test_review_workers_hold_and_recover_their_original_code_index(pinned_
 
     report = read_swarm(journal, str(workspace), submission.batch)
     assert report["code_index_grant"] == {"collection": "review", "generation": generation, "source_root": "."}
+    before_recovery = await index.prune(None, "review", keep=1)
+    assert before_recovery["generations"] == [{
+        "generation": generation, "vector_index": False, "status": "retained_for_swarm_retry",
+        "batch": submission.batch,
+    }]
     opened = journal.events(str(workspace), "swarm", submission.batch, limit=1)[0]["body"]
     old_protocol = {key: opened[key] for key in ("worker_transport", "steering", "guarded_inputs") if key in opened}
     if checkpoint := opened.get("worker_checkpoint"):

@@ -284,7 +284,9 @@ class SemantiscanPlugin(WairuPlugin):
             path, collection, self._get_config_dict(), progress=progress,
         )
 
-    async def prune_workspace_index(self, collection: str, *, keep: int, dry_run: bool) -> dict:
+    async def prune_workspace_index(
+        self, collection: str, *, keep: int, dry_run: bool, discard_closed_swarm_retries: bool = False,
+    ) -> dict:
         if self._workspace_index is None:
             raise ValueError("No workspace code index is bound.")
         api = None
@@ -295,6 +297,7 @@ class SemantiscanPlugin(WairuPlugin):
                 logger.debug("Code index backend unavailable during pruning: %s", type(exc).__name__)
         return await self._workspace_index.prune(
             api, collection or self.collection, keep=keep, dry_run=dry_run,
+            discard_closed_swarm_retries=discard_closed_swarm_retries,
         )
 
     # ------------------------------------------------------------------
