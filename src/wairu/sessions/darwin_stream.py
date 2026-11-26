@@ -498,7 +498,7 @@ def build_darwin_tool_handler(
     Replaces the three divergent per-surface closures (fly manager, REPL,
     headless) with one pipeline in a FIXED enforcement order:
 
-        persona → argument schema → pre_tool → moderation → approval → persona → execute →
+        authority → argument schema → pre_tool → moderation → approval → authority → execute →
         record-result → post_tool
 
     Rationale (plan §3.4): the persona allowlist is the cheapest security
@@ -552,9 +552,11 @@ def build_darwin_tool_handler(
     )
 
     name = tool_def.name
+    implementation = tool_def.handler
     schema = deepcopy(tool_argument_schema(tool_def))
+    metadata = darwin_tool_metadata(tool_def)
 
-    def require_persona() -> None:
+    def require_authority() -> None:
         allow = persona_allow() if persona_allow is not None else None
         if allow is not None and name not in allow:
             logger.warning(
@@ -563,10 +565,18 @@ def build_darwin_tool_handler(
             )
             _emit_outcome(on_outcome, name, False, False)
             raise PermissionError(TOOL_NOT_ALLOWED_ERROR.format(name=name))
+        if (
+            tool_def.name != name
+            or tool_def.handler is not implementation
+            or darwin_tool_metadata(tool_def) != metadata
+            or tool_argument_schema(tool_def) != schema
+        ):
+            _emit_outcome(on_outcome, name, False, False)
+            raise PermissionError(f"Tool '{name}' changed after registration. Use the current tool catalog.")
 
     async def handler(**arguments: Any) -> Any:
-        risk = str(getattr(tool_def, "risk_level", "unknown"))
-        require_persona()
+        risk = metadata["risk_level"]
+        require_authority()
         try:
             validate_tool_arguments(arguments, schema, label=f"Tool '{name}'")
         except ValueError:
@@ -605,7 +615,7 @@ def build_darwin_tool_handler(
 
         # 4. Approval — the final gate on the EXACT call about to execute.
         execution_arguments = arguments
-        if getattr(tool_def, "requires_approval", False):
+        if metadata["requires_approval"]:
             try:
                 if approval is None:
                     raise PermissionError(f"Tool '{name}' requires a host approval strategy")
@@ -619,8 +629,7 @@ def build_darwin_tool_handler(
                 _emit_outcome(on_outcome, name, False, False)
                 raise
 
-        # Policy may have changed while a hook, moderator, or approver was waiting.
-        require_persona()
+        require_authority()
         result = await execute_tool(tool_def, execution_arguments)
         ok = bool(result.get("success"))
         structured = result.get("result")

@@ -4,7 +4,7 @@
 ``build_darwin_tool_handler`` replaces the three divergent per-surface
 closures with a FIXED enforcement order::
 
-    persona → argument schema → pre_tool → moderation → approval → persona → execute →
+    authority → argument schema → pre_tool → moderation → approval → authority → execute →
     record-result → post_tool
 
 Covered here:
@@ -231,6 +231,26 @@ class TestFixedOrder:
         with pytest.raises(PermissionError, match="invalid approval result"):
             await handler(data={"path": "original"})
         assert recorder.events == []
+
+    @pytest.mark.parametrize("change", ["handler", "schema", "permission"])
+    async def test_approval_cannot_execute_a_changed_tool_definition(self, change):
+        recorder = _Recorder()
+        replacement = AsyncMock()
+
+        async def approve(tool, arguments):
+            if change == "handler":
+                tool.handler = replacement
+            elif change == "schema":
+                tool.parameters["new_argument"] = {"type": "string"}
+            else:
+                tool.permissions.append("write_fs")
+
+        tool = _make_tool(recorder, requires_approval=True)
+        handler = build_darwin_tool_handler(tool, approval=approve)
+        with pytest.raises(PermissionError, match="changed after registration"):
+            await handler()
+        assert recorder.events == []
+        replacement.assert_not_called()
 
     async def test_pre_tool_hook_gets_a_private_copy_of_the_proposal(self):
         recorder = _Recorder()
