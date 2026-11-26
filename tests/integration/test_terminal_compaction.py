@@ -17,8 +17,10 @@ from wairu.sessions.journal import SessionJournal, contract_digest, default_jour
 _CONTROL = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]")
 
 
-@pytest.mark.parametrize("recorded", [False, True], ids=["ordinary", "recorded"])
-def test_compact_is_applied_after_reopen_without_rewriting_history(tmp_path, monkeypatch, recorded):
+@pytest.mark.parametrize(("recorded", "text_only"), [
+    (False, False), (True, False), (True, True),
+], ids=["ordinary", "recorded", "recorded-text-only"])
+def test_compact_is_applied_after_reopen_without_rewriting_history(tmp_path, monkeypatch, recorded, text_only):
     pytest.importorskip("openai")
     if recorded:
         pytest.importorskip("avui")
@@ -33,6 +35,7 @@ def test_compact_is_applied_after_reopen_without_rewriting_history(tmp_path, mon
     workspace.mkdir()
     source = conversation()
     covering = None
+    guidance = "Use the fixture workspace guidance."
 
     class Script:
         def __init__(self):
@@ -46,7 +49,11 @@ def test_compact_is_applied_after_reopen_without_rewriting_history(tmp_path, mon
             assert "Keep this recent question." in texts and "This answer settled." in texts
             assert not any(row.get("tool_call_id") == "reusable" or row.get("tool_calls") for row in messages)
             assert not any("larger log payload\n" * 60 in (text or "") for text in texts)
-            assert "Check the compacted conversation." in texts
+            if text_only:
+                assert body["stream"] is True and not body.get("tools")
+                assert guidance in texts[-1] and texts[-1].endswith("Check the compacted conversation.")
+            else:
+                assert "Check the compacted conversation." in texts
             return "CURRENT-COMPACT-REPLY"
 
     script = Script()
@@ -70,6 +77,11 @@ def test_compact_is_applied_after_reopen_without_rewriting_history(tmp_path, mon
             traces.mkdir()
             command.extend(("--record-turns", "--tui-backend", "avui", "--trace-dir", str(traces), "--trace-context"))
             _closed_turn(workspace, source.messages, provider="deepseek", model=fixture.MODEL)
+        if text_only:
+            (workspace / "AGENTS.md").write_text(guidance)
+            with (tmp_path / "wairu.toml").open("a") as profile:
+                profile.write('\n[wairu.project]\nscoped_instructions=true\n[wairu.personas.advice]\ntool_allow=[]\n')
+            command.extend(("--persona", "advice"))
         prompt = b"Enter sends" if recorded else b"wairu [owner]"
 
         with Peer(command, env, workspace, 55, tmp_path / "compact.log") as peer:
@@ -142,6 +154,9 @@ def test_compact_is_applied_after_reopen_without_rewriting_history(tmp_path, mon
     assert not script.failures and len(script.requests) == 1
     history = json.loads(saved.read_text())["messages"]
     assert [row["id"] for row in history[:len(source.messages)]] == [row.id for row in source.messages]
+    if text_only:
+        assert history[-2]["content"] == "Check the compacted conversation."
+        assert history[-1]["content"] == "CURRENT-COMPACT-REPLY"
 
 
 @pytest.mark.parametrize(("recorded", "automatic", "focused"), [

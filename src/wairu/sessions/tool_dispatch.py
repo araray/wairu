@@ -3847,7 +3847,8 @@ class ToolDispatcher:
 
     def _can_stream_recorded_text(self, options: dict[str, Any], *, use_preferences: bool = True) -> bool:
         preview = self._stream_tools and self._on_stream_preview is not None
-        return (self._can_stream_chat(options, use_preferences=use_preferences and not preview)
+        # llmcore prepares guidance and handoffs before opening a native stream.
+        return (self._can_stream_chat(options, use_preferences=use_preferences and not preview, recorded=True)
                 and self._can_seal_direct_stream(options))
 
     def _can_seal_direct_stream(self, options: dict[str, Any]) -> bool:
@@ -6165,15 +6166,16 @@ class ToolDispatcher:
             raise UnsettledTurn("provider_outcome_unknown", "The native stream has no verified completed reply")
         return saved
 
-    def _can_stream_chat(self, options: dict[str, Any], *, use_preferences: bool = True) -> bool:
+    def _can_stream_chat(
+        self, options: dict[str, Any], *, use_preferences: bool = True, recorded: bool = False,
+    ) -> bool:
         return (
             (not use_preferences or self._on_token is not None)
             and options["tools"] is None
             and self._member_route is None and self._request_schedule is None and self._spend_guard is None
             and not options.get("required_tool_result_ids")
-            and not any(key in options for key in (
-                "history_handoff", "request_guidance", "context_recovery",
-            ))
+            and "context_recovery" not in options
+            and (recorded or not any(key in options for key in ("history_handoff", "request_guidance")))
         )
 
     async def _chat_nonstreaming(self, kwargs: dict[str, Any]) -> Any:

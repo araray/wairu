@@ -42,6 +42,7 @@ from wairu.sessions.turn_submissions import next_submission
 
 workspace = coding_workspace
 NEXT_PROMPT = "Continue from the verified review."
+GUIDED_TEXT_RULE = "Use the originally recorded text-only workspace guidance."
 LOCAL_DRAFT = "Finish the local draft."
 QUEUED_IMAGE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWioAAAAASUVORK5CYII="
 FRESH_ATTACHED = "Handle this fresh attached prompt."
@@ -241,7 +242,7 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
             if current.content == FRESH_ATTACHED and (root / "structured-companion").exists():
                 response = json.dumps({"finding": response})
             return {"message": {"role": "assistant", "content": response}}
-        if current.content == NEXT_PROMPT:
+        if current.content == NEXT_PROMPT or (GUIDED_TEXT_RULE in current.content and current.content.endswith(NEXT_PROMPT)):
             if (root / "archived-prefix").exists():
                 assert [m.content for m in prior] == ["Earlier prompt", "", "Old result", "Earlier answer"]
                 assert prior[1].tool_calls[0]["id"] == prior[2].tool_call_id == "prior-read"
@@ -3313,12 +3314,16 @@ def test_owner_avui_pages_past_the_legacy_cap_and_withdraws_the_selected_window(
     assert not (workspace / "requests").exists()
 
 
-def _save_text_reply_for_resume(workspace, streamed):
+def _save_text_reply_for_resume(workspace, streamed, *, scoped=False):
     from llmcore.api import LLMCore
 
     if not getattr(LLMCore, "supports_saved_text_streams", False):
         pytest.skip("requires llmcore stream completion receipts")
     command = _text_only_profile(workspace)
+    if scoped:
+        (workspace / "AGENTS.md").write_text(GUIDED_TEXT_RULE)
+        with (workspace / "fixture.toml").open("a") as config:
+            config.write("\n[wairu.project]\nscoped_instructions=true\n")
     if not streamed:
         (workspace / "native-stream-unavailable").touch()
     process, marker, output = _start(workspace, command, crash="response-saved/0", initial=NEXT_PROMPT)
@@ -3374,11 +3379,16 @@ def test_avui_status_and_recovery_recognize_a_saved_reply(workspace, monkeypatch
     assert (workspace / "requests").read_text().splitlines() == ["after archive"]
 
 
-@pytest.mark.parametrize("streamed", [True, False], ids=["streamed", "buffered-adapter"])
-def test_reopen_an_exact_saved_text_reply_without_sending_again(workspace, streamed):
-    turn = _save_text_reply_for_resume(workspace, streamed)
+@pytest.mark.parametrize(("streamed", "scoped"), [
+    (True, False), (False, False), (True, True),
+], ids=["streamed", "buffered-adapter", "streamed-scoped"])
+def test_reopen_an_exact_saved_text_reply_without_sending_again(workspace, streamed, scoped):
+    turn = _save_text_reply_for_resume(workspace, streamed, scoped=scoped)
     session_file = workspace / "sessions/owner.json"
     original = session_file.read_bytes()
+    if scoped:
+        assert json.loads(original)["messages"][-2]["content"] == NEXT_PROMPT
+        (workspace / "AGENTS.md").write_text("Guidance for future turns.")
     # A saved reply can be consumed by an entry point whose renderer does not stream.
     result = _complete(workspace, ["run", "--no-tui", "--resume-turn", turn.id])
     assert "Verified conversation continued." in " ".join(result.split())

@@ -814,7 +814,9 @@ The native Kimi and DeepSeek Chat Completions adapters, OpenRouter Chat
 Completions, and the OpenAI adapter with `responses_api = "auto"` or `"always"`
 also support recovery of a text-only stream in a recorded interactive turn.
 A persona with `tool_allow = []` leaves the tool catalog empty. Wairu settles the reply after
-checking the saved terminal completion. Routes without a verified stream
+checking the saved terminal completion. Scoped workspace guidance and admitted
+compaction are applied to the request before the stream opens. The original
+user message stays in the saved conversation. Routes without a verified stream
 capability use buffered replies with saved completions. Interrupting the
 stream leaves the original session available for an explicitly authorized
 retry. An authorized retry uses the saved request's transport, including if
