@@ -117,12 +117,14 @@ class _RouteSearch(TextInput):
 
 class RoutePicker:
     def __init__(self, session, close, *, provider_only=False, worker=False, start_add=False, provider=None,
-                 assignment=False, start_saved=False, effort_model=None, model_query=None, pools=(), preview_pool=None):
+                 assignment=False, start_saved=False, effort_model=None, model_query=None, pools=(), preview_pool=None,
+                 vision_required=False):
         self.session = session
         self.close = close
         self.provider_only = provider_only
         self.worker = worker
         self.assignment = assignment
+        self.vision_required = vision_required
         self.pools, self.preview_pool = pools, preview_pool
         self.pending = None
         self.draft_client = None
@@ -146,8 +148,8 @@ class RoutePicker:
             self.add_endpoint()
         elif start_saved:
             self.saved_routes()
-        elif model_query is not None:
-            self.find_models(model_query)
+        elif vision_required or model_query is not None:
+            self.find_models(model_query or "")
         elif effort_model is not None:
             self.select_model(provider, effort_model)
         elif provider is not None:
@@ -233,7 +235,8 @@ class RoutePicker:
         if not self.worker and not self.assignment:
             choices.append(("Add OpenAI-compatible endpoint", self.add_endpoint))
             if not self.provider_only:
-                choices.append(("Saved routes", self.saved_routes))
+                if not self.vision_required:
+                    choices.append(("Saved routes", self.saved_routes))
                 choices.append(("Find models across providers", self.find_models))
         if terms:
             kind = "route" if pools else "provider"
@@ -373,6 +376,8 @@ class RoutePicker:
         self._show_models(provider, query)
 
     def find_models(self, query=""):
+        if self.vision_required and not query:
+            query = "has:vision"
         self._menu("Reading local models…", [], back=self.providers)
         self.pending = asyncio.create_task(self._show_local_models(query))
 
@@ -400,7 +405,8 @@ class RoutePicker:
                 subdued.append(len(choices))
             _, _, model = reference.partition(":")
             choices.append((f"{reference} · {row.credential_label}", partial(self._open_local_model, row.name, model)))
-        self.title.set_text(f"Find a model across providers · {self.matches} of {len(rows)} local routes")
+        title = "Choose a vision model for the draft" if self.vision_required else "Find a model across providers"
+        self.title.set_text(f"{title} · {self.matches} of {len(rows)} local routes")
         self._options(choices, back=self.providers, subdued=set(subdued))
         self.hint.set_text("Filter by name or has:vision · ↑↓ Choose · Enter selects · Esc cancels")
 
@@ -528,6 +534,11 @@ class RoutePicker:
             elif self.worker:
                 route = await apply_worker_route(self.session, provider, model, effort)
             else:
+                if self.vision_required:
+                    from wairu.sessions.handoff_images import require_vision_route
+
+                    client = self.draft_client if self.draft_client is not None else self.session._llmcore
+                    require_vision_route(client, provider, model)
                 route = await apply_route(
                     self.session, provider=provider, model=model, effort=effort, default_model=self.provider_only,
                     draft_client=self.draft_client,

@@ -1145,7 +1145,7 @@ class REPLSession:
 
     def _require_draft_image_route(self, route):
         if self.active_engine != "lite" or self._tool_dispatcher is None or self._recorded_budget is not None:
-            raise ValueError("Use a direct Lite vision route to send the queued images")
+            raise ValueError("Use a direct Lite vision route to send images")
         self._tool_dispatcher.require_attachment_route(
             route.provider if route else self.provider, route.model if route else self.model,
         )

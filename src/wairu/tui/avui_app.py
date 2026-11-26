@@ -57,6 +57,7 @@ from wairu.repl.usage_stats import (
     usage_turn_number,
 )
 from wairu.sessions.followups import format_followups, parse_queue_command
+from wairu.sessions.handoff_images import VisionRouteUnavailable
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_broadcast import format_broadcast
@@ -805,6 +806,7 @@ class WairuAvui:
         elif command and not command.startswith("/"):
             if ((self.turn is None or self.turn.done()) and not self._inspection_open() and not self._queue_busy()
                     and (callable(getattr(self.session, "_pending_recorded_turn", None))
+                         or self._staged_images()
                          or getattr(self.session, "needs_model_selection", False) is True)):
                 if self.inspection is not None and not self.inspection.done():
                     done(False, "Inspection in progress")
@@ -892,6 +894,7 @@ class WairuAvui:
     async def _prepare_chat_draft(self, draft, done, *, skill_args=None):
         from wairu.repl.route_picker import check_selected_effort
 
+        image_draft = skill_args is None and bool(self._staged_images())
         try:
             check = getattr(self.session, "_pending_recorded_turn", None)
             pending = await check() if callable(check) else None
@@ -905,8 +908,19 @@ class WairuAvui:
             await self._open_recovery()
         elif getattr(self.session, "needs_model_selection", False) is True:
             done(False, "Choose a model to send this draft")
-            self._open_route_picker()
+            self._open_route_picker(vision_required=image_draft)
         else:
+            if image_draft:
+                try:
+                    self.session.check_draft_image_route(draft)
+                except VisionRouteUnavailable:
+                    done(False, "Choose a vision model to send this draft")
+                    self._open_route_picker(vision_required=True)
+                    return
+                except ValueError as exc:
+                    done(False, str(exc))
+                    self.status.set_text(str(exc))
+                    return
             problem = None
             try:
                 await check_selected_effort(self.session)
@@ -1567,7 +1581,7 @@ class WairuAvui:
         cleanup.add_done_callback(self.member_actions.discard)
 
     def _open_route_picker(self, provider_only=False, worker=False, start_add=False, *, provider=None, start_saved=False,
-                           effort_model=None, model_query=None):
+                           effort_model=None, model_query=None, vision_required=False):
         from wairu.tui.route_picker import RoutePicker
 
         if not worker and (pool := getattr(self.session, "recorded_pool_name", None)):
@@ -1577,6 +1591,7 @@ class WairuAvui:
             picker = RoutePicker(
                 self.session, self._close_route_picker, provider_only=provider_only, worker=worker, start_add=start_add,
                 provider=provider, start_saved=start_saved, effort_model=effort_model, model_query=model_query,
+                vision_required=vision_required,
             )
             self._mount_view(picker.root, picker.search if start_add else picker.list)
         except ValueError as exc:

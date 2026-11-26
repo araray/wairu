@@ -1312,6 +1312,66 @@ def _install_capable_model(session, model):
     session._llmcore.get_chat_model_card = lambda provider, name: card if name == model else None
 
 
+async def test_avui_opens_vision_picker_without_submitting_a_staged_draft(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from avui.backend import HeadlessBackend, HeadlessConfig
+    from avui.core import Size
+
+    from tests.unit.test_avui_app import wait_for
+    from wairu.sessions.handoff_images import require_vision_route
+    from wairu.tui.avui_app import WairuAvui
+
+    monkeypatch.chdir(tmp_path)
+    session = picker_session(monkeypatch)
+    client = session._llmcore
+    client.routing = SimpleNamespace(settings=lambda: {})
+    adapter = client.get_provider("openrouter")
+    adapter.supports_inline_chat_image_data = True
+    model = "team/vision-model"
+    _install_capable_model(session, model)
+    session.check_draft_image_route = lambda prompt: require_vision_route(client, session.provider, session.model)
+    session._chat = AsyncMock(return_value=True)
+    image = {"data": "YWJj", "media_type": "image/png"}
+    session._pending_attachments.append(image)
+    host = WairuAvui(session, HeadlessBackend(HeadlessConfig(Size(100, 24))))
+    run = asyncio.create_task(host.run())
+    draft = "Describe the staged screenshot."
+
+    try:
+        await wait_for(lambda: host.composer.mounted)
+        host.composer.set_text(draft)
+        assert host.composer.submit()
+        await wait_for(lambda: host.route_picker and host.route_picker.local_models_page is not None)
+        assert host.route_picker.route_search.value == "has:vision"
+        assert host.route_picker.matches >= 1
+        assert host.composer.value == draft and session.staged_images == (image,)
+        assert not host.followups.entries
+        session._chat.assert_not_awaited()
+
+        picker = host.route_picker
+        picker.route_search.set_value("openrouter has:vision")
+        assert picker.route_search.submit()
+        await wait_for(lambda: "Choose effort" in picker.title.text)
+        adapter.supports_inline_chat_image_data = False
+        assert picker.list.activate_cursor()
+        await wait_for(lambda: "known vision support" in picker.hint.text)
+        assert session.model == "fixture-override" and host.route_picker is picker
+
+        adapter.supports_inline_chat_image_data = True
+        assert picker.list.activate_cursor()
+        await wait_for(lambda: host.route_picker is None)
+        assert session.model == model and host.composer.value == draft and session.staged_images == (image,)
+        session._chat.assert_not_awaited()
+
+        assert host.composer.submit()
+        await wait_for(lambda: session._chat.await_count == 1)
+        session._chat.assert_awaited_once_with(draft, draft_images=(image,))
+        assert not session.staged_images
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 @pytest.mark.parametrize("query", ["team chat:2026", "team has:vision has:tools"])
 async def test_classic_model_find_uses_local_route_and_confirms_before_switch(monkeypatch, query):
     import prompt_toolkit

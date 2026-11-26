@@ -6884,12 +6884,16 @@ the paste shortcut itself. Desktop image paste uses `wl-paste` on Wayland or
 in the draft until you submit it.
 
 Press Enter on your prompt to submit its text and the staged images together.
+If the active model cannot send images, AVUI opens the vision model picker
+and keeps both the text and attachments in the draft. Choose a route and
+press Enter to submit.
 `/image PATH MESSAGE` stages the image and submits the given message in one
 command. `/queue` lists waiting prompts with their image counts. In recorded
 Lite, a submitted prompt keeps its exact image bytes across restarts and
 changes to the original files. Use a direct Lite route with known vision
 support. If the route cannot deliver the images, the queue pauses with the
-prompt intact. Select a compatible route and run `/queue resume`.
+prompt intact. Use `/model find has:vision` to select a compatible route,
+then run `/queue resume`.
 
 ### Reference workspace files in AVUI
 

@@ -21,6 +21,10 @@ _TYPE = re.compile(r"image/[a-zA-Z0-9][a-zA-Z0-9.+-]{0,63}")
 _REFERENCE = re.compile(r"[0-9a-f]{64}")
 
 
+class VisionRouteUnavailable(ValueError):
+    """The current provider or model cannot carry an image on a direct route."""
+
+
 def require_vision_route(client, provider, model):
     """Check the direct route used for a newly restored attachment."""
     from llmcore.exceptions import LLMCoreError
@@ -32,10 +36,10 @@ def require_vision_route(client, provider, model):
         adapter = client.get_provider(provider)
         card = client.get_chat_model_card(adapter, model or adapter.default_model)
     except LLMCoreError as exc:
-        raise ValueError("The selected vision route is unavailable") from exc
+        raise VisionRouteUnavailable("The selected vision route is unavailable") from exc
     if (card is None or card.capabilities.vision is not True
             or getattr(adapter, "supports_inline_chat_image_data", False) is not True):
-        raise ValueError("Image attachments require a model with known vision support")
+        raise VisionRouteUnavailable("Image attachments require a model with known vision support")
 
 
 def _record(message_id, index, image):
