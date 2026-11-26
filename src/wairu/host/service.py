@@ -10,7 +10,13 @@ from base64 import b64encode
 from uuid import UUID, uuid4
 
 from wairu.host.artifacts import CATALOG_LIMIT, ArtifactTransfer, artifact_catalog, artifact_range
-from wairu.host.protocol import MAX_VIEW_BYTES, VIEW_CHUNK, HostError, require_fields
+from wairu.host.protocol import (
+    MAX_VIEW_BYTES,
+    TURN_TOOLS_TRANSPORT,
+    VIEW_CHUNK,
+    HostError,
+    require_fields,
+)
 from wairu.host.transcript import TEXT_RANGE_LIMIT, read_conversation, read_text
 from wairu.host.transcript import read_page as read_transcript_page
 from wairu.sessions.background_questions import (
@@ -84,7 +90,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "workflow.approval.read", "workflow.approval.status", "workflow.timeline",
          "conversation.transcript", "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
-         "turn.tools", "turn.tools.page",
+         "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page",
          "question.pending", "question.read",
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
@@ -217,12 +223,16 @@ class HostService:
             case "session.load":
                 require_fields(params, ("turn_id",))
                 return self._load(params["turn_id"])
-            case "turn.tools":
+            case "turn.tools" | "turn.tools.transport":
                 require_fields(params, ("turn_id",), ("attempt",))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 attempt = _number(params["attempt"], "attempt", 1) if "attempt" in params else None
                 self._scope("coding", turn)
-                return self._open_view("turn tools", read_tool_inventory(self.journal, self.workspace, turn, attempt))
+                view = read_tool_inventory(self.journal, self.workspace, turn, attempt)
+                if method == "turn.tools" and (outcome := view.get("provider_outcome")):
+                    for route in outcome["routes"]:
+                        route.pop("http", None)
+                return self._open_view("turn tools", view)
             case "turn.tools.page":
                 require_fields(params, ("snapshot_id", "offset"))
                 snapshot = _stream_id(params["snapshot_id"], "snapshot_id")

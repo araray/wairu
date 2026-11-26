@@ -129,6 +129,12 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
         assert {key: route[key] for key in ("instance", "model", "outcome", "status_code")} == {
             "instance": "deepseek", "model": replacement.MODEL, "outcome": "failed", "status_code": 403,
         }
+        wire = route["http"]
+        assert wire["state"] == "observed" and wire["missing"] == 0 and not wire["limited"]
+        [exchange] = wire["exchanges"]
+        assert exchange.keys() == {"exchange", "status_code", "outcome", "duration_ns"}
+        assert exchange["exchange"] == 1 and exchange["status_code"] == 403 and exchange["outcome"] == "eof"
+        assert exchange["duration_ns"] >= 0
         assert private.encode() not in snapshot.stdout
 
         reopened = tmp_path / "reopened.log"
@@ -144,8 +150,10 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
             peer.terminal(b"Provider Attempt History")
             peer.terminal(f"request #{observed['attempt_sequence']}".encode())
             peer.terminal(f"deepseek:{replacement.MODEL} \u00b7 failed \u00b7 HTTP 403".encode())
+            peer.terminal(b"Wire #1 HTTP 403")
             peer.send(b"/recovery\r")
             peer.terminal(f"observation \u00b7 request #{observed['attempt_sequence']}".encode())
+            peer.terminal(b"Wire #1 HTTP 403")
             peer.send(b"/usage last\r")
             peer.terminal(b"Last recorded turn")
             peer.terminal(b"No settled model usage observed yet")

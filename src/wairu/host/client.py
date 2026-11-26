@@ -21,7 +21,15 @@ from wairu.host.artifacts import (
     TRANSFER_PAGE_SCHEMA,
     TRANSFER_SCHEMA,
 )
-from wairu.host.protocol import MAJOR, MAX_FRAME, MAX_VIEW_BYTES, MINOR, VIEW_CHUNK, HostError
+from wairu.host.protocol import (
+    MAJOR,
+    MAX_FRAME,
+    MAX_VIEW_BYTES,
+    MINOR,
+    TURN_TOOLS_TRANSPORT,
+    VIEW_CHUNK,
+    HostError,
+)
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, COMPLETION_LIMIT, STREAMS
 from wairu.sessions.swarm_job_notices import valid_review_completion
@@ -246,7 +254,8 @@ class HostClient:
 
         turn = UUID(turn_id).hex
         scope = {"turn_id": turn, **({"attempt": attempt} if attempt is not None else {})}
-        view = await self._read_view("turn.tools", "turn.tools.page", **scope)
+        method = TURN_TOOLS_TRANSPORT if TURN_TOOLS_TRANSPORT in self.hello.get("capabilities", ()) else "turn.tools"
+        view = await self._read_view(method, "turn.tools.page", **scope)
         tail, sequence = view.get("through_seq"), view.get("selected_attempt")
         state, inventory = view.get("state"), view.get("inventory")
         outcome, result_sequence = view.get("outcome"), view.get("outcome_sequence")

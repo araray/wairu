@@ -12,6 +12,7 @@ MINOR = 0
 MAX_FRAME = 256 * 1024
 MAX_VIEW_BYTES = 8 * 1024 * 1024
 VIEW_CHUNK = 128 * 1024
+TURN_TOOLS_TRANSPORT = "turn.tools.transport"
 _ID = re.compile(r"[A-Za-z0-9._:-]{1,64}")
 
 

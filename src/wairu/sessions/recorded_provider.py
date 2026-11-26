@@ -7,14 +7,17 @@ import inspect
 import json
 import logging
 import re
+import secrets
 import sqlite3
 from collections import deque
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from wairu.sessions.conversation_index import conversation_positions
 from wairu.sessions.journal import UninitializedJournal
+from wairu.sessions.recorded_http import format_wire, summarize_wire, valid_wire
+from wairu.sessions.trace_http import HttpProjection, http_fields
 from wairu.sessions.trace_provider import provider_fields
 
 logger = logging.getLogger(__name__)
@@ -43,40 +46,67 @@ class _Observation:
         self.resolved = None
         self.routes = deque(maxlen=_LIMIT)
         self.count = 0
+        self._wire = HttpProjection()
+        self._wire_capability = None
 
     def observe(self, event):
-        if getattr(event, "phase", None) not in ("resolved", "finished"):
+        if getattr(event, "phase", None) not in ("resolved", "adapter_entered", "finished"):
             return
         try:
             fields = provider_fields(event)
         except ValueError:
             return
-        identity, stamp = fields["provider_attempt"], fields["observed_ns"]
+        identity = fields["provider_request"], fields["provider_attempt"]
+        stamp = fields["observed_ns"]
         if fields["phase"] == "resolved":
             self.resolved = identity, stamp
+            self._wire.attempts.clear()
+            self._wire_capability = None
+            return
+        active = self.resolved and self.resolved[0] == identity
+        if fields["phase"] == "adapter_entered":
+            if active:
+                self._wire_capability = fields.get("http_observation")
             return
         route = {
             "instance": fields.get("configured_instance") or fields.get("provider"),
             "model": fields.get("model"), "outcome": fields["outcome"],
         }
-        if self.resolved and self.resolved[0] == identity and stamp >= self.resolved[1]:
+        if active and stamp >= self.resolved[1]:
             route["duration_ns"] = stamp - self.resolved[1]
         if "status_code" in fields:
             route["status_code"] = fields["status_code"]
+        if active and (wire := summarize_wire(self._wire.attempts.pop(identity[1], None), self._wire_capability)):
+            route["http"] = wire
         if _valid_route(route):
             self.count += 1
             self.routes.append(route)
+
+    def observe_http(self, event):
+        if self._wire_capability != "enabled" or self.resolved is None:
+            return
+        try:
+            fields = http_fields(event)
+            identity = fields["provider_request"], fields["provider_attempt"]
+            if self.resolved[0] == identity:
+                # The producer's drop counter belongs to the combined callback.
+                # Gaps in our own projection are determined by sequence.
+                self._wire.accept({**fields, "http_dropped_before": 0}, {})
+        except (TypeError, ValueError):
+            self._wire.attempts.clear()
+            self._wire_capability = None
 
 
 def _valid_route(route):
     required = {"instance", "model", "outcome"}
     return (
-        isinstance(route, dict) and required <= route.keys() <= required | {"duration_ns", "status_code"}
+        isinstance(route, dict) and required <= route.keys() <= required | {"duration_ns", "status_code", "http"}
         and all(isinstance(route[key], str) and _LABEL.fullmatch(route[key]) and "://" not in route[key]
                 for key in ("instance", "model"))
         and isinstance(route["outcome"], str) and route["outcome"] in _OUTCOMES
         and ("duration_ns" not in route or (type(route["duration_ns"]) is int and 0 <= route["duration_ns"] < 2**63))
         and ("status_code" not in route or (type(route["status_code"]) is int and 100 <= route["status_code"] <= 599))
+        and ("http" not in route or valid_wire(route["http"]))
     )
 
 
@@ -85,18 +115,38 @@ def recorded_provider_options(method, options):
     if observation is None:
         return options
     prior = options.get("attempt_observer")
-    if prior is None:
+    try:
+        parameters = inspect.signature(method).parameters
+    except (TypeError, ValueError):
+        parameters = {}
+    if prior is None and "attempt_observer" not in parameters:
+        return options
+
+    policy = options.get("attempt_context")
+    prior_http = getattr(policy, "http_observer", None)
+    attached = False
+    if "attempt_context" in parameters:
         try:
-            if "attempt_observer" not in inspect.signature(method).parameters:
-                return options
-        except (TypeError, ValueError):
-            return options
+            from llmcore.routing.context_manifest import AttemptContextPolicy
+        except ImportError:
+            pass
+        else:
+            if hasattr(AttemptContextPolicy, "http_observer"):
+                def observe_http(event):
+                    observation.observe_http(event)
+                    return prior_http(event) if prior_http is not None else None
+
+                policy = (AttemptContextPolicy(secrets.token_bytes(32), capture_manifest=False, http_observer=observe_http)
+                          if policy is None else replace(policy, http_observer=observe_http))
+                attached = True
 
     def observe(event):
         observation.observe(event)
+        if prior is not None and attached and prior_http is None and getattr(event, "http_observation", None) is not None:
+            event = replace(event, http_observation=None)
         return prior(event) if prior is not None else None
 
-    return {**options, "attempt_observer": observe}
+    return {**options, "attempt_observer": observe, **({"attempt_context": policy} if attached else {})}
 
 
 @asynccontextmanager
@@ -206,12 +256,14 @@ def valid_provider_outcome(result, *, attempt_sequence, step):
     )
 
 
-def format_route_outcome(route):
+def format_route_outcome(route, *, transport=False):
     parts = [f"{route['instance']}:{route['model']}", _OUTCOMES[route["outcome"]]]
     if "status_code" in route:
         parts.append(f"HTTP {route['status_code']}")
     if "duration_ns" in route:
         parts.append(f"{route['duration_ns'] / 1_000_000_000:.2f}s")
+    if transport and "http" in route:
+        parts.append(format_wire(route["http"]))
     return " · ".join(parts)
 
 
@@ -222,3 +274,5 @@ def provider_outcome_lines(observed):
         yield f"Showing the latest {len(routes)} of {count} observed routes."
     for route in routes:
         yield f"Provider observation · request #{observed['attempt_sequence']} · {format_route_outcome(route)}"
+        if "http" in route:
+            yield format_wire(route["http"])

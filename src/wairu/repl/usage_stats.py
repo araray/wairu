@@ -304,7 +304,8 @@ async def _provider_attempt_history(session, args: str) -> Rows:
             rows.append(("Saved history", "Could not read recorded provider attempts"))
     for item in saved:
         label = f"Turn {_display(item.turn_id)} · step {item.step + 1} · request #{item.request_sequence}"
-        observations.append((label, timed(format_route_outcome(item.route), "request started", _timestamp(item.started_at))))
+        summary = timed(format_route_outcome(item.route, transport=True), "request started", _timestamp(item.started_at))
+        observations.append((label, summary))
     if observations:
         rows.extend(observations)
         clipped = {(item.turn_id, item.request_sequence): item.omitted_routes for item in saved if item.omitted_routes}

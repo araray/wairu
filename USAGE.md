@@ -857,6 +857,16 @@ after restart without enabling trace capture. A process can exit before an
 observation is saved. Reply verification and spending still come from their
 own receipts.
 
+`/status attempts [INSTANCE]`, `/recovery`, and `wairu turn recovery TURN_ID --json`
+also show the HTTP exchanges observed for each saved route on supported adapters.
+A model request can contain several exchanges, such as SDK retries. Each row
+shows the HTTP status, response ending, and elapsed time when measured. A
+stream can fail at the model layer after HTTP 200, so Wairu shows both outcomes.
+These diagnostics retain up to eight exchanges per route and no request or
+response contents. Use `wairu turn tools TURN_ID --attempt N` to inspect an
+earlier request by its receipt number. Use opt-in trace capture for detailed
+HTTP evidence.
+
 Use `/resume-turn` to reopen the saved turn. If a resend is eligible,
 `/retry-provider CURSOR` authorizes one resend at the reviewed cursor. The
 next `/resume-turn` checks for a saved reply first. The earlier request may

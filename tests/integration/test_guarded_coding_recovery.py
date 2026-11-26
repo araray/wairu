@@ -640,6 +640,7 @@ def test_recorded_turn_recovers_only_a_proved_capacity_wait(tmp_path, cut):
 def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, scheduled):
     from benchmarks import replacement
     from wairu.host.client import connect_host
+    from wairu.host.protocol import TURN_TOOLS_TRANSPORT
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_scheduling import RouteScheduler
     from wairu.sessions.tool_inventory_receipts import read_tool_inventory
@@ -702,16 +703,28 @@ def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, schedule
         [route] = rejected["provider_outcome"]["routes"]
         assert rejected["outcome"] == "rate limited" and rejected["outcome_sequence"] == confirmed["seq"]
         assert (route["instance"], route["status_code"], route["outcome"]) == (provider, 429, "failed")
+        wire = route["http"]
+        assert wire["state"] == "observed" and wire["missing"] == 0 and not wire["limited"]
+        assert [(row["exchange"], row["status_code"], row["outcome"]) for row in wire["exchanges"]] == [
+            (index, 429, "eof") for index in range(1, rejections + 1)
+        ]
         accepted = read_tool_inventory(journal, workspace, turn["id"], rejected["attempts"][-1]["sequence"])
         assert accepted["selected_step"] == rejected["selected_step"] == 1
         assert accepted["outcome"] == "reply recorded"
-        assert accepted["provider_outcome"]["routes"][-1]["outcome"] == "returned"
+        success = accepted["provider_outcome"]["routes"][-1]
+        assert success["outcome"] == "returned"
+        [exchange] = success["http"]["exchanges"]
+        assert exchange["status_code"] == 200 and exchange["outcome"] == "eof"
 
         async def inspect_rejected():
             async with connect_host(tmp_path, command=(*harness.exe, "host"), env=harness.env, read_only=True) as client:
-                return await client.turn_tools(turn["id"], attempt=original)
+                assert await client.turn_tools(turn["id"], attempt=original) == rejected
+                client.hello["capabilities"].remove(TURN_TOOLS_TRANSPORT)
+                legacy = await client.turn_tools(turn["id"], attempt=original)
+                legacy_route, = legacy["provider_outcome"]["routes"]
+                assert legacy_route == {key: value for key, value in route.items() if key != "http"}
 
-        assert asyncio.run(inspect_rejected()) == rejected
+        asyncio.run(inspect_rejected())
 
 
 @pytest.mark.parametrize(("before_stream", "cancel"), [(True, False), (False, False), (True, True)],
@@ -724,6 +737,7 @@ def test_avui_recovers_only_a_rate_limit_before_the_stream_opens(tmp_path, monke
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.swarm_scheduling import RouteScheduler
+    from wairu.sessions.turn_recovery import read_turn_recovery
 
     if not getattr(LLMCore, "supports_scheduled_recorded_streams", False):
         pytest.skip("requires llmcore scheduled recorded streams")
@@ -781,6 +795,10 @@ def test_avui_recovers_only_a_rate_limit_before_the_stream_opens(tmp_path, monke
                 assert peer.process.wait(timeout=10) == 0
                 assert len(harness.calls) == 1
                 [turn] = journal.streams(workspace, "coding")
+                report = read_turn_recovery(journal, workspace, turn["id"])
+                [route] = report["provider_outcome"]["routes"]
+                [exchange] = route["http"]["exchanges"]
+                assert route["outcome"] == "failed" and exchange["status_code"] == 200
                 assert all(row["kind"] != "attempt.throttled_retry"
                            for row in journal.events(workspace, "coding", turn["id"]))
                 return
