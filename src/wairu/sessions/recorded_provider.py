@@ -15,7 +15,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from uuid import UUID
 
-from wairu.sessions.conversation_index import conversation_parent, conversation_positions
+from wairu.sessions.conversation_index import conversation_positions, conversation_turn
 from wairu.sessions.journal import UninitializedJournal, format_elapsed_us
 from wairu.sessions.recorded_http import format_wire, summarize_wire, valid_wire
 from wairu.sessions.trace_http import HttpProjection, http_fields
@@ -324,9 +324,13 @@ def conversation_provider_attempts(journal, workspace, parent, *, instance=None,
     return attempts
 
 
-def parse_turn_attempt_options(terms, *, default_turn=None):
-    usage = "Use /status attempts [--turn TURN_ID] [--before RECEIPT] [--limit N]."
-    fields = {"--turn": "turn_id", "--limit": "limit", "--before": "before"}
+def parse_turn_attempt_options(terms, *, default_turn=None, usage_command=False):
+    fields = {"--limit": "limit", "--before": "before"}
+    if usage_command:
+        usage = "Use /usage {last|turn TURN_ID} --attempts [--before RECEIPT] [--limit N]."
+    else:
+        usage = "Use /status attempts [--turn TURN_ID] [--before RECEIPT] [--limit N]."
+        fields["--turn"] = "turn_id"
     options = {}
     if len(terms) % 2:
         raise ValueError(usage)
@@ -344,18 +348,22 @@ def parse_turn_attempt_options(terms, *, default_turn=None):
         else:
             raise ValueError(usage)
     options.setdefault("turn_id", default_turn)
-    if options["turn_id"] is None or not 1 <= options.get("limit", 12) <= 50 or options.get("before", 1) < 1:
+    if ((options["turn_id"] is None and not usage_command)
+            or not 1 <= options.get("limit", 12) <= 50 or options.get("before", 1) < 1):
         raise ValueError(usage)
     return options
 
 
-def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, before=None, include_timing=True):
+def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, before=None,
+                       include_timing=True, include_usage=False):
     """Read request boundaries and optional transport evidence from the same journal snapshot."""
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.turn_recovery import turn_recovery_in
-    from wairu.sessions.turn_usage import model_request_records
+    from wairu.sessions.turn_usage import add_request_usage, model_request_records
 
-    turn_id = UUID(turn_id).hex
+    turn_id = UUID(turn_id).hex if turn_id is not None else None
+    if turn_id is None and parent is None:
+        raise ValueError("Select a recorded conversation or enter a turn ID")
     if type(limit) is not int or not 1 <= limit <= 50:
         raise ValueError("Use an attempt history limit between 1 and 50")
     if before is not None and (type(before) is not int or before < 1):
@@ -363,13 +371,16 @@ def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, be
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            stream = db.execute("SELECT parent FROM streams WHERE workspace=? AND category='coding' AND id=?",
-                                (workspace, turn_id)).fetchone()
-            if parent is not None and conversation_parent(db, workspace, turn_id) != parent:
-                raise ValueError("Unknown recorded turn in this conversation")
+            if parent is not None:
+                stream = conversation_turn(db, workspace, parent, turn_id)
+                if stream is None:
+                    raise ValueError("Unknown recorded turn in this conversation")
+            else:
+                stream = db.execute("SELECT id, parent FROM streams WHERE workspace=? AND category='coding' AND id=?",
+                                    (workspace, turn_id)).fetchone()
             if stream is None:
                 raise ValueError("Unknown recorded turn in this workspace")
-            turn = CodingReceipts(journal, workspace, turn_id, parent=stream["parent"])
+            turn = CodingReceipts(journal, workspace, stream["id"], parent=stream["parent"])
             turn.load_in(db)
             if before is not None and before > turn.tail:
                 raise ValueError("The request cursor is ahead of the turn journal")
@@ -377,6 +388,8 @@ def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, be
             page = [row for row in reversed(model_request_records(db, turn, snapshot, include_timing=include_timing))
                     if before is None or row["request_sequence"] < before][:limit + 1]
             page, more = page[:limit], len(page) > limit
+            if include_usage:
+                add_request_usage(db, turn, page)
             for row in page:
                 if outcome := provider_outcomes_in(db, turn.id, attempt_sequence=row["request_sequence"], step=row["step"]):
                     row["provider_outcome"] = outcome
@@ -422,6 +435,8 @@ def valid_turn_attempts(report, turn_id, *, before, limit):
 
 
 def turn_attempt_rows(report):
+    from wairu.sessions.spending import format_usd
+
     rows = [("Recorded turn", f"{report['turn_id']} · journal #{report['through_seq']}")]
     if not report["requests"]:
         rows.append(("Model requests", "No requests in this page"))
@@ -439,6 +454,28 @@ def turn_attempt_rows(report):
             rows.extend(("Provider route", format_route_outcome(route, transport=True)) for route in outcome["routes"])
         else:
             rows.append(("Provider route", "No saved transport observation"))
+        if "usage" in request:
+            usage = request["usage"]
+            if usage is None:
+                rows.append(("Model usage", "Unavailable"))
+            else:
+                fields = usage["fields"]
+                counts = [f"{fields[key]:,}" if key in fields else "unknown"
+                          for key in ("prompt_tokens", "completion_tokens")]
+                details = f"{counts[0]} in / {counts[1]} out · {usage['source']}"
+                instance = fields.get("configured_instance") or fields.get("provider")
+                if model := fields.get("model"):
+                    details += f" · {instance}:{model}" if instance else f" · {model}"
+                rows.append(("Model usage", details))
+                for key, label in (("cached_tokens", "Cache read"), ("cache_write_tokens", "Cache write"),
+                                   ("reasoning_tokens", "Reasoning")):
+                    if key in fields:
+                        rows.append((label, f"{fields[key]:,} tokens"))
+                if "reported_cost_usd" in fields:
+                    fee = fields["reported_cost_usd"]
+                    rows.append(("Reported fee", f"${fee or 0} USD"))
+            if "budget_settled_nano_usd" in request:
+                rows.append(("Budget settlement", format_usd(request["budget_settled_nano_usd"]) + " USD"))
     if cursor := report["next_before"]:
         rows.append(("Older requests", f"--before {cursor}"))
     return rows

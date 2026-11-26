@@ -2554,6 +2554,7 @@ class REPLCommandHandler:
             "/usage [session|run|last]    Saved conversation, process, or latest turn\n"
             "/usage recorded           Read this conversation's journaled model steps\n"
             "/usage turn TURN_ID        Inspect a recorded turn in this conversation\n"
+            "/usage {last|turn TURN_ID} --attempts [--before RECEIPT] [--limit N]   Usage by model request\n"
             "/usage budget [BUDGET_ID|list]   Inspect workspace spending by workload\n"
             "/usage account [INSTANCE]  Query the provider for an account balance"
         ),

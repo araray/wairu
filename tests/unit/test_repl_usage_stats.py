@@ -739,8 +739,29 @@ async def test_recorded_conversation_usage_survives_missing_store_and_route_swit
     assert rows["Step 1 · request #2"].startswith("not sent · receipt #3 · ")
     assert rows["Step 1 · request #2"].endswith(" to receipt")
     assert rows["Provider route"] == "No saved transport observation"
+    command = f"turn {retried} --attempts"
+    details = await usage_rows(session(client=None), f"{command} --limit 1")
+    assert ("Model usage", "20 in / 4 out · provider-reported · gateway:org/model") in details
+    assert ("Cache read", "8 tokens") in details
+    assert ("Reasoning", "0 tokens") in details
+    assert ("Reported fee", "$0 USD") in details
+    assert ("Older requests", "--before 4") in details
+    previous = dict(await usage_rows(session(client=None), f"{command} --before 4"))
+    assert previous["Step 1 · request #2"].startswith("not sent")
+    assert previous["Model usage"] == "Unavailable" and "Reported fee" not in previous
+    last = dict(await usage_rows(session(client=None), "last --attempts"))
+    assert last["Model usage"] == "Unavailable"
+    assert last["Recorded turn"].split()[0] != retried
+    cli = CliRunner().invoke(turn_app, ["usage", retried, "--attempts", "--json"])
+    assert cli.exit_code == 0, cli.output
+    newest, oldest = json.loads(cli.output)["requests"]
+    assert newest["usage"] == measured and newest["provider_outcome"]["routes"] == routes
+    assert oldest["usage"] is None
+    assert "usage" not in latest
     with pytest.raises(ValueError, match="Unknown recorded turn in this conversation"):
         await status_rows(session(client=None), f"attempts --turn {neighbor}")
+    with pytest.raises(ValueError, match="Unknown recorded turn in this conversation"):
+        await usage_rows(session(client=None), f"turn {neighbor} --attempts")
 
 
 async def test_usage_keeps_the_live_slice_and_context_identity_when_storage_yields():

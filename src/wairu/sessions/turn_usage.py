@@ -7,7 +7,7 @@ import sqlite3
 from collections import Counter
 from collections.abc import Mapping
 
-from wairu.sessions.conversation_index import INTERACTIVE_TURN
+from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_turn
 from wairu.sessions.journal import UninitializedJournal, journal_elapsed_us, summarize_intervals
 from wairu.sessions.provider_tool_usage import (
     provider_tool_usage_fields,
@@ -52,7 +52,7 @@ def valid_model_usage(receipt):
                  {"prompt_tokens", "completion_tokens"} <= receipt["fields"].keys()))
 
 
-def _model_steps(db, turn):
+def _model_step_receipts(db, turn, step_numbers):
     from wairu.sessions.spending import BudgetLedger
 
     ledger = BudgetLedger(turn.journal, turn.workspace) if turn.budget_id else None
@@ -61,25 +61,51 @@ def _model_steps(db, turn):
         owner = turn.budget_owner
         attempts = ledger.status_in(db, turn.budget_id, attempts=True, owner_prefix=owner)["attempts"]
         charges = {row["id"]: row for row in attempts if row["owner"] == owner}
-    for step in turn.steps.values():
+    for number in step_numbers:
+        step = turn.steps[number]
+        settled = None
         if spend := step.get("spend"):
             tokens = {key: spend[key] for key in ("prompt_tokens", "completion_tokens")}
             quote = turn.pool.quote(spend) if turn.pool else None
             ledger.check_settled(db, turn.budget_id, owner, spend["attempt"], spend["model"], tokens, quote=quote)
+            settled = charges[spend["attempt"]]
         usage = step.get("model_usage")
         if usage and (not spend or usage["source"] == "provider-reported"):
-            yield usage
+            yield number, usage, settled
         elif spend:
-            quote = charges[spend["attempt"]]["quote"]
+            quote = settled["quote"]
             route = {key: quote[key] for key in ("provider", "configured_instance") if key in quote}
             fee = usage["fields"].get("reported_cost_usd") if usage else None
-            yield {"source": "spending receipt", "fields": {**route, "model": spend["model"], **tokens,
-                   **({"reported_cost_usd": fee} if fee is not None else {})}}
+            yield number, {"source": "spending receipt", "fields": {**route, "model": spend["model"], **tokens,
+                           **({"reported_cost_usd": fee} if fee is not None else {})}}, settled
         else:
             # Older admissions identify the assistant for native calls and
             # saved final boundaries. Some older steps have only a reply count.
             assistant = step.get("assistant_id") or step.get("fork_boundary", {}).get("assistant_id") or step.get("request_id")
-            yield {"assistant_id": assistant if isinstance(assistant, str) and assistant else None}
+            yield number, {"assistant_id": assistant if isinstance(assistant, str) and assistant else None}, settled
+
+
+def _model_steps(db, turn):
+    for _, usage, _ in _model_step_receipts(db, turn, turn.steps):
+        yield usage
+
+
+def add_request_usage(db, turn, page):
+    """Attach usage to the exact settlement, even when a step was resent."""
+    settled_requests = {}
+    for request in page:
+        request["usage"] = None
+        step = request["step"]
+        if (request["state"] == "settled" and step in turn.step_sequences
+                and request["boundary_sequence"] == turn.step_sequences[step]):
+            settled_requests[step] = request
+    if not settled_requests:
+        return
+    for step, usage, settlement in _model_step_receipts(db, turn, settled_requests):
+        if "fields" in usage:
+            settled_requests[step]["usage"] = usage
+        if settlement is not None:
+            settled_requests[step]["budget_settled_nano_usd"] = settlement["settled"]
 
 
 def model_request_records(db, turn, snapshot, *, include_timing=False):
@@ -204,12 +230,7 @@ def _read_turn_usage(journal, workspace, parent, turn_id):
                     (workspace, turn_id),
                 ).fetchone()
             else:
-                row = db.execute(f"""
-                    SELECT s.id, s.parent FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
-                    WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
-                        AND (? IS NULL OR s.id=?)
-                    ORDER BY opening.rowid DESC LIMIT 1
-                """, (workspace, parent, turn_id, turn_id)).fetchone()
+                row = conversation_turn(db, workspace, parent, turn_id)
             if row is None:
                 return None
             turn = CodingReceipts(journal, workspace, row["id"], parent=row["parent"])

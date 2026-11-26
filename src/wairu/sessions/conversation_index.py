@@ -58,6 +58,16 @@ def conversation_parent(db, workspace, anchor):
     return row["parent"] if row else None
 
 
+def conversation_turn(db, workspace, parent, turn_id=None):
+    """Find an interactive turn by ID or by most recent admission."""
+    return db.execute(f"""
+        SELECT s.id, s.parent FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+        WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+            AND (? IS NULL OR s.id=?)
+        ORDER BY opening.rowid DESC LIMIT 1
+    """, (workspace, parent, turn_id, turn_id)).fetchone()
+
+
 def conversation_positions(db, workspace, parent):
     """Return the scoped query and bindings for the conversation's stable append order."""
     if has_conversation_index(db):

@@ -47,15 +47,22 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         if len(fields) > 2:
             raise ValueError("Use /usage budget [BUDGET_ID|list].")
         return await _budget_usage_rows(session, fields[1] if len(fields) == 2 else None)
-    if len(fields) == 2 and fields[0].lower() == "turn":
+    if len(fields) >= 2 and fields[0].lower() == "turn":
         try:
             turn_id = UUID(fields[1]).hex
         except ValueError:
             raise ValueError("Enter a turn ID with /usage turn TURN_ID.") from None
-        return await _last_turn_usage_rows(session, turn_id=turn_id, explicit=True)
+        if fields[2:3] == ["--attempts"]:
+            return await _turn_attempt_usage_rows(session, turn_id, fields[3:])
+        if len(fields) == 2:
+            return await _last_turn_usage_rows(session, turn_id=turn_id, explicit=True)
+    if len(fields) >= 2 and fields[0].lower() == "last" and fields[1] == "--attempts":
+        if activity and activity.current_turn_meter is not None and not activity.recorded_turn_id:
+            return [("Model requests", "No journaled request is available for the active turn")]
+        return await _turn_attempt_usage_rows(session, activity.recorded_turn_id if activity else None, fields[2:])
     scope = args.strip().lower()
     if scope not in {"", "session", "run", "last", "recorded"}:
-        raise ValueError("Use /usage [session|run|last|recorded], /usage turn TURN_ID, "
+        raise ValueError("Use /usage [session|run|last|recorded], /usage {last|turn TURN_ID} [--attempts], "
                          "/usage budget [BUDGET_ID|list], or /usage account [INSTANCE].")
 
     if scope == "recorded":
@@ -981,6 +988,25 @@ async def _last_turn_usage_rows(session, *, turn_id: str | None = None, explicit
     return await recorded_turn_usage_rows(
         report, journal, workspace, client=getattr(session, "_llmcore", None), title=title,
     )
+
+
+async def _turn_attempt_usage_rows(session, turn_id, terms) -> Rows:
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.recorded_provider import parse_turn_attempt_options, read_turn_attempts, turn_attempt_rows
+
+    options = parse_turn_attempt_options(terms, default_turn=turn_id, usage_command=True)
+    parent = _text(session.get_session_info().get("session_id"))
+    if parent is None:
+        raise ValueError("No recorded conversation is selected")
+    try:
+        report = await asyncio.to_thread(
+            read_turn_attempts, default_journal(), str(Path.cwd().resolve()), parent=parent, include_usage=True,
+            **options,
+        )
+    except (OSError, sqlite3.Error) as exc:
+        logger.debug("Recorded request usage unavailable (%s)", type(exc).__name__)
+        raise ValueError("Could not read recorded request usage for this turn") from None
+    return turn_attempt_rows(report)
 
 
 async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, title="Recorded turn") -> Rows:

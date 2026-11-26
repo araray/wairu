@@ -106,7 +106,13 @@ def turn_recovery(turn_id: str, json_output: bool = typer.Option(False, "--json"
 
 
 @app.command("usage")
-def turn_usage(turn_id: str, json_output: bool = typer.Option(False, "--json")) -> None:
+def turn_usage(
+    turn_id: str,
+    json_output: bool = typer.Option(False, "--json"),
+    attempts: bool = typer.Option(False, "--attempts", help="Show usage and transport observations per request."),
+    limit: int | None = typer.Option(None, "--limit", min=1, max=50, help="Page size for --attempts (default 12)."),
+    before: int | None = typer.Option(None, "--before", min=1, help="With --attempts, read requests older than this receipt."),
+) -> None:
     """Show a recorded turn's model, tool, timing, and worker usage."""
     from wairu.repl.usage_stats import recorded_turn_usage_rows
     from wairu.sessions.turn_usage import read_turn_usage
@@ -114,6 +120,15 @@ def turn_usage(turn_id: str, json_output: bool = typer.Option(False, "--json")) 
     workspace = str(Path.cwd().resolve())
     journal = default_journal()
     try:
+        if attempts:
+            from wairu.sessions.recorded_provider import read_turn_attempts, turn_attempt_rows
+
+            report = read_turn_attempts(journal, workspace, turn_id, limit=limit or 12, before=before, include_usage=True)
+            typer.echo(json.dumps(report, ensure_ascii=False) if json_output else
+                       "\n".join(f"{label}: {value}" for label, value in turn_attempt_rows(report)))
+            return
+        if limit is not None or before is not None:
+            raise ValueError("--limit and --before require --attempts")
         report = read_turn_usage(journal, workspace, UUID(turn_id).hex)
         if report is None:
             raise ValueError("Unknown recorded turn in this workspace")

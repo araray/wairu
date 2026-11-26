@@ -116,6 +116,10 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
             peer.terminal("Saved model steps · 1 record · 1 provider-reported".encode())
             peer.terminal("Recorded input / output · 20 / 5 tokens · 25 total".encode())
             peer.terminal(f"Turn spending · USD · {format_usd(balance['settled'])} settled".encode())
+            peer.send(b"/usage last --attempts\r")
+            peer.terminal(b"Step 1")
+            peer.terminal("Model usage · 20 in / 5 out · provider-reported".encode())
+            peer.terminal(f"Budget settlement · {format_usd(balance['settled'])} USD".encode())
             assert ledger.status(budget, attempts=True) == balance
             assert len(model.requests) == 1 and source.read_text() == fixture.ORIGINAL
             peer.send(b"/allow 1\r")
