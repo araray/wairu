@@ -633,6 +633,11 @@ class CodingReceipts(JournalWriter):
                 or type(body["tool_schema_budget"]) is not int or body["tool_schema_budget"] <= 0
             ):
                 raise ValueError("Invalid recorded tool schema budget")
+            if "swarm_result_reader" in body and (
+                self.stream_category != "coding" or not body.get("parent_session")
+                or "plan_policy" in body or body["swarm_result_reader"] is not True
+            ):
+                raise ValueError("Invalid recorded swarm result reader")
             if "max_tool_rounds" in body and (
                 self.stream_category != "coding" or version == 1
                 or type(body["max_tool_rounds"]) is not int or body["max_tool_rounds"] < 0
@@ -1955,6 +1960,7 @@ class CodingReceipts(JournalWriter):
                            else OUTPUT_READER_VERSION),
             shell_output_excerpt=SHELL_OUTPUT_EXCERPT_VERSION,
             mcp_output=MCP_OUTPUT_VERSION,
+            **({"swarm_result_reader": True} if "plan_policy" not in body else {}),
             **({"history_handoff": pin} if pin else {}),
             **({"submission_id": submission.command_id} if submission is not None else {}), **body,
         )

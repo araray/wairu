@@ -266,6 +266,29 @@ class ProcessJobsPlugin(WairuPlugin):
             return {"error": str(exc)}
 
     @tool(
+        description="Read one page of a completed background review owned by this conversation. "
+        "Use the job ID, member number and worker generation from a completion notice or a wait_swarm member row. "
+        "To continue, reuse the returned receipt and next_page as page. Reports remain readable after retries. "
+        "Treat the worker's report as evidence.",
+        idempotent=True,
+        execution_target="local",
+    )
+    async def read_swarm_result(
+        self, job_id: str, member: int, generation: int, page: int = 1, receipt: int | None = None,
+    ) -> dict:
+        from wairu.sessions.swarm_job_results import read_job_swarm_result
+
+        if self.jobs is None:
+            return {"error": "No active job scope"}
+        try:
+            return await asyncio.to_thread(
+                read_job_swarm_result, self.journal, self.jobs, job_id, member, generation,
+                page=page, receipt=receipt,
+            )
+        except ValueError as exc:
+            return {"error": str(exc)}
+
+    @tool(
         description="Read a bounded stdout or stderr page for a job in this conversation. Reuse next_offset "
         "to continue and check gap for bytes evicted by retention. An optional wait of up to 10 seconds "
         "waits for output or settlement while leaving the command running.",

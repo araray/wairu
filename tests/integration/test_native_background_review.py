@@ -73,6 +73,7 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
     settled_parent = "The parent received the first review."
     next_prompt = "Is the other review available now?"
     next_response = "The other review is ready."
+    slow_finding = "Reviewer two checked the fixture.\n" + "review context " * 160 + "FINAL-SLOW-CHECK."
     notice = "Wairu observed these background reviewer completions."
     own_source = "The parent examined this file while the other reviewer worked."
     held, release, parent_seen_job = threading.Event(), threading.Event(), threading.Event()
@@ -88,7 +89,23 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 [launch] = launches
                 assert f"Job {launch['job_id']}, member 2, generation 1: completed" in request
                 assert "member 1, generation 1" not in request
+                assert "read_swarm_result" in names and "Use read_swarm_result" in request
+                assert "FINAL-SLOW-CHECK." not in request
+                return "slow-page-one", "read_swarm_result", {"job_id": launch["job_id"], "member": 2, "generation": 1}
+            if len(second := replacement.native_feedback(messages, "slow-page-two")) == 2:
+                page = json.loads(second[1][1])
+                first = json.loads(replacement.native_feedback(messages, "slow-page-one")[1][1])
+                assert page["receipt"] == first["receipt"] and page["next_page"] is None
+                assert first["text"] + page["text"] == slow_finding
                 return next_response
+            if len(first := replacement.native_feedback(messages, "slow-page-one")) == 2:
+                page = json.loads(first[1][1])
+                assert page["state"] == "completed" and "FINAL-SLOW-CHECK." not in page["text"]
+                assert page["next_page"] == 2
+                return "slow-page-two", "read_swarm_result", {
+                    "job_id": page["job_id"], "member": page["member"], "generation": page["generation"],
+                    "receipt": page["receipt"], "page": page["next_page"],
+                }
             if request == parent_prompt:
                 assert {"start_swarm_review", "wait_swarm"} <= names
                 return "launch-reviews", "start_swarm_review", {
@@ -99,6 +116,7 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                 report = json.loads(done[1][1])
                 assert report["batch_state"] == "open" and not report["timed_out"]
                 assert report["members"][0]["summary"].startswith(finding)
+                assert report["members"][0]["receipt"] > 0
                 assert report["members"][1]["state"] == "started"
                 assert notice not in request
                 return settled_parent
@@ -143,7 +161,7 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                     held.set()
                     if not release.wait(45):
                         raise ValueError("The test never released the second reviewer")
-                    return "Reviewer two checked the fixture. GOAL_COMPLETE"
+                    return slow_finding + " GOAL_COMPLETE"
 
                 return finish
             assert "fast.txt" in request
@@ -298,7 +316,7 @@ def test_avui_native_review_proposal_is_approved_and_runs_independently(tmp_path
                         peer.terminal(b"turn 2")
                         peer.send(b"/quit\r")
                         assert peer.process.wait(timeout=10) == 0
-                    assert len(script.requests) == 7
+                    assert len(script.requests) == 9
                     latest = journal.streams(workspace, "coding", limit=1)[0]["id"]
                     assert latest != turn["id"]
                     assert read_conversation_swarm_usage(journal, workspace, "owner", turn_id=latest) is None

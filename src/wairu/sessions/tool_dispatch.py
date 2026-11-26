@@ -133,6 +133,7 @@ from wairu.sessions.process_jobs import (
     JOB_START_TOOLS,
     JOB_WAIT_TOOLS,
     MAX_JOB_WAIT_SECONDS,
+    READ_SWARM_RESULT,
     START_CODE_INDEX,
     START_TERMINAL,
     STEER_SWARM,
@@ -2412,6 +2413,9 @@ class ToolDispatcher:
         tool_entries = [(td, source) for td, source in tool_entries
                         if td.name not in SWARM_JOB_APPROVAL_TOOLS or not _native_job_plugin(td, td.name)
                         or (source is None and self.coding_loop and _recorded_swarm_job_store(td, receipts, self._hooks))]
+        if receipts and not receipts.opened.get("swarm_result_reader"):
+            tool_entries = [(td, source) for td, source in tool_entries
+                            if td.name != READ_SWARM_RESULT or not _native_job_plugin(td, READ_SWARM_RESULT)]
         job_waits = [td for td, source in tool_entries if source is None and td.name in JOB_WAIT_TOOLS
                      and _native_job_plugin(td, td.name)]
         review_jobs = next((_recorded_job_store(td, receipts, WAIT_SWARM) for td in job_waits
@@ -3398,9 +3402,13 @@ class ToolDispatcher:
                 if len((prepared_options.get("request_guidance") or "").encode()) > MAX_GUIDANCE_BYTES:
                     raise UnsettledTurn("context_instructions_overflow", "Required workspace and steering guidance exceeds the byte limit")
             owner_retry = receipts.pending_provider_retry
-            reviews = await self._review_notice_input(receipts, step, review_jobs, prepared_options)
+            result_reader = bool(receipts.opened.get("swarm_result_reader")) and any(
+                tool.name == READ_SWARM_RESULT for tool in options.get("tools") or ()
+            )
+            reviews = await self._review_notice_input(receipts, step, review_jobs, prepared_options,
+                                                      result_reader=result_reader)
             if reviews and reviews["records"]:
-                guidance = review_notice_guidance(reviews["records"])
+                guidance = review_notice_guidance(reviews["records"], result_reader=result_reader)
                 if prior_guidance := prepared_options.get("request_guidance"):
                     guidance = f"{prior_guidance}\n\n{guidance}"
                 prepared_options = {**prepared_options, "request_guidance": guidance}
@@ -3600,7 +3608,7 @@ class ToolDispatcher:
                     await stop_context_retry(receipts, step, exc.detail, not_sent=True)
                 raise
 
-    async def _review_notice_input(self, receipts, step, jobs, options):
+    async def _review_notice_input(self, receipts, step, jobs, options, *, result_reader=False):
         previous = receipts.provider_attempt or {}
         replay = previous.get("step") == step
         if replay:
@@ -3624,7 +3632,7 @@ class ToolDispatcher:
                 categories = [item.strip() for item in order.split(",")]
                 if any(categories.count(key) != 1 for key in ("system_history", "final_user_query")):
                     return {"after": packet["after"], "records": []}
-            text = review_notice_guidance(packet["records"])
+            text = review_notice_guidance(packet["records"], result_reader=result_reader)
             size = len((options.get("request_guidance") or "").encode()) + len(text.encode()) + 2
             if size > MAX_GUIDANCE_BYTES:
                 if replay:
@@ -5021,9 +5029,14 @@ class ToolDispatcher:
                 foreground = self._foreground_binding(tool_def, receipts, step, call)
             job_wait_until = (repeat_read or {}).get("job_wait_until")
             pure_managed_read = managed_scope and call["name"] in MANAGED_JOB_READS and not has_tool_hooks
+            pure_swarm_result_read = (
+                receipts and tool_def.name == READ_SWARM_RESULT and tool_source is None and not has_tool_hooks
+                and _recorded_job_store(tool_def, receipts, READ_SWARM_RESULT)
+            )
             capture_edit = None
             if receipts and not (
                 pure_output_read or pure_catalog_read or pure_worker_read or pure_managed_read or planning_read or repeat_read
+                or pure_swarm_result_read
             ):
                 # A pre/post hook can have its own external effects. In that case
                 # file bytes alone cannot establish the outcome of the invocation.

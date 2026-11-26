@@ -14,10 +14,48 @@ from wairu.sessions.process_jobs import (
 )
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_submissions import operator_manifest
-from wairu.sessions.swarm_view import clip_swarm_text
+from wairu.sessions.swarm_view import clip_swarm_text, select_worker_attempt, worker_result_page, worker_result_ref
 
 _PENDING = {"queued", "started", "stop_requested"}
 _MAX_SELECTED = 4
+
+
+def _admitted_roster(journal, workspace, binding):
+    batch = binding["batch"]
+    opening = operator_manifest(journal, workspace, batch)
+    if opening is None:
+        return None
+    marker = opening["operator_submission"]
+    if marker["version"] == 2 or marker["sha256"] != binding["sha256"]:
+        raise JobError("The admitted batch differs from this background job")
+    return read_swarm(journal, workspace, batch, include_result_sequences=True)
+
+
+def read_job_swarm_result(journal, jobs, job_id, member, generation, *, page=1, receipt=None):
+    """Read a completed finding by its original worker generation."""
+    if type(member) is not int or not 1 <= member <= MAX_MEMBERS:
+        raise JobError("Select a positive swarm member number")
+    if type(generation) is not int or not 0 < generation < 2**63:
+        raise JobError("Select the worker generation reported in the completion or wait result")
+    if (type(page) is not int or page < 1
+            or (receipt is not None and (type(receipt) is not int or not 0 < receipt < 2**63))):
+        raise JobError("Select a positive result page and receipt")
+
+    binding = jobs.swarm_review(job_id)
+    roster = _admitted_roster(journal, jobs.workspace, binding)
+    if roster is None:
+        raise JobError("The background review has not been admitted")
+    _, attempt = select_worker_attempt(roster, member, generation)
+    ref = worker_result_ref(binding["batch"], member, attempt)
+    if ref is None or attempt["state"] != "completed":
+        raise JobError("This worker generation has no completed finding")
+    if receipt is not None and receipt != ref.receipt:
+        raise JobError("The worker result receipt does not match the requested receipt")
+    # The model sees the finding only. Internal errors and the worker's
+    # transcript stay in their operator inspection surfaces.
+    summary = attempt["result"].get("summary")
+    view = worker_result_page(ref, {**attempt, "result": {"summary": summary}}, page)
+    return {**view.record(), "job_id": job_id, "next_page": page + 1 if page < view.count else None}
 
 
 def _selected_status(journal, jobs, job_id, binding, generation, members):
@@ -25,14 +63,10 @@ def _selected_status(journal, jobs, job_id, binding, generation, members):
     batch = binding["batch"]
     workspace = jobs.workspace
     report = {"job_id": job_id, "job_state": job["state"], "batch_id": batch, "members": []}
-    opening = operator_manifest(journal, workspace, batch)
-    if opening is None:
+    roster = _admitted_roster(journal, workspace, binding)
+    if roster is None:
         return {**report, "batch_state": "awaiting_admission" if job["state"] in ACTIVE_JOB_STATES else "not_admitted"}
-    marker = opening["operator_submission"]
-    if marker["version"] == 2 or marker["sha256"] != binding["sha256"]:
-        raise JobError("The admitted batch differs from this background job")
 
-    roster = read_swarm(journal, workspace, batch)
     if generation != roster["generation"]:
         return {**report, "batch_state": "generation_changed", "generation": roster["generation"]}
     if any(ordinal > len(roster["members"]) for ordinal in members):
@@ -43,6 +77,7 @@ def _selected_status(journal, jobs, job_id, binding, generation, members):
         report["members"].append({
             "ordinal": ordinal, "generation": member.get("generation", 1), "state": member["state"],
             "agent_id": member["agent_id"],
+            **({"receipt": member["result_sequence"]} if "result_sequence" in member else {}),
             **{key: clip_swarm_text(result[key], cap) for key, cap in (("summary", 1536), ("recovery_state", 128))
                if isinstance(result.get(key), str) and result[key]},
         })

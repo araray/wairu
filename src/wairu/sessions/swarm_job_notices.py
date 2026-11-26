@@ -205,10 +205,14 @@ def select_review_notices(turn, jobs):
     return {"after": after, "records": page["records"]}
 
 
-def review_notice_guidance(rows):
+def review_notice_guidance(rows, *, result_reader=False):
+    instruction = (
+        "Use read_swarm_result with the job ID, member and worker generation to read a completed finding."
+        if result_reader else
+        "Use wait_swarm with the job ID, member and generation to read a finding when needed."
+    )
     return (
-        "Wairu observed these background reviewer completions. Use wait_swarm with the job ID, member and "
-        "generation to read a finding when needed.\n" + "\n".join(
+        f"Wairu observed these background reviewer completions. {instruction}\n" + "\n".join(
             f"Job {row['job_id']}, member {row['member']}, generation {row['generation']}: {row['state']}"
             for row in rows
         )

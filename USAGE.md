@@ -1485,7 +1485,12 @@ with `--after` to follow completions in arrival order.
 
 In recorded Lite chat with `wait_swarm` available, Wairu also includes recent
 reviewer notices in the next model request. The notice identifies the job,
-member and generation. The model can then read the finding with `wait_swarm`.
+member and worker generation.
+The `read_swarm_result` tool opens the exact completed report using the job
+ID, member and worker generation from the notice or a `wait_swarm` member
+row. Pass the returned `receipt` and `next_page` to continue reading the
+same report, even after another worker retries. `wait_swarm` reports the
+current batch generation for waiting or steering.
 Wairu starts tracking notices with the first eligible recorded request and
 carries pending notices across turns in that conversation. The notices use
 normal model steps. If a notice will not fit, Wairu defers it to a later step.

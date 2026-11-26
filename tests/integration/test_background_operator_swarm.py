@@ -27,7 +27,7 @@ from wairu.repl.swarm_launch import (
 )
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError, ProcessJobs
-from wairu.sessions.swarm_job_results import wait_for_swarm
+from wairu.sessions.swarm_job_results import read_job_swarm_result, wait_for_swarm
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
@@ -1132,6 +1132,15 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
         recorded = read_swarm(journal, workspace, batch, include_result_sequences=True)
         assert all(row["receipt"] == recorded["members"][row["member"] - 1]["result_sequence"]
                    for row in [newest, *older["records"]])
+        finding = next(row for row in older["records"] if row["member"] == 1)
+        saved = read_job_swarm_result(journal, jobs, finding["job_id"], 1, 1, receipt=finding["receipt"])
+        assert (saved["text"], saved["generation"], saved["next_page"]) == ("Verified alpha.txt.", 1, None)
+        with pytest.raises(JobError, match="does not match"):
+            read_job_swarm_result(journal, jobs, finding["job_id"], 1, 1, receipt=newest["receipt"])
+        with pytest.raises(JobError, match="scope"):
+            read_job_swarm_result(journal, other.jobs, finding["job_id"], 1, 1)
+        with pytest.raises(JobError, match="no completed finding"):
+            read_job_swarm_result(journal, jobs, finding["job_id"], 3, 1)
 
         if backend == "avui" and not retry_fails:
             result = subprocess.run([str(entry), "--config", str(profile), "jobs", "reviews", "--session", "owner",
@@ -1392,6 +1401,8 @@ async def test_local_job_label_does_not_authorize_swarm_results(tmp_path, monkey
     ordinary = jobs.start(["/bin/true"], label=f"Swarm review {batch}")
     with pytest.raises(JobError, match="owned by this conversation"):
         await wait_for_swarm(journal, jobs, ordinary["job_id"], [1], 0)
+    with pytest.raises(JobError, match="owned by this conversation"):
+        read_job_swarm_result(journal, jobs, ordinary["job_id"], 1, 1)
     assert "swarm_batch" not in jobs.inspect(ordinary["job_id"])
 
     typed = jobs.start(["/bin/true"], swarm_review={"batch": batch, "sha256": "0" * 64})
