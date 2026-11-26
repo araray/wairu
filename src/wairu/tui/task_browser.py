@@ -26,12 +26,13 @@ from wairu.tui.worker_live_view import WorkerLiveDialog
 
 class TaskBrowser(Stack):
     def __init__(self, store, rows, close, open_council, review_comparison, review_edit=None, *,
-                 review_page=None, review_before=None, review_result=None, launch_swarm=None):
+                 review_page=None, review_before=None, review_result=None, review_batch=None, launch_swarm=None):
         self.store, self.close = store, close
         self.open_council = open_council
         self.review_comparison = review_comparison
         self.review_edit = review_edit
         self.review_result = review_result
+        self.review_batch = review_batch
         self.launch_swarm = launch_swarm
         self.batch = self.worker = self.output = self.operation = None
         self.swarm_tree_view = self.tree_root = None
@@ -223,9 +224,16 @@ class TaskBrowser(Stack):
             else:
                 self._request_retry(targets)
         elif key == "v" and self.batch:
+            position = self._selected_worker()
             if self.operation is not None and not self.operation.done():
                 self.hint.set_text("Wait for the roster to finish updating, then press v again.")
-            elif target := self.council_targets.get(self._selected_worker()):
+            elif position == self.batch and self.review_batch is not None and self.council_targets:
+                refs = tuple(self.result_targets[key][-1] for key in self.council_targets if key in self.result_targets)
+                if refs:
+                    self.review_batch(self, refs)
+                else:
+                    self.hint.set_text("No completed results have a saved receipt.")
+            elif target := self.council_targets.get(position):
                 self.open_council(self, self.batch, *target)
             else:
                 self.hint.set_text("Select a completed reviewer with a saved finding.")
@@ -453,7 +461,7 @@ class TaskBrowser(Stack):
              + plain_output(f"{node['state'].replace('_', ' ')} · {node['label']}")}
             for key, node in self.nodes.items()
         ], previous)
-        self._show_detail(self.nodes.get(self.worker, self.nodes[self.batch])["detail"])
+        self._show_detail(self._worker_detail(self.worker))
         back = "Esc tasks"
         if self.tree_root:
             back = "Esc root roster"
@@ -492,6 +500,12 @@ class TaskBrowser(Stack):
         if self.council_targets:
             actions.append("v council")
         self.hint.set_text(" · ".join(actions))
+
+    def _worker_detail(self, position):
+        detail = self.nodes.get(position, self.nodes[self.batch])["detail"]
+        if position in (None, self.batch) and self.review_batch is not None and self.council_targets:
+            return f"{len(self.council_targets)} completed findings · v opens a council\n\n{detail}"
+        return detail
 
     async def _follow_swarm(self, batch):
         while self.batch == batch:
@@ -848,7 +862,7 @@ class TaskBrowser(Stack):
             self._start(self._read_inbox_message, self.inbox_position, key)
         elif self.batch and key in self.nodes:
             self.worker = key
-            self._show_detail(self.nodes[key]["detail"])
+            self._show_detail(self._worker_detail(key))
             self._focus(self.detail)
         elif row := self.rows.get(key):
             if row["kind"] == "swarm":

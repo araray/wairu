@@ -182,7 +182,7 @@ class WairuAvui:
             quit_terminal=lambda: self.app.stop(reason="quit confirmed"),
         ))
         self.picker = None
-        self._council_result_source = None
+        self._council_task_source = None
         self.file_picker = None
         self.code_search = None
         self.skill_picker = None
@@ -1665,7 +1665,7 @@ class WairuAvui:
             if not self._closing:
                 browser = TaskBrowser(store, rows, self._close_tasks, self._tasks_council, self._review_swarm_comparison,
                                       review_edit=self._tasks_edit_council, review_page=history, review_before=before,
-                                      review_result=self._tasks_result_council,
+                                      review_result=self._tasks_result_council, review_batch=self._tasks_batch_council,
                                       launch_swarm=self._launch_from_tasks if swarms_only else None)
                 self._mount_view(browser, browser.selection)
                 self.task_browser = browser
@@ -1698,6 +1698,12 @@ class WairuAvui:
                 and browser.comparison is None and self._can_open_swarm_council(browser.hint)):
             self.turn = asyncio.create_task(self._open_picker(
                 read_args=result.ref.batch, from_tasks=browser, from_result=result,
+            ))
+
+    def _tasks_batch_council(self, browser, refs):
+        if self.task_browser is browser and self._can_open_swarm_council(browser.hint):
+            self.turn = asyncio.create_task(self._open_picker(
+                read_args=browser.batch, from_tasks=browser, from_batch=refs,
             ))
 
     def _can_open_swarm_council(self, hint):
@@ -1917,7 +1923,7 @@ class WairuAvui:
                 return
         elif key in ("Tab", "Esc", "Escape"):
             self._cancel_prediction()
-        if key in ("Esc", "Escape") and self._council_result_source is not None:
+        if key in ("Esc", "Escape") and self._council_task_source is not None:
             self._close_picker(None)
             context.mark_handled()
             context.prevent_default()
@@ -2114,7 +2120,7 @@ class WairuAvui:
 
     async def _open_picker(
         self, prior=None, reason=None, *, read_args="", findings=None, finding_budget=None,
-        from_tasks=None, from_comparison=None, from_edit=None, from_result=None,
+        from_tasks=None, from_comparison=None, from_edit=None, from_result=None, from_batch=(),
     ) -> None:
         from wairu.cli.main import _load_toml_config
         from wairu.sessions.council_presets import council_presets_for_profile
@@ -2156,15 +2162,17 @@ class WairuAvui:
                 if from_tasks.worker_diff is not from_edit or from_edit.report is not report:
                     return
                 worker_edit = selector, packet, budget
-            if from_comparison is not None or from_result is not None:
-                from wairu.cli.commands.council import read_swarm_evidence
+            refs = from_batch
+            if from_result is not None:
+                refs = (from_result.ref,)
+            elif from_comparison is not None:
+                refs = tuple(report.page.ref for report in from_comparison.reports)
+            if refs:
+                from wairu.cli.commands.council import saved_swarm_findings
 
-                refs = [from_result.ref] if from_result is not None else [report.page.ref for report in from_comparison.reports]
                 bound = {f"{ref.ordinal}@{ref.generation}": ref.receipt for ref in refs}
-                packet, finding_budget = await asyncio.to_thread(
-                    read_swarm_evidence, batch, [], blind=True, saved=list(bound),
-                )
-                saved_findings = {row["id"].rsplit("/", 1)[-1]: row for row in packet["members"]}
+                rows, finding_budget = await asyncio.to_thread(saved_swarm_findings, batch, list(bound))
+                saved_findings = {row["id"].rsplit("/", 1)[-1]: row for row in rows}
                 if {key: row["result_sequence"] for key, row in saved_findings.items()} != bound:
                     raise ValueError("A saved report changed. Open the result again.")
                 if self._closing or (from_comparison is not None and not self._comparison_is_open(from_comparison, from_tasks)):
@@ -2173,7 +2181,7 @@ class WairuAvui:
                 self.session, section, self._close_picker, read_batch=batch, source_ref=source_ref,
                 source_workspace=source_workspace, findings=findings, finding_budget=finding_budget,
                 saved_findings=saved_findings, worker_edit=worker_edit,
-                return_to="saved result" if from_result is not None else "chat",
+                return_to="saved result" if from_result is not None else "swarm roster" if from_batch else "chat",
             )
             if prior is not None:
                 picker.restore(prior, reason)
@@ -2181,9 +2189,10 @@ class WairuAvui:
             if from_tasks is not None:
                 if self._closing or self.task_browser is not from_tasks or from_tasks.batch != batch:
                     return
-                if from_result is not None:
+                if from_result is not None or from_batch:
                     if (from_tasks.result_page is not from_result or from_tasks.worker_diff is not None
-                            or from_tasks.comparison is not None):
+                            or from_tasks.comparison is not None or from_tasks.swarm_tree_view is not None
+                            or from_tasks.message_target is not None or from_tasks.inbox_position is not None):
                         return
                     origin = from_tasks
                 else:
@@ -2192,7 +2201,7 @@ class WairuAvui:
                 self._close_swarm_comparison(from_comparison)
             self._mount_view(picker.root, picker.list, covered=origin)
             self.picker = picker
-            self._council_result_source = origin
+            self._council_task_source = origin
         except Exception as exc:
             message = f"Could not open council picker. {exc}"
             if from_comparison is not None and self._comparison_is_open(from_comparison, from_tasks):
@@ -2217,7 +2226,7 @@ class WairuAvui:
         cleanup = asyncio.create_task(picker.shutdown())
         self.member_actions.add(cleanup)
         cleanup.add_done_callback(self.member_actions.discard)
-        origin, self._council_result_source = self._council_result_source, None
+        origin, self._council_task_source = self._council_task_source, None
         if origin is None:
             self._unmount_view(picker.root)
         else:
@@ -2228,7 +2237,8 @@ class WairuAvui:
             else:
                 self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.cells(0), Length.fill()])
                 origin.set_visibility(Visibility.VISIBLE)
-                tree.focus_manager.request_focus(origin.detail, "council-return")
+                focus = origin.detail if origin.result_page is not None else origin.selection
+                tree.focus_manager.request_focus(focus, "council-return")
         if draft:
             self.composer.set_text(command)
         elif command:

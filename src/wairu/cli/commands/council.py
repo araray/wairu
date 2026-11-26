@@ -136,6 +136,12 @@ def _saved_findings(roster: dict, selectors: list[str]) -> list[dict]:
     return findings
 
 
+def saved_swarm_findings(batch: str, selectors: list[str]) -> tuple[list[dict], str | None]:
+    """Browse exact saved findings before limiting the evidence sent to voters."""
+    roster = _evidence_roster(batch, include_result_sequences=True)
+    return _saved_findings(roster, selectors), roster.get("budget_id")
+
+
 def read_swarm_evidence(
     batch: str, ordinals: list[int], *, blind: bool = False, saved: list[str] | None = None,
 ) -> tuple[dict, str | None]:

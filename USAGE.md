@@ -1337,6 +1337,13 @@ approve the vote. You can compare findings from two generations of the same
 reviewer. The brief sends anonymous summaries and the local memo keeps the
 generation and receipt for each one.
 
+To review a whole batch, select the batch row at the top of the swarm roster
+and press **v**. The council draft starts with every completed finding shown
+by the roster, bound to its saved generation and receipt. Under **Blind swarm
+findings**, you can inspect each summary and remove any you do not want to
+send. If the selection exceeds the 64 KiB evidence limit, remove findings
+before previewing the vote. **Esc** returns to the roster.
+
 For `wairu council run` or `/council run`, select the same reports with
 `--swarm-evidence BATCH --blind-swarm --finding 1@1 --finding 1@2`.
 

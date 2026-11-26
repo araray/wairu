@@ -344,6 +344,7 @@ def test_terminal_stages_one_council_retry_and_fences_a_changed_cursor(tmp_path,
 @pytest.mark.parametrize(("source", "drift"), [
     ("picker", "none"), ("picker", "before-preview"), ("picker", "after-preview"),
     ("tasks", "none"), ("tasks", "before-preview"), ("tasks", "sibling-after-preview"), ("tasks", "budget"),
+    ("batch", "saved-after-preview"),
 ])
 def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp_path, council_http, source, drift):
     pytest.importorskip("avui")
@@ -373,14 +374,21 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
                "last_service": {"configured_instance": "private-review-route", "model": "private-review-model"}}})
         result_sequences[ordinal] = tail
 
+    items = ["private task Alpha", "private task Beta", "private task Gamma"]
+    if source == "batch":
+        items.append("private task Delta")
     append("batch.opened", {"version": 1, "session_id": "worker-parent", "description": "Check records",
-                            "items": ["private task Alpha", "private task Beta", "private task Gamma"],
+                            "items": items,
                             "prompt_template": "Review {{item}}", **({"budget_id": budget} if budget else {})})
     complete(1, "Original rollback finding.")
     complete(2, "Compatibility finding.")
     if drift != "sibling-after-preview":
-        complete(3, "Unselected finding.")
+        complete(3, "Third completed finding." if source == "batch" else "Unselected finding.")
+        if source == "batch":
+            append("member.started", {"ordinal": 4})
+            append("member.result", {"ordinal": 4, "result": {"ok": False, "error": "Private failure detail."}})
         append("batch.closed", {"state": "completed"})
+    initial_sequences = result_sequences.copy()
     down, enter = b"\x1b[B", b"\r"
 
     def move_worker():
@@ -395,7 +403,7 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
 
     def vote():
         assert not council_http.calls and not council_http.estimates and council_http.cli("council", "list") == []
-        if drift == "after-preview":
+        if drift in {"after-preview", "saved-after-preview"}:
             move_worker()
         elif drift == "sibling-after-preview":
             complete(3, "Unselected finding.")
@@ -406,6 +414,11 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
         actions = [
             (b"Enter sends", b"/tasks\r"), (b"Esc chat", enter), (b"v council", down + enter),
             (b"Original rollback finding.", b"v"),
+        ]
+    elif source == "batch":
+        actions = [
+            (b"Enter sends", b"/swarm\r"), (b"Enter opens", enter), (b"3 completed findings", b"v"),
+            (b"Return to swarm roster", b"\x1b"), (b"3 completed findings", b"v"),
         ]
     else:
         actions = [(b"Enter sends", b"/council\r")]
@@ -420,7 +433,7 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
             (b"Worker 1", enter), (b"Original rollback finding.", enter), (b"Remove", down + enter),
             (b"Worker 1", down + enter), (b"Compatibility finding.", enter), (b"Remove", down * 2 + enter),
         ])
-    selected_count = b"1 selected" if source == "tasks" else b"2 selected"
+    selected_count = {"tasks": b"1 selected", "picker": b"2 selected", "batch": b"3 selected"}[source]
     actions.append((f"Budget · swarm {budget}".encode() if budget else selected_count, preview))
     if drift != "before-preview":
         actions.append((f"Swarm budget {budget}".encode() if budget else b"Start recorded vote", vote))
@@ -453,6 +466,10 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
     if source == "picker":
         generations.append(1)
         expected_findings.add("Compatibility finding.")
+    elif source == "batch":
+        generations.extend((1, 1))
+        expected_findings.update(("Compatibility finding.", "Third completed finding."))
+        result_sequences = initial_sequences
     assert memo["blind_swarm"]["through_seq"] == max(result_sequences[i] for i in range(1, len(generations) + 1))
     assert [row["generation"] for row in memo["blind_swarm"]["members"]] == generations
     assert [row["result_sequence"] for row in memo["blind_swarm"]["members"]] == [
@@ -465,7 +482,7 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
         assert len(balance["attempts"]) == 2 and balance["held"] == 0 and balance["settled"] > 0
         assert all(row["owner"].startswith(f"council/{record['id']}/") for row in balance["attempts"])
         assert all(wire.get("max_tokens", wire.get("max_completion_tokens")) == 100 for _, wire in council_http.calls)
-    hidden = (batch, "private task", "private-review-route", "Unselected finding.")
+    hidden = (batch, "private task", "private-review-route", "Unselected finding.", "Private failure detail.")
     assert all(value not in json.dumps(council_http.estimates) for value in hidden)
     for _, wire in council_http.calls:
         brief = wire["messages"][-1]["content"]
