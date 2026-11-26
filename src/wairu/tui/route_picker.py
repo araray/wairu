@@ -15,7 +15,6 @@ from avui.widgets import AgentComposer, AgentComposerConfig, Label, ListView, St
 from wairu.host.job_access import plain_output
 from wairu.repl.model_catalog import (
     catalog_status,
-    discovered_models,
     format_catalog_status,
     refresh_catalogs,
 )
@@ -29,7 +28,7 @@ from wairu.repl.route_picker import (
     local_model_routes,
     matching_local_routes,
     matching_model_capabilities,
-    model_capability_inventory,
+    model_picker_options,
     model_preview,
     prepare_provider_selection,
     provider_choices,
@@ -415,11 +414,10 @@ class RoutePicker:
         self.pending = asyncio.create_task(self._prepare_provider(provider, model))
 
     def _show_models(self, provider, query, notice=""):
-        models = model_capability_inventory(self.session, provider, draft_client=self.draft_client)
-        listed = discovered_models(self.session, provider, self.draft_client)
+        models, labels = model_picker_options(self.session, provider, draft_client=self.draft_client)
         status = catalog_status(self.session, provider, self.draft_client)
         self._show_filter("Filter models", query)
-        self.model_page = (provider, models, listed, status)
+        self.model_page = (provider, models, labels, status)
         self._render_model_matches(query, notice)
 
     def _show_filter(self, placeholder, query):
@@ -442,13 +440,11 @@ class RoutePicker:
             self._render_local_matches(query)
 
     def _render_model_matches(self, query, notice=""):
-        provider, models, listed, status = self.model_page
+        provider, models, labels, status = self.model_page
         query = query.strip()
         special = query.startswith("=") or query == ":refresh"
         matches = matching_model_capabilities(models, "" if special else query, models.__getitem__)
-        source = "listed by provider" if status is None else status["source"]
-        choices = [(f"{model} · {source}" if model in listed else model,
-                    partial(self.select_model, provider, model)) for model in matches]
+        choices = [(labels[model], partial(self.select_model, provider, model)) for model in matches]
         count = len(choices)
         self.matches = count
         suffix = f" · {count} {'match' if count == 1 else 'matches'} for {query}" if query and not special else ""

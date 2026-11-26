@@ -19,6 +19,7 @@ from wairu.repl.model_catalog import (
     discovered_models,
     format_catalog_status,
     has_current_catalog,
+    provider_config_scope,
     refresh_catalogs,
     session_provider_scope,
 )
@@ -145,6 +146,7 @@ def route_candidates(
 
 def _model_inventory(
     session, provider: str, *, draft_client=None, configured=None, model_types=CHAT_TYPES, include_retired=False,
+    prefer_saved=False,
 ) -> tuple[dict[str, tuple[str, ...]], Callable[[str], Any]]:
     """Project selectable models and a lookup for their full local cards."""
     from wairu.credentials import configured_providers
@@ -185,13 +187,22 @@ def _model_inventory(
     excluded = {c.model_id for c in cards if c.model_id not in models}
     current = current_route(session)
     active = current.model if current.provider == provider and current.model != "default" else None
-    defaults = list(dict.fromkeys(model for model in (active, default) if model and model not in excluded))
+    preferred = None
+    if prefer_saved:
+        from wairu.repl.startup_route import load_provider_model_preference
+
+        scope = (provider_config_scope(llm, provider) if provider in current_instances
+                 else session_provider_scope(session, provider))
+        with suppress(ValueError):
+            preferred = load_provider_model_preference(getattr(session, "config_path", None), provider, scope)
+    defaults = list(dict.fromkeys(model for model in (preferred, active, default) if model and model not in excluded))
     listed = discovered_models(session, provider, llm) - excluded
     status = catalog_status(session, provider, llm)
     listing = status["source"] if status else None
     ordered = [*defaults, *sorted(listed.difference(defaults), key=str.casefold),
                *sorted(models.keys() - listed - set(defaults), key=str.casefold)]
     sources = {model: tuple(label for label in (
+        "saved preference" if model == preferred else None,
         "current route" if model == active else None,
         "provider default" if model == default else None,
         listing if model in listed else None,
@@ -203,15 +214,11 @@ def _model_inventory(
 def model_catalog_rows(session, tokens: list[str]) -> list[str]:
     """Filter model IDs and explain where they came from without contacting a provider."""
     from wairu.credentials import provider_instance_name
-    from wairu.repl.startup_route import load_provider_model_preference
 
     instance = provider_instance_name(tokens[0])
     if instance is None:
         raise ValueError("Use /provider list INSTANCE [QUERY].")
-    models, find_card = _model_inventory(session, instance)
-    preferred = load_provider_model_preference(session.config_path, instance, session_provider_scope(session, instance))
-    if preferred:
-        models = {preferred: ("saved preference", *models.pop(preferred, ())), **models}
+    models, find_card = _model_inventory(session, instance, prefer_saved=True)
     matches = matching_model_capabilities(
         models, " ".join(tokens[1:]), lambda model: _model_capabilities(find_card(model)),
     )
@@ -231,6 +238,17 @@ def model_capability_inventory(
 ) -> dict[str, tuple[str, ...]]:
     models, find_card = _model_inventory(session, provider, draft_client=draft_client, configured=configured)
     return {model: _model_capabilities(find_card(model)) for model in models}
+
+
+def model_picker_options(
+    session, provider: str, *, draft_client=None,
+) -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
+    """Return selectable IDs, local capabilities and labels in picker order."""
+    models, find_card = _model_inventory(session, provider, draft_client=draft_client, prefer_saved=True)
+    return (
+        {model: _model_capabilities(find_card(model)) for model in models},
+        {model: f"{model} · {', '.join(sources)}" if sources else model for model, sources in models.items()},
+    )
 
 
 async def provider_choices(session, *, configured=None) -> list[ProviderChoice]:
@@ -736,11 +754,7 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
         draft_client = await prepare_provider_selection(session, provider)
 
         def models():
-            choices = model_capability_inventory(session, provider, draft_client=draft_client)
-            listed = discovered_models(session, provider, draft_client)
-            status = catalog_status(session, provider, draft_client)
-            source = "listed by provider" if status is None else status["source"]
-            return choices, {key: f"{key} · {source}" if key in listed else key for key in choices}
+            return model_picker_options(session, provider, draft_client=draft_client)
 
         async def refresh():
             result, = await refresh_catalogs(session, provider, client=draft_client)

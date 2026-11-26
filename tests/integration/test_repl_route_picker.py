@@ -1169,6 +1169,14 @@ async def test_preferred_provider_model_survives_reopen_and_stays_bound_to_desti
             await session.process_input("/provider default")
             assert f"{name}:{preferred}" in capsys.readouterr().out
 
+            async def browse(prompt):
+                assert f"1. {preferred} · saved preference" in prompt
+                assert f"{configured} · current route, provider default" in prompt
+                return ""
+
+            assert await choose_route(session, browse, provider=name) is None
+            assert current_route(session).model == configured and not fake.requests
+
             await session.process_input(f"/provider {name}")
             assert current_route(session).model == preferred
             assert await session._run_cognitive_cycle("Check the preferred route.") == "Wairu route verified."
@@ -1183,6 +1191,11 @@ async def test_preferred_provider_model_survives_reopen_and_stays_bound_to_desti
             try:
                 assert current_route(launch).model == expected
                 if stale:
+                    async def browse(prompt):
+                        assert preferred not in prompt
+                        return ""
+
+                    assert await choose_route(launch, browse, provider=name) is None
                     capsys.readouterr()
                     await launch.process_input(f"/provider default {name}")
                     assert "Saved preference belongs to a different destination" in " ".join(capsys.readouterr().out.split())
@@ -1477,15 +1490,18 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
     from wairu import credentials
     from wairu.repl import model_catalog
     from wairu.repl.commands import REPLCommandHandler
+    from wairu.repl.startup_route import provider_default_command
     from wairu.tui.avui_app import WairuAvui
 
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     monkeypatch.chdir(tmp_path)
     session = picker_session(monkeypatch)
     session._llmcore.config = {"providers": {"openrouter": {"type": "openrouter"}}}
     _install_capable_model(session, "team/vision-model")
     monkeypatch.setattr(credentials, "configured_providers", lambda session, **kwargs: {
         "missing": {"type": "openai", "default_model": "thinkingmachines/inkling-2-mini"},
+        "openrouter": {"type": "openrouter"},
     })
     fetch = AsyncMock(return_value={"thinkingmachines/inkling-2-mini": ("none", "high")})
     register = AsyncMock(return_value=(False, "Credential setup cancelled."))
@@ -1578,12 +1594,15 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         await until(lambda: host.route_picker is None)
         assert session.model == "fixture-default"
 
+        await provider_default_command(session, ["openrouter", "team/preferred-off-catalog"])
         host.composer.set_text("/models pick OPENROUTER")
         assert host.composer.submit()
         await until(lambda: "Choose a model on openrouter" in backend.plain_text()
                     and "Filter models" in backend.plain_text())
         search = host.route_picker.route_search
         assert search.tree.focused_widget is search
+        assert host.route_picker.list.model.at(0)["label"] == "team/preferred-off-catalog · saved preference"
+        assert "fixture-default · current route, provider default" in backend.plain_text()
         fetch.assert_not_awaited()
         search.set_value("team has:vision has:schemas")
         await until(lambda: "1 match for team has:vision has:schemas" in backend.plain_text())

@@ -4575,7 +4575,9 @@ Type `/model` to choose a provider, a chat model and its supported reasoning
 effort. If AVUI has no usable model client, Enter opens the picker and keeps
 your prompt in the composer. After selecting a route, press Enter to send it.
 Esc returns to the draft. Use `/model pick INSTANCE` to start at that provider’s
-models. In AVUI, type to filter the list, use the arrow keys to move, and press Enter
+models. The model list puts your saved `/provider default INSTANCE MODEL`
+preference first, even for a custom ID, and marks the current and configured
+default models. In AVUI, type to filter the list, use the arrow keys to move, and press Enter
 to choose. The effort screen shows token limits, capabilities and base rates from
 the model card when available. In the classic picker, type `?MODEL` to see the
 same details before choosing. These previews use local metadata. Search matches
