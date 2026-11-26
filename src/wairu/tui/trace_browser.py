@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from pathlib import Path
 
 from avui.core import Visibility
@@ -14,7 +15,11 @@ from wairu.host.job_access import plain_output
 from wairu.sessions.journal import default_journal
 from wairu.sessions.trace_ancestry import format_ancestry, inspect_ancestry
 from wairu.sessions.trace_context import compare_contexts, format_context_diff
-from wairu.sessions.trace_council_inputs import format_council_inputs, inspect_council_inputs
+from wairu.sessions.trace_council_inputs import (
+    format_council_inputs,
+    inspect_council_inputs,
+    inspect_local_council_inputs,
+)
 from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
 from wairu.sessions.trace_find import format_trace_query
 from wairu.sessions.trace_follow import TraceFollower, TraceSourceChanged
@@ -165,9 +170,20 @@ class TraceBrowser(Stack):
 
     def _key(self, context):
         payload = context.event.payload
-        if isinstance(payload, dict) and payload.get("key") == "Esc":
+        if not isinstance(payload, dict):
+            return
+        if payload.get("key") == "Esc":
             self.close()
             context.mark_handled()
+        elif (payload.get("key") == "F4" and "council_id" in self.report
+              and (index := self.attempt_indices.get(self.selection.cursor_key)) is not None):
+            if self.lookup is not None:
+                self.lookup.cancel()
+            self.detail_attempt = None
+            self._set_detail("Looking up local council sources…")
+            self.lookup = asyncio.create_task(self._open_local_sources(self.report, str(index + 1)))
+            context.mark_handled()
+            context.prevent_default()
 
     def _title(self):
         state = "closed" if self.report["closed"] else "open or interrupted"
@@ -228,6 +244,8 @@ class TraceBrowser(Stack):
         else:
             number = self.attempt_indices[self.base] + 1
             prompt = f"Base attempt {number} · Enter compare · Space clear/change · Tab read · Esc close"
+        if "council_id" in self.report:
+            prompt += " · F4 local sources"
         self.instructions.set_text(prompt)
 
     def _set_detail(self, text, *, reset_scroll=True):
@@ -327,6 +345,14 @@ class TraceBrowser(Stack):
             self._set_detail(f"Effect receipt #{link['journal_seq']} unavailable in the local journal for this workspace.")
         else:
             self._set_detail(format_effect_link(detail))
+
+    async def _open_local_sources(self, snapshot, attempt):
+        try:
+            report = await asyncio.to_thread(inspect_local_council_inputs, snapshot, attempt, workspace=self.workspace)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._set_detail(str(exc))
+        else:
+            self._set_detail(format_council_inputs(report))
 
 
 class TraceSearchView(Stack):

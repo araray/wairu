@@ -3052,6 +3052,14 @@ admitted grants and shows their first 24 wire positions. This can flag a
 substitution even when the request has the expected passage count. The check
 also runs when the participant has zero grants. A known ID with modified
 content is still reported as a changed sampled passage.
+
+In the original workspace, add `--sources` to `wairu trace inputs` or
+`/trace inputs`. The report verifies the start and grant coordinates against
+the original journal, then labels each sampled passage with its saved path
+and revision. It uses the packet from that attempt, including after a source
+refresh or checkout edit. In the AVUI trace browser, select an attempt and
+press **F4** for the same local view. The trace file and shareable export omit
+these names.
 The check records positions and labels without retaining the request body.
 HTTP response status and provider outcomes remain separate observations.
 

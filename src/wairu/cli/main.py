@@ -501,6 +501,7 @@ def trace(
     right: str | None = typer.Argument(None, help="Second comparison attempt, third timeline capture, or note claim."),
     more: list[Path] = typer.Argument(None, help="Additional capture paths for find or timeline."),
     tree: bool = typer.Option(False, "--tree", help="Render the trace or comparison as text."),
+    sources: bool = typer.Option(False, "--sources", help="Resolve council input grants in the local workspace journal."),
     profile: str | None = typer.Option(None, "--profile", help="Export profile. Defaults to shareable."),
     output: Path | None = typer.Option(None, "--output", "-o", dir_okay=False, help="New local report or body range file."),
     direction: str | None = typer.Option(None, "--direction", help="Request or response for a retained body."),
@@ -524,7 +525,11 @@ def trace(
     from wairu.sessions.trace_ancestry import format_ancestry, inspect_ancestry
     from wairu.sessions.trace_bodies import inspect_http_body, prune_http_bodies
     from wairu.sessions.trace_context import compare_contexts, format_context_diff
-    from wairu.sessions.trace_council_inputs import format_council_inputs, inspect_council_inputs
+    from wairu.sessions.trace_council_inputs import (
+        format_council_inputs,
+        inspect_council_inputs,
+        inspect_local_council_inputs,
+    )
     from wairu.sessions.trace_export import (
         export_shareable_trace,
         format_trace_report,
@@ -542,6 +547,8 @@ def trace(
     from wairu.sessions.trace_tools import format_tool_surfaces, inspect_tool_surfaces
 
     try:
+        if sources and action != "inputs":
+            raise ValueError("Use --sources with trace inputs.")
         if (captures or more) and action not in ("timeline", "find"):
             raise ValueError("Additional captures apply to trace timeline or find.")
         if action != "note" and (hypothesis or evidence or any(x is not None for x in (claim_file, subject, counterexample))):
@@ -614,7 +621,8 @@ def trace(
             ancestry = inspect_ancestry(inspect_trace(path, include_context=True), left)
             typer.echo(format_ancestry(ancestry) if tree else json.dumps(ancestry, indent=2))
         elif action == "inputs" and left is not None and right is None:
-            inputs = inspect_council_inputs(inspect_trace(path, include_context=True), left)
+            inspect_inputs = inspect_local_council_inputs if sources else inspect_council_inputs
+            inputs = inspect_inputs(inspect_trace(path, include_context=True), left)
             typer.echo(format_council_inputs(inputs) if tree else json.dumps(inputs, indent=2))
         elif action == "http" and left is not None and right is None:
             http = inspect_http(inspect_trace(path), left)

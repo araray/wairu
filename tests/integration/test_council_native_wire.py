@@ -1,8 +1,10 @@
 """Inspect recorded council passage delivery through native model endpoints."""
 
 import json
+import shlex
 import subprocess
 import sys
+from copy import deepcopy
 from pathlib import Path
 from threading import Lock
 
@@ -17,7 +19,9 @@ from tests.integration.test_openai_responses_recovery import (
     MODEL as GPT,
 )
 from tests.integration.test_openai_responses_recovery import responses_completion
+from wairu.sessions.journal import SessionJournal
 from wairu.sessions.trace import inspect_trace
+from wairu.sessions.trace_council_inputs import inspect_local_council_inputs
 
 # Simulate a provider adapter rewriting the serialized payload after llmcore
 # reports its prepared messages. The real transport still sends the mutation.
@@ -155,19 +159,22 @@ def test_installed_council_inspects_native_http_passages_without_retaining_bodie
     isolated = tmp_path / "offline"
     isolated.mkdir()
 
-    def inspect(*arguments):
-        result = subprocess.run([str(entry), "trace", *arguments], cwd=isolated, env=env,
+    def inspect(*arguments, cwd=isolated):
+        result = subprocess.run([str(entry), "trace", *arguments], cwd=cwd, env=env,
                                 capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, (result.stdout, result.stderr)
         return json.loads(result.stdout)
 
-    report = inspect_trace(trace_path)
+    report = inspect_trace(trace_path, include_context=True)
+    journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+    (workspace / private).write_text("The current checkout diverged from the admitted source.\n")
     assert report["closed"] and len(report["provider_attempts"]) == 5
     for attempt in report["provider_attempts"]:
         endpoint = "messages" if attempt["provider"] == "anthropic" else "responses"
         [exchange] = attempt["http"]["exchanges"]
         assert exchange["request"]["endpoint"] == endpoint
         inputs = inspect("inputs", str(trace_path), attempt["provider_attempt"])
+        assert "local_sources" not in inputs
         assert inputs["adapter_slots"]["query"]["status"] == "matched"
         [wire] = inputs["wire_exchanges"]
         assert wire["state"] == "observed"
@@ -179,11 +186,51 @@ def test_installed_council_inspects_native_http_passages_without_retaining_bodie
             ] if admit_common else []
             assert wire["passages"] == expected_passages
             assert wire["grant_scope"] == {"wire_count": count, "unadmitted_count": 1, "positions": [count]}
+            local = inspect("inputs", str(trace_path), attempt["provider_attempt"], "--sources", cwd=workspace)
+            assert local["local_sources"]["participant"] == "Facilitator"
+            assert [grant["source"] for grant in local["local_sources"]["grants"]] == list(common)
+            assert local["wire_exchanges"] == inputs["wire_exchanges"]
         else:
             count = len(common) + int(attempt["seat"] == 2)
             assert inputs["basis"]["passage_count"] == wire["wire_count"] == count
             assert wire["passages"] == [{"status": "matched", "position": pos} for pos in range(1, count + 1)]
             assert wire["grant_scope"] == {"wire_count": count, "unadmitted_count": 0, "positions": []}
+            local = inspect_local_council_inputs(report, attempt["provider_attempt"], journal=journal, workspace=workspace)
+            expected = (*common, private) if attempt["seat"] == 2 else common
+            assert [grant["source"] for grant in local["local_sources"]["grants"]] == list(expected)
+
+    voter = next(attempt for attempt in report["provider_attempts"] if attempt.get("seat") == 2)
+    selector = voter["provider_attempt"]
+    with pytest.raises(ValueError, match="unavailable in this workspace"):
+        inspect_local_council_inputs(report, selector, journal=journal, workspace=isolated)
+    altered = deepcopy(report)
+    altered_voter = next(row for row in altered["provider_attempts"] if row["provider_attempt"] == selector)
+    altered_voter["council_input_basis"]["passages"][0]["end"] += 1
+    with pytest.raises(ValueError, match="differs from the recorded seat grants"):
+        inspect_local_council_inputs(altered, selector, journal=journal, workspace=workspace)
+
+    if admit_common:
+        pytest.importorskip("avui")
+        from tests.unit.test_avui_app import run_terminal_case
+
+        host = """import asyncio
+from wairu.tui.avui_app import WairuAvui
+
+class Session:
+    def attach_ui(self, ui):
+        self.ui = ui
+
+    def get_transcript(self):
+        return []
+
+asyncio.run(WairuAvui(Session()).run())
+"""
+        run_terminal_case([sys.executable, "-B", "-c", host], {**env, "TERM": "xterm-256color"}, [
+            (b"Enter sends", f"/trace browse {shlex.quote(str(trace_path))}\r".encode()),
+            (b"F4 local sources", b"\x1bOS"),
+            (b"common-first.md", b"\x1b"),
+            (b"Enter sends", b"/quit\r"),
+        ], cwd=workspace, dimensions=(38, 132), line_input=False)
 
     portable = isolated / "portable.json"
     inspect("export", str(trace_path), "--output", str(portable))

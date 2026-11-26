@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from wairu.sessions.council_sources import source_origin
+from pathlib import Path
+
+from wairu.sessions.council_sources import packet_at, source_origin
+from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
 from wairu.sessions.trace_context import _select_attempt
 
 MAX_PASSAGES = 24
@@ -204,6 +207,72 @@ def inspect_council_inputs(trace, selector: str) -> dict:
     }
 
 
+def inspect_local_council_inputs(trace, selector, *, journal=None, workspace=None):
+    """Join sampled grant ordinals to their exact saved admission in this workspace."""
+    from wairu.sessions.trace_council_timeline import CouncilTimeline, council_route_scope
+
+    report = inspect_council_inputs(trace, selector)
+    basis = report["basis"]
+    council = trace.get("council_id")
+    if basis is None or council is None:
+        raise ValueError("This trace does not identify a recorded council admission")
+    role = report.get("participant", "seat")
+    sequence = basis[f"{role}_started_sequence"]
+    journal = journal or default_journal()
+    root = str(Path(workspace or Path.cwd()).resolve())
+    events, timeline = [], CouncilTimeline()
+    try:
+        for event in journal.replay(root, "council", council):
+            if event["seq"] > sequence:
+                break
+            events.append(event)
+            timeline.accept(event["seq"], event["kind"], event["body"])
+            if event["seq"] == sequence:
+                break
+    except (FileNotFoundError, UninitializedJournal, ValueError) as exc:
+        raise ValueError("The council admission is unavailable in this workspace") from exc
+    start = timeline.entries.get(sequence)
+    if (not events or events[0]["kind"] != "council.opened" or start is None
+            or start["kind"] != f"{role}.started"
+            or council_route_scope(start) != council_route_scope({**report, "participant": role})):
+        raise ValueError("The trace coordinates differ from the recorded council admission")
+    packet = packet_at(events, sequence)
+    if packet is not None and packet.get("sha256") != contract_digest({k: v for k, v in packet.items() if k != "sha256"}):
+        raise ValueError("The recorded council source packet changed")
+    opening, admission = events[0]["body"], events[-1]["body"]
+    if role == "seat":
+        name = admission["seat"]
+        grants = packet["seats"][name] if packet else []
+        expected = council_input_basis(sequence, name in opening.get("voter_roles", {}), packet, name, grants)
+        if admission.get("source_entries", []) != grants or expected != basis:
+            raise ValueError("The trace passage coverage differs from the recorded seat grants")
+    else:
+        name = "Facilitator"
+        if (start.get("source_seal_sequence") != basis["source_seal_sequence"]
+                or admission.get("source_round") != basis["source_round"]):
+            raise ValueError("The trace does not match the facilitator's recorded source seal")
+        grants = []
+        if packet:
+            by_seat = packet["seats"]
+            [first, *_] = timeline.roster
+            grants = [key for key in by_seat[first] if all(key in allowed for allowed in by_seat.values())]
+        selected = [packet["entries"][key] for key in grants[:MAX_PASSAGES]]
+        expected = [{"origin": source_origin(row), "start": row["start"], "end": row["end"]} for row in selected]
+        if len(grants) != basis["passage_count"] or expected != basis["passages"]:
+            raise ValueError("The trace passage coverage differs from the recorded common grants")
+    return {**report, "local_sources": {
+        "council_id": council, "start_sequence": sequence, "participant": name,
+        "grants": [
+            {"ordinal": index, **{field: packet["entries"][key][field] for field in ("source", "revision")}}
+            for index, key in enumerate(grants[:MAX_PASSAGES], 1)
+        ],
+    }}
+
+
+def _plain_label(text):
+    return "".join(char if char.isprintable() else "?" for char in text)
+
+
 def format_council_inputs(report: dict) -> str:
     status = report["status"].replace("_", " ")
     facilitator = report.get("participant") == "facilitator"
@@ -228,6 +297,10 @@ def format_council_inputs(report: dict) -> str:
             row = slots[slot]
             position = f" · message {row['position']}" if row['position'] is not None else ""
             lines.append(f"{slot.capitalize()} at adapter input · {row['status']}{position}")
+    local = report.get("local_sources")
+    local_grants = {row["ordinal"]: row for row in local["grants"]} if local else {}
+    if local:
+        lines.append(f"Local admission #{local['start_sequence']} · {_plain_label(local['participant'])}")
     if basis:
         if facilitator:
             lines.append(f"Previous round · {basis['ballot_count']} ballot records · {basis['passage_count']} common passages")
@@ -240,6 +313,8 @@ def format_council_inputs(report: dict) -> str:
             kind = row["origin"].replace("_", " ")
             ranks = ", ".join(str(rank) for rank in row.get("ranks", ()))
             lines.append(f"  {description} {ordinal} · {kind} · source bytes [{row['start']}, {row['end']})")
+            if source := local_grants.get(ordinal):
+                lines.append(f"    {_plain_label(source['source'])} · revision {_plain_label(source['revision'])}")
             if ranks:
                 omitted = row["rank_count"] - len(row["ranks"])
                 rest = f" · {omitted} more" if omitted else ""
@@ -253,7 +328,8 @@ def format_council_inputs(report: dict) -> str:
             lines.append(f"  {exchange['wire_count']} passage entries at the HTTP boundary")
             for ordinal, row in enumerate(exchange["passages"], 1):
                 position = f" · wire position {row['position']}" if "position" in row else ""
-                lines.append(f"  Admitted passage {ordinal} · {row['status']}{position}")
+                source = f" · {_plain_label(local_grants[ordinal]['source'])}" if ordinal in local_grants else ""
+                lines.append(f"  Admitted passage {ordinal}{source} · {row['status']}{position}")
             if grant_scope := exchange.get("grant_scope"):
                 count, positions = grant_scope["unadmitted_count"], grant_scope["positions"]
                 lines.append(f"  Wire passages outside admitted grant IDs · {count}")

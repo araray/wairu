@@ -1018,7 +1018,11 @@ def format_trace(summary: dict) -> str:
 
 
 def inspect_trace_command(args: str, *, conversation=None) -> str:
-    from wairu.sessions.trace_council_inputs import format_council_inputs, inspect_council_inputs
+    from wairu.sessions.trace_council_inputs import (
+        format_council_inputs,
+        inspect_council_inputs,
+        inspect_local_council_inputs,
+    )
     from wairu.sessions.trace_export import format_trace_report, read_trace_report
 
     parts = shlex.split(args)
@@ -1054,9 +1058,12 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
     if len(parts) == 3 and parts[0] == "ancestry":
         _, path, attempt = parts
         return format_ancestry(inspect_ancestry(inspect_trace(Path(path).expanduser(), include_context=True), attempt))
-    if len(parts) == 3 and parts[0] == "inputs":
-        _, path, attempt = parts
-        return format_council_inputs(inspect_council_inputs(inspect_trace(Path(path).expanduser(), include_context=True), attempt))
+    if parts[:1] == ["inputs"]:
+        if len(parts) != 3 and (len(parts) != 4 or parts[3] != "--sources"):
+            raise ValueError("Use /trace inputs FILE ATTEMPT [--sources]")
+        _, path, attempt, *flags = parts
+        inspect_inputs = inspect_local_council_inputs if flags else inspect_council_inputs
+        return format_council_inputs(inspect_inputs(inspect_trace(Path(path).expanduser(), include_context=True), attempt))
     if len(parts) == 3 and parts[0] == "http":
         _, path, attempt = parts
         return format_http(inspect_http(inspect_trace(Path(path).expanduser()), attempt))
