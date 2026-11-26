@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from wairu.agent_skills import AgentSkills
+from wairu.sessions.journal import contract_digest
 from wairu.sessions.skill_packs import (
     MAX_PACK_ENTRIES,
     SkillPacks,
@@ -31,18 +33,57 @@ async def skill_catalog(session) -> AgentSkills:
 
 
 async def select_skill(session, args: str):
-    targets = args.split(maxsplit=1)
-    if len(targets) != 2:
-        raise ValueError("Usage: /skills use <skill> <request>")
-    name, request = targets
+    expected, name, request = parse_skill_request(args)
+    if not name or not request:
+        raise ValueError("Usage: /skills use [--expect SHA256] <skill> <request>")
+    selected = await read_skill(session, name)
+    if expected and contract_digest(selected) != expected:
+        raise ValueError("Skill changed since preview. Review and select it again before sending.")
+    return request, selected
+
+
+def parse_skill_request(args):
+    words = args.split(maxsplit=1)
+    if words and words[0] == "--expect":
+        fields = args.split(maxsplit=3)
+        if len(fields) < 3 or not re.fullmatch(r"[0-9a-f]{64}", fields[1]):
+            raise ValueError("Usage: /skills use --expect SHA256 <skill> <request>")
+        return fields[1], fields[2], fields[3] if len(fields) == 4 else ""
+    name, request = (words + ["", ""])[:2]
+    return None, name, request
+
+
+async def read_skill(session, name):
     if name.startswith("pack/"):
-        return request, await asyncio.to_thread(lambda: SkillPacks(Path.cwd()).selected_skill(name))
+        return await asyncio.to_thread(lambda: SkillPacks(Path.cwd()).selected_skill(name))
     catalog = await skill_catalog(session)
     selection = catalog.select(name, model=False)
     if selection is None:
         raise ValueError(f"Skill {name!r} is unavailable. Use /skills to see available skills.")
     entry, section = selection
-    return request, await asyncio.to_thread(catalog.read, entry, section=section)
+    return await asyncio.to_thread(catalog.read, entry, section=section)
+
+
+async def browse_skills(session):
+    catalog = await skill_catalog(session)
+    return await asyncio.to_thread(_skill_rows, catalog)
+
+
+def _skill_rows(catalog):
+    from wairu.agent_skills import GrimoireSkill
+
+    rows = []
+    for entry in catalog.visible(model=False):
+        rows.append((entry.id, entry.description))
+        if isinstance(entry, GrimoireSkill):
+            rows.extend((f"{entry.id}#{section.id}", section.heading) for section in entry.document.sections)
+    store = SkillPacks(Path.cwd())
+    for version in store.list_versions():
+        if version["published"]:
+            reference = f"pack/{version['name']}@{version['revision']}"
+            _, _, entries = store.inspect(reference)
+            rows.extend((f"{reference}#{entry['number']}", entry["description"]) for entry in entries)
+    return [(name, label) for name, label in rows if name.isprintable() and len(name.split()) == 1]
 
 
 def grimoire_skill_source(session) -> RuneToolSource | None:

@@ -46,7 +46,7 @@ from wairu.repl.command_input import (
     split_path_argument,
 )
 from wairu.repl.prompt_prediction import DEBOUNCE_SECONDS, VISIBLE_SECONDS, PromptPrediction
-from wairu.repl.skill_actions import RecipeError, prepare_recipe, select_skill, skill_text
+from wairu.repl.skill_actions import RecipeError, parse_skill_request, prepare_recipe, select_skill, skill_text
 from wairu.repl.tower import is_tower_inspection, is_tower_runner, run_tower, tower_report
 from wairu.repl.usage_stats import (
     TerminalActivity,
@@ -150,9 +150,9 @@ class WairuAvui:
         )
         self.composer.set_submission_handler(self.submit)
         self.status = Label(
-            "Enter sends · @ Tab files · Ctrl+F search · Ctrl+G edits · Ctrl+C stops · /sessions · F8 questions"
+            "Enter sends · @ Tab files · Ctrl+F search · Ctrl+G edits · F9 skills · F8 questions"
             if self._background_enabled() else
-            "Enter sends · @ Tab files · Ctrl+F search · Ctrl+G edits · Ctrl+C stops · /sessions · /council"
+            "Enter sends · @ Tab files · Ctrl+F search · Ctrl+G edits · F9 skills · Ctrl+C stops"
         )
         self.inline_view = TextView(WidgetConfig("inline-details", focusable=True, tab_index=2))
         self.inline_view.set_visibility(Visibility.HIDDEN)
@@ -185,6 +185,7 @@ class WairuAvui:
         self._council_result_source = None
         self.file_picker = None
         self.code_search = None
+        self.skill_picker = None
         self.route_picker = None
         self.route_picker_cleanup: asyncio.Task | None = None
         self.evidence = None
@@ -856,21 +857,27 @@ class WairuAvui:
             asyncio.get_running_loop().call_soon(self._open_route_picker, False, True)
         elif command.split(maxsplit=1)[:1] == ["/context"]:
             self.turn = asyncio.create_task(self._process(draft))
-        elif token == "skills" and len(parts := command.split(maxsplit=2)) > 1 and parts[1].lower() in {"run", "use"}:
+        elif token == "skills" and len(parts := command.split(maxsplit=2)) > 1 and parts[1].lower() in {"pick", "run", "use"}:
             _, action, *args = parts
             arguments = args[0] if args else ""
-            self._append(TranscriptRole.USER, draft)
-            if action.lower() == "run":
+            if action.lower() == "pick":
+                asyncio.get_running_loop().call_soon(self._open_skill_picker, arguments)
+            elif action.lower() == "run":
+                self._append(TranscriptRole.USER, draft)
                 self.turn = asyncio.create_task(self._run_prompt_recipe(arguments))
             else:
-                self._start_foreground_chat(self._process, draft, arguments)
+                if self.inspection is not None and not self.inspection.done():
+                    done(False, "Finish the current inspection before applying a skill")
+                else:
+                    self.inspection = asyncio.create_task(self._prepare_chat_draft(draft, done, skill_args=arguments))
+                return
         elif command:
             if not is_credential_command(draft):
                 self._append(TranscriptRole.USER, draft)
             self.turn = asyncio.create_task(self._process(draft))
         done(True, "")
 
-    async def _prepare_chat_draft(self, draft, done):
+    async def _prepare_chat_draft(self, draft, done, *, skill_args=None):
         from wairu.repl.route_picker import check_selected_effort
 
         try:
@@ -899,8 +906,28 @@ class WairuAvui:
                 done(False, problem)
                 self._show_report(problem)
                 self._open_route_picker(provider=self.session.provider, effort_model=self.session.model)
+            elif skill_args is not None:
+                await self._send_skill_draft(draft, skill_args, done)
             else:
                 self._send_chat_draft(draft, done)
+
+    async def _send_skill_draft(self, draft, args, done):
+        try:
+            request, selected = await select_skill(self.session, args)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            reason = skill_text(str(exc))
+            self.notices.waiting(reason)
+            self.status.set_text("Skill needs review · F9 opens the picker")
+            done(False, reason)
+            return
+        if self._closing or self.composer.value != draft or not self.composer.submission_pending:
+            done(False, "Draft changed. Press Enter to send.")
+        elif self.turn is not None and not self.turn.done():
+            done(False, "Turn in progress. Press Enter to retry.")
+        else:
+            self._append(TranscriptRole.USER, request)
+            self._start_foreground_chat(self._process, request, selected)
+            done(True, "")
 
     def _send_chat_draft(self, draft, done):
         if (self._foreground_chat is not None or self.followups.entries or self.followup_attempt is not None
@@ -1337,7 +1364,7 @@ class WairuAvui:
         self.surface.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
 
     def _inspection_open(self):
-        return any(view is not None for view in (self.picker, self.file_picker, self.code_search, self.evidence,
+        return any(view is not None for view in (self.picker, self.file_picker, self.code_search, self.skill_picker, self.evidence,
                                                 self.trace_browser, self.attempt_history, self.turn_diff_view, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
@@ -1456,6 +1483,42 @@ class WairuAvui:
             view.status.set_text("The excerpt would exceed the draft limits")
             return False
         return True
+
+    def _open_skill_picker(self, query=""):
+        from wairu.tui.skill_picker import SkillPicker
+
+        if self._closing or self._inspection_open() or self.composer.submission_pending or self.composer.editor_active:
+            return
+        if self.inspection is not None and not self.inspection.done():
+            self.notices.waiting("Finish the current inspection before browsing skills")
+            return
+        view = SkillPicker(self.session, self._close_skill_picker)
+        if query:
+            view.query.set_value(query)
+        self._mount_view(view, view.choices)
+        self.skill_picker = view
+
+    def _close_skill_picker(self, view, choice):
+        if self._closing or self.skill_picker is not view or self.surface.tree is None:
+            return
+        if choice is not None:
+            reference, expected = choice
+            draft = self.composer.value
+            parts = draft.split(maxsplit=2)
+            if [part.casefold() for part in parts[:2]] == ["/skills", "use"]:
+                try:
+                    _, _, draft = parse_skill_request(parts[2] if len(parts) == 3 else "")
+                except ValueError as exc:
+                    view.hint.set_text(str(exc))
+                    return
+            self.composer.select_all()
+            if not self.composer.paste(f"/skills use --expect {expected} {reference} {draft}"):
+                self.composer.clear_selection()
+                view.hint.set_text("The selected skill would exceed the draft limits")
+                return
+            self.status.set_text(f"Skill staged · {reference} · Enter sends")
+        self.skill_picker = None
+        self._unmount_view(view)
 
     def _open_side_chat(self, question):
         from wairu.repl.side_chat import SideConversation, validate_question
@@ -1886,6 +1949,13 @@ class WairuAvui:
             context.stop_propagation()
             if not context.event.payload.get("repeat"):
                 asyncio.get_running_loop().call_soon(self._open_code_search)
+            return
+        if key == "F9" and self.surface.tree.focused_widget is self.composer:
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            if not context.event.payload.get("repeat"):
+                asyncio.get_running_loop().call_soon(self._open_skill_picker)
             return
         if key == "Ctrl+V" and self.surface.tree.focused_widget is self.composer and (helpers := clipboard_helpers()):
             context.mark_handled()
@@ -2613,7 +2683,9 @@ class WairuAvui:
         if self._staged_images():
             raise ValueError("Clear staged images with /image clear before reopening this turn.")
         draft = self.composer.value
-        message = await self.session.turn_recovery.resume(review, draft=draft if not draft.lstrip().startswith("/") else "")
+        skill_prompt = draft.casefold().split(maxsplit=2)[:2] == ["/skills", "use"]
+        keep_draft = skill_prompt or not draft.lstrip().startswith("/")
+        message = await self.session.turn_recovery.resume(review, draft=draft if keep_draft else "")
         if message is None:
             self.app.stop(reason="reopen saved turn")
         return message
@@ -2930,11 +3002,10 @@ class WairuAvui:
                 self.recipe_review.cancel()
             self.recipe_plan.set_text("")
 
-    async def _process(self, draft: str, skill_args: str | None = None, *, draft_images=None) -> bool | None:
+    async def _process(self, draft: str, selected_skill: dict | None = None, *, draft_images=None) -> bool | None:
         try:
-            if skill_args is not None:
-                request, selected = await select_skill(self.session, skill_args)
-                return await self.session._chat(request, selected_skill=selected)
+            if selected_skill is not None:
+                return await self.session._chat(draft, selected_skill=selected_skill)
             if draft.split(maxsplit=1)[:1] == ["/council"]:
                 await self._council(draft)
             elif draft.lstrip().startswith("/"):

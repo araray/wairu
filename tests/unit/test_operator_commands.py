@@ -93,7 +93,7 @@ async def test_registry_drives_help_and_alias_completion(capsys):
     assert helps[0][1] == "Example" and helps[-1][1] == "Alias for /example · Example"
     assert [entry.text for entry in completer.get_completions(Document("/usage l", 8), None)] == ["/usage last"]
     assert [entry.text for entry in completer.get_completions(Document("/skills p"), None)] == [
-        "/skills packs", "/skills publish",
+        "/skills packs", "/skills pick", "/skills publish",
     ]
     assert [entry.text for entry in completer.get_completions(Document("/council po"), None)] == [
         "/council poll", "/council polls",

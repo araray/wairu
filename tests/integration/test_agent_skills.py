@@ -254,7 +254,14 @@ def test_terminal_skill_pack_review_survives_restart_without_granting_source_too
             peer.terminal(b"Enter sends")
             peer.send(b"/skills show pack/audit#2\r")
             peer.terminal(b"That entry was not published")
-            peer.send(b"/skills use pack/audit#1 Apply the published review\r")
+            peer.send(b"/skills pick pack/audit\r")
+            peer.terminal(pack_reference.encode())
+            peer.send(b"\r")
+            peer.terminal(accepted.encode())
+            peer.send(b" ")
+            peer.terminal(b"Skill staged")
+            assert not script.requests
+            peer.send(b"Apply the published review\r")
             peer.terminal(b"The published checklist arrived.")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
@@ -283,7 +290,7 @@ def test_lite_hosts_use_local_skills_and_replay_original_body(tmp_path, monkeypa
     document_id = "grimoire/skills/llmcore/cost"
     selection = f"{document_id}#verified_scope" if use_grimoire else "workspace/evidence"
     expected_body = f"## {section_name}\n\n{body}" if use_grimoire else body
-    manual_selection = f"{document_id}#owner_choice" if use_grimoire else "approval"
+    manual_selection = f"{document_id}#owner_choice" if use_grimoire else "workspace/approval"
     if use_grimoire:
         write_skilldoc(overlay, [(section_name, body), ("Owner choice", manual)])
 
@@ -300,6 +307,8 @@ def test_lite_hosts_use_local_skills_and_replay_original_body(tmp_path, monkeypa
                 return "Local skill fixture"
             if "Apply the manual checklist" in text:
                 assert manual in text
+                if not use_grimoire:
+                    assert "Revised for this draft." in text
                 assert "Explicitly selected skill" in text
                 return "The selected checklist arrived."
             reply = fixture.native_feedback(messages, "load-skill")
@@ -372,7 +381,28 @@ CodingReceipts.add_call = checkpoint
         launch = [str(entry), *root, "run", *route, "--tui-backend", "avui", "--session", "skill-owner"]
         with Peer(launch, env, workspace, 45, tmp_path / "repl.log") as peer:
             peer.terminal(b"Enter sends")
-            peer.send(f"/skills use {manual_selection} Apply the manual checklist\r".encode())
+            before = len(script.requests)
+            peer.send(b"Apply the manual checklist")
+
+            def stage(body):
+                peer.send(b"\x1b[20~")  # F9
+                peer.terminal(b"Choose a skill")
+                peer.terminal(b"Enter previews")
+                peer.send(b"\t" + manual_selection.encode() + b"\r")
+                peer.terminal(body.encode())
+                peer.send(b" ")
+                peer.terminal(b"Skill staged")
+
+            stage(manual)
+            if not use_grimoire:
+                changed = manual + " Revised for this draft."
+                write_skill(workspace, "approval", changed, "disable-model-invocation: true\n")
+                peer.send(b"\r")
+                peer.terminal(b"Skill changed since preview")
+                assert len(script.requests) == before
+                stage(changed)
+            assert len(script.requests) == before
+            peer.send(b"\r")
             peer.terminal(b"The selected checklist arrived.")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0

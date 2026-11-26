@@ -7926,6 +7926,13 @@ under the checkout's `.agents/skills/` or your `~/.agents/skills/`. Use
 `/skills` to list them and `/skills use review Review this change` to select
 one. Use `workspace/review` or `user/review` to choose between variants.
 
+In AVUI, **F9** opens the skill browser from your draft. Use `/skills pick`
+or `/skills pick FILTER` to open it from the command line. Enter previews
+instructions and Space stages the selection on the draft. Press Enter in
+the composer to send. If the resolved instructions change, Wairu keeps the
+draft so you can review and select the skill again. Grimoire sections come
+from the repository loaded by the current session.
+
 Lite REPL and print also give the model a `skill` tool for search and
 selection. Search sends summaries. Selecting a skill sends its instructions
 and can read supporting text from its own folder. Use

@@ -2545,16 +2545,17 @@ class REPLCommandHandler:
 
     @command(
         "skills",
-        options=tuple(sorted((*SKILL_PACK_ACTIONS, "run", "show", "use"))),
+        options=tuple(sorted((*SKILL_PACK_ACTIONS, "pick", "run", "show", "use"))),
         help=(
             "/skills               List available skills and recipes\n"
             "/skills draft NAME SKILL...    Save selected skill text as a reviewable draft\n"
             "/skills packs         List recent workspace skill packs and drafts\n"
+            "/skills pick          Browse and stage a skill in AVUI\n"
             "/skills publish DRAFT ENTRY...   Publish selected entries from an exact draft\n"
             "/skills review [DRAFT [ENTRY]]   Find overlapping skills or inspect a draft\n"
             "/skills run <ritual>  Review a recipe and render its prompt text\n"
             "/skills show <name>   Show a skill, knowledge document, or rune contract\n"
-            "/skills use <name> <request>   Apply a skill to this turn"
+            "/skills use [--expect SHA256] <name> <request>   Apply a skill to this turn"
         ),
     )
     async def _cmd_skills(self, args: str) -> bool:
@@ -2564,6 +2565,9 @@ class REPLCommandHandler:
         rest = parts[1].strip() if len(parts) > 1 else ""
         if action == "run":
             return await self._skills_run(rest)
+        if action == "pick":
+            console.print("Open /skills pick in AVUI or use /skills to list skills here.")
+            return True
         if action in SKILL_PACK_ACTIONS or (action == "show" and rest.startswith("pack/")):
             try:
                 report = (
