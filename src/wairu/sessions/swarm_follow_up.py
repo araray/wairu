@@ -34,30 +34,32 @@ def can_follow_review(row):
             and all(message["state"] == "delivered" for message in row.get("messages", ())))
 
 
-def recent_saved_reviewers(jobs):
-    """List settled background reviewer heads from this conversation's recent jobs."""
+def saved_reviewer_page(jobs, *, before=None, limit=20):
+    """Find this conversation's current reusable heads among one page of saved results."""
+    from wairu.sessions.swarm_job_notices import review_history
+
     journal, workspace = jobs.session_journal, jobs.workspace
-    reviewers, seen = [], set()
-    for job in jobs.list():
-        if not (batch := job.get("swarm_batch")) or batch in seen:
+    page = review_history(journal, jobs, before, limit, with_saved_transcript=True)
+    reviewers, rosters = [], {}
+    for row in page["records"]:
+        batch = row["batch_id"]
+        if batch not in rosters:
+            try:
+                roster = read_swarm(journal, workspace, batch, include_result_sequences=True)
+                rosters[batch] = roster["members"]
+            except (OSError, ValueError, sqlite3.Error):
+                rosters[batch] = ()
+        members = rosters[batch]
+        if row["member"] > len(members):
             continue
-        try:
-            opening = operator_manifest(journal, workspace, batch)
-            if not opening or (marker := opening["operator_submission"])["version"] == 2:
-                continue
-            if jobs.swarm_review(job["id"]) != {"batch": batch, "sha256": marker["sha256"]}:
-                continue
-            roster = read_swarm(journal, workspace, batch)
-        except (OSError, ValueError, sqlite3.Error):
+        member = members[row["member"] - 1]
+        if member.get("result_sequence") != row["receipt"] or not can_follow_review(member):
             continue
-        seen.add(batch)
-        for member in roster["members"]:
-            if can_follow_review(member):
-                result = member["result"]
-                pin = source_pin(member["agent_id"], member["id"], member.get("generation", 1), result["transcript"])
-                route = (member.get("requested_route") or {}).get("grant", "")
-                reviewers.append(SavedReviewer(pin, member["item"], result.get("summary", ""), route))
-    return reviewers
+        result = member["result"]
+        pin = source_pin(member["agent_id"], member["id"], member.get("generation", 1), result["transcript"])
+        route = (member.get("requested_route") or {}).get("grant", "")
+        reviewers.append(SavedReviewer(pin, member["item"], result.get("summary", ""), route))
+    return {"reviewers": reviewers, "next_before": page["next_before"]}
 
 
 @dataclass(frozen=True)

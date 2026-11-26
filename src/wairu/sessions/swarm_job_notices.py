@@ -23,7 +23,8 @@ _REVIEW_JOIN = """
 _REVIEW_SCOPE = """
     WHERE job.workspace=:workspace AND job.owner=:owner AND job.swarm_review IS NOT NULL
       AND batch.workspace=:workspace AND batch.category='swarm' AND batch.parent=:parent
-      AND json_extract(opening.body,'$.operator_submission.version') IN (1,3)
+      AND (json_extract(opening.body,'$.operator_submission.version') IN (1,3)
+           OR (:with_saved_transcript AND json_extract(opening.body,'$.operator_submission.version')=4))
       AND json_extract(opening.body,'$.operator_submission.sha256')=json_extract(job.swarm_review,'$.sha256')
 """
 _MEMBERS = _REVIEW_JOIN + """
@@ -62,8 +63,9 @@ def review_job_snapshot(journal, jobs):
         yield db, has_reviews
 
 
-def _review_scope(jobs):
-    return {"workspace": jobs.workspace, "owner": jobs.owner, "parent": operator_parent(jobs.workspace)}
+def _review_scope(jobs, *, with_saved_transcript=False):
+    return {"workspace": jobs.workspace, "owner": jobs.owner, "parent": operator_parent(jobs.workspace),
+            "with_saved_transcript": with_saved_transcript}
 
 
 def owned_background_batches(db, jobs, *, job_id=None):
@@ -97,7 +99,7 @@ def review_completions(journal, jobs, after=None, limit=COMPLETION_LIMIT):
     return {"records": [dict(row) for row in rows], "next_after": cursor, "through": through, "has_more": cursor < through}
 
 
-def review_history(journal, jobs, before=None, limit=20):
+def review_history(journal, jobs, before=None, limit=20, *, with_saved_transcript=False):
     """Page through exact results, newest first, including completions before the client opened."""
     if jobs.owner is None:
         raise JobError("Choose a conversation to read its background reviews")
@@ -115,8 +117,13 @@ def review_history(journal, jobs, before=None, limit=20):
                             (json_extract(receipt.body,'$.ordinal') - 1) || ']'), 1, 120) AS assignment
                         """ + _MEMBERS + """
                         AND (:before IS NULL OR receipt.rowid < :before)
+                        AND (NOT :with_saved_transcript OR (
+                            json_type(receipt.body,'$.result.transcript')='object'
+                            AND coalesce(json_extract(receipt.body,'$.result.cancelled'),0)=0
+                        ))
                         GROUP BY receipt.rowid ORDER BY receipt.rowid DESC LIMIT :limit
-                    """, {**_review_scope(jobs), "before": before, "limit": limit + 1}).fetchall()
+                    """, {**_review_scope(jobs, with_saved_transcript=with_saved_transcript),
+                          "before": before, "limit": limit + 1}).fetchall()
         except (FileNotFoundError, UninitializedJournal):
             pass
     next_before = rows[limit - 1]["sequence"] if len(rows) > limit else None

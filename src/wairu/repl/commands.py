@@ -2006,6 +2006,7 @@ class REPLCommandHandler:
             "In the worker list, use F3 for roles and F4 for managed worktrees.\n"
             "All launch forms accept --budget ID, --code-index COLLECTION[@GENERATION] and --request-id UUID.\n"
             "The AVUI draft also accepts --role ROLE.\n"
+            '/swarm follow [--before CURSOR]    Browse saved reviewers\n'
             '/swarm follow WORKER "INSTRUCTION" [--request-id UUID]\n'
             "/swarm retry BATCH --generation G --member N [--retry-unknown]    Retry owned background workers\n"
             "/swarm status [BATCH]\n"

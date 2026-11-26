@@ -23,7 +23,7 @@ from wairu.sessions.swarm_follow_up import (
     bind_operator_follow,
     follow_reader_grants,
     follow_review_index,
-    recent_saved_reviewers,
+    saved_reviewer_page,
 )
 from wairu.sessions.swarm_retry import parse_retry_options
 from wairu.sessions.swarm_submissions import (
@@ -141,12 +141,34 @@ def _request_id(value):
 def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential_session=None) -> str:
     usage = 'Use /swarm follow WORKER "INSTRUCTION" [--request-id UUID].'
     fields = shlex.split(arguments)
+    jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
+    if not fields or fields[0] == "--before":
+        before = None
+        if fields:
+            if len(fields) != 2 or len(fields[1]) > 19 or not fields[1].isascii() or not fields[1].isdecimal():
+                raise ValueError("Use /swarm follow [--before CURSOR].")
+            before = int(fields[1])
+        return _format_saved_reviewers(saved_reviewer_page(jobs, before=before))
     if not (len(fields) == 2 or (len(fields) == 4 and fields[2] == "--request-id")):
         raise ValueError(usage)
     request = _request_id(fields[3] if len(fields) == 4 else None)
-    jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
     return _format_launch(queue_swarm_follow(jobs, *fields[:2], request, config_path=config_path,
                                              credential_session=credential_session))
+
+
+def _format_saved_reviewers(page):
+    lines = ["Saved reviewers"]
+    for reviewer in page["reviewers"]:
+        safe = "".join(char if char.isprintable() else " " for char in reviewer.item)
+        item = " ".join(safe.split())[:120]
+        pin = reviewer.pin
+        lines.append(f"{pin['agent_id']} · g{pin['generation']} · {reviewer.route} · {item}")
+    if not page["reviewers"]:
+        lines.append("No reusable results on this page.")
+    if page["next_before"] is not None:
+        lines.append(f"Older results · /swarm follow --before {page['next_before']}")
+    lines.append('/swarm follow WORKER "INSTRUCTION" · Continue a reviewer')
+    return "\n".join(lines)
 
 
 def retry_operator_swarm(arguments: str, *, owner: str, config_path, credential_session=None) -> str:
@@ -321,8 +343,8 @@ class OperatorSwarmLaunch:
         budget = f"{format_usd(balance['available'])} available · {balance['output_token_limit']:,} output tokens per attempt"
         return budget, [(route, format_usd(ceiling)) for route, ceiling in offers]
 
-    def saved_reviewers(self):
-        return recent_saved_reviewers(ProcessJobs(default_journal(), self.workspace, self.owner))
+    def saved_reviewers(self, *, before=None):
+        return saved_reviewer_page(ProcessJobs(default_journal(), self.workspace, self.owner), before=before)
 
     def available_worktrees(self):
         """Find checkout grants a fresh writer can take in this repository."""

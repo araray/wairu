@@ -9,7 +9,7 @@ from pathlib import Path
 from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
-from avui.widgets import AgentComposer, AgentComposerConfig, Label, Stack
+from avui.widgets import AgentComposer, AgentComposerConfig, Label, Stack, TextView, TextWrap
 
 from wairu.exceptions import ConfigurationError
 from wairu.host.job_access import plain_output
@@ -36,6 +36,9 @@ class SwarmLaunchView(Stack):
         self.saved_reviewers = None
         self.saved_rows = []
         self.saved_index = None
+        self.saved_cursors = (None,)
+        self.saved_more = None
+        self.saved_selected_reviewers = {}
         self.model_overrides = {}
         self.saved_model_routes: dict[str | None, StartupRoute] = {}
         self.role_overrides = {}
@@ -70,11 +73,14 @@ class SwarmLaunchView(Stack):
             AgentComposerConfig(persist_history=False),
         )
         self.follow_editor.set_submission_handler(self._submit_follow)
-        self.follow_source, self.follow_summary, self.follow_status = Label(""), Label(""), Label("")
+        self.follow_source, self.follow_status = Label(""), Label("")
+        self.follow_summary = TextView(WidgetConfig("review-prior-finding", focusable=True, tab_index=2))
+        self.follow_summary.set_wrap(TextWrap.WORD)
+        self.follow_summary.set_selectable(True)
         self.follow_panel = Stack(
             self.follow_source, self.follow_summary, self.follow_editor, self.follow_status, id="review-follow-editor",
         )
-        self.follow_panel.set_tracks([Length.cells(1), Length.cells(1), Length.fill(), Length.cells(1)])
+        self.follow_panel.set_tracks([Length.cells(1), Length.cells(6), Length.fill(), Length.cells(1)])
         self.follow_panel.set_visibility(Visibility.HIDDEN)
         super().__init__(self.compose, self.options, self.follow_panel, id="swarm-launch")
         self.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
@@ -194,7 +200,13 @@ class SwarmLaunchView(Stack):
         elif self.index_choices is not None:
             self.index_choices[index]()
         elif self.saved_reviewers is not None:
-            self._open_follow_editor(index)
+            key = self.saved_rows[index]
+            if key == "older":
+                self._open_saved_reviewers((*self.saved_cursors, self.saved_more))
+            elif key == "newer":
+                self._open_saved_reviewers(self.saved_cursors[:-1])
+            else:
+                self._open_follow_editor(index)
         elif self.choice_worker is not None:
             self._apply_worker_choice(index)
         elif self.launch.reviewed_preset is not None:
@@ -246,20 +258,25 @@ class SwarmLaunchView(Stack):
         self.selection.set_text(self._selection_text())
         self._return_to_editor()
 
-    def _open_saved_reviewers(self):
-        self.status.set_text("Loading saved reviewers…")
-        self.task = asyncio.create_task(self._read_saved_reviewers())
+    def _open_saved_reviewers(self, cursors=(None,)):
+        hint = self.status if self.saved_reviewers is None else self.roster_hint
+        hint.set_text("Loading saved reviewers…")
+        self.task = asyncio.create_task(self._read_saved_reviewers(cursors, hint))
 
-    async def _read_saved_reviewers(self):
+    async def _read_saved_reviewers(self, cursors, hint):
         try:
-            rows = await asyncio.to_thread(self.launch.saved_reviewers)
+            page = await asyncio.to_thread(self.launch.saved_reviewers, before=cursors[-1])
         except (OSError, ValueError, sqlite3.Error) as exc:
-            self.status.set_text(plain_output(str(exc)))
+            hint.set_text(plain_output(str(exc)))
         else:
-            self.saved_reviewers = {row.pin["agent_id"]: row for row in rows}
+            self.saved_reviewers = {row.pin["agent_id"]: row for row in page["reviewers"]}
+            self.saved_cursors, self.saved_more = cursors, page["next_before"]
             self._show_saved_reviewers()
         finally:
             self.task = None
+
+    def _saved_reviewer(self, worker):
+        return self.saved_reviewers.get(worker) or self.saved_selected_reviewers.get(worker)
 
     def _show_saved_reviewers(self, selected=0):
         self.saved_index = None
@@ -267,31 +284,38 @@ class SwarmLaunchView(Stack):
         self.saved_rows = list(dict.fromkeys((*continued, *self.saved_reviewers)))
         labels = []
         for worker in self.saved_rows:
-            reviewer = self.saved_reviewers.get(worker)
+            reviewer = self._saved_reviewer(worker)
             if reviewer is None:
-                labels.append(f"Selected · {worker} · source unavailable in recent jobs")
+                labels.append(f"Selected · {worker} · source on another page or unavailable")
                 continue
             pin = reviewer.pin
             position = pin["source_id"]
             status = "Selected · " if worker in continued else ""
             item = " ".join(reviewer.item.split())[:100]
             labels.append(f"{status}{item} · {reviewer.route} · {position[:8]}/{position.split('/')[-1]} g{pin['generation']}")
-        title = "Saved reviewers" if labels else "No saved reviewers in recent conversation jobs"
+        if len(self.saved_cursors) > 1:
+            self.saved_rows.append("newer")
+            labels.append("Newer reviews")
+        if self.saved_more is not None:
+            self.saved_rows.append("older")
+            labels.append("Older reviews")
+        title = f"Saved reviewers · page {len(self.saved_cursors)}" if labels else "No saved reviewers in this conversation"
         index = min(selected, max(0, len(labels) - 1))
         self._show_options(title, "Enter follow-up · Delete removes · Esc assignments", labels, index)
         self._show_page(self.options, self.roster)
 
     def _open_follow_editor(self, index):
         worker = self.saved_rows[index]
-        reviewer = self.saved_reviewers.get(worker)
+        reviewer = self._saved_reviewer(worker)
         if reviewer is None:
-            self.roster_hint.set_text("Source unavailable in recent jobs · Delete removes this selection")
+            self.roster_hint.set_text("Open the source page to edit · Delete removes this selection")
             return
         self.saved_index = index
         self.follow_source.set_text(plain_output(f"Follow up · {' '.join(reviewer.item.split())[:90]}"))
-        self.follow_summary.set_text(plain_output(" ".join(reviewer.summary.split())[:170]))
+        self.follow_summary.set_text(plain_output(reviewer.summary or "No summary was recorded."))
+        self.follow_summary.scroll_to_line(0)
         self.follow_editor.set_text(self.launch.continued.get(worker, ""))
-        self.follow_status.set_text("Enter adds to batch · Esc reviewers")
+        self.follow_status.set_text("Enter adds to batch · Tab scrolls finding · Esc reviewers")
         self._show_page(self.follow_panel, self.follow_editor)
 
     def _submit_follow(self, draft, done):
@@ -302,7 +326,7 @@ class SwarmLaunchView(Stack):
             done(False, "The terminal truncated the follow-up. Use a smaller draft.")
             return
         worker = self.saved_rows[self.saved_index]
-        reviewer = self.saved_reviewers[worker]
+        reviewer = self._saved_reviewer(worker)
         self.task = asyncio.create_task(self._save_follow(reviewer, draft.strip(), done))
 
     async def _save_follow(self, reviewer, instruction, done):
@@ -313,6 +337,7 @@ class SwarmLaunchView(Stack):
             self.follow_status.set_text(message)
             done(False, message)
         else:
+            self.saved_selected_reviewers[reviewer.pin["agent_id"]] = reviewer
             done(True, "")
             self._update_sources()
             self._show_saved_reviewers(self.saved_index)
@@ -323,6 +348,7 @@ class SwarmLaunchView(Stack):
         worker = self.saved_rows[index]
         if worker in self.launch.continued:
             self.launch.remove_reviewer(worker)
+            self.saved_selected_reviewers.pop(worker, None)
             self._update_sources()
             self._show_saved_reviewers(index)
 

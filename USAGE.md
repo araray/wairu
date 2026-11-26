@@ -1523,8 +1523,10 @@ fresh tasks.
 
 In AVUI, `--draft` lets you add and configure fresh assignments before you
 queue the batch. From any launch draft, press **F4** to pick a reviewer from
-the current conversation's recent background jobs. The follow-up editor shows
-the earlier finding. Enter adds the instruction and returns to the list.
+the current conversation's background jobs. Choose **Older reviews** to
+page back through saved results. The follow-up editor shows the earlier
+finding. Press Tab to focus and scroll it. Enter in the editor adds the
+instruction and returns to the list.
 Delete removes a selected reviewer. Esc returns to the assignment editor,
 where Enter can launch the selected reviewers with or without fresh tasks.
 If a reviewer advances while selected, reopen the picker and select its latest
@@ -1672,7 +1674,9 @@ wairu swarm follow "$agent_id" "Recheck the regression against the latest test o
 
 The worker keeps its saved history, role, route, and existing budget. Use
 `--request-id UUID` to reopen the same follow-up receipt on a repeated invocation.
-In AVUI or the plain terminal, `/swarm result BATCH_ID MEMBER` supplies the
+Use `/swarm follow` to list saved reviewers or page back with
+`/swarm follow --before CURSOR`. In either terminal,
+`/swarm result BATCH_ID MEMBER` supplies the
 stable reviewer ID. Run `/swarm follow WORKER "INSTRUCTION"` to start a
 background follow-up from that reviewer's latest settled result. The follow-up
 uses the original spending budget even if the parent chat has another one.

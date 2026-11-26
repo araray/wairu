@@ -368,10 +368,14 @@ def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp
         pytest.skip("Requires the installed Wairu entry point")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
+    from wairu.sessions.swarm_follow_up import saved_reviewer_page
 
     old_prompt, sibling_prompt = "Inspect original evidence", "Review the other path"
     new_prompt, follow_prompt = "Review the fresh file", "Recheck your saved finding"
     evidence, earlier = "ORIGINAL-EVIDENCE-51", "The saved reviewer found the evidence."
+    detail = "The first read identified a durable owner receipt. " * 3
+    conclusion = "Keep the existing replay guard."
+    finding = f"{earlier}\n{detail}\n{conclusion}"
     (tmp_path / "evidence.txt").write_text(evidence + "\n")
 
     class MixedReview(Script):
@@ -387,13 +391,13 @@ def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp
                 assert evidence not in history and earlier not in history
                 return "Fresh reviewer completed. GOAL_COMPLETE"
             if prompt.endswith(follow_prompt):
-                assert earlier in history and "Only the unrelated review" not in history
+                assert any(finding in (row["content"] or "") for row in messages) and "Only the unrelated review" not in history
                 feedback = replacement.native_feedback(messages, "old-read")
                 assert len(feedback) == 2 and evidence in feedback[1][1]
                 return "Continued reviewer completed. GOAL_COMPLETE"
             feedback = replacement.native_feedback(messages, "old-read")
             assert len(feedback) == 2 and evidence in feedback[1][1]
-            return earlier + " GOAL_COMPLETE"
+            return finding + " GOAL_COMPLETE"
 
     script = MixedReview()
     with replacement.serve(script) as base:
@@ -422,16 +426,35 @@ def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp
             [original] = jobs.list()
             source = settled(original)["members"][0]["agent_id"]
             continuation = shlex.join(["--continue-worker", source, follow_prompt])
+            unrelated_jobs = [uuid4().hex for _ in range(52)]
+            with jobs._db(write=True) as db:
+                db.executemany("""
+                    INSERT INTO local_jobs(id,workspace,owner,argv,cwd,label,seconds,state,created)
+                    VALUES (?,?,?,'[]',?,'Unrelated job',1,'exited',?)
+                """, [(job, workspace, "owner", workspace, time.time()) for job in unrelated_jobs])
+            assert {row["id"] for row in jobs.list()} <= set(unrelated_jobs)
+            latest_page = saved_reviewer_page(jobs, limit=1)
+            older_page = saved_reviewer_page(jobs, before=latest_page["next_before"], limit=1)
+            assert latest_page["next_before"] is not None and older_page["next_before"] is None
+            assert {row.pin["agent_id"] for row in latest_page["reviewers"] + older_page["reviewers"]} == {
+                source, f"{original['swarm_batch']}/2",
+            }
+            peer.send(b"/swarm follow\r")
+            peer.terminal(b"Saved reviewers")
+            peer.terminal(source.encode())
 
             peer.send(f"/swarm launch --request-id {request}\r".encode())
-            peer.terminal(b"F4 saved reviewers")
+            peer.terminal(b"F4 saved")
             peer.send(b"\x1bOS")
             peer.terminal(old_prompt.encode())
             peer.terminal(b"Delete removes")
             peer.send(b"\r")
             peer.terminal(earlier.encode())
+            peer.terminal(conclusion.encode())
             peer.send(f"{follow_prompt}\r".encode())
             peer.terminal(b"Selected")
+            with jobs._db(write=True) as db:
+                db.executemany("DELETE FROM local_jobs WHERE id=?", [(job,) for job in unrelated_jobs])
             peer.send(b"\x1b")
             peer.terminal(b"Continuing 1 saved")
             peer.send(f"{new_prompt}\r".encode())
