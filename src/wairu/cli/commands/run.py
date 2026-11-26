@@ -144,7 +144,7 @@ def run_command(
         record_turns: Override the interactive profile's Lite recording setting.
         continue_session: Reopen the latest recorded conversation in this workspace.
         resume_session: Reopen a recorded conversation by ID in this workspace.
-        next_profile: Default to Lite recording and AVUI when attached to a terminal.
+        next_profile: Default to Lite recording, scoped instructions and terminal AVUI.
     """
     if continue_session or resume_session is not None:
         from wairu.sessions.journal import default_journal
@@ -269,6 +269,7 @@ def run_command(
                 **({"named_launch_route": named_launch_route} if named_launch_route is not None else {}),
                 **({"launch_avui": True} if launch_avui else {}),
                 **({"record_turns": True} if record_turns else {}),
+                **({"scoped_instructions_default": True} if next_profile else {}),
                 **({"resume_turn": resume_turn} if resume_turn else {}),
                 **({"conversation_resume": True} if continue_session or resume_session is not None else {}),
                 **({"budget": budget} if budget is not None else {}),
@@ -342,6 +343,7 @@ async def _run_interactive(
     named_launch_route: "StartupRoute | None" = None,
     resume_draft: str = "",
     response_schema: "ResponseSchema | None" = None,
+    scoped_instructions_default: bool = False,
 ) -> SessionSelection | FreshConversation | None:
     """
     Run the interactive session.
@@ -503,6 +505,7 @@ async def _run_interactive(
         **({"startup_route": startup_route} if startup_route else {}),
         **({"startup_route_is_explicit": True} if named_launch_route is not None else {}),
         **({"record_turns": True} if record_turns else {}),
+        **({"scoped_instructions_default": True} if scoped_instructions_default else {}),
         **({"response_schema": response_schema} if response_schema is not None else {}),
         **({"resume_turn": receipts} if receipts else {}),
         **({"budget": budget} if budget is not None else {}),

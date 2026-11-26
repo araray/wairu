@@ -573,7 +573,9 @@ Separate model-using tools have their own enrollment.
 
 #### Load nested workspace instructions
 
-Enable scoped guidance for recorded lite turns in your Wairu config.
+`wairu-next` loads scoped guidance for new recorded Lite turns with a
+compatible llmcore. The regular `wairu` launcher can enable it with the
+following setting.
 
 ```toml
 [wairu.project]
@@ -584,8 +586,11 @@ Launch Wairu from the task directory with `wairu run --engine lite --record-turn
 It reads `AGENTS.md` followed by `WAIRU.md` in each directory from the nearest
 checkout root to that directory. Outside Git it uses the launch directory.
 The chain prefers specific files within its byte budget and marks clipped
-sources. A turn keeps its original instruction bytes when you resume it.
-The next admitted turn reads the current files.
+sources. A turn keeps its original instruction policy and bytes when you
+resume it through either launcher. The next admitted turn reads the current
+files. Set `scoped_instructions = false` to use the startup project loader.
+`wairu-next` also keeps that loader by default when `context_file` names a
+custom file.
 
 Successful built-in line reads and file edits can activate more specific rules
 for the following model request. Wairu uses the resolved result path and the
@@ -4532,8 +4537,7 @@ Run `/init` after selecting a model. Wairu inspects the project and proposes
 an `AGENTS.md` at the nearest checkout root, or in the current directory
 outside Git. It reads existing instructions before proposing an update. File
 changes use the session's normal edit permissions and approvals.
-Set `scoped_instructions = true` in `[wairu.project]` to load `AGENTS.md`
-automatically on recorded turns.
+`wairu-next` loads the saved guidance automatically for its next recorded turn.
 
 #### Choose providers and models in the terminal
 

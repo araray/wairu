@@ -484,6 +484,30 @@ class TestREPLInjection:
         session._config = {"wairu": {"project": {"enabled": False}}}
         assert session._build_project_context_block() == ""
 
+    @pytest.mark.parametrize(("project", "native_guidance", "scoped"), [
+        ({}, True, True),
+        ({}, False, False),
+        ({"scoped_instructions": False}, True, False),
+        ({"context_file": "PROJECT.md"}, True, False),
+    ])
+    def test_next_defaults_keep_the_legacy_loader_when_needed(self, tmp_path, monkeypatch, project, native_guidance, scoped):
+        from llmcore.api import LLMCore
+
+        async def native_chat(self, *, request_guidance=None):
+            pass
+
+        async def legacy_chat(self, **kwargs):
+            pass
+
+        monkeypatch.setattr(LLMCore, "chat", native_chat if native_guidance else legacy_chat)
+        monkeypatch.setattr(LLMCore, "chat_with_usage", native_chat)
+        (tmp_path / project.get("context_file", "WAIRU.md")).write_text("Old project notes.")
+        monkeypatch.chdir(tmp_path)
+        session = REPLSession(record_turns=True, scoped_instructions_default=True)
+        session._config = {"wairu": {"project": project}}
+        assert session._scoped_recorded_instructions() is scoped
+        assert ("Old project notes." in session._build_project_context_block()) is not scoped
+
 
 class TestFlyInjection:
     """Autonomous (fly) system prompt carries the project context section."""

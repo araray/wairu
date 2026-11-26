@@ -747,6 +747,8 @@ def test_installed_repl_switches_from_offline_startup_with_exported_key(
     authorization = []
     listings = []
     key = "fixture-exported-provider-key"
+    workspace_rule = "Keep the installed launcher fixture local."
+    (tmp_path / "AGENTS.md").write_text(workspace_rule)
 
     class Handler(replacement.BaseHTTPRequestHandler):
         def parse_request(self):
@@ -843,6 +845,7 @@ def test_installed_repl_switches_from_offline_startup_with_exported_key(
             assert key.encode() not in restarted.read_bytes()
 
     assert fake.requests and {request["body"]["model"] for request in fake.requests} == {model}
+    assert all((workspace_rule in json.dumps(request["body"]["messages"])) is next_profile for request in fake.requests)
     assert authorization == [f"Bearer {key}"] * len(fake.requests)
     assert not fake.failures
     assert key.encode() not in transcript.read_bytes()

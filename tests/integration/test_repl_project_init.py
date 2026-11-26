@@ -75,10 +75,9 @@ async def test_init_uses_the_checkout_root_and_reviews_the_edit(tmp_path, monkey
     with replacement.serve(fixture := ProjectInit()) as base:
         config = setup_workspace(tmp_path, monkeypatch, base, startup="openai", name="openai",
                                  adapter="openai", model="gpt-4.1-mini")
-        config.write_text(config.read_text() + "[wairu.project]\nscoped_instructions=true\n")
         monkeypatch.chdir(nested)
         session = REPLSession(config_path=config, provider="openai", model="gpt-4.1-mini", enable_tui=False,
-                              engine="lite", record_turns=True)
+                              engine="lite", record_turns=True, scoped_instructions_default=True)
         await session.initialize()
         try:
             await session.process_input("/init unexpected-argument")

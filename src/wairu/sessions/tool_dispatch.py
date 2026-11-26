@@ -351,6 +351,14 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
     return name in parameters
 
 
+def supports_request_guidance(client) -> bool:
+    """Check that both chat entry points accept per-request instructions."""
+    with_usage = getattr(client, "chat_with_usage", None)
+    return _accepts_kwarg(getattr(client, "chat", None), "request_guidance") and (
+        with_usage is None or _accepts_kwarg(with_usage, "request_guidance")
+    )
+
+
 def coding_loop_from_config(section: Any) -> bool:
     """Enable dependent tool rounds for the coding loop or a configured schema budget."""
     return isinstance(section, dict) and (section.get("tool_loop") == "coding" or bool(tool_schema_budget_from_config(section)))
@@ -2375,12 +2383,7 @@ class ToolDispatcher:
                 handoff = await attached_handoff(self._llmcore, receipts, self._session_id)
         guidance = None
         if receipts and (instructions := receipts.opened.get("workspace_instructions")):
-            with_usage = getattr(self._llmcore, "chat_with_usage", None)
-            if (
-                self._context_window is not None
-                or not _accepts_kwarg(self._llmcore.chat, "request_guidance")
-                or (with_usage is not None and not _accepts_kwarg(with_usage, "request_guidance"))
-            ):
+            if self._context_window is not None or not supports_request_guidance(self._llmcore):
                 raise UnsettledTurn("instructions_unavailable", "Recorded instructions require compatible llmcore preparation")
             guidance = instructions["text"] or None
 

@@ -1299,17 +1299,26 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
     from wairu.sessions.journal import JournalConflict
 
     entry = Path(sys.executable).with_name("wairu-next")
-    if not entry.is_file():
-        pytest.skip("Requires the installed NEXT entry point")
+    classic_entry = entry.with_name("wairu")
+    if not entry.is_file() or not classic_entry.is_file():
+        pytest.skip("Requires both installed Wairu launchers")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
 
     source, sibling = tmp_path / "answer.py", tmp_path / "sibling.py"
     source.write_text("value = 1\n")
     sibling.write_text("other = 1\n")
+    legacy_rule = "Legacy workspace rule from the original launch."
+    scoped_rule = "Workspace guidance available to newly admitted turns."
+    (tmp_path / "WAIRU.md").write_text(legacy_rule)
+    (tmp_path / "AGENTS.md").write_text(scoped_rule)
 
     class StaleReview(Script):
         def answer(self, body):
+            latest = body["messages"][-1]["content"]
+            if "Read the current workspace guidance." in latest:
+                assert scoped_rule in latest
+                return "Using the current workspace guidance."
             results = [row for row in body["messages"] if row["role"] == "tool"]
             if not results:
                 return "read-original", "read_file_lines", {"path": "answer.py"}
@@ -1335,12 +1344,15 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
         env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
         home = Path(env["HOME"])
         command = [str(entry), "--config", str(tmp_path / "wairu.toml")]
-        with Peer(command, env, tmp_path, 45, tmp_path / "before.log") as peer:
+        classic_command = [str(classic_entry), *command[1:], "run", "--engine", "lite", "--record-turns",
+                           "--tui-backend", "avui"]
+        with Peer(classic_command, env, tmp_path, 45, tmp_path / "before.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"Update both fixture files.\r")
             peer.terminal(b"/allow 1")
             peer.process.kill()
         turn = _turn(tmp_path, home=home)
+        assert "workspace_instructions" not in turn.opened and legacy_rule in turn.opened["system_prompt"]
         [original] = turn.status()["pending_approvals"]
         source.write_text("value = 1\n# owner's note\n")
         with Peer([*command, "--continue"], env, tmp_path, 45, tmp_path / "after.log") as peer:
@@ -1355,16 +1367,21 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
             assert sibling.read_text() == "other = 1\n"
             peer.send(b"/allow 1\r")
             peer.terminal(b"Applied the refreshed patch.")
+            peer.terminal(b"turn 1")
+            peer.send(b"Read the current workspace guidance.\r")
+            peer.terminal(b"Using the current workspace guidance.")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
     assert source.read_text() == "value = 2\n# owner's note\n"
     assert sibling.read_text() == "other = 2\n"
-    settled = _turn(tmp_path, home=home)
+    settled = CodingReceipts(turn.journal, str(tmp_path), turn.id, parent=turn.parent)
+    settled.load()
     stale, fresh = settled.call_key(1, "old-patch"), settled.call_key(3, "new-patch")
     assert stale not in settled.effects and stale not in settled.approvals
     assert settled.results[stale]["result"]["error_code"] == "stale_target"
     assert settled.approvals[fresh]["approved"] and settled.results[fresh]["executed"]
-    assert len(script.requests) == 5 and not script.failures
+    assert len(script.requests) == 6 and not script.failures
+    assert all(scoped_rule not in json.dumps(req["body"]["messages"]) for req in script.requests[:-1])
 
 
 @pytest.mark.parametrize("stream_tools", [False, True])

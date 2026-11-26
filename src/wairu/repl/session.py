@@ -37,6 +37,7 @@ from rich.markup import escape
 
 from wairu.credentials import SessionProviderKeys
 from wairu.exceptions import SessionError
+from wairu.project_context import DEFAULT_CONTEXT_FILE, ProjectContextSnapshot, capture_project_context
 from wairu.repl.command_input import OperatorHistory, SlashCompleter, is_credential_command
 from wairu.repl.commands import REPLCommandHandler
 from wairu.repl.provider_attempt import LastProviderAttempt, ProviderAttempt, provider_failure
@@ -68,6 +69,7 @@ from wairu.sessions.swarm_scheduling import recorded_capacity_schedule
 from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
     coding_loop_from_config,
+    supports_request_guidance,
     tool_role_mode_from_config,
 )
 from wairu.sessions.tool_outcomes import (
@@ -247,6 +249,7 @@ class REPLSession:
         launch_effort: str | None = None,
         startup_route_is_explicit: bool = False,
         response_schema: ResponseSchema | None = None,
+        scoped_instructions_default: bool = False,
     ):
         from wairu.repl.recovery import TurnRecovery
 
@@ -291,6 +294,7 @@ class REPLSession:
         # SAME llmcore session instead of forking a parallel one.
         self.llmcore_session_id: str = self.session_id
         self._record_coding_turns = record_turns or resume_turn is not None
+        self._scoped_instructions_default = scoped_instructions_default
         self._workspace_edit_scope: tuple[str, str] | None = None
         self._resume_coding_turn = resume_turn
         self._recorded_budget = resume_turn.budget_id if resume_turn is not None else budget
@@ -358,8 +362,7 @@ class REPLSession:
         # start and appended to every system prompt.
         self._project_context_block: str = ""
         self._last_memory_recall: dict | None = None
-        self._recorded_project_context: str = ""
-        self._recorded_project_instructions: str = ""
+        self._project_snapshot = ProjectContextSnapshot()
         # F3: pre-image snapshot store backing /undo (set with the
         # dispatcher; None when tool calling is unavailable).
         self._undo_manager: Optional[Any] = None
@@ -1260,17 +1263,18 @@ class REPLSession:
     def _recorded_binding(
         self, policy: str | None = None, *, managed_source: bool = False, frozen_swarm_preset: bool = False,
         config: dict[str, Any] | None = None,
+        project_context: ProjectContextSnapshot | None = None,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
         tool_limit_synthesis: int | None = None,
     ) -> str:
-        project = ""
-        if not self._scoped_recorded_instructions():
-            if managed_source:
-                project = self._recorded_project_instructions
-            elif policy == RECORDED_PROJECT_BINDING:
-                project = self._recorded_project_context
-            else:
-                project = self._project_context_block
+        if project_context is None:
+            project_context = ProjectContextSnapshot() if self._scoped_recorded_instructions() else self._project_snapshot
+        if managed_source:
+            project = project_context.instructions
+        elif policy == RECORDED_PROJECT_BINDING:
+            project = project_context.binding
+        else:
+            project = project_context.prompt
         config = self._config if config is None else config
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
@@ -1331,7 +1335,17 @@ class REPLSession:
 
     def _scoped_recorded_instructions(self) -> bool:
         project = self._wairu_config_section("project")
-        return self._record_coding_turns and project.get("enabled", True) and project.get("scoped_instructions") is True
+        if not self._record_coding_turns or not project.get("enabled", True):
+            return False
+        if "scoped_instructions" in project:
+            return project["scoped_instructions"] is True
+        if not self._scoped_instructions_default or project.get("context_file", DEFAULT_CONTEXT_FILE) != DEFAULT_CONTEXT_FILE:
+            return False
+        try:
+            from llmcore.api import LLMCore
+        except ImportError:
+            return False
+        return supports_request_guidance(LLMCore)
 
     def _interactive_question_version(self, planning):
         from wairu.sessions.user_questions import BACKGROUND_QUESTION_VERSION, QUESTION_FORM_VERSION
@@ -1755,6 +1769,14 @@ class REPLSession:
         binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
                            "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
                            "tool_limit_synthesis": opened.get("tool_limit_synthesis")}
+        # Receipt format identifies which project context contributed to the
+        # binding. Launcher defaults can change between admission and resume.
+        if "workspace_instructions" in opened:
+            binding_options["project_context"] = ProjectContextSnapshot()
+        elif self._scoped_recorded_instructions():
+            binding_options["project_context"] = await asyncio.to_thread(
+                capture_project_context, config=self._wairu_config_section("project"),
+            )
         if not self._matches_recorded_binding(
             opened["binding"], opened.get("binding_policy"), **binding_options,
         ):
@@ -3295,17 +3317,11 @@ class REPLSession:
         Best-effort: any failure degrades to no project context.
         """
         try:
-            from wairu.project_context import capture_project_context
-
-            section: dict[str, Any] = {}
-            if isinstance(self._config, dict):
-                wairu_section = self._config.get("wairu", {})
-                if isinstance(wairu_section, dict):
-                    section = wairu_section.get("project", {})
-            snapshot = capture_project_context(config=section, include_context_file=not self._scoped_recorded_instructions())
-            self._recorded_project_context = snapshot.binding
-            self._recorded_project_instructions = snapshot.instructions
-            return snapshot.prompt
+            self._project_snapshot = capture_project_context(
+                config=self._wairu_config_section("project"),
+                include_context_file=not self._scoped_recorded_instructions(),
+            )
+            return self._project_snapshot.prompt
         except Exception as e:
             logger.debug(f"Project context skipped: {e}")
             return ""
