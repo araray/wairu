@@ -184,8 +184,13 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                 assert "Archived observation." in handoff
                 assert any(late_instruction in content for content in contents[:-1])
 
-            if not wire["stream"]:
-                if compact and query.endswith(SUMMARY_QUERY):
+            parent_feedback = (
+                messages[-1].get("tool_call_id") == "agent_swarm" or query.startswith("Use the tool results above")
+            )
+            summary = compact and query.endswith(SUMMARY_QUERY)
+            if summary or parent_feedback or query in ("Review the fixture files.", "Continue the fixture review."):
+                if summary:
+                    assert not wire["stream"]
                     assert not tools and late_instruction not in query and current_instruction not in query
                     [cited] = [json.loads(line) for line in query.splitlines()
                                if line.startswith('{"source":') and "Archived observation." in line]
@@ -194,7 +199,7 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                         "kind": "verification", "text": "The earlier review finished.",
                         "citations": [{"source": cited["source"], "quote": "Archived observation."}],
                     }]})}, "stop"
-                elif messages[-1].get("tool_call_id") == "agent_swarm" or query.startswith("Use the tool results above"):
+                elif parent_feedback:
                     reply, finish = {"content": "Comparison complete."}, "stop"
                 elif query == "Continue the fixture review.":
                     assert "agent_swarm" in tools
@@ -210,14 +215,14 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                         **({"member_roles": [None, role_pin]} if role_id else {}),
                     })
                     reply, finish = {"tool_calls": [batch]}, "tool_calls"
-                response = {**header, "object": "chat.completion", "usage": usage, "choices": [{
-                    "index": 0, "finish_reason": finish, "message": {"role": "assistant", **reply},
-                }]}
-                body, mime = json.dumps(response).encode(), "application/json"
+                delta = {"role": "assistant", **reply}
+                if wire["stream"] and "tool_calls" in delta:
+                    delta["tool_calls"] = [{"index": i, **call} for i, call in enumerate(delta["tool_calls"])]
             else:
+                assert wire["stream"]
                 assert wire["stream_options"] == {"include_usage": True}
                 assert wire.get("max_completion_tokens", wire.get("max_tokens")) == 100
-                header["object"] = "chat.completion.chunk"
+                usage.update(cost_currency="USD", cost=0.00075)
                 feedback = [message for message in messages if message["role"] == "tool"]
                 if role_id and not query.endswith("sibling"):
                     assert "Compare only the saved file." in messages[0]["content"]
@@ -263,12 +268,19 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                     assert release_read.wait(20)
                     delta = {"tool_calls": [{"index": 0, **function("read_file_lines", {"path": "evidence.py"})}]}
                     finish = "tool_calls"
+            if wire["stream"]:
+                header["object"] = "chat.completion.chunk"
                 frames = [
                     {**header, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]},
                     {**header, "choices": [], "usage": usage},
                 ]
                 body = ("".join(f"data: {json.dumps(frame)}\n\n" for frame in frames) + "data: [DONE]\n\n").encode()
                 mime = "text/event-stream"
+            else:
+                response = {**header, "object": "chat.completion", "usage": usage, "choices": [{
+                    "index": 0, "finish_reason": finish, "message": delta,
+                }]}
+                body, mime = json.dumps(response).encode(), "application/json"
             self.send_response(200)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(body)))
@@ -398,6 +410,10 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
             if prior_holds:
                 assert prior_holds[0]["id"] == pooled_spend_attempt(spending, "review", "deepseek-primary", "deepseek-chat")
             spending = pooled_spend_attempt(spending, "review", "kimi", "moonshot-v1-8k")
+        initial_usage = cli("swarm", "usage", ident, "--attempts")
+        assert initial_usage["held"] == ledger["held"]
+        observed_before = {row["id"] for row in initial_usage["attempts"] if "provider_usage" in row}
+        assert observed_before and spending not in observed_before
 
         resume = [*base, *launch, "--tui-backend", "avui"]
         worker_traces = tmp_path / "guarded worker traces"
@@ -545,6 +561,13 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
         assert ledger_after["held"] == sum(item["ceiling"] for item in holds)
         assert ledger_after["attempts"][:len(ledger["attempts"])] == ledger["attempts"]
         assert (confirmed["confirmation"]["spend_attempt"] == spending) == (cut == "after-save")
+        usage = cli("swarm", "usage", ident, "--attempts")
+        assert (usage["settled"], usage["held"]) == (ledger_after["settled"], ledger_after["held"])
+        observed_after = {row["id"] for row in usage["attempts"] if "provider_usage" in row}
+        assert observed_before < observed_after and confirmed["confirmation"]["spend_attempt"] in observed_after
+        assert usage["fee_calls"] == len(observed_after)
+        assert usage["reported_fees_usd"] == pytest.approx(0.00075 * len(observed_after))
+        assert observed_after.isdisjoint({row["id"] for row in holds})
         assert "verified café" in json.dumps(freeze_sources([], ["reader"], commit, [grant]), ensure_ascii=False)
         assert len(calls) == (6 if cut == "before-save" else 5) + len(candidate_failures)
         if cut == "before-save":
