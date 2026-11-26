@@ -853,6 +853,9 @@ def _normalize_schema_properties(
 
     for param_name, param_info in raw_properties.items():
         name = str(param_name)
+        if full and isinstance(param_info, bool):
+            properties[name] = param_info
+            continue
         if isinstance(param_info, dict):
             prop = dict(param_info)
         else:
@@ -4733,6 +4736,18 @@ class ToolDispatcher:
                         "tool_name": call["name"], "call_id": call["id"], **tool_failure("unavailable", str(exc)),
                     })
                     continue
+                if not self.coding_loop:
+                    try:
+                        validate_tool_arguments(call["arguments"], tool_argument_schema(tool_def), label=tool_def.name)
+                    except ValueError as exc:
+                        if recorder:
+                            recorder.tool_event("call.blocked", ref)
+                        await self._emit_tool_activity(call["name"], call["arguments"], "error")
+                        round_results.append({
+                            "tool_name": call["name"], "call_id": call["id"],
+                            **tool_failure("invalid_args", str(exc)),
+                        })
+                        continue
 
             execution_arguments = call["arguments"]
             if tool_source is None and not _accepts_arguments(tool_def.handler, execution_arguments):

@@ -768,6 +768,48 @@ class TestToolDispatcher:
         assert result.tools_executed == []
         assert result.response_text == "recovered"
 
+    @pytest.mark.parametrize("forbidden", [False, True])
+    async def test_coding_validates_boolean_json_subschemas_before_any_effect(self, forbidden):
+        reader = AsyncMock(return_value="file evidence")
+        approve = AsyncMock(return_value=True)
+        inspect = AsyncMock(return_value="model evidence")
+        schema = {
+            "type": "object",
+            "properties": {"value": True, "forbidden": False},
+            "required": ["value"],
+            "additionalProperties": False,
+        }
+        arguments = {"value": "text"} if forbidden else {"value": {"items": [7, None]}}
+        proposed = {**arguments, "forbidden": "must be rejected"} if forbidden else arguments
+        first = _tool_call_raw("read_evidence", {})["message"]["tool_calls"][0]
+        second = _tool_call_raw("inspect_value", proposed)["message"]["tool_calls"][0]
+        llm = FakeLLMCore(
+            chat_texts=["", "Verified."],
+            raw_seq=[{"message": {"tool_calls": [first, second]}}, None],
+        )
+        dispatcher = ToolDispatcher(
+            llm, "sid", coding_loop=True, approval_callback=approve,
+            tools=[
+                _make_tool(name="read_evidence", handler=reader, parameters={}),
+                _make_tool(name="inspect_value", handler=inspect, parameters=schema, requires_approval=True),
+            ],
+        )
+
+        result = await dispatcher.run_turn("Inspect the evidence", "SYS")
+        advertised = {tool.name: tool.parameters for tool in llm.chat_calls[0]["tools"]}
+        assert advertised["inspect_value"] == schema
+        if forbidden:
+            assert result.response_text.startswith("Tool round rejected: call 2")
+            assert not result.tools_executed
+            approve.assert_not_awaited()
+            reader.assert_not_awaited()
+            inspect.assert_not_awaited()
+        else:
+            assert result.response_text == "Verified."
+            reader.assert_awaited_once_with()
+            approve.assert_awaited_once()
+            inspect.assert_awaited_once_with(**arguments)
+
     async def test_system_message_sent_only_once(self):
         tool = _make_tool(name="list_dir", handler=AsyncMock(return_value="x"))
         llm = FakeLLMCore(

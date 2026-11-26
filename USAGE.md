@@ -8198,8 +8198,11 @@ definitions. Reopening a completed turn returns its saved answer.
 
 When a connected server announces a tool change, the next turn picks up the
 updated list. Wairu checks the tool's advertised definition before asking for
-approval and again before dispatch. If the definition changes while a turn
-is open, start a new turn to use the current one.
+approval and again before dispatch. The coding loop checks every call in a
+group before executing any of them. The single-round profile reports invalid
+MCP arguments to the model before requesting approval or calling the server.
+If the definition changes while a turn is open, start a new turn to use the
+current one.
 
 Set `deferred = true` on a server to keep its schemas out of the initial
 request in the native coding loop. Wairu gives the model `find_tools` to

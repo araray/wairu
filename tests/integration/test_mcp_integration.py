@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -920,6 +921,22 @@ main()
         finally:
             await source.close()
         assert source.state == "closed"
+
+    async def test_single_round_rejects_mcp_arguments_before_approval_or_server_call(self, monkeypatch):
+        source = MCPToolSource(_echo_server_config())
+        approve = AsyncMock(return_value=True)
+        execute = AsyncMock(wraps=source.execute)
+        monkeypatch.setattr(source, "execute", execute)
+        llm = ScriptedLLMCore("echo__echo", {"text": 42})
+        dispatcher = ToolDispatcher(llm, "sid", sources=[source], approval_callback=approve)
+        try:
+            result = await dispatcher.run_turn("Echo a value", "SYS")
+            assert not result.tools_executed
+            approve.assert_not_awaited()
+            execute.assert_not_awaited()
+            assert "[invalid_args] echo__echo violates its argument schema (type)" in llm.chat_calls[1]["message"]
+        finally:
+            await source.close()
 
     async def test_approval_defaults_and_allowlist_against_real_server(self):
         source = MCPToolSource(_echo_server_config(allow=["echo"]))
