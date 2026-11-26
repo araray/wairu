@@ -4481,10 +4481,16 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
             pytest.skip("requires guarded pools")
         with config.open("a") as settings:
             settings.write('\n[routing.pools.review]\ntargets=["kimi:kimi-fixture","deepseek:deepseek-fixture"]\n')
+        calls.stream_workers = True
+    with config.open("a") as settings:
+        for provider in ("kimi", "deepseek"):
+            settings.write(f'\n[providers.{provider}]\ntype="{provider}"\napi_key="offline-fixture"\n'
+                           f'base_url="https://offline.invalid/v1"\ndefault_model="{provider}-fixture"\n')
     budget = create("0.0002")
     client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
     session = SimpleNamespace(config_path=config, _llmcore=client, llmcore_session_id="chooser",
                               _require_grimoire_runtime=bundled_runtime, get_transcript=lambda: [],
+                              get_session_info=lambda: {"provider": "deepseek", "model": "deepseek-fixture"},
                               attach_ui=lambda _: None)
     backend = HeadlessBackend(HeadlessConfig(Size(80, 24)))
     host = WairuAvui(session, backend)
@@ -4501,7 +4507,7 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
         assert host.composer.submit()
 
     async def choose(label):
-        await until(lambda: host.picker is not None)
+        await until(lambda: host.picker is not None and (host.picker.pending is None or host.picker.pending.done()))
         menu = host.picker.list
         matches = [i for i in range(len(menu.model)) if menu.model.at(i)["label"] == label]
         assert len(matches) == 1, [menu.model.at(i)["label"] for i in range(len(menu.model))]
@@ -4530,7 +4536,7 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
             if pooled and provider == "kimi":
                 await choose("Pool · review")
             else:
-                await choose(provider)
+                await choose(f"{provider} · configured key")
                 await choose(provider + "-fixture")
             await fill(name)
         await choose("Use this roster")
@@ -4541,7 +4547,10 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
             await choose("Add decision option")
             await fill(option)
         await choose("Budget · none")
-        await fill(budget)
+        await until(lambda: host.picker.title.text == "Choose a workspace budget")
+        label = host.picker.list.model.at(0)["label"]
+        assert label.startswith(f"{budget} · $0.0002 available")
+        await choose(label)
         await choose("Preview council")
         await until(lambda: host.picker.title.text == "Review council")
         await until(lambda: "deepseek-fixture" in backend.plain_text())
