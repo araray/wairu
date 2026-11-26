@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone
 from types import SimpleNamespace
 
@@ -497,6 +498,69 @@ async def test_usage_last_attributes_legacy_steps_to_the_bound_storage_and_curre
     unavailable = dict(await usage_rows(session(client, _record_coding_turns=True), "last"))
     assert unavailable["Saved model steps"] == "1 record · 1 incomplete"
     assert "Recorded input / output" not in unavailable
+
+
+async def test_recorded_conversation_usage_survives_missing_store_and_route_switch(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from wairu.cli.commands.session import app
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+    monkeypatch.setattr("wairu.cli.commands.session.default_journal", lambda: journal)
+
+    async def add(parent, usage=None, *, directory=workspace, retry=False):
+        turn = CodingReceipts(journal, directory, parent=parent)
+        await turn.open_interactive(llmcore_session_id="original" if retry else "another", display_prompt="prompt")
+        await turn.add("attempt.started", "0", step=0)
+        if retry:
+            await turn.add("attempt.not_sent", "0", step=0, required_input_tokens=100, available_input_tokens=80)
+            await turn.add("attempt.started", "0/1", step=0)
+        await turn.add("attempt.settled", "0", step=0, text="Done", calls=[],
+                       **({"model_usage": usage} if usage is not None else {}))
+        await turn.add("turn.closed", "", response="Done")
+
+    measured = {"version": 1, "source": "provider-reported", "fields": {
+        "provider": "alpha", "model": "org/model", "configured_instance": "gateway", "prompt_tokens": 20,
+        "completion_tokens": 4, "cached_tokens": 8, "reasoning_tokens": 0, "reported_cost_usd": 0.0,
+    }}
+    estimate = {"version": 1, "source": "locally estimated", "fields": {
+        "provider": "beta", "model": "routed", "prompt_tokens": 7, "completion_tokens": 3, "reported_cost_usd": 0.01,
+    }}
+    await add("owner", measured, retry=True)
+    await add("owner", estimate)
+    await add("owner")
+    await add("other", measured)
+    await add("owner", measured, directory="/another-checkout")
+
+    offline = dict(await usage_rows(session(client=None, _record_coding_turns=True), "session"))
+    assert offline["Journaled conversation"] == "3/3 recorded coding turns verified in this workspace"
+    assert offline["Model requests"] == "4 recorded · 3 settled · 1 not sent"
+    assert offline["Recorded input / output"] == "27 / 7 tokens · 34 total"
+    assert offline["Provider-reported subtotal"] == "24 tokens"
+    assert offline["Journaled model steps"] == "3 records · 1 locally estimated, 1 provider-reported, 1 incomplete"
+    assert offline["Provider-reported fees"] == "$0.010000 USD · 2/3 reported"
+    assert "8 tokens · 1/3 records · 40.0%" in offline["Recorded cache read"]
+    assert "Unavailable" in offline["Model-card estimate"]
+    online = StoredUsage(chat=SimpleNamespace(messages=[assistant(provider="alpha", model="unbound-copy",
+                                                                 prompt_tokens=300, completion_tokens=90)]))
+    recorded = dict(await usage_rows(session(online), "recorded"))
+    assert recorded["Recorded input / output"] == offline["Recorded input / output"] and online.session_reads == []
+    saved = dict(await usage_rows(session(online), "session"))
+    assert saved["Recorded input / output"] == "300 / 90 tokens · 390 total"
+
+    result = CliRunner().invoke(app, ["usage", "owner"])
+    assert result.exit_code == 0, result.output
+    stats = json.loads(result.output)
+    assert stats["model_requests"] == {"settled": 3, "not sent": 1}
+    assert stats["model_steps"]["cache_read_known_input_tokens"] == 20
+    assert stats["model_steps"]["incomplete_steps"] == 1
+    by_route = {row["route"]: row for row in stats["routes"]}
+    assert by_route["gateway/org/model"]["reported_fees_usd"] == 0
+    assert by_route["Serving route unavailable"]["input_tokens"] is None
 
 
 async def test_usage_keeps_the_live_slice_and_context_identity_when_storage_yields():

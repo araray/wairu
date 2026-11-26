@@ -73,6 +73,9 @@ def test_installed_avui_reopens_recorded_display_while_provider_is_unavailable(t
             peer.terminal(answers[1].encode())
             peer.send(b"/status providers deepseek\r")
             peer.terminal(b"client not loaded")
+            peer.send(b"/usage session\r")
+            peer.terminal(b"Journaled conversation")
+            peer.terminal(b"40 / 10 tokens")
             peer.send(b"/export-md orchid.md\r")
             peer.terminal(b"Exported 4 messages")
             assert (workspace / "orchid.md").read_text() == (

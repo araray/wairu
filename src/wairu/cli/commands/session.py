@@ -57,6 +57,21 @@ def show(
     _history(show_session, session_id, limit=limit, cursor=cursor, at_turn=at_turn)
 
 
+@app.command("usage")
+def session_usage(session_id: str) -> None:
+    """Summarize journaled coding usage for a conversation in this checkout."""
+    from wairu.repl.usage_stats import recorded_conversation_usage_json
+    from wairu.sessions.turn_usage import read_recorded_conversation_usage
+
+    def report(journal, workspace, parent):
+        raw = read_recorded_conversation_usage(journal, workspace, parent)
+        if not raw["turns"]:
+            raise ValueError("No recorded coding turns for that conversation in this workspace")
+        return recorded_conversation_usage_json(raw)
+
+    _history(report, session_id)
+
+
 def _run(ctx: typer.Context, operation: Callable[..., Awaitable[dict]], *args) -> dict:
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError

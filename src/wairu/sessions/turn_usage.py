@@ -71,7 +71,9 @@ def _model_steps(db, turn):
         elif spend:
             quote = charges[spend["attempt"]]["quote"]
             route = {key: quote[key] for key in ("provider", "configured_instance") if key in quote}
-            yield {"source": "spending receipt", "fields": {**route, "model": spend["model"], **tokens}}
+            fee = usage["fields"].get("reported_cost_usd") if usage else None
+            yield {"source": "spending receipt", "fields": {**route, "model": spend["model"], **tokens,
+                   **({"reported_cost_usd": fee} if fee is not None else {})}}
         else:
             # Older admissions identify the assistant for native calls and
             # saved final boundaries. Some older steps have only a reply count.
@@ -140,6 +142,40 @@ def read_last_turn_usage(journal, workspace, parent, *, turn_id=None):
 def read_turn_usage(journal, workspace, turn_id):
     """Read one exact turn in the local workspace, including headless turns."""
     return _read_turn_usage(journal, workspace, None, turn_id)
+
+
+def read_recorded_conversation_usage(journal, workspace, parent):
+    """Collect verified model step receipts without opening the provider's session store."""
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.turn_recovery import turn_recovery_in
+
+    steps, requests = [], Counter()
+    turns = unavailable = 0
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            ids = db.execute(f"""
+                SELECT s.id FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+                WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+                ORDER BY opening.rowid
+            """, (workspace, parent))
+            for row in ids:
+                turns += 1
+                turn = CodingReceipts(journal, workspace, row["id"], parent=parent)
+                try:
+                    turn.load_in(db)
+                    active = not (turn.closed or turn.archived or turn.cancelled) and turn.claimed()
+                    snapshot = turn_recovery_in(db, turn, live=active, include_spending=False)
+                    settled = list(_model_steps(db, turn))
+                    measured_requests = model_request_counts(db, turn, snapshot)
+                except (ValueError, KeyError, TypeError, OSError):
+                    unavailable += 1
+                    continue
+                steps.extend(settled)
+                requests.update(measured_requests)
+    except (FileNotFoundError, UninitializedJournal):
+        pass
+    return {"turns": turns, "unavailable_turns": unavailable, "steps": steps, "model_requests": requests}
 
 
 def _read_turn_usage(journal, workspace, parent, turn_id):

@@ -9,7 +9,7 @@ import math
 import sqlite3
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
@@ -48,8 +48,15 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
             raise ValueError("Enter a turn ID with /usage turn TURN_ID.") from None
         return await _last_turn_usage_rows(session, turn_id=turn_id, explicit=True)
     scope = args.strip().lower()
-    if scope not in {"", "session", "run", "last"}:
-        raise ValueError("Usage: /usage [session|run|last], /usage turn TURN_ID, or /usage account [INSTANCE].")
+    if scope not in {"", "session", "run", "last", "recorded"}:
+        raise ValueError("Use /usage [session|run|last|recorded], /usage turn TURN_ID, or /usage account [INSTANCE].")
+
+    if scope == "recorded":
+        client = getattr(session, "_llmcore", None)
+        parent = _text(session.get_session_info().get("session_id"))
+        return await _recorded_conversation_rows(str(Path.cwd().resolve()), parent, client) or [
+            ("Journaled conversation", "No recorded coding turns in this workspace conversation"),
+        ]
 
     current_turn_meter = activity.current_turn_meter if activity else None
     recorded_turn_id = activity.recorded_turn_id if activity else None
@@ -78,7 +85,8 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
             rows.extend(_saved_usage_rows("Saved conversation", lite_calls, client))
             rows.append(("Saved history scope", "Current conversation, including copied history if present"))
         else:
-            rows.append(("Saved conversation", "No persisted call usage available"))
+            fallback = await _recorded_conversation_rows(workspace, _text(parent), client)
+            rows.extend(fallback or [("Saved conversation", "No persisted call usage available")])
         darwin_calls = _darwin_calls(darwin)
         if darwin_calls:
             rows.extend(_saved_usage_rows("Saved Darwin phases", darwin_calls, client))
@@ -737,13 +745,18 @@ def _records(count: int) -> str:
     return f"{count:,} {'record' if count == 1 else 'records'}"
 
 
-def _saved_usage_rows(label: str, calls: list[_Call], client) -> Rows:
+def _rollup_saved_calls(calls, client):
     total = _SavedUsage()
     by_route: dict[UsageRoute | None, _SavedUsage] = {}
     for call in calls:
         price = _estimate(client, call)
         total.add(call, price)
         by_route.setdefault(call.route, _SavedUsage()).add(call, price)
+    return total, by_route
+
+
+def _saved_usage_rows(label: str, calls: list[_Call], client) -> Rows:
+    total, by_route = _rollup_saved_calls(calls, client)
     rows = [(label, f"{_records(total.calls)} · {total.source_summary()}")]
     if total.prompt_coverage or total.completion_coverage:
         prompt, completion = total.token_pair()
@@ -895,7 +908,80 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
 
 def _model_usage_call(receipt: Mapping) -> _Call:
     source, fields = receipt["source"], receipt["fields"]
-    return _Call.from_record(fields, None, source=source, observed=fields if source == "provider-reported" else None)
+    call = _Call.from_record(fields, None, source=source, observed=fields if source == "provider-reported" else None)
+    if source != "provider-reported" and "reported_cost_usd" in fields:
+        call = replace(call, reported_usd=nonnegative_usd(fields["reported_cost_usd"]))
+    return call
+
+
+def _recorded_conversation_calls(report):
+    return [_model_usage_call(step) if "fields" in step else _Call.from_record({}, None, source="unavailable")
+            for step in report["steps"]]
+
+
+async def _recorded_conversation_rows(workspace, parent, client) -> Rows:
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.turn_usage import read_recorded_conversation_usage
+
+    if parent is None:
+        return []
+    try:
+        report = await asyncio.to_thread(read_recorded_conversation_usage, default_journal(), workspace, parent)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        logger.debug("Recorded conversation usage unavailable (%s)", type(exc).__name__)
+        return [("Journaled conversation", "Recorded conversation usage could not be verified")]
+    return recorded_conversation_usage_rows(report, client=client) if report["turns"] else []
+
+
+def recorded_conversation_usage_rows(report, *, client=None) -> Rows:
+    count = report["turns"]
+    unavailable = report["unavailable_turns"]
+    scope = f"{count - unavailable:,}/{count:,} recorded coding turns verified in this workspace"
+    rows = [("Journaled conversation", scope)]
+    if unavailable:
+        rows.append(("Unavailable turns", f"{unavailable:,} could not be verified"))
+    rows.extend(_model_request_rows(report["model_requests"]))
+    if calls := _recorded_conversation_calls(report):
+        rows.extend(_saved_usage_rows("Journaled model steps", calls, client))
+    else:
+        rows.append(("Journaled model steps", "No settled model usage observed yet"))
+    return rows
+
+
+def recorded_conversation_usage_json(report):
+    total, routes = _rollup_saved_calls(_recorded_conversation_calls(report), None)
+
+    def counts(usage: _SavedUsage):
+        return {
+            "steps": usage.calls,
+            "usage_sources": usage.sources,
+            "provider_reported_tokens": usage.reported_tokens if "provider-reported" in usage.sources else None,
+            "incomplete_steps": usage.calls - sum(usage.sources.values()),
+            "input_tokens": usage.prompt if usage.prompt_coverage else None,
+            "input_coverage": usage.prompt_coverage,
+            "output_tokens": usage.completion if usage.completion_coverage else None,
+            "output_coverage": usage.completion_coverage,
+            "cache_read_tokens": usage.cache_read if usage.cache_read_coverage else None,
+            "cache_read_coverage": usage.cache_read_coverage,
+            "cache_read_known_input_tokens": usage.cache_read_prompt if usage.cache_read_coverage else None,
+            "cache_write_tokens": usage.cache_write if usage.cache_write_coverage else None,
+            "cache_write_coverage": usage.cache_write_coverage,
+            "reasoning_tokens": usage.reasoning if usage.reasoning_coverage else None,
+            "reasoning_coverage": usage.reasoning_coverage,
+            "reported_fees_usd": math.fsum(usage.reported_fees) if usage.reported_fees else None,
+            "fee_coverage": len(usage.reported_fees),
+        }
+
+    return {
+        "schema": "wairu.conversation.usage.v1",
+        "turns": report["turns"], "unavailable_turns": report["unavailable_turns"],
+        "model_requests": dict(report["model_requests"]), "model_steps": counts(total),
+        "routes": [
+            {"route": label, "provider": route.provider if route else None,
+             "model": route.model if route else None, "instance": route.instance if route else None, **counts(routes[route])}
+            for label, route in _route_labels(routes)
+        ],
+    }
 
 
 def _model_request_rows(counts: Mapping[str, int]) -> Rows:
@@ -1040,15 +1126,19 @@ def _saved_coordination_rows(label: str, scope: str, report: dict, *, details: b
     return rows
 
 
-def _named_routes(routes):
+def _route_labels(routes):
     labels = {route: _route(route.instance or route.provider, route.model) if route else "Serving route unavailable"
               for route in routes}
     counts = Counter(labels.values())
     return sorted(
-        ((label if counts[label] == 1 else f"{label} ({_display(route.provider)})", routes[route])
+        ((label if counts[label] == 1 else f"{label} ({_display(route.provider)})", route)
          for route, label in labels.items()),
         key=lambda row: row[0],
     )
+
+
+def _named_routes(routes):
+    return [(label, routes[route]) for label, route in _route_labels(routes)]
 
 
 def _tally(session) -> UsageTally | None:

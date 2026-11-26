@@ -4634,6 +4634,14 @@ requests made by tools. Direct media requests without comparable token counts
 appear as unmetered. `/usage` and `/status` list the provider tools involved.
 Saved conversation usage follows the saved chat messages.
 
+Use `/usage recorded` to count settled model steps and request outcomes from
+the current workspace conversation's journal. The report still works when
+the provider or llmcore session store is unavailable, and `/usage session`
+uses it when saved model usage is unavailable. Local estimates, provider
+measurements and provider-reported fees have separate coverage. Older steps
+without usage receipts count as incomplete. `wairu session usage SESSION_ID`
+returns the same journaled model totals and serving-route breakdown as JSON.
+
 `/usage session` reports recorded provider-tool calls alongside chat and swarm
 usage. Vision and native search show input and output when the adapter supplies
 them. Media calls with provider-specific units count as observations with no
