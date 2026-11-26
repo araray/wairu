@@ -193,6 +193,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     file_case = file_config.read_text() if file_config.exists() else ""
     repeat = workspace / "repeat-failure"
     repeat_case = repeat.read_text() if repeat.exists() else None
+    noisy = workspace / "repeat-shell-output"
+    noisy_case = noisy.read_text() if noisy.exists() else None
     reject = workspace / "proposal-repair"
     reject_case = reject.read_text() if reject.exists() else None
     handler_fixture = workspace / "handler-failure"
@@ -303,6 +305,24 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     }]
                 return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
+        if noisy_case is not None:
+            assert all("Exit code: 7" in row.content for row in feedback), "Expected two nonzero verifier outcomes"
+            if len(feedback) < 2:
+                assert any(tool.name == "run_command" for tool in tools)
+                return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                    "id": f"noisy-{len(feedback)}", "type": "function", "function": {
+                        "name": "run_command", "arguments": json.dumps({
+                            "command": shlex.join([sys.executable, "repeat_verify.py"]),
+                        }),
+                    },
+                }]}}
+            assert [row.tool_call_id for row in feedback] == ["noisy-0", "noisy-1"], "Missing verifier feedback"
+            stalled = noisy_case == "same"
+            assert bool(tools) is not stalled, "Wrong tool catalog after the second verifier"
+            assert context[-1].content.startswith("The last two tool rounds failed in the same way.") is stalled, (
+                "Wrong continuation instruction after the second verifier"
+            )
+            return {"message": {"role": "assistant", "content": "The verifier still fails."}}
         if search_feedback:
             if not feedback:
                 assert any(tool.name == "search_code" for tool in tools)
@@ -813,6 +833,44 @@ def test_changed_failed_arguments_allow_a_repair_in_the_same_turn(workspace):
     assert result["response"] == "Found the file." and "tool_stop" not in result
     assert [call["ok"] for call in result["tool_calls"]] == [False, False, True]
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["same-after-restart", "changed-middle"])
+def test_noisy_shell_failures_compare_the_complete_saved_output(workspace, changed):
+    (workspace / "repeat-shell-output").write_text("changed" if changed else "same")
+    (workspace / "repeat_verify.py").write_text(
+        "import sys\n"
+        "from pathlib import Path\n"
+        "runs = Path('verifier-runs')\n"
+        f"marker = 'b' if {changed!r} and runs.exists() else 'a'\n"
+        "with runs.open('a') as log:\n"
+        "    log.write('ran\\n')\n"
+        "sys.stderr.write('fixture start\\n' + 'z' * 30000 + marker + 'z' * 30000 + '\\nfixture end\\n')\n"
+        "sys.exit(7)\n"
+    )
+    if not changed:
+        turn = interrupted(workspace, "before-tool-stall")
+        assert turn.tool_stall is None and (workspace / "verifier-runs").read_text() == "ran\n" * 2
+        signature = turn.failed_tool_round(0)
+        assert signature and signature == turn.failed_tool_round(1)
+        code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+        turn.load()
+    else:
+        code, result, stderr = run_host(workspace, ["--record-turn", "-p", PROMPT])
+        journal = SessionJournal(workspace / ".local/share/wairu/journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+    assert code == (0 if changed else 6), (result, stderr)
+    assert result["response"] == ("The verifier still fails." if changed else "Tool loop stopped after two identical failed rounds.")
+    assert [call["ok"] for call in result["tool_calls"]] == [False, False]
+    outputs = [call["result"]["output_artifacts"]["stderr"] for call in turn.results.values()]
+    first, second = outputs
+    assert first["artifact_id"] != second["artifact_id"]
+    assert (first["sha256"] != second["sha256"]) is changed
+    assert first["head"] == second["head"] and first["tail"] == second["tail"]
+    assert (workspace / "verifier-runs").read_text() == "ran\n" * 2
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
 
 
 @pytest.mark.parametrize("cut", [None, "response-saved/1"])

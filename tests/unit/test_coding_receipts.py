@@ -27,6 +27,21 @@ from wairu.sessions.process_jobs import READ_SWARM_RESULT, SWARM_REVIEW_TOOLS
 from wairu.sessions.tool_dispatch import _swarm_review_admitted, tool_outcome_ok
 
 
+def test_shell_repeat_signature_requires_complete_output_and_keeps_legacy_policy():
+    from wairu.sessions.tool_outcomes import LEGACY_REPEATED_TOOL_FAILURE_POLICY, failed_tool_round
+
+    calls = [{"name": "run_command", "id": "check", "arguments": {"command": "check"}}]
+    inline = {"call_id": "check", "success": True, "result": {"returncode": 1, "stderr": "failure"}}
+    legacy = LEGACY_REPEATED_TOOL_FAILURE_POLICY
+    assert failed_tool_round(calls, [inline], policy=legacy) == failed_tool_round(calls, [inline])
+    capture = {"artifact_id": "a" * 32, "retained_bytes": 4096, "observed_bytes": 4096, "sha256": "b" * 64}
+    spilled = {**inline, "output_artifacts": {"stderr": capture}}
+    assert failed_tool_round(calls, [spilled])
+    assert failed_tool_round(calls, [spilled], policy=legacy) is None
+    capture.update(observed_bytes=8192, gap="quota")
+    assert failed_tool_round(calls, [spilled]) is None
+
+
 @pytest.mark.skipif(os.name != "posix", reason="Requires the local job supervisor")
 @pytest.mark.parametrize("settings", [
     {"background_reviews": True}, {"enabled": True}, {"enabled": True, "background_reviews": False},

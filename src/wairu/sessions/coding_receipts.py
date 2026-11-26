@@ -71,7 +71,8 @@ from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory,
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICY, LEGACY_HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_REDRAFT_POLICY,
-    REPEATED_TOOL_FAILURE_POLICY, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE,
+    REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
+    TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE,
     compact_search_feedback, failed_tool_round,
     output_limited_answer, shell_result_summary, tool_error_summary, tool_failure,
 )
@@ -488,7 +489,8 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported tool limit synthesis policy")
             if "repeated_tool_failure" in body and (
-                type(body["repeated_tool_failure"]) is not int or body["repeated_tool_failure"] != REPEATED_TOOL_FAILURE_POLICY
+                type(body["repeated_tool_failure"]) is not int
+                or body["repeated_tool_failure"] not in REPEATED_TOOL_FAILURE_POLICIES
             ):
                 raise ValueError("Unsupported repeated tool failure policy")
             if "host_tool_validation" in body and (
@@ -1665,7 +1667,7 @@ class CodingReceipts(JournalWriter):
         elif kind == "tools.stalled":
             step = body.get("step")
             if (set(body) != {"step", "sha256"} or type(step) is not int or step < 1 or self.tool_stall
-                    or self.opened.get("repeated_tool_failure") != REPEATED_TOOL_FAILURE_POLICY
+                    or self.opened.get("repeated_tool_failure") not in REPEATED_TOOL_FAILURE_POLICIES
                     or self.inflight is not None or step != max(self.steps, default=-1)
                     or self.has_step_input(step)
                     or not body["sha256"] or any(
@@ -1739,7 +1741,8 @@ class CodingReceipts(JournalWriter):
             if settled is None:
                 return None
             results.append(settled["result"])
-        return failed_tool_round(calls, results)
+        policy = self.opened.get("repeated_tool_failure", REPEATED_TOOL_FAILURE_POLICY)
+        return failed_tool_round(calls, results, policy=policy)
 
     def _check_structured_result(self, body):
         previous = self.steps[max(self.steps)] if self.steps else {}

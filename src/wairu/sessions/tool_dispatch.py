@@ -180,7 +180,7 @@ from wairu.sessions.tool_outcomes import (
     HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_REDRAFT,
     OUTPUT_LIMIT_REDRAFT_POLICY,
-    REPEATED_TOOL_FAILURE_POLICY,
+    REPEATED_TOOL_FAILURE_POLICIES,
     TOOL_LIMIT_SYNTHESIS,
     TOOL_LIMIT_SYNTHESIS_POLICY,
     TOOL_REJECTED,
@@ -2819,7 +2819,7 @@ class ToolDispatcher:
         legacy_searches = _legacy_search_names(llmcore_tools) if receipts else set()
         repair_step = receipts.response_repair["step"] if receipts and receipts.response_repair else None
         stop_on_repeat = self.coding_loop and (receipts is None or
-            receipts.opened.get("repeated_tool_failure") == REPEATED_TOOL_FAILURE_POLICY)
+            receipts.opened.get("repeated_tool_failure") in REPEATED_TOOL_FAILURE_POLICIES)
         tool_stall = receipts.tool_stall if receipts else None
         previous_failure = receipts.failed_tool_round(start - 1) if stop_on_repeat and receipts and start else None
         structured_output = None

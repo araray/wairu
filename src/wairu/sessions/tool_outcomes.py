@@ -1,11 +1,14 @@
 """Shared interpretation of Wairu's tool results."""
 
 import json
+import re
 from typing import Any
 
 from wairu.sessions.journal import contract_digest
 
-REPEATED_TOOL_FAILURE_POLICY = 1
+LEGACY_REPEATED_TOOL_FAILURE_POLICY = 1
+REPEATED_TOOL_FAILURE_POLICY = 2
+REPEATED_TOOL_FAILURE_POLICIES = (LEGACY_REPEATED_TOOL_FAILURE_POLICY, REPEATED_TOOL_FAILURE_POLICY)
 LEGACY_HOST_TOOL_VALIDATION_POLICY = 1
 # Version 2 adds the failure code to the provider-bound tool result text.
 HOST_TOOL_VALIDATION_POLICY = 2
@@ -102,20 +105,47 @@ def compact_search_feedback(saved: dict) -> str | None:
     }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
-def failed_tool_round(calls: list[dict], results: list[dict]) -> str | None:
+def _complete_shell_artifacts(artifacts):
+    if not isinstance(artifacts, dict) or not artifacts.keys() <= {"stdout", "stderr"}:
+        return None
+    streams = {}
+    for name, record in artifacts.items():
+        if not isinstance(record, dict) or "gap" in record:
+            return None
+        size, observed = record.get("retained_bytes"), record.get("observed_bytes")
+        digest, identifier = record.get("sha256"), record.get("artifact_id")
+        if (type(size) is not int or type(observed) is not int or size < 1 or size != observed
+                or not isinstance(identifier, str) or not re.fullmatch(r"[a-f0-9]{32}", identifier)
+                or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+            return None
+        streams[name] = {"bytes": size, "sha256": digest}
+    return streams
+
+
+def failed_tool_round(
+    calls: list[dict], results: list[dict], *, policy: int = REPEATED_TOOL_FAILURE_POLICY,
+) -> str | None:
     """Identify an ordered all-failed round independently of its provider call IDs."""
     if not calls or len(calls) != len(results):
         return None
     entries = []
     for call, result in zip(calls, results, strict=True):
         name = call["name"]
-        if (result.get("call_id") != call["id"] or tool_effect_ok(name, result)
-                or result.get("output_artifacts") or result.get("mcp_output")):
+        if result.get("call_id") != call["id"] or tool_effect_ok(name, result) or result.get("mcp_output"):
             return None
         payload = result.get("result")
+        streams = None
+        if artifacts := result.get("output_artifacts"):
+            if (policy != REPEATED_TOOL_FAILURE_POLICY or not shell_exit_details(name, result)
+                    or (streams := _complete_shell_artifacts(artifacts)) is None):
+                return None
         if name == "run_command" and isinstance(payload, dict):
-            payload = {key: value for key, value in payload.items() if key not in {"job_id", "duration_ms"}}
-        entries.append({"name": name, "arguments": call["arguments"], "error": result.get("error"), "result": payload})
+            ignored = {"job_id", "duration_ms"} | set(streams or ())
+            payload = {key: value for key, value in payload.items() if key not in ignored}
+        entry = {"name": name, "arguments": call["arguments"], "error": result.get("error"), "result": payload}
+        if streams:
+            entry["shell_output"] = streams
+        entries.append(entry)
     return contract_digest({"failures": entries})
 
 

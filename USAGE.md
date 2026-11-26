@@ -7363,6 +7363,9 @@ arguments and failures stop further tool calls for that turn. JSONL shows a
 `tools.stalled` receipt for recorded turns and a final `status: stalled`.
 The result has `tool_stop: repeated_tool_failure` and the process exits with
 code 6. Reopening a closed turn returns the same outcome.
+For a failed shell command with output saved to disk, Wairu compares the
+digests of the complete stdout or stderr it retained. Output retained only
+in part cannot establish a repeated failure.
 
 With a compatible llmcore, Lite rejects a malformed native tool group and
 can ask for one corrected proposal within the turn's remaining tool rounds.
