@@ -17,10 +17,16 @@ class ForegroundCommand:
         self.detach_after_seconds = detach_after_seconds
 
     async def launch(self, command, timeout_seconds):
-        worker = asyncio.create_task(asyncio.to_thread(
+        return await self._launch(
             self.jobs.start, ["/bin/sh", "-c", command], label="Shell command", timeout_seconds=timeout_seconds,
             job_id=self.job_id, foreground_turn=self.turn_id, detach_after_seconds=self.detach_after_seconds,
-        ))
+        )
+
+    async def recover(self, command, *, allow_launch):
+        await self._launch(self.jobs.resume_foreground, self.job_id, self.turn_id, command, allow_launch=allow_launch)
+
+    async def _launch(self, operation, *args, **kwargs):
+        worker = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
         try:
             return await asyncio.shield(worker)
         except asyncio.CancelledError:

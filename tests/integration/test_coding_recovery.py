@@ -149,6 +149,17 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
     from wairu.sessions import tool_dispatch
 
+    if crash == "foreground-before-supervisor":
+        from threading import Event
+
+        from wairu.sessions.process_jobs import ProcessJobs
+
+        def interrupt_supervisor(self, job_id):
+            reached.set()
+            Event().wait()
+
+        ProcessJobs._launch_supervisor = interrupt_supervisor
+
     if crash and (workspace / "historical-patch-catalog").exists():
         tool_dispatch.ToolDispatcher._patch_tool = lambda *args: None
     if crash and (workspace / "historic-edit-only-patch").exists():
@@ -1878,6 +1889,43 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
             turn.journal, workspace, turn.id, resolve, operation=1, expected=preview["digest"],
         )
         assert applied["state"] == "applied" and target.read_text() == "value = 1\n"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
+def test_resume_launches_the_original_queued_verifier_after_a_host_crash(workspace):
+    import time
+
+    from wairu.sessions.process_jobs import ProcessJobs, START_GRACE
+
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\n")
+    turn = interrupted(workspace, "foreground-before-supervisor")
+    jobs = ProcessJobs(turn.journal, turn.workspace, f"headless-{turn.id}")
+    [queued] = jobs.list()
+    job = queued["id"]
+    assert queued["state"] == "queued" and queued["started"] is None and queued["turn_id"] == turn.id
+    assert not (workspace / "checks").exists()
+
+    # The launcher may have been down longer than the original startup window.
+    with jobs.journal.transaction(write=True) as db:
+        db.execute("UPDATE local_jobs SET created=created-? WHERE id=?", (2 * START_GRACE, job))
+    assert jobs.inspect(job)["state"] == "unknown"
+    sibling = ProcessJobs(turn.journal, turn.workspace, "other-session")
+    sibling.start([sys.executable, "-c", "pass"])
+    with jobs.journal.transaction(write=True) as db:
+        assert db.execute("SELECT state FROM local_jobs WHERE id=?", (job,)).fetchone()["state"] == "unknown"
+        # A successor can also die after renewing the supervisor launch window.
+        db.execute("UPDATE local_jobs SET launch_retry_at=? WHERE id=?", (time.time(), job))
+
+    code, payload, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0, (payload, stderr)
+    assert payload["response"] == "Verified the edit."
+    [summary] = [row for row in payload["tool_calls"] if row["name"] == "run_command"]
+    assert (summary["ok"], summary["exit_code"], summary["job_id"]) == (True, 0, job)
+    [settled] = jobs.list()
+    assert settled["id"] == job and settled["state"] == "exited"
+    assert (workspace / "checks").read_text() == "file checked\n"
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
 
 
 @pytest.mark.parametrize("historic", ["", "revision", "forward"])

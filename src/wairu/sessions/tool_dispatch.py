@@ -4470,6 +4470,23 @@ class ToolDispatcher:
                     self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
                 ):
                     raise UnsettledTurn("outcome_unknown", "Current policy blocks foreground job reconciliation")
+                from wairu.sessions.turn_cancellation import require_no_cancel
+
+                def check_cancel():
+                    with receipts.journal.transaction() as db:
+                        require_no_cancel(db, receipts.workspace, receipts.id, "effect.started")
+
+                await asyncio.to_thread(check_cancel)
+                command = call["arguments"]["command"]
+                shell = definition.handler.__self__
+                try:
+                    await foreground.recover(
+                        command, allow_launch=shell.managed_foreground and not any(
+                            pattern in command for pattern in shell.blocked_commands
+                        ),
+                    )
+                except (ValueError, OSError, sqlite3.Error) as exc:
+                    raise UnsettledTurn("outcome_unknown", f"Could not recover foreground job {job_id}. {exc}") from exc
                 payload = await self._collect_foreground(foreground, step, call_id)
                 result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": payload}
                 if self._recorder:

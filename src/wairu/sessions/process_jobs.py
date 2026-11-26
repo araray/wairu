@@ -101,7 +101,8 @@ class ProcessJobs:
                         stdout_bytes INTEGER NOT NULL DEFAULT 0, stderr_bytes INTEGER NOT NULL DEFAULT 0,
                         foreground_turn TEXT, detached_at REAL,
                         detach_after_seconds INTEGER NOT NULL DEFAULT 0, detach_reason TEXT,
-                        terminal INTEGER NOT NULL DEFAULT 0, swarm_review TEXT, swarm_input TEXT
+                        terminal INTEGER NOT NULL DEFAULT 0, swarm_review TEXT, swarm_input TEXT,
+                        launch_retry_at REAL
                     ) WITHOUT ROWID
                 """)
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(local_jobs)")}
@@ -119,6 +120,8 @@ class ProcessJobs:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN swarm_review TEXT")
                 if "swarm_input" not in columns:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN swarm_input TEXT")
+                if "launch_retry_at" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN launch_retry_at REAL")
                 db.execute("""
                     CREATE INDEX IF NOT EXISTS local_jobs_scope ON local_jobs(workspace, owner, created DESC, id)
                 """)
@@ -185,16 +188,34 @@ class ProcessJobs:
                 data["detach_reason"] = row["detach_reason"]
         state = row["state"]
         if state in _ACTIVE:
-            if (state == "running" or time.time() - row["created"] >= START_GRACE) and not self._alive(row["id"]):
+            launch_requested = self._launch_requested_at(row)
+            if (state == "running" or time.time() - launch_requested >= START_GRACE) and not self._alive(row["id"]):
                 if refresh:
                     with self._db() as latest_db:
                         latest = latest_db.execute("SELECT * FROM local_jobs WHERE id=?", (row["id"],)).fetchone()
-                    if latest["state"] != state:
+                    if latest["state"] != state or self._launch_requested_at(latest) != launch_requested:
                         return self._view(latest, refresh=False)
-                data.update(state="unknown", detail="The supervising process is unavailable. The command outcome is unknown.")
+                detail = "The supervising process is unavailable. The command outcome is unknown."
+                if self._unstarted_foreground(row):
+                    detail = "The foreground command did not start. Resume the turn to recover it."
+                data.update(state="unknown", detail=detail)
             elif row["cancel_requested"]:
                 data["state"] = "stopping"
         return data
+
+    @staticmethod
+    def _launch_requested_at(row):
+        if "launch_retry_at" in row.keys() and row["launch_retry_at"] is not None:
+            return row["launch_retry_at"]
+        return row["created"]
+
+    @staticmethod
+    def _unstarted_foreground(row):
+        return (
+            "foreground_turn" in row.keys() and row["foreground_turn"] is not None
+            and row["state"] in ("queued", "unknown") and row["started"] is None and row["finished"] is None
+            and not row["cancel_requested"]
+        )
 
     def _row(self, db, job_id):
         row = db.execute("SELECT * FROM local_jobs WHERE id=?", (job_id,)).fetchone()
@@ -274,23 +295,32 @@ class ProcessJobs:
                 ):
                     raise JobError("The job ID already refers to different arguments")
                 return self._admission(row)
-            rows = db.execute("SELECT * FROM local_jobs WHERE workspace=? AND state IN ('queued','running')",
-                              (self.workspace,)).fetchall()
-            active = 0
-            for row in rows:
-                view = self._view(row, refresh=False)
-                if view["state"] == "unknown":
-                    db.execute("UPDATE local_jobs SET state='unknown', detail=? WHERE id=?", (view["detail"], row["id"]))
-                else:
-                    active += 1
-            if active >= MAX_ACTIVE:
-                raise JobError(f"This workspace already has {MAX_ACTIVE} active local jobs")
+            self._check_start_capacity(db, job_id)
             db.execute("""INSERT INTO local_jobs (
                             id,workspace,owner,argv,cwd,label,seconds,state,created,foreground_turn,
                             detach_after_seconds,terminal,swarm_review,swarm_input
                           ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?,?)""",
                        (job_id, self.workspace, self.owner, args, requested, label, timeout_seconds,
                         time.time(), foreground_turn, detach_after_seconds, terminal, swarm_review, swarm_input))
+        self._launch_supervisor(job_id)
+        return self._admission({"id": job_id, "owner": self.owner, "label": label, "terminal": terminal})
+
+    def _check_start_capacity(self, db, job_id):
+        rows = db.execute(
+            "SELECT * FROM local_jobs WHERE workspace=? AND id!=? AND state IN ('queued','running')",
+            (self.workspace, job_id),
+        ).fetchall()
+        active = 0
+        for row in rows:
+            view = self._view(row, refresh=False)
+            if view["state"] == "unknown":
+                db.execute("UPDATE local_jobs SET state='unknown', detail=? WHERE id=?", (view["detail"], row["id"]))
+            else:
+                active += 1
+        if active >= MAX_ACTIVE:
+            raise JobError(f"This workspace already has {MAX_ACTIVE} active local jobs")
+
+    def _launch_supervisor(self, job_id):
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-P", "-m", "wairu.sessions.job_worker", str(self.journal.path.parent), job_id],
@@ -301,7 +331,27 @@ class ProcessJobs:
             self._settle(job_id, "queued", "failed", detail="Could not launch the local job supervisor.")
         else:
             Thread(target=proc.wait, daemon=True).start()
-        return self._admission({"id": job_id, "owner": self.owner, "label": label, "terminal": terminal})
+
+    def resume_foreground(self, job_id, turn, command, *, allow_launch):
+        """Reissue the supervisor launch for a scoped job that never began."""
+        with self._db(write=True) as db:
+            row = self._row(db, job_id)
+            if row["foreground_turn"] != turn:
+                raise JobError("The foreground command does not belong to this turn")
+            if json.loads(row["argv"]) != ["/bin/sh", "-c", command]:
+                raise JobError("The queued job differs from the approved command")
+            if not self._unstarted_foreground(row) or self._alive(job_id):
+                return
+            if not allow_launch:
+                raise JobError("Current shell policy blocks launching the queued command")
+            self._check_start_capacity(db, job_id)
+            db.execute(
+                "UPDATE local_jobs SET state='queued', detail=NULL, launch_retry_at=? WHERE id=?",
+                (time.time(), job_id),
+            )
+        # A delayed first supervisor and this one must both acquire the job lease
+        # and atomically change queued to running before they can run the command.
+        self._launch_supervisor(job_id)
 
     @staticmethod
     def _admission(row):
@@ -499,7 +549,7 @@ class ProcessJobs:
                 if row["detached_at"] is not None:
                     return self._view(row, refresh=False)
             state = self._view(row, refresh=False)["state"]
-            if state == "queued":
+            if state == "queued" or self._unstarted_foreground(row):
                 db.execute("""UPDATE local_jobs SET state='cancelled', cancel_requested=1, finished=?,
                               detail='Stopped before launch.' WHERE id=?""", (time.time(), job_id))
             elif state == "running":
@@ -512,7 +562,7 @@ class ProcessJobs:
             if row["state"] != "queued":
                 return None
             now = time.time()
-            if now - row["created"] >= START_GRACE:
+            if now - self._launch_requested_at(row) >= START_GRACE:
                 db.execute("UPDATE local_jobs SET state='failed', finished=?, detail=? WHERE id=?",
                            (now, "The local job supervisor started too late.", job_id))
                 return None

@@ -3131,6 +3131,11 @@ Cancelling a turn stops its foreground shell. After detachment, use
 The original shell step reports the job ID with a pending exit status after
 detachment. The job's final exit and output are available independently.
 
+If Wairu exits after admitting an approved foreground command, resume the turn
+to recover that same job. When its supervisor never started the queued command,
+resume launches the supervisor against the saved command and working directory.
+A command whose supervisor disappeared after it started stays uncertain.
+
 ### Inspect a lite run offline
 
 ```sh

@@ -192,6 +192,32 @@ def test_detach_and_foreground_stop_compete_for_the_same_job(tmp_path):
     assert settled(jobs, bounded)["state"] == "timed_out"
 
 
+def test_foreground_resume_rechecks_policy_and_keeps_stopped_and_started_jobs(tmp_path, monkeypatch):
+    from wairu.sessions.process_jobs import START_GRACE
+
+    launched = []
+    jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owned")
+    monkeypatch.setattr(jobs, "_launch_supervisor", launched.append)
+    turn = "a" * 32
+    command = "printf hello"
+    first = jobs.start(["/bin/sh", "-c", command], foreground_turn=turn)["job_id"]
+    with jobs.journal.transaction(write=True) as db:
+        db.execute("UPDATE local_jobs SET created=created-? WHERE id=?", (2 * START_GRACE, first))
+    with pytest.raises(JobError, match="approved command"):
+        jobs.resume_foreground(first, turn, "printf different", allow_launch=True)
+    with pytest.raises(JobError, match="Current shell policy"):
+        jobs.resume_foreground(first, turn, command, allow_launch=False)
+    assert jobs.stop(first, foreground_turn=turn)["state"] == "cancelled"
+    jobs.resume_foreground(first, turn, command, allow_launch=True)
+
+    second = jobs.start(["/bin/sh", "-c", command], foreground_turn=turn)["job_id"]
+    assert jobs.begin(second) is not None
+    assert jobs.inspect(second)["state"] == "unknown"
+    jobs.resume_foreground(second, turn, command, allow_launch=True)
+    assert jobs.inspect(second)["state"] == "unknown"
+    assert launched == [first, second]
+
+
 @pytest.mark.parametrize("hard_timeout", [1, 3])
 def test_foreground_deadline_preserves_original_hard_timeout(tmp_path, hard_timeout):
     jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owned")
