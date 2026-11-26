@@ -45,7 +45,7 @@ from wairu.plugins.base import ToolDefinition, WairuPlugin, tool
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.spending import BudgetGuard
-from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute, pool_grant, split_route
+from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute, pool_grant, split_worker_route
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS
 from wairu.subagents import (
@@ -367,7 +367,7 @@ class SubagentsPlugin(WairuPlugin):
             if not guarded_stream or output_limit is None or not self.supports_guarded_worker_pools():
                 raise ValueError("A swarm pool requires a budget and llmcore guarded pool streaming")
             return CodingPool.preview(self._llmcore, name, output_limit)
-        instance, model = split_route(grant)
+        instance, model, effort = split_worker_route(grant)
         preview = getattr(self._llmcore, "preview_chat_target", None)
         if not callable(preview):
             raise ValueError("Model selection requires llmcore configured-target preview support")
@@ -379,6 +379,13 @@ class SubagentsPlugin(WairuPlugin):
         except ConfigError as exc:
             raise ValueError(str(exc)) from exc
         from llmcore.usage import ChatUsage
+
+        if effort is not None:
+            from wairu.repl.route_picker import model_effort_choices
+
+            choices = model_effort_choices(self._llmcore, instance, model)
+            if effort not in choices:
+                raise ValueError(f"Choose a worker effort supported by {instance}:{model} ({', '.join(choices)}).")
         instance = target.instance if hasattr(ChatUsage, "configured_instance") else None
         return MemberRoute(grant, target.provider, instance)
 

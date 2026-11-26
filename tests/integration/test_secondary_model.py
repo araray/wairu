@@ -76,7 +76,7 @@ def test_secondary_model_routes_new_workers_and_survives_pending_approval(tmp_pa
 
         with tty("initial", *launch) as peer:
             peer.terminal(b"Enter sends")
-            select = f"/secondary-model review-fast:{fixture.MODEL}\r".encode()
+            select = f"/secondary-model review-fast:{fixture.MODEL} --effort max\r".encode()
             if not recorded:
                 peer.send(f"/swarm on --route deepseek/{fixture.MODEL}\r".encode())
                 peer.terminal(b"Local swarm on.")
@@ -89,7 +89,7 @@ def test_secondary_model_routes_new_workers_and_survives_pending_approval(tmp_pa
                 peer.send(b"/secondary-model default\r")
                 peer.terminal("Default worker route · inherited routing".encode())
             peer.send(select)
-            peer.terminal(f"Default worker route · review-fast:{fixture.MODEL}".encode())
+            peer.terminal(f"Default worker route · review-fast:{fixture.MODEL} · effort max".encode())
             peer.send(b"/model show\r")
             peer.terminal(f"Current route · deepseek:{fixture.MODEL}".encode())
             prompt = f"/swarm {PROMPT}" if recorded else PROMPT
@@ -105,7 +105,7 @@ def test_secondary_model_routes_new_workers_and_survives_pending_approval(tmp_pa
             [turn] = cli("turn", "list")
             [event] = journal.events(str(workspace), "coding", turn["id"], limit=1)
             admitted = event["body"]["swarm_scope"]["worker_default"]
-            assert admitted["instance"] == "review-fast" and admitted["grant"] == f"review-fast/{fixture.MODEL}"
+            assert admitted["instance"] == "review-fast" and admitted["grant"] == f"review-fast/{fixture.MODEL}?effort=max"
             assert bool(admitted.get("destination_revision")) is guarded
             if guarded:
                 original = config.read_text()
@@ -122,4 +122,11 @@ def test_secondary_model_routes_new_workers_and_survives_pending_approval(tmp_pa
         roster = cli("swarm", "status", row["id"])
         assert roster["state"] == "completed"
         assert [member["requested_route"]["instance"] for member in roster["members"]] == ["review-fast"] * len(ITEMS)
+        assert all(member["requested_route"]["grant"].endswith("?effort=max") for member in roster["members"])
+        for request in script.requests:
+            body = request["body"]
+            if request["path"].startswith("/review/"):
+                assert body.get("reasoning_effort") == "max" and body["thinking"] == {"type": "enabled"}
+            else:
+                assert "reasoning_effort" not in body
         assert len(script.requests) == 8 and not script.failures

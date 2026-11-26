@@ -273,7 +273,11 @@ class SwarmLaunchView(Stack):
         self.tree.unmount(picker.root.identifier)
         self._picker_cleanup = asyncio.create_task(picker.shutdown())
         if route is not None:
-            self.model_overrides[self.worker_tasks[index]] = f"{route.provider}:{route.model}"
+            from wairu.sessions.swarm_routes import worker_grant
+
+            self.model_overrides[self.worker_tasks[index]] = worker_grant(
+                route.provider, route.model, route.effort,
+            ).replace("/", ":", 1)
         self._show_workers(index)
 
     def _open_roles(self, index):

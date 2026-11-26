@@ -962,7 +962,7 @@ class REPLCommandHandler:
         help=(
             "Choose the model for fresh independent swarm workers\n"
             "/secondary-model [pick]             Open the worker model picker\n"
-            "/secondary-model INSTANCE:MODEL     Select an exact worker route\n"
+            "/secondary-model INSTANCE:MODEL [--effort LEVEL]    Select an exact worker route\n"
             "/secondary-model show|default       Show or clear the selection"
         ),
     )
@@ -980,9 +980,10 @@ class REPLCommandHandler:
             elif parts == ["default"]:
                 await apply_worker_route(self.session, None, None)
             elif parts != ["show"]:
-                if len(parts) != 1:
-                    raise ValueError("Use /secondary-model INSTANCE:MODEL.")
-                await apply_worker_route(self.session, *parse_model_reference(self.session, parts[0]))
+                if len(parts) != 1 and (len(parts) != 3 or parts[1] != "--effort"):
+                    raise ValueError("Use /secondary-model INSTANCE:MODEL [--effort LEVEL].")
+                await apply_worker_route(self.session, *parse_model_reference(self.session, parts[0]),
+                                         effort=parts[2] if len(parts) == 3 else "default")
             console.print(Text(worker_route_text(self.session)))
         except ValueError as exc:
             console.print(Text(str(exc), style="yellow"))

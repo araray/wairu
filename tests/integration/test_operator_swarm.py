@@ -123,9 +123,10 @@ def test_operator_swarm_reuses_submission_and_recovers_only_the_selected_worker(
                 f'base_url="{endpoint}/plain/v1"\ndefault_model="{fixture.MODEL}"\nthinking="disabled"\n'
             )
             regression = (
-                f'[wairu.swarm.presets.audit.workers.regression]\nroute="deepseek/{fixture.MODEL}"\nrole="{ROLE}"\n'
+                f'[wairu.swarm.presets.audit.workers.regression]\n'
+                f'route="deepseek/{fixture.MODEL}?effort=max"\nrole="{ROLE}"\n'
             )
-            plain = f'[wairu.swarm.presets.audit.workers.plain]\nroute="review-plain/{fixture.MODEL}"\n'
+            plain = f'[wairu.swarm.presets.audit.workers.plain]\nroute="review-plain/{fixture.MODEL}?effort=high"\n'
             roster = plain + regression if guarded else regression + plain
             config.write_text(no_preset + '\n[wairu.swarm.presets.audit]\ndefault="regression"\n' + roster)
             [preset] = cli("presets", "audit")
@@ -208,6 +209,10 @@ def test_operator_swarm_reuses_submission_and_recovers_only_the_selected_worker(
         assert after["members"][1]["result"]["summary"] == "Verified beta.txt."
         if named:
             assert after["worker_preset"] == preset and after["members"][1]["worker_profile"] == "plain"
+            assert after["members"][1]["requested_route"]["grant"].endswith("?effort=high")
+            for request in script.requests:
+                effort = "high" if request["path"].startswith("/plain/") else "max"
+                assert request["body"].get("reasoning_effort") == effort
         assert len(script.requests) == before + 1 and len(set(script.beta_deliveries)) == 1
         usage = cli("usage", batch, "--attempts")
         assert usage["current_generation"] == 2 and usage["metered"] is guarded

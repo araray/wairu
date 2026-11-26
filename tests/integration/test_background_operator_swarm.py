@@ -72,13 +72,13 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
                   tmp_path / "swarm-dashboard.log") as peer:
             try:
                 peer.terminal(b"Enter sends")
-                peer.send(b"/secondary-model deepseek:deepseek-chat\r")
+                peer.send(b"/secondary-model deepseek:deepseek-v4-pro --effort high\r")
                 peer.terminal(b"Default worker route")
                 peer.send(b"/swarm\r")
                 peer.terminal(b"Enter launches")
                 peer.send(b"\r")
                 peer.terminal(b"Launch review swarm")
-                peer.terminal(b"deepseek:deepseek-chat")
+                peer.terminal(b"deepseek:deepseek-v4-pro?effort=high")
                 peer.send(b"\x1b")
                 peer.terminal(b"new swarm")
                 peer.send(b"\x1bOQ")
@@ -104,9 +104,12 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
 
     worker_models = {row["body"]["model"] for row in script.requests
                      if row["body"]["messages"][-1]["content"].startswith("Task: ")}
+    worker_efforts = {row["body"].get("reasoning_effort") for row in script.requests
+                      if row["body"]["messages"][-1]["content"].startswith("Task: ")}
     [parent] = [row["body"]["model"] for row in script.requests
                 if row["body"]["messages"][-1]["content"] == "Check the foreground route."]
-    assert worker_models == {"deepseek-chat"} and parent == replacement.MODEL and not script.failures
+    assert worker_models == {"deepseek-v4-pro"} and worker_efforts == {"high"}
+    assert parent == replacement.MODEL and not script.failures
 
 
 def _session_only_reviewer(monkeypatch, profile, journal, base, *, instance="deepseek", endpoint="/v1"):

@@ -28,6 +28,7 @@ from wairu.repl.route_picker import (
     prepare_provider_selection,
     provider_choices,
     route_candidates,
+    worker_effort_choices,
     worker_route_text,
 )
 
@@ -403,20 +404,19 @@ class RoutePicker:
             self.pending = None
 
     def select_model(self, provider, model):
-        if self.assignment:
-            self.close(detached_route_choice(self.session, provider, model, draft_client=self.draft_client))
-            return
-        if self.worker:
+        worker = self.worker or self.assignment
+        pick_effort = worker_effort_choices if worker else effort_choices
+        choices = pick_effort(self.session, provider, model, draft_client=self.draft_client)
+        if worker and choices == ("default",):
             self.apply(provider, model, "default")
             return
-        choices = effort_choices(self.session, provider, model, draft_client=self.draft_client)
         self._menu(
             f"{provider}:{model} · Choose effort",
             [(effort, partial(self.apply, provider, model, effort)) for effort in choices],
             back=partial(self.models, provider, self.route_search.value),
         )
         current = current_route(self.session)
-        if (provider, model) == (current.provider, current.model) and current.effort in choices:
+        if not worker and (provider, model) == (current.provider, current.model) and current.effort in choices:
             self.list.move_cursor(choices.index(current.effort))
         if choices == ("default",):
             self.hint.set_text("Enter selects provider default · Esc cancels")
@@ -427,8 +427,10 @@ class RoutePicker:
 
     async def _apply(self, provider, model, effort):
         try:
-            if self.worker:
-                route = await apply_worker_route(self.session, provider, model)
+            if self.assignment:
+                route = detached_route_choice(self.session, provider, model, effort=effort, draft_client=self.draft_client)
+            elif self.worker:
+                route = await apply_worker_route(self.session, provider, model, effort)
             else:
                 route = await apply_route(
                     self.session, provider=provider, model=model, effort=effort, default_model=self.provider_only,

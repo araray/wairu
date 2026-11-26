@@ -12,6 +12,7 @@ from wairu.sessions.swarm_routes import (
     RouteEvidenceError,
     manifest_routes,
     operator_recovery_routes,
+    read_member_route,
     worker_replay_config,
 )
 from wairu.sessions.swarm_submissions import bootstrap_route
@@ -26,6 +27,20 @@ def test_historical_swarm_route_receipts():
         manifest_routes({"version": 2, "items": items, "member_routes": [record, record]})
         == [MemberRoute("cfg/org/model:1", "adapter")] * 2
     )
+
+
+def test_worker_effort_is_pinned_with_the_configured_target():
+    route = MemberRoute("gateway/team/model:tag?effort=high", "deepseek", "gateway")
+    assert read_member_route(route.record()) == route
+    assert bootstrap_route([route.grant]) == ("gateway", "team/model:tag")
+    assert route.request_options() == {
+        "target": "gateway:team/model:tag#gateway?effort=high",
+        "provider_name": "deepseek",
+        "model_name": "team/model:tag",
+        "thinking": {"type": "enabled"},
+    }
+    with pytest.raises(ValueError, match="supported .*effort"):
+        MemberRoute("gateway/team/model?effort=high&temperature=1", "deepseek", "gateway")
 
 
 def test_selected_retry_routes_preserve_legacy_bootstrap_order():

@@ -24,7 +24,7 @@ from wairu.sessions.swarm_routes import (
     manifest_routes,
     pinned_route,
     pool_grant,
-    split_route,
+    split_worker_route,
 )
 from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, member_worktrees
 
@@ -71,7 +71,7 @@ def _manifest_route(value: str) -> str:
     if pool_grant(value) is not None:
         return value
     canonical = re.sub(r"^([\w.-]+):", r"\1/", value, count=1)
-    split_route(canonical)
+    split_worker_route(canonical)
     return canonical
 
 
@@ -393,11 +393,12 @@ def bootstrap_route(routes):
     pooled = None
     for route in routes:
         if isinstance(route, MemberRoute):
-            return route.instance or split_route(route.grant)[0], route.model
+            return route.instance or split_worker_route(route.grant)[0], route.model
         if isinstance(route, CodingPool):
             if pooled is None:
                 offer = route.offers[0]
                 pooled = offer["instance"], offer["model"]
         elif not pool_grant(route):
-            return split_route(route)
+            instance, model, _ = split_worker_route(route)
+            return instance, model
     return pooled or (None, None)

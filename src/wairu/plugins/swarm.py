@@ -77,7 +77,7 @@ from wairu.sessions.swarm_routes import (
     pinned_route,
     pool_grant,
     read_member_route,
-    split_route,
+    split_worker_route,
 )
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import (
@@ -319,7 +319,7 @@ class LocalSwarm:
                 if not guarded_streams or not callable(supports_pools) or supports_pools() is not True:
                     raise ValueError("A swarm pool requires a budget and llmcore guarded pool streaming")
             else:
-                split_route(grant)
+                split_worker_route(grant)
         if enabled and (allow_peers or peer_group) and not self._can_steer():
             raise ValueError("Peer messaging requires native steering support")
         if enabled and accept_worker_wakes and not self._can_steer():
@@ -732,7 +732,7 @@ class LocalSwarm:
                 raise ValueError("The approved background reviewer destination changed")
 
     def _bind_worker_default(self, grant, routes, preset, budget, guarded) -> MemberRoute:
-        instance, _ = split_route(grant)
+        instance, _, _ = split_worker_route(grant)
         if preset:
             raise ValueError("This swarm uses the default profile from its preset. Set /swarm off to change it.")
         if routes and grant not in routes:
@@ -1992,8 +1992,12 @@ class LocalSwarm:
             raise ValueError("Worker lacks a confirmed serving instance")
         actual = MemberRoute(f"{service['configured_instance']}/{service['model']}",
                              service.get("adapter_provider", service["provider"]), service["configured_instance"])
-        if requested and requested != actual:
-            raise ValueError("Worker service differs from its admitted route")
+        if requested:
+            if not isinstance(requested, MemberRoute) or (requested.provider, requested.model, requested.instance) != (
+                actual.provider, actual.model, actual.instance,
+            ):
+                raise ValueError("Worker service differs from its admitted route")
+            return self._check_source_route(requested, authority, budget_id)
         return self._check_source_route(actual, authority, budget_id)
 
     def _can_schedule(self) -> bool:

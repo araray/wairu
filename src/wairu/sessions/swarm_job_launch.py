@@ -21,7 +21,7 @@ from wairu.sessions.process_jobs import (
     recorded_job_id,
 )
 from wairu.sessions.swarm_continuations import valid_source_pins
-from wairu.sessions.swarm_routes import MemberRoute, read_member_route, split_route
+from wairu.sessions.swarm_routes import MemberRoute, read_member_route, split_worker_route
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
     fresh_routes,
@@ -79,7 +79,7 @@ def _manifest(call, default):
 def _choices(manifest):
     routes = fresh_routes(manifest, {})
     for route in routes:
-        split_route(route)
+        split_worker_route(route)
     return routes
 
 
@@ -221,7 +221,7 @@ def read_review_launch(turn, step, call, review):
     for grant, record in args["routes"].items():
         route = read_member_route(record)
         if (not isinstance(route, MemberRoute) or route.grant != grant or not route.destination_revision
-                or route.instance != split_route(grant)[0]):
+                or route.instance != split_worker_route(grant)[0]):
             raise ValueError("The background review has an unbound worker route")
     launch = ReviewLaunch(turn.workspace, turn.id, step, recorded_job_id(turn.id, step, call["id"]), args)
     if launch.approval != review:
@@ -293,7 +293,7 @@ def prepare_review_launch(turn, step, call, client, service, readers, jobs, *, c
     routes = {}
     for grant in dict.fromkeys(grants):
         route = probe.preview_member_route(grant, cap, guarded_stream=bool(budget))
-        if not isinstance(route, MemberRoute) or route.instance != split_route(grant)[0]:
+        if not isinstance(route, MemberRoute) or route.instance != split_worker_route(grant)[0]:
             raise ValueError("A background reviewer requires an exact configured instance")
         routes[grant] = route
     if credential_check is not None:
@@ -375,7 +375,7 @@ async def run_approved_launch(journal, launch):
     fresh = _choices(args)
     default = fresh[0] if fresh else next(iter(pins))
     runtime = await asyncio.to_thread(_review_runtime, config)
-    provider, model = split_route(default)
+    provider, model, _ = split_worker_route(default)
     client = await _create_llmcore(prepared["config"], provider, model, grimoire_instance=runtime.grimoire)
     try:
         _, current_stamp = await asyncio.to_thread(_configuration, prepared["config"])

@@ -6,7 +6,7 @@ import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from wairu.credentials import NEEDS_PROVIDER_KEY
@@ -199,7 +199,14 @@ def effort_choices(session, provider: str, model: str, *, draft_client=None) -> 
     llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
     if llm is None or provider not in llm.get_available_providers() or _effort_unavailable(session):
         return ("default",)
-    return _effort_choices(llm, provider, model, advertised=discovered_efforts(session, provider, model, llm))
+    return model_effort_choices(llm, provider, model, advertised=discovered_efforts(session, provider, model, llm))
+
+
+def worker_effort_choices(session, provider: str, model: str, *, draft_client=None) -> tuple[str, ...]:
+    llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
+    if llm is None or provider not in llm.get_available_providers():
+        return ("default",)
+    return model_effort_choices(llm, provider, model)
 
 
 async def check_selected_effort(session) -> bool:
@@ -225,7 +232,7 @@ async def check_selected_effort(session) -> bool:
     return session.listed_effort_required
 
 
-def _effort_choices(llm, provider: str, model: str, *, advertised=None) -> tuple[str, ...]:
+def model_effort_choices(llm, provider: str, model: str, *, advertised=None) -> tuple[str, ...]:
     _, instance = _provider(llm, provider)
     parameters = instance.get_supported_parameters(model)
     supported = parameters.get("effort")
@@ -373,12 +380,16 @@ def worker_route_text(session) -> str:
     grant = getattr(session, "worker_route", None)
     if grant is None:
         return "Default worker route · inherited routing"
-    provider, model = grant.split("/", 1)
-    return f"Default worker route · {provider}:{model}"
+    from wairu.sessions.swarm_routes import split_worker_route
+
+    provider, model, effort = split_worker_route(grant)
+    return f"Default worker route · {provider}:{model}" + (f" · effort {effort}" if effort else "")
 
 
-async def apply_worker_route(session, provider: str | None, model: str | None) -> RouteChoice | None:
+async def apply_worker_route(session, provider: str | None, model: str | None, effort="default") -> RouteChoice | None:
     """Choose an independent worker route without switching the parent client."""
+    from wairu.sessions.swarm_routes import worker_grant
+
     swarm = getattr(session, "_swarm", None)
     llm = getattr(session, "_llmcore", None)
     if getattr(session, "_record_coding_turns", False) and await session._pending_recorded_turn():
@@ -393,8 +404,8 @@ async def apply_worker_route(session, provider: str | None, model: str | None) -
     if provider is None or model is None or not _INSTANCE.fullmatch(provider) or not MODEL_ID.fullmatch(model):
         raise ValueError("Use /secondary-model INSTANCE:MODEL with a configured provider instance.")
     await prepare_provider_selection(session, provider)
-    route = _validate_route(session, llm, RouteChoice(provider, model), provider, model, "default")
-    grant = f"{route.provider}/{route.model}"
+    route = detached_route_choice(session, provider, model, effort=effort)
+    grant = worker_grant(route.provider, route.model, route.effort)
     pinned = await asyncio.to_thread(swarm.prepare_worker_default, grant)
     if swarm.enabled:
         swarm.worker_default = pinned
@@ -431,13 +442,19 @@ def _validate_route(session, llm, previous, provider, model, effort) -> RouteCho
     return RouteChoice(provider, model, effort)
 
 
-def detached_route_choice(session, provider: str, model: str, *, draft_client=None) -> RouteChoice:
+def detached_route_choice(session, provider: str, model: str, *, effort="default", draft_client=None) -> RouteChoice:
     """Check a worker's text model with the picker client and leave the chat route in place."""
     llm = draft_client if draft_client is not None else session._llmcore
     if llm is None or not MODEL_ID.fullmatch(model):
         raise ValueError("Choose a configured provider and a valid model ID.")
     route = RouteChoice(provider, model)
-    return _validate_route(session, llm, route, provider, model, "default")
+    route = _validate_route(session, llm, route, provider, model, "default")
+    if effort == "default":
+        return route
+    choices = model_effort_choices(llm, provider, model)
+    if effort not in choices:
+        raise ValueError(f"Choose an effort supported by this worker model ({', '.join(choices)}).")
+    return replace(route, effort=effort)
 
 
 def route_request(llm, provider: str, model: str, effort: str | None = None, *, listed_effort=False) -> dict[str, Any]:
@@ -543,12 +560,13 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
         model = await choose(f"Choose a model on {provider}", choices, labels=labels, refresh=refresh, notice=notice)
         if model is None:
             return None
-        if worker:
-            return await apply_worker_route(session, provider, model)
-        choices = effort_choices(session, provider, model, draft_client=draft_client)
+        select_effort = worker_effort_choices if worker else effort_choices
+        choices = select_effort(session, provider, model, draft_client=draft_client)
         effort = await choose("Choose reasoning effort", list(choices)) if len(choices) > 1 else "default"
         if effort is None:
             return None
+        if worker:
+            return await apply_worker_route(session, provider, model, effort)
         return await apply_route(session, provider=provider, model=model, effort=effort, draft_client=draft_client)
     except (EOFError, KeyboardInterrupt):
         return None

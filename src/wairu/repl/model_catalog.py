@@ -19,11 +19,11 @@ from wairu.repl.catalog_cache import (
     read_saved_catalogs,
     write_saved_catalog,
 )
+from wairu.router import EFFORTS
 
 _INSTANCE = re.compile(r"[\w.-]+")
 MODEL_ID = re.compile(r"[^\s?#\x00-\x1f\x7f]+")
 CHAT_TYPES = frozenset({"chat", "multimodal"})
-EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 # These adapter listings reach the configured API and surface failures.
 _LIVE_ADAPTERS = frozenset({"openai", "openrouter", "deepseek", "kimi", "moonshot", "vllm",
                             "xai", "together", "groq", "mistral"})

@@ -5915,7 +5915,7 @@ class ToolDispatcher:
                 kwargs["expected_destinations"] = self._coding_pool.destination_bindings()
         if route or self._request_schedule is not None or self._spend_guard is not None:
             if route:
-                kwargs.update(target=route.target, provider_name=route.provider, model_name=route.model)
+                kwargs.update(route.request_options())
                 if destinations := route.destination_bindings():
                     if self._spend_guard is None or not self._supports_chat_field("expected_destinations"):
                         raise UnsettledTurn("contract_changed", "The worker requires guarded native destination binding")

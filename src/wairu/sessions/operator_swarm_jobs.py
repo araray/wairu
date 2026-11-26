@@ -25,7 +25,7 @@ from wairu.sessions.swarm_routes import (
     manifest_routes,
     operator_recovery_routes,
     pool_grant,
-    split_route,
+    split_worker_route,
 )
 from wairu.sessions.swarm_submissions import operator_manifest
 
@@ -47,14 +47,14 @@ def require_detached_credentials(session, routes: Callable[[], Iterable[str | Wo
         if isinstance(route, CodingPool):
             instances.update(offer["instance"].lower() for offer in route.offers)
         elif isinstance(route, MemberRoute):
-            instances.add((route.instance or split_route(route.grant)[0]).lower())
+            instances.add((route.instance or split_worker_route(route.grant)[0]).lower())
         elif pool := pool_grant(route):
             if routing is not None:
                 for spec in routing.pools().get(pool, ()):
                     target = Target.parse(spec)
                     instances.add((target.instance or target.provider).lower())
         else:
-            instances.add(split_route(route)[0].lower())
+            instances.add(split_worker_route(route)[0].lower())
     blocked = sorted(private & instances)
     if blocked:
         commands = ", ".join(f"/auth save {name}" for name in blocked)

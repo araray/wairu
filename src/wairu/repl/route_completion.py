@@ -9,6 +9,7 @@ from wairu.repl.route_picker import (
     effort_choices,
     route_candidates,
     split_model_reference,
+    worker_effort_choices,
 )
 
 _ROUTE_COMMANDS = {"auth", "effort", "login", "logout", "model", "provider", "secondary-model", "status"}
@@ -43,19 +44,21 @@ def _model_options(session, fragment, providers, configured, *, main):
         yield candidate, listed_hint if model in listed else "Configured or bundled model"
 
 
-def _model_flags(session, context, providers, configured):
+def _model_flags(session, context, providers, configured, *, worker=False):
     route, *flags = context
     if route.casefold() in _MODEL_ACTIONS:
         return []
     provider, _, model = split_model_reference(route, providers)
-    provider = provider or current_route(session).provider
+    if provider is None and not worker:
+        provider = current_route(session).provider
     if (provider not in providers or not _model_token(model)
             or model not in route_candidates(session, provider, configured=configured)):
         return []
     if not flags:
         return [("--effort", "Choose reasoning effort")]
     if flags == ["--effort"]:
-        return [(level, "Reasoning effort") for level in effort_choices(session, provider, model)]
+        choices = worker_effort_choices if worker else effort_choices
+        return [(level, "Reasoning effort") for level in choices(session, provider, model)]
     return []
 
 
@@ -117,8 +120,8 @@ def route_argument_completions(session, command, suffix):
         except (AttributeError, ValueError):
             return []
         options = ((name, str(route.choice)) for name, route in routes.items())
-    elif command == "model" and len(context) in (1, 2):
-        options = _model_flags(session, context, providers, configured)
+    elif command in {"model", "secondary-model"} and len(context) in (1, 2):
+        options = _model_flags(session, context, providers, configured, worker=command == "secondary-model")
     elif command == "effort" and not context:
         route = current_route(session)
         options = ((level, "Reasoning effort") for level in effort_choices(session, route.provider, route.model))

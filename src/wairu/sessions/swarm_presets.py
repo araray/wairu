@@ -6,7 +6,7 @@ import re
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_roles import bind_worker
-from wairu.sessions.swarm_routes import pinned_route, pool_grant, read_member_route, split_route
+from wairu.sessions.swarm_routes import pinned_route, pool_grant, read_member_route, split_worker_route
 
 _NAME = re.compile(r"[\w.-]{1,64}")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -20,7 +20,7 @@ def _name(value):
 
 def _route(value):
     if not pool_grant(value):
-        split_route(value)
+        split_worker_route(value)
 
 
 def resolve_swarm_preset(section, runtime, selector):

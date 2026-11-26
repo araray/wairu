@@ -8,6 +8,7 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
+from wairu.router import EFFORTS
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import contract_digest
 
@@ -23,6 +24,24 @@ def split_route(grant: str) -> tuple[str, str]:
         raise ValueError("A swarm route must be a configured PROVIDER/MODEL")
     provider, model = grant.split("/", 1)
     return provider, model
+
+
+def split_worker_route(grant: str) -> tuple[str, str, str | None]:
+    if not isinstance(grant, str):
+        raise ValueError("Choose a configured PROVIDER/MODEL for the worker")
+    base, separator, query = grant.partition("?")
+    provider, model = split_route(base)
+    if not separator:
+        return provider, model, None
+    key, equals, effort = query.partition("=")
+    if key != "effort" or not equals or effort not in EFFORTS:
+        raise ValueError("Use one supported ?effort=LEVEL after the worker model")
+    return provider, model, effort
+
+
+def worker_grant(provider: str, model: str, effort: str | None) -> str:
+    base = f"{provider}/{model}"
+    return f"{base}?effort={effort}" if effort else base
 
 
 def pool_grant(grant: str) -> str | None:
@@ -41,7 +60,7 @@ class MemberRoute:
     destination_revision: str | None = None
 
     def __post_init__(self):
-        split_route(self.grant)
+        split_worker_route(self.grant)
         if not isinstance(self.provider, str) or not self.provider.strip():
             raise ValueError("Missing swarm route provider identity")
         if self.instance is not None:
@@ -55,12 +74,22 @@ class MemberRoute:
 
     @property
     def model(self) -> str:
-        return self.grant.split("/", 1)[1]
+        return split_worker_route(self.grant)[1]
 
     @property
     def target(self) -> str:
-        instance, model = split_route(self.grant)
+        instance, model, _ = split_worker_route(self.grant)
         return f"{instance}:{model}#{self.instance or instance}"
+
+    def request_options(self) -> dict:
+        _, _, effort = split_worker_route(self.grant)
+        options: dict = {"target": self.target, "provider_name": self.provider, "model_name": self.model}
+        if effort is not None:
+            # Guarded native streams require effort to travel on the pinned target.
+            options["target"] = f"{self.target}?effort={effort}"
+            if self.provider == "deepseek" and effort != "none":
+                options["thinking"] = {"type": "enabled"}
+        return options
 
     def record(self) -> dict[str, str]:
         return {

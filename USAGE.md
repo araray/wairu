@@ -1152,10 +1152,11 @@ intend to send a selected member whose previous dispatch has no confirmed result
 
 ### Choose a separate model for fresh swarm workers
 
-Use `/secondary-model` to pick a configured provider and model, or enter an
-exact route. For example, `/secondary-model openrouter:thinkingmachines/inkling-2-mini`
-keeps the namespace as part of the model ID. The parent keeps its selected model
-and reasoning effort. The worker uses its selected route's default effort.
+Use `/secondary-model` to pick a configured provider, model, and supported effort.
+For example, `/secondary-model deepseek:deepseek-v4-pro --effort max` pins the
+worker effort. `/secondary-model openrouter:thinkingmachines/inkling-2-mini`
+keeps the namespace as part of the model ID and uses the provider's default
+effort. The parent keeps its own model and effort.
 
 `/secondary-model show` displays the session preference and `/secondary-model default`
 clears it. The preference carries into `/new`. A plain `/swarm on` or one-turn
@@ -1327,6 +1328,11 @@ same order. `--role ROLE` applies
 one Grimoire role to every task. `--preset NAME` selects a configured preset
 with its own model and role. Inline assignments are retained in the local job
 journal and limited to 16 KiB in total. Use a manifest for larger submissions.
+
+For an explicit worker route, append `?effort=LEVEL` to the model, for example
+`--model deepseek:deepseek-v4-pro?effort=max`. Use the same suffix in a swarm
+manifest. The AVUI worker picker offers the levels supported by the configured
+adapter and model card. Retries and follow-ups use the saved worker effort.
 
 Add `--continue-worker WORKER "INSTRUCTION"` for each saved reviewer you want
 to include. Use the stable `agent_id` from the roster. The batch can also

@@ -774,8 +774,9 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
         monkeypatch.setattr(route_picker, "route_candidates", lambda *_args, **_kwargs: ["gateway/worker-model"])
         monkeypatch.setattr(route_picker, "discovered_models", lambda *_args: set())
         monkeypatch.setattr(route_picker, "catalog_status", lambda *_args: None)
+        monkeypatch.setattr(route_picker, "worker_effort_choices", lambda *_args, **_kwargs: ("default", "high"))
         monkeypatch.setattr(route_picker, "detached_route_choice",
-                            lambda _session, provider, model, **_: RouteChoice(provider, model))
+                            lambda _session, provider, model, *, effort, **_: RouteChoice(provider, model, effort))
         monkeypatch.setattr("wairu.sessions.swarm_roles.worker_catalog", lambda _: [{"id": "pack/roles/reviewer"}])
         monkeypatch.setattr("wairu.sessions.swarm_roles.bind_worker",
                             lambda _, role: SimpleNamespace(descriptor=SimpleNamespace(id=role), sha256="1" * 64))
@@ -809,7 +810,10 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
             key("Enter")
             await wait_for(lambda: "Choose a model on review" in backend.plain_text())
             key("Enter")
-            await wait_for(lambda: view.model_picker is None and "review:gateway/worker-model" in backend.plain_text())
+            await wait_for(lambda: "Choose effort" in backend.plain_text())
+            key("Down")
+            key("Enter")
+            await wait_for(lambda: view.model_picker is None and "review:gateway/worker-model?effort=high" in backend.plain_text())
             key("F3")
             await wait_for(lambda: "Choose role for worker 1" in backend.plain_text())
             view.roster.move_cursor(2)
@@ -822,7 +826,7 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
             draft = "\n \n".join(assignments)
             view.editor.set_text(draft)
             expected = {
-                "member_models": ["openrouter/thinkingmachines/inkling-2-mini", "review/gateway/worker-model"],
+                "member_models": ["openrouter/thinkingmachines/inkling-2-mini", "review/gateway/worker-model?effort=high"],
                 "member_roles": ["reviewers/regression", "pack/roles/reviewer@" + "1" * 64],
             }
         assert view.editor.submit()
