@@ -221,6 +221,7 @@ class SwarmInspector(AgentTaskActionService):
         self.root = Stack(self.graph, self.status, self.graph_hint, self.graph_shortcuts, self.wake_dialog,
                           self.peer_dialog, self.worker_reads, self.peer_picker, self.live_dialog)
         self.composer = None
+        self.composer_hint = Label("")
         self._layout_roster()
         self.surface = _InspectorSurface(self.root, self._graph_key)
         self.surface.set_tracks([Length.fill()])
@@ -236,27 +237,30 @@ class SwarmInspector(AgentTaskActionService):
         self.composer = AgentComposer(WidgetConfig("steer", focusable=True, tab_index=2),
                                      AgentComposerConfig(persist_history=False))
         self.composer.set_submission_handler(self._submit_message)
-        hint = (
-            "GEN MEMBER TEXT · /retry GEN CURSOR MEMBER …"
-            if self.last_roster.get("steering")
-            else "/retry GEN CURSOR MEMBER … [--retry-unknown]"
-        )
-        hint = ("Tab · /usage · " if self._permits(_USAGE) else "Tab · ") + hint
-        if self._permits("swarm.stop.members"):
-            hint += " · /stop GEN MEMBER … or all"
-        if self._permits("swarm.broadcast"):
-            hint += " · /broadcast GEN TEXT"
-        elif self._permits("swarm.broadcast.status"):
-            hint += " · /broadcast-status ID"
-        if self.last_roster.get("peer_messages"):
-            hint += " · /revoke-peers GENERATION"
-        if self.last_roster.get("peer_group") and self._permits(_PEER_CANDIDATES) and self._permits(_PEER_APPLY):
-            hint += " · /link-peers"
-        if self._permits(_TREE):
-            hint += " · /tree"
-        self.root.add_child(Label(hint))
+        self.root.add_child(self.composer_hint)
         self.root.add_child(self.composer)
         self._layout_roster()
+
+    def _composer_commands(self, view):
+        commands = ["/usage"] if self._permits(_USAGE) else []
+        retry = "/retry GEN CURSOR MEMBER …"
+        if view.get("steering") and self._permits("swarm.steer.member"):
+            commands.append("GEN MEMBER TEXT")
+        elif not view.get("steering"):
+            retry += " [--retry-unknown]"
+        commands.extend(
+            command for method, command in (
+                ("swarm.retry", retry), ("swarm.stop.members", "/stop GEN MEMBER … or all"),
+                ("swarm.broadcast", "/broadcast GEN TEXT"), (_TREE, "/tree"), ("swarm.address", "/address WORKER"),
+            ) if self._permits(method)
+        )
+        if self._permits("swarm.broadcast.status") and not self._permits("swarm.broadcast"):
+            commands.append("/broadcast-status ID")
+        if view.get("peer_messages") and self._permits("swarm.peers.revoke"):
+            commands.append("/revoke-peers GENERATION")
+        if view.get("peer_group") and self._permits(_PEER_CANDIDATES) and self._permits(_PEER_APPLY):
+            commands.append("/link-peers")
+        return commands
 
     def _reject(self, done, message):
         self.status.set_text(message)
@@ -374,6 +378,9 @@ class SwarmInspector(AgentTaskActionService):
             method = "swarm.peers.revoke"
             params = {"batch_id": self.batch, "generation": generation}
         else:
+            if not self._permits("swarm.steer.member"):
+                self._reject(done, "Use a command shown under the roster")
+                return
             if len(parts) != 3 or not all(p.isascii() and p.isdecimal() for p in parts[:2]):
                 self._reject(done, "Enter GENERATION MEMBER MESSAGE")
                 return
@@ -1160,6 +1167,13 @@ class SwarmInspector(AgentTaskActionService):
         optional = {method for method in (_TREE, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, *_WORKER_MESSAGES, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE,
                                           _READ_EVIDENCE, SWARM_RESULT_READ, SWARM_DIFF_READ, SWARM_LIVE, "swarm.stop", "swarm.retry")
                     if self._permits(method)}
+        commands = self._composer_commands(view)
+        has_worker = any(node.get("worker_id") for node in view["nodes"])
+        can_message = has_worker and self._can_draft_worker_message()
+        if self.composer is None and (commands or can_message or _PEER_APPLY in optional):
+            self._show_composer()
+        if self.composer is not None:
+            self.composer_hint.set_text(" · ".join(("Tab", *commands)))
         if previous == view and optional == self.optional_actions:
             return
         self.optional_actions = optional
@@ -1178,8 +1192,6 @@ class SwarmInspector(AgentTaskActionService):
             shortcuts.append("L Live")
         if SWARM_DIFF_READ in optional and any(node.get("worktree_edits") is True for node in view["nodes"]):
             shortcuts.append("p Edits")
-        has_worker = any(node.get("worker_id") for node in view["nodes"])
-        can_message = self._can_draft_worker_message() and has_worker
         if can_message:
             shortcuts.append("m Message")
         if WORKER_MESSAGE_HISTORY in optional and has_worker:
@@ -1220,12 +1232,6 @@ class SwarmInspector(AgentTaskActionService):
         self.eligible = {key: tuple(value) for key, value in view["eligible"].items()}
         self.retryable = {key: tuple(value) for key, value in view["retryable"].items()}
         self.last_roster = view
-        if self.composer is None and (
-            view["composer"] or can_message or _PEER_APPLY in optional
-            or _TREE in optional or _USAGE in optional
-            or (view.get("steering") and self._permits("swarm.broadcast.status"))
-        ):
-            self._show_composer()
         if (notice := view["retry_notice"]) and notice != (previous or {}).get("retry_notice"):
             self.status.set_text(notice)
 
@@ -1246,6 +1252,7 @@ class SwarmInspector(AgentTaskActionService):
             view = await self._read_view()
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.read_error = True
+            self.composer_hint.set_text("Host unavailable")
             if self.connection is None and self.last_roster is None:
                 raise
             if self.connection and self._unconfirmed_peer_plans:

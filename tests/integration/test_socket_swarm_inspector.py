@@ -306,15 +306,17 @@ async def test_socket_swarm_opens_wake_pages_on_a_read_only_host(tmp_path):
             await asyncio.to_thread(
                 run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
                 [
-                    (b"roster verified", b"l"),
+                    ((b"roster verified", b"/usage", b"/tree", b"/address WORKER"), b"l"),
                     (f"Wake #{peer['sequence']}".encode(), b"\t\r"),
                     (b"Latest]", b"\x1b"),
-                    (b"Read-only roster", b"\x11"),
+                    (b"Read-only roster", b"\t/stop 1 all\r"),
+                    (b"This attachment cannot issue that action", b"\x11"),
                 ],
                 cwd=workspace, dimensions=(24, 80), line_input=False,
             )
             async with attach_host(endpoint, workspace=str(workspace)) as client:
                 assert "swarm.wake.history" in client.hello["capabilities"] and "swarm.wake" not in client.hello["capabilities"]
+                assert not member_stops(journal, str(workspace), parked.id)
                 page = await client.call("swarm.wake.history", batch_id=parked.id)
                 assert page["entries"][0]["state"] == "blocked" and page["entries"][0]["id"] == peer["id"]
                 assert "private peer instruction" not in str(page)

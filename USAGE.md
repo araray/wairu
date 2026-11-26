@@ -2302,7 +2302,8 @@ On the attached graph, select a worker or one of its earlier generations and
 press `o` for the saved result. Use Left and Right to page through it, `[` and
 `]` to move among the graph's saved generations, and Esc to return to the
 roster. With `--socket PATH`, the read-only companion serves
-the same pinned result. An open page stays visible if the host disconnects.
+the same pinned result and lists the available inspection commands under
+the roster. An open page stays visible if the host disconnects.
 After it reconnects, the next page still uses the receipt you opened.
 
 Pass the generation from the roster to reject a stale selection. Omitting it

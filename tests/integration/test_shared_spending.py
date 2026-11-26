@@ -4287,7 +4287,7 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
                         [sys.executable, test_avui_app.__file__, "swarm", "attach", batch, "--socket", str(endpoint)],
                         {**os.environ, "HOME": str(observer), "TERM": "xterm-256color"},
                         [(b"roster verified", b"\x1b[Bl"), (f"#{read['sequence']} · kimi-fixture".encode(), b"\r"),
-                         (b"Verified native read", b"\x1b"), (b"Stop selected member", b"\x11")],
+                         (b"Verified native read", b"\x1b"), (b"Read-only roster", b"\x11")],
                         cwd=config.parent, dimensions=(29, 110), line_input=False,
                     )
             assert not (observer / ".local/share/wairu/journal").exists()
