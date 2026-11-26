@@ -6240,6 +6240,7 @@ message to the agent.
 | `/editor [COMMAND\|auto]` | | Show or choose the external editor for this AVUI terminal |
 | `/attach PATH [PATH ...]` | | Stage image files and add workspace references to an AVUI draft |
 | `/quote PATH FIRST [LAST]` | | Stage a numbered file excerpt in the owning AVUI terminal |
+| `/search QUERY [--strategy STRATEGY] [--collection NAME] [--top N]` | | Search verified workspace code and stage excerpts in AVUI |
 | `/steer TEXT` | | Guide the next model step of an active recorded Lite turn |
 | `/undo` | | Revert the most recent file mutation |
 | `/cost` | | Token usage and estimated cost for the session |
@@ -6295,6 +6296,20 @@ command with numbered lines and the file's SHA-256 revision, ready for review
 and editing. Omit the last line number to quote one line. The quote supports
 UTF-8 files up to 2 MiB and excerpts up to 200 lines and 12 KiB. It stays in
 the draft until you send it and keeps the staged text if the file changes.
+
+### Find and quote code from search
+
+Use `/search parse_request` to find a live identifier in the current workspace.
+Phrase queries use the published keyword index. Both routes work without a
+provider request. Use `--strategy dependency` for live dependency queries or
+select `dense`, `hybrid`, or `auto` when you want to use configured retrieval.
+Dense and hybrid retrieval can call the configured embedding provider.
+Budgeted conversations fall back to the keyword index for embedding searches.
+
+In AVUI, Enter inspects a match and Space adds its exact excerpt to the draft.
+Wairu rechecks the file revision when you add it. Run the search again if the
+source changed. The excerpt includes its path, line range and revision, and
+stays in the draft until you send it.
 
 ### Edit a draft in an external editor
 

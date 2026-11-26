@@ -1,7 +1,6 @@
 """Browse scoped paths and stage revision-bearing excerpts in an AVUI draft."""
 
 import asyncio
-import hashlib
 import heapq
 import json
 import os
@@ -24,6 +23,7 @@ from wairu.plugins.lexical_search import (
     inherited_ignore_rules,
     snapshot_text,
 )
+from wairu.plugins.text_edits import byte_revision
 from wairu.plugins.workspace import resolve_workspace_path
 from wairu.sessions.handoff_images import (
     MAX_BYTES,
@@ -189,9 +189,39 @@ class DraftFiles:
         if last > len(lines):
             raise ValueError(f"Choose a range inside the file (line count {len(lines)})")
         excerpt = "\n".join(f"{row}|{lines[row - 1]}" for row in range(first, last + 1))
-        revision = hashlib.sha256(data).hexdigest()
+        revision = byte_revision(data)
         label = json.dumps(relative, ensure_ascii=False)
-        quote = f"Quoted {label} lines {first}-{last} (sha256:{revision})\n```\n{excerpt}\n```\n"
+        return self._render_quote(f"Quoted {label} lines {first}-{last} ({revision})", excerpt)
+
+    def quote_search_hit(self, hit):
+        """Stage the observed excerpt after rechecking the exact file revision."""
+        if hit.get("status") != "current" or hit.get("source_kind") != "working_tree":
+            raise ValueError("Choose a verified working-tree match")
+        source = Path(hit["file_path"])
+        if source.is_absolute() or ".." in source.parts:
+            raise ValueError("Choose a workspace source")
+        candidate = self.workspace / source
+        path, relative = self._resolve(candidate)
+        if path != candidate:
+            raise ValueError("Source path changed since the search. Run /search again.")
+        try:
+            data = snapshot_text(path, _SOURCE_BYTES, Event())
+        except (SearchSkip, FileNotFoundError) as exc:
+            raise ValueError("Source unavailable for quoting. Run /search again.") from exc
+        revision = byte_revision(data)
+        if revision != hit["file_revision"]:
+            raise ValueError("Source changed since the search. Run /search again.")
+        excerpt = hit["content"]
+        if byte_revision(excerpt.encode("utf-8")) != hit["excerpt_revision"]:
+            raise ValueError("The recorded excerpt could not be verified")
+        label = json.dumps(relative, ensure_ascii=False)
+        locator = f"{label} lines {hit['start_line']}-{hit['end_line']}"
+        return self._render_quote(f"Search excerpt from {locator} ({revision})", excerpt)
+
+    @staticmethod
+    def _render_quote(label, excerpt):
+        fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", excerpt)), default=0))
+        quote = f"{label}\n{fence}\n{excerpt}\n{fence}\n"
         if len(quote.encode("utf-8")) > _QUOTE_BYTES:
             raise ValueError("The quote exceeds 12 KiB. Choose a shorter range")
         if sanitize(quote, SanitizeOptions(control=ControlPolicy.DROP, preserve_tabs=True)) != quote:

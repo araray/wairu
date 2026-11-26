@@ -1582,6 +1582,19 @@ class REPLCommandHandler:
             console.print(str(exc), markup=False, highlight=False)
         return True
 
+    @command("search", help="Search verified workspace code. /search QUERY [--strategy STRATEGY] [--collection NAME] [--top N]")
+    async def _cmd_search(self, args: str) -> bool:
+        from wairu.repl.code_search import format_workspace_search, search_workspace
+
+        try:
+            report = await search_workspace(self.session, args)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            text = str(exc)
+        else:
+            text = format_workspace_search(report)
+        console.print(_escape_terminal_controls(text), markup=False, highlight=False)
+        return True
+
     @command(
         "context", options=("--text", "--recovery"),
         help=("Show the last context, preview with /context [--text] DRAFT, "

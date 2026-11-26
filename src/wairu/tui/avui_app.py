@@ -183,6 +183,7 @@ class WairuAvui:
         ))
         self.picker = None
         self.file_picker = None
+        self.code_search = None
         self.route_picker = None
         self.route_picker_cleanup: asyncio.Task | None = None
         self.evidence = None
@@ -493,6 +494,12 @@ class WairuAvui:
             parts = command.split(maxsplit=1)
             self.inspection = asyncio.create_task(self._quote_file(draft, parts[1] if len(parts) == 2 else "", done))
             return
+        elif token == "search":
+            if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
+                done(False, "Finish the current inspection before searching code")
+                return
+            parts = command.split(maxsplit=1)
+            self.inspection = asyncio.create_task(self._search_workspace(parts[1] if len(parts) == 2 else ""))
         elif token in ("image", "img", "image-ref"):
             parts = command.split(maxsplit=1)
             args = parts[1] if len(parts) == 2 else ""
@@ -1213,7 +1220,7 @@ class WairuAvui:
         self.surface.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
 
     def _inspection_open(self):
-        return any(view is not None for view in (self.picker, self.file_picker, self.evidence,
+        return any(view is not None for view in (self.picker, self.file_picker, self.code_search, self.evidence,
                                                 self.trace_browser, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
@@ -1266,6 +1273,35 @@ class WairuAvui:
         else:
             done(True, "")
             self.notices.announce("Quote added to draft · Enter sends")
+
+    async def _search_workspace(self, args):
+        from wairu.repl.code_search import search_summary, search_workspace
+        from wairu.tui.code_search import CodeSearchView
+
+        try:
+            report = await search_workspace(self.session, args)
+            if not report.get("results"):
+                self._show_report(search_summary(report))
+                return
+            view = CodeSearchView(report, self._draft_files(), self._close_code_search)
+            self._mount_view(view, view.selection)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._show_report(str(exc), TranscriptStatus.FAILED)
+        else:
+            self.code_search = view
+
+    def _close_code_search(self, view, quote):
+        if self._closing or self.code_search is not view or self.surface.tree is None:
+            return
+        if quote is not None:
+            self.composer.move_document_edge(True)
+            prefix = "\n\n" if self.composer.value else ""
+            if not self.composer.paste(prefix + quote):
+                view.status.set_text("The excerpt would exceed the draft limits")
+                return
+            self.notices.announce("Search excerpt added to draft · Enter sends")
+        self.code_search = None
+        self._unmount_view(view)
 
     def _open_side_chat(self, question):
         from wairu.repl.side_chat import SideConversation, validate_question
