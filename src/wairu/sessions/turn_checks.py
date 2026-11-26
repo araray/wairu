@@ -133,6 +133,9 @@ def recorded_shell_outcome(turn, key):
         return "no execution recorded", {}
     execution = saved["result"]
     outcome = shell_result_summary("run_command", execution)
+    if "shell_owner_result" in saved:
+        label = f"operator observed {shell_exit_label(outcome)}" if "exit_code" in outcome else "operator marked exit unknown"
+        return label, execution
     if "exit_code" in outcome:
         return shell_exit_label(outcome), execution
     state = outcome.get("state")

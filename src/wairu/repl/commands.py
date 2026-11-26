@@ -1667,6 +1667,10 @@ class REPLCommandHandler:
     async def _cmd_resolve_mcp(self, args: str) -> bool:
         return await self._run_recovery_command("resolve-mcp", args)
 
+    @command("resolve-shell", help="Attach an observed shell outcome. /resolve-shell TURN_ID EFFECT CURSOR RESULT_FILE")
+    async def _cmd_resolve_shell(self, args: str) -> bool:
+        return await self._run_recovery_command("resolve-shell", args)
+
     @command("resume-turn", help="Reopen the pending recorded turn in this terminal")
     async def _cmd_resume_turn(self, args: str) -> bool:
         return await self._run_recovery_command("resume-turn", args)

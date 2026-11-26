@@ -18,6 +18,7 @@ from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.session_history import SessionSelection
 from wairu.sessions.turn_recovery import (
     format_turn_recovery,
+    observation_kind,
     read_turn_recovery_with_reply,
     recovery_credential_target,
     recovery_resume_label,
@@ -54,6 +55,16 @@ def _checked_review(review: RecoveryReview | None, args: str, command: str, revi
     if review is None or review.cursor != int(cursor) or review.workspace != str(Path.cwd().resolve()):
         raise ValueError(f"Use /{review_command} to inspect the exact cursor first.")
     return review
+
+
+def _observation_handlers(kind):
+    if kind == "shell":
+        from wairu.sessions.shell_recovery import read_shell_observation, record_shell_observation
+
+        return read_shell_observation, record_shell_observation
+    from wairu.sessions.mcp_recovery import read_mcp_observation, record_mcp_observation
+
+    return read_mcp_observation, record_mcp_observation
 
 
 class TurnRecovery:
@@ -148,34 +159,36 @@ class TurnRecovery:
             return f"Resend authorized · journal #{receipt['sequence']}. Use /resume-turn to continue."
         return f"Authorization #{receipt['sequence']} is already recorded. Use /recovery for the current step."
 
-    async def resolve_mcp(self, args: str) -> str:
-        from wairu.sessions.mcp_recovery import read_mcp_observation
-
+    async def resolve_observation(self, kind, args: str) -> str:
+        read, _ = _observation_handlers(kind)
         try:
             ident, effect, cursor, path = shlex.split(args)
             turn_id = UUID(ident).hex
             if not all(re.fullmatch(r"[1-9][0-9]{0,18}", value) and int(value) < 2**63 for value in (effect, cursor)):
                 raise ValueError
         except ValueError:
-            raise ValueError("Use /resolve-mcp TURN_ID EFFECT CURSOR RESULT_FILE from /recovery.") from None
+            raise ValueError(f"Use /resolve-{kind.casefold()} TURN_ID EFFECT CURSOR RESULT_FILE from /recovery.") from None
         review = RecoveryReview(str(Path.cwd().resolve()), turn_id, int(cursor))
-        observation = await asyncio.to_thread(read_mcp_observation, path)
-        return await self.record_mcp_result(review, int(effect), observation)
+        observation = await asyncio.to_thread(read, path)
+        return await self.record_observation(kind, review, int(effect), observation)
 
-    async def preview_mcp_result(self, review: RecoveryReview, path: str) -> dict:
-        from wairu.sessions.mcp_recovery import read_mcp_observation
-
+    async def preview_observation(self, kind, review: RecoveryReview, effect: int, path: str) -> tuple[str, dict]:
         turn = await self._pending(review)
         if await asyncio.to_thread(turn.claimed):
             raise ValueError("Another coordinator owns this turn.")
-        return await asyncio.to_thread(read_mcp_observation, path)
+        read, _ = _observation_handlers(kind)
+        target = ""
+        if kind == "shell":
+            from wairu.sessions.shell_recovery import describe_shell_effect
 
-    async def record_mcp_result(self, review: RecoveryReview, effect: int, observation: dict) -> str:
-        from wairu.sessions.mcp_recovery import record_mcp_observation
+            target = describe_shell_effect(turn, effect)
+        return target, await asyncio.to_thread(read, path)
 
-        receipt = await asyncio.to_thread(record_mcp_observation, self._turn(review), effect, review.cursor, observation)
+    async def record_observation(self, kind, review: RecoveryReview, effect: int, observation: dict) -> str:
+        _, record = _observation_handlers(kind)
+        receipt = await asyncio.to_thread(record, self._turn(review), effect, review.cursor, observation)
         artifact = f" Full JSON retained as {receipt['artifact_id']}." if "artifact_id" in receipt else ""
-        return f"Recorded operator-observed MCP outcome at #{receipt['result_sequence']}.{artifact} Use /resume-turn to continue."
+        return f"Recorded operator-observed {kind} outcome at #{receipt['result_sequence']}.{artifact} Use /resume-turn to continue."
 
     async def archive(self, review: RecoveryReview) -> str:
         from wairu.config import llmcore_config_path
@@ -225,9 +238,10 @@ class TurnRecovery:
         if resend_cursor(snapshot):
             choices.append(("Authorize one provider resend (may incur charges)", partial(self.authorize, review)))
         for effect in snapshot["effects"]:
-            if snapshot["phase"] == "effects" and effect.get("mcp_result_allowed"):
+            if snapshot["phase"] == "effects" and (kind := observation_kind(effect)):
                 sequence = effect["sequence"]
-                choices.append((f"Supply observed MCP result · #{sequence}", partial(self._pick_mcp, review, sequence, prompt)))
+                choices.append((f"Supply observed {kind} result · #{sequence}",
+                                partial(self._pick_observation, kind, review, sequence, prompt)))
         choices.append(("Review archive", partial(self._pick_archive, review, prompt)))
         menu = "\n".join(f"  {number}. {label}" for number, (label, _) in enumerate(choices, 1))
         answer = (await prompt(f"{details}\n\n{menu}\nChoose an action, blank cancels > ")).strip()
@@ -238,18 +252,20 @@ class TurnRecovery:
         _, action = choices[int(answer) - 1]
         return await action()
 
-    async def _pick_mcp(self, review, effect, prompt):
-        from wairu.sessions.mcp_recovery import format_mcp_observation
+    async def _pick_observation(self, kind, review, effect, prompt):
+        from wairu.sessions.tool_observation import format_observation_preview
 
-        path = (await prompt("Path to observed MCP result JSON, blank cancels > ")).strip()
+        path = (await prompt(f"Path to observed {kind} result JSON, blank cancels > ")).strip()
         if not path:
             return "Observation cancelled."
-        observation = await self.preview_mcp_result(review, path)
-        preview = await asyncio.to_thread(format_mcp_observation, observation)
+        target, observation = await self.preview_observation(kind, review, effect, path)
+        preview = await asyncio.to_thread(format_observation_preview, observation)
+        if target:
+            preview = f"{target}\n\n{preview}"
         answer = await prompt(f"{preview}\n\nType record to attach this observation > ")
         if answer.strip().casefold() != "record":
             return "Observation cancelled."
-        return await self.record_mcp_result(review, effect, observation)
+        return await self.record_observation(kind, review, effect, observation)
 
     async def _pick_archive(self, review, prompt):
         preview, archive = await self.inspect_archive(review)
@@ -278,7 +294,9 @@ class TurnRecovery:
             case "retry-provider":
                 return await self.authorize(_checked_review(self._resend, args, "retry-provider", "recovery"))
             case "resolve-mcp":
-                return await self.resolve_mcp(args)
+                return await self.resolve_observation("MCP", args)
+            case "resolve-shell":
+                return await self.resolve_observation("shell", args)
             case "archive":
                 return await self.archive(_checked_review(self._archive, args, "archive", "archive-review"))
             case "resume-turn":

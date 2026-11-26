@@ -507,6 +507,12 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 assert names == [*expected, "run_command"]
                 expected_ids = ["wire/id"] * 3 if Path("reuse-ids").exists() else names
                 assert [m.tool_call_id for m in feedback] == expected_ids
+                if Path("shell-operator-unknown").exists():
+                    assert "Operator could not verify the original shell outcome" in last.content
+                    assert "Exit code:" not in last.content
+                    return {"message": {"role": "assistant", "content": "The verifier outcome remains unknown."}}
+                if Path("shell-operator-observed").exists():
+                    assert "Operator observation of the original shell command." in last.content
                 assert "file checked" in last.content
                 if crash == "provider-verifier":
                     reached.set()
@@ -1562,6 +1568,50 @@ def test_shell_exit_is_committed_before_the_handler_returns(workspace, monkeypat
     link = select_effect_link(inspect_trace(trace), str(saved["sequence"]))
     detail = format_effect_link(inspect_effect_link(turn.journal, turn.workspace, turn.id, link))
     assert "run_command · Saved shell completion reused" in detail and "file checked" not in detail
+
+
+@pytest.mark.parametrize("outcome", ["observed", "unknown"])
+def test_operator_can_attach_an_observation_and_resume_without_running_the_verifier_twice(workspace, monkeypatch, outcome):
+    from wairu.cli.main import app
+    from wairu.sessions.turn_recovery import read_turn_recovery
+
+    turn = interrupted(workspace, "shell-before-receipt")
+    at = turn.tail
+    [effect] = read_turn_recovery(turn.journal, turn.workspace, turn.id)["effects"]
+    assert effect["shell_result_allowed"] is True
+    assert (workspace / "checks").read_text() == "file checked\n"
+    (workspace / f"shell-operator-{outcome}").touch()
+    result_file = workspace / "observed result.json"
+    observed = {"returncode": 0, "stdout": "file checked", "stderr": ""}
+    if outcome == "unknown":
+        observed = {"unknown": "The file changed but the original exit was not retained."}
+    result_file.write_text(json.dumps(observed))
+    with monkeypatch.context() as scoped:
+        scoped.chdir(workspace)
+        scoped.setenv("HOME", str(workspace))
+        cli = CliRunner()
+        command = ["turn", "resolve-shell", turn.id, str(effect["sequence"]), "--result", str(result_file)]
+        stale = cli.invoke(app, [*command, "--at", str(at - 1)])
+        assert stale.exit_code == 2 and "Turn changed" in stale.output
+        first = cli.invoke(app, [*command, "--at", str(at)])
+        assert first.exit_code == 0, first.output
+        assert json.loads(first.output)["outcome"] == outcome
+        assert cli.invoke(app, [*command, "--at", str(at)]).output == first.output
+    turn.load()
+    observation = turn.status()["calls"][-1]["shell_owner_result"]
+    assert observation == {
+        "effect_sequence": effect["sequence"], "reviewed_at": at, "result_sequence": at + 1, "outcome": outcome,
+    }
+    code, payload, stderr = run_host(workspace, ["--resume-turn", turn.id, "--trace-file", "observed.jsonl"])
+    assert code == 0, (payload, stderr)
+    assert payload["response"] == ("Verified the edit." if outcome == "observed" else "The verifier outcome remains unknown.")
+    assert payload["tool_calls"][-1]["ok"] is (outcome == "observed")
+    report = inspect_trace(workspace / "observed.jsonl")
+    link = select_effect_link(report, str(at + 1))
+    detail = inspect_effect_link(turn.journal, turn.workspace, turn.id, link)
+    assert "Operator" in detail["disposition"]
+    assert (workspace / "checks").read_text() == "file checked\n"
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
 
 
 def test_shell_receipt_storage_failure_does_not_emit_a_tool_result(workspace):

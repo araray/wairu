@@ -14,6 +14,7 @@ from avui.widgets import Label, Stack, TextInput, TextView, TextWrap
 from wairu.host.job_access import plain_output
 from wairu.sessions.turn_recovery import (
     format_turn_recovery,
+    observation_kind,
     recovery_credential_target,
     recovery_resume_label,
     resend_cursor,
@@ -84,9 +85,9 @@ class RecoveryView(Stack):
                     choices.append(("Review provider resend", self._review_resend))
                 if snapshot["phase"] == "effects":
                     for effect in snapshot["effects"]:
-                        if effect.get("mcp_result_allowed"):
+                        if kind := observation_kind(effect):
                             sequence, tool = effect["sequence"], plain_output(effect["tool"])
-                            choices.append((f"Supply result · #{sequence} · {tool}", partial(self._choose_mcp_path, effect)))
+                            choices.append((f"Supply result · #{sequence} · {tool}", partial(self._choose_result_path, kind, effect)))
                 if label := recovery_resume_label(snapshot):
                     choices.append((label, partial(self._start, self._resume, review, change=True)))
                 choices.append(("Review archive", partial(self._start, self._review_archive, review, change=True)))
@@ -152,39 +153,40 @@ class RecoveryView(Stack):
         await self._refresh()
         self.hint.set_text(plain_output(message))
 
-    def _choose_mcp_path(self, effect):
+    def _choose_result_path(self, kind, effect):
         label = f"{effect['tool']} · effect #{effect['sequence']} · step {effect['step'] + 1}"
         self._show(
-            "Open observed MCP result",
+            f"Open observed {kind} result",
             f"{label}\nEnter the path to a UTF-8 JSON file with the outcome you verified.",
-            [], confirming=True, result_path=partial(self._open_mcp_result, self.review, effect["sequence"], label),
+            [], confirming=True, result_path=partial(self._open_result, kind, self.review, effect["sequence"], label),
         )
 
-    def _open_mcp_result(self, review, effect, label, path):
+    def _open_result(self, kind, review, effect, label, path):
         if not path:
             self.hint.set_text("Enter a path to the result JSON.")
             return False
-        self._start(self._preview_mcp_result, review, effect, label, path, change=True)
+        self._start(self._preview_result, kind, review, effect, label, path, change=True)
         return True
 
-    async def _preview_mcp_result(self, review, effect, label, path):
-        from wairu.sessions.mcp_recovery import format_mcp_observation
+    async def _preview_result(self, kind, review, effect, label, path):
+        from wairu.sessions.tool_observation import format_observation_preview
 
-        observation = await self.recovery.preview_mcp_result(review, path)
-        payload = await asyncio.to_thread(format_mcp_observation, observation)
+        target, observation = await self.recovery.preview_observation(kind, review, effect, path)
+        payload = await asyncio.to_thread(format_observation_preview, observation)
+        payload = f"{target}\n\n{payload}" if target else payload
         self._show(
-            "Review observed MCP result",
+            f"Review observed {kind} result",
             f"{label}\nReviewed through #{review.cursor}\n\n{payload}\n\n"
             "Record your observation, then resume separately when ready.",
             [
                 ("Back to recovery", self.show_summary),
-                ("Record observation", partial(self._start, self._record_mcp_result, review, effect, observation, change=True)),
+                ("Record observation", partial(self._start, self._record_result, kind, review, effect, observation, change=True)),
             ],
             confirming=True,
         )
 
-    async def _record_mcp_result(self, review, effect, observation):
-        message = await self.recovery.record_mcp_result(review, effect, observation)
+    async def _record_result(self, kind, review, effect, observation):
+        message = await self.recovery.record_observation(kind, review, effect, observation)
         await self._refresh()
         self.hint.set_text(plain_output(message))
 

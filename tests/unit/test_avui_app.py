@@ -35,6 +35,56 @@ async def wait_for(check):
             await asyncio.sleep(0.01)
 
 
+async def test_shell_recovery_records_the_observation_reviewed_in_avui(tmp_path, monkeypatch):
+    from wairu.repl.recovery import TurnRecovery
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.shell_recovery import local_shell_proof
+
+    monkeypatch.chdir(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr("wairu.repl.recovery.default_journal", lambda: journal)
+    turn = CodingReceipts(journal, str(tmp_path), parent="owner")
+    await turn.open_interactive(llmcore_session_id="owner")
+    call = {"id": "verify", "name": "run_command", "arguments": {"command": "python check_fixture.py"}}
+    await turn.add("attempt.settled", "0", step=0, calls=[call])
+
+    async def approve():
+        return True
+
+    assert await turn.interactive_approval(call, 0, None, approve)
+    await turn.add_call("effect.started", 0, call["id"], call_id=call["id"], proof=local_shell_proof(call))
+    observed = tmp_path / "observed.json"
+    observed.write_text(json.dumps({"returncode": 7, "stdout": "", "stderr": "Observed verifier failure."}))
+    session = ReviewSession()
+    session.session_id = "owner"
+    session.turn_recovery = TurnRecovery(session)
+    backend = HeadlessBackend(HeadlessConfig(Size(104, 26)))
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: host.composer.mounted)
+        host.composer.set_text("/recovery pick")
+        assert host.composer.submit()
+        await wait_for(lambda: host.recovery_view is not None and "Supply result" in backend.plain_text())
+        view = host.recovery_view
+        assert view.selection.activate_cursor()
+        view.result_path.set_value(observed.name)
+        assert view.result_path.submit()
+        await wait_for(lambda: "Observed verifier failure." in backend.plain_text())
+        assert "python check_fixture.py" in backend.plain_text() and not turn.results
+        observed.write_text(json.dumps({"returncode": 0, "stdout": "Changed after preview", "stderr": ""}))
+        view.selection.move_cursor(1)
+        assert view.selection.activate_cursor()
+        await wait_for(lambda: "Recorded operator-observed shell outcome" in backend.plain_text())
+        turn.load()
+        saved = turn.results[turn.call_key(0, call["id"])]["result"]
+        assert saved["result"]["returncode"] == 7 and saved["result"]["stderr"] == "Observed verifier failure."
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_artifacts_command_reopens_verified_workspace_output(tmp_path, monkeypatch):
     from avui.runtime import EventEmitter, VirtualClock
 

@@ -1300,6 +1300,8 @@ def _format_result_value(tool_name: str, result: Any) -> str:
             if any(value is not None and not isinstance(value, str) for value in (stdout, stderr)):
                 return json.dumps(result, indent=2, default=str)
             lines: list[str] = []
+            if tool_name == "run_command" and result.get("source") == "operator_observation":
+                lines.append("Operator observation of the original shell command.")
             if tool_name == "run_command" and "job_id" in result:
                 lines.append(f"Job ID: {result['job_id']}")
             returncode = result.get("returncode", None)
@@ -4143,7 +4145,7 @@ class ToolDispatcher:
                 tools_executed.append(saved["result"])
             if saved["pending"]:
                 pending_approvals.append(saved["pending"])
-            if self._recorder and ("shell_completion" in saved or "mcp_owner_result" in saved):
+            if self._recorder and {"shell_completion", "mcp_owner_result", "shell_owner_result"} & saved.keys():
                 self._recorder.receipt("effect.reconciled", receipts.result_sequences[key])
             if details := shell_exit_details(call["name"], saved["result"]):
                 status = "success" if tool_outcome_ok(call["name"], saved["result"]) else "error"
@@ -5178,6 +5180,15 @@ class ToolDispatcher:
                     proof = {"managed_job": contract_digest(managed_review)}
                 if foreground and not has_tool_hooks:
                     proof = {"foreground_job": foreground.job_id}
+                if (
+                    foreground is None and tool_source is None and not has_tool_hooks and _is_builtin_shell(tool_def)
+                    and getattr(tool_def, "execution_target", None) != "remote"
+                    and receipts.stream_category == "coding" and receipts.step_scoped
+                    and receipts.approvals.get(receipts.call_key(step, call["id"]), {}).get("approved") is True
+                ):
+                    from wairu.sessions.shell_recovery import local_shell_proof
+
+                    proof = local_shell_proof(call)
                 if (
                     tool_source is None
                     and expected_post

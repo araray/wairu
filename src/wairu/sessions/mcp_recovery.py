@@ -13,17 +13,11 @@ from wairu.sessions.mcp_output import (
     retain_mcp_output,
     valid_mcp_output,
 )
+from wairu.sessions.tool_observation import unique_observation_fields
 
 MCP_OWNER_RESULT = "mcp_operator_observation"
 _SOURCE = "operator_observation"
 _ERROR_PREFIX = "Operator-observed MCP failure: "
-
-
-def _unique_fields(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise ValueError("Duplicate JSON property")
-    return result
 
 
 def _validate_observation(observation):
@@ -57,25 +51,12 @@ def read_mcp_observation(path):
     if len(data) > MCP_ARTIFACT_BYTES:
         raise ValueError("The observed MCP result must be at most 16 MiB of JSON.")
     try:
-        observation = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields)
+        observation = json.loads(data.decode("utf-8"), object_pairs_hook=unique_observation_fields)
     except (ValueError, RecursionError):
         raise ValueError("Use valid UTF-8 JSON with unique field names.") from None
     _validate_observation(observation)
     _check_size(observation)
     return observation
-
-
-def format_mcp_observation(observation) -> str:
-    """Render a bounded, terminal-safe preview while retaining the full reviewed object."""
-    payload = json.dumps(observation, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-
-    def display(data):
-        return data.decode("utf-8", errors="replace").encode("ascii", errors="backslashreplace").decode("ascii")
-
-    if len(payload) <= MCP_INLINE_BYTES:
-        return display(payload)
-    return (f"{len(payload):,} bytes of JSON · full result retained on record\n\n"
-            f"Opening excerpt\n{display(payload[:512])}\n\nClosing excerpt\n{display(payload[-512:])}")
 
 
 def _result(call, observation):

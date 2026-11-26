@@ -36,6 +36,7 @@ from wairu.sessions.journal import (
 )
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION, compact_mcp_feedback, valid_mcp_inline_output, valid_mcp_output
 from wairu.sessions.mcp_recovery import MCP_OWNER_RESULT, validate_mcp_owner_result
+from wairu.sessions.shell_recovery import SHELL_OWNER_RESULT, matches_local_shell, validate_shell_owner_result
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
 from wairu.sessions.patch_undo import single_edit_undo_token
 from wairu.sessions.batch_patch import PATCH_FILES, valid_patch_manifest, valid_patch_proof
@@ -1338,6 +1339,10 @@ class CodingReceipts(JournalWriter):
             key = self.call_key(body.get("step"), body["call_id"])
             proof = body.get("proof")
             request = self.requests.get(key) or {}
+            if isinstance(proof, dict) and "local_shell" in proof and (
+                key in self.effects or key in self.results or not matches_local_shell(self, body.get("step"), key, proof)
+            ):
+                raise ValueError("Local shell effect differs from its approved invocation")
             if isinstance(proof, dict) and "undo_token" in proof:
                 step = body.get("step")
                 approval = self.approvals.get(key, {})
@@ -1484,6 +1489,8 @@ class CodingReceipts(JournalWriter):
             key = self.call_key(body.get("step"), result["call_id"])
             if "mcp_owner_result" in body or result.get("recovery") == MCP_OWNER_RESULT:
                 validate_mcp_owner_result(self, body, sequence)
+            if "shell_owner_result" in body or result.get("recovery") == SHELL_OWNER_RESULT:
+                validate_shell_owner_result(self, body, sequence)
             mcp_fields = result.keys() & {"mcp_output", "mcp_inline_output"}
             if mcp_fields:
                 field = next(iter(mcp_fields))
@@ -2589,6 +2596,9 @@ class CodingReceipts(JournalWriter):
                     }
                 if "mcp_owner_result" in saved:
                     item["mcp_owner_result"] = {**saved["mcp_owner_result"], "result_sequence": self.result_sequences[key]}
+                if "shell_owner_result" in saved:
+                    item["shell_owner_result"] = {**saved["shell_owner_result"], "result_sequence": self.result_sequences[key],
+                                                   "outcome": "observed" if saved["result"]["success"] else "unknown"}
                 calls.append(item)
         outputs = [public_output_record(record) for record in self.output_records()]
         instructions = self.opened.get("workspace_instructions")

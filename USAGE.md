@@ -809,7 +809,17 @@ For an approved local built-in shell call, `turn show` can show a
 status and output before returning to the coding loop. Resume reuses that
 receipt, including a nonzero exit or a timeout, and continues with the saved
 result. A command with a configured post-tool hook settles after the hook.
-An interrupted command without a committed result remains `outcome_unknown`.
+An interrupted command without a committed result enters `outcome_unknown`.
+For an approved local shell call offered by `/recovery pick`, choose **Supply
+result** and open a JSON file containing the outcome you observed. For example,
+`{"returncode": 0, "stdout": "12 passed", "stderr": ""}`. To proceed with an
+unconfirmed exit, use `{"unknown": "The output log ended before the exit"}`.
+The file limit is 8 KiB. After recording the observation, resume the turn.
+Wairu carries your observation into the original conversation and preserves its
+provenance in `/tools checks` and `wairu turn show`.
+
+`wairu turn recovery TURN` shows the effect receipt and review cursor for
+`wairu turn resolve-shell TURN EFFECT --at CURSOR --result FILE.json`.
 
 After a crash, try ordinary resume first. With compatible llmcore, Wairu can
 recover a reply saved for the exact recorded attempt. Any tools in

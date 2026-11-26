@@ -12,6 +12,7 @@ from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.mcp_recovery import resolvable_mcp_effect
 from wairu.sessions.recorded_provider import provider_outcome_lines, provider_outcomes_in
 from wairu.sessions.recorded_throttle import throttle_retry_status
+from wairu.sessions.shell_recovery import resolvable_shell_effect
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.turn_cancellation import cancellation_requested_in
 
@@ -93,7 +94,8 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
     effects = [
         {"tool": call["name"], "step": step["step"], "sequence": turn.effect_sequences[key],
          "editor": "editor_handoff" in (turn.effects[key].get("proof") or {}),
-         **({"mcp_result_allowed": True} if resolvable_mcp_effect(turn, step["step"], key) else {})}
+         **({"mcp_result_allowed": True} if resolvable_mcp_effect(turn, step["step"], key) else {}),
+         **({"shell_result_allowed": True} if resolvable_shell_effect(turn, step["step"], key) else {})}
         for step in turn.steps.values() for call in step["calls"]
         if (key := turn.call_key(step["step"], call["id"])) in unresolved
     ] if unresolved else []
@@ -312,6 +314,14 @@ def recorded_route_row(route: dict[str, str]) -> tuple[str, str]:
     return "Recorded route", selection
 
 
+def observation_kind(effect):
+    if effect.get("mcp_result_allowed"):
+        return "MCP"
+    if effect.get("shell_result_allowed"):
+        return "shell"
+    return None
+
+
 def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     """Render receipt coordinates and the actions available in this client."""
     ident, at = snapshot["turn_id"], snapshot["through_seq"]
@@ -370,11 +380,12 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     for row in snapshot.get("effects", [])[:4]:
         state = "Editor acknowledgement pending" if row["editor"] else "Tool result pending"
         lines.append(f"{state} · #{row['sequence']} · step {row['step'] + 1} · {_tool_text(row['tool'])}")
-        if row.get("mcp_result_allowed") and not live and phase == "effects":
+        if (kind := observation_kind(row)) and not live and phase == "effects":
+            command = f"resolve-{kind.casefold()}"
             if surface == "cli":
-                lines.append(f"wairu turn resolve-mcp {ident} {row['sequence']} --at {at} --result RESULT.json")
+                lines.append(f"wairu turn {command} {ident} {row['sequence']} --at {at} --result RESULT.json")
             elif surface == "owner":
-                lines.append(f"/resolve-mcp {ident} {row['sequence']} {at} RESULT.json")
+                lines.append(f"/{command} {ident} {row['sequence']} {at} RESULT.json")
     if settled := snapshot.get("settled_tools"):
         lines.append(f"Settled tool results · {settled:,}")
     if work := snapshot.get("recorded_work"):
