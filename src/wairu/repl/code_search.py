@@ -1,17 +1,52 @@
 """Search verified workspace code from either interactive composer."""
 
 import argparse
+import asyncio
+import json
 import shlex
 from collections import Counter
 from contextlib import nullcontext
 
 from wairu.plugins.code_dependencies import parse_dependency_query
 from wairu.plugins.code_index import is_code_identifier
-from wairu.sessions.code_index_job import run_index_search
+from wairu.sessions.code_index_job import run_index_list, run_index_search
 from wairu.sessions.tool_routes import provider_tool_scope
 
 SEARCH_STRATEGIES = ("lexical", "dependency", "sparse", "dense", "hybrid", "auto")
 SEARCH_USAGE = "/search QUERY [--strategy STRATEGY] [--collection NAME] [--generation ID] [--top N]"
+
+
+async def list_workspace_indexes(session, args):
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("--collection", default="")
+    parser.add_argument("--limit", type=int, default=20)
+    parser.add_argument("--before", type=int)
+    usage = "Use /index list [--collection NAME] [--limit N] [--before SEQUENCE]."
+    try:
+        flags, unknown = parser.parse_known_args(args)
+    except argparse.ArgumentError as exc:
+        raise ValueError(usage) from exc
+    if unknown:
+        raise ValueError(usage)
+    report = await asyncio.to_thread(
+        run_index_list, session.config_path, collection=flags.collection, before=flags.before, limit=flags.limit,
+    )
+    collection = report["collection"]
+    lines = [f"Index generations · {collection}"]
+    for row in report["generations"]:
+        available = []
+        if row["keyword_index"]:
+            available.append("keyword" if row["keyword_available"] else "keyword snapshot missing")
+        if row["vector_index"]:
+            available.append("vector")
+        state = "active" if row["active"] else "retained"
+        source = json.dumps(row["source_root"], ensure_ascii=False)
+        lines.append(f"{row['generation']} · {state} · {source} · {row['chunks']:,} chunks · {', '.join(available)}")
+    if not report["generations"]:
+        lines.append("No retained generations in this selection.")
+    if cursor := report["next_before"]:
+        lines.append(f"Older · /index list --collection {collection} --before {cursor} --limit {flags.limit}")
+    return "\n".join(lines)
 
 
 async def search_workspace(session, args):

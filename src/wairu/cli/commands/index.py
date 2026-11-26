@@ -1,4 +1,4 @@
-"""Build and search the current checkout's verified code index."""
+"""Build, inspect and search the current checkout's verified code index."""
 
 import asyncio
 import json
@@ -91,6 +91,19 @@ def search(
             )
         )
     )
+
+
+@index_app.command("list")
+def list_indexes(
+    ctx: typer.Context,
+    collection: str = typer.Option("", "--collection"),
+    before: int | None = typer.Option(None, "--before", min=1, help="Continue from the reported next_before sequence."),
+    limit: int = typer.Option(20, "--limit", min=1, max=100, help="Generations per page."),
+):
+    """List active and retained code index generations in this checkout."""
+    from wairu.sessions.code_index_job import run_index_list
+
+    _report(lambda: run_index_list((ctx.obj or {}).get("config_path"), collection=collection, before=before, limit=limit))
 
 
 @index_app.command("verify")

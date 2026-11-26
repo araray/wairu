@@ -65,7 +65,7 @@ def test_cli_answers_import_questions_without_a_model_or_published_index(tmp_pat
     assert not (home / ".local/share/wairu/journal").exists()
 
 
-async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypatch):
+async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypatch, capsys):
     pytest.importorskip("semantiscan.retrieval.keyword_snapshot")
     from types import SimpleNamespace
 
@@ -74,6 +74,7 @@ async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypa
     from wairu.cli.main import app
     from wairu.plugins.code_index import WorkspaceCodeIndex
     from wairu.repl.code_search import search_summary, search_workspace
+    from wairu.repl.commands import REPLCommandHandler
     from wairu.sessions import code_index_job
     from wairu.sessions.journal import default_journal
 
@@ -121,6 +122,25 @@ async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypa
     latest = await code_index_job.run_index_build(request)
     assert latest["staging_reclaimed"] == 1 and not (directory / f"{abandoned}.sqlite3").exists()
     older = original["generation"]
+    listed = await asyncio.to_thread(CliRunner().invoke, app, ["index", "list", "--limit", "1"])
+    assert listed.exit_code == 0, listed.output
+    inventory = json.loads(listed.stdout)
+    [active] = inventory["generations"]
+    assert active["generation"] == inventory["active_generation"] == latest["generation"]
+    assert active["active"] and active["keyword_available"] and not active["vector_index"]
+    assert active["source_root"] == "." and active["chunks"] == 1
+    assert inventory["next_before"] == active["sequence"]
+    previous = code_index_job.run_index_list(None, before=inventory["next_before"], limit=1)
+    [retained_row] = previous["generations"]
+    assert retained_row["generation"] == older and not retained_row["active"]
+    assert previous["next_before"] is None
+    assert code_index_job.run_index_list(None, collection="other")["generations"] == []
+
+    handler = REPLCommandHandler(SimpleNamespace(config_path=None))
+    assert await handler.handle("/index list --limit 1")
+    rendered = capsys.readouterr().out
+    assert latest["generation"] in rendered and "--before" in rendered
+
     retained = await search_workspace(SimpleNamespace(config_path=None), f"durableReceipt --generation {older}")
     assert retained["generation"] == older and retained["strategy_requested"] == "sparse"
     assert not retained["results"] and retained["withheld"][0]["status"] == "stale"
@@ -145,6 +165,8 @@ async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypa
     assert pruned["active_generation"] == latest["generation"] and pruned["status"] == "success"
     assert not (directory / f"{original['generation']}.sqlite3").exists()
     assert (directory / f"{latest['generation']}.sqlite3").is_file()
+    inventory = code_index_job.run_index_list(None)
+    assert [row["generation"] for row in inventory["generations"]] == [latest["generation"]]
     missing = await code_index_job.run_index_search(None, "durable receipt", generation=older)
     assert missing["status"] == "generation_unavailable" and missing["generation"] == older
     assert missing["results"] == []

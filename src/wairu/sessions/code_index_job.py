@@ -350,6 +350,14 @@ async def run_index_search(
                 await client.close()
 
 
+def run_index_list(
+    config: str | Path | None, *, collection: str = "", before: int | None = None, limit: int = 20,
+) -> dict:
+    _, _, settings = _profile(config)
+    index = WorkspaceCodeIndex(*settings["_workspace_scope"])
+    return index.list_generations(collection or settings.get("collection", "default"), before=before, limit=limit)
+
+
 async def run_index_prune(
     config: str | Path | None,
     *,

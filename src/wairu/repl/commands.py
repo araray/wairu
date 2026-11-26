@@ -1859,8 +1859,9 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("index", options=("--keyword-only",),
-             help="Rebuild in a background job with /index [DIRECTORY] [--keyword-only]")
+    @command("index", options=("--keyword-only", "list", "list --collection", "list --limit", "list --before"),
+             help=("Rebuild with /index [DIRECTORY] [--keyword-only]\n"
+                   "Browse retained generations with /index list [--collection NAME] [--limit N] [--before SEQUENCE]"))
     async def _cmd_index(self, args: str) -> bool:
         import shlex
 
@@ -1868,6 +1869,12 @@ class REPLCommandHandler:
 
         try:
             paths = shlex.split(args)
+            if paths and paths[0].casefold() == "list":
+                from wairu.repl.code_search import list_workspace_indexes
+
+                message = await list_workspace_indexes(self.session, paths[1:])
+                console.print(message, markup=False, highlight=False)
+                return True
             keyword_only = "--keyword-only" in paths
             if keyword_only:
                 paths.remove("--keyword-only")
