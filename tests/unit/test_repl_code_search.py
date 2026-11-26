@@ -39,6 +39,10 @@ async def test_classic_search_reads_live_code_without_opening_a_provider(tmp_pat
     assert await command.handle("/search reconcile_receipt --top 1")
     text = capsys.readouterr().out
     assert "1 match · lexical" in text and "native.py:1" in text and "def reconcile_receipt():" in text
+    (tmp_path / "native.py").write_text("# retry  after (timeout)\n# retry after (timeout)\n")
+    assert await command.handle("/search --strategy lexical 'retry  after (timeout)'")
+    text = capsys.readouterr().out
+    assert "1 match · lexical" in text and "native.py:1" in text and "native.py:2" not in text
     command.session._recorded_budget = "fixture-budget"
     assert await command.handle("/search reconcile_receipt --strategy dense")
     text = capsys.readouterr().out

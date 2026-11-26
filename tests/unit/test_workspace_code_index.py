@@ -95,7 +95,7 @@ async def test_auto_identifier_uses_live_bytes_with_grants_and_no_backend(reposi
     current.unlink()
     no_matches = await plugin.search_code("mySymbol")
     assert no_matches["status"] == "success" and no_matches["results"] == []
-    assert (await plugin.search_code("two words", strategy="lexical"))["status"] == "error"
+    assert (await plugin.search_code("two\nwords", strategy="lexical"))["status"] == "error"
     assert (await plugin.search_code("mySymbol", collection="../other"))["status"] == "error"
 
     monkeypatch.chdir(workspace)
@@ -129,6 +129,24 @@ async def test_auto_search_preserves_index_scope_and_hybrid_ranking(repositories
     assert indexed["generation"] == build["generation"]
     assert "vector" in indexed["retrieval_components"]
     assert indexed["results"][0]["file_path"] == "selected/original.py"
+
+    phrase = "retry after (timeout)"
+    existing = source / "original.py"
+    existing.write_text(f"# {phrase}\n# retry after timeout\n")
+    (source / "new.py").write_text(f"# {phrase}\n")
+    (source / "ignored.py").write_text(f"# {phrase}\n")
+    (workspace / "in_other_directory.py").write_text(f"# {phrase}\n")
+
+    async def forbidden_api():
+        pytest.fail("Lexical search must stay local")
+
+    monkeypatch.setattr(plugin, "_get_search_api", forbidden_api)
+    live = await plugin.search_code(phrase, strategy="lexical", collection="review")
+    assert live["generation"] is None
+    assert [row["file_path"] for row in live["results"]] == ["selected/new.py", "selected/original.py"]
+    hit = live["results"][1]
+    assert (hit["start_line"], hit["content"]) == (1, f"# {phrase}")
+    assert hit["next_read"]["expected_revision"] == byte_revision(existing.read_bytes())
 
 
 @pytest.mark.asyncio

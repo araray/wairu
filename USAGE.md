@@ -6919,6 +6919,9 @@ excerpt. Use Ctrl+F again to refine the query or Esc to return to the prompt.
 You can also open the search panel with `/search` on its own.
 
 Use `/search parse_request` to find a live identifier in the current workspace.
+Use `/search --strategy lexical 'retry after (timeout)'` to find that exact text
+in current files, including unindexed edits. Quote phrases to preserve spacing
+and punctuation.
 Configured language servers can contribute exact declarations. Questions such as
 `/search what imports acme.store?` use the live dependency graph. Other phrases
 use the published keyword index. These defaults work without a provider request.

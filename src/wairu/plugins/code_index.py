@@ -685,17 +685,20 @@ class WorkspaceCodeIndex:
         from wairu.plugins.builtin.files import FilesPlugin
 
         report = _search_report(query, collection, "lexical")
-        if not is_code_identifier(query):
-            return {**report, "status": "error", "error": "Lexical code search takes one identifier"}
+        name = query.strip()
+        if not 1 <= len(name) <= 256 or len(name.splitlines()) != 1:
+            return {**report, "status": "error", "error": "Lexical search takes 1 to 256 characters on one line"}
+        identifier = is_code_identifier(name)
+        pattern = re.escape(name)
+        if identifier:
+            pattern = rf"(?<![\p{{XID_Continue}}$]){pattern}(?![\p{{XID_Continue}}$])"
         source, roots, grants = await self._live_scope(collection, target_path)
         files = FilesPlugin({
             **files_config, "allowed_dirs": [str(root) for root in grants], "_canonical_search": True,
         })
         await files.initialize()
-        name = query.strip()
-        pattern = rf"(?<![\p{{XID_Continue}}$]){re.escape(name)}(?![\p{{XID_Continue}}$])"
         limit = max(1, min(top_k, _MAX_HITS))
-        if navigator is not None and navigator.profiles:
+        if identifier and navigator is not None and navigator.profiles:
             async with asyncio.TaskGroup() as group:
                 text_search = group.create_task(self._live_text(files, pattern, roots, max(limit, 4)))
                 symbol_search = group.create_task(self._live_symbols(

@@ -377,6 +377,7 @@ class SemantiscanPlugin(WairuPlugin):
         description=(
             "Search code with verified paths and line numbers. Ask who imports a Python module or "
             "JavaScript/TypeScript file to trace static dependencies. "
+            "Use strategy='lexical' to find an exact identifier or literal phrase in current files. "
             "Use strategy='sparse' for keyword search without embeddings, "
             "or 'hybrid' to combine keyword and semantic ranking."
         ),
@@ -390,12 +391,12 @@ class SemantiscanPlugin(WairuPlugin):
         collection: str = "",
         strategy: str = "",
     ) -> dict[str, Any]:
-        """Search indexed code for relevant chunks.
+        """Search live or indexed code for relevant excerpts.
 
         Returns up to top-k code chunks for the selected ranking strategy.
 
         Args:
-            query: Natural language search query.
+            query: Search text. With lexical search, pass an identifier or a literal single-line phrase.
             top_k: Number of results to return (0 = use default).
             collection: Collection name (default: configured collection).
             strategy: Ranking strategy (default: configured strategy).
