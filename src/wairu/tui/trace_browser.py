@@ -25,6 +25,7 @@ from wairu.sessions.trace_find import format_trace_query
 from wairu.sessions.trace_follow import TraceFollower, TraceSourceChanged
 from wairu.sessions.trace_http import format_http, inspect_http
 from wairu.sessions.trace_links import describe_effect_link, format_effect_link, inspect_effect_link
+from wairu.sessions.trace_tool_calls import describe_tool_call, tool_call_timings
 from wairu.sessions.trace_tools import format_attempt_tools
 
 _PAGE_SIZE = 256
@@ -74,6 +75,7 @@ class TraceBrowser(Stack):
         self.page_start = position // _PAGE_SIZE * _PAGE_SIZE
         self.base: str | None = None
         self.detail_attempt: tuple[str, str | None] | None = None
+        self.detail_tool: str | None = None
         self.follow_task: asyncio.Task | None = None
         self.lookup: asyncio.Task | None = None
         self.router = None
@@ -103,7 +105,8 @@ class TraceBrowser(Stack):
             for index, item in enumerate(self.attempts)
         }
         self.effects = {f"effect:{link['journal_seq']}": link for link in report.get("effect_links", ())}
-        self.row_keys = [*self.attempt_indices, *self.effects]
+        self.tool_calls = {} if self.portable else {f"call:{item['call']}": item for item in report.get("tool_calls", ())}
+        self.row_keys = [*self.attempt_indices, *self.effects, *self.tool_calls]
         self.row_positions = {key: index for index, key in enumerate(self.row_keys)}
 
     def _initial_detail(self):
@@ -112,6 +115,9 @@ class TraceBrowser(Stack):
             self._show_attempt()
         elif self.effects:
             self._set_detail("Select a tool effect or approval decision to look up its local receipt.")
+        elif self.tool_calls:
+            self.detail_tool = next(iter(self.tool_calls))
+            self._show_tool_call()
         elif self.follow_state in ("following", "catching up", "waiting for header", "writer status unknown"):
             self._set_detail("Waiting for recorded attempts or tool results.")
         else:
@@ -158,6 +164,8 @@ class TraceBrowser(Stack):
                     self._initial_detail()
                 elif self.detail_attempt:
                     self._show_attempt(reset_scroll=False)
+                elif self.detail_tool:
+                    self._show_tool_call(reset_scroll=False)
             self._set_follow_state(update.state)
             if update.terminal:
                 return
@@ -180,6 +188,7 @@ class TraceBrowser(Stack):
             if self.lookup is not None:
                 self.lookup.cancel()
             self.detail_attempt = None
+            self.detail_tool = None
             self._set_detail("Looking up local council sources…")
             self.lookup = asyncio.create_task(self._open_local_sources(self.report, str(index + 1)))
             context.mark_handled()
@@ -220,8 +229,10 @@ class TraceBrowser(Stack):
             if key in self.attempt_indices:
                 index = self.attempt_indices[key]
                 label = f"{self._route(index)} · {self.attempts[index]['outcome']}"
-            else:
+            elif key in self.effects:
                 label = describe_effect_link(self.effects[key])
+            else:
+                label = describe_tool_call(self.tool_calls[key])
             rows.append({"id": key, "label": label})
         if end < len(self.row_keys):
             rows.append({"id": "next", "label": "Next entries"})
@@ -261,6 +272,16 @@ class TraceBrowser(Stack):
         index = self.attempt_indices[key]
         text = self._attempt_detail(index) if base is None else self._compare(self.attempt_indices[base], index)
         self._set_detail(text, reset_scroll=reset_scroll)
+
+    def _show_tool_call(self, *, reset_scroll=True):
+        call = self.tool_calls.get(self.detail_tool)
+        if call is None:
+            self._set_detail("This call is outside the recent window. Open it with /trace explain FILE CALL.")
+            return
+        lines = [describe_tool_call(call), *tool_call_timings(call)]
+        if len(lines) == 1:
+            lines.append("No complete timing interval observed.")
+        self._set_detail("\n".join(lines), reset_scroll=reset_scroll)
 
     def _attempt_detail(self, index):
         item = self.attempts[index]
@@ -314,13 +335,19 @@ class TraceBrowser(Stack):
             self.page_start += _PAGE_SIZE if key == "next" else -_PAGE_SIZE
             self._populate(reset=True)
         elif key in self.attempt_indices:
+            self.detail_tool = None
             self.detail_attempt = (key, self.base if self.base != key else None)
             self._show_attempt()
         elif key in self.effects:
             self.detail_attempt = None
+            self.detail_tool = None
             link = self.effects[key]
             self._set_detail(f"Looking up effect receipt #{link['journal_seq']}…")
             self.lookup = asyncio.create_task(self._open_effect(link))
+        elif key in self.tool_calls:
+            self.detail_attempt = None
+            self.detail_tool = key
+            self._show_tool_call()
 
     def _compare(self, base, index):
         routes = f"Before · {self._route(base)}\nAfter · {self._route(index)}"

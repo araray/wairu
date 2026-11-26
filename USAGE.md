@@ -2965,6 +2965,13 @@ Worker calls use the worker's verified swarm admission. Older captures with
 effect links can recover a proposal position from those links. Shareable
 captures show their recorded call phases with private evidence redacted.
 
+In a private capture, `trace show --tree`, `trace explain FILE CALL`, and the
+tool call rows in AVUI's `/trace browse` and `/trace follow` show approval
+wait and invocation time separately. Invocation time spans the observed
+start through the result, including host work inside that interval.
+An open or interrupted call shows its latest observed phase. A missing or
+ambiguous boundary leaves its duration unavailable.
+
 ### Investigate a turn across captures
 
 From the original workspace, select the private captures for the same recorded

@@ -1910,6 +1910,38 @@ asyncio.run(WairuAvui(ReviewSession()).run())
     assert len(journal.events(str(tmp_path), "coding", "c" * 32)) == 7
 
 
+async def test_follow_updates_the_selected_tool_call_timing(tmp_path):
+    from wairu.sessions.trace import TraceRecorder
+
+    path = tmp_path / "tool trace.jsonl"
+    recorder = TraceRecorder(path)
+    call = recorder.propose("run_command")
+    recorder._event("approval.requested", call=call, elapsed_ns=10_000_000)
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    host = WairuAvui(ReviewSession(), backend)
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.composer.set_text(f'/trace follow "{path}"')
+        assert host.composer.submit()
+        await wait_for(lambda: "Approval prompted" in backend.plain_text())
+        browser = host.trace_browser
+        assert browser.selection.cursor_key == "call:1"
+        assert browser.selection.activate_cursor()
+        recorder._event("approval.granted", call=call, elapsed_ns=310_000_000)
+        recorder._event("effect.started", call=call, elapsed_ns=320_000_000)
+        await wait_for(lambda: "Invocation start observed" in browser.details.export_text)
+        assert "Approval wait · 300.0 ms" in browser.details.export_text
+        assert "Invocation window" not in browser.details.export_text
+        recorder._event("effect.succeeded", call=call, elapsed_ns=360_000_000)
+        await wait_for(lambda: "Invocation window · 40.0 ms" in browser.details.export_text)
+        assert browser.selection.cursor_key == "call:1"
+    finally:
+        await recorder.aclose(0)
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_follow_keeps_effect_cursor_across_pages_and_rejects_replacement(tmp_path, monkeypatch):
     from wairu.sessions.journal import SessionJournal
 

@@ -11,19 +11,8 @@ from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA,
 from wairu.sessions.trace_follow import open_capture
 from wairu.sessions.trace_links import _cursor, effect_link, proposal_link, verify_effect_link
 from wairu.sessions.trace_timeline import project_coding_timeline
+from wairu.sessions.trace_tool_calls import TOOL_CALL_LABELS, ToolTraceCall, observed_call, tool_call_timings
 
-_CALL_EVENTS = {
-    "call.proposed": "Proposal observed",
-    "call.unknown": "Tool lookup failed",
-    "call.denied": "Rejected by tool policy",
-    "call.blocked": "Tool blocked before invocation",
-    "approval.requested": "Approval prompted",
-    "approval.granted": "Approval granted",
-    "approval.denied": "Approval denied",
-    "effect.started": "Invocation start observed",
-    "effect.succeeded": "Effect succeeded",
-    "effect.failed": "Effect failed",
-}
 _RECEIPT_EVENTS = {
     "approval.requested": "Approval requested",
     "approval.decided": "Approval decision",
@@ -56,15 +45,21 @@ def _selected_call(rows):
 
 def _read_calls(path, selected):
     calls, rows = {}, []
+    timing = ToolTraceCall(selected) if selected is not None else None
+    seen = 0
 
     def observe(row):
-        call, kind = row.get("call"), row["kind"]
-        if kind not in _CALL_EVENTS or not _cursor(call):
+        nonlocal seen
+        seen += 1
+        call = observed_call(row)
+        if call is None:
             return
         if selected is not None:
             if call == selected:
                 rows.append(row)
+                timing.observe(row, row["seq"] - seen)
             return
+        kind = row["kind"]
         tool = row.get("tool")
         if call not in calls:
             calls[call] = {"call": call, "proposal_observed": False, "tool": "other"}
@@ -81,7 +76,7 @@ def _read_calls(path, selected):
             observe({**event, "seq": event["sequence"]})
     elif not report.get("run"):
         raise ValueError("The file has no verified trace header")
-    return report, calls, rows
+    return report, calls, rows, timing
 
 
 def _verified_proposal(binding, proposal_row, entries, receipts, links):
@@ -179,7 +174,7 @@ def _journal_call(report, proposition, links, *, journal, workspace):
 def explain_trace_call(path, selector=None, *, journal=None, workspace=None):
     selected = _call_number(selector) if selector is not None else None
     path = Path(path).expanduser()
-    report, calls, rows = _read_calls(path, selected)
+    report, calls, rows, timing = _read_calls(path, selected)
     portable = report["schema"] in (SHAREABLE_SCHEMA, SHAREABLE_HTTP_SCHEMA)
     result = {
         "schema": "wairu.trace.explain.v1", "capture_closed": report["closed"],
@@ -203,6 +198,7 @@ def explain_trace_call(path, selector=None, *, journal=None, workspace=None):
     return {
         **result, "call": selected, "tool": label, "catalog": catalog,
         "observations": [{"kind": row["kind"], "trace_sequence": row["seq"]} for row in rows], "journal": saved,
+        **({"timings": timing.timings()} if not portable else {}),
     }
 
 
@@ -213,11 +209,12 @@ def format_trace_explanation(report):
     if "calls" in report:
         total = report["observed_calls"]
         lines.append(f"Showing {len(report['calls'])} of {total} observed calls")
-        lines.extend(f"  Call {row['call']} · {row['tool']} · {_CALL_EVENTS[row['last_observation']]}"
+        lines.extend(f"  Call {row['call']} · {row['tool']} · {TOOL_CALL_LABELS[row['last_observation']]}"
                      for row in report["calls"])
         return "\n".join(lines)
     lines.extend([f"Call {report['call']} · {report['tool']}", _CATALOG_LABELS[report["catalog"]]])
-    lines.extend(f"  Trace #{event['trace_sequence']} · {_CALL_EVENTS[event['kind']]}" for event in report["observations"])
+    lines.extend(tool_call_timings(report["timings"]) if "timings" in report else ())
+    lines.extend(f"  Trace #{event['trace_sequence']} · {TOOL_CALL_LABELS[event['kind']]}" for event in report["observations"])
     saved = report["journal"]
     if saved["state"] != "verified":
         lines.append(f"Journal evidence · {saved['state'].replace('_', ' ')}")

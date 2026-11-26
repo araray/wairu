@@ -8,7 +8,7 @@ from typer.testing import CliRunner
 
 from wairu.cli.main import app
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.trace import TraceRecorder, inspect_trace_command
+from wairu.sessions.trace import TraceRecorder, format_trace, inspect_trace, inspect_trace_command
 from wairu.sessions.trace_explain import explain_trace_call
 from wairu.sessions.trace_export import export_shareable_trace
 
@@ -111,3 +111,37 @@ def test_unrecorded_and_shareable_calls_use_only_their_observations(tmp_path):
     assert response.exit_code == 0, (response.stdout, response.exception)
     assert response.stdout.strip() == inspect_trace_command(f"explain {shlex.quote(str(native))} 1")
     assert "Tool lookup failed" in response.stdout
+
+
+def test_private_tool_timings_require_paired_boundaries_from_the_same_capture(tmp_path):
+    native = tmp_path / "timed.jsonl"
+    base = {"schema": "wairu.trace.v1", "run": "a" * 32}
+    events = [
+        (1, "run.started", {}),
+        (2, "call.proposed", {"call": 1, "tool": "run_command"}),
+        (3, "approval.requested", {"call": 1, "elapsed_ns": 10_000_000}),
+        (4, "call.proposed", {"call": 2, "tool": "read_file_lines"}),
+        (5, "approval.granted", {"call": 1, "elapsed_ns": 250_000_000}),
+        (6, "effect.started", {"call": 1, "elapsed_ns": 300_000_000}),
+        (7, "effect.started", {"call": 2, "elapsed_ns": 310_000_000}),
+        (8, "effect.failed", {"call": 1, "elapsed_ns": 358_000_000}),
+        (10, "effect.succeeded", {"call": 2, "elapsed_ns": 400_000_000}),
+        (11, "call.proposed", {"call": 3, "tool": "patch_file"}),
+        (12, "approval.requested", {"call": 3, "elapsed_ns": 410_000_000}),
+        (13, "run.closed", {"dropped": 1, "exit_code": 0}),
+    ]
+    native.write_text("".join(json.dumps({**base, "seq": seq, "kind": kind, **fields}) + "\n"
+                              for seq, kind, fields in events))
+    summary = inspect_trace(native)
+    first, gapped, pending = summary["tool_calls"]
+    assert first["invocation_ns"] == 58_000_000 and first["approval_wait_ns"] == 240_000_000
+    assert gapped["last_observation"] == "effect.succeeded" and gapped["invocation_ns"] is None
+    assert pending["last_observation"] == "approval.requested" and pending["approval_wait_ns"] is None
+    explanation = explain_trace_call(native, "1")
+    assert explanation["timings"] == {"approval_wait_ns": 240_000_000, "invocation_ns": 58_000_000}
+    assert "Approval wait · 240.0 ms" in format_trace(summary)
+    assert "Invocation window · 58.0 ms" in inspect_trace_command(f"explain {shlex.quote(str(native))} 1")
+    portable = tmp_path / "shared.jsonl"
+    exported = export_shareable_trace(native, portable)
+    assert "tool_calls" not in exported and "elapsed_ns" not in portable.read_text()
+    assert "timings" not in explain_trace_call(portable, "1")

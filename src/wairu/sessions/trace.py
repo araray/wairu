@@ -57,6 +57,9 @@ from wairu.sessions.trace_links import (
 )
 from wairu.sessions.trace_liveness import WRITER_LOCK, hold_writer_lock
 from wairu.sessions.trace_provider import ProviderProjection, provider_fields, validate_scope
+from wairu.sessions.trace_tool_calls import (
+    RECENT_TOOL_CALLS, ToolTraceCall, describe_tool_call, observed_call, tool_call_timings,
+)
 from wairu.sessions.trace_worker_inputs import validate_worker_input_basis, worker_input_matches
 
 logger = logging.getLogger(__name__)
@@ -667,6 +670,7 @@ class TraceProjection:
         }
         self.history_bindings: dict[int, dict] = {}
         self.effect_links: dict[int, dict] = {}
+        self.tool_calls: dict[int, ToolTraceCall] = {}
         self.schema = _SCHEMA
         self.has_writer_lock = False
 
@@ -857,6 +861,12 @@ class TraceProjection:
                     raise ValueError("Invalid council pause cursor")
                 item["late_at"] = row["late_at"]
         self.gaps += number - self.seq - 1
+        if (call := observed_call(row)) is not None:
+            if call not in self.tool_calls:
+                if len(self.tool_calls) >= RECENT_TOOL_CALLS:
+                    del self.tool_calls[next(iter(self.tool_calls))]
+                self.tool_calls[call] = ToolTraceCall(call)
+            self.tool_calls[call].observe(row, self.gaps)
         self.kinds[kind] += 1
         self.seq = number
         self.closed = kind == "run.closed"
@@ -891,6 +901,7 @@ class TraceProjection:
             "missing_events": self.gaps,
             "counts": dict(self.kinds),
             **({"effect_links": list(self.effect_links.values())} if self.effect_links else {}),
+            **({"tool_calls": [item.snapshot() for item in self.tool_calls.values()]} if self.tool_calls else {}),
             **attempt_report,
             **({"http_bodies": self.retention} if self.retention else {}),
             **({"unlinked_http_attempts": orphans} if orphans else {}),
@@ -1014,6 +1025,9 @@ def format_trace(summary: dict) -> str:
         if not summary["provider_attempts"] and not capture["unavailable_calls"]:
             lines.append("No provider attempts recorded.")
     lines.extend(describe_effect_link(link) for link in summary.get("effect_links", ()))
+    if calls := summary.get("tool_calls"):
+        lines.append("Recent tool calls · use trace explain FILE CALL for receipts")
+        lines.extend("  " + " · ".join([describe_tool_call(call), *tool_call_timings(call)]) for call in calls[-20:])
     return "\n".join(lines)
 
 
