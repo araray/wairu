@@ -42,6 +42,8 @@ class TaskBrowser(Stack):
         self.stop_targets = {}
         self.message_targets = {}
         self.message_target = self.message_attempt = None
+        self.message_inboxes = {}
+        self.inbox_position = self.inbox_body = None
         self.follow_targets = {}
         self.follow_up = False
         self.retry_targets = {}
@@ -131,6 +133,13 @@ class TaskBrowser(Stack):
                 self._request_retry(self.retry_review)
             else:
                 return
+        elif self.inbox_position is not None:
+            if key in ("Esc", "Escape"):
+                self._close_inbox()
+            elif key == "r":
+                self._start(self._refresh_swarm, self.batch)
+            else:
+                return
         elif key in ("Esc", "Escape"):
             if self.output is not None:
                 self._start(self._close_output)
@@ -145,6 +154,16 @@ class TaskBrowser(Stack):
                 self.close(self)
         elif self.output is not None or self.message_target is not None:
             return
+        elif key == "i" and self.batch:
+            position = self._selected_worker()
+            if position not in self.message_inboxes:
+                self.hint.set_text("Select a worker with recorded messages.")
+            elif self.operation is not None and not self.operation.done():
+                self.hint.set_text("Wait for the roster to finish updating, then press i again.")
+            else:
+                self.inbox_position = self.worker = position
+                self._render_inbox()
+                self._focus(self.selection)
         elif key == "c" and self.batch:
             target = self.stop_targets.get(self._selected_worker())
             if target is None:
@@ -268,6 +287,8 @@ class TaskBrowser(Stack):
         self.nodes = {}
         self.stop_targets = {}
         self.message_targets = {}
+        self.message_inboxes = {}
+        self.inbox_position = self.inbox_body = None
         self.follow_targets = {}
         self.retry_targets = {}
         self.retry_marks.clear()
@@ -335,6 +356,7 @@ class TaskBrowser(Stack):
         nodes = {node["id"]: node for node in view["nodes"] if node.get("parent") in (None, batch)}
         targets = view["stop_targets"]
         messages = view["message_targets"]
+        inboxes = view.get("message_inboxes", {})
         retries = view["retry_targets"]
         follows = view["follow_targets"]
         findings = view["council_targets"]
@@ -342,9 +364,9 @@ class TaskBrowser(Stack):
         edits = view.get("edit_targets", {})
         if following and finished_retry is None and (
             self.nodes, self.stop_targets, self.message_targets, self.retry_targets, self.follow_targets, self.council_targets,
-            self.result_targets, self.edit_targets,
+            self.result_targets, self.edit_targets, self.message_inboxes,
         ) == (
-            nodes, targets, messages, retries, follows, findings, results, edits,
+            nodes, targets, messages, retries, follows, findings, results, edits, inboxes,
         ):
             return
         previous = self.selection.cursor_key if self.batch == batch else batch
@@ -361,21 +383,26 @@ class TaskBrowser(Stack):
         self.nodes = nodes
         self.stop_targets = targets
         self.message_targets = messages
+        inbox_changed = self.message_inboxes.get(self.inbox_position) != inboxes.get(self.inbox_position)
+        self.message_inboxes = inboxes
         self.retry_targets = retries
         self.follow_targets = follows
         self.council_targets = findings
         self.result_targets = results
         self.edit_targets = edits
-        self._render_swarm(previous)
-        if not following:
-            self._focus(self.selection)
+        if self.inbox_position is None:
+            self._render_swarm(previous)
+            if not following:
+                self._focus(self.selection)
+        elif inbox_changed or not following:
+            self._render_inbox(previous, keep_scroll=True)
         if nodes[batch]["state"] == "open" or view["retry_pending"] or self.retry_job is not None:
             if self.watch is None or self.watch.done():
                 self.watch = asyncio.create_task(self._follow_swarm(batch))
         elif self.watch is not None:
             self.watch.cancel()
             self.watch = None
-        if finished_retry and self.retry_failure == finished_retry["id"]:
+        if self.inbox_position is None and finished_retry and self.retry_failure == finished_retry["id"]:
             self._show_detail(f"Background retry did not complete · job {self.retry_failure}\n"
                               f"/jobs read {self.retry_failure} stderr")
 
@@ -397,6 +424,8 @@ class TaskBrowser(Stack):
         if self.retry_failure is not None:
             actions.append("s retry stderr")
         actions.append("r refresh")
+        if self.message_inboxes:
+            actions.append("i inbox")
         if self.result_targets:
             actions.append("o result")
             actions.append(f"d compare with {self.compare_ref.ordinal}@{self.compare_ref.generation}"
@@ -451,6 +480,49 @@ class TaskBrowser(Stack):
         self.result_page = None
         self.result_refs = ()
         self.selection.set_visibility(Visibility.VISIBLE)
+        self._render_swarm(self.worker)
+        self._focus(self.selection)
+
+    def _render_inbox(self, previous=None, *, keep_scroll=False):
+        position = self.inbox_position
+        receipts = self.message_inboxes.get(position, ())
+        self.title.set_text(f"Worker {position.rsplit('/', 1)[1]} inbox")
+        self._menu([
+            {"id": row["sequence"], "label": f"#{row['sequence']} · g{row['generation']} · {row['state'].replace('_', ' ')}"}
+            for row in reversed(receipts)
+        ], previous)
+        self.hint.set_text("Enter reads message · r refresh · Esc roster")
+        if self.inbox_body is None:
+            self._show_detail("Select a receipt to read the recorded message.")
+            return
+        sequence, text = self.inbox_body
+        receipt = next((row for row in receipts if row["sequence"] == sequence), None)
+        if receipt is None:
+            self._show_detail("The selected receipt is unavailable.")
+            return
+        source = receipt.get("source")
+        sender = "operator"
+        if source:
+            batch = source.get("batch_id") or self.batch
+            sender = f"worker {batch}/{source['member']} · generation {source['generation']}"
+        lines = [f"Message #{sequence} · from {sender}",
+                 f"Queued in generation {receipt['generation']} · {receipt['state'].replace('_', ' ')}"]
+        lines.extend(f"Generation {row['generation']} · {row['state'].replace('_', ' ')}"
+                     for row in receipt["attempts"])
+        scroll = self.detail.scroll_line if keep_scroll else 0
+        self._show_detail("\n".join([*lines, "", text]))
+        if scroll:
+            self.detail.scroll_to_line(scroll)
+
+    async def _read_inbox_message(self, position, sequence):
+        text = await asyncio.to_thread(self.store.worker_message_text, position, sequence)
+        if self.inbox_position == position:
+            self.inbox_body = sequence, text
+            self._render_inbox(sequence)
+            self._focus(self.detail)
+
+    def _close_inbox(self):
+        self.inbox_position = self.inbox_body = None
         self._render_swarm(self.worker)
         self._focus(self.selection)
 
@@ -604,7 +676,7 @@ class TaskBrowser(Stack):
             await self._refresh_swarm(receipt["batch_id"], True)
         except (OSError, ValueError, sqlite3.Error):
             status += " · roster refresh unavailable"
-        self.hint.set_text(status)
+        self.hint.set_text(f"{status} · i inbox")
 
     def _clear_stale_retry_marks(self):
         if all(self.retry_targets.get(position) == target for position, target in self.retry_marks.items()):
@@ -689,7 +761,9 @@ class TaskBrowser(Stack):
     def activate(self, key):
         if self.retry_review is not None:
             return
-        if self.batch and key in self.nodes:
+        if self.inbox_position is not None:
+            self._start(self._read_inbox_message, self.inbox_position, key)
+        elif self.batch and key in self.nodes:
             self.worker = key
             self._show_detail(self.nodes[key]["detail"])
             self._focus(self.detail)

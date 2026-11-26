@@ -1412,6 +1412,12 @@ a model boundary and keeps its saved tool results. `/swarm status BATCH_ID`
 shows the message's delivery state. The trace links to the inbox sequence
 without including the instruction text.
 
+In AVUI, open the swarm from `/tasks`, select a worker and press `i` to see
+its inbox. Enter opens the selected receipt's text, sender and delivery
+attempts. The delivery state updates while the inbox is open. Press `r` to
+refresh or Esc to return to the roster. You can use the inbox while the parent
+agent is busy.
+
 Ask the parent to give one or more settled chat-launched reviewers a follow-up.
 It proposes `follow_swarm_review` with each stable `agent_id` from `wait_swarm`
 and the new instruction. The usual tool approval shows the source position and

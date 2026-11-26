@@ -22,6 +22,7 @@ from wairu.sessions.swarm_addresses import submit_worker_message
 from wairu.sessions.swarm_continuations import WorkerAddress, member_ref
 from wairu.sessions.swarm_control import request_worker_stop
 from wairu.sessions.swarm_follow_up import can_follow_review
+from wairu.sessions.swarm_inbox import read_message
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import request_retry
 from wairu.sessions.swarm_submissions import operator_manifest, operator_parent
@@ -166,6 +167,8 @@ class ConversationTasks:
         }
         steering = roster.get("steering") == 1 and time.time() < roster.get("generation_deadline", 0)
         view["message_targets"] = active if steering else {}
+        view["message_inboxes"] = {member["id"]: member["messages"] for member in roster["members"]
+                                  if member.get("messages")}
         view["retry_targets"] = {
             position: WorkerRetry(batch, ordinal, generation, view["through_seq"], unknown)
             for position, (ordinal, unknown) in view["retryable"].items()
@@ -235,6 +238,14 @@ class ConversationTasks:
             self.journal, self.workspace, parent, target.worker_id, target.position, target.generation,
             message_id, text,
         )
+
+    def worker_message_text(self, position: str, sequence: int) -> str:
+        batch, ordinal = member_ref(position)
+        parent = self._batch_parent(batch)
+        receipt = read_message(self.journal, self.workspace, parent, batch, sequence=sequence)
+        if receipt["member"] != ordinal:
+            raise ValueError("The message belongs to another worker.")
+        return receipt["text"]
 
     def retry_worker(self, target: WorkerRetry, request_id: str) -> dict:
         return self.retry_workers((target,), request_id)

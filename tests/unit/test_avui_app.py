@@ -549,6 +549,7 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
     from wairu.sessions.process_jobs import ProcessJobs
     from wairu.sessions.swarm_addresses import read_worker_message
     from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
+    from wairu.sessions.tasks import ConversationTasks
 
     monkeypatch.chdir(tmp_path)
     journal = SessionJournal(tmp_path / "journal")
@@ -632,11 +633,41 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
         assert queued["state"] == "queued" and queued["text"] == draft and queued["target"] == worker_id
         roster = await asyncio.to_thread(read_swarm, journal, str(tmp_path), swarm.id)
         assert [len(member.get("messages", ())) for member in roster["members"]] == [0, 1]
+        with pytest.raises(ValueError, match="another worker"):
+            view.store.worker_message_text(f"{swarm.id}/1", queued["sequence"])
+        other = ConversationTasks(journal, tmp_path, "other", "unrelated")
+        with pytest.raises(ValueError, match="this conversation"):
+            other.worker_message_text(worker_id, queued["sequence"])
+        assert draft not in backend.plain_text()
+
+        choose(view, worker_id, view.nodes)
+        text("i")
+        await wait_for(lambda: "Worker 2 inbox" in backend.plain_text())
+        assert draft not in backend.plain_text()
+        assert view.selection.cursor_key == queued["sequence"]
+        key("Enter")
+        await wait_for(lambda: draft in backend.plain_text() and host.surface.tree.focused_widget is view.detail)
+        assert "from operator" in backend.plain_text() and not approval.done()
+
+        second = await asyncio.to_thread(send, view.message_targets[worker_id], "second-note", "Check edge cases too")
+        await wait_for(lambda: len(view.message_inboxes[worker_id]) == 2)
+        assert view.selection.model.at(0)["label"] == f"#{second['sequence']} · g1 · queued"
+        assert draft in backend.plain_text() and "Check edge cases too" not in backend.plain_text()
+        assert view.selection.cursor_key == queued["sequence"]
+        key("Esc")
+        await wait_for(lambda: view.inbox_position is None and draft not in backend.plain_text())
+
         choose(view, worker_id, view.nodes)
         text("c")
         await wait_for(lambda: "Stop requested for worker 2" in backend.plain_text())
         roster = await asyncio.to_thread(read_swarm, journal, str(tmp_path), swarm.id)
         assert [member["state"] for member in roster["members"]] == ["completed", "stop_requested"]
+        text("i")
+        await wait_for(lambda: f"#{second['sequence']} · g1 · parked" in backend.plain_text())
+        key("Enter")
+        await wait_for(lambda: "Check edge cases too" in backend.plain_text())
+        key("Esc")
+        await wait_for(lambda: view.inbox_position is None)
         key("Esc")
         await wait_for(lambda: "Build fixtures" in backend.plain_text() and view.batch is None)
         choose(view, f"job:{job['job_id']}", view.rows)
