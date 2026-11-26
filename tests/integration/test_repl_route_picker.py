@@ -1300,6 +1300,42 @@ async def test_classic_model_pick_opens_the_requested_provider(monkeypatch, caps
     assert prompt.await_count == 3
 
 
+async def test_classic_model_find_uses_local_route_and_confirms_before_switch(monkeypatch):
+    import prompt_toolkit
+
+    from wairu import credentials
+    from wairu.repl import model_catalog
+    from wairu.repl.commands import REPLCommandHandler
+
+    session = picker_session(monkeypatch)
+    session._prompt_session = object()
+    provider = session._llmcore.get_provider("openrouter")
+    provider.default_model = "team/chat:2026"
+    monkeypatch.setattr(credentials, "configured_providers", lambda session, **kwargs: {
+        "missing": {"type": "openai", "default_model": provider.default_model},
+    })
+    register, fetch = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(credentials, "register_provider_credential", register)
+    monkeypatch.setattr(model_catalog, "_fetch", fetch)
+    replies = iter(("1", "default"))
+
+    async def answer(_):
+        assert session.model == "fixture-override"
+        return next(replies)
+
+    prompt = AsyncMock(side_effect=answer)
+    monkeypatch.setattr(prompt_toolkit, "PromptSession", lambda: SimpleNamespace(prompt_async=prompt))
+    await REPLCommandHandler(session).handle("/models find team chat:2026")
+
+    results, selected = (call.args[0] for call in prompt.await_args_list)
+    assert "1. openrouter:team/chat:2026 · environment" in results
+    assert "2. missing:team/chat:2026 · missing · add key" in results
+    assert "Choose reasoning effort" in selected and "openrouter:team/chat:2026" in selected
+    assert session.model == "team/chat:2026"
+    register.assert_not_awaited()
+    fetch.assert_not_awaited()
+
+
 async def test_classic_retains_draft_until_a_supported_effort_is_selected(tmp_path, monkeypatch):
     from wairu.repl import session as session_module
     from wairu.repl.model_catalog import ModelCatalog, provider_config_scope
@@ -1347,6 +1383,9 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     session = picker_session(monkeypatch)
     session._llmcore.config = {"providers": {"openrouter": {"type": "openrouter"}}}
+    monkeypatch.setattr(credentials, "configured_providers", lambda session, **kwargs: {
+        "missing": {"type": "openai", "default_model": "thinkingmachines/inkling-2-mini"},
+    })
     fetch = AsyncMock(return_value={"thinkingmachines/inkling-2-mini": ("none", "high")})
     register = AsyncMock(return_value=(False, "Credential setup cancelled."))
     monkeypatch.setattr(credentials, "register_provider_credential", register)
@@ -1486,6 +1525,36 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         assert host.composer.insert("hi")
         tab()
         await until(lambda: host.composer.value.endswith("--effort high "))
+        fetch.assert_awaited_once()
+
+        host.composer.set_text("/models find inkling MINI")
+        assert host.composer.submit()
+        await until(lambda: host.route_picker is not None and "2 of " in backend.plain_text()
+                    and "missing:thinkingmachines/inkling-2-mini" in backend.plain_text())
+        picker = host.route_picker
+        assert picker.list.model.at(0)["label"] == "openrouter:thinkingmachines/inkling-2-mini · environment"
+        assert picker.list.model.at(1)["subdued"]
+        assert register.await_count == 1
+        picker.route_search.set_value("missing INKLING")
+        assert picker.route_search.submit()
+        await until(lambda: register.await_count == 2 and "Credential setup cancelled" in backend.plain_text())
+        assert session.provider == "openrouter" and session.reasoning_effort == "high"
+        picker.route_search.set_value("openrouter MINI")
+        assert picker.route_search.submit()
+        await until(lambda: "Choose effort" in backend.plain_text())
+        assert picker.list.model.at(picker.list.cursor_key)["label"] == "high"
+        keypress("End")
+        await until(lambda: picker.list.model.at(picker.list.cursor_key)["label"] == "Return to chat")
+        keypress("Up")
+        await until(lambda: picker.list.model.at(picker.list.cursor_key)["label"] == "Back")
+        keypress("Enter")
+        await until(lambda: "Find a model across providers" in backend.plain_text())
+        assert picker.route_search.value == "openrouter MINI"
+        assert picker.route_search.submit()
+        await until(lambda: "Choose effort" in backend.plain_text())
+        keypress("Enter")
+        await until(lambda: host.route_picker is None)
+        assert session.model == "thinkingmachines/inkling-2-mini" and session.reasoning_effort == "high"
         fetch.assert_awaited_once()
 
         from wairu.sessions.swarm_routes import MemberRoute

@@ -47,8 +47,12 @@ class ProviderChoice:
     def needs_key(self) -> bool:
         return self.credential in NEEDS_PROVIDER_KEY
 
+    @property
+    def credential_label(self) -> str:
+        return self.credential + (" · add key" if self.needs_key else "")
+
     def __str__(self) -> str:
-        return f"{self.name} · {self.credential}" + (" · add key" if self.needs_key else "")
+        return f"{self.name} · {self.credential_label}"
 
 
 def current_route(session) -> RouteChoice:
@@ -198,12 +202,29 @@ def model_catalog_rows(session, tokens: list[str]) -> list[str]:
     return rows
 
 
-async def provider_choices(session) -> list[ProviderChoice]:
+async def provider_choices(session, *, configured=None) -> list[ProviderChoice]:
     from wairu.credentials import credential_states
 
     states = await asyncio.to_thread(credential_states, session)
-    choices = [ProviderChoice(name, states.get(name, "configured")) for name in route_candidates(session)]
+    choices = [
+        ProviderChoice(name, states.get(name, "configured"))
+        for name in route_candidates(session, configured=configured)
+    ]
     return sorted(choices, key=lambda row: row.needs_key or row.credential == "external setup")
+
+
+async def local_model_routes(session) -> dict[str, ProviderChoice]:
+    """List exact chat routes and credential states without preparing a provider."""
+    from wairu.credentials import configured_providers
+
+    configured = configured_providers(session)
+    providers = await provider_choices(session, configured=configured)
+    return {
+        f"{row.name}:{model}": row
+        for row in providers
+        for model in route_candidates(session, row.name, configured=configured)
+        if MODEL_ID.fullmatch(model) and model.isprintable()
+    }
 
 
 async def ensure_provider_credential(session, name: str, *, detached=False) -> None:
@@ -594,12 +615,13 @@ def matching_model_ids(models, query: str) -> list[str]:
 
 async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, provider_only: bool = False,
                        worker: bool = False, provider: str | None = None,
-                       effort_model: str | None = None) -> RouteChoice | None:
+                       effort_model: str | None = None, model_query: str | None = None) -> RouteChoice | None:
     """Select a route with a numbered picker on a prompt-toolkit terminal."""
     if not worker and getattr(session, "recorded_pool_name", None):
         raise ValueError("Start a new run to change the route of a guarded model pool.")
-    async def choose(title: str, choices: list[str], *, labels=None, refresh=None, preview=None, notice="") -> str | None:
-        matches = choices
+    async def choose(title: str, choices: list[str], *, labels=None, refresh=None, preview=None, notice="",
+                     query="") -> str | None:
+        matches = matching_model_ids(choices, query)
         while True:
             visible = matches[:_PAGE]
             lines = [title, *(f"  {n}. {labels[row] if labels else row}" for n, row in enumerate(visible, 1))]
@@ -634,6 +656,17 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
 
     draft_client = None
     try:
+        if model_query is not None:
+            rows = await local_model_routes(session)
+            if not rows:
+                raise ValueError("No local models found. Use /model pick INSTANCE or /model INSTANCE:MODEL.")
+            reference = await choose(
+                "Find a model across providers", list(rows), query=model_query,
+                labels={key: f"{key} · {row.credential_label}" for key, row in rows.items()},
+            )
+            if reference is None:
+                return None
+            provider, effort_model = rows[reference].name, reference.split(":", 1)[1]
         if provider is None:
             providers = {row.name: str(row) for row in await provider_choices(session)}
             if not providers:

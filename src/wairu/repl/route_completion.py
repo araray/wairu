@@ -13,7 +13,7 @@ from wairu.repl.route_picker import (
 )
 
 _ROUTE_COMMANDS = {"auth", "effort", "login", "logout", "model", "provider", "secondary-model", "status"}
-_MODEL_ACTIONS = {"auto", "default", "forget", "pick", "save", "saved", "show", "use"}
+_MODEL_ACTIONS = {"auto", "default", "find", "forget", "pick", "save", "saved", "show", "use"}
 
 
 def _model_token(value):

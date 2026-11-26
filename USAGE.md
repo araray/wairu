@@ -4496,8 +4496,13 @@ models. In AVUI, type to filter the list, use the arrow keys to move, and press 
 to choose. The effort screen shows token limits, capabilities and base rates from
 the model card when available. In the classic picker, type `?MODEL` to see the
 same details before choosing. These previews use local metadata. Search matches
-every typed word anywhere in the model ID. A
-typed route uses `INSTANCE:MODEL`, so slashes in model IDs are
+every typed word anywhere in the model ID. Use `/model find [QUERY]` or choose
+**Find models across providers** in the AVUI picker to search all configured
+providers at once. For example, `/model find openrouter inkling` matches the
+provider and model together. The search uses local catalogs and cards, puts
+ready providers first, and opens key setup only if you choose a route that
+needs it. Confirm the model and effort to switch.
+A typed route uses `INSTANCE:MODEL`, so slashes in model IDs are
 preserved. The older `INSTANCE/MODEL` spelling also works for configured
 instances.
 Tab completes configured instances, model IDs and supported effort levels

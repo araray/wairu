@@ -26,6 +26,7 @@ from wairu.repl.route_picker import (
     current_route,
     detached_route_choice,
     effort_choices,
+    local_model_routes,
     matching_model_ids,
     model_preview,
     prepare_provider_selection,
@@ -115,7 +116,7 @@ class _RouteSearch(TextInput):
 
 class RoutePicker:
     def __init__(self, session, close, *, provider_only=False, worker=False, start_add=False, provider=None,
-                 assignment=False, start_saved=False, effort_model=None, pools=(), preview_pool=None):
+                 assignment=False, start_saved=False, effort_model=None, model_query=None, pools=(), preview_pool=None):
         self.session = session
         self.close = close
         self.provider_only = provider_only
@@ -132,6 +133,7 @@ class RoutePicker:
         self.route_search.value_property.add_observer(self._search_changed)
         self.provider_page = None
         self.model_page = None
+        self.local_models_page = None
         self.matches = 0
         self.search = AgentComposer(
             WidgetConfig("route-entry", focusable=True, tab_index=3),
@@ -143,6 +145,8 @@ class RoutePicker:
             self.add_endpoint()
         elif start_saved:
             self.saved_routes()
+        elif model_query is not None:
+            self.find_models(model_query)
         elif effort_model is not None:
             self.select_model(provider, effort_model)
         elif provider is not None:
@@ -176,7 +180,7 @@ class RoutePicker:
         self.list.move_cursor_edge(False)
 
     def _menu(self, title, choices, *, search=None, back=None, subdued=(), details=()):
-        self.provider_page = self.model_page = None
+        self.provider_page = self.model_page = self.local_models_page = None
         self.route_search.set_visibility(Visibility.HIDDEN)
         self.title.set_text(title)
         for i, label in enumerate(self.details):
@@ -229,6 +233,7 @@ class RoutePicker:
             choices.append(("Add OpenAI-compatible endpoint", self.add_endpoint))
             if not self.provider_only:
                 choices.append(("Saved routes", self.saved_routes))
+                choices.append(("Find models across providers", self.find_models))
         if terms:
             kind = "route" if pools else "provider"
             title = f"{self.matches} matching {kind}{'' if self.matches == 1 else 's'} · {title}"
@@ -351,10 +356,13 @@ class RoutePicker:
         self.hint.set_text("Preparing provider…")
         self.pending = asyncio.create_task(self._prepare_provider(provider))
 
-    async def _prepare_provider(self, provider):
+    async def _prepare_provider(self, provider, model=None):
         try:
             self.draft_client = await prepare_provider_selection(self.session, provider, detached=self.assignment)
-            self.models(provider)
+            if model is None:
+                self.models(provider)
+            else:
+                self.select_model(provider, model, back=partial(self.find_models, self.route_search.value))
         except ValueError as exc:
             self.hint.set_text(str(exc))
         finally:
@@ -362,6 +370,42 @@ class RoutePicker:
 
     def models(self, provider, query=""):
         self._show_models(provider, query)
+
+    def find_models(self, query=""):
+        self._menu("Reading local models…", [], back=self.providers)
+        self.pending = asyncio.create_task(self._show_local_models(query))
+
+    async def _show_local_models(self, query):
+        try:
+            await self.close_draft()
+            rows = await local_model_routes(self.session)
+            self._show_filter("Filter provider or model", query)
+            self.local_models_page = rows
+            self._render_local_matches(query)
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
+        finally:
+            self.pending = None
+
+    def _render_local_matches(self, query):
+        rows = self.local_models_page
+        matches = matching_model_ids(rows, query)
+        self.matches = len(matches)
+        choices = []
+        subdued = []
+        for reference in matches:
+            row = rows[reference]
+            if row.needs_key or row.credential == "external setup":
+                subdued.append(len(choices))
+            _, _, model = reference.partition(":")
+            choices.append((f"{reference} · {row.credential_label}", partial(self._open_local_model, row.name, model)))
+        self.title.set_text(f"Find a model across providers · {self.matches} of {len(rows)} local routes")
+        self._options(choices, back=self.providers, subdued=set(subdued))
+        self.hint.set_text("Type a provider or model · ↑↓ Choose · Enter selects · Esc cancels")
+
+    def _open_local_model(self, provider, model):
+        self.hint.set_text("Preparing provider…")
+        self.pending = asyncio.create_task(self._prepare_provider(provider, model))
 
     def _show_models(self, provider, query, notice=""):
         models = route_candidates(self.session, provider, draft_client=self.draft_client)
@@ -372,7 +416,7 @@ class RoutePicker:
         self._render_model_matches(query, notice)
 
     def _show_filter(self, placeholder, query):
-        self.provider_page = self.model_page = None
+        self.provider_page = self.model_page = self.local_models_page = None
         self.route_search.set_placeholder(placeholder)
         self.route_search.set_value(query)
         self.search.set_visibility(Visibility.HIDDEN)
@@ -387,6 +431,8 @@ class RoutePicker:
             self._render_provider_matches(query)
         elif self.model_page is not None:
             self._render_model_matches(query)
+        elif self.local_models_page is not None:
+            self._render_local_matches(query)
 
     def _render_model_matches(self, query, notice=""):
         provider, models, listed, status = self.model_page
@@ -418,6 +464,11 @@ class RoutePicker:
             kind = "routes" if self.pools else "providers"
             self.hint.set_text(f"No matching {kind} · Edit or clear the filter")
             return False
+        if self.local_models_page is not None:
+            if self.matches or not query.strip():
+                return self.list.activate_cursor()
+            self.hint.set_text("No matching local models · Edit or clear the filter")
+            return False
         if self.model_page is None:
             return False
         provider = self.model_page[0]
@@ -446,7 +497,7 @@ class RoutePicker:
         finally:
             self.pending = None
 
-    def select_model(self, provider, model):
+    def select_model(self, provider, model, *, back=None):
         worker = self.worker or self.assignment
         pick_effort = worker_effort_choices if worker else effort_choices
         choices = pick_effort(self.session, provider, model, draft_client=self.draft_client)
@@ -456,7 +507,7 @@ class RoutePicker:
         self._menu(
             f"{provider}:{model} · Choose effort",
             [(effort, partial(self.apply, provider, model, effort)) for effort in choices],
-            back=partial(self.models, provider, self.route_search.value),
+            back=back or partial(self.models, provider, self.route_search.value),
             details=model_preview(self.session, provider, model, draft_client=self.draft_client),
         )
         current = current_route(self.session)

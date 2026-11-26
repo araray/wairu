@@ -926,11 +926,12 @@ class REPLCommandHandler:
     @command(
         "model",
         aliases=("models",),
-        options=("auto", "default", "default show", "default save", "default clear", "forget", "pick", "save",
+        options=("auto", "default", "default show", "default save", "default clear", "find", "forget", "pick", "save",
                  "saved", "show", "use"),
         help=(
             "Choose a provider, model and reasoning effort\n"
             "/model [pick [INSTANCE]]                     Open the picker\n"
+            "/model find [QUERY]                          Search local models across providers\n"
             "/model show                                 Show the active route\n"
             "/model MODEL or /model INSTANCE:MODEL        Set the exact route\n"
             "Add --effort LEVEL to set a supported reasoning level.\n"
@@ -987,9 +988,10 @@ class REPLCommandHandler:
             console.print(f"Current route · {current_route(self.session)}", markup=False)
             return True
         try:
-            if not args or words[:1] == ["pick"]:
+            if not args or words[0] in {"pick", "find"}:
                 argument = args.split(maxsplit=1)[1] if len(words) > 1 else ""
-                provider = model_picker_provider(argument)
+                find = words[:1] == ["find"]
+                provider = None if find else model_picker_provider(argument)
                 prompt = getattr(self.session, "_prompt_session", None)
                 if getattr(self.session, "_ui", None) is not None or not prompt:
                     console.print(f"Current route · {current_route(self.session)}", markup=False)
@@ -997,7 +999,9 @@ class REPLCommandHandler:
                     return True
                 from prompt_toolkit import PromptSession
 
-                route = await choose_route(self.session, PromptSession().prompt_async, provider=provider)
+                route = await choose_route(
+                    self.session, PromptSession().prompt_async, provider=provider, model_query=argument if find else None,
+                )
             else:
                 parts = shlex.split(args)
                 if not parts or parts[0].startswith("-"):

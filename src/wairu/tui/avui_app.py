@@ -839,16 +839,21 @@ class WairuAvui:
         elif token in {"model", "models"} and command.casefold().split()[1:] == ["saved"]:
             asyncio.get_running_loop().call_soon(partial(self._open_route_picker, start_saved=True))
         elif token in {"model", "models"} and (
-            len(parts := command.split(maxsplit=2)) == 1 or parts[1].casefold() == "pick"
+            len(parts := command.split(maxsplit=2)) == 1 or parts[1].casefold() in {"pick", "find"}
         ):
             from wairu.repl.route_picker import model_picker_provider
 
-            try:
-                provider = model_picker_provider(parts[2] if len(parts) == 3 else "")
-            except ValueError as exc:
-                done(False, str(exc))
-                return
-            asyncio.get_running_loop().call_soon(partial(self._open_route_picker, provider=provider))
+            argument = parts[2] if len(parts) == 3 else ""
+            if parts[1:2] and parts[1].casefold() == "find":
+                open_picker = partial(self._open_route_picker, model_query=argument)
+            else:
+                try:
+                    provider = model_picker_provider(argument)
+                except ValueError as exc:
+                    done(False, str(exc))
+                    return
+                open_picker = partial(self._open_route_picker, provider=provider)
+            asyncio.get_running_loop().call_soon(open_picker)
         elif command.casefold().split() in (["/provider"], ["/providers"], ["/provider", "pick"]):
             asyncio.get_running_loop().call_soon(self._open_route_picker, True)
         elif command.casefold().split() in (["/provider", "add"], ["/providers", "add"]):
@@ -1547,7 +1552,7 @@ class WairuAvui:
         cleanup.add_done_callback(self.member_actions.discard)
 
     def _open_route_picker(self, provider_only=False, worker=False, start_add=False, *, provider=None, start_saved=False,
-                           effort_model=None):
+                           effort_model=None, model_query=None):
         from wairu.tui.route_picker import RoutePicker
 
         if not worker and (pool := getattr(self.session, "recorded_pool_name", None)):
@@ -1556,7 +1561,7 @@ class WairuAvui:
         try:
             picker = RoutePicker(
                 self.session, self._close_route_picker, provider_only=provider_only, worker=worker, start_add=start_add,
-                provider=provider, start_saved=start_saved, effort_model=effort_model,
+                provider=provider, start_saved=start_saved, effort_model=effort_model, model_query=model_query,
             )
             self._mount_view(picker.root, picker.search if start_add else picker.list)
         except ValueError as exc:
