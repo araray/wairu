@@ -18,6 +18,7 @@ from wairu.sessions.swarm_continuations import (
     current_member,
     member_ref,
 )
+from wairu.sessions.swarm_index import parse_review_index
 from wairu.sessions.swarm_routes import (
     OPERATOR_REPLAY_SCOPE,
     MemberRoute,
@@ -31,7 +32,7 @@ from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, member_worktrees
 _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids",
     "model", "member_models", "role", "member_roles",
-    "preset", "worker", "member_workers", "member_worktrees",
+    "preset", "worker", "member_workers", "member_worktrees", "code_index",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
@@ -63,8 +64,8 @@ def read_manifest(path: Path, label: str):
         raise ValueError(f"Use a UTF-8 JSON {label} manifest") from exc
 
 
-def read_submission(path: Path, *, preset: str | None = None) -> dict:
-    return validate_submission(read_manifest(path, "swarm"), preset=preset)
+def read_submission(path: Path, *, preset: str | None = None, code_index: str | None = None) -> dict:
+    return validate_submission(read_manifest(path, "swarm"), preset=preset, code_index=code_index)
 
 
 def _manifest_route(value: str) -> str:
@@ -75,7 +76,7 @@ def _manifest_route(value: str) -> str:
     return canonical
 
 
-def validate_submission(args, *, preset: str | None = None) -> dict:
+def validate_submission(args, *, preset: str | None = None, code_index: str | None = None) -> dict:
     from wairu.plugins.swarm import _review_inputs
 
     if not isinstance(args, dict) or args.keys() - _FIELDS:
@@ -86,6 +87,12 @@ def validate_submission(args, *, preset: str | None = None) -> dict:
         if "preset" in args and args["preset"] != preset:
             raise ValueError("The manifest preset differs from --preset")
         args["preset"] = preset
+    if code_index is not None:
+        if "code_index" in args and args["code_index"] != code_index:
+            raise ValueError("The manifest code_index differs from --code-index")
+        args["code_index"] = code_index
+    if "code_index" in args:
+        parse_review_index(args["code_index"])
     if "preset" in args:
         if args.keys() & _EXPLICIT_CHOICES:
             raise ValueError("Choose a swarm preset or explicit model and role fields")
@@ -109,6 +116,8 @@ def validate_submission(args, *, preset: str | None = None) -> dict:
             args.pop("member_worktrees")
         elif "preset" in args:
             raise ValueError("Use explicit model and role fields for a writable swarm")
+        elif "code_index" in args:
+            raise ValueError("Code index grants require an independent read-only swarm")
     for common, per_member in (("model", "member_models"), ("role", "member_roles"), ("worker", "member_workers")):
         if not args.keys() & {common, per_member}:
             continue
@@ -312,7 +321,7 @@ def _reader_roots_still_granted(granted, allowed):
 
 async def operator_swarm(client, journal, workspace, config, runtime, *, routes, budget, roles, worker_preset=None,
                          worktrees=None, tower_survey_only=False, allow_peers=False, reader_grants=None,
-                         operator_writers=False):
+                         operator_writers=False, code_index=None):
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.plugins.builtin.shell import ShellPlugin
     from wairu.plugins.builtin.subagents import SubagentsPlugin
@@ -365,7 +374,7 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
                 tool = replace(tool, handler=getattr(reader, tool.name))
             tools.append(tool)
     allowed = None
-    if worktrees:
+    if worktrees or code_index:
         from wairu.personas import default_persona_name, resolve_persona
 
         persona = default_persona_name(config)
@@ -384,7 +393,7 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
                        worker_compaction_config=settings.get("swarm_compaction", {}))
     await asyncio.to_thread(swarm.set_enabled, True, budget_id=budget, routes=routes, roles=roles,
                             guarded_streams=budget is not None, worker_preset=worker_preset, worktree_grants=worktrees,
-                            allow_peers=allow_peers)
+                            allow_peers=allow_peers, code_index=code_index)
     return swarm
 
 

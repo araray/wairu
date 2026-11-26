@@ -1439,8 +1439,17 @@ In AVUI, `/swarm launch` with no assignments opens a draft. Type or paste
 two or more distinct assignments separated by a blank line. Use Ctrl+J to
 insert newlines, Enter to queue the review and Esc to discard the draft.
 The heading shows the configured model or preset and the workspace budget.
-You can open the draft with `--model`, `--role`, `--preset`, `--budget` or
-`--request-id`. A queue error leaves the assignments available to edit or retry.
+You can open the draft with `--model`, `--role`, `--preset`, `--budget`,
+`--code-index` or `--request-id`. A queue error leaves the assignments
+available to edit or retry.
+
+Use `--code-index COLLECTION[@GENERATION]` with `/swarm launch` or
+`wairu swarm run --manifest FILE` to give read-only workers
+`search_review_index`. A manifest can also set `"code_index"`. Build a
+keyword index with `wairu index build --collection COLLECTION --keyword-only`.
+If you omit the generation, Wairu pins the active one at batch admission.
+Recovery and follow-ups keep that generation. When continuing several saved
+reviewers together, choose reviewers with the same original index grant.
 
 Press **F3** in the assignment editor to choose one provider, model and effort
 for all fresh assignments that use the shared route. Per-worker selections

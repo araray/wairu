@@ -790,11 +790,15 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
 
     try:
         await wait_for(lambda: host.composer.tree is not None)
-        host.composer.set_text("/swarm launch --role reviewers/regression")
+        index = "review@" + "a" * 32
+        options = f" --code-index {index}" if worker_choices else ""
+        host.composer.set_text("/swarm launch --role reviewers/regression" + options)
         assert host.composer.submit()
         await wait_for(lambda: "Workspace budget inherited-budget" in backend.plain_text())
         view = host.swarm_launch_view
         assert "openrouter:thinkingmachines/inkling-2-mini" in backend.plain_text()
+        if worker_choices:
+            assert "Index review@" in backend.plain_text()
         assert not calls
         session._recorded_budget = "later-budget"
         session._swarm.budget_id = "later-swarm-budget"
@@ -828,6 +832,7 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
             draft = "\n \n".join(assignments)
             view.editor.set_text(draft)
             expected = {
+                "code_index": index,
                 "member_models": ["openrouter/thinkingmachines/inkling-2-mini", "review/gateway/worker-model?effort=high"],
                 "member_roles": ["reviewers/regression", "pack/roles/reviewer@" + "1" * 64],
             }

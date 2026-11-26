@@ -22,6 +22,7 @@ from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_follow_up import (
     bind_operator_follow,
     follow_reader_grants,
+    follow_review_index,
     recent_saved_reviewers,
 )
 from wairu.sessions.swarm_retry import parse_retry_options
@@ -82,6 +83,8 @@ def _conversation_route(session) -> str | None:
 def _inline_submission(flags, default_route, tasks, continued, *, member_models=None, member_roles=None,
                        reviewed_preset=None, member_workers=None, member_worktrees=None):
     args = {"description": "Operator review", "prompt_template": "{{item}}", "items": list(tasks)}
+    if flags.code_index is not None:
+        args["code_index"] = flags.code_index
     if continued:
         args["resume_agent_ids"] = continued
     if not tasks:
@@ -156,6 +159,7 @@ _LAUNCH_USAGE = ('Use /swarm launch --task "PROMPT" [--task "PROMPT" ...], '
 LAUNCH_OPTIONS = {
     "--manifest": (1, False, "Read assignments from a local manifest"),
     "--budget": (1, False, "Use a workspace spending budget"),
+    "--code-index": (1, False, "Grant a keyword index as COLLECTION[@GENERATION]"),
     "--preset": (1, False, "Choose a configured swarm preset"),
     "--request-id": (1, False, "Use an explicit request ID"),
     "--role": (1, False, "Assign one Grimoire role to the workers"),
@@ -167,6 +171,8 @@ LAUNCH_OPTIONS = {
 
 
 def _launch_flags(arguments):
+    from wairu.sessions.swarm_index import parse_review_index
+
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     for flag, (arity, repeated, help_text) in LAUNCH_OPTIONS.items():
         options = {"help": help_text}
@@ -188,6 +194,8 @@ def _launch_flags(arguments):
         raise ValueError(_LAUNCH_USAGE)
     if flags.preset is not None and (flags.model or flags.role is not None):
         raise ValueError("Choose a swarm preset or explicit model and role fields")
+    if flags.code_index is not None:
+        parse_review_index(flags.code_index)
     return flags
 
 
@@ -359,7 +367,7 @@ class OperatorSwarmLaunch:
             path = (self.workspace / Path(self.flags.manifest).expanduser()).resolve(strict=True)
             if not path.is_file():
                 raise ValueError("Choose a regular file for the swarm manifest.")
-            args = read_submission(path, preset=self.flags.preset)
+            args = read_submission(path, preset=self.flags.preset, code_index=self.flags.code_index)
         else:
             tasks = assignments if self.guided else self.flags.task or ()
             args = _inline_submission(
@@ -377,6 +385,7 @@ class OperatorSwarmLaunch:
             submission = OperatorSubmission.bind(jobs.workspace, self.request, args, budget)
 
         def preflight():
+            follow_review_index(jobs.session_journal, jobs.workspace, submission, args.get("code_index"))
             if route_scopes:
                 from llmcore.api import LLMCore
 
@@ -405,7 +414,7 @@ class OperatorSwarmLaunch:
 
         receipt = queue_operator_swarm(
             jobs, args, self.request, submission, config_path=self.config_path, budget=budget,
-            path=path, preset=self.flags.preset, preflight=preflight, route_scopes=route_scopes,
+            path=path, preset=self.flags.preset, code_index=self.flags.code_index, preflight=preflight, route_scopes=route_scopes,
         )
         return _format_launch(receipt, budget=budget)
 

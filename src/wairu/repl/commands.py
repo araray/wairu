@@ -1999,7 +1999,8 @@ class REPLCommandHandler:
             "/swarm launch [--model INSTANCE:MODEL ... | --preset NAME]    Open an AVUI assignment draft\n"
             "In AVUI, F2 opens the worker list, F6 browses presets, and F5 reloads the selected preset. "
             "In the worker list, use F3 for roles and F4 for managed worktrees.\n"
-            "All launch forms accept --budget ID and --request-id UUID. The AVUI draft also accepts --role ROLE.\n"
+            "All launch forms accept --budget ID, --code-index COLLECTION[@GENERATION] and --request-id UUID.\n"
+            "The AVUI draft also accepts --role ROLE.\n"
             '/swarm follow WORKER "INSTRUCTION" [--request-id UUID]\n'
             "/swarm retry BATCH --generation G --member N [--retry-unknown]    Retry owned background workers\n"
             "/swarm status [BATCH]\n"

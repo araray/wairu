@@ -90,11 +90,14 @@ class SwarmLaunchView(Stack):
 
     def _selection_text(self):
         if preset := self.launch.reviewed_preset:
-            return f"Worker preset {preset['name']} · default {preset['default']} · {preset['sha256'][:12]}"
-        routes = self.launch.flags.model or [self.launch.default_route or "Choose with F2"]
-        selection = "Models · " + ", ".join(routes)
-        if self.launch.flags.role:
-            selection += f" · Role {self.launch.flags.role}"
+            selection = f"Worker preset {preset['name']} · default {preset['default']} · {preset['sha256'][:12]}"
+        else:
+            routes = self.launch.flags.model or [self.launch.default_route or "Choose with F2"]
+            selection = "Models · " + ", ".join(routes)
+            if self.launch.flags.role:
+                selection += f" · Role {self.launch.flags.role}"
+        if index := self.launch.flags.code_index:
+            selection += f" · Index {index}"
         return plain_output(selection)
 
     def _show_page(self, page, focus):

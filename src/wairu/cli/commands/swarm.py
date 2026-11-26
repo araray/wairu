@@ -27,6 +27,7 @@ from wairu.sessions.swarm_follow_up import (
     bind_operator_follow,
     follow_arguments,
     follow_reader_grants,
+    follow_review_index,
 )
 from wairu.sessions.swarm_inbox import read_message, submit_message
 from wairu.sessions.swarm_peer_groups import (
@@ -102,7 +103,7 @@ def remove_capacity(
 
 async def _coordinate_operator(
     ctx, journal, workspace, routes, budget, action, *, roles=(), preset_selector=None, recovering_preset=False,
-    reader_grants=None, worktrees=None, route_scopes=None,
+    reader_grants=None, worktrees=None, route_scopes=None, code_index=None,
 ):
     from llmcore.exceptions import LLMCoreError
 
@@ -111,7 +112,7 @@ async def _coordinate_operator(
 
     options = ctx.obj or {}
     config = options.get("early_config", {})
-    if preset_selector is not None or recovering_preset or reader_grants is not None or worktrees:
+    if preset_selector is not None or recovering_preset or reader_grants is not None or worktrees or code_index:
         from wairu.config.resolver import resolve_config
 
         config = resolve_config(options.get("config_path"), scope="runtime").values
@@ -140,6 +141,7 @@ async def _coordinate_operator(
                 client, journal, workspace, config, runtime, routes=grants, budget=budget,
                 roles=roles or None, worker_preset=preset,
                 reader_grants=reader_grants, worktrees=worktrees, operator_writers=bool(worktrees),
+                **({"code_index": code_index} if code_index is not None else {}),
             )
             return await action(swarm)
         finally:
@@ -162,6 +164,7 @@ def _submit_operator(
         reused = True
     else:
         selector = args.pop("preset", None)
+        code_index = follow_review_index(journal, workspace, submission, args.pop("code_index", None))
         routes, roles = [], []
         if selector is None:
             config = (ctx.obj or {}).get("early_config", {})
@@ -187,7 +190,7 @@ def _submit_operator(
         result = asyncio.run(_coordinate_operator(
             ctx, journal, workspace, routes, budget, launch, roles=roles, preset_selector=selector,
             reader_grants=follow_reader_grants(journal, workspace, submission),
-            worktrees=submission.worktrees, route_scopes=route_scopes,
+            worktrees=submission.worktrees, route_scopes=route_scopes, code_index=code_index,
         ))
         if not operator_manifest(journal, workspace, submission.batch, submission=submission):
             raise ValueError(result.get("error", "Swarm submission was refused"))
@@ -203,6 +206,8 @@ def run_swarm(
     budget: str | None = typer.Option(None, "--budget", help="Use this workspace budget with native guarded streaming."),
     request_id: str | None = typer.Option(None, "--request-id", help="Reuse this UUID to read the same batch."),
     preset: str | None = typer.Option(None, "--preset", help="Use a configured worker preset, optionally pinned as NAME@SHA256."),
+    code_index: str | None = typer.Option(None, "--code-index", metavar="COLLECTION[@GENERATION]",
+                                         help="Give read-only workers a workspace keyword index."),
     expected_submission: str | None = typer.Option(None, "--expected-submission", hidden=True),
     expected_route_scopes: str | None = typer.Option(None, "--expected-route-scopes", hidden=True),
     local_job: str | None = typer.Option(None, "--local-job", hidden=True),
@@ -224,7 +229,7 @@ def run_swarm(
             )):
                 raise ValueError("Invalid saved provider configuration for the inline swarm launch")
         if local_job is not None or local_owner is not None:
-            if (manifest is not None or preset is not None
+            if (manifest is not None or preset is not None or code_index is not None
                     or not all((local_job, local_owner, request_id, expected_submission))):
                 raise ValueError("Invalid inline swarm launch")
             batch = OperatorSubmission.bind(workspace, request_id, {}, budget).batch
@@ -238,7 +243,7 @@ def run_swarm(
             if submission.sha256 != expected_submission:
                 raise ValueError("The inline swarm assignments differ from the original launch")
         elif manifest is not None:
-            args = read_submission(manifest, preset=preset)
+            args = read_submission(manifest, preset=preset, code_index=code_index)
         else:
             raise ValueError("Supply --manifest PATH.")
         report = _submit_operator(ctx, journal, workspace, args, budget, request_id,
@@ -279,6 +284,7 @@ def resume_swarm(
 ) -> None:
     """Recover a manifest-submitted batch from its saved route, role and reader scope."""
     from wairu.sessions.swarm_retry import retry_candidate, select_retry_members
+    from wairu.sessions.swarm_index import reviewed_index
     from wairu.sessions.swarm_routes import OPERATOR_REPLAY_SCOPE, operator_recovery_routes
     from wairu.sessions.swarm_view import select_worker_attempt
 
@@ -322,6 +328,8 @@ def resume_swarm(
         routes = operator_recovery_routes(opening, selected)
         if opening.get("worker_replay_scope") != OPERATOR_REPLAY_SCOPE:
             routes = [route.grant for route in routes]
+        index = reviewed_index(opening)
+        code_index = f"{index['collection']}@{index['generation']}" if index else None
 
         async def recover(swarm):
             return await swarm.resume(batch, generation=generation, members=ordinals,
@@ -332,6 +340,7 @@ def resume_swarm(
             recovering_preset=recovering_preset,
             reader_grants=opening["operator_submission"].get("readers"),
             worktrees=opening["operator_submission"].get("worktrees"),
+            code_index=code_index,
         ))
         if "batch_id" not in result:
             raise ValueError(result.get("error", "Swarm recovery was refused"))

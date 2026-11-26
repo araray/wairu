@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from wairu.sessions.swarm_continuations import member_ref, source_pin, stable_worker_head
+from wairu.sessions.swarm_index import parse_review_index, reviewed_index
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_routes import MemberRoute, read_member_route
 from wairu.sessions.swarm_submissions import (
@@ -135,22 +136,38 @@ def _original_budget(budgets, selected):
     return original
 
 
+def _follow_openings(journal, workspace, submission):
+    batches = dict.fromkeys(member_ref(pin["source_id"])[0] for pin in submission.source_pins or ())
+    for batch in batches:
+        opening = operator_manifest(journal, workspace, batch)
+        if opening is None:
+            raise ValueError("The saved reviewer source is unavailable")
+        yield opening
+
+
 def follow_reader_grants(journal, workspace, submission):
     """Recover the immutable reader policy from the exact pinned source batches."""
     if submission.readers is not None or not submission.source_pins:
         return submission.readers
-    policies = {}
-    for pin in submission.source_pins:
-        batch, _ = member_ref(pin["source_id"])
-        if batch not in policies:
-            opening = operator_manifest(journal, workspace, batch)
-            if opening is None:
-                raise ValueError("The saved reviewer source is unavailable")
-            policies[batch] = opening["policy"]["readers"]
-    original = next(iter(policies.values()))
-    if any(policy != original for policy in policies.values()):
+    policies = [opening["policy"]["readers"] for opening in _follow_openings(journal, workspace, submission)]
+    if any(policy != policies[0] for policy in policies[1:]):
         raise ValueError("Use saved reviewers with the same original reader scope")
-    return original
+    return policies[0]
+
+
+def follow_review_index(journal, workspace, submission, selected=None):
+    """Keep a continuation's index capability and generation from its pinned source."""
+    grants = [reviewed_index(opening) for opening in _follow_openings(journal, workspace, submission)]
+    if not grants:
+        return selected
+    original = grants[0]
+    if any(grant != original for grant in grants[1:]):
+        raise ValueError("Use saved reviewers with the same original code index grant")
+    if selected is not None:
+        collection, generation = parse_review_index(selected)
+        if original is None or collection != original["collection"] or generation not in (None, original["generation"]):
+            raise ValueError("Saved reviewers use their original code index grant")
+    return f"{original['collection']}@{original['generation']}" if original else None
 
 
 def _settled_reviewer(journal, workspace, agent, *, jobs=None):

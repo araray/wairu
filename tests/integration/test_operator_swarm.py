@@ -72,6 +72,96 @@ class DirectReviews:
         return f"Verified {name}. GOAL_COMPLETE"
 
 
+def test_operator_swarm_keeps_its_keyword_index_for_a_cold_mixed_followup(tmp_path):
+    pytest.importorskip("openai")
+    pytest.importorskip("semantiscan.indexing.passages")
+    from benchmarks import replacement
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "checkpoint.py").write_text("def journal_checkpoint(): return 'original'\n")
+
+    class IndexedReviews:
+        def __init__(self):
+            self.requests, self.failures = [], []
+            self.lock = threading.Lock()
+            self.generation = None
+            self.followed = False
+
+        def answer(self, body):
+            messages = body["messages"]
+            last = messages[-1]
+            tools = {tool["function"]["name"] for tool in body.get("tools") or []}
+            continued = last["role"] == "user" and last["content"].startswith("Continue your previous review")
+            if continued or (last["role"] == "user" and last["content"].startswith("Task: ")):
+                assert "search_review_index" in tools
+                if continued:
+                    assert any(message["role"] == "tool" and self.generation in message["content"] for message in messages)
+                    self.followed = True
+                name = "follow-index" if continued else "index"
+                return name, "search_review_index", {"query": "journal_checkpoint"}
+            feedback = next(message for message in reversed(messages) if message["role"] == "tool")
+            if feedback["tool_call_id"] in ("index", "follow-index"):
+                assert "read_file_lines" in tools
+                report = json.loads(feedback["content"])
+                assert report["generation"] == self.generation
+                [hit] = report["results"]
+                assert hit["file_path"] == "checkpoint.py"
+                return feedback["tool_call_id"] + "-read", "read_file_lines", hit["next_read"]
+            assert json.loads(feedback["content"])["lines"] == ["1|def journal_checkpoint(): return 'original'"]
+            return "Verified the original indexed source. GOAL_COMPLETE"
+
+    script = IndexedReviews()
+    manifest = tmp_path / "reviews.json"
+    entry = Path(sys.executable).with_name("wairu")
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        config_path = tmp_path / "wairu.toml"
+
+        def cli(*args, ok=True):
+            status, expired, output, error = replacement.invoke(
+                entry, ["--config", str(config_path), *args], env, workspace, 35,
+            )
+            assert not expired and (status == 0) == ok, error.decode(errors="replace")
+            return json.loads(output) if ok else error.decode()
+
+        build = ("index", "build", "--keyword-only", "--foreground", "--collection", "review")
+        first = cli(*build)
+        script.generation = first["generation"]
+        manifest.write_text(json.dumps({
+            "description": "Index review", "prompt_template": "Inspect {{item}}",
+            "items": ["the definition", "its return value"], "model": f"deepseek:{replacement.MODEL}",
+        }))
+        initial = cli("swarm", "run", "--manifest", str(manifest), "--code-index", "review", "--request-id", REQUEST_ID)
+        assert initial["code_index_grant"]["generation"] == script.generation
+        assert [row["state"] for row in initial["members"]] == ["completed", "completed"], [
+            row.get("result", {}).get("error") for row in initial["members"]
+        ]
+        (workspace / "later.py").write_text("def journal_checkpoint(): return 'new'\n")
+        latest = cli(*build)
+        assert latest["generation"] != script.generation
+        assert cli("swarm", "run", "--manifest", str(manifest), "--code-index", "review",
+                   "--request-id", REQUEST_ID)["submission_reused"]
+
+        worker = initial["members"][0]["agent_id"]
+        manifest.write_text(json.dumps({
+            "description": "Follow-up", "prompt_template": "Inspect {{item}}", "items": ["one fresh concern"],
+            "resume_agent_ids": {worker: "Check the saved result against the same index."},
+            "model": f"deepseek:{replacement.MODEL}",
+        }))
+        refusal = cli(
+            "swarm", "run", "--manifest", str(manifest), "--code-index", f"review@{latest['generation']}", ok=False,
+        )
+        assert "original code index grant" in refusal, refusal
+        assert len(script.requests) == 6
+        mixed = cli("swarm", "run", "--manifest", str(manifest), "--request-id", FOLLOW_ID)
+        assert mixed["code_index_grant"] == initial["code_index_grant"]
+        assert [row["state"] for row in mixed["members"]] == ["completed", "completed"]
+        assert mixed["members"][0]["agent_id"] == worker
+    assert script.followed and not script.failures
+    assert len(script.requests) == 12
+
+
 @pytest.mark.parametrize(("guarded", "named"), [(False, False), (True, False), (False, True), (True, True)],
                          ids=["buffered", "guarded", "preset-buffered", "preset-guarded"])
 def test_operator_swarm_reuses_submission_and_recovers_only_the_selected_worker(tmp_path, monkeypatch, guarded, named):
