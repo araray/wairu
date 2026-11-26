@@ -68,6 +68,19 @@ def swarm_preset_rows(section, runtime, selector=None):
     return [resolve_swarm_preset(section, runtime, name) for name in names]
 
 
+def browse_swarm_presets(section, runtime):
+    """Inspect each profile separately so an invalid entry does not hide its peers."""
+    options = []
+    for name in sorted(_entries(section)):
+        try:
+            preset = resolve_swarm_preset(section, runtime, name)
+        except ValueError as exc:
+            options.append((name, None, str(exc)))
+        else:
+            options.append((name, preset, ""))
+    return options
+
+
 def worker_profiles(preset):
     """Read a compiled preset, checking its normalized contents and digest."""
     if (not isinstance(preset, dict) or preset.keys() != {"schema", "name", "default", "workers", "sha256"}

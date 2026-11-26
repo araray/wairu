@@ -86,6 +86,12 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
         args["resume_agent_ids"] = continued
     if not tasks:
         return validate_submission(args)
+    if reviewed_preset is not None:
+        if any(value is not None for value in (member_models, member_roles, member_worktrees)):
+            raise ValueError("The selected swarm preset supplies routes and roles for fresh workers.")
+        if member_workers is not None:
+            args["member_workers"] = member_workers
+        return validate_submission(args, preset=f"{reviewed_preset['name']}@{reviewed_preset['sha256']}")
     if member_roles is not None:
         args["member_roles"] = member_roles
     elif flags.role is not None:
@@ -103,10 +109,7 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
         args["member_workers"] = member_workers
     if member_worktrees is not None:
         args["member_worktrees"] = member_worktrees
-    preset = flags.preset
-    if reviewed_preset is not None:
-        preset = f"{reviewed_preset['name']}@{reviewed_preset['sha256']}"
-    return validate_submission(args, preset=preset)
+    return validate_submission(args, preset=flags.preset)
 
 
 def _request_id(value):
@@ -214,6 +217,17 @@ class OperatorSwarmLaunch:
     def review_preset(self):
         if self.guided and self.flags.preset is not None:
             self.reviewed_preset = _configured_preset(self.config_path, self.workspace, self.flags.preset)
+
+    def browse_presets(self):
+        from wairu.sessions.swarm_presets import browse_swarm_presets
+
+        return browse_swarm_presets(*_preset_inputs(self.config_path, self.workspace))
+
+    def choose_preset(self, preset):
+        if not self.guided:
+            raise ValueError("Open a swarm draft to choose worker profiles.")
+        self.flags.preset = preset["name"] if preset else None
+        self.reviewed_preset = preset
 
     def review_sources(self):
         if not self.continued:
@@ -334,18 +348,24 @@ class OperatorSwarmLaunch:
         return _format_launch(receipt, budget=budget)
 
 
-def _configured_preset(path, workspace, selector):
+def _preset_inputs(path, workspace):
     from wairu.config.resolver import resolve_config
     from wairu.exceptions import ConfigurationError
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
-    from wairu.sessions.swarm_presets import resolve_swarm_preset
 
     settings = resolve_config(path, scope="runtime", workspace=workspace).values.get("wairu", {})
     try:
         runtime = build_grimoire_runtime(settings.get("grimoire", {}), validate=False, overlay_writable=False)
     except ConfigurationError as exc:
         raise ValueError(str(exc)) from None
-    return resolve_swarm_preset(settings.get("swarm", {}), runtime, selector)
+    return settings.get("swarm", {}), runtime
+
+
+def _configured_preset(path, workspace, selector):
+    from wairu.sessions.swarm_presets import resolve_swarm_preset
+
+    section, runtime = _preset_inputs(path, workspace)
+    return resolve_swarm_preset(section, runtime, selector)
 
 
 def _operator_route_grants(session, jobs, args, compiled_preset=None, *, submission=None):

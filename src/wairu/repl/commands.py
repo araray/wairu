@@ -1848,7 +1848,8 @@ class REPLCommandHandler:
             "A manifest can assign managed worktree IDs through member_worktrees.\n"
             '/swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE]\n'
             "/swarm launch [--model INSTANCE:MODEL ... | --preset NAME]    Open an AVUI assignment draft\n"
-            "In AVUI, F2 opens the worker list. Use F3 for roles and F4 for managed worktrees. F5 reloads presets.\n"
+            "In AVUI, F2 opens the worker list, F6 browses presets, and F5 reloads the selected preset. "
+            "In the worker list, use F3 for roles and F4 for managed worktrees.\n"
             "All launch forms accept --budget ID and --request-id UUID. The AVUI draft also accepts --role ROLE.\n"
             '/swarm follow WORKER "INSTRUCTION" [--request-id UUID]\n'
             "/swarm retry BATCH --generation G --member N [--retry-unknown]    Retry owned background workers\n"

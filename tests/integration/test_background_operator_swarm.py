@@ -735,11 +735,25 @@ def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_pa
                    "--provider", "deepseek", "--model", replacement.MODEL, "--tui-backend", "avui"]
         with Peer(command, env, tmp_path, 100, tmp_path / "guided-workers.log") as peer:
             peer.terminal(b"Enter sends")
-            options = "--preset audit" if mode == "preset" else f"--model review-backend:{replacement.MODEL}"
+            options = f"--model review-backend:{replacement.MODEL}"
             peer.send(f"/swarm launch {options}\r".encode())
             peer.terminal(b"Launch review swarm")
             peer.send(b"\x1b[200~Check the parser\n\nCheck the serializer\x1b[201~")
             peer.terminal(b"Check the serializer")
+            if mode == "preset":
+                peer.send(b"\x1b[17~")  # F6
+                peer.terminal(b"Choose a worker preset")
+                peer.terminal(b"audit")
+                peer.send(b"\x1b[B\r")
+                peer.terminal(b"Worker preset audit")
+                peer.send(b"\x1b[17~")
+                peer.terminal(b"Choose a worker preset")
+                peer.send(b"\x1b[A\r")
+                peer.terminal(f"Models \u00b7 review-backend:{replacement.MODEL}".encode())
+                peer.send(b"\x1b[17~")
+                peer.terminal(b"Choose a worker preset")
+                peer.send(b"\x1b[B\r")
+                peer.terminal(b"Worker preset audit")
             peer.send(b"\x1bOQ")  # F2
             peer.terminal(b"Review swarm workers")
             peer.send(b"\r")
@@ -751,7 +765,10 @@ def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_pa
                 peer.send(b"\r")
                 peer.terminal(b"model on deepseek")
                 peer.send(b"\r")
-                peer.terminal(f"1 \u00b7 deepseek:{replacement.MODEL}".encode())
+                chosen = f"1 \u00b7 deepseek:{replacement.MODEL}".encode()
+                if peer.terminal(b"Choose effort", chosen) == b"Choose effort":
+                    peer.send(b"\r")
+                    peer.terminal(chosen)
                 peer.send(b"\x1bOR")  # F3
                 peer.terminal(b"Choose role for worker 1")
                 peer.send(b"\x1b[B\x1b[B\r")

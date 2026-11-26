@@ -13,6 +13,18 @@ REGRESSION = "wairu/subagents/roles/regression"
 RECOVERY = "wairu/subagents/roles/recovery"
 
 
+def test_swarm_preset_browser_lists_valid_and_unavailable_options():
+    from wairu.sessions.swarm_presets import browse_swarm_presets, resolve_swarm_preset
+
+    settings = {"presets": {
+        "offline": {"workers": {"reviewer": {}}},
+        "audit": {"workers": {"reviewer": {"route": "openrouter/thinkingmachines/inkling-2-mini"}}},
+    }}
+    valid, invalid = browse_swarm_presets(settings, runtime=None)
+    assert valid == ("audit", resolve_swarm_preset(settings, None, "audit"), "")
+    assert invalid[:2] == ("offline", None) and "configured" in invalid[2]
+
+
 @pytest.mark.parametrize("guarded", [False, True], ids=["default-buffered", "mixed-guarded"])
 def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, monkeypatch, guarded):
     pytest.importorskip("avui")

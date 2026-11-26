@@ -1706,6 +1706,13 @@ require that definition. A batch can name one worker for all fresh items or
 different workers for each item. Omitting the choice uses the preset default.
 Add `--budget BUDGET_ID` to use guarded streaming and admit pool routes.
 
+In an AVUI `/swarm launch` draft, press F6 to browse configured presets and
+their default routes and roles. After choosing a preset, press F2 to assign its
+profiles to fresh workers. Choose **Custom worker settings** in F6 to return
+to your manual routes, roles, and worktree choices. If the chosen preset
+changes before launch, F5 reviews its current definition. Saved reviewers in
+the draft keep their original assignments.
+
 Recorded turns keep the preset, bound routes and role digests. `wairu swarm
 status` and the attached AVUI graph show the selected profile for each fresh
 worker. A continued worker carries its admitted role and route.
