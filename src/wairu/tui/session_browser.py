@@ -108,7 +108,8 @@ class SessionBrowser(Stack):
                 if 0 <= index < len(self.transcript_cursors):
                     self._start(self._read_transcript, self.transcript["session_id"], index)
         elif key == "Right" and self.tree.focused_widget is self.list and (row := self.rows.get(self.list.cursor_key)):
-            self._start(self._read_transcript, row["session_id"], 0, row if row.get("match_turn_id") else None)
+            match = row.get("match_turn_id") or (row.get("migrated") and row.get("excerpt"))
+            self._start(self._read_transcript, row["session_id"], 0, row if match else None)
         else:
             return
         context.mark_handled()
@@ -197,9 +198,9 @@ class SessionBrowser(Stack):
             page = self.transcript_first
         else:
             cursor = self.transcript_cursors[index] if index else None
+            anchor = match.get("match_turn_id") if match else None
             page = await asyncio.to_thread(show_session, self.journal, self.workspace, session_id,
-                                           limit=1 if match else _TRANSCRIPT_SIZE, cursor=cursor,
-                                           at_turn=match["match_turn_id"] if match else None)
+                                           limit=1 if anchor else _TRANSCRIPT_SIZE, cursor=cursor, at_turn=anchor)
         if self.transcript is None:
             self.transcript_first, self.transcript_cursors = page, [None]
             self.transcript_match = match
@@ -212,6 +213,10 @@ class SessionBrowser(Stack):
             self.transcript_cursors.append(cursor)
         self.heading.set_text(f"Transcript · {page['title']} · page {index + 1}")
         blocks = [self._turn_text(turn) for turn in page["turns"]]
+        if history := page.get("legacy_history"):
+            blocks.insert(0, "Migrated history\n" + "\n\n".join(
+                f"{row['role'].capitalize()}\n{row['content']}" for row in history
+            ))
         if index == 0 and (match := self.transcript_match):
             source = "Wairu during tools" if "match_tool_seq" in match else ("You" if match["role"] == "user" else "Wairu")
             blocks.insert(0, f"Match · {source}\n{match['excerpt']}")

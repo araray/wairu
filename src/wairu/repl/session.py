@@ -389,6 +389,7 @@ class REPLSession:
         # Conversation turns for this run; on resume, seeded from the
         # llmcore session so /history shows restored turns.
         self._transcript: list[dict[str, Any]] = []
+        self._legacy_import: dict | None = None
 
         # Data directory
         self._data_dir = Path.home() / ".local" / "share" / "wairu"
@@ -414,9 +415,12 @@ class REPLSession:
         # Load configuration
         await self._load_config()
         if self._requested_session:
+            from wairu.sessions.legacy_session import validate_legacy_session
             from wairu.sessions.session_forks import validate_session_fork
 
-            await validate_session_fork(default_journal(), str(Path.cwd().resolve()), self.session_id, self._llmcore)
+            journal, workspace = default_journal(), str(Path.cwd().resolve())
+            await validate_session_fork(journal, workspace, self.session_id, self._llmcore)
+            self._legacy_import = await validate_legacy_session(self._llmcore, journal, workspace, self.session_id)
 
         # Runtime engine toggle (task): resolve the concrete startup engine now
         # that config is loaded.  ``--engine`` (if valid) already pinned the
@@ -453,6 +457,9 @@ class REPLSession:
             await self._restore_session()
         elif self._requested_session and not self._resume_coding_turn:
             await self._rebuild_transcript_from_llmcore()
+        if self._legacy_import:
+            counts = self._legacy_import["legacy_counters"]
+            self._turn_sequence = max(self._turn_sequence, counts.get("turn_sequence", 0), counts.get("turn_count", 0))
         if self._resume_coding_turn and not self._resume_coding_turn.archived:
             self.llmcore_session_id = self._resume_coding_turn.opened["llmcore_session_id"]
 
@@ -838,12 +845,15 @@ class REPLSession:
             pending_interactive, default_journal(), str(Path.cwd().resolve()), self.session_id,
         )
 
-    def select_conversation(self, selection: "SessionSelection") -> None:
-        """Reopen a workspace conversation through the terminal launcher."""
+    def check_conversation_switch(self) -> None:
         if self._pending_attachments:
             raise ValueError("Clear staged images with /image clear before switching conversations.")
         if not self._record_coding_turns and getattr(self._ui, "has_waiting_followups", False) is True:
             raise ValueError("Unrecorded queued prompts belong to this terminal. Use /queue to send or remove them.")
+
+    def select_conversation(self, selection: "SessionSelection") -> None:
+        """Reopen a workspace conversation through the terminal launcher."""
+        self.check_conversation_switch()
         self.session_selection = selection
 
     async def start_fresh_conversation(self) -> str | None:
@@ -3683,7 +3693,9 @@ class REPLSession:
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     logger.debug("Recorded display transcript unavailable (%s)", type(exc).__name__)
                 else:
-                    self._transcript = [row for turn in turns for row in recorded_turn_rows(turn)]
+                    imported = getattr(self, "_legacy_import", None)
+                    history = imported["history"] if imported and self.llmcore_session_id == self.session_id else ()
+                    self._transcript = [*history, *(row for turn in turns for row in recorded_turn_rows(turn))]
                     if self._transcript:
                         self._turn_count = count_prompts(self._transcript)
             return

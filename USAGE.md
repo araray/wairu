@@ -248,6 +248,21 @@ It keeps the conversation and paired tool history up to the chosen reply.
 It uses the checkout's current files, instructions, and approval policy.
 Repeat the same turn and name to recover or reopen the same copy.
 
+#### Reopen a legacy conversation in recorded Lite
+
+Use `/resume legacy SESSION_ID` with a saved Wairu or llmcore session ID
+from the configured store. From a shell, run `wairu session migrate SESSION_ID`
+and open the returned ID with `wairu --resume ID`. The copy appears in
+`/sessions`, where you can search its imported user and assistant messages.
+Repeat the command to reopen the same copy in this checkout and store.
+
+Wairu keeps the original session and checkpoint files. The copy carries the
+settled transcript and any complete native tool exchanges as historical
+messages. It uses the current checkout's instructions and approval policy.
+The migration receipt lists any checkpoint counters and the number of
+messages omitted after the last settled reply. Historical effects are
+unverified, and checkpoint token counts are independent of recorded spending.
+
 #### Move a conversation between profiles
 
 Run `/session export ./conversation.json` in an idle REPL or AVUI session.

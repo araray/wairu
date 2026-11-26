@@ -1384,15 +1384,20 @@ class REPLCommandHandler:
 
     @command(
         "resume",
+        options=("legacy",),
         help=(
             "List or reopen conversations\n"
             "/resume           Browse recorded workspace conversations or list legacy sessions\n"
             "/resume ID        Reopen a recorded workspace conversation by its session ID\n"
+            "/resume legacy ID Copy a legacy conversation and open it in recorded Lite\n"
             "/resume N         Pick a session by index in a legacy REPL"
         ),
     )
     async def _cmd_resume(self, args: str) -> bool:
         """Reopen a recorded parent or reattach a legacy REPL."""
+        parts = args.split(maxsplit=1)
+        if len(parts) == 2 and parts[0] == "legacy":
+            return await self._resume_legacy(parts[1])
         recorded = getattr(self.session, "_record_coding_turns", False) is True
         if not args and recorded:
             return await self._cmd_sessions("")
@@ -1421,6 +1426,29 @@ class REPLCommandHandler:
         if not args:
             return await self._list_resume_sessions(llmcore)
         return await self._pick_resume_session(llmcore, args.strip())
+
+    async def _resume_legacy(self, source: str) -> bool:
+        from llmcore.exceptions import LLMCoreError
+
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.legacy_session import migrate_legacy_session
+        from wairu.sessions.session_history import select_session
+        if (client := getattr(self.session, "_llmcore", None)) is None:
+            console.print("The configured llmcore session store is unavailable.")
+            return True
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        try:
+            self.session.check_conversation_switch()
+            imported = await migrate_legacy_session(client, journal, workspace, source.strip())
+            selection = await asyncio.to_thread(select_session, journal, workspace, imported["session_id"])
+            self.session.select_conversation(selection)
+        except LLMCoreError:
+            console.print("Could not access the legacy conversation in the configured session store.")
+            return True
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(str(exc), style="yellow"))
+            return True
+        return False
 
     @command("recovery", options=("pick",),
              help="Inspect the pending turn, unfinished work, and spending holds. /recovery pick opens actions in AVUI.")

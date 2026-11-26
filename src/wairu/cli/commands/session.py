@@ -111,6 +111,15 @@ def inspect(archive: Path) -> None:
     typer.echo(json.dumps(describe_archive(_read(archive))))
 
 
+@app.command("migrate")
+def migrate(ctx: typer.Context, legacy_session_id: str) -> None:
+    """Copy a legacy session into this checkout's recorded conversations."""
+    from wairu.sessions.legacy_session import migrate_legacy_session
+
+    result = _run(ctx, migrate_legacy_session, default_journal(), str(Path.cwd().resolve()), legacy_session_id)
+    typer.echo(json.dumps(result, ensure_ascii=False))
+
+
 @app.command("import")
 def import_(ctx: typer.Context, archive: Path) -> None:
     """Import history into a new session and print its ID for wairu run --session."""
