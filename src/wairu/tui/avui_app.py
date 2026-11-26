@@ -1490,12 +1490,17 @@ class WairuAvui:
     def _append_code_search_quote(self, view, quote):
         if self._closing or self.code_search is not view or self.composer.submission_pending:
             return False
+        if not self._append_draft_text(quote):
+            view.status.set_text("The excerpt would exceed the draft limits")
+            return False
+        return True
+
+    def _append_draft_text(self, text):
         cursor = self.composer.cursor
         self.composer.move_document_edge(True)
         prefix = "\n\n" if self.composer.value else ""
-        if not self.composer.paste(prefix + quote):
+        if not self.composer.paste(prefix + text):
             self.composer.set_cursor(cursor)
-            view.status.set_text("The excerpt would exceed the draft limits")
             return False
         return True
 
@@ -1669,6 +1674,12 @@ class WairuAvui:
             raise ValueError("No open Wairu conversation")
         return LocalJobAccess(ProcessJobs(default_journal(), Path.cwd(), session))
 
+    def _open_task_shortcut(self):
+        if self._closing or self._inspection_open() or self.composer.submission_pending or self.composer.editor_active:
+            return
+        if self.inspection is None or self.inspection.done():
+            self.inspection = asyncio.create_task(self._open_tasks())
+
     async def _open_tasks(self, *, reviews=False, before=None, swarms_only=False):
         from wairu.sessions.tasks import ConversationTasks
         from wairu.tui.task_browser import TaskBrowser
@@ -1681,7 +1692,8 @@ class WairuAvui:
                 browser = TaskBrowser(store, rows, self._close_tasks, self._tasks_council, self._review_swarm_comparison,
                                       review_edit=self._tasks_edit_council, review_page=history, review_before=before,
                                       review_result=self._tasks_result_council, review_batch=self._tasks_batch_council,
-                                      launch_swarm=self._launch_from_tasks if swarms_only else None)
+                                      launch_swarm=self._launch_from_tasks if swarms_only else None,
+                                      draft_findings=self._stage_task_findings)
                 self._mount_view(browser, browser.selection)
                 self.task_browser = browser
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -1694,6 +1706,34 @@ class WairuAvui:
         if self.task_browser is browser and self.surface.tree is not None:
             self.task_browser = None
             self._unmount_view(browser)
+
+    def _stage_task_findings(self, browser, view):
+        if self._closing or self.task_browser is not browser or self.surface.tree is None:
+            return
+        if browser.comparison is view:
+            pages = tuple(report.page for report in view.reports)
+            hint = view.hint
+        elif browser.result_page is view and browser.comparison is None and browser.worker_diff is None:
+            pages, hint = (view,), browser.hint
+        else:
+            return
+        if any(page.state != "completed" for page in pages):
+            return
+        draft = self.composer.value
+        if self.composer.submission_pending or self.composer.editor_active or draft.lstrip().startswith("/"):
+            hint.set_text("Return to a chat draft before adding findings.")
+            return
+        quotes = [quote for page in pages if (quote := page.quote()) not in draft]
+        if not quotes:
+            hint.set_text("These pages are already in the draft · Esc back")
+            return
+        if not draft.strip():
+            quotes.insert(0, "Review the saved swarm findings below and report what action the evidence supports.")
+        if not self._append_draft_text("\n\n".join(quotes)):
+            hint.set_text("The findings would exceed the draft limits.")
+            return
+        self._finish_tasks(browser)
+        self.notices.announce("Swarm findings added to draft · Enter sends")
 
     def _tasks_council(self, browser, batch, ordinal, digest, budget):
         if self.task_browser is not browser or not self._can_open_swarm_council(browser.hint):
@@ -1977,6 +2017,13 @@ class WairuAvui:
             context.stop_propagation()
             if not context.event.payload.get("repeat"):
                 asyncio.get_running_loop().call_soon(self._open_skill_picker)
+            return
+        if key == "F7" and self.surface.tree.focused_widget is self.composer:
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            if not context.event.payload.get("repeat"):
+                asyncio.get_running_loop().call_soon(self._open_task_shortcut)
             return
         if key == "Ctrl+V" and self.surface.tree.focused_widget is self.composer and (helpers := clipboard_helpers()):
             context.mark_handled()

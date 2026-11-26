@@ -26,7 +26,8 @@ from wairu.tui.worker_live_view import WorkerLiveDialog
 
 class TaskBrowser(Stack):
     def __init__(self, store, rows, close, open_council, review_comparison, review_edit=None, *,
-                 review_page=None, review_before=None, review_result=None, review_batch=None, launch_swarm=None):
+                 review_page=None, review_before=None, review_result=None, review_batch=None, launch_swarm=None,
+                 draft_findings=None):
         self.store, self.close = store, close
         self.open_council = open_council
         self.review_comparison = review_comparison
@@ -34,6 +35,7 @@ class TaskBrowser(Stack):
         self.review_result = review_result
         self.review_batch = review_batch
         self.launch_swarm = launch_swarm
+        self.draft_findings = draft_findings
         self.batch = self.worker = self.output = self.operation = None
         self.swarm_tree_view = self.tree_root = None
         self.has_review_tree = False
@@ -131,6 +133,9 @@ class TaskBrowser(Stack):
             elif key == "v" and self.review_result is not None and self.result_page.state == "completed":
                 if self.operation is None or self.operation.done():
                     asyncio.get_running_loop().call_soon(self.review_result, self, self.result_page)
+            elif key == "a" and self.draft_findings is not None and self.result_page.state == "completed":
+                if self.operation is None or self.operation.done():
+                    asyncio.get_running_loop().call_soon(self.draft_findings, self, self.result_page)
             else:
                 return
         elif self.retry_review is not None:
@@ -559,7 +564,8 @@ class TaskBrowser(Stack):
         pages = "←/→ pages · [/] saved generations" if len(refs) > 1 else "←/→ pages"
         edits = " · p edits" if ref in self.edit_targets.get(self.worker, ()) else ""
         council = " · v council" if self.review_result is not None and result.state == "completed" else ""
-        self.hint.set_text(f"{pages} · d compare{edits}{council} · Esc roster")
+        draft = " · a draft" if self.draft_findings is not None and result.state == "completed" else ""
+        self.hint.set_text(f"{pages} · d compare{edits}{council}{draft} · Esc roster")
         self._focus(self.detail)
 
     def _step_worker_result(self, key):
@@ -680,6 +686,7 @@ class TaskBrowser(Stack):
         view = SwarmComparison(
             reports, self.store.worker_result, self._close_comparison,
             review=partial(self.review_comparison, browser=self),
+            stage=partial(self.draft_findings, self) if self.draft_findings is not None else None,
         )
         self.tree.mount(self, view)
         self.comparison = view

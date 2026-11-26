@@ -12,10 +12,12 @@ from wairu.host.job_access import plain_output
 
 
 class SwarmComparison(Stack):
-    def __init__(self, reports, load_page, close, *, review=None):
+    def __init__(self, reports, load_page, close, *, review=None, stage=None):
         self.reports = list(reports)
         self.load_page, self.close = load_page, close
-        self.review = review if all(row.page.state == "completed" for row in reports) else None
+        completed = all(row.page.state == "completed" for row in reports)
+        self.review = review if completed else None
+        self.stage = stage if completed else None
         self.task = self.router = None
         self.key_handlers = []
         self.views = [
@@ -63,7 +65,8 @@ class SwarmComparison(Stack):
         view.set_text(plain_output(self.reports[index].text()))
         view.scroll_to_line(0)
         review = " · v council" if self.review else ""
-        self.hint.set_text(f"Tab switches · ←/→ pages · ↑/↓ scroll{review} · Esc back")
+        draft = " · a draft both" if self.stage else ""
+        self.hint.set_text(f"Tab switches · ←/→ pages · ↑/↓ scroll{review}{draft} · Esc back")
 
     def _key(self, context):
         key = context.event.payload.get("text" if context.event.type == "input.text" else "key")
@@ -77,6 +80,9 @@ class SwarmComparison(Stack):
                 self.task = asyncio.create_task(self._load(index, page.ref, target))
         elif key == "v" and self.review is not None:
             asyncio.get_running_loop().call_soon(self.review, self)
+        elif key == "a" and self.stage is not None:
+            if self.task is None or self.task.done():
+                asyncio.get_running_loop().call_soon(self.stage, self)
         else:
             return
         context.mark_handled()

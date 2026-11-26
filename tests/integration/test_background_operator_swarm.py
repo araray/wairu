@@ -49,10 +49,18 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
     entered = [threading.Event(), threading.Event()]
     release = threading.Event()
     assignments = ("Review the parser boundaries", "Review the formatter boundaries")
+    instruction = "Compare these findings and suggest the next check."
+    expected_quotes = []
 
     class DashboardReviews(Script):
         def answer(self, body):
             prompt = body["messages"][-1]["content"]
+            if instruction in prompt:
+                assert prompt.count(instruction) == 1
+                assert len(expected_quotes) == 2
+                for header, content in expected_quotes:
+                    assert prompt.count(header) == 1 and prompt.count(f"> {content}") == 1
+                return "Both saved findings reached the parent."
             for index, assignment in enumerate(assignments):
                 if prompt == f"Task: {assignment}":
                     def finish():
@@ -68,7 +76,8 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
         env, _ = replacement.configure("wairu", tmp_path, base)
         env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
         profile = tmp_path / "wairu.toml"
-        with Peer([str(entry), "--config", str(profile)], env, tmp_path, 45,
+        journal = SessionJournal(tmp_path / "home/.local/share/wairu/journal")
+        with Peer([str(entry), "--config", str(profile)], env, tmp_path, 60,
                   tmp_path / "swarm-dashboard.log") as peer:
             try:
                 peer.terminal(b"Enter sends")
@@ -93,12 +102,42 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
                 peer.terminal(b"Owner can still chat.")
                 release.set()
                 peer.terminal(b"Reviewer 1 completed")
-                peer.send(b"/swarm\r")
+                while True:
+                    [batch] = journal.streams(str(tmp_path), "swarm")
+                    roster = read_swarm(journal, str(tmp_path), batch["id"], include_result_sequences=True)
+                    if all(row["state"] == "completed" for row in roster["members"]):
+                        break
+                    assert peer.process.poll() is None and time.monotonic() < peer.deadline
+                    time.sleep(0.02)
+                for member, row in enumerate(roster["members"], 1):
+                    coordinates = (f"batch {batch['id']} · member {member} · generation 1 "
+                                   f"· receipt {row['result_sequence']} · page 1/1")
+                    expected_quotes.append((coordinates, row["result"]["summary"]))
+                request_count = len(script.requests)
+                peer.send(instruction.encode())
+                peer.send(b"\x1b[18~")
                 peer.terminal(b"Enter opens")
                 peer.send(b"\r")
                 peer.terminal(b"o result")
                 peer.send(b"\x1b[Bo")
                 peer.terminal(b"Dashboard worker 1 checked its assignment.")
+                peer.terminal(b"a draft")
+                peer.send(b"a")
+                peer.terminal(b"> Dashboard worker 1 checked its assignment.")
+                assert len(script.requests) == request_count
+                peer.send(b"\x1b[18~")
+                peer.terminal(b"Enter opens")
+                peer.send(b"\r")
+                peer.terminal(b"o result")
+                peer.send(b"\x1b[Bd")
+                peer.terminal(b"press d on another saved result")
+                peer.send(b"\x1b[Bd")
+                peer.terminal(b"a draft both")
+                peer.send(b"a")
+                peer.terminal(b"> Dashboard worker 2 checked its assignment.")
+                assert len(script.requests) == request_count
+                peer.send(b"\r")
+                peer.terminal(b"Both saved findings reached the parent.")
             finally:
                 release.set()
 
@@ -110,6 +149,7 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
                 if row["body"]["messages"][-1]["content"] == "Check the foreground route."]
     assert worker_models == {"deepseek-v4-pro"} and worker_efforts == {"high"}
     assert parent == replacement.MODEL and not script.failures
+    assert len(script.requests) == 4
 
 
 def _session_only_reviewer(monkeypatch, profile, journal, base, *, instance="deepseek", endpoint="/v1"):

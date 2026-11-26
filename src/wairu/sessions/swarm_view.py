@@ -209,6 +209,13 @@ class WorkerResultPage:
         return {"schema": _RESULT_SCHEMA, **self.ref.coordinates(), "state": self.state,
                 "page": self.number, "page_count": self.count, "text": self.text}
 
+    def quote(self) -> str:
+        """Quote the reviewed page as evidence in an operator's draft."""
+        ref = self.ref
+        header = (f"Saved swarm finding · batch {ref.batch} · member {ref.ordinal} · generation {ref.generation} "
+                  f"· receipt {ref.receipt} · page {self.number}/{self.count}")
+        return "\n".join([header, *(f"> {line}" for line in self.text.split("\n"))])
+
 
 def decode_worker_result_page(data: dict, ref: WorkerResultRef, page: int) -> WorkerResultPage:
     expected = {"schema": _RESULT_SCHEMA, **ref.coordinates(), "page": page}

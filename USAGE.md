@@ -1498,6 +1498,12 @@ receipts as JSON, newest first. Pass `next_before` as `--before` for the
 next page. Use `wairu jobs completions --reviewers --session CONVERSATION_ID`
 with `--after` to follow completions in arrival order.
 
+In AVUI, press `a` on a completed worker result to add the displayed page to
+the chat draft. In a side-by-side comparison, `a` adds both displayed pages.
+Each quote includes its batch, member, generation, receipt and page. Press
+`F7` from the chat composer to browse tasks while keeping the current draft.
+Edit the draft as needed and press Enter to send it.
+
 In recorded Lite chat with `wait_swarm` available, Wairu also includes recent
 reviewer notices in the next model request. The notice identifies the job,
 member and worker generation.
