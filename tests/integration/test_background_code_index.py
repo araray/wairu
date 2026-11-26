@@ -135,6 +135,11 @@ async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypa
     assert retained_row["generation"] == older and not retained_row["active"]
     assert previous["next_before"] is None
     assert code_index_job.run_index_list(None, collection="other")["generations"] == []
+    assert [(row["generation"], row["active"]) for row in index.list_keyword_generations(journal)["generations"]] == [
+        (latest["generation"], True), (older, False),
+    ]
+    restricted = WorkspaceCodeIndex(workspace, workspace, (str(workspace / "other"),))
+    assert restricted.list_keyword_generations(journal)["generations"] == []
 
     handler = REPLCommandHandler(SimpleNamespace(config_path=None))
     assert await handler.handle("/index list --limit 1")
@@ -167,6 +172,7 @@ async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypa
     assert (directory / f"{latest['generation']}.sqlite3").is_file()
     inventory = code_index_job.run_index_list(None)
     assert [row["generation"] for row in inventory["generations"]] == [latest["generation"]]
+    assert [row["generation"] for row in index.list_keyword_generations(journal)["generations"]] == [latest["generation"]]
     missing = await code_index_job.run_index_search(None, "durable receipt", generation=older)
     assert missing["status"] == "generation_unavailable" and missing["generation"] == older
     assert missing["results"] == []

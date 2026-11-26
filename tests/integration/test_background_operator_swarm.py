@@ -769,6 +769,19 @@ def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_pa
                     '[wairu.swarm.presets.audit.workers.regression]\n'
                     f'route="deepseek/{replacement.MODEL}"\nrole="{ROLE}"\n'
                 )
+        if mode == "saved":
+            pytest.importorskip("semantiscan.indexing.passages")
+            source = tmp_path / "indexed"
+            source.mkdir()
+            sample = source / "parser.py"
+            build = [str(entry), "--config", str(profile), "index", "build", "indexed",
+                     "--keyword-only", "--foreground", "--collection", "review"]
+            sample.write_text("def parse(source): return source\n")
+            old = subprocess.run(build, env=env, cwd=tmp_path, capture_output=True, timeout=25, check=True)
+            retained = json.loads(old.stdout)["generation"]
+            sample.write_text(sample.read_text() + "\nVALUE = 1\n")
+            current = subprocess.run(build, env=env, cwd=tmp_path, capture_output=True, timeout=25, check=True)
+            assert json.loads(current.stdout)["generation"] != retained
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         jobs = ProcessJobs(journal, tmp_path, "owner")
         command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner",
@@ -801,6 +814,11 @@ def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_pa
                     peer.send(b"\r")
                     peer.terminal(chosen)
             if mode == "saved":
+                peer.send(b"\x1b[23~")  # F11
+                peer.terminal(b"Choose a keyword index for this swarm")
+                peer.terminal(f"review@{retained[:12]} · retained · indexed".encode())
+                peer.send(b"\x1b[B\x1b[B\r")
+                peer.terminal(f"Index review@{retained}".encode())
                 peer.send(b"\x1bOR")
                 peer.terminal(b"Saved routes")
                 peer.send(b"saved")
@@ -888,13 +906,21 @@ def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_pa
             assert len(first["role"]["sha256"]) == 64 and "role" not in second
             assert all(member["state"] == "completed" for member in roster["members"])
             if mode == "saved":
+                assert roster["code_index_grant"] == {"collection": "review", "generation": retained,
+                                                       "source_root": "indexed"}
                 for fixture, effort in ((primary, "max"), (alternative, "high")):
                     [request] = fixture.requests
                     assert request["body"]["model"] == "deepseek-v4-flash"
                     assert request["body"]["reasoning_effort"] == effort
+                    assert "search_review_index" in {tool["function"]["name"] for tool in request["body"]["tools"]}
                 peer.send(b"/model show\r")
                 peer.terminal(b"Current route")
                 peer.terminal(f"deepseek:{replacement.MODEL}".encode())
+                follow = f'/swarm launch --draft --continue-worker {first["agent_id"]} "Recheck the parser"'
+                peer.send(follow.encode() + b"\r")
+                peer.terminal(f"Index review@{retained} · inherited".encode())
+                peer.send(b"\x1b")
+                peer.terminal(b"Enter sends")
             if mode == "preset":
                 assert first["role"]["id"] == updated_role
                 opening = operator_manifest(journal, jobs.workspace, job["swarm_batch"])

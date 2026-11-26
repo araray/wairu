@@ -30,6 +30,7 @@ from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
     read_submission,
     validate_submission,
+    workspace_reader_roots,
 )
 
 
@@ -217,6 +218,7 @@ class OperatorSwarmLaunch:
         if len(self.continued) != len(self.flags.continue_worker):
             raise ValueError("Choose each saved reviewer once")
         self.reviewed_sources = None
+        self.inherited_code_index = None
 
     @classmethod
     def for_session(cls, session, arguments):
@@ -258,8 +260,26 @@ class OperatorSwarmLaunch:
             return
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         args = _inline_submission(self.flags, self.default_route, (), self.continued)
-        self.budget, submission = self._bind_follow_up(jobs, args)
+        self.budget, submission, self.inherited_code_index = self._bind_follow_up(jobs, args)
         self.reviewed_sources = submission.source_pins
+
+    def available_indexes(self, *, before=None):
+        from wairu.config.resolver import resolve_config
+        from wairu.plugins.code_index import WorkspaceCodeIndex
+        from wairu.workspace_instructions import instruction_scope
+
+        config = resolve_config(self.config_path, scope="runtime", workspace=self.workspace).values
+        files = config.get("wairu", {}).get("plugins", {}).get("files", {})
+        roots = workspace_reader_roots(files, self.workspace)
+        if not roots or not files.get("enabled", True):
+            raise ValueError("Keyword indexes require a numbered file reader in this workspace.")
+        root, _ = instruction_scope(self.workspace)
+        return WorkspaceCodeIndex(root, self.workspace, roots).list_keyword_generations(default_journal(), before=before)
+
+    def choose_index(self, reference):
+        if self.continued:
+            raise ValueError("Saved reviewers keep their original code index.")
+        self.flags.code_index = reference
 
     def available_budgets(self):
         from wairu.sessions.spending import BudgetLedger
@@ -338,14 +358,16 @@ class OperatorSwarmLaunch:
         pins[worker] = reviewer.pin
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         args = _inline_submission(self.flags, self.default_route, (), continued)
-        budget, submission = self._bind_follow_up(jobs, args, expected_pins=list(pins.values()))
+        budget, submission, index = self._bind_follow_up(jobs, args, expected_pins=list(pins.values()))
         self.continued, self.reviewed_sources, self.budget = continued, submission.source_pins, budget
+        self.inherited_code_index = index
 
     def remove_reviewer(self, worker):
         self.continued.pop(worker)
         self.reviewed_sources = [pin for pin in self.reviewed_sources if pin["agent_id"] != worker] or None
         if not self.continued:
             self.budget = self._fresh_budget
+            self.inherited_code_index = None
 
     def _bind_follow_up(self, jobs, args, *, expected_pins=None):
         budget, submission = bind_operator_follow(
@@ -353,7 +375,8 @@ class OperatorSwarmLaunch:
             expected_pins=self.reviewed_sources if expected_pins is None else expected_pins,
         )
         follow_reader_grants(jobs.session_journal, jobs.workspace, submission)
-        return budget, submission
+        index = follow_review_index(jobs.session_journal, jobs.workspace, submission, args.get("code_index"))
+        return budget, submission, index
 
     def queue(self, assignments=None, *, member_models=None, member_roles=None, member_workers=None,
               reviewed_worktrees=None, route_scopes=None) -> str:
@@ -379,13 +402,12 @@ class OperatorSwarmLaunch:
             )
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         if args.get("resume_agent_ids"):
-            budget, submission = self._bind_follow_up(jobs, args)
+            budget, submission, _ = self._bind_follow_up(jobs, args)
         else:
             budget = self.budget
             submission = OperatorSubmission.bind(jobs.workspace, self.request, args, budget)
 
         def preflight():
-            follow_review_index(jobs.session_journal, jobs.workspace, submission, args.get("code_index"))
             if route_scopes:
                 from llmcore.api import LLMCore
 

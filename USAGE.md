@@ -1450,6 +1450,9 @@ keyword index with `wairu index build --collection COLLECTION --keyword-only`.
 If you omit the generation, Wairu pins the active one at batch admission.
 Recovery and follow-ups keep that generation. When continuing several saved
 reviewers together, choose reviewers with the same original index grant.
+In the AVUI draft, press **F11** to browse active and retained keyword
+generations across collections. Choosing a row pins that exact generation.
+The draft shows the inherited generation when you continue saved reviewers.
 
 Press **F3** in the assignment editor to choose one provider, model and effort
 for all fresh assignments that use the shared route. Per-worker selections

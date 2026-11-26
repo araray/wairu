@@ -69,6 +69,11 @@ _PUBLICATIONS = (
     "WHERE streams.id = ? AND streams.workspace = ? AND streams.category = ? "
     "AND events.kind = 'code-index.published'"
 )
+_GRANTED_SOURCES = """
+    AND EXISTS (SELECT 1 FROM json_each(?) AS granted
+      WHERE granted.value='.' OR json_extract(events.body,'$.source_root')=granted.value
+      OR substr(json_extract(events.body,'$.source_root'),1,length(granted.value)+1) = granted.value || '/')
+"""
 
 
 def _exclude_pruned(db: sqlite3.Connection) -> str:
@@ -328,10 +333,7 @@ class WorkspaceCodeIndex:
         if before is not None and (type(before) is not int or not 1 <= before < 2**63):
             raise ValueError("Use a positive index sequence for --before")
         scope = (self.collection_stream(collection), str(self.root), _CATEGORY)
-        grants = (
-            ["."] if not self.allowed_dirs or any(self.root.is_relative_to(path) for path in self.allowed_dirs)
-            else [path.relative_to(self.root).as_posix() for path in self.allowed_dirs if path.is_relative_to(self.root)]
-        )
+        grants = self._source_grants()
         report = {"status": "success", "collection": collection, "active_generation": None,
                   "generations": [], "next_before": None}
         journal = default_journal()
@@ -348,12 +350,7 @@ class WorkspaceCodeIndex:
                     report["active_generation"] = current.generation
                 rows = db.execute(
                     "SELECT events.seq, events.at, events.body " + _PUBLICATIONS + _exclude_pruned(db)
-                    + """ AND (? IS NULL OR events.seq < ?)
-                          AND EXISTS (SELECT 1 FROM json_each(?) AS granted
-                            WHERE granted.value='.' OR json_extract(events.body,'$.source_root')=granted.value
-                            OR substr(json_extract(events.body,'$.source_root'),1,length(granted.value)+1)
-                               = granted.value || '/')
-                          ORDER BY events.seq DESC LIMIT ?""",
+                    + " AND (? IS NULL OR events.seq < ?)" + _GRANTED_SOURCES + " ORDER BY events.seq DESC LIMIT ?",
                     (*scope, before, before, json.dumps(grants), limit + 1),
                 ).fetchall()
                 for row in rows[:limit]:
@@ -368,6 +365,39 @@ class WorkspaceCodeIndex:
         except (FileNotFoundError, UninitializedJournal):
             pass
         return report
+
+    def _source_grants(self) -> list[str]:
+        if not self.allowed_dirs or any(self.root.is_relative_to(path) for path in self.allowed_dirs):
+            return ["."]
+        return [path.relative_to(self.root).as_posix() for path in self.allowed_dirs if path.is_relative_to(self.root)]
+
+    def list_keyword_generations(self, journal: SessionJournal, *, before: int | None = None) -> dict:
+        """Page through local keyword generations across this checkout's collections."""
+        limit = 20
+        try:
+            with journal.transaction() as db:
+                db.execute("BEGIN")
+                rows = db.execute(
+                    """SELECT events.rowid AS cursor, streams.parent AS collection, events.body,
+                              events.seq=streams.tail AS active FROM events JOIN streams ON events.stream=streams.id
+                       WHERE streams.workspace=? AND streams.category=? AND events.kind='code-index.published'
+                         AND json_type(events.body,'$.keyword_index')='true'
+                         AND (? IS NULL OR events.rowid < ?)"""
+                    + _exclude_pruned(db) + _GRANTED_SOURCES + " ORDER BY events.rowid DESC LIMIT ?",
+                    (str(self.root), _CATEGORY, before, before, json.dumps(self._source_grants()), limit + 1),
+                ).fetchall()
+        except (FileNotFoundError, UninitializedJournal):
+            rows = []
+        generations = []
+        for row in rows[:limit]:
+            generation = CodeGeneration(**json.loads(row["body"]))
+            source = self.root / generation.source_root
+            if source.is_dir() and source.resolve() == source and _keyword_path(journal, generation.generation).is_file():
+                generations.append({
+                    "collection": row["collection"], "generation": generation.generation,
+                    "source_root": generation.source_root, "active": bool(row["active"]),
+                })
+        return {"generations": generations, "next_before": rows[limit - 1]["cursor"] if len(rows) > limit else None}
 
     def _obsolete(self, journal: SessionJournal, stream: str, keep: int):
         """Read the active pointer and retention candidates from one journal snapshot."""

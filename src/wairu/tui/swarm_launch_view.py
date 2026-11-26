@@ -11,6 +11,7 @@ from avui.layout import Length
 from avui.widget import WidgetConfig
 from avui.widgets import AgentComposer, AgentComposerConfig, Label, Stack
 
+from wairu.exceptions import ConfigurationError
 from wairu.host.job_access import plain_output
 from wairu.repl.startup_route import StartupRoute
 from wairu.tui.trace_browser import TraceEntryList
@@ -31,6 +32,7 @@ class SwarmLaunchView(Stack):
         self.choice_values = []
         self.preset_choices = None
         self.budget_choices = None
+        self.index_choices = None
         self.saved_reviewers = None
         self.saved_rows = []
         self.saved_index = None
@@ -49,13 +51,14 @@ class SwarmLaunchView(Stack):
         self.count = Label("0 assignments")
         self.status = Label(self._editor_hint())
         self.selection = Label(self._selection_text())
+        self.index_label = Label("")
         self.budget_label, self.guidance = Label(""), Label("")
         self._update_sources()
         self.compose = Stack(
-            Label("Launch review swarm"), self.selection, self.budget_label, self.guidance,
+            Label("Launch review swarm"), self.selection, self.budget_label, self.index_label, self.guidance,
             self.count, self.editor, self.status, id="review-composer",
         )
-        self.compose.set_tracks([*([Length.cells(1)] * 5), Length.fill(), Length.cells(1)])
+        self.compose.set_tracks([*([Length.cells(1)] * 6), Length.fill(), Length.cells(1)])
         self.roster_title = Label("")
         self.roster_hint = Label("")
         self.roster = TraceEntryList(self._choose_worker, identifier="review-workers")
@@ -85,6 +88,13 @@ class SwarmLaunchView(Stack):
         budget = self.launch.budget
         self.budget_label.set_text(plain_output(f"Workspace budget {budget}" if budget else "No workspace budget selected"))
         count = len(self.launch.continued)
+        if count:
+            index = self.launch.inherited_code_index
+            label = f"Index {index} · inherited" if index else "Saved reviewers have no index grant"
+        else:
+            index = self.launch.flags.code_index
+            label = f"Index {index} · F11 changes" if index else "F11 chooses a keyword index"
+        self.index_label.set_text(plain_output(label))
         self.guidance.set_text(f"Continuing {count} saved · original budget · Ctrl+J for newlines." if count else
                                "Separate two or more distinct assignments with a blank line · Ctrl+J for newlines.")
 
@@ -96,8 +106,6 @@ class SwarmLaunchView(Stack):
             selection = "Models · " + ", ".join(routes)
             if self.launch.flags.role:
                 selection += f" · Role {self.launch.flags.role}"
-        if index := self.launch.flags.code_index:
-            selection += f" · Index {index}"
         return plain_output(selection)
 
     def _show_page(self, page, focus):
@@ -183,6 +191,8 @@ class SwarmLaunchView(Stack):
             self.launch.choose_budget(self.budget_choices[index])
             self._update_sources()
             self._return_to_editor()
+        elif self.index_choices is not None:
+            self.index_choices[index]()
         elif self.saved_reviewers is not None:
             self._open_follow_editor(index)
         elif self.choice_worker is not None:
@@ -339,6 +349,51 @@ class SwarmLaunchView(Stack):
         finally:
             self.task = None
 
+    def _open_indexes(self, before=None):
+        self.status.set_text("Loading retained keyword indexes…")
+        self.task = asyncio.create_task(self._read_indexes(before))
+
+    async def _read_indexes(self, before):
+        rows, older = [], None
+        hint = "Enter pins the generation · Esc assignments"
+        try:
+            page = await asyncio.to_thread(self.launch.available_indexes, before=before)
+            rows, older = page["generations"], page["next_before"]
+        except (ConfigurationError, OSError, ValueError, sqlite3.Error) as exc:
+            hint = plain_output(str(exc))
+        else:
+            if not rows and before is None and older is None:
+                hint = "Build an index with wairu index build --keyword-only"
+        finally:
+            self.task = None
+        choices = [("No index", partial(self._select_index, None))]
+        selected = 0
+        for row in rows:
+            reference = f"{row['collection']}@{row['generation']}"
+            state = "active" if row["active"] else "retained"
+            label = f"{row['collection']}@{row['generation'][:12]} · {state} · {row['source_root']}"
+            if self.launch.flags.code_index == reference or (
+                row["active"] and self.launch.flags.code_index == row["collection"]
+            ):
+                selected = len(choices)
+            choices.append((label, partial(self._select_index, reference)))
+        if older is not None:
+            choices.append(("Older generations", partial(self._open_indexes, older)))
+        if before is not None:
+            choices.append(("Newest generations", self._open_indexes))
+        self.index_choices = [action for _, action in choices]
+        self._show_options("Choose a keyword index for this swarm", hint, [label for label, _ in choices], selected)
+        self._show_page(self.options, self.roster)
+
+    def _select_index(self, reference):
+        try:
+            self.launch.choose_index(reference)
+        except ValueError as exc:
+            self.roster_hint.set_text(plain_output(str(exc)))
+            return
+        self._update_sources()
+        self._return_to_editor()
+
     def _open_model_picker(self, index=None):
         from wairu.tui.route_picker import RoutePicker
 
@@ -489,7 +544,7 @@ class SwarmLaunchView(Stack):
                 action = partial(self.model_picker.close, None)
             elif self.task is not None:
                 action = None
-            elif self.preset_choices is not None or self.budget_choices is not None:
+            elif self.preset_choices is not None or self.budget_choices is not None or self.index_choices is not None:
                 action = self._return_to_editor
             elif self.saved_index is not None:
                 action = partial(self._show_saved_reviewers, self.saved_index)
@@ -501,7 +556,8 @@ class SwarmLaunchView(Stack):
                 action = self._return_to_editor
             else:
                 action = partial(self.close, self)
-        elif self.model_picker is not None or self.preset_choices is not None or self.budget_choices is not None:
+        elif (self.model_picker is not None or self.preset_choices is not None
+              or self.budget_choices is not None or self.index_choices is not None):
             return
         elif self.saved_reviewers is not None:
             if (key == "Delete" and self.task is None and self.saved_index is None
@@ -521,6 +577,8 @@ class SwarmLaunchView(Stack):
             action = self._open_presets
         elif key == "F7" and not self.worker_tasks and not self.launch.continued and self.task is None:
             action = self._open_budgets
+        elif key == "F11" and not self.worker_tasks and not self.launch.continued and self.task is None:
+            action = self._open_indexes
         elif (self.worker_tasks and self.task is None and self.model_picker is None and self.choice_worker is None
               and isinstance(index := self.roster.cursor_key, int)):
             if key == "F3" and self.launch.reviewed_preset is None:
@@ -574,6 +632,7 @@ class SwarmLaunchView(Stack):
         self.worker_tasks = ()
         self.preset_choices = None
         self.budget_choices = None
+        self.index_choices = None
         self.saved_reviewers = self.saved_index = None
         self._changed(None)
         self.status.set_text(self._editor_hint())
