@@ -286,16 +286,20 @@ class HostService:
                 field, value = next(iter(params.items()))
                 return self._live(_stream_id(value, field), conversation=field == "anchor_turn_id")
             case "turn.submit":
-                require_fields(params, ("anchor_turn_id", "command_id", "at", "text"))
+                from wairu.sessions.response_schema import ResponseSchema
+
+                require_fields(params, ("anchor_turn_id", "command_id", "at", "text"), ("response_schema",))
                 anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
                 command = _stream_id(params["command_id"], "command_id")
                 at = _number(params["at"], "at", 1)
                 text = params["text"]
                 try:
                     validate_prompt(text)
+                    schema = ResponseSchema(params["response_schema"]) if "response_schema" in params else None
                 except ValueError as exc:
                     raise HostError("invalid_params", str(exc)) from exc
-                return queue_submission(self.journal, self.workspace, self._parent(anchor), command, at, text)
+                return queue_submission(self.journal, self.workspace, self._parent(anchor), command, at, text,
+                                        response_schema=schema)
             case "turn.submit.status":
                 require_fields(params, ("anchor_turn_id", "command_id"))
                 anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")

@@ -88,6 +88,7 @@ from wairu.sessions.swarm_parent import coding_swarm_effects
 from wairu.sessions.tool_outcomes import tool_effect_ok
 from wairu.sessions.transcript_tool_text import TOOL_TEXT_KIND
 from wairu.sessions.turn_cancellation import queue_cancel
+from wairu.sessions.response_schema import ResponseSchema, response_failure_text
 from wairu.sessions.turn_submissions import (
     TurnSubmission,
     next_submission,
@@ -131,7 +132,8 @@ def _invalid(message):
 
 def _prompt_submission(receipt):
     return {"commandId": receipt["command_id"], "turnId": receipt["turn_id"], "at": receipt["at"],
-            "state": receipt["state"]}
+            "state": receipt["state"],
+            **({"responseSchemaSha256": receipt["response_schema_sha256"]} if "response_schema_sha256" in receipt else {})}
 
 
 def _submission_hint(turn_id):
@@ -732,7 +734,8 @@ class WairuAcp:
                                       load_session=True, prompt_capabilities=PromptCapabilities(
                                           image=True, embedded_context=True,
                                       ),
-                                      field_meta={EDITOR_APPLY_CAPABILITY: EDITOR_APPLY_VERSION} if self.versioned_edit else None,
+                                      field_meta={"wairu.dev/responseSchema": 1,
+                                                  **({EDITOR_APPLY_CAPABILITY: EDITOR_APPLY_VERSION} if self.versioned_edit else {})},
                                   ),
                                   agent_info=Implementation(name="wairu", title="Wairu", version=__version__),
                                   field_meta={"wairu.dev/swarmControl": {
@@ -833,6 +836,8 @@ class WairuAcp:
                     meta["wairu.dev/promptSubmission"] = _prompt_submission({
                         "command_id": submission.command_id, "turn_id": submission.turn_id, "at": submission.at,
                         "state": "queued",
+                        **({"response_schema_sha256": submission.response_schema["sha256"]}
+                           if submission.response_schema is not None else {}),
                     })
             await self._command_palette(session_id)
             self.sessions.add(session_id)
@@ -1270,6 +1275,7 @@ class WairuAcp:
             raise _invalid("Manage provider keys in a local Wairu terminal with /auth.")
         try:
             validate_prompt(text)
+            schema = ResponseSchema(kwargs["wairu.dev/responseSchema"]) if "wairu.dev/responseSchema" in kwargs else None
         except ValueError as exc:
             raise _invalid(str(exc)) from exc
         bridge = EditorTurn(self.connection, session_id, self.workspace, self.read_buffer, elicit_form=self.elicit_form,
@@ -1279,6 +1285,9 @@ class WairuAcp:
         try:
             parts = text.split(maxsplit=2)
             command = parts[0]
+            if schema is not None and (command in {"resume", "answer", "cancel", "/resume"}
+                    or (command.startswith("/") and command[1:] in _COMMANDS)):
+                raise _invalid("Response schemas belong to fresh prompts. A resumed turn keeps its saved schema.")
             if attachments:
                 if (command.startswith("/") and command[1:] in _COMMANDS) or text.strip() == "resume":
                     raise _invalid("Send ACP commands separately from prompts with attachments")
@@ -1479,6 +1488,7 @@ class WairuAcp:
             session = REPLSession(config_path=self.config, session_id=session_id, engine="lite", record_turns=True,
                                   resume_turn=receipt, provider=opening.get("provider"), model=opening.get("model"),
                                   persona=opening.get("persona"), router_enabled=False if receipt and receipt.pool else None,
+                                  **({"response_schema": schema} if schema is not None else {}),
                                   **self.trace_options)
             await session.initialize()
             if images:
@@ -1657,6 +1667,10 @@ class WairuAcp:
             raise RequestError.internal_error({**meta, "message": "The turn remains pending. Enter resume to recover it.",
                                                "state": (receipts.blocked or {}).get("state", "pending")})
         response = receipts.closed["response"]
+        if validation := receipts.closed.get("response_validation"):
+            meta["wairu.dev/responseValidation"] = validation
+            if reason := validation.get("reason"):
+                response = response_failure_text(reason)
         streamed = "".join(bridge.stream)
         if response.strip() != streamed.strip():
             if streamed and response.startswith(streamed):

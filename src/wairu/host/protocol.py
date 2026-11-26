@@ -101,6 +101,7 @@ class HostConnection:
                     "max_frame": MAX_FRAME, "capabilities": self.service.capabilities,
                     "workspace": self.service.workspace,
                     "transcript_tool_text": 1,
+                    "response_schema": 1,
                 }
                 self.negotiated = True
             elif self.negotiated:

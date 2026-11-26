@@ -1899,7 +1899,8 @@ class CodingReceipts(JournalWriter):
                 raise JournalConflict("Conversation was archived. Reopen the parent session.")
             if pin != handoff_pin(db, self.workspace, self.parent, current):
                 raise JournalConflict("A handoff changed during admission. Submit the turn again.")
-            bind_submission(db, self.workspace, self.parent, self.id, body.get("display_prompt"), submission)
+            bind_submission(db, self.workspace, self.parent, self.id, body.get("display_prompt"), submission,
+                            response_schema=body.get("response_schema"))
             if local_followup is not None:
                 options = body.get("options", {})
                 if local_followup.image_count and options.get("require_attachments") is not True:

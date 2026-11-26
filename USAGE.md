@@ -7018,6 +7018,19 @@ clears it. The terminal shows the validated JSON or a validation failure after
 the one correction opportunity. A recorded turn resumes with its original
 schema and correction instruction even if the schema file has moved.
 
+Companion clients can include a JSON Schema document in the `response_schema`
+field of `turn.submit` when the host advertises `response_schema: 1`. The
+submission receipt includes `response_schema_sha256`. The admitted turn
+retains the same schema on reconnect. Read `response_validation` on the
+`turn.closed` transcript record. On success its text is canonical JSON,
+available in byte ranges through `session.transcript.text` for large answers.
+
+ACP clients can set `_meta["wairu.dev/responseSchema"]` on a fresh
+`session/prompt`. The capability is advertised in `initialize`. A settled
+prompt returns `_meta["wairu.dev/responseValidation"]` and sends the validated
+JSON or the validation failure as an assistant message. `resume` uses the
+schema already saved with the turn.
+
 ### Attach a companion client to a recorded turn
 
 Launch `wairu host` in the same workspace as a recorded turn. The process

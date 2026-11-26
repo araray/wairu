@@ -44,6 +44,7 @@ NEXT_PROMPT = "Continue from the verified review."
 LOCAL_DRAFT = "Finish the local draft."
 QUEUED_IMAGE = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWioAAAAASUVORK5CYII="
 FRESH_ATTACHED = "Handle this fresh attached prompt."
+STRUCTURED_ACP_PROMPT = "Return the fixture JSON null."
 ACP_RESOURCE_PROMPT = "Review the embedded draft and its references."
 ACP_RESOURCE_FOLLOWUP = "Confirm which draft you reviewed."
 FIRST_STEER = "Include the verification result in your answer."
@@ -127,6 +128,13 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
     async def fixture_reply(*, context, **kwargs):
         current = next(m for m in reversed(context) if m.role == "user")
         prior = [m for m in context[:context.index(current)] if m.role != "system"]
+        if current.content == STRUCTURED_ACP_PROMPT or (
+            current.content.startswith("The previous final answer did not satisfy the JSON Schema.")
+            and any(m.content == STRUCTURED_ACP_PROMPT for m in prior)
+        ):
+            if current.content != STRUCTURED_ACP_PROMPT:
+                assert not kwargs.get("tools")
+            return {"message": {"role": "assistant", "content": "null"}}
         if current.content.startswith(ACP_RESOURCE_PROMPT) or current.content == ACP_RESOURCE_FOLLOWUP:
             expected = json.loads((root / "expected-editor-context.json").read_text())
             [source] = [row.content for row in context if row.role == "user" and row.content.startswith(ACP_RESOURCE_PROMPT)]
@@ -229,6 +237,8 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
             with (root / "owner-prompts").open("a") as log:
                 log.write(current.content + "\n")
             response = "Local draft completed." if current.content == LOCAL_DRAFT else "Fresh attached prompt completed."
+            if current.content == FRESH_ATTACHED and (root / "structured-companion").exists():
+                response = json.dumps({"finding": response})
             return {"message": {"role": "assistant", "content": response}}
         if current.content == NEXT_PROMPT:
             if (root / "archived-prefix").exists():

@@ -160,12 +160,14 @@ def decode_artifact_transfer_page(reply, identifier, offset, size):
 
 def _submission_reply(reply, command_id, *, at=None):
     turn, position = reply.get("turn_id"), reply.get("at")
+    digest = reply.get("response_schema_sha256")
     if (
         reply.get("command_id") != UUID(command_id).hex
         or not isinstance(turn, str) or len(turn) != 32
         or type(position) is not int or position < 1
         or (at is not None and position != at)
         or reply.get("state") not in ("queued", "admitted", "superseded")
+        or ("response_schema_sha256" in reply and (not isinstance(digest, str) or not _SHA256.fullmatch(digest)))
     ):
         raise HostConnectionError("Invalid submitted prompt receipt")
     return reply
@@ -408,12 +410,22 @@ class HostClient:
             raise HostConnectionError("Invalid reviewer completion page boundary")
         return reply
 
-    async def submit_turn(self, anchor_turn_id: str, command_id: str, *, at: int, text: str) -> dict[str, Any]:
+    async def submit_turn(self, anchor_turn_id: str, command_id: str, *, at: int, text: str,
+                          response_schema: bool | dict | None = None) -> dict[str, Any]:
         """Queue text at a settled conversation cursor using a caller-owned command ID."""
+        from wairu.sessions.response_schema import ResponseSchema
+
+        schema = ResponseSchema(response_schema) if response_schema is not None else None
+        if schema is not None and self.hello.get("response_schema") != 1:
+            raise ValueError("This host does not accept response schemas for companion prompts")
         reply = await self.call(
             "turn.submit", anchor_turn_id=anchor_turn_id, command_id=command_id, at=at, text=text,
+            **({"response_schema": schema.document} if schema is not None else {}),
         )
-        return _submission_reply(reply, command_id, at=at)
+        receipt = _submission_reply(reply, command_id, at=at)
+        if receipt.get("response_schema_sha256") != (schema.digest if schema else None):
+            raise HostConnectionError("The submitted response schema differs from the receipt")
+        return receipt
 
     async def turn_submission(self, anchor_turn_id: str, command_id: str) -> dict[str, Any]:
         """Read the durable prompt submission receipt without affecting execution."""

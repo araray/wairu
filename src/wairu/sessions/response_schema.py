@@ -1,4 +1,4 @@
-"""Local JSON Schema validation for headless terminal answers."""
+"""Local JSON Schema validation for settled model answers."""
 
 from __future__ import annotations
 

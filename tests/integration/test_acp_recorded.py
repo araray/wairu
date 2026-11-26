@@ -30,6 +30,7 @@ from tests.integration.test_interactive_coding import (
     QUESTION_PROMPT,
     QUESTION_TEXT,
     QUEUED_IMAGE,
+    STRUCTURED_ACP_PROMPT,
     _eventually,
     _interactive_host,
     _question_profile,
@@ -1866,7 +1867,13 @@ def _queue_companion_prompt(host, origin, text):
                                     "at": page["next_after"], "text": text})
 
 
-async def test_acp_companion_prompt_recovers_admission_and_fences_other_sessions(workspace):
+@pytest.mark.parametrize("structured", [False, True], ids=["text", "schema"])
+async def test_acp_companion_prompt_recovers_admission_and_fences_other_sessions(workspace, structured):
+    from wairu.sessions.response_schema import ResponseSchema
+
+    document = {"const": {"finding": "Fresh attached prompt completed."}}
+    if structured:
+        (workspace / "structured-companion").touch()
     with (workspace / "fixture.toml").open("a") as config:
         config.write("\n[wairu.protocol]\naccept_attached_prompts=true\n")
     first = EditorClient(workspace)
@@ -1886,11 +1893,23 @@ async def test_acp_companion_prompt_recovers_admission_and_fences_other_sessions
         assert host.call("turn.submit.status", {"anchor_turn_id": origin.id, "command_id": old["command_id"]}) == {
             **old, "state": "superseded",
         }
-        queued = _queue_companion_prompt(host, origin, FRESH_ATTACHED)
+        if structured:
+            page = host.call("conversation.transcript", {"anchor_turn_id": origin.id})
+            client_env = {**os.environ, "HOME": str(workspace)}
+            command = [str(Path(sys.executable).with_name("wairu")), "host"]
+            async with connect_host(workspace, command=command, env=client_env) as client:
+                assert client.hello["response_schema"] == 1
+                queued = await client.submit_turn(origin.id, uuid4().hex, at=page["next_after"], text=FRESH_ATTACHED,
+                                                  response_schema=document)
+        else:
+            queued = _queue_companion_prompt(host, origin, FRESH_ATTACHED)
 
     cut_client = EditorClient(workspace)
     turn_id = queued["turn_id"]
     expected = {"commandId": queued["command_id"], "turnId": turn_id, "at": queued["at"]}
+    if structured:
+        expected["responseSchemaSha256"] = queued["response_schema_sha256"]
+        assert expected["responseSchemaSha256"] == ResponseSchema(document).digest
     async with _connection(workspace, cut_client, "submission-admitted") as (connection, process):
         foreign = await _new(connection, workspace)
         loaded = await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
@@ -1915,6 +1934,8 @@ async def test_acp_companion_prompt_recovers_admission_and_fences_other_sessions
             await asyncio.gather(work, return_exceptions=True)
     followup = _read_followup(workspace, origin, turn_id)
     assert followup.opened["submission_id"] == queued["command_id"] and not followup.steps
+    if structured:
+        assert followup.response_schema.document == document
     assert host.call("turn.submit.status", {"anchor_turn_id": origin.id, "command_id": queued["command_id"]}) == {
         **queued, "state": "admitted",
     }
@@ -1930,10 +1951,29 @@ async def test_acp_companion_prompt_recovers_admission_and_fences_other_sessions
         with pytest.raises(acp.RequestError) as settled:
             await _prompt(connection, session_id, f"resume {turn_id}")
         assert settled.value.code == -32602
+        if structured:
+            assert result.field_meta["wairu.dev/responseValidation"]["status"] == "valid"
+            blocks = [schema.TextContentBlock(text=STRUCTURED_ACP_PROMPT)]
+            for request, wanted in (({"type": "null"}, "valid"), (False, "invalid_response")):
+                reply = await asyncio.wait_for(
+                    connection.prompt(session_id, blocks, **{"wairu.dev/responseSchema": request}), timeout=30,
+                )
+                validation = reply.field_meta["wairu.dev/responseValidation"]
+                assert validation["status"] == wanted
+                closed = host.call("session.transcript", {"turn_id": reply.field_meta["wairu.dev/turnId"]})["records"][-1]
+                assert closed["kind"] == "turn.closed" and closed["response_validation"] == validation
+                if wanted == "valid":
+                    assert json.loads(closed["text"]) is None and validation["repair_attempts"] == 0
+                else:
+                    assert "valid structured response" in closed["text"] and validation["repair_attempts"] == 1
     assert _messages(recovered, "user_message_chunk").count(FRESH_ATTACHED) == 1
-    assert "Fresh attached prompt completed." in _messages(recovered, "agent_message_chunk")
     followup.load()
-    assert followup.closed["response"] == "Fresh attached prompt completed."
+    if structured:
+        assert followup.closed["structured_response"] == document["const"]
+        assert _messages(recovered, "agent_message_chunk").count("null") == 1
+    else:
+        assert followup.closed["response"] == "Fresh attached prompt completed."
+    assert followup.closed["response"] in _messages(recovered, "agent_message_chunk")
     assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT, LOCAL_DRAFT, FRESH_ATTACHED]
 
 

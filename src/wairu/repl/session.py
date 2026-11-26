@@ -858,7 +858,7 @@ class REPLSession:
             if response:
                 if self._ui is not None:
                     self._ui.assistant_message(response)
-                elif self.response_schema is not None:
+                elif self.response_schema is not None or getattr(submission, "response_schema", None) is not None:
                     display_assistant_message(response, literal=True)
                 else:
                     display_assistant_message(response)
@@ -1375,7 +1375,9 @@ class REPLSession:
         )
         async with AsyncExitStack() as capture, receipts.coordinate_interactive():
             response_fields = {}
-            if schema := self.response_schema:
+            requested = getattr(submission, "response_schema", None)
+            schema = ResponseSchema.from_record(requested) if requested is not None else self.response_schema
+            if schema is not None:
                 runtime = self._require_grimoire_runtime()
                 system_prompt += "\n\n" + runtime.render("wairu/headless/response_schema", schema=schema.text)
                 response_fields = {"response_schema": schema.record,

@@ -107,3 +107,34 @@ async def test_native_prompt_supersedes_a_queued_draft_and_stale_positions_do_no
         service.call("turn.submit", fresh)
     assert stale.value.error["code"] == "conflict"
     assert service.call("turn.submit", {**fresh, "at": 4})["state"] == "queued"
+
+
+async def test_response_schema_is_part_of_submission_identity_and_native_admission(tmp_path):
+    from wairu.sessions.response_schema import ResponseSchema
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    anchor = _anchor(journal, workspace, "owner")
+    service = HostService(journal, workspace)
+    document = {"type": "null", "description": "private schema annotation"}
+    command = uuid4().hex
+    payload = {"anchor_turn_id": anchor, "command_id": command, "at": 2, "text": "Return a value."}
+    with pytest.raises(HostError) as invalid:
+        service.call("turn.submit", {**payload, "response_schema": {"$ref": "https://invalid.example/schema"}})
+    assert invalid.value.error["code"] == "invalid_params"
+
+    queued = service.call("turn.submit", {**payload, "response_schema": document})
+    assert queued["response_schema_sha256"] == ResponseSchema(document).digest and "response_schema" not in queued
+    with pytest.raises(HostError) as conflict:
+        service.call("turn.submit", payload)
+    assert conflict.value.error["code"] == "conflict"
+    request = next_submission(journal, workspace, "owner")
+    turn = CodingReceipts(journal, workspace, request.turn_id, parent="owner")
+    fields = {"llmcore_session_id": "owner", "display_prompt": request.text, "prompt": request.text}
+    with pytest.raises(JournalConflict, match="queued response schema differs"):
+        await turn.open_interactive(submission=request, **fields)
+    await turn.open_interactive(submission=request, **fields, response_schema=request.response_schema,
+                                response_repair_instruction="Return matching JSON.")
+    assert service.call("turn.submit", {**payload, "response_schema": document}) == {**queued, "state": "admitted"}
+    with journal.transaction() as db:
+        row = db.execute("SELECT record FROM coding_turn_submission_schemas WHERE turn_id=?", (request.turn_id,)).fetchone()
+        assert row["record"] is None
