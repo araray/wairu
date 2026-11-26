@@ -64,8 +64,8 @@ def _model_steps(db, turn):
             yield {"assistant_id": assistant if isinstance(assistant, str) and assistant else None}
 
 
-def read_last_turn_usage(journal, workspace, parent):
-    """Read the newest admitted interactive turn, including a pending one."""
+def read_last_turn_usage(journal, workspace, parent, *, turn_id=None):
+    """Read a specific interactive turn or the newest admission in this conversation."""
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.turn_recovery import describe_recovery_phase, turn_recovery_in
 
@@ -75,8 +75,9 @@ def read_last_turn_usage(journal, workspace, parent):
             row = db.execute(f"""
                 SELECT s.id FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
                 WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+                    AND (? IS NULL OR s.id=?)
                 ORDER BY opening.rowid DESC LIMIT 1
-            """, (workspace, parent)).fetchone()
+            """, (workspace, parent, turn_id, turn_id)).fetchone()
             if row is None:
                 return None
             turn = CodingReceipts(journal, workspace, row["id"], parent=parent)

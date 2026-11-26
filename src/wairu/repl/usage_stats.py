@@ -28,6 +28,7 @@ class TerminalActivity:
     # None means there is no observed active chat. False means the dispatcher
     # has not started accounting for this turn yet.
     current_turn_meter: bool | None = None
+    recorded_turn_id: str | None = None
 
 
 async def usage_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
@@ -42,12 +43,14 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         raise ValueError("Usage: /usage [session|run|last] or /usage account [INSTANCE].")
 
     current_turn_meter = activity.current_turn_meter if activity else None
-    if scope == "last" and current_turn_meter is None and getattr(session, "_record_coding_turns", False) is True:
-        if saved_turn := await _last_turn_usage_rows(session):
-            return saved_turn
+    recorded_turn_id = activity.recorded_turn_id if activity else None
+    rows: Rows = [("Activity", activity.label)] if activity and current_turn_meter is not None else []
+    if scope == "last" and getattr(session, "_record_coding_turns", False) is True:
+        if recorded_turn_id or current_turn_meter is None:
+            if saved_turn := await _last_turn_usage_rows(session, turn_id=recorded_turn_id):
+                return rows + saved_turn
     live = _live_usage_rows(session, scope, current_turn_meter) if scope in {"", "run", "last"} else []
     budget = _text(getattr(session, "_recorded_budget", None)) if scope in {"", "run"} else None
-    rows: Rows = [("Activity", activity.label)] if activity and current_turn_meter is not None else []
     if scope in {"", "session"}:
         client = getattr(session, "_llmcore", None)
         parent = session.get_session_info().get("session_id")
@@ -193,9 +196,10 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             rows.append(("Pending recorded turn", _display(pending)))
             if parent:
                 try:
-                    capacity, recovery, turn_phase, observed_route = await asyncio.to_thread(
+                    capacity, recovery, turn_phase, observed_route, spending_rows = await asyncio.to_thread(
                         _recorded_provider_state, workspace, parent, pending,
                     )
+                    rows.extend(spending_rows)
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     logger.debug("Recorded provider state unavailable (%s)", type(exc).__name__)
         if getattr(session, "accepts_attached_prompts", False) is True:
@@ -342,14 +346,15 @@ def _recorded_provider_state(workspace, parent, turn_id):
     with journal.transaction() as db:
         db.execute("BEGIN")
         if pending_interactive_in(db, workspace, parent) != turn_id:
-            return None, None, None, None
+            return None, None, None, None, []
         turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
         live = turn.claimed()
-        if live:
-            if capacity := RouteScheduler(journal, workspace).live_turn_capacity(db, turn_id):
-                return capacity, None, None, None
+        capacity = RouteScheduler(journal, workspace).live_turn_capacity(db, turn_id) if live else None
         turn.load_in(db)
-        snapshot = turn_recovery_in(db, turn, live=live, include_spending=False)
+        snapshot = turn_recovery_in(db, turn, live=live)
+        spending_rows = _turn_spending_rows(turn.budget_id, snapshot.get("spending"))
+        if capacity:
+            return capacity, None, None, None, spending_rows
         recovery = snapshot["recovery"]
         if live and (recovery or {}).get("source") != "rate_limit":
             recovery = None
@@ -358,7 +363,7 @@ def _recorded_provider_state(workspace, parent, turn_id):
             phase = f"{describe_recovery_phase(snapshot)} · /recovery"
         observed = snapshot.get("provider_outcome")
         route = format_route_outcome(observed["routes"][-1]) if observed else None
-        return None, recovery, phase, route
+        return None, recovery, phase, route, spending_rows
 
 
 def _capacity_rows(capacity: dict) -> Rows:
@@ -417,6 +422,18 @@ def _hold_rows(holds: dict, scope: str) -> Rows:
             rows.append((f"{scope} · {label}", f"{format_usd(hold['ceiling'])} held · {count:,} "
                          f"{'attempt' if count == 1 else 'attempts'}"))
     return rows
+
+
+def _turn_spending_rows(budget: str | None, spending: dict | None) -> Rows:
+    from wairu.sessions.spending import format_usd
+
+    if not budget:
+        return []
+    rows = [("Turn budget", budget)]
+    if spending is None:
+        return [*rows, ("Turn spending", "Recorded spending could not be verified")]
+    balance = f"{format_usd(spending['settled'])} settled · {format_usd(spending['held'])} held"
+    return [*rows, ("Turn spending · USD", balance), *_hold_rows(spending["holds"], "Turn")]
 
 
 async def budget_balance(budget: str) -> str:
@@ -765,21 +782,23 @@ def _provider_tool_rows(observations, client) -> Rows:
     return rows
 
 
-async def _last_turn_usage_rows(session) -> Rows:
+async def _last_turn_usage_rows(session, *, turn_id: str | None = None) -> Rows:
     from wairu.sessions.journal import default_journal
-    from wairu.sessions.spending import format_usd
     from wairu.sessions.turn_usage import read_last_turn_usage
 
+    title = "Current recorded turn" if turn_id else "Last recorded turn"
     parent = _text(session.get_session_info().get("session_id"))
     if parent is None:
         return []
     try:
-        report = await asyncio.to_thread(read_last_turn_usage, default_journal(), str(Path.cwd().resolve()), parent)
+        report = await asyncio.to_thread(
+            read_last_turn_usage, default_journal(), str(Path.cwd().resolve()), parent, turn_id=turn_id,
+        )
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
         logger.debug("Saved turn usage unavailable (%s)", type(exc).__name__)
-        return [("Last recorded turn", "Recorded usage could not be verified")]
+        return [(title, "Recorded usage could not be verified")]
     if report is None:
-        return []
+        return [(title, "Recorded usage could not be verified")] if turn_id else []
     client = getattr(session, "_llmcore", None)
     legacy_ids = {step["assistant_id"] for step in report["steps"] if _text(step.get("assistant_id"))}
     by_id = {}
@@ -795,19 +814,13 @@ async def _last_turn_usage_rows(session) -> Rows:
                                            observed=fields if step["source"] == "provider-reported" else None))
         else:
             calls.append(by_id.pop(step["assistant_id"], None) or _Call.from_record({}, None, source="unavailable"))
-    rows = [("Last recorded turn", f"{report['turn_id']} · #{report['through_seq']} · {report['phase']}")]
+    rows = [(title, f"{report['turn_id']} · #{report['through_seq']} · {report['phase']}")]
     if calls:
         rows.extend(_saved_usage_rows("Saved model steps", calls, client))
     else:
         rows.append(("Saved model steps", "No settled model usage observed yet"))
     rows.extend(_provider_tool_rows(report["tools"], client))
-    if budget := report["budget_id"]:
-        rows.append(("Turn budget", budget))
-        if spending := report["spending"]:
-            rows.append(("Turn spending · USD", f"{format_usd(spending['settled'])} settled · {format_usd(spending['held'])} held"))
-            rows.extend(_hold_rows(spending["holds"], "Turn"))
-        else:
-            rows.append(("Turn spending", "Recorded spending could not be verified"))
+    rows.extend(_turn_spending_rows(report["budget_id"], report["spending"]))
     return rows
 
 

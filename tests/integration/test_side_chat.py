@@ -196,7 +196,8 @@ def test_side_chat_uses_settled_context_and_keeps_the_main_approval(tmp_path, mo
             peer.terminal("This run · Lite calls · 6".encode())
             peer.terminal("This run · side questions".encode())
             peer.send(b"/usage last\r")
-            peer.terminal(b"Current turn", b"attributed")
+            peer.terminal(b"Current recorded turn")
+            peer.terminal("Saved model steps · 1 record · 1 provider-reported".encode())
             assert len(script.requests) == 6
             peer.send(b"/allow 1\r")
             peer.terminal(b"MAIN-EDIT-SETTLED")

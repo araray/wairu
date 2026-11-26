@@ -450,6 +450,12 @@ async def test_usage_last_attributes_legacy_steps_to_the_bound_storage_and_curre
     assert turn.id in rows["Last recorded turn"] and foreign.id not in rows["Last recorded turn"]
     assert rows["Recorded input / output"] == "16 / 4 tokens · 20 total"
     assert rows["Saved model steps"] == "1 record · 1 locally estimated"
+    current = session(client, _record_coding_turns=True)
+    active = dict(await usage_rows(current, "last", activity=TerminalActivity("Resuming", False, turn.id)))
+    assert active["Current recorded turn"] == rows["Last recorded turn"]
+    assert active["Recorded input / output"] == rows["Recorded input / output"]
+    unrelated_turn = dict(await usage_rows(current, "last", activity=TerminalActivity("Resuming", False, foreign.id)))
+    assert unrelated_turn == {"Activity": "Resuming", "Current recorded turn": "Recorded usage could not be verified"}
     client.sessions.pop("original-history")
     unavailable = dict(await usage_rows(session(client, _record_coding_turns=True), "last"))
     assert unavailable["Saved model steps"] == "1 record · 1 incomplete"

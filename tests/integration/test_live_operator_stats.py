@@ -11,7 +11,7 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger, format_usd
 
 
-def test_avui_status_and_usage_are_read_only_during_dispatch_and_approval(tmp_path, monkeypatch):
+def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_restart(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
     entry = Path(sys.executable).with_name("wairu")
@@ -80,7 +80,9 @@ def test_avui_status_and_usage_are_read_only_during_dispatch_and_approval(tmp_pa
                 peer.terminal(b"Current provider attempt")
                 peer.terminal(b"No observed outcomes for deepseek")
                 peer.send(b"/usage last\r")
-                peer.terminal(b"No settled Lite usage observed yet")
+                peer.terminal(b"Current recorded turn")
+                peer.terminal(b"No settled model usage observed yet")
+                peer.terminal(b"Turn \xc2\xb7 Dispatched, awaiting receipt")
                 peer.send(b"/usage run\r")
                 verify_budget_line(peer, waiting=True)
                 peer.terminal(b"Workspace \xc2\xb7 Dispatched, awaiting receipt")
@@ -92,9 +94,23 @@ def test_avui_status_and_usage_are_read_only_during_dispatch_and_approval(tmp_pa
             peer.send(b"/s\r")
             peer.terminal("Activity · Waiting for approval · /allow 1 or /deny 1".encode())
             peer.send(b"/usage last\r")
-            peer.terminal("Current turn · Lite · in 20 / out 5 · 1 calls".encode())
+            peer.terminal("Recorded input / output · 20 / 5 tokens · 25 total".encode())
             peer.send(b"/usage run\r")
             verify_budget_line(peer, waiting=False)
+            assert len(model.requests) == 1 and source.read_text() == fixture.ORIGINAL
+            peer.kill()
+
+        [turn] = ledger.journal.streams(str(workspace), "coding")
+        balance = ledger.status(budget, attempts=True)
+        resume = [str(entry), *launch, "run", "--tui-backend", "avui", "--resume-turn", turn["id"]]
+        with Peer(resume, env, workspace, 65, tmp_path / "resumed-stats.log") as peer:
+            peer.terminal(b"/allow 1")
+            peer.send(b"/usage last\r")
+            peer.terminal(f"Current recorded turn · {turn['id']}".encode())
+            peer.terminal("Saved model steps · 1 record · 1 provider-reported".encode())
+            peer.terminal("Recorded input / output · 20 / 5 tokens · 25 total".encode())
+            peer.terminal(f"Turn spending · USD · {format_usd(balance['settled'])} settled".encode())
+            assert ledger.status(budget, attempts=True) == balance
             assert len(model.requests) == 1 and source.read_text() == fixture.ORIGINAL
             peer.send(b"/allow 1\r")
             peer.terminal(b"FIXTURE-TURN-DONE")
@@ -162,6 +178,9 @@ def test_avui_usage_keeps_an_interrupted_spending_hold_after_switching_budgets(t
             peer.terminal(b"Enter sends")
             peer.send(b"/status\r")
             peer.terminal(current.encode())
+            peer.terminal(f"Turn budget · {prior}".encode())
+            peer.terminal(f"{format_usd(before['held'])} held".encode())
+            peer.terminal(b"Turn \xc2\xb7 Dispatched, awaiting receipt")
             peer.send(b"/usage session\r")
             peer.terminal(b"Saved coding spending")
             peer.terminal(b"Saved coding \xc2\xb7 Dispatched, awaiting receipt")

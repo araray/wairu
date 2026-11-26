@@ -4282,14 +4282,15 @@ recorded request retains its eight latest outcomes. Unrecorded observations
 are available in the original terminal process. The view uses local metadata
 such as model, status code and elapsed time. It makes no provider request.
 
-`/usage last` shows the current turn's settled calls
-so far. When a recorded conversation is idle or reopened, `/usage last`
-shows the newest recorded turn's model steps, provider-tool calls and original
-spending receipts. For an interrupted turn it shows the settled steps so far
-and any outstanding holds. Older turns use identifiable saved replies when
-available and mark gaps in token coverage. `/usage run` also shows available,
-held and settled amounts when the run has a workspace spending budget. During streaming, the report appears in
-a scrollable pane. Press Escape to hide it and keep reading the live response.
+`/usage last` shows the active recorded turn's settled model steps, provider-tool
+calls and spending holds, including receipts from before a restart. While idle
+it shows the newest recorded turn, including an interrupted one. Older turns
+use identifiable saved replies when available and mark gaps in token coverage.
+Unrecorded turns use the terminal process's counters. `/usage run` shows the
+current process's activity and the available, held and settled amounts for the
+workspace budget. `/status` also shows the pending turn's own spending and holds
+under its original budget. During streaming, the report appears in a scrollable
+pane. Press Escape to hide it and keep reading the live response.
 
 #### Ask a side question
 

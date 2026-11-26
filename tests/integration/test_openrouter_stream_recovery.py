@@ -153,7 +153,7 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
             else:
                 peer.terminal(b"/allow 1")
                 peer.send(b"/usage last\r")
-                peer.terminal("Current turn · provider-reported fees · $0.000025 USD · 2/2 reported".encode())
+                peer.terminal("Provider-reported fees · $0.000025 USD · 2/2 reported".encode())
                 peer.send(b"/status\r")
                 peer.terminal("This run · provider-reported fees · $0.000025 USD · 2/2 reported".encode())
                 peer.kill()

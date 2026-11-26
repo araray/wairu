@@ -2074,6 +2074,8 @@ class WairuAvui:
 
     def _terminal_activity(self) -> TerminalActivity:
         chat = self._foreground_chat
+        target = self._recorded_turn
+        recorded_turn_id = target.receipts.id if target and target.owner is self.turn and target.started.done() else None
         if self.pending is not None and not self.pending.done():
             label = f"Waiting for approval · /allow {self.decision_id} or /deny {self.decision_id}"
         elif self.pending_question is not None and not self.pending_question[1].done():
@@ -2084,14 +2086,14 @@ class WairuAvui:
             label = "Receiving a response"
         elif chat is not None and chat.finished:
             return TerminalActivity("Compacting conversation")
-        elif chat is not None:
+        elif chat is not None or recorded_turn_id:
             label = "Working on a turn"
         elif self.turn is not None and not self.turn.done():
             return TerminalActivity("Running a command")
         else:
             return TerminalActivity("Idle")
         observed = chat is None or usage_turn_number(self.session) != chat.previous_usage_turn
-        return TerminalActivity(label, current_turn_meter=observed)
+        return TerminalActivity(label, current_turn_meter=observed, recorded_turn_id=recorded_turn_id)
 
     async def _inspect_statistics(self, token: str, args: str) -> None:
         # The foreground handler may be streaming, using the shared console
