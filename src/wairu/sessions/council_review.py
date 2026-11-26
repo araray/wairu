@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from wairu.sessions.council_blind import BLIND_SWARM_PROTOCOL, passage_protocol, validate_blind_swarm
 from wairu.sessions.council_decision import (
     active_seats,
+    council_quorum,
     method_calls,
     method_failure,
     method_rounds,
@@ -84,6 +85,7 @@ LATEST_KNOWLEDGE_VERSION = 19
 FACILITATOR_ORDER_VERSION = 20
 FINDING_COUNCIL_VERSION = 21
 FINDING_POOL_COUNCIL_VERSION = 22
+QUORUM_COUNCIL_VERSION = 23
 _FINDING_VERSIONS = {FINDING_COUNCIL_VERSION, FINDING_POOL_COUNCIL_VERSION}
 _STREAM_TRANSPORTS = {
     11: "guarded-text-stream-v1", SCHEDULED_STREAM_VERSION: SCHEDULED_STREAM_TRANSPORT,
@@ -95,7 +97,7 @@ _STREAM_TRANSPORTS = {
     FINDING_COUNCIL_VERSION: SCHEDULED_STREAM_TRANSPORT,
     FINDING_POOL_COUNCIL_VERSION: POOLED_STREAM_TRANSPORT,
 }
-OWNER_VERSIONS = frozenset(range(3, FINDING_POOL_COUNCIL_VERSION + 1))
+OWNER_VERSIONS = frozenset(range(3, QUORUM_COUNCIL_VERSION + 1))
 
 
 def pause_council(writer, number, revision, seal, after=0, operation=None):
@@ -161,6 +163,23 @@ class CouncilReview:
             or self.opened.get("version") not in OWNER_VERSIONS
         ):
             raise ValueError("This council was not opened for owner review")
+        if self.opened["version"] == QUORUM_COUNCIL_VERSION:
+            opened = self.opened
+            roster = opened.get("roster_preview") or {}
+            quorum = opened.get("quorum")
+            voting_version = opened.get("voting_version")
+            if (
+                type(voting_version) is not int or not LIVE_VERSION <= voting_version < QUORUM_COUNCIL_VERSION
+                or type(opened.get("pause_between_rounds")) is not bool
+                or quorum != council_quorum(quorum, [seat["name"] for seat in opened["pinned_seats"]])
+                or roster.get("quorum") != quorum or (opened.get("preset") or {}).get("quorum") != quorum
+                or roster.get("sha256") != contract_digest({
+                    key: val for key, val in roster.items() if key not in {"sha256", "ballot_instructions"}
+                })
+            ):
+                raise ValueError("Recorded council quorum differs from its reviewed roster")
+        elif "quorum" in self.opened or (self.opened.get("preset") or {}).get("quorum") is not None:
+            raise ValueError("Recorded council quorum requires its voting protocol")
         if "poll" in self.opened:
             from wairu.sessions.council_polls import validate_poll_opening
 
@@ -192,10 +211,10 @@ class CouncilReview:
         if self.ordered:
             opened, roster = self.opened, self.opened.get("roster_preview")
             base = self.base_version
-            by_facilitator = opened["version"] == FACILITATOR_ORDER_VERSION
+            by_facilitator = self.voting_version == FACILITATOR_ORDER_VERSION
             order = "facilitator" if by_facilitator else "fixed"
             knowledge = opened.get("knowledge") if by_facilitator else (
-                "latest" if opened["version"] == LATEST_KNOWLEDGE_VERSION else None
+                "latest" if self.voting_version == LATEST_KNOWLEDGE_VERSION else None
             )
             preset = opened.get("preset")
             if (
@@ -317,8 +336,14 @@ class CouncilReview:
         return [e for e in self.events if e["kind"] == "round.sealed"]
 
     @property
+    def voting_version(self) -> int:
+        if self.opened["version"] == QUORUM_COUNCIL_VERSION:
+            return self.opened["voting_version"]
+        return self.opened["version"]
+
+    @property
     def ordered(self) -> bool:
-        return self.opened["version"] in (ORDERED_VERSION, LATEST_KNOWLEDGE_VERSION, FACILITATOR_ORDER_VERSION)
+        return self.voting_version in (ORDERED_VERSION, LATEST_KNOWLEDGE_VERSION, FACILITATOR_ORDER_VERSION)
 
     @property
     def knowledge(self) -> str:
@@ -326,11 +351,11 @@ class CouncilReview:
 
     @property
     def base_version(self) -> int | None:
-        return self.opened.get("base_version") if self.ordered else self.opened["version"]
+        return self.opened.get("base_version") if self.ordered else self.voting_version
 
     @property
     def live(self) -> bool:
-        return self.opened["version"] >= LIVE_VERSION
+        return self.voting_version >= LIVE_VERSION
 
     @property
     def stream_transport(self) -> str | None:
@@ -355,7 +380,8 @@ class CouncilReview:
     @property
     def automatic(self) -> bool:
         return self.workflow_owned or self.profiled_worktree or self.finding_owned or (
-            (self.pooled or self.ordered or "evidence_requests" in self.opened or "blind_swarm" in self.opened)
+            (self.pooled or self.ordered or "evidence_requests" in self.opened or "blind_swarm" in self.opened
+             or "quorum" in self.opened)
             and not self.opened["pause_between_rounds"]
         )
 
@@ -567,6 +593,7 @@ class CouncilReview:
             "council_id": self.council_id,
             **({"poll": self.opened["poll"]} if "poll" in self.opened else {}),
             **({"decision_method": self.decision_method} if self.decision_method else {}),
+            **({"quorum": self.opened["quorum"]} if "quorum" in self.opened else {}),
             "status": "paused" if pause else "incomplete",
             "through_seq": last["seq"],
             "owner_decision": next(

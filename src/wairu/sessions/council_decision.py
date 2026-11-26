@@ -2,6 +2,28 @@
 
 from __future__ import annotations
 
+
+def council_quorum(policy: dict, seats: list[str]) -> dict:
+    """Validate a preset's quorum and freeze required seats in roster order."""
+    if not isinstance(policy, dict) or not policy or policy.keys() - {"minimum_votes", "required_seats"}:
+        raise ValueError("Council quorum accepts minimum_votes and required_seats")
+    majority = len(seats) // 2 + 1
+    minimum = policy.get("minimum_votes", majority)
+    if type(minimum) is not int or not majority <= minimum <= len(seats):
+        raise ValueError(f"Council quorum minimum_votes must be an integer from {majority} to {len(seats)}")
+    required = policy.get("required_seats", [])
+    if not isinstance(required, list) or any(not isinstance(seat, str) or seat not in seats for seat in required):
+        raise ValueError("Council quorum required_seats must name voting seats in the roster")
+    if len(set(required)) != len(required):
+        raise ValueError("Council quorum required_seats must be unique")
+    return {"minimum_votes": minimum, "required_seats": [seat for seat in seats if seat in required]}
+
+
+def format_quorum(quorum: dict) -> str:
+    required = ", ".join(quorum["required_seats"])
+    return f"Quorum · {quorum['minimum_votes']} votes" + (f" · required {required}" if required else "")
+
+
 METHODS = {
     "single": ("assessment",),
     "self-critique": ("initial_assessment", "self_critique"),

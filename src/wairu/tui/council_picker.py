@@ -39,6 +39,7 @@ from wairu.repl.model_catalog import discovered_models, refresh_catalogs
 from wairu.repl.route_picker import close_provider_draft, prepare_provider_selection, provider_choices, route_candidates
 from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, parse_seats
 from wairu.sessions.council_blind import bind_swarm_budget, completed_finding, freeze_blind_swarm
+from wairu.sessions.council_decision import format_quorum
 from wairu.sessions.council_presets import preset_names, resolve_preset, save_council_preset
 from wairu.sessions.council_roles import bind_voter, role_catalog, voter_system
 from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
@@ -862,11 +863,14 @@ class CouncilPicker:
                 client, seats, moderator, rounds, budget,
                 selectors=selectors, runtime=self.session._require_grimoire_runtime() if selectors else None,
                 guarded_stream=guarded_stream, order=order, knowledge=knowledge,
+                quorum=self.selected.quorum if self.selected else None,
             )
             args.extend(("--expect-roster", report["sha256"]))
             lines = [self.question, *[f"  {i}. {v}" for i, v in enumerate(self.options, 1)], ""]
             if self.selected:
                 lines.append(f"Preset {self.selected.name} · revision {self.selected.revision}")
+            if quorum := report.get("quorum"):
+                lines.append(format_quorum(quorum))
             if order == "fixed":
                 lines.append("Voting order · one at a time in roster order")
             elif order == "facilitator":

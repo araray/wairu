@@ -166,7 +166,7 @@ async def preview_council(tower, identifier, selector, budget, config, settings)
         roster = await preview_roster(
             client, seats, preset.facilitator, preset.rounds, budget_id, runtime=runtime, selectors=preset.roles,
             guarded_stream=True, workspace=workspace, bind_destinations=True, order=preset.order, knowledge=preset.knowledge,
-            journal=tower.journal,
+            journal=tower.journal, quorum=preset.quorum,
         )
     finally:
         await client.close()

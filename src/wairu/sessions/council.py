@@ -22,6 +22,7 @@ from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.council_blind import BLIND_SWARM_PROTOCOL, blind_material, validate_blind_swarm
 from wairu.sessions.council_decision import (
     active_seats,
+    council_quorum,
     decision_stage,
     method_calls,
     method_rounds,
@@ -42,6 +43,7 @@ from wairu.sessions.council_review import (
     POOLED_STREAM_VERSION,
     PROFILED_POOL_WORKTREE_VERSION,
     PROFILED_WORKTREE_VERSION,
+    QUORUM_COUNCIL_VERSION,
     SCHEDULED_STREAM_TRANSPORT,
     SCHEDULED_STREAM_VERSION,
     WORKFLOW_COUNCIL_VERSION,
@@ -219,7 +221,7 @@ def council_roster(
     rounds: int, budget_id: str | None, output_limit: int | None, *, roles: dict | None = None,
     guarded_stream: bool = False, bind_destinations: bool = False, order: str = "concurrent",
     knowledge: str = "previous-round", evidence_requests: bool = False, decision_method: str | None = None,
-    decision_prompts_sha256: str | None = None,
+    decision_prompts_sha256: str | None = None, quorum: dict | None = None,
 ) -> tuple[list[Seat], Seat | None, dict]:
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
@@ -289,6 +291,7 @@ def council_roster(
         **({"transport": POOLED_STREAM_TRANSPORT if pooled else SCHEDULED_STREAM_TRANSPORT}
            if guarded_stream else {}),
         **({"voter_roles": roles} if roles else {}),
+        **({"quorum": council_quorum(quorum, [s.name for s in seats])} if quorum is not None else {}),
         "seats": rows,
         "rounds": rounds,
         "budget_id": budget_id,
@@ -667,6 +670,9 @@ async def deliberate(
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
     poll = previous.opened.get("poll") if previous else poll
+    quorum = (previous.opened if previous else preset or {}).get("quorum")
+    if quorum is not None:
+        quorum = council_quorum(quorum, [seat.name for seat in seats])
     decision_method = previous.opened.get("decision_method") if previous else decision_method
     blind_swarm = previous.opened.get("blind_swarm") if previous else blind_swarm
     if blind_swarm is not None:
@@ -717,11 +723,12 @@ async def deliberate(
     owner_review = (
         evidence_requests or review_between_rounds or pooled or profiled or workflow_owned or finding_owned
         or blind_swarm is not None or (ordered and writer is not None)
+        or (quorum is not None and writer is not None)
     )
     pause_between_rounds = (
         False if profiled or workflow_owned or finding_owned
         else previous.opened["pause_between_rounds"] if previous and (
-            previous.pooled or previous.ordered or evidence_requests or blind_swarm is not None
+            previous.pooled or previous.ordered or evidence_requests or blind_swarm is not None or quorum is not None
         )
         else review_between_rounds
     )
@@ -792,11 +799,11 @@ async def deliberate(
             raise ValueError("This llmcore build must support pinned targets and chat_with_usage.")
         if budget_id:
             require_guarded_chat(llm, stream=guarded_stream, scheduled=scheduled)
-        if expected_roster is not None or ((guarded_stream or ordered or has_effort) and previous is None):
+        if expected_roster is not None or ((guarded_stream or ordered or has_effort or quorum) and previous is None):
             try:
                 seats, facilitator, preview = council_roster(
                     llm, seats, facilitator, rounds, budget_id, output_limit, roles=roles,
-                    order=order, knowledge=knowledge, guarded_stream=guarded_stream,
+                    order=order, knowledge=knowledge, guarded_stream=guarded_stream, quorum=quorum,
                     evidence_requests=evidence_requests, decision_method=decision_method,
                     decision_prompts_sha256=(reviewer_prompts_digest(system, facilitator_system) if decision_method else None),
                     bind_destinations=bind_decision_destinations or workflow_owned or finding_owned or bool(
@@ -811,7 +818,8 @@ async def deliberate(
                 preview["ballot_instructions"] = system
             if expected_roster is not None and preview["sha256"] != expected_roster:
                 raise CouncilRosterChanged(
-                    "Preview the roster again. A route, role, price or transport changed, or the voting order or knowledge differs."
+                    "Preview the roster again. A route, role, price, transport or quorum changed, "
+                    "or the voting order or knowledge differs."
                 )
         elif preset or owner_review or roles or has_effort:
             pinned = [
@@ -1077,7 +1085,8 @@ async def deliberate(
             "open",
             "council.opened",
             {
-                "version": opening_version,
+                "version": QUORUM_COUNCIL_VERSION if quorum and owner_review else opening_version,
+                **({"voting_version": opening_version, "quorum": quorum} if quorum and owner_review else {}),
                 **({"conversation_id": conversation_id} if conversation_id is not None else {}),
                 **({"poll": poll} if poll else {}),
                 **({"decision_method": decision_method} if decision_method else {}),
@@ -1099,7 +1108,7 @@ async def deliberate(
                         "pinned_seats": [s.record() for s in seats],
                         "pinned_facilitator": facilitator.record() if facilitator else None,
                         **({"pause_between_rounds": pause_between_rounds}
-                           if pooled or ordered or evidence_requests or blind_swarm is not None else {}),
+                           if pooled or ordered or evidence_requests or blind_swarm is not None or quorum else {}),
                     }
                     if owner_review
                     else {}
@@ -1404,7 +1413,7 @@ async def deliberate(
             records = [task.result() for task in tasks]
         if pause_seq is not None or (retry_target is not None and any(record is None for record in records)):
             return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()
-        decision = summarize_round(question, options, current_seats, records)
+        decision = summarize_round(question, options, current_seats, records, quorum=quorum)
         if ordered:
             decision["order"] = order
         if voting_order:
@@ -1507,12 +1516,13 @@ def ballot_projection(records: list[dict]) -> list[dict]:
 
 
 def summarize_round(
-    question: str, options: list[str], seats: list[Seat], records: list[dict]
+    question: str, options: list[str], seats: list[Seat], records: list[dict], *, quorum: dict | None = None,
 ) -> dict:
     votes = Counter(r["ballot"]["choice"] for r in records if r["status"] == "voted")
     recommendation = None
     support = {}
     pooled = any(seat.pool_name for seat in seats)
+    minimum = quorum["minimum_votes"] if quorum else len(seats) // 2 + 1
     for option in options:
         agreeing = [
             r for r in records if r["status"] == "voted" and r["ballot"]["choice"] == option
@@ -1524,11 +1534,15 @@ def summarize_round(
             "distinct_model_identities": len(model_ids),
             "route_only_seats": [r["seat"] for r in agreeing if not r.get("reported_model")],
         }
-        majority = votes[option] > len(seats) // 2
+        missing = []
+        if quorum:
+            agreeing_seats = {r["seat"] for r in agreeing}
+            missing = [name for name in quorum["required_seats"] if name not in agreeing_seats]
+            support[option].update(votes_short=max(0, minimum - votes[option]), missing_required_seats=missing)
         diverse = len(resolved) >= 2 and len(model_ids) >= 2
-        if pooled and majority and not diverse:
+        if (pooled or quorum) and votes[option] >= minimum and not diverse:
             support[option]["diversity_shortfall"] = True
-        if majority and diverse:
+        if votes[option] >= minimum and not missing and diverse:
             recommendation = option
     return {
         "schema": "wairu.council.round.v1",
@@ -1538,6 +1552,7 @@ def summarize_round(
         "seats": records,
         "votes": {k: votes[k] for k in options},
         "support": support,
+        **({"quorum": quorum} if quorum else {}),
         "recommendation": recommendation,
         "status": "advisory" if recommendation is not None else "unresolved",
     }

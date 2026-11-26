@@ -902,12 +902,77 @@ def test_killed_council_reopens_sealed_round_without_reissuing_a_request(tmp_pat
     'revision=1\nseats=["one=p/a","two=q/b"]\nfacilitator="p/mod"',
     'revision=1\nseats=["one=p/a","two=q/b"]\nmax_rounds=2\nfacilitator="missing"',
     'revision=1\nseats=["one=p/a","two=q/b"]\nallow_tools=true',
+    'revision=1\nseats=["one=p/a","two=q/b"]\nquorum={minimum_votes=1}',
+    'revision=1\nseats=["one=p/a","two=q/b"]\nquorum={minimum_votes=true}',
+    'revision=1\nseats=["one=p/a","two=q/b"]\nquorum={required_seats=["unknown"]}',
+    'revision=1\nseats=["one=p/a","two=q/b"]\nquorum={required_seats=["one","one"]}',
 ])
 def test_invalid_configured_preset_is_rejected_by_offline_preview(tmp_path, body):
     config = tmp_path / "roster.toml"
     config.write_text("[wairu.council.presets.review]\n" + body)
     result = CliRunner().invoke(app, ["--config", str(config), "council", "presets", "review"])
     assert result.exit_code == 2, (result.output, result.exception)
+
+
+@pytest.mark.parametrize(("minimum", "verifier", "peer", "recommendation"), [
+    (3, "B", "A", None),
+    (3, None, "A", None),
+    (4, "A", "B", None),
+    (4, "A", "A", "A"),
+])
+def test_recorded_preset_quorum(tmp_path, monkeypatch, minimum, verifier, peer, recommendation):
+    from wairu.cli.commands.council import format_memo
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    config = tmp_path / "roster.toml"
+    base = ('[wairu.council.presets.review]\nrevision=1\n'
+            'seats=["one=p/a", "two=q/b", "peer=p/c", "verifier=q/d"]\n')
+    owner_review = verifier is None
+    if owner_review:
+        base += "max_rounds=2\n"
+    policy = f'quorum={{minimum_votes={minimum}, required_seats=["verifier"]}}\n'
+    config.write_text(base + policy)
+    provider = Provider({"p:a#p": ("A", "a"), "q:b#q": ("A", "b"),
+                         "p:c#p": (peer, "c"), "q:d#q": (verifier, "d")})
+
+    async def create(*args, **kwargs):
+        return provider
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", create)
+    brief = tmp_path / "question.md"
+    brief.write_text("Which migration?")
+    args = ["--config", str(config), "council", "run", "--preset", "review",
+            "--question-file", str(brief), "--option", "A", "--option", "B", "--record"]
+    if owner_review:
+        args.append("--review-between-rounds")
+    cli = CliRunner()
+    preview = cli.invoke(app, [*args, "--preview-roster"])
+    assert preview.exit_code == 0, (preview.output, preview.exception)
+    roster = json.loads(preview.stdout)["roster_preview"]
+    assert roster["quorum"] == {"minimum_votes": minimum, "required_seats": ["verifier"]}
+    config.write_text(base)
+    stale = cli.invoke(app, [*args, "--expect-roster", roster["sha256"]])
+    assert stale.exit_code == 2 and "quorum changed" in stale.output and not provider.calls
+    config.write_text(base + policy)
+    run = cli.invoke(app, [*args, "--expect-roster", roster["sha256"]])
+    assert run.exit_code == 0, (run.output, run.exception)
+    memo = json.loads(run.stdout)
+    config.write_text(base)
+    if owner_review:
+        assert memo["status"] == "awaiting_owner" and memo["recommendation"] is None
+        followup = cli.invoke(app, ["--config", str(config), "council", "review", memo["council_id"], "pass",
+                                    "--seal", str(memo["boundary"]["seal_seq"]), "--revision", "1"])
+        assert followup.exit_code == 0, (followup.output, followup.exception)
+        memo = json.loads(followup.stdout)
+        assert [round_["quorum"] for round_ in memo["rounds"]] == [roster["quorum"]] * 2
+    assert memo["recommendation"] == recommendation
+    assert memo["support"]["A"]["missing_required_seats"] == ([] if verifier == "A" else ["verifier"])
+    assert memo["support"]["A"]["votes_short"] == max(0, minimum - memo["votes"]["A"])
+    assert f"Quorum · {minimum} votes · required verifier" in format_memo(memo)
+    reopened = cli.invoke(app, ["council", "show", memo["council_id"]])
+    assert reopened.exit_code == 0, (reopened.output, reopened.exception)
+    assert json.loads(reopened.stdout) == memo and len(provider.calls) == (8 if owner_review else 4)
 
 
 @pytest.mark.parametrize("record", [False, True])

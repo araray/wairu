@@ -31,7 +31,7 @@ from wairu.sessions.council_blind import (
     freeze_blind_swarm,
     swarm_finding,
 )
-from wairu.sessions.council_decision import method_rounds, terminal_seal, validate_method_inputs
+from wairu.sessions.council_decision import format_quorum, method_rounds, terminal_seal, validate_method_inputs
 from wairu.sessions.council_evidence_requests import read_requests
 from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_memo import format_council_memo, read_council_memo
@@ -621,7 +621,7 @@ def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> Non
 async def preview_roster(
     llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False, workspace=None,
     bind_destinations=False, order="concurrent", knowledge="previous-round", journal=None, evidence_requests=False,
-    decision_method=None,
+    decision_method=None, quorum=None,
 ):
     from wairu.sessions.spending import BudgetLedger, require_guarded_chat
 
@@ -643,6 +643,7 @@ async def preview_roster(
         llm, seats, moderator, rounds, budget, limit, roles=roles, guarded_stream=guarded_stream,
         bind_destinations=bind_destinations, order=order, knowledge=knowledge,
         evidence_requests=evidence_requests, decision_method=decision_method, decision_prompts_sha256=decision_prompts,
+        quorum=quorum,
     )
     if roles:
         preview["ballot_instructions"] = base
@@ -666,7 +667,7 @@ async def pin_worktree_review(selector: str, budget: str, ctx: dict) -> dict:
         preview = await preview_roster(
             llm, selected.seats, selected.facilitator, selected.rounds, budget, runtime=runtime,
             selectors=selected.roles, guarded_stream=True, workspace=workspace, bind_destinations=True,
-            order=selected.order, knowledge=selected.knowledge,
+            order=selected.order, knowledge=selected.knowledge, quorum=selected.quorum,
         )
         if preview["one_attempt_total_nusd"] is None:
             raise ValueError("Pinned worktree review requires a quote for every seat")
@@ -899,6 +900,7 @@ async def consult_options(
                 guarded_stream=guarded_stream, workspace=policy["workspace"] if policy else None,
                 bind_destinations=bool(decision_method or (policy and policy["version"] == 2)), order=order,
                 knowledge=knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
+                quorum=selected.quorum if selected else None,
             )
             if policy and (result["sha256"] != expected_roster
                            or _worktree_prompts(runtime, moderator, knowledge, order) != policy["prompts_sha256"]):
@@ -915,9 +917,10 @@ async def consult_options(
         evidence = await asyncio.to_thread(
             worktrees.council_packet, worktree, worktree_base, worktree_head, verification or [],
         )
+    quorum = selected.quorum if selected else None
     parent = (
         review_owner(session)
-        if evidence_requests or review_between_rounds or pooled or order != "concurrent" or blind_swarm
+        if evidence_requests or review_between_rounds or pooled or order != "concurrent" or blind_swarm or quorum
         else (getattr(session, "llmcore_session_id", None) or "operator")
     )
     if policy:
@@ -942,7 +945,7 @@ async def consult_options(
     with (
         writer.claim()
         if writer and (evidence_requests or review_between_rounds or guarded_stream or blind_swarm
-                       or worktree is not None or order != "concurrent")
+                       or worktree is not None or order != "concurrent" or quorum)
         else nullcontext()
     ):
         if not policy or not await asyncio.to_thread(_has_council, writer):
@@ -1784,6 +1787,8 @@ def format_memo(report: dict) -> str:
             heading.append(f"Workgroup · {group['name']} · revision {group['revision']}")
         if answer := followup.get("answer_request"):
             heading.append(f"Evidence request · {answer['request']['id']} · {answer['request']['seat']}")
+    if quorum := report.get("quorum"):
+        heading.append(format_quorum(quorum))
     if report["status"] in {"incomplete", "running", "paused"}:
         lines = [*heading, f"Council {report['council_id']} · {report['status']}"]
         if report.get("order") == "fixed":
@@ -1974,8 +1979,13 @@ def format_memo(report: dict) -> str:
                     )
                 )
         for option, support in result.get("support", {}).items():
+            if result.get("quorum") and result["votes"][option]:
+                if short := support["votes_short"]:
+                    lines.append(f"{option} · {short} more {'vote' if short == 1 else 'votes'} needed")
+                if missing := support["missing_required_seats"]:
+                    lines.append(f"{option} · awaiting support from {', '.join(missing)}")
             if support.get("diversity_shortfall"):
-                lines.append(f"{option} has a seat majority with insufficient distinct model identities.")
+                lines.append(f"{option} has enough votes with insufficient distinct model identities.")
     lines.append(f"Recommendation · {report['recommendation'] or 'unresolved'}")
     if spend := report.get("spend"):
         lines.append(spend_line(spend))

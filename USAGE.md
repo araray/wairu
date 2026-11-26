@@ -3401,6 +3401,10 @@ revision = 1
 seats = ["analyst=providerA/modelA", "reviewer=providerB/modelB"]
 max_rounds = 2
 facilitator = "providerC/modelC"
+
+[wairu.council.presets.migration.quorum]
+minimum_votes = 2
+required_seats = ["reviewer"]
 ```
 
 ```sh
@@ -3410,11 +3414,18 @@ wairu council run --preset migration --question-file migration.md --option expan
 
 Use `/council presets migration` in the composer for the same preview.
 `--preset NAME@SHA256` requires the exact roster you inspected. The digest covers
-the revision, ordered seats, routes, round limit and facilitator. Wairu resolves
+the revision, ordered seats, routes, round limit, facilitator and quorum. Wairu resolves
 each configured instance before the first vote. With a shared budget it checks
 each route’s tariff as well. A recorded memo keeps its preset after you edit or
 remove the TOML entry. The preset count covers one invocation per scheduled participant. Owner-authorized
 retries can add calls. The spending ledger tracks transport attempts and charges.
+
+A quorum can raise `minimum_votes` above the full roster's majority and require
+support from specific voting seats. When omitted, `minimum_votes` defaults to
+that majority. Every required seat must cast a valid vote for the same option.
+An abstention, dissent or failed request from a required seat leaves the option
+unresolved. Support still needs two distinct resolved routes and model identities.
+Recorded councils keep the quorum from their opening roster across later rounds.
 
 ### Choose a council in AVUI
 

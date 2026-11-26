@@ -46,6 +46,7 @@ def enroll_council(client, ledger, preset, runtime, budget: str) -> dict:
         roles=roles,
         order=preset.order,
         knowledge=preset.knowledge,
+        quorum=preset.quorum,
         guarded_stream=True,
         bind_destinations=True,
     )
