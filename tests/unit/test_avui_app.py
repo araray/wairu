@@ -839,6 +839,23 @@ async def test_tasks_reads_the_original_report_after_retry(tmp_path, monkeypatch
         await wait_for(lambda: view.result_page.ref.generation == 1)
         assert view.result_page == first
 
+        send("d", "text")
+        send("]", "text")
+        await wait_for(lambda: view.result_page.ref.generation == 2 and view.operation.done())
+        send("d", "text")
+        await wait_for(lambda: view.comparison is not None and "Compare swarm reports" in backend.plain_text())
+        comparison = view.comparison
+        assert [result.page.ref.generation for result in comparison.reports] == [1, 2]
+        assert comparison.reports[0].page.state == "failed"
+        assert comparison.reports[1].page.text == "Replacement finding."
+        send("Right")
+        await wait_for(lambda: comparison.reports[0].page.number == 2 and "page 2/2" in backend.plain_text())
+        assert comparison.reports[0].page == second and comparison.reports[1].page.number == 1
+        send("Tab")
+        await wait_for(lambda: host.surface.tree.focused_widget is comparison.views[1])
+        send("Esc")
+        await wait_for(lambda: view.comparison is None and host.surface.tree.focused_widget is view.detail)
+
         terminal = swarm_batch_report("result", f"{batch.id} 1 --generation 1")
         command = first.ref.command(2, "/swarm")
         assert command in terminal and "Finding after the preview limit." not in terminal
@@ -847,6 +864,10 @@ async def test_tasks_reads_the_original_report_after_retry(tmp_path, monkeypatch
         assert shell.exit_code == 0 and second.text in shell.output
         stale = CliRunner().invoke(swarm_cli, ["result", batch.id, "1", "--generation", "2", "--receipt", str(first.ref.receipt)])
         assert stale.exit_code == 2 and "receipt changed" in stale.output
+        compare_args = [batch.id, "1@1", "1@2", "--left-page", "2"]
+        compared = CliRunner().invoke(swarm_cli, ["compare", *compare_args])
+        assert compared.exit_code == 0 and second.text in compared.output and "Replacement finding." in compared.output
+        assert compared.output.strip() == swarm_batch_report("compare", " ".join(compare_args))
     finally:
         host.app.stop(reason="test complete")
         await run
@@ -1654,6 +1675,47 @@ asyncio.run(WairuAvui(ReviewSession()).run())
         actions, cwd=tmp_path, dimensions=(24, 80), line_input=False,
     )
     assert len(journal.events(str(tmp_path), "swarm", batch)) == 1
+
+
+def test_real_terminal_compares_reports_and_returns_to_the_roster(tmp_path):
+    import os
+    import sys
+
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+    from wairu.subagents import SubagentResult
+
+    home = tmp_path / "home"
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    batch = SwarmReceipts(journal, str(tmp_path), "provider-session")
+
+    async def seed():
+        await batch.record("open", "batch.opened", {
+            "version": 1, "session_id": batch.parent, "items": ["Parser", "Storage"], "description": "Paired review",
+        })
+        await batch.member_event(1, SubagentResult(ok=True, summary="Parser suggests wait."))
+        await batch.member_event(2, SubagentResult(ok=True, summary="Storage suggests ship."))
+        await batch.record("close", "batch.closed", {"state": "completed"})
+
+    asyncio.run(seed())
+    program = """import asyncio
+from tests.unit.test_avui_app import ReviewSession
+from wairu.tui.avui_app import WairuAvui
+
+session = ReviewSession()
+session.session_id, session.llmcore_session_id = "conversation", "provider-session"
+asyncio.run(WairuAvui(session).run())
+"""
+    actions = [
+        (b"Enter sends", b"/tasks\r"), (b"Esc chat", b"\r"),
+        (b"d compare", b"\x1b[Bd"), (b"Pinned 1@1", b"\x1b[Bd"),
+        (b"Storage suggests ship.", b"\x1b"), (b"d compare with 1@1", b"\x1b"),
+        (b"Esc chat", b"\x1b"),
+        (b"Enter sends", f"/swarm compare {batch.id} 1@1 2@1\r".encode()),
+        (b"Compare swarm reports", b"\x1b"), (b"Enter sends", b"/quit\r"),
+    ]
+    pty_env = {**os.environ, "TERM": "xterm-256color", "HOME": str(home)}
+    run_terminal_case([sys.executable, "-c", program], pty_env, actions, cwd=tmp_path, dimensions=(24, 80), line_input=False)
 
 
 @pytest.mark.parametrize("ending", ["closed", "interrupted"])

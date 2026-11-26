@@ -195,6 +195,7 @@ class WairuAvui:
         self.job_output = None
         self.managed_jobs = None
         self.task_browser = None
+        self.swarm_comparison = None
         self.session_browser = None
         self.settings_view = None
         self.recovery_view = None
@@ -673,7 +674,9 @@ class WairuAvui:
                 return
             parts = command.split(maxsplit=2)
             self.inspection = asyncio.create_task(self._inspect_swarm_usage(parts[2] if len(parts) == 3 else ""))
-        elif token == "swarm" and command.lower().split()[1:2] in (["launch"], ["follow"], ["retry"], ["status"], ["result"]):
+        elif token == "swarm" and command.lower().split()[1:2] in (
+            ["compare"], ["launch"], ["follow"], ["retry"], ["status"], ["result"],
+        ):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return
@@ -1233,7 +1236,7 @@ class WairuAvui:
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
                                                 self.settings_view, self.recovery_view, self.council_retry_view,
-                                                self.swarm_launch_view))
+                                                self.swarm_launch_view, self.swarm_comparison))
 
     def _draft_files(self):
         from wairu.workspace_instructions import instruction_scope
@@ -2109,7 +2112,10 @@ class WairuAvui:
         from wairu.repl.swarm_launch import OperatorSwarmLaunch, operator_swarm_command
 
         try:
-            if action == "launch":
+            if action == "compare":
+                await self._open_swarm_comparison(args)
+                return
+            elif action == "launch":
                 launch = OperatorSwarmLaunch.for_session(self.session, args)
                 if launch.guided:
                     if launch.continued:
@@ -2125,6 +2131,27 @@ class WairuAvui:
             self._show_report(str(exc), TranscriptStatus.FAILED)
         else:
             self._show_report(report)
+
+    async def _open_swarm_comparison(self, args):
+        from wairu.sessions.swarm_view import (
+            parse_swarm_comparison,
+            read_worker_comparison,
+            read_worker_result_page,
+        )
+        from wairu.tui.swarm_comparison import SwarmComparison
+
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        fields, pages = parse_swarm_comparison(args)
+        reports = await asyncio.to_thread(read_worker_comparison, journal, workspace, *fields, **pages)
+        if not self._closing:
+            view = SwarmComparison(reports, partial(read_worker_result_page, journal, workspace), self._close_swarm_comparison)
+            self._mount_view(view, view.focus)
+            self.swarm_comparison = view
+
+    def _close_swarm_comparison(self, view):
+        if self.swarm_comparison is view and self.surface.tree is not None:
+            self.swarm_comparison = None
+            self._unmount_view(view)
 
     def _open_swarm_launch(self, launch):
         from wairu.tui.swarm_launch_view import SwarmLaunchView

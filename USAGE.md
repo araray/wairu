@@ -1244,6 +1244,19 @@ result. Use Left and Right to turn pages and `[` and `]` to move between saved
 generations. The foreground conversation and worker histories
 are separate. A completed job posts a link to its batch in AVUI.
 
+In the swarm roster, press **d** on a saved result, select another reviewer,
+and press **d** again to compare both reports. You can also press **d** in the
+result reader after selecting a saved generation with **[** or **]**. AVUI
+shows each report's outcome, receipt, and recorded route and role when
+available. Use **Tab** to switch reports and **Left** or **Right** to change
+the focused report's page. The selection stays on the original receipts
+if a retry starts while you are reading.
+
+Use `/swarm compare BATCH 1@1 2@3` to compare specific saved generations.
+`wairu swarm compare BATCH 1@1 2@3` gives the same comparison in text.
+Omitting `@GENERATION` uses the member's current generation. Add
+`--left-page N` or `--right-page N` to open either report at a later page.
+
 For a quick review, put the exact assignments in the command.
 
 ```text

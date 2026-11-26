@@ -194,6 +194,20 @@ class ConversationTasks:
         self._batch_parent(ref.batch)
         return read_worker_result_page(self.journal, self.workspace, ref, page)
 
+    def compare_workers(self, left: WorkerResultRef, right: WorkerResultRef):
+        from wairu.sessions.swarm_view import read_worker_comparison
+
+        if left.batch != right.batch:
+            raise ValueError("Select two results from the same swarm.")
+        self._batch_parent(left.batch)
+        reports = read_worker_comparison(
+            self.journal, self.workspace, left.batch,
+            f"{left.ordinal}@{left.generation}", f"{right.ordinal}@{right.generation}",
+        )
+        if tuple(report.page.ref for report in reports) != (left, right):
+            raise ValueError("A selected result receipt changed. Choose the reports again.")
+        return reports
+
     def stop_worker(self, target: WorkerAddress) -> dict:
         parent = self._batch_parent(member_ref(target.position)[0])
         return request_worker_stop(self.journal, self.workspace, parent, target)

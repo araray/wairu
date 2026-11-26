@@ -260,8 +260,82 @@ def read_worker_result_page(journal, workspace, ref: WorkerResultRef, page: int)
     return worker_result_page(ref, attempt, page)
 
 
+@dataclass(frozen=True)
+class ComparedWorkerResult:
+    page: WorkerResultPage
+    assignment: str
+    role: str
+    service: str
+    reads: str
+
+    @property
+    def title(self) -> str:
+        ref = self.page.ref
+        return f"Worker {ref.ordinal} · generation {ref.generation} · {self.page.state.replace('_', ' ')}"
+
+    def text(self) -> str:
+        context = (self.assignment, self.role, self.service, self.reads) if self.page.number == 1 else ()
+        return "\n".join(filter(None, (self.page.label, *context))) + "\n\n" + self.page.text
+
+
+def _comparison_result(batch, roster, selector: str, page: int) -> ComparedWorkerResult:
+    if not re.fullmatch(r"[0-9]{1,3}(?:@[0-9]{1,12})?", selector):
+        raise ValueError("Use MEMBER or MEMBER@GENERATION for each saved report.")
+    number, _, selected_generation = selector.partition("@")
+    ordinal = int(number)
+    member, attempt = select_worker_attempt(roster, ordinal, int(selected_generation) if selected_generation else None)
+    if (ref := worker_result_ref(batch, ordinal, attempt)) is None:
+        raise ValueError(f"Worker {selector} has no saved result. Select a generation with a result.")
+    role = (attempt.get("role") or member.get("role") or {}).get("id")
+    service = (attempt.get("result") or {}).get("last_service") or {}
+    instance, model = service.get("configured_instance") or service.get("provider"), service.get("model")
+    route = f"Served by {instance}:{model}" if instance and model else ""
+    reads = attempt.get("file_reads") or {}
+    return ComparedWorkerResult(
+        worker_result_page(ref, attempt, page), clip_swarm_text(member["item"], 480),
+        clip_swarm_text(f"Role {role}", 160) if role else "", clip_swarm_text(route, 240),
+        f"File reads · {reads['confirmed']} confirmed · {reads['unconfirmed']} unconfirmed" if reads else "",
+    )
+
+
+def read_worker_comparison(
+    journal, workspace, batch, left: str, right: str, *, left_page: int = 1, right_page: int = 1,
+) -> tuple[ComparedWorkerResult, ComparedWorkerResult]:
+    """Resolve both sides at the same roster snapshot, with independent result pages."""
+    try:
+        batch = UUID(batch).hex
+    except ValueError:
+        raise ValueError("Use a complete swarm batch ID.") from None
+    roster = read_swarm(journal, workspace, batch, include_result_sequences=True)
+    results = (_comparison_result(batch, roster, left, left_page), _comparison_result(batch, roster, right, right_page))
+    if results[0].page.ref == results[1].page.ref:
+        raise ValueError("Choose two different saved results.")
+    return results
+
+
+def parse_swarm_comparison(arguments: str) -> tuple[list[str], dict[str, int]]:
+    fields = arguments.split()
+    options = dict(zip(fields[3::2], fields[4::2], strict=False))
+    if (len(fields) < 3 or len(options) * 2 != len(fields) - 3
+            or options.keys() - {"--left-page", "--right-page"}):
+        raise ValueError("Use /swarm compare BATCH LEFT RIGHT [--left-page N] [--right-page N].")
+    try:
+        pages = {side + "_page": int(options.get(f"--{side}-page", 1)) for side in ("left", "right")}
+    except ValueError:
+        raise ValueError("Use positive result page numbers.") from None
+    return fields[:3], pages
+
+
+def format_swarm_comparison(results) -> str:
+    return "\n\n".join(f"{side.title}\n{side.text()}" for side in results)
+
+
 def swarm_batch_report(action: str, arguments: str) -> str:
     """Read admitted status or one recorded worker result, including during a batch."""
+    if action == "compare":
+        fields, pages = parse_swarm_comparison(arguments)
+        results = read_worker_comparison(default_journal(), str(Path.cwd().resolve()), *fields, **pages)
+        return format_swarm_comparison(results)
     fields = arguments.split()
     if action == "status" and len(fields) != 1:
         raise ValueError("Use /swarm status [BATCH].")

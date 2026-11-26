@@ -1782,16 +1782,18 @@ class REPLCommandHandler:
             "/swarm accept REQUEST | activate REQUEST\n"
             "/swarm resume BATCH [--member N] [--generation G] [--retry-unknown]\n"
             "/swarm recover BATCH --generation G [--member N] [--retry-unknown] [--restart]\n"
-            "/swarm result BATCH MEMBER [--generation N] [--receipt SEQ] [--page N]"
+            "/swarm result BATCH MEMBER [--generation N] [--receipt SEQ] [--page N]\n"
+            "/swarm compare BATCH LEFT RIGHT [--left-page N] [--right-page N]\n"
+            "Use MEMBER or MEMBER@GENERATION for each saved report."
         ),
-        options=("address", "broadcast", "follow", "launch", "lineage", "off", "on", "presets", "recover", "result", "resume",
+        options=("address", "broadcast", "compare", "follow", "launch", "lineage", "off", "on", "presets", "recover", "result", "resume",
                  "retry", "roles", "status", "steer", "stop", "task", "timeline", "tree", "usage"),
     )
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
         fields = args.strip().split(maxsplit=1)
-        if fields and (fields[0].lower() in {"launch", "follow", "retry", "result"}
+        if fields and (fields[0].lower() in {"compare", "launch", "follow", "retry", "result"}
                        or (len(fields) == 2 and fields[0].lower() == "status")):
             from wairu.repl.swarm_launch import operator_swarm_command
 

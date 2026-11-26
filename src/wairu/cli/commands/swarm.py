@@ -404,6 +404,25 @@ def result(
     typer.echo(report)
 
 
+@app.command("compare")
+def compare(
+    batch_id: str,
+    left: str = typer.Argument(..., help="Member or MEMBER@GENERATION for the left report."),
+    right: str = typer.Argument(..., help="Member or MEMBER@GENERATION for the right report."),
+    left_page: int = typer.Option(1, min=1),
+    right_page: int = typer.Option(1, min=1),
+) -> None:
+    """Show two saved reports from one batch with their result receipts."""
+    from wairu.sessions.swarm_view import format_swarm_comparison, read_worker_comparison
+
+    try:
+        reports = read_worker_comparison(default_journal(), str(Path.cwd().resolve()), batch_id, left, right,
+                                         left_page=left_page, right_page=right_page)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(format_swarm_comparison(reports))
+
+
 @app.command("reads")
 def reads(batch_id: str, member: int = typer.Option(..., "--member", min=1, max=128),
           before: int | None = typer.Option(None, "--before", min=1)) -> None:

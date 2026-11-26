@@ -39,6 +39,7 @@ class TaskBrowser(Stack):
         self.result_targets = {}
         self.result_page = None
         self.result_refs = ()
+        self.compare_ref = self.comparison = None
         self.retry_review = self.retry_attempt = self.retry_job = None
         self.retry_failure = None
         self.title = Label("Tasks")
@@ -87,6 +88,8 @@ class TaskBrowser(Stack):
             await self.output.shutdown()
 
     def _key(self, context):
+        if self.comparison is not None:
+            return
         payload = context.event.payload
         key = payload.get("text") if context.event.type == "input.text" else payload.get("key")
         if self.result_page is not None:
@@ -95,6 +98,8 @@ class TaskBrowser(Stack):
                     self._close_worker_result()
             elif key in ("Left", "Right", "[", "]"):
                 self._step_worker_result(key)
+            elif key == "d":
+                self._compare_result(self.result_page.ref)
             else:
                 return
         elif self.retry_review is not None:
@@ -162,6 +167,9 @@ class TaskBrowser(Stack):
                 self.hint.set_text("Select a worker with a saved result.")
             elif not self._start(self._open_worker_result, refs, refs[-1], 1):
                 self.hint.set_text("Wait for the current roster operation, then press o again.")
+        elif key == "d" and self.batch:
+            refs = self.result_targets.get(self._selected_worker())
+            self._compare_result(refs[-1] if refs else None)
         elif key == "s" and self.batch and self.retry_failure is not None:
             self._start(self._follow, self.retry_failure, "stderr")
         elif key == "r":
@@ -227,6 +235,7 @@ class TaskBrowser(Stack):
         self.retry_targets = {}
         self.council_targets = {}
         self.result_targets = {}
+        self.compare_ref = None
         self.retry_attempt = self.retry_job = None
         self.retry_failure = None
         self.rows = {f"{row['kind']}:{row['id']}": row for row in rows}
@@ -242,14 +251,16 @@ class TaskBrowser(Stack):
 
     async def _refresh_swarm(self, batch, following=False):
         finished_retry = None
-        if self.message_target is not None or self.retry_review is not None or self.result_page is not None:
+        if (self.message_target is not None or self.retry_review is not None or self.result_page is not None
+                or self.comparison is not None):
             return
         if self.retry_job is not None:
             job = await asyncio.to_thread(self.store.jobs.inspect, self.retry_job)
             if job["state"] not in ACTIVE_JOB_STATES:
                 finished_retry = job
         view = await asyncio.to_thread(self.store.swarm, batch)
-        if self.message_target is not None or self.retry_review is not None or self.result_page is not None:
+        if (self.message_target is not None or self.retry_review is not None or self.result_page is not None
+                or self.comparison is not None):
             return
         nodes = {node["id"]: node for node in view["nodes"] if node.get("parent") in (None, batch)}
         targets = view["stop_targets"]
@@ -269,6 +280,7 @@ class TaskBrowser(Stack):
         if self.batch != batch:
             self.worker = None
             self.retry_failure = None
+            self.compare_ref = None
         if finished_retry:
             self.retry_job = None
             if (finished_retry["state"], finished_retry["returncode"]) != ("exited", 0):
@@ -304,6 +316,8 @@ class TaskBrowser(Stack):
         actions = ["Enter details"]
         if self.result_targets:
             actions.append("o result")
+            actions.append(f"d compare with {self.compare_ref.ordinal}@{self.compare_ref.generation}"
+                           if self.compare_ref else "d compare")
         if self.stop_targets:
             actions.append("c stop")
         if self.message_targets:
@@ -322,7 +336,7 @@ class TaskBrowser(Stack):
         while self.batch == batch:
             await asyncio.sleep(1)
             if (self.batch == batch and self.message_target is None and self.retry_review is None
-                    and self.result_page is None):
+                    and self.result_page is None and self.comparison is None):
                 self._start(self._refresh_swarm, batch, True)
 
     async def _open_worker_result(self, refs, ref, page):
@@ -335,7 +349,8 @@ class TaskBrowser(Stack):
         self.title.set_text(f"Worker {ref.ordinal} · generation {ref.generation} · {state} · {result.label}")
         self.detail.set_text(result.text)
         self.detail.scroll_to_line(0)
-        self.hint.set_text("←/→ pages · [/] saved generations · Esc roster" if len(refs) > 1 else "←/→ pages · Esc roster")
+        pages = "←/→ pages · [/] saved generations" if len(refs) > 1 else "←/→ pages"
+        self.hint.set_text(f"{pages} · d compare · Esc roster")
         self._focus(self.detail)
 
     def _step_worker_result(self, key):
@@ -355,6 +370,42 @@ class TaskBrowser(Stack):
         self.selection.set_visibility(Visibility.VISIBLE)
         self._render_swarm(self.worker)
         self._focus(self.selection)
+
+    def _compare_result(self, ref):
+        if ref is None:
+            self.hint.set_text("Select a worker with a saved result.")
+        elif self.operation is not None and not self.operation.done():
+            self.hint.set_text("Wait for the roster to finish updating, then press d again.")
+        elif self.compare_ref is None:
+            self.compare_ref = ref
+            self.hint.set_text(f"Pinned {ref.ordinal}@{ref.generation} · press d on another saved result")
+        elif self.compare_ref == ref:
+            self.compare_ref = None
+            self.hint.set_text("Comparison selection cleared.")
+        else:
+            self._start(self._open_comparison, self.compare_ref, ref)
+
+    async def _open_comparison(self, left, right):
+        from wairu.tui.swarm_comparison import SwarmComparison
+
+        reports = await asyncio.to_thread(self.store.compare_workers, left, right)
+        view = SwarmComparison(reports, self.store.worker_result, self._close_comparison)
+        self.tree.mount(self, view)
+        self.comparison = view
+        self.panel.set_visibility(Visibility.HIDDEN)
+        self.set_tracks([Length.cells(0), Length.fill()])
+        self._focus(view.focus)
+
+    def _close_comparison(self, view):
+        if self.comparison is not view or self.tree is None:
+            return
+        self.comparison = None
+        self.panel.set_visibility(Visibility.VISIBLE)
+        self._focus(self.detail if self.result_page else self.selection)
+        self.tree.unmount(view.identifier)
+        self.set_tracks([Length.fill()])
+        if self.result_page is None:
+            self._render_swarm(self.selection.cursor_key)
 
     async def _stop_worker(self, batch, target):
         receipt = await asyncio.to_thread(self.store.stop_worker, target)
