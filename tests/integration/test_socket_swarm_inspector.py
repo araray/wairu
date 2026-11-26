@@ -309,7 +309,7 @@ async def test_socket_swarm_opens_wake_pages_on_a_read_only_host(tmp_path):
                     (b"roster verified", b"l"),
                     (f"Wake #{peer['sequence']}".encode(), b"\t\r"),
                     (b"Latest]", b"\x1b"),
-                    (b"Stop selected member", b"\x11"),
+                    (b"Read-only roster", b"\x11"),
                 ],
                 cwd=workspace, dimensions=(24, 80), line_input=False,
             )
@@ -460,8 +460,8 @@ async def test_socket_swarm_inspects_usage_and_unconfirmed_holds_on_a_read_only_
             await asyncio.to_thread(
                 run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
                 [(b"roster verified", b"\t/usage --member 2 --generation 1 --attempts\r"),
-                 (b"review-account:review-model", b"\x1b"), (b"Stop selected member", b"\x11")],
-                cwd=workspace, dimensions=(26, 106), line_input=False,
+                 ((b"review-account:review-model", b"Home/End"), b"\x1b"), (b"Read-only roster", b"\x11")],
+                cwd=workspace, dimensions=(24, 80), line_input=False,
             )
     assert ledger.status(budget, attempts=True) == before
     assert not (observer / ".local/share/wairu/journal").exists()

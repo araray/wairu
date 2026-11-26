@@ -178,18 +178,7 @@ class SwarmInspector(AgentTaskActionService):
         self.graph = AgentGraph(WidgetConfig("roster", tab_index=1))
         self.status = Label("")
         self.tree_view = None
-        self.usage_dialog = Dialog(WidgetConfig("swarm-usage"))
-        self.usage_dialog.set_auto_open(False)
-        self.usage_dialog.set_dismiss_policy("dismiss")
-        self.usage_dialog.set_title("Swarm usage")
-        self.usage_dialog.set_actions([{"label": "Back", "role": "default"}])
-        self.usage_view = TextView(
-            WidgetConfig("swarm-usage-report", focusable=True),
-            TextBuffer(TextBufferConfig(max_lines=2 * _USAGE_ROW_LIMIT + 10, max_line_bytes=4096)),
-        )
-        self.usage_view.set_wrap(TextWrap.CHAR)
-        self.usage_view.set_selectable(True)
-        self.usage_dialog.set_body_widget(self.usage_view)
+        self.usage_panel = self.usage_return_focus = None
         self.result_view = None
         self.result_return_focus = None
         self.diff_view = self.diff_return_focus = None
@@ -220,26 +209,28 @@ class SwarmInspector(AgentTaskActionService):
         self.peer_view.set_wrap(TextWrap.CHAR)
         self.peer_view.set_selectable(True)
         self.peer_dialog.set_body_widget(self.peer_view)
-        supports_actions = "agent_task_action_service" in inspect.signature(Application).parameters
+        self.supports_actions = "agent_task_action_service" in inspect.signature(Application).parameters
         self.app = Application(
             id="wairu-swarm",
             title="Wairu swarm",
             backend=backend,
-            **({"agent_task_action_service": self} if supports_actions else {}),
+            **({"agent_task_action_service": self} if self.supports_actions else {}),
         )
-        self.graph_help = (
-            "↑↓ Select · Space Mark · Enter Details · c Stop selected members · r Retry · l Reads/Wakes"
-            if supports_actions
-            else "↑↓ Select · Enter Details · use wairu swarm stop to cancel"
-        )
-        self.graph_hint = Label(self.graph_help + " · Ctrl+Q")
-        self.root = Stack(self.graph, self.status, self.graph_hint, self.wake_dialog, self.peer_dialog,
-                          self.worker_reads, self.peer_picker, self.usage_dialog, self.live_dialog)
+        self.graph_hint = Label("↑↓ Select · Enter Details · Ctrl+Q Quit")
+        self.graph_shortcuts = Label("")
+        self.root = Stack(self.graph, self.status, self.graph_hint, self.graph_shortcuts, self.wake_dialog,
+                          self.peer_dialog, self.worker_reads, self.peer_picker, self.live_dialog)
         self.composer = None
-        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 6)])
+        self._layout_roster()
         self.surface = _InspectorSurface(self.root, self._graph_key)
         self.surface.set_tracks([Length.fill()])
         self.app.set_root(self.surface)
+
+    def _layout_roster(self):
+        self.root.set_tracks([
+            Length.fill(), *([Length.cells(1)] * 3), *([Length.cells(0)] * 5),
+            *([Length.cells(1), Length.cells(3)] if self.composer is not None else []),
+        ])
 
     def _show_composer(self):
         self.composer = AgentComposer(WidgetConfig("steer", focusable=True, tab_index=2),
@@ -265,10 +256,7 @@ class SwarmInspector(AgentTaskActionService):
             hint += " · /tree"
         self.root.add_child(Label(hint))
         self.root.add_child(self.composer)
-        self.root.set_tracks([
-            Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 6),
-            Length.cells(1), Length.cells(3),
-        ])
+        self._layout_roster()
 
     def _reject(self, done, message):
         self.status.set_text(message)
@@ -292,7 +280,7 @@ class SwarmInspector(AgentTaskActionService):
             if not self._permits(_USAGE):
                 self._reject(done, "Usage inspection is unavailable on this host")
                 return
-            if _USAGE in self.pending or self.usage_dialog.is_open:
+            if _USAGE in self.pending or self.usage_panel is not None:
                 self._reject(done, "A usage report is already open")
                 return
             try:
@@ -512,19 +500,41 @@ class SwarmInspector(AgentTaskActionService):
             else:
                 report = await self._action(_USAGE, {"batch_id": self.batch, **scope})
             content = format_swarm_usage(report, row_limit=_USAGE_ROW_LIMIT)
-            self.usage_dialog.set_body(content[:256])
-            self.usage_view.set_text(content)
-            self.usage_view.scroll_to_line(0)
-            if not self.usage_dialog.open():
-                raise ValueError("Could not open the usage report")
+            tree = self.surface.tree
+            if tree is None or self.tree_view is not None or self.result_view is not None or self.diff_view is not None:
+                raise ValueError("Return to the roster to open usage")
+            text = TextView(
+                WidgetConfig("swarm-usage-report", focusable=True),
+                TextBuffer(TextBufferConfig(max_lines=2 * _USAGE_ROW_LIMIT + 10, max_line_bytes=4096)),
+            )
+            text.set_wrap(TextWrap.CHAR)
+            text.set_selectable(True)
+            text.set_text(content)
+            panel = Stack(text, Label("↑↓ Scroll · PgUp/PgDn Page · Home/End · Esc Roster"), id="swarm-usage")
+            panel.set_tracks([Length.fill(), Length.cells(1)])
+            self.usage_return_focus = tree.focused_widget
+            tree.mount(self.surface, panel)
+            self.usage_panel = panel
+            self.root.set_visibility(Visibility.HIDDEN)
+            self.surface.set_tracks([Length.cells(0), Length.fill()])
+            tree.focus_manager.request_focus(text, "swarm-usage")
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
             self._reject(done, str(exc))
         else:
             done(True, "")
-            if self.usage_view.tree is not None:
-                self.usage_view.tree.focus_manager.request_focus(self.usage_view, "swarm-usage")
         finally:
             self.pending.pop(_USAGE, None)
+
+    def _close_usage(self):
+        tree, panel = self.surface.tree, self.usage_panel
+        if tree is None or panel is None:
+            return
+        self.usage_panel = None
+        self.root.set_visibility(Visibility.VISIBLE)
+        tree.focus_manager.request_focus(self.usage_return_focus or self.graph, "swarm-roster")
+        self.usage_return_focus = None
+        tree.unmount(panel.identifier)
+        self.surface.set_tracks([Length.fill()])
 
     def _restore_roster(self):
         tree, view = self.surface.tree, self.tree_view
@@ -540,7 +550,11 @@ class SwarmInspector(AgentTaskActionService):
             return
         event = context.event
         key = event.payload.get("text" if event.type == "input.text" else "key")
-        if self.result_view is not None:
+        if self.usage_panel is not None:
+            if key not in ("Esc", "Escape"):
+                return
+            asyncio.get_running_loop().call_soon(self._close_usage)
+        elif self.result_view is not None:
             if key in ("Esc", "Escape"):
                 asyncio.get_running_loop().call_soon(self._close_result)
             elif key in ("Left", "Right"):
@@ -1144,22 +1158,37 @@ class SwarmInspector(AgentTaskActionService):
     def _show_view(self, view: dict) -> None:
         previous = self.last_roster
         optional = {method for method in (_TREE, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, *_WORKER_MESSAGES, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE,
-                                          _READ_EVIDENCE, SWARM_RESULT_READ, SWARM_DIFF_READ, SWARM_LIVE)
+                                          _READ_EVIDENCE, SWARM_RESULT_READ, SWARM_DIFF_READ, SWARM_LIVE, "swarm.stop", "swarm.retry")
                     if self._permits(method)}
         if previous == view and optional == self.optional_actions:
             return
         self.optional_actions = optional
-        shortcut = "o Result · " if SWARM_RESULT_READ in optional else ""
+        navigation = ["↑↓ Select", "Enter Details"]
+        if "swarm.stop" in optional:
+            if self.supports_actions:
+                navigation.extend(("Space Mark", "c Stop selected members"))
+            else:
+                navigation.append("wairu swarm stop")
+        elif self.connection is not None:
+            navigation.insert(0, "Read-only roster")
+        navigation.append("Ctrl+Q Quit")
+        self.graph_hint.set_text(" · ".join(navigation))
+        shortcuts = ["o Result"] if SWARM_RESULT_READ in optional else []
         if SWARM_LIVE in optional:
-            shortcut += "L Live · "
+            shortcuts.append("L Live")
         if SWARM_DIFF_READ in optional and any(node.get("worktree_edits") is True for node in view["nodes"]):
-            shortcut += "p Edits · "
+            shortcuts.append("p Edits")
         has_worker = any(node.get("worker_id") for node in view["nodes"])
         can_message = self._can_draft_worker_message() and has_worker
         if can_message:
-            shortcut += "m Message · "
-        message_hint = " · i Messages" if WORKER_MESSAGE_HISTORY in optional and has_worker else ""
-        self.graph_hint.set_text(shortcut + self.graph_help + message_hint + " · Ctrl+Q")
+            shortcuts.append("m Message")
+        if WORKER_MESSAGE_HISTORY in optional and has_worker:
+            shortcuts.append("i Messages")
+        if self.supports_actions and (_WAKE_HISTORY in optional or {_READ_PAGE, _READ_EVIDENCE} <= optional):
+            shortcuts.append("l Reads/Wakes")
+        if self.supports_actions and "swarm.retry" in optional:
+            shortcuts.append("r Retry")
+        self.graph_shortcuts.set_text(" · ".join(shortcuts))
         current = set()
         for item in view["nodes"]:
             current.add(item["id"])

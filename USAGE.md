@@ -1131,8 +1131,10 @@ The report shows cache reads, reasoning tokens and fees where the provider
 reports them. The fee subtotal includes the number of requests with a fee.
 In `wairu swarm attach BATCH_ID`, Tab to the composer and use `/usage`
 with the same optional filters. `/usage --member 2 --attempts` shows that
-member's receipts and serving routes. Escape returns to the roster. The view
-also works over a read-only companion socket.
+member's receipts and serving routes in a full-screen report. Use Page Up and
+Page Down to scroll, Home or End to jump, and Escape to return to the roster.
+Both the usage report and wake history are available over a read-only
+companion socket.
 
 With `wairu run --engine lite --record-turns`, an approved `agent_swarm` call
 also reserves a batch ID in the coding turn. `wairu turn show TURN_ID` displays
