@@ -108,9 +108,47 @@ async def test_status_tracks_native_attempts_through_failover_and_clears_when_sc
         assert report["Current provider attempt"].startswith("backup:model · Reading response stream · ")
         assert report["Last provider attempt · this session"].startswith("first:model · failed · HTTP 429")
         assert "fixture-private-body" not in str(report)
+        assert dict(await status_rows(current, "latency first"))["This process · first:model"] == (
+            "0/1 returned · 1 failed · no timed returns"
+        )
 
     assert "Current provider attempt" not in dict(await status_rows(current))
     assert attempts.latest.instance == "first"
+
+
+@pytest.mark.asyncio
+async def test_status_latency_reports_timed_returns_and_retained_outcomes(tmp_path, monkeypatch):
+    from wairu.sessions import journal as journal_module
+
+    monkeypatch.chdir(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr(journal_module, "default_journal", lambda: journal)
+    primary = {"instance": "gateway", "model": "team/chat:2026", "outcome": "returned"}
+    routes = [
+        {**primary, "duration_ns": 1_000_000_000},
+        {**primary, "duration_ns": 4_000_000_000},
+        primary,
+        {**primary, "outcome": "failed", "duration_ns": 200_000_000_000, "status_code": 429},
+        {**primary, "outcome": "budget_denied"},
+        *[{**primary, "instance": "other", "duration_ns": 200_000_000_000}] * 3,
+    ]
+    bound = {"stream": "latency-turn", "workspace": str(tmp_path), "parent": "owner", "category": "coding"}
+    journal.append(**bound, expected_tail=0, command="open", kind="turn.opened", body={"parent_session": "owner"})
+    journal.append(**bound, expected_tail=1, command="start", kind="attempt.started", body={"step": 0})
+    _record(journal, str(tmp_path), "latency-turn", 2, {
+        "step": 0, "attempt_sequence": 2, "observed_routes": 10, "routes": routes,
+    })
+    current = session(_record_coding_turns=True)
+    label = "Journaled conversation · gateway:team/chat:2026"
+    report = dict(await status_rows(current, "latency gateway"))
+    assert report["Sample"].startswith("5 outcomes · up to 50 recent")
+    assert report[label] == "3/5 returned · 1 budget denied · 1 failed · p50 1.000s · p95 4.000s · 2/3 returns timed"
+    assert report["Retention"].startswith("2 earlier route outcomes omitted")
+    assert not any("other" in row for row in report)
+    clipped = dict(await status_rows(current, "latency gateway --limit 2"))
+    assert clipped[label] == "0/2 returned · 1 budget denied · 1 failed · no timed returns"
+    with pytest.raises(ValueError, match=r"/status latency"):
+        await status_rows(current, "latency --limit 0")
 
 
 @pytest.mark.asyncio

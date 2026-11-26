@@ -7,7 +7,7 @@ import inspect
 import logging
 import math
 import sqlite3
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -112,8 +112,9 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
 
     recorded = getattr(session, "_record_coding_turns", False) is True
     if args.strip():
-        if args.split(maxsplit=1)[0].casefold() == "attempts":
-            return await _provider_attempt_history(session, args)
+        action = args.split(maxsplit=1)[0].casefold()
+        if action in {"attempts", "latency"}:
+            return await _provider_attempt_history(session, args, summarize=action == "latency")
         from wairu.provider_status import (
             provider_status,
             provider_status_args,
@@ -280,10 +281,12 @@ def status_title(args: str) -> str:
     fields = args.split(maxsplit=1)
     if fields and fields[0].casefold() == "attempts":
         return "Provider Attempt History"
+    if fields and fields[0].casefold() == "latency":
+        return "Provider Latency"
     return "Provider Status" if fields else "Session Status"
 
 
-async def _provider_attempt_history(session, args: str) -> Rows:
+async def _provider_attempt_history(session, args: str, *, summarize=False) -> Rows:
     from wairu.credentials import provider_instance_name
     from wairu.repl.provider_attempt import LastProviderAttempt, current_attempt_row
     from wairu.sessions.journal import default_journal
@@ -295,11 +298,17 @@ async def _provider_attempt_history(session, args: str) -> Rows:
         turn_attempt_rows,
     )
 
-    usage = ("Use /status attempts [INSTANCE] [--limit N] or "
-             "/status attempts --turn TURN_ID [--before RECEIPT] [--limit N] with N between 1 and 50.")
+    usage = (
+        "Use /status latency [INSTANCE] [--limit N] with N between 1 and 50."
+        if summarize else
+        "Use /status attempts [INSTANCE] [--limit N] or "
+        "/status attempts --turn TURN_ID [--before RECEIPT] [--limit N] with N between 1 and 50."
+    )
     terms = args.split()[1:]
     parent = _text(session.get_session_info().get("session_id"))
     if terms[:1] == ["--turn"]:
+        if summarize:
+            raise ValueError(usage)
         options = parse_turn_attempt_options(terms)
         if parent is None:
             raise ValueError("No recorded conversation is selected")
@@ -311,7 +320,7 @@ async def _provider_attempt_history(session, args: str) -> Rows:
             logger.debug("Recorded turn attempts unavailable (%s)", type(exc).__name__)
             raise ValueError("Could not read recorded requests for this turn") from None
         return turn_attempt_rows(report)
-    limit = 12
+    limit = 50 if summarize else 12
     if terms[-2:-1] == ["--limit"]:
         value = terms[-1]
         if len(value) > 2 or not value.isascii() or not value.isdecimal():
@@ -329,36 +338,65 @@ async def _provider_attempt_history(session, args: str) -> Rows:
     rows: Rows = []
     if progress := current_attempt_row(session, instance):
         rows.append(progress)
-    observations: Rows = []
     recorded = getattr(session, "_record_coding_turns", False) is True
     state = getattr(session, "_provider_attempts", None)
-    if not recorded and isinstance(state, LastProviderAttempt):
-        observations.extend(
-            ("This process", timed(item.summary(), "finished", item.finished_at))
-            for item in state.recent(instance)[:limit]
-        )
+    recent = state.recent(instance)[:limit] if not recorded and isinstance(state, LastProviderAttempt) else ()
 
     saved = []
-    if parent and len(observations) < limit:
+    if parent and len(recent) < limit:
         try:
             saved = await asyncio.to_thread(
                 conversation_provider_attempts, default_journal(), str(Path.cwd().resolve()), parent,
-                instance=instance, limit=limit - len(observations),
+                instance=instance, limit=limit - len(recent),
             )
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.debug("Saved provider attempt history unavailable (%s)", type(exc).__name__)
             rows.append(("Saved history", "Could not read recorded provider attempts"))
-    for item in saved:
-        label = f"Turn {_display(item.turn_id)} · step {item.step + 1} · request #{item.request_sequence}"
-        summary = timed(format_route_outcome(item.route, transport=True), "request started", _timestamp(item.started_at))
-        observations.append((label, summary))
-    if observations:
-        rows.extend(observations)
+    if recent or saved:
+        if summarize:
+            rows.extend(_provider_latency_rows(recent, saved, limit))
+        else:
+            rows.extend(("This process", timed(item.summary(), "finished", item.finished_at)) for item in recent)
+            for item in saved:
+                label = f"Turn {_display(item.turn_id)} · step {item.step + 1} · request #{item.request_sequence}"
+                summary = format_route_outcome(item.route, transport=True)
+                rows.append((label, timed(summary, "request started", _timestamp(item.started_at))))
         clipped = {(item.turn_id, item.request_sequence): item.omitted_routes for item in saved if item.omitted_routes}
         if clipped:
             rows.append(("Retention", f"{sum(clipped.values()):,} earlier route outcomes omitted in the shown requests"))
     else:
         rows.append(("Finished attempts", "No observed outcomes" + (f" for {instance}" if instance else "")))
+    return rows
+
+
+def _provider_latency_rows(recent, saved, limit: int) -> Rows:
+    rows = [("Sample", f"{len(recent) + len(saved):,} outcomes · up to {limit:,} recent · "
+                       "latency from route resolution to finish")]
+    live = ((item.instance, item.model, item.outcome, item.elapsed_ns) for item in recent)
+    journaled = (
+        (item.route["instance"], item.route["model"], item.route["outcome"], item.route.get("duration_ns"))
+        for item in saved
+    )
+    for source, observations in (("This process", live), ("Journaled conversation", journaled)):
+        groups = defaultdict(list)
+        for instance, model, outcome, elapsed in observations:
+            groups[instance, model].append((outcome, elapsed))
+        for (instance, model), group in groups.items():
+            outcomes = Counter(outcome for outcome, _ in group)
+            samples = sorted(elapsed for outcome, elapsed in group if outcome == "returned" and elapsed is not None)
+            returned = outcomes.pop("returned", 0)
+            states = " · ".join(f"{count:,} {state.replace('_', ' ')}" for state, count in sorted(outcomes.items()))
+            detail = f"{returned:,}/{len(group):,} returned"
+            if states:
+                detail += f" · {states}"
+            if samples:
+                count = len(samples)
+                p50 = samples[(count - 1) // 2] / 1_000_000_000
+                p95 = samples[math.ceil(count * 0.95) - 1] / 1_000_000_000
+                detail += f" · p50 {p50:.3f}s · p95 {p95:.3f}s · {count:,}/{returned:,} returns timed"
+            else:
+                detail += " · no timed returns"
+            rows.append((f"{source} · {_display(instance)}:{_display(model)}", detail))
     return rows
 
 

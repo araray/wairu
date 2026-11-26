@@ -164,6 +164,8 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert [text for text, _ in complete("/s attempts openr")] == ["/s attempts openrouter"]
     assert [text for text, _ in complete("/status attempts openrouter --l")] == ["/status attempts openrouter --limit"]
     assert [text for text, _ in complete("/status attempts --t")] == ["/status attempts --turn"]
+    assert [text for text, _ in complete("/s latency openr")] == ["/s latency openrouter"]
+    assert [text for text, _ in complete("/status latency openrouter --l")] == ["/status latency openrouter --limit"]
     assert [text for text, _ in complete("/status attempts --turn " + "a" * 32 + " --b")] == [
         "/status attempts --turn " + "a" * 32 + " --before",
     ]

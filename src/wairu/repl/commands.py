@@ -583,12 +583,13 @@ class REPLCommandHandler:
             console.print("[yellow]Goal manager not available[/yellow]")
 
     @command(
-        "status", aliases=("s",), options=("providers", "attempts"),
+        "status", aliases=("s",), options=("attempts", "latency", "providers"),
         help=(
             "Show session status, provider setup or recent route outcomes\n"
             "/status providers [INSTANCE]\n"
             "/status attempts [INSTANCE] [--limit N]\n"
-            "/status attempts --turn TURN_ID [--before RECEIPT] [--limit N]"
+            "/status attempts --turn TURN_ID [--before RECEIPT] [--limit N]\n"
+            "/status latency [INSTANCE] [--limit N]    Timing and outcome counts by provider route"
         ),
     )
     async def _cmd_status(self, args: str) -> bool:

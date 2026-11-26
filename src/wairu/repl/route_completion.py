@@ -191,14 +191,15 @@ def route_argument_completions(session, command, suffix):
     elif command == "effort" and not context:
         route = current_route(session)
         options = ((level, "Reasoning effort") for level in effort_choices(session, route.provider, route.model))
-    elif command == "status" and len(context) == 1 and context[0].casefold() in {"providers", "attempts"}:
+    elif command == "status" and len(context) == 1 and context[0].casefold() in {"attempts", "latency", "providers"}:
         options = [(name, "Configured provider") for name in providers]
-        if context[0].casefold() == "attempts":
+        if context[0].casefold() in {"attempts", "latency"}:
             options.append(("--limit", "Set the number of outcomes"))
+        if context[0].casefold() == "attempts":
             options.append(("--turn", "Read requests for one recorded turn"))
     elif command == "status" and len(context) == 3 and context[0].casefold() == "attempts" and context[1] == "--turn":
         options = [("--before", "Read older requests"), ("--limit", "Set the number of requests")]
-    elif (command == "status" and len(context) == 2 and context[0].casefold() == "attempts"
+    elif (command == "status" and len(context) == 2 and context[0].casefold() in {"attempts", "latency"}
           and provider_instance_name(context[1])):
         options = [("--limit", "Set the number of outcomes")]
     else:

@@ -4829,6 +4829,12 @@ recorded request retains its eight latest outcomes. Unrecorded observations
 are available in the original terminal process. The view uses local metadata
 such as model, status code and elapsed time. It makes no provider request.
 
+Use `/status latency [INSTANCE] [--limit N]` for outcome counts and p50/p95
+timing by provider instance and model. It reads up to 50 recent retained
+outcomes and shows how many returns had a timing sample. Percentiles use
+observed time from route resolution to finish for returned attempts. Current
+process observations and journaled conversation observations have their own rows.
+
 For one recorded turn, use `/status attempts --turn TURN_ID` in that
 conversation, or `wairu turn attempts TURN_ID [--json]` from the same
 workspace. This shows requests refused before sending and requests still

@@ -132,6 +132,43 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
     assert source.read_text() == fixture.EXPECTED and not model.failures and len(model.requests) == 2
 
 
+def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    from tests.integration.test_repl_route_picker import Script
+
+    model = Script()
+    with fixture.serve(model) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
+        command = [
+            str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite",
+            "--provider", "deepseek", "--model", fixture.MODEL, "--session", "owner",
+            "--record-turns", "--tui-backend", "avui",
+        ]
+        with Peer(command, env, tmp_path, 45, tmp_path / "record.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Reply with the fixture answer.\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        with Peer(command, env, tmp_path, 45, tmp_path / "latency.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/status latency deepseek\r")
+            peer.terminal(b"Provider Latency")
+            peer.terminal(b"1/1 returned")
+            peer.terminal(b"1/1 returns timed")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert len(model.requests) == 1 and not model.failures
+
+
 def test_avui_usage_keeps_an_interrupted_spending_hold_after_switching_budgets(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
