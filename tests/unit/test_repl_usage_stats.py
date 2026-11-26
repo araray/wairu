@@ -61,6 +61,9 @@ def test_saved_provider_history_filters_across_requests_without_leaving_conversa
 
     append("workspace", "owner", "first", [primary, *([backup] * 7)], count=9)
     append("workspace", "owner", "second", [backup])
+    _record(journal, "workspace", "second", 2, {
+        "step": 0, "attempt_sequence": 2, "observed_routes": 1, "routes": [primary], "capture_open": True,
+    })
     append("workspace", "neighbor", "other-parent", [primary])
     append("other-workspace", "owner", "other-workspace", [primary])
     latest = conversation_provider_attempts(journal, "workspace", "owner", limit=2)

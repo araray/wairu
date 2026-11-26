@@ -420,6 +420,17 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         assert timeline["journal_tail"] == roster["through_seq"]
         assert timeline["batch_events"][-1]["parent_result_sealed"]
         assert timeline["batch_events"][-1]["generation"] == expected_generation
+        if cut == "partial":
+            for member in (2, 3):
+                requests = [entry for entry in timeline["worker_events"]
+                            if entry["kind"] == "attempt.started" and entry["member"] == member]
+                original = next(entry for entry in requests if entry["generation"] == 1 and entry["step"] == 1)
+                [route] = original["provider_diagnostics"]["routes"]
+                assert route["outcome"] == "unconfirmed"
+                assert route["http"]["exchanges"] == [{"exchange": 1, "outcome": "unconfirmed"}]
+                retried = [entry for entry in requests if entry["generation"] == expected_generation]
+                assert retried and all(entry["provider_diagnostics"]["routes"][-1]["outcome"] == "returned"
+                                       for entry in retried)
         if cut == "sealed":
             from wairu.sessions.swarm_timeline import format_swarm_timeline
 

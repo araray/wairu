@@ -826,7 +826,7 @@ def test_council_trace_links_guarded_dispatches_to_their_seats(routes, observati
     ]
 
 
-def reviewing_process(root, budget, entered, stream_http=None):
+def reviewing_process(root, budget, entered, stream_http=None, capture=True):
     with pytest.MonkeyPatch.context() as patches:
         config, sends = routes.__wrapped__(root, patches, SimpleNamespace(param="budgeted"))
 
@@ -847,8 +847,10 @@ def reviewing_process(root, budget, entered, stream_http=None):
             "--config", str(config), "council", "run", "--question", "Interrupted private question",
             "--option", "A", "--option", "B",
             "--seat", seats[0], "--seat", seats[1],
-            "--budget", budget, "--record", "--trace-file", str(root / "killed.jsonl"),
-            *(["--guarded-stream", "--trace-http-bodies", "10"] if stream_http else []),
+            "--budget", budget, "--record",
+            *(["--trace-file", str(root / "killed.jsonl")] if capture else []),
+            *(["--guarded-stream"] if stream_http else []),
+            *(["--trace-http-bodies", "10"] if stream_http and capture else []),
         ])
 
 
@@ -897,6 +899,48 @@ def test_killed_council_leaves_a_provider_attempt_linked_to_the_held_reservation
     assert all(value not in output.read_text() for value in (
         "kimi", "deepseek", item["reservation_id"], result["council_id"], result["run"], budget,
     ))
+
+
+def test_killed_council_retains_the_live_http_checkpoint_without_a_trace(routes, observations):
+    from llmcore.api import LLMCore
+
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.trace_timeline import inspect_timeline
+
+    if not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
+        pytest.skip("requires llmcore guarded streams")
+    config, _ = routes
+    workspace = str(config.parent)
+    journal = default_journal()
+    budget = create("0.0002")
+    context = multiprocessing.get_context("spawn")
+    entered = context.Event()
+    child = context.Process(target=reviewing_process, args=(config.parent, budget, entered, "deepseek", False))
+    child.start()
+    try:
+        assert entered.wait(20) and child.is_alive()
+        [stream] = journal.streams(workspace, "council")
+        deadline = time.monotonic() + 8
+        while True:
+            report = inspect_timeline([], journal=journal, workspace=workspace, council_id=stream["id"])
+            [start] = [row for row in report["events"] if row["kind"] == "seat.started" and row["ordinal"] == 1]
+            if start.get("provider_diagnostics", {}).get("routes", [{}])[-1].get("http", {}).get("exchanges"):
+                break
+            assert time.monotonic() < deadline and child.is_alive()
+            time.sleep(0.025)
+    finally:
+        if child.is_alive():
+            child.kill()
+        child.join(10)
+
+    result = cli(["council", "timeline", stream["id"]])
+    [retained] = [row for row in result["events"] if row["sequence"] == start["sequence"]]
+    assert retained == start and "return_sequence" not in retained and result["captures"] == []
+    [route] = retained["provider_diagnostics"]["routes"]
+    assert route["outcome"] == "unconfirmed"
+    assert route["http"]["exchanges"] == [{"exchange": 1, "status_code": 200, "outcome": "unconfirmed"}]
+    assert "Interrupted private question" not in json.dumps(result) and not list(config.parent.glob("*.jsonl"))
+    assert cli(["budget", "show", budget])["held"] > 0
 
 
 @pytest.mark.parametrize("provider", ["deepseek", "kimi"])

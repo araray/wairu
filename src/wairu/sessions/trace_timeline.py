@@ -8,7 +8,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from wairu.sessions.journal import SessionJournal, default_journal
-from wairu.sessions.recorded_provider import provider_diagnostic_lines
+from wairu.sessions.recorded_provider import (
+    provider_diagnostic_lines,
+    provider_outcomes_for_turn_in,
+)
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION,
     shell_detached,
@@ -168,6 +171,11 @@ def _journal_timeline(journal, workspace, stream, category, needed):
                     writer = JournalWriter(journal, workspace, parent, category, stream)
                     workflow = council_workflow_receipts(db, writer, body)
                 council.accept(tail, kind, body)
+            for sequence, summary in provider_outcomes_for_turn_in(db, stream, council=True).items():
+                entry = council.entries.get(sequence)
+                if (entry and entry["kind"] in ("seat.started", "facilitator.started")
+                        and entry.get("round") == summary["step"] + 1 and "return_sequence" not in entry):
+                    entry["provider_diagnostics"] = {key: summary[key] for key in ("observed_routes", "routes")}
         return council.entries, {}, tail, workflow
     except (FileNotFoundError, sqlite3.Error) as exc:
         raise ValueError(f"Recorded {category} journal unavailable in this workspace") from exc

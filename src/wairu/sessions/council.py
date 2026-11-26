@@ -11,6 +11,7 @@ import re
 import sqlite3
 import uuid
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -55,7 +56,7 @@ from wairu.sessions.council_sources import (
 )
 from wairu.sessions.council_usage import council_budget_snapshot, council_owner_prefix
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
-from wairu.sessions.recorded_provider import ProviderObservation, observe_provider_options
+from wairu.sessions.recorded_provider import observe_provider_options, record_provider_outcomes
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
 from wairu.sessions.swarm_routes import pool_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule, RouteScheduler, SchedulePaused
@@ -347,7 +348,7 @@ async def _ask(
     trace_inputs: dict | None = None,
     guarded_stream: bool = False,
     schedule: MemberSchedule | None = None,
-    observe_attempts: bool = False,
+    provider_capture=None,
 ) -> dict:
     record = {"requested": seat.target, "resolved": None, "usage": None}
     if guarded_stream:
@@ -364,29 +365,29 @@ async def _ask(
             chat, council_inputs=(trace_inputs, system, brief) if trace_inputs is not None else None,
             **(trace_scope or {}),
         ) if trace else {}
-        diagnostics = ProviderObservation() if observe_attempts else None
-        if diagnostics is not None:
-            observation = observe_provider_options(chat, observation, diagnostics)
-        request = chat(
-            brief,
-            system_message=system,
-            **({"pool": seat.pool.name} if seat.pool else
-               {"target": f"{seat.target}#{seat.instance}" if seat.instance else seat.target}),
-            save_session=False,
-            enable_rag=False,
-            tools=None,
-            **{_output_cap_parameter(llm, seat): 1200},
-            **({"spend_guard": guard} if guard else {}),
-            **({"stream": True} if guarded_stream else {}),
-            **({"request_schedule": schedule} if schedule else {}),
-            **({"expected_destinations": destinations} if destinations else {}),
-            **observation,
-        )
-        try:
-            text, usage = await asyncio.wait_for(request, timeout=seat_seconds)
-        finally:
-            if diagnostics is not None and (summary := diagnostics.summary()):
-                record["provider_diagnostics"] = summary
+        async with provider_capture or nullcontext() as diagnostics:
+            if diagnostics is not None:
+                observation = observe_provider_options(chat, observation, diagnostics)
+            request = chat(
+                brief,
+                system_message=system,
+                **({"pool": seat.pool.name} if seat.pool else
+                   {"target": f"{seat.target}#{seat.instance}" if seat.instance else seat.target}),
+                save_session=False,
+                enable_rag=False,
+                tools=None,
+                **{_output_cap_parameter(llm, seat): 1200},
+                **({"spend_guard": guard} if guard else {}),
+                **({"stream": True} if guarded_stream else {}),
+                **({"request_schedule": schedule} if schedule else {}),
+                **({"expected_destinations": destinations} if destinations else {}),
+                **observation,
+            )
+            try:
+                text, usage = await asyncio.wait_for(request, timeout=seat_seconds)
+            finally:
+                if diagnostics is not None and (summary := diagnostics.summary()):
+                    record["provider_diagnostics"] = summary
     except asyncio.TimeoutError:
         if guarded_stream and guard.admissions:
             return {**record, "status": "budget_unconfirmed", "error": "Seat timed out before confirming spend"}
@@ -545,7 +546,7 @@ def _facilitator_plan(text, prior, number, *, choose_order):
 async def _facilitate(
     llm, facilitator, material, system, number, seat_seconds, guard, publish, *,
     sort_brief_keys, ordinals, source_seal_sequence, choose_order=False,
-    trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None, observe_attempts=False,
+    trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None, writer=None,
 ) -> dict:
     prior = material["previous_round"]
     brief = json.dumps(
@@ -582,7 +583,8 @@ async def _facilitate(
     reply = await _ask(
         llm, facilitator, brief, system, seat_seconds, guard, trace=trace,
         guarded_stream=guarded_stream, schedule=schedule, trace_inputs=trace_inputs,
-        observe_attempts=observe_attempts,
+        provider_capture=(record_provider_outcomes(writer, number - 1, started, start_kind="facilitator.started")
+                          if writer else None),
         trace_scope={"participant": "facilitator", "round": number, "brief_revision": revision, "attempt": attempt},
     )
     receipt.update(reply)
@@ -1152,9 +1154,7 @@ async def deliberate(
             guard = await guard_for(f"round/{number}/seat/{seat.name}{suffix}")
             source_ids = source_packet["seats"][seat.name] if source_packet else []
             started = None
-            if trace or (
-                writer and (facilitator or preset or owner_review or source_packet or guarded_stream or worktree_review)
-            ):
+            if trace or writer:
                 started = await publish(
                     f"start:{number}:{seat.name}",
                     "seat.started",
@@ -1184,7 +1184,8 @@ async def deliberate(
             reply = await _ask(
                 llm, seat, brief, seat_system, seat_seconds, guard, trace=trace, guarded_stream=guarded_stream,
                 schedule=schedule_for(ordinals[seat.name]), trace_inputs=trace_inputs,
-                observe_attempts=writer is not None,
+                provider_capture=(record_provider_outcomes(writer, number - 1, started, start_kind="seat.started")
+                                  if writer else None),
                 trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
                              "attempt": attempt, "seat": ordinals[seat.name]},
             )
@@ -1290,7 +1291,7 @@ async def deliberate(
                 attempt=moderator_attempt,
                 guarded_stream=guarded_stream,
                 schedule=schedule_for(len(seats) + 1),
-                observe_attempts=writer is not None,
+                writer=writer,
             )
             if agenda is None:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()

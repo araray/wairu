@@ -853,9 +853,12 @@ observed routes for each recorded model request. `/recovery` shows the
 latest request's observed routes in order, including fallback, HTTP status
 when reported by the adapter, and elapsed time when measured. `/status`
 shows the latest observed route on a pending turn. These rows are available
-after restart without enabling trace capture. A process can exit before an
-observation is saved. Reply verification and spending still come from their
-own receipts.
+after restart without enabling trace capture. Wairu saves checkpoints as
+the HTTP request, response headers, and response end are observed, and
+updates the summary when the model attempt exits. After a hard stop, the
+last saved checkpoint can show an HTTP status with an unconfirmed reply.
+Reply verification, retry eligibility, and spending come from their own
+receipts.
 
 `/status attempts [INSTANCE]`, `/recovery`, and `wairu turn recovery TURN_ID --json`
 also show the HTTP exchanges observed for each saved route on supported adapters.
@@ -2242,7 +2245,8 @@ prints the same detail as `--tree`. The default CLI output is JSON. The view
 reads local journals and displays available batch receipts for older workers.
 On new recorded worker requests, the selected model-start receipt also
 shows the observed routes, HTTP exchanges, and response endings for that
-worker and generation. The summary is saved when the request exits.
+worker and generation. The request's last saved checkpoint survives a
+worker interruption, and a later retry has its own receipt.
 
 For richer provider and prepared-input traces, add `--trace-workers` to a
 recorded or resumed lite run with an existing `--trace-dir`. Use `--trace-http`
@@ -2923,9 +2927,10 @@ after checking both links against the local journal.
 ### Investigate a recorded council across captures
 
 Use `/council timeline COUNCIL_ID` in AVUI to select a saved voter or
-facilitator result by round and request. Their observed routes, HTTP statuses,
-response endings, and timings appear in the local journal view. Use
-`wairu council timeline COUNCIL_ID --tree` for the same view in the shell.
+facilitator request or result by round. Their observed routes, HTTP statuses,
+response endings, and timings appear in the local journal view. When a vote
+is interrupted, select its request start to see the last saved checkpoint.
+Use `wairu council timeline COUNCIL_ID --tree` for the same view in the shell.
 
 To add private captures, create them with `--trace-file` when opening,
 reviewing, or resuming the council. Either timeline command can use

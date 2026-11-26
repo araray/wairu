@@ -60,14 +60,14 @@ class SessionJournal:
         self.path = directory / "sessions.sqlite3"
 
     @contextmanager
-    def transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, write: bool = False, timeout: float = 5.0) -> Iterator[sqlite3.Connection]:
         if write:
             self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             _create_private_database(self.path)
         elif not self.path.is_file():
             raise FileNotFoundError("No local session journal")
         uri = self.path.absolute().as_uri() + ("?mode=rw" if write else "?mode=ro")
-        with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=timeout)) as db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             version = db.execute("PRAGMA user_version").fetchone()[0]

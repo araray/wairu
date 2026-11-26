@@ -4,6 +4,8 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from threading import Event
+from time import monotonic, sleep
 
 import pytest
 
@@ -161,3 +163,69 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
             assert peer.process.wait(timeout=10) == 0
     assert len(script.requests) == 1 and not script.failures
     assert private.encode() not in log.read_bytes() + reopened.read_bytes()
+
+
+def test_installed_avui_keeps_http_boundaries_when_the_stream_is_killed(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from tests.integration.test_guarded_coding_recovery import guarded_coding
+    from wairu.sessions.turn_recovery import read_turn_recovery
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu Next entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    allow_headers, release = Event(), Event()
+    tail = b"data: [DONE]\n\n"
+    partial = (
+        b'data: {"id":"open-stream","object":"chat.completion.chunk","model":"deepseek-chat",'
+        b'"choices":[{"index":0,"delta":{"content":"An unfinished fixture response."},"finish_reason":null}]}\n\n'
+    )
+
+    def respond(request, wire):
+        if not allow_headers.wait(25):
+            return
+        request.send_response(200)
+        request.send_header("Content-Type", "text/event-stream")
+        request.send_header("Content-Length", str(len(partial) + len(tail)))
+        request.end_headers()
+        request.wfile.write(partial)
+        request.wfile.flush()
+        release.wait(25)
+
+    workspace = str(tmp_path)
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+
+    def checkpoint(test):
+        deadline = monotonic() + 10
+        while monotonic() < deadline:
+            if report := read_turn_recovery(journal, workspace, parent="owner"):
+                for route in report.get("provider_outcome", {}).get("routes", ()):
+                    for exchange in route.get("http", {}).get("exchanges", ()):
+                        if test(exchange):
+                            return report, route, exchange
+            sleep(0.025)
+        pytest.fail("The HTTP checkpoint did not appear while the stream was held")
+
+    with guarded_coding(tmp_path, "deepseek", "deepseek-chat", respond=respond) as harness:
+        command = [str(entry), "--config", str(harness.config), "run", "--engine", "lite",
+                   "--record-turns", "--tui-backend", "avui", "--session", "owner"]
+        try:
+            with Peer(command, harness.env, tmp_path, 45, tmp_path / "held-http.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"Check the held response.\r")
+                _, route, exchange = checkpoint(lambda row: "status_code" not in row)
+                assert route["outcome"] == "unconfirmed" and exchange == {"exchange": 1, "outcome": "unconfirmed"}
+                allow_headers.set()
+                active, route, exchange = checkpoint(lambda row: row.get("status_code") == 200)
+                assert active["coordinator_active"] and route["outcome"] == exchange["outcome"] == "unconfirmed"
+                peer.kill()
+        finally:
+            allow_headers.set()
+            release.set()
+        result = harness.cli("turn", "recovery", active["turn_id"], "--json")
+        assert not result["coordinator_active"] and result["recovery"]["retry_eligible"]
+        assert result["provider_outcome"] == active["provider_outcome"]
+        assert "capture_open" not in json.dumps(result) and "An unfinished fixture response." not in json.dumps(result)
+        assert len(harness.calls) == 1

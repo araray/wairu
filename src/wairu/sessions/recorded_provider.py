@@ -44,8 +44,10 @@ class RecordedProviderAttempt:
 class ProviderObservation:
     """Collect bounded observations for one dispatched model request."""
 
-    def __init__(self):
+    def __init__(self, checkpoint):
         self.resolved = None
+        self._current = None
+        self._checkpoint = checkpoint
         self.routes = deque(maxlen=_LIMIT)
         self.count = 0
         self._wire = HttpProjection()
@@ -64,11 +66,17 @@ class ProviderObservation:
             self.resolved = identity, stamp
             self._wire.attempts.clear()
             self._wire_capability = None
+            self._current = {
+                "instance": fields.get("configured_instance") or fields.get("provider"),
+                "model": fields.get("model"), "outcome": "unconfirmed",
+            }
+            self._publish()
             return
         active = self.resolved and self.resolved[0] == identity
         if fields["phase"] == "adapter_entered":
             if active:
                 self._wire_capability = fields.get("http_observation")
+                self._publish()
             return
         route = {
             "instance": fields.get("configured_instance") or fields.get("provider"),
@@ -80,9 +88,12 @@ class ProviderObservation:
             route["status_code"] = fields["status_code"]
         if active and (wire := summarize_wire(self._wire.attempts.pop(identity[1], None), self._wire_capability)):
             route["http"] = wire
+        if active:
+            self._current = self.resolved = None
         if _valid_route(route):
             self.count += 1
             self.routes.append(route)
+            self._publish()
 
     def observe_http(self, event):
         if self._wire_capability != "enabled" or self.resolved is None:
@@ -94,13 +105,26 @@ class ProviderObservation:
                 # The producer's drop counter belongs to the combined callback.
                 # Gaps in our own projection are determined by sequence.
                 self._wire.accept({**fields, "http_dropped_before": 0}, {})
+                if fields["http_phase"] != "progress":
+                    self._publish()
         except (TypeError, ValueError):
             self._wire.attempts.clear()
             self._wire_capability = None
 
+    def _publish(self):
+        if summary := self.summary():
+            self._checkpoint(summary)
+
     def summary(self):
-        if self.routes:
-            return {"observed_routes": self.count, "routes": list(self.routes)}
+        routes, count = list(self.routes), self.count
+        if _valid_route(self._current):
+            route = dict(self._current)
+            if wire := summarize_wire(self._wire.attempts.get(self.resolved[0][1]), self._wire_capability):
+                route["http"] = wire
+            routes.append(route)
+            count += 1
+        if routes:
+            return {"observed_routes": count, "routes": routes[-_LIMIT:]}
         return None
 
 
@@ -159,23 +183,42 @@ def observe_provider_options(method, options, observation: ProviderObservation):
 
 
 @asynccontextmanager
-async def record_provider_outcomes(turn, step, sequence):
-    observation = ProviderObservation()
+async def record_provider_outcomes(writer, step, sequence, *, start_kind="attempt.started"):
+    """Persist the latest boundary without making the provider callback wait for disk."""
+    pending = task = None
+
+    async def flush():
+        nonlocal pending
+        while pending is not None:
+            result, pending = pending, None
+            await asyncio.to_thread(_record, writer.journal, writer.workspace, writer.id, sequence, result,
+                                    category=writer.category, start_kind=start_kind)
+
+    def checkpoint(summary, *, final=False):
+        nonlocal pending, task
+        pending = {"step": step, "attempt_sequence": sequence, **summary}
+        if not final:
+            pending["capture_open"] = True
+        if task is None or task.done():
+            task = asyncio.create_task(flush())
+
+    observation = ProviderObservation(checkpoint)
     token = _active.set(observation)
     try:
-        yield
+        yield observation
     finally:
         _active.reset(token)
         if summary := observation.summary():
-            result = {"step": step, "attempt_sequence": sequence, **summary}
-            await asyncio.to_thread(
-                _record, turn.journal, turn.workspace, turn.id, sequence, result, category=turn.category,
-            )
+            checkpoint(summary, final=True)
+        if task is not None:
+            await asyncio.shield(task)
 
 
-def _record(journal, workspace, turn_id, sequence, result, *, category="coding"):
+def _record(journal, workspace, turn_id, sequence, result, *, category="coding", start_kind="attempt.started"):
     try:
-        with journal.transaction(write=True) as db:
+        # A live update can be superseded by a later boundary. Keep its lock
+        # wait short so it cannot delay final persistence under contention.
+        with journal.transaction(write=True, timeout=0.25 if result.get("capture_open") else 5.0) as db:
             db.execute("""
                 CREATE TABLE IF NOT EXISTS coding_provider_outcomes (
                     turn_id TEXT NOT NULL,
@@ -186,10 +229,13 @@ def _record(journal, workspace, turn_id, sequence, result, *, category="coding")
                 ) WITHOUT ROWID
             """)
             db.execute("""
-                INSERT OR IGNORE INTO coding_provider_outcomes (turn_id, attempt_seq, result)
+                INSERT INTO coding_provider_outcomes (turn_id, attempt_seq, result)
                 SELECT s.id, a.seq, ? FROM streams s JOIN events a ON a.stream=s.id
-                WHERE s.id=? AND s.workspace=? AND s.category=? AND a.seq=? AND a.kind='attempt.started'
-            """, (json.dumps(result), turn_id, workspace, category, sequence))
+                WHERE s.id=? AND s.workspace=? AND s.category=? AND a.seq=? AND a.kind=?
+                ON CONFLICT(turn_id, attempt_seq) DO UPDATE SET result=excluded.result
+                WHERE CASE WHEN json_valid(coding_provider_outcomes.result)
+                    THEN json_type(coding_provider_outcomes.result, '$.capture_open')='true' ELSE 0 END
+            """, (json.dumps(result), turn_id, workspace, category, sequence, start_kind))
     except (OSError, sqlite3.Error, ValueError) as exc:
         logger.debug("Recorded provider outcome unavailable (%s)", type(exc).__name__)
 
@@ -210,16 +256,20 @@ def provider_outcomes_in(db, turn_id, *, attempt_sequence, step):
     return _decode_outcome(row["result"], attempt_sequence, step)
 
 
-def provider_outcomes_for_turn_in(db, turn_id):
+def provider_outcomes_for_turn_in(db, turn_id, *, council=False):
     if not _has_outcomes(db):
         return {}
+    kinds = ("seat.started", "facilitator.started") if council else ("attempt.started", None)
     return {
         row["attempt_seq"]: result
         for row in db.execute("""
-            SELECT o.attempt_seq, o.result, json_extract(a.body,'$.step') AS step
+            SELECT o.attempt_seq, o.result,
+                   CASE a.kind WHEN 'seat.started' THEN json_extract(a.body,'$.round') - 1
+                               WHEN 'facilitator.started' THEN json_extract(a.body,'$.for_round') - 1
+                               ELSE json_extract(a.body,'$.step') END AS step
             FROM coding_provider_outcomes o JOIN events a ON a.stream=o.turn_id AND a.seq=o.attempt_seq
-            WHERE o.turn_id=? AND a.kind='attempt.started'
-        """, (turn_id,))
+            WHERE o.turn_id=? AND a.kind IN (?,?)
+        """, (turn_id, *kinds))
         if (result := _decode_outcome(row["result"], row["attempt_seq"], row["step"])) is not None
     }
 
@@ -229,11 +279,13 @@ def _decode_outcome(raw, attempt_sequence, step):
         result = json.loads(raw)
     except (TypeError, ValueError):
         return None
+    if isinstance(result, dict) and result.get("capture_open") is True:
+        result.pop("capture_open")
     return result if valid_provider_outcome(result, attempt_sequence=attempt_sequence, step=step) else None
 
 
 def conversation_provider_attempts(journal, workspace, parent, *, instance=None, limit):
-    """Read recent finished routes in reverse conversation append order."""
+    """Read recent observed routes in reverse conversation append order."""
     if type(limit) is not int or not 1 <= limit <= 50:
         raise ValueError("Invalid provider attempt history limit")
     attempts = []
@@ -254,11 +306,8 @@ def conversation_provider_attempts(journal, workspace, parent, *, instance=None,
                 ORDER BY p.position DESC LIMIT ?
             """, (*scope, instance, instance, limit))
             for row in rows:
-                try:
-                    result = json.loads(row["result"])
-                except (TypeError, ValueError):
-                    continue
-                if not valid_provider_outcome(result, attempt_sequence=row["seq"], step=row["step"]):
+                result = _decode_outcome(row["result"], row["seq"], row["step"])
+                if result is None:
                     continue
                 omitted = result["observed_routes"] - len(result["routes"])
                 for route in reversed(result["routes"]):
