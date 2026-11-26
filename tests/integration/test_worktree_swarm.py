@@ -81,6 +81,88 @@ main()
 """
 
 
+def test_operator_manifest_launches_recovers_and_continues_an_isolated_writer(tmp_path):
+    from benchmarks import replacement as fixture
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    (origin / "source.txt").write_text("original\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    host = tmp_path / "host"
+    host.write_text(f"#!{sys.executable}\n" + HOST)
+    host.chmod(0o700)
+
+    class Script:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            users = [row["content"] for row in messages if row["role"] == "user"]
+            names = {tool["function"]["name"] for tool in body.get("tools") or []}
+            if any("Review the origin" in user for user in users):
+                assert "patch_file" not in names
+                if pair := fixture.native_feedback(messages, "outside"):
+                    assert "original" not in pair[-1][1]
+                    return "Read-only reviewer verified. GOAL_COMPLETE"
+                return "outside", "read_file_lines", {"path": str(checkout / "source.txt")}
+            assert "patch_file" in names
+            if any("Inspect your saved checkout" in user for user in users):
+                if pair := fixture.native_feedback(messages, "follow-read"):
+                    assert "writer output" in pair[-1][1]
+                    return "Confirmed the original checkout. GOAL_COMPLETE"
+                return "follow-read", "read_file_lines", {"path": "source.txt"}
+            if pair := fixture.native_feedback(messages, "edit"):
+                assert "post_image_observed" in pair[-1][1]
+                return "Edited the isolated checkout. GOAL_COMPLETE"
+            if pair := fixture.native_feedback(messages, "before"):
+                return "edit", "patch_file", {
+                    "path": "source.txt", "old_string": "original", "new_string": "writer output",
+                    "expected_revision": json.loads(pair[-1][1])["revision"],
+                }
+            return "before", "read_file_lines", {"path": "source.txt"}
+
+    script = Script()
+    with fixture.serve(script) as base:
+        env, _ = fixture.configure("wairu", tmp_path, base)
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as stream:
+            stream.write(f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n')
+
+        def command(args, *, cut=False):
+            options = {**env, **({"CUT_WRITER_RESULT": "1"} if cut else {})}
+            outcome = fixture.invoke(host, ["--config", str(config), *args], options, origin, 45)
+            code, expired, stdout, stderr = outcome
+            assert not expired and code == (-signal.SIGKILL if cut else 0), (stdout + stderr).decode(errors="replace")
+            return None if cut else json.loads(stdout)
+
+        assignment = command(["worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt"])["assignment"]
+        manifest = tmp_path / "swarm.json"
+        manifest.write_text(json.dumps({
+            "description": "Check mixed operator work", "prompt_template": "{{item}}",
+            "items": ["Review the origin", "Edit your assigned source"],
+            "model": f"deepseek:{fixture.MODEL}", "member_worktrees": [None, assignment],
+        }))
+        command(["swarm", "run", "--manifest", str(manifest)], cut=True)
+        assert (checkout / "source.txt").read_text() == "writer output\n"
+        assert (origin / "source.txt").read_text() == "original\n"
+        [batch] = command(["swarm", "list"])
+        retry = ["swarm", "resume", batch["id"], "--generation", "1", "--member", "2", "--retry-unknown"]
+        roster = command(retry)
+        reader, writer = roster["members"]
+        assert reader.get("generation", 1) == 1 and writer["generation"] == 2
+        assert writer["worktree"]["assignment"] == assignment and writer["state"] == "completed"
+        follow = command(["swarm", "follow", writer["agent_id"], "Inspect your saved checkout"])
+        [continued] = follow["members"]
+        assert continued["agent_id"] == writer["agent_id"] and continued["worktree"]["assignment"] == assignment
+        assert continued["state"] == "completed"
+
+    assert not script.failures
+
+
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
 def test_managed_worker_recovers_a_move_after_the_destination_link(tmp_path, monkeypatch, guarded):
     pytest.importorskip("avui")

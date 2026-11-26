@@ -1232,7 +1232,7 @@ for a `pool:NAME` route. The unbudgeted path uses persistent llmcore storage for
 native recovery.
 
 In the owner terminal, `/swarm launch --manifest reviews.json` starts the same
-read-only batch as a background job. You can keep chatting and leave the
+batch as a background job. You can keep chatting and leave the
 terminal while it runs. Use `/swarm status BATCH_ID` to check the roster and
 `/swarm result BATCH_ID MEMBER [--generation N]` to read a worker's saved
 result as soon as it settles. The same command is available from a shell as
@@ -5636,6 +5636,20 @@ the schedule history. The daemon and standalone handoff worker read the
 same schedules and share the occurrence receipts.
 
 #### Give a swarm worker a writable worktree
+
+To launch writers directly, create managed assignments with `wairu worktree
+create`, then put their IDs in `member_worktrees` in the JSON manifest. Use
+one entry per fresh item. For example, `"member_worktrees": [null, "ASSIGNMENT_ID"]`
+keeps the first worker read-only in the origin and gives the second its own
+checkout. The Files plugin's configured roots must cover that checkout. A
+read-only Grimoire role can still be assigned to the reviewer.
+
+Run `wairu swarm run --manifest reviews.json` or `/swarm launch --manifest
+reviews.json` in the owner terminal. Use `wairu swarm resume BATCH --generation
+N --member M` to recover the writer's original assignment. After it settles
+with a saved checkout, `wairu swarm follow AGENT_ID "INSTRUCTION"` continues
+the same worker there. In AVUI, the saved-reviewer picker can select a writer
+from a background batch launched by that conversation.
 
 Create a clean managed worktree for each writer and grant its ID in the lite
 REPL or AVUI session.

@@ -105,6 +105,7 @@ class SubagentsPlugin(WairuPlugin):
         # Live parent context (wired post-dispatcher via configure_parent).
         self._llmcore: Any = None
         self._parent_dispatcher: Any = None
+        self._review_reader_roots: dict[str, list[str]] | None = None
         self._provider: Optional[str] = None
         self._model: Optional[str] = None
         self._escalation_manager: Any = None
@@ -128,6 +129,7 @@ class SubagentsPlugin(WairuPlugin):
         model: Optional[str] = None,
         escalation_manager: Any = None,
         on_child_activity: Any = None,
+        review_reader_roots: dict[str, list[str]] | None = None,
     ) -> None:
         """Wire the live parent-session context (F10).
 
@@ -145,6 +147,8 @@ class SubagentsPlugin(WairuPlugin):
         """
         if dispatcher is not None:
             self._parent_dispatcher = dispatcher
+        if review_reader_roots is not None:
+            self._review_reader_roots = review_reader_roots
         self._provider = provider
         self._model = model
         if escalation_manager is not None:
@@ -471,6 +475,14 @@ class SubagentsPlugin(WairuPlugin):
             allow_default=self._allow_tools,
             persona_allow=parent.tool_allowlist,
         )
+        if self._review_reader_roots is not None:
+            bounded = []
+            for definition, source in scoped:
+                if roots := self._review_reader_roots.get(definition.name):
+                    reader = copy(definition.handler.__self__)
+                    reader.allowed_dirs = list(roots)
+                    bounded.append((replace(definition, handler=getattr(reader, definition.name)), source))
+            scoped = bounded
         policy = {
             "readers": {
                 td.name: sorted(

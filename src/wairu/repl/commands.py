@@ -1761,6 +1761,7 @@ class REPLCommandHandler:
         help=(
             "Review with parallel workers in one turn. /swarm TASK\n"
             "/swarm launch --manifest PATH [--preset NAME]\n"
+            "A manifest can assign managed worktree IDs through member_worktrees.\n"
             '/swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE]\n'
             "/swarm launch [--model INSTANCE:MODEL ... | --preset NAME]    Open an AVUI assignment draft\n"
             "In AVUI, F2 chooses models and roles or named preset profiles. F5 reloads the preset.\n"

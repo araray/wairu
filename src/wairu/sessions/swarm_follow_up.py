@@ -28,6 +28,7 @@ class SavedReviewer:
 def can_follow_review(row):
     return (row.get("state") in {"completed", "failed"}
             and bool((row.get("result") or {}).get("transcript"))
+            and (not row.get("worktree") or bool(row["result"].get("worktree_checkpoint")))
             and not row.get("continued_as") and not row.get("stop_requested_at")
             and all(message["state"] == "delivered" for message in row.get("messages", ())))
 
@@ -101,9 +102,12 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
             _require_source(pins[0] if len(pins) == 1 else None, expected)
             _require_pins(pins, expected_pins)
             saved_budget = _original_budget([replay.get("budget_id")], budget)
+            worktrees = marker.get("worktrees", [])
+            fresh_count = sum(value is not None for value in args.get("member_worktrees", ()))
             return saved_budget, OperatorSubmission.bind(
                 workspace, request_id, args, saved_budget, readers=marker.get("readers"),
                 destinations=marker.get("destinations"), source_pins=marker.get("source_pins"),
+                continued_worktrees=worktrees[:len(worktrees) - fresh_count],
             )
     reviewers = [_settled_reviewer(journal, workspace, agent) for agent in args["resume_agent_ids"]]
     pins = [row[3] for row in reviewers]
@@ -113,7 +117,10 @@ def bind_operator_follow(journal, workspace, args, request_id, *, expected=None,
     if not args.get("items") and all(row[0]["version"] == 3 for row in reviewers):
         grants = _bound_follow_up(reviewers)
         return grants.budget, grants.submission(workspace, request_id, args)
-    return budget, OperatorSubmission.bind(workspace, request_id, args, budget, source_pins=pins)
+    worktrees = [row[2]["worktree"]["assignment"] for row in reviewers if row[2].get("worktree")]
+    return budget, OperatorSubmission.bind(
+        workspace, request_id, args, budget, source_pins=pins, continued_worktrees=worktrees,
+    )
 
 
 def _require_pins(pins, expected):
@@ -161,7 +168,7 @@ def _settled_reviewer(journal, workspace, agent, *, jobs=None):
     ):
         raise ValueError("Use a saved background reviewer from this conversation")
     if not marker or marker["version"] == 2:
-        raise ValueError("Use a read-only operator review worker with swarm follow")
+        raise ValueError("Use a manifest-submitted operator worker with swarm follow")
     roster = read_swarm(journal, workspace, batch)
     row = roster["members"][ordinal - 1]
     if row["agent_id"] != agent or not can_follow_review(row):

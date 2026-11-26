@@ -1,4 +1,4 @@
-"""Read-only swarm batches submitted by the operator without a parent model call."""
+"""Swarm batches submitted by the operator without a parent model call."""
 
 from __future__ import annotations
 
@@ -26,11 +26,12 @@ from wairu.sessions.swarm_routes import (
     pool_grant,
     split_route,
 )
+from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, member_worktrees
 
 _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids",
     "model", "member_models", "role", "member_roles",
-    "preset", "worker", "member_workers",
+    "preset", "worker", "member_workers", "member_worktrees",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
@@ -95,6 +96,19 @@ def validate_submission(args, *, preset: str | None = None) -> dict:
     )
     if "resume_agent_ids" in args:
         args["resume_agent_ids"] = instructions
+    if "member_worktrees" in args:
+        choices = args["member_worktrees"]
+        if (not items or not isinstance(choices, list) or len(choices) != len(items)
+                or any(value is not None and (not isinstance(value, str) or not ASSIGNMENT_ID.fullmatch(value))
+                       for value in choices)):
+            raise ValueError("Supply one managed worktree ID or null per fresh item in member_worktrees")
+        assignments = [value for value in choices if value is not None]
+        if len(assignments) != len(set(assignments)):
+            raise ValueError("Use a distinct managed worktree ID for each writer")
+        if not assignments:
+            args.pop("member_worktrees")
+        elif "preset" in args:
+            raise ValueError("Use explicit model and role fields for a writable swarm")
     for common, per_member in (("model", "member_models"), ("role", "member_roles"), ("worker", "member_workers")):
         if not args.keys() & {common, per_member}:
             continue
@@ -131,9 +145,11 @@ class OperatorSubmission:
     readers: dict | None = None
     destinations: dict | None = None
     source_pins: list | None = None
+    worktrees: tuple[str, ...] = ()
 
     @classmethod
-    def bind(cls, workspace, request_id, args, budget, *, readers=None, destinations=None, source_pins=None):
+    def bind(cls, workspace, request_id, args, budget, *, readers=None, destinations=None, source_pins=None,
+             continued_worktrees=()):
         key = uuid.UUID(request_id).hex if request_id is not None else uuid.uuid4().hex
         batch = contract_digest({"parent": operator_parent(workspace), "request_id": key})[:32]
         ordered = {**args}
@@ -144,7 +160,13 @@ class OperatorSubmission:
             request.update(readers=readers, destinations=destinations)
         if source_pins is not None:
             request["source_pins"] = source_pins
-        return cls(batch, contract_digest(request), readers=readers, destinations=destinations, source_pins=source_pins)
+        worktrees = (*continued_worktrees, *(value for value in args.get("member_worktrees", ()) if value is not None))
+        if worktrees:
+            if len(worktrees) != len(set(worktrees)) or readers is not None or "preset" in args:
+                raise ValueError("Use distinct managed assignments and explicit routes for a writable swarm")
+            request["worktrees"] = worktrees
+        return cls(batch, contract_digest(request), readers=readers, destinations=destinations, source_pins=source_pins,
+                   worktrees=worktrees)
 
     def record(self):
         if self.tower_plan is not None:
@@ -152,7 +174,8 @@ class OperatorSubmission:
         if self.readers is not None:
             return {"version": 3, "sha256": self.sha256, "readers": self.readers, "destinations": self.destinations,
                     **({"source_pins": self.source_pins} if self.source_pins is not None else {})}
-        return {"version": 1, "sha256": self.sha256,
+        return {"version": 4 if self.worktrees else 1, "sha256": self.sha256,
+                **({"worktrees": list(self.worktrees)} if self.worktrees else {}),
                 **({"source_pins": self.source_pins} if self.source_pins is not None else {})}
 
 
@@ -167,7 +190,7 @@ def valid_reader_grants(workspace, readers):
 def operator_admission(body, workspace):
     if "worker_replay_scope" in body and (
         type(body["worker_replay_scope"]) is not int or body["worker_replay_scope"] != OPERATOR_REPLAY_SCOPE
-        or not isinstance(body.get("operator_submission"), dict) or body["operator_submission"].get("version") not in (1, 3)
+        or not isinstance(body.get("operator_submission"), dict) or body["operator_submission"].get("version") not in (1, 3, 4)
         or not (routes := manifest_routes(body)) or not all(pinned_route(route) for route in routes)
     ):
         raise ValueError("Invalid route-scoped worker replay admission")
@@ -179,15 +202,20 @@ def operator_admission(body, workspace):
 
         validate_launch(body, workspace, marker)
         return marker
-    if (not isinstance(marker, dict) or type(marker.get("version")) is not int or marker["version"] not in (1, 3)
-            or marker.keys() - {"source_pins"}
-               != ({"version", "sha256", "readers", "destinations"} if marker["version"] == 3 else {"version", "sha256"})
+    extra = {1: set(), 3: {"readers", "destinations"}, 4: {"worktrees"}}
+    if (not isinstance(marker, dict) or type(marker.get("version")) is not int or marker["version"] not in extra
+            or marker.keys() - {"source_pins"} != {"version", "sha256"} | extra[marker["version"]]
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
             or body.get("session_id") != operator_parent(workspace)
             or not body.get("member_routes") or not (body.get("worker_checkpoint") or body.get("worker_transport"))
-            or any(field in body for field in ("parent_effect", "member_worktrees", "fork", "peer_group", "peer_messages",
-                                               "task_board", "wake_request", "nested_reviewers"))):
+            or any(field in body for field in ("parent_effect", "fork", "peer_group", "peer_messages",
+                                               "task_board", "wake_request", "nested_reviewers"))
+            or ("member_worktrees" in body) != (marker["version"] == 4)):
         raise ValueError("Invalid operator swarm admission")
+    if marker["version"] == 4:
+        assignments = [binding["assignment"] for binding in member_worktrees(body) if binding]
+        if not assignments or assignments != marker["worktrees"]:
+            raise ValueError("The writable swarm differs from its admitted worktree assignments")
     if marker["version"] == 3:
         if not valid_reader_grants(workspace, marker["readers"]) or body.get("policy", {}).get("readers") != marker["readers"]:
             raise ValueError("The background swarm exceeds its admitted reader scope")
@@ -283,7 +311,8 @@ def _reader_roots_still_granted(granted, allowed):
 
 
 async def operator_swarm(client, journal, workspace, config, runtime, *, routes, budget, roles, worker_preset=None,
-                         worktrees=None, tower_survey_only=False, allow_peers=False, reader_grants=None):
+                         worktrees=None, tower_survey_only=False, allow_peers=False, reader_grants=None,
+                         operator_writers=False):
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.plugins.builtin.shell import ShellPlugin
     from wairu.plugins.builtin.subagents import SubagentsPlugin
@@ -292,18 +321,21 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
     from wairu.sessions.tool_dispatch import ToolDispatcher
 
     settings = config.get("wairu", {})
-    if reader_grants is not None and (worktrees or not valid_reader_grants(workspace, reader_grants)):
+    if reader_grants is not None and ((worktrees and not operator_writers) or not valid_reader_grants(workspace, reader_grants)):
         raise ValueError("Invalid background swarm reader grants")
     tools = []
-    plugins = [("files", FilesPlugin)] if worktrees else [("files", FilesPlugin), ("shell", ShellPlugin)]
+    reader_roots = {} if operator_writers else None
+    plugins = [("files", FilesPlugin), ("shell", ShellPlugin)]
+    if worktrees and not operator_writers:
+        plugins = [("files", FilesPlugin)]
     if tower_survey_only:
         plugins = []
-    names = WORKTREE_READS | WORKTREE_EDITS if worktrees else _READERS
+    names = (_READERS | WORKTREE_EDITS if operator_writers else WORKTREE_READS | WORKTREE_EDITS) if worktrees else _READERS
     for name, plugin_type in plugins:
         section = settings.get("plugins", {}).get(name, {})
-        if worktrees:
+        if worktrees and name == "files":
             if not section.get("enabled", True):
-                raise ValueError("Tower writers require the native files plugin")
+                raise ValueError("Managed worktree writers require the native files plugin")
         else:
             roots = workspace_reader_roots(section, Path(workspace))
             if not roots:
@@ -311,10 +343,18 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
             section = {**section, "allowed_dirs": roots}
         plugin = plugin_type(section)
         await plugin.initialize()
+        if reader_roots is not None:
+            roots = workspace_reader_roots({"allowed_dirs": plugin.allowed_dirs}, Path(workspace))
         for tool in plugin.get_tools():
             if tool.name not in names:
                 continue
-            if reader_grants is not None:
+            if reader_roots is not None and tool.name in _READERS:
+                granted = roots if reader_grants is None else reader_grants.get(tool.name, [])
+                if not await asyncio.to_thread(_reader_roots_still_granted, granted, roots):
+                    raise ValueError("The configured reader roots have changed")
+                if granted:
+                    reader_roots[tool.name] = granted
+            elif reader_grants is not None and not operator_writers:
                 granted = reader_grants.get(tool.name)
                 if not granted:
                     continue
@@ -334,7 +374,7 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
     workers = SubagentsPlugin(settings.get("subagents", {}))
     await workers.initialize()
     workers.set_llmcore(client)
-    workers.configure_parent(dispatcher=dispatcher)
+    workers.configure_parent(dispatcher=dispatcher, review_reader_roots=reader_roots)
     scoped, policy = workers.review_scope()
     if reader_grants is not None and policy["readers"] != reader_grants:
         raise ValueError("The configured swarm readers have changed")

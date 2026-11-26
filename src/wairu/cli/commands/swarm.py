@@ -99,7 +99,7 @@ def remove_capacity(
 
 async def _coordinate_operator(
     ctx, journal, workspace, routes, budget, action, *, roles=(), preset_selector=None, recovering_preset=False,
-    reader_grants=None,
+    reader_grants=None, worktrees=None,
 ):
     from llmcore.exceptions import LLMCoreError
 
@@ -108,7 +108,7 @@ async def _coordinate_operator(
 
     options = ctx.obj or {}
     config = options.get("early_config", {})
-    if preset_selector is not None or recovering_preset or reader_grants is not None:
+    if preset_selector is not None or recovering_preset or reader_grants is not None or worktrees:
         from wairu.config.resolver import resolve_config
 
         config = resolve_config(options.get("config_path"), scope="runtime").values
@@ -132,7 +132,7 @@ async def _coordinate_operator(
             swarm = await operator_swarm(
                 client, journal, workspace, config, runtime, routes=grants, budget=budget,
                 roles=roles or None, worker_preset=preset,
-                reader_grants=reader_grants,
+                reader_grants=reader_grants, worktrees=worktrees, operator_writers=bool(worktrees),
             )
             return await action(swarm)
         finally:
@@ -143,7 +143,10 @@ async def _coordinate_operator(
 
 def _submit_operator(ctx, journal, workspace, args, budget, request_id, *, expected_submission=None, submission=None):
     if submission is None:
-        submission = OperatorSubmission.bind(workspace, request_id, args, budget)
+        if args.get("resume_agent_ids"):
+            budget, submission = bind_operator_follow(journal, workspace, args, request_id, budget=budget)
+        else:
+            submission = OperatorSubmission.bind(workspace, request_id, args, budget)
     if expected_submission is not None and submission.sha256 != expected_submission:
         raise ValueError("The swarm manifest changed after launch. Submit the current manifest with a new request ID.")
     if operator_manifest(journal, workspace, submission.batch, submission=submission):
@@ -175,6 +178,7 @@ def _submit_operator(ctx, journal, workspace, args, budget, request_id, *, expec
         result = asyncio.run(_coordinate_operator(
             ctx, journal, workspace, routes, budget, launch, roles=roles, preset_selector=selector,
             reader_grants=follow_reader_grants(journal, workspace, submission),
+            worktrees=submission.worktrees,
         ))
         if not operator_manifest(journal, workspace, submission.batch, submission=submission):
             raise ValueError(result.get("error", "Swarm submission was refused"))
@@ -194,7 +198,7 @@ def run_swarm(
     local_job: str | None = typer.Option(None, "--local-job", hidden=True),
     local_owner: str | None = typer.Option(None, "--local-owner", hidden=True),
 ) -> None:
-    """Run the exact read-only assignments in a JSON manifest without a parent model call."""
+    """Run the exact assignments in a JSON manifest without a parent model call."""
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         submission = None
@@ -306,6 +310,7 @@ def resume_swarm(
             ctx, journal, workspace, routes, opening.get("budget_id"), recover,
             recovering_preset=recovering_preset,
             reader_grants=opening["operator_submission"].get("readers"),
+            worktrees=opening["operator_submission"].get("worktrees"),
         ))
         if "batch_id" not in result:
             raise ValueError(result.get("error", "Swarm recovery was refused"))

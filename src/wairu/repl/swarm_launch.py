@@ -265,7 +265,7 @@ class OperatorSwarmLaunch:
                 reviewed_preset=self.reviewed_preset,
             )
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
-        if self.continued:
+        if args.get("resume_agent_ids"):
             budget, submission = self._bind_follow_up(jobs, args)
         else:
             budget = self.budget
