@@ -29,6 +29,12 @@ SWARM_USAGE = "wairu.swarm.usage.v1"
 _OWNER = re.compile(r"generation/([1-9][0-9]*)/member/([1-9][0-9]*)")
 _HELD = {"reserved", "started", "unknown"}
 _UNCONFIRMED = {"started", "unknown"}
+_ASSIGNMENT_LABELS = {
+    "completed": "completed", "failed": "failed", "cancelled": "cancelled",
+    "started": "started without result", "queued": "awaiting start",
+    "unresolved": "closed without result", "superseded": "superseded without result",
+}
+_AWAITING_RESULT = {"queued", "started"}
 _BUFFERED_END = {
     "attempt.settled": "observed",
     "attempt.reconciled": "reconciled",
@@ -238,6 +244,35 @@ def _totals(rows: list[dict], metered: bool) -> dict:
     }
 
 
+def _assignment_outcomes(roster, member, generation) -> dict[str, int]:
+    """Project the admitted assignments, including those with no model receipt."""
+    current, states = {}, {}
+    for event in roster:
+        kind, version = event["kind"], event["generation"]
+        if kind in {"batch.opened", "batch.resumed"}:
+            selected = range(1, event["roster_size"] + 1) if kind == "batch.opened" else event["selected_members"]
+            for ordinal in selected:
+                previous = current.get(ordinal)
+                if states.get(previous) in _AWAITING_RESULT:
+                    states[previous] = "superseded"
+                current[ordinal] = ordinal, version
+                states[ordinal, version] = "queued"
+        elif kind == "member.started":
+            states[event["member"], version] = "started"
+        elif kind == "member.result":
+            states[event["member"], version] = event["outcome"]
+        elif kind == "batch.closed":
+            for assignment in current.values():
+                if states[assignment] in _AWAITING_RESULT:
+                    states[assignment] = "unresolved"
+    return dict(Counter(state for (ordinal, version), state in states.items()
+                        if (member is None or ordinal == member) and (generation is None or version == generation)))
+
+
+def format_assignment_outcomes(states: dict[str, int]) -> str:
+    return " · ".join(f"{states[state]:,} {label}" for state, label in _ASSIGNMENT_LABELS.items() if states.get(state))
+
+
 def _batch_usage_in(db, receipt, member=None, generation=None):
     events, manifest, roster, starts = swarm_batch_events(db, receipt, member)
     latest = roster[-1]["generation"]
@@ -248,7 +283,10 @@ def _batch_usage_in(db, receipt, member=None, generation=None):
         _guarded_rows(db, receipt, manifest, starts, member) if budget is not None else
         [*_buffered_rows(db, receipt, manifest, starts, member), *_legacy_rows(events, roster, starts)]
     )
-    return {"through_seq": roster[-1]["sequence"], "current_generation": latest, "budget_id": budget}, rows
+    return {
+        "through_seq": roster[-1]["sequence"], "current_generation": latest, "budget_id": budget,
+        "assignments": _assignment_outcomes(roster, member, generation),
+    }, rows
 
 
 def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, generation=None, details=False) -> dict:
@@ -322,12 +360,14 @@ def read_conversation_swarm_usage(
 ) -> dict | None:
     """Read review trees and detached jobs for a conversation or one exact recorded turn."""
     rows, batches = [], {}
+    assignments = Counter()
     background_batches, review_jobs = 0, []
     jobs = ProcessJobs(journal, workspace, parent)
     try:
         with review_job_snapshot(journal, jobs) as (db, has_reviews):
             for receipt, root in _coding_batches(db, journal, workspace, parent, turn_id):
-                _, attempts = _batch_usage_in(db, receipt)
+                identity, attempts = _batch_usage_in(db, receipt)
+                assignments.update(identity["assignments"])
                 rows.extend(attempts)
                 batches[receipt.id] = root
             if has_reviews:
@@ -351,7 +391,8 @@ def read_conversation_swarm_usage(
                         continue
                     operator_admission(json.loads(row["body"]), workspace)
                     receipt = swarm_reader(journal, db, workspace, row["id"])
-                    _, attempts = _batch_usage_in(db, receipt)
+                    identity, attempts = _batch_usage_in(db, receipt)
+                    assignments.update(identity["assignments"])
                     rows.extend(attempts)
                     batches[receipt.id] = receipt.id
                     background_batches += 1
@@ -368,6 +409,7 @@ def read_conversation_swarm_usage(
             ledger.append(row)
     return {
         "batches": len(batches), "background_batches": background_batches, **_totals(rows, False),
+        "assignments": dict(assignments),
         "spending": _totals(ledger, True) if ledger else None,
         "routes": {route: _totals(attempts, False) for route, attempts in by_route.items()},
         **({"roots": list(dict.fromkeys(batches.values())), "jobs": review_jobs} if turn_id is not None else {}),
@@ -442,6 +484,8 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
     if report["generation"] or report["member"]:
         lines.append(f"Selection · generation {report['generation'] or 'all'} · member {report['member'] or 'all'}")
     lines.append(f"Workspace budget {report['budget_id']}" if report["metered"] else "No local spending budget")
+    if assignments := format_assignment_outcomes(report.get("assignments", {})):
+        lines.append(f"Assignments · {assignments}")
     lines.append(_summary(report) if report["usage_entries"] else "No recorded usage for this selection.")
     members = report["members"]
     attempts = report.get("attempts", ())

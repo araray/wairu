@@ -924,13 +924,18 @@ def _turn_swarm_rows(workspace: str, parent: str, turn_id: str, *, details: bool
 
 
 def _swarm_usage_rows(label: str, report: dict, *, details: bool = True) -> Rows:
+    from wairu.sessions.swarm_usage import format_assignment_outcomes
+
     batches = report["batches"]
     scope = f"{batches:,} {'batch' if batches == 1 else 'batches'}"
     if background := report.get("background_batches"):
         scope += f" ({background:,} background)"
     if jobs := report.get("jobs"):
         scope += f" · {len(jobs):,} {'job' if len(jobs) == 1 else 'jobs'} admitted"
-    return _saved_coordination_rows(label, scope, report, details=details)
+    rows = _saved_coordination_rows(label, scope, report, details=details)
+    if assignments := format_assignment_outcomes(report.get("assignments", {})):
+        rows.insert(1, (f"{label} assignments", assignments))
+    return rows
 
 
 def _saved_council_rows(workspace: str, parent: str | None) -> Rows:

@@ -46,6 +46,34 @@ def test_worker_receipts_require_workspace_parent_and_deterministic_identity(tmp
         inspect_swarm_timeline(journal, "/local", batch, 1)
 
 
+def test_swarm_usage_lists_assignments_without_model_receipts_across_recovery(tmp_path):
+    from wairu.sessions.swarm_usage import format_swarm_usage, read_swarm_usage
+
+    journal = SessionJournal(tmp_path / "journal")
+    batch = "b" * 32
+    scope = {"workspace": str(tmp_path), "parent": "owner", "category": "swarm", "stream": batch}
+    events = [
+        ("batch.opened", {"version": 1, "items": ["review", "peer", "queued"]}),
+        ("member.started", {"ordinal": 1}),
+        ("member.result", {"ordinal": 2, "result": {"ok": True}}),
+        ("batch.resumed", {"generation": 2, "ordinals": [1], "retry_unknown": True}),
+        ("member.started", {"generation": 2, "ordinal": 1}),
+        ("batch.closed", {"generation": 2, "state": "partial"}),
+    ]
+    for seq, (kind, body) in enumerate(events):
+        journal.append(**scope, expected_tail=seq, command=str(seq), kind=kind, body=body)
+        if kind == "member.started" and seq == 1:
+            active = read_swarm_usage(journal, scope["workspace"], batch)
+            assert active["usage_entries"] == 0
+            assert active["assignments"] == {"started": 1, "queued": 2}
+
+    final = read_swarm_usage(journal, scope["workspace"], batch)
+    assert final["assignments"] == {"completed": 1, "superseded": 1, "unresolved": 2}
+    selected = read_swarm_usage(journal, scope["workspace"], batch, member=1, generation=2, details=True)
+    assert selected["assignments"] == {"unresolved": 1} and selected["attempts"] == []
+    assert "Assignments · 1 closed without result" in format_swarm_usage(selected)
+
+
 def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(tmp_path):
     from wairu.sessions.recorded_provider import _record
 

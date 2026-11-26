@@ -1096,6 +1096,8 @@ settled local charges, and holds by member and generation. Started and
 unknown charges remain visible in the held amount after recovery. The
 default includes all generations, and `--attempts` shows the receipts that
 support the totals. Unbudgeted swarms show observed tokens where available.
+Assignment counts include workers that have yet to start or finish. The
+member and generation filters apply to assignments and usage receipts.
 The report shows cache reads, reasoning tokens and fees where the provider
 reports them. The fee subtotal includes the number of requests with a fee.
 In `wairu swarm attach BATCH_ID`, Tab to the composer and use `/usage`
