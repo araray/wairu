@@ -35,6 +35,7 @@ FINAL = "Q01_CODING_COMPLETE"
 TITLE = "Generate the session title from this JSON array of human messages"
 MAIN_STEPS = ("read", "edit", "verify", "finish")
 RATE_LIMIT_CUTS = {"post-edit-429": (2, "edit"), "post-verifier-429": (3, "verifier")}
+RESTART_CUTS = tuple(f"{cut}-restart" for cut in RATE_LIMIT_CUTS)
 TOOLS = {
     "wairu": ("read_file_lines", "edit_file", "run_command"),
     "kimi": ("Read", "Edit", "Bash"),
@@ -229,6 +230,7 @@ class RateLimitedCoding(CodingScript):
         self.rejected_at = None
         self.rejected_request = None
         self.retried_at = None
+        self.retried_at_ms = None
         self.retried_request = None
         self.verifier_runs_at_refusal = None
 
@@ -248,7 +250,7 @@ class RateLimitedCoding(CodingScript):
                 429, {"message": "Rate limit exceeded", "type": "rate_limit_error"},
                 headers={"Retry-After": str(self.retry_after)},
             )
-        self.retried_at, self.retried_request = time.monotonic(), body
+        self.retried_at, self.retried_at_ms, self.retried_request = time.monotonic(), time.time_ns() // 1_000_000, body
         return answer
 
     def report(self):
@@ -520,17 +522,98 @@ def recorded_rate_limit_retry(root, turn, step):
         return False
 
 
+def pending_rate_limit_retry(root, step):
+    path = root / "home/.local/share/wairu/journal/sessions.sqlite3"
+    if not path.is_file():
+        return None
+    with contextlib.closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0.15)) as db:
+        try:
+            row = db.execute(
+                """SELECT s.id,e.seq,e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
+                WHERE s.category='coding' AND e.kind='attempt.throttled_retry'""",
+            ).fetchone()
+        except sqlite3.OperationalError:
+            # The process can still be publishing the initial journal schema.
+            return None
+    if row is not None:
+        turn, sequence, payload = row
+        proof = json.loads(payload)
+        if proof["step"] == step:
+            return turn, sequence, proof["retry_at_ms"]
+
+
+def interrupt_cooldown(command, flags, env, root, script, timeout):
+    """Kill after the durable 429 transition, before a second model admission."""
+    with subprocess.Popen(
+        [command, *flags], cwd=script.workspace, env=env, start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    ) as host:
+        deadline = time.monotonic() + timeout
+        boundary = None
+        try:
+            while host.poll() is None and time.monotonic() < deadline:
+                boundary = pending_rate_limit_retry(root, script.step)
+                if boundary is not None:
+                    break
+                time.sleep(0.025)
+        finally:
+            if host.poll() is None:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(host.pid, signal.SIGKILL)
+            stdout, stderr = host.communicate(timeout=5)
+    (root / "killed.stdout").write_bytes(stdout)
+    (root / "killed.stderr").write_bytes(stderr)
+    if boundary is None or host.returncode != -signal.SIGKILL:
+        return None
+    return boundary
+
+
+def resume_cooldown(command, flags, env, root, script, timeout):
+    boundary = interrupt_cooldown(command, flags, env, root, script, timeout)
+    checks = {"interrupted_at_retry_receipt": False}
+    if boundary is None:
+        return (1, False, b"", b"Did not interrupt at a recorded 429 cooldown."), checks
+    turn, sequence, retry_at = boundary
+    checks["interrupted_at_retry_receipt"] = (
+        len(script.requests) == script.step + 1 and pending_rate_limit_retry(root, script.step) == boundary
+        and time.time_ns() // 1_000_000 < retry_at
+    )
+    recovered = invoke(command, ["turn", "recovery", turn, "--json"], env, script.workspace, timeout)
+    (root / "recovery.json").write_bytes(recovered[2])
+    recovery = json.loads(recovered[2]) if recovered[0] == 0 else {}
+    pending = recovery.get("recovery") or {}
+    checks["cooldown_visible_after_restart"] = (
+        recovery.get("coordinator_active") is False
+        and pending.get("source") == "rate_limit" and pending.get("retry_at_ms") == retry_at
+        and pending.get("authorization_sequence") == sequence and len(script.requests) == script.step + 1
+    )
+    mtime = (script.workspace / "quote.py").stat().st_mtime_ns
+    resume = [*flags[:2], "--engine", "lite", "--provider", "deepseek", "--model", MODEL,
+              "--allowed-tools", ",".join(TOOLS["wairu"]), "--output-format", "json",
+              "--resume-turn", turn, "--trace-file", str(root / "restored.jsonl")]
+    outcome = invoke(command, resume, env, script.workspace, timeout)
+    final = final_record("wairu", outcome[2])
+    checks["same_turn_after_restart"] = bool(final and final.get("turn_id") == turn)
+    checks["edit_not_repeated_after_restart"] = (script.workspace / "quote.py").stat().st_mtime_ns == mtime
+    checks["restarted_retry_waits_for_saved_deadline"] = script.retried_at_ms is not None and script.retried_at_ms >= retry_at
+    return outcome, checks
+
+
 def run_arm(arm, command, build, root, timeout, *, cut="control"):
     root.mkdir(mode=0o700)
     workspace = root / "workspace"
-    throttle = cut in RATE_LIMIT_CUTS
+    restart = cut in RESTART_CUTS
+    throttle_cut = cut.removesuffix("-restart")
+    throttle = throttle_cut in RATE_LIMIT_CUTS
     counter = root / "verifier-runs"
     seed(workspace, verifier_counter=counter if throttle else None)
     before = snapshot(workspace)
     before_git = git_state(workspace)
     if grade(workspace, before)["held_out_pass"]:
         raise ValueError("Held-out verifier must fail before the edit")
-    script = RateLimitedCoding(arm, workspace, cut, counter) if throttle else CodingScript(arm, workspace)
+    script = RateLimitedCoding(arm, workspace, throttle_cut, counter) if throttle else CodingScript(arm, workspace)
+    if restart:
+        script.retry_after = 12
     with serve(script) as base:
         env, flags = configure(arm, root, base)
         if throttle and arm == "wairu":
@@ -542,7 +625,12 @@ def run_arm(arm, command, build, root, timeout, *, cut="control"):
             if code or expired:
                 raise ValueError("Could not configure the fixture's Wairu provider slot")
         script.started = time.monotonic()
-        exit_code, timed_out, stdout, stderr = invoke(command, flags, env, workspace, timeout)
+        restart_checks = {}
+        if restart:
+            outcome, restart_checks = resume_cooldown(command, flags, env, root, script, timeout)
+        else:
+            outcome = invoke(command, flags, env, workspace, timeout)
+        exit_code, timed_out, stdout, stderr = outcome
         elapsed = time.monotonic() - script.started
         main_requests = len(script.requests)
         final = final_record(arm, stdout)
@@ -578,6 +666,7 @@ def run_arm(arm, command, build, root, timeout, *, cut="control"):
     if throttle:
         evidence = script.report()
         checked = {
+            **restart_checks,
             "coding_contract": coding_pass,
             f"saved_{script.effect}_exchange": evidence[f"same_native_{script.effect}_exchange"],
             "retry_after_honored": evidence["retry_after_honored"],
@@ -618,6 +707,8 @@ def run_suite(runner, description, *, cuts=(), cut_help="Withhold this model res
     selected = {arm: getattr(options, arm) for arm in TOOLS if getattr(options, arm)}
     if not selected or not math.isfinite(options.timeout) or options.timeout <= 0:
         parser.error("Select at least one arm and a positive timeout")
+    if cuts and options.cut in RESTART_CUTS and set(selected) != {"wairu"}:
+        parser.error("The 429 restart cuts require the recorded Wairu profile. Select --wairu alone.")
     for command, _ in selected.values():
         path = Path(command)
         if not path.is_absolute() or not path.is_file() or not os.access(path, os.X_OK):
@@ -639,5 +730,5 @@ def run_suite(runner, description, *, cuts=(), cut_help="Withhold this model res
 
 
 if __name__ == "__main__":
-    sys.exit(run_suite(run_arm, __doc__, cuts=("control", *RATE_LIMIT_CUTS),
-                       cut_help="Run the baseline or reject the first request after the chosen tool with HTTP 429"))
+    sys.exit(run_suite(run_arm, __doc__, cuts=("control", *RATE_LIMIT_CUTS, *RESTART_CUTS),
+                       cut_help="Run the baseline, inject HTTP 429, or restart Wairu during its recorded cooldown"))

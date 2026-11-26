@@ -882,6 +882,11 @@ exact workspace diff, and the verifier count at refusal and completion. It
 records full request equality separately.
 For Wairu it also checks the durable retry receipt and replays the closed
 turn. Pass the executable and build label for each arm you want to compare.
+Use `post-edit-429-restart` or `post-verifier-429-restart` with `--wairu`
+alone to kill the host after it commits the retry receipt. The grader opens
+the saved turn with the original route and approval options and verifies that
+the same request waits for the saved deadline. It also checks that the edit
+and verifier each run once and that replay sends no new request.
 
 From the owner terminal, `/recovery` shows the pending turn's journal cursor,
 approval or question, tool work awaiting a result, and recorded provider or
