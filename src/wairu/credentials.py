@@ -619,6 +619,18 @@ def missing_provider_credential(session: Any, provider: str) -> dict[str, str] |
     return requirement
 
 
+def missing_recorded_provider_credential(
+    session: Any, provider: str | None, startup_provider: str | None = None,
+) -> dict[str, str] | None:
+    """Check the recorded destination and any credential needed to initialize its session."""
+    if not provider:
+        return None
+    if startup_provider and startup_provider != provider and getattr(session, "_llmcore", None) is None:
+        if requirement := missing_provider_credential(session, startup_provider):
+            return requirement
+    return missing_provider_credential(session, provider)
+
+
 def mark_private_provider_credentials(client, bindings: Mapping[str, _Binding]) -> None:
     """Record the source on the adapter that received the private key."""
     if bindings:

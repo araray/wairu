@@ -14,7 +14,7 @@ from wairu.sessions.coding_archive import archive_turn, describe_archive, inspec
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.session_history import SessionSelection
-from wairu.sessions.turn_recovery import format_turn_recovery, read_turn_recovery, resend_cursor
+from wairu.sessions.turn_recovery import format_turn_recovery, read_turn_recovery, recorded_turn_route, resend_cursor
 
 
 @dataclass(frozen=True)
@@ -70,16 +70,14 @@ class TurnRecovery:
         review = RecoveryReview(workspace, snapshot["turn_id"], snapshot["through_seq"]) if snapshot else None
         if snapshot and not snapshot["coordinator_active"]:
             provider = snapshot.get("recorded_route", {}).get("provider")
-            if requirement := await self._credential_requirement(provider):
+            if requirement := await self._credential_requirement(provider, snapshot.get("startup_provider")):
                 snapshot["credential_required"] = requirement
         return snapshot, review
 
-    async def _credential_requirement(self, provider):
-        from wairu.credentials import missing_provider_credential
+    async def _credential_requirement(self, provider, startup_provider):
+        from wairu.credentials import missing_recorded_provider_credential
 
-        if isinstance(provider, str) and provider:
-            return await asyncio.to_thread(missing_provider_credential, self._session, provider)
-        return None
+        return await asyncio.to_thread(missing_recorded_provider_credential, self._session, provider, startup_provider)
 
     async def configure_provider(self, observed: RecoveryReview) -> str:
         from wairu.credentials import register_provider_credential
@@ -89,7 +87,7 @@ class TurnRecovery:
             return "No pending recorded turn in this conversation."
         if await asyncio.to_thread(turn.claimed):
             raise ValueError("Another coordinator owns this turn.")
-        requirement = await self._credential_requirement(turn.opened.get("provider") if not turn.pool_name else None)
+        requirement = await self._credential_requirement(recorded_turn_route(turn).get("provider"), turn.opened.get("provider"))
         if requirement is None:
             return "The recorded provider has no missing key. Refresh recovery for the current state."
         _, message = await register_provider_credential(self._session, requirement["provider"], allow_session=True)

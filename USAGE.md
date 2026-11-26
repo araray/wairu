@@ -844,8 +844,11 @@ In AVUI, `/recovery pick` opens the report with actions for the current turn.
 **Review provider resend** opens the authorization for the displayed request.
 **Resume saved turn** reopens the turn and checks for a saved reply first.
 If the recorded provider needs a key, **Set key for PROVIDER** opens the
-hidden input and refreshes the recovery panel. It preserves the saved route
-and leaves any provider resend authorization for you to review separately.
+hidden input and refreshes the recovery panel. Smart-routed turns show the
+provider and model selected for that turn. If the conversation's startup
+provider also needs a key to reopen, recovery asks for that one first.
+Key setup preserves the saved route and leaves any provider resend authorization
+for you to review separately.
 **Review archive** shows how much history will be kept and which effects remain
 unresolved before you decide whether to keep that prefix. Use **Refresh recovery** after
 the turn advances and Esc to leave a review without authorizing anything.

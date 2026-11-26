@@ -32,6 +32,25 @@ def read_turn_recovery(journal, workspace, turn_id=None, *, parent=""):
         return None
 
 
+def recorded_turn_route(turn: CodingReceipts) -> dict[str, str]:
+    """Read the admitted request route independently of the conversation default."""
+    if turn.pool_name:
+        return {"pool": turn.pool_name}
+    if budget_route := turn.opened.get("budget_route"):
+        from wairu.sessions.swarm_routes import split_route
+
+        provider, model = split_route(budget_route["grant"])
+        return {"provider": provider, "model": model}
+    if saved := turn.opened.get("headless_route"):
+        choice = saved["choice"]
+        return {"provider": choice["provider"], "model": choice["model"]}
+    if not turn.interactive:
+        return {}
+    options = turn.opened.get("options") or {}
+    return {key: value for key in ("provider", "model")
+            if isinstance(value := options.get(key) or turn.opened.get(key), str) and value}
+
+
 def turn_recovery_in(db, turn, *, live, include_spending=True):
     snapshot = turn.provider_recovery_status(db)
     open_turn = not (turn.closed or turn.archived or turn.archive_request or turn.cancelled)
@@ -105,13 +124,11 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         approvals=approvals, approved=approved, questions=questions, effects=effects,
         context=context, blocked=blocked, settled_tools=len(turn.results),
     )
-    if turn.pool_name:
-        snapshot["recorded_route"] = {"pool": turn.pool_name}
-    elif turn.interactive and isinstance(provider := turn.opened.get("provider"), str) and provider:
-        route = {"provider": provider}
-        if isinstance(model := turn.opened.get("model"), str) and model:
-            route["model"] = model
+    if (route := recorded_turn_route(turn)) and ("provider" in route or "pool" in route):
         snapshot["recorded_route"] = route
+        startup = turn.opened.get("provider")
+        if turn.interactive and isinstance(startup, str) and startup and startup != route.get("provider"):
+            snapshot["startup_provider"] = startup
     if attempt := turn.provider_attempt:
         if outcome := provider_outcomes_in(db, turn.id, attempt_sequence=attempt["sequence"], step=attempt["step"]):
             snapshot["provider_outcome"] = outcome
@@ -185,6 +202,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
             lines.append(f"Recorded route · {selection}")
     if requirement := snapshot.get("credential_required"):
         detail = f"API key required for {_tool_text(requirement['provider'])}"
+        if requirement["provider"] != snapshot.get("recorded_route", {}).get("provider"):
+            detail += " to open this conversation"
         if env := requirement.get("environment_variable"):
             detail += f" · {_tool_text(env)}"
         lines.append(detail)
