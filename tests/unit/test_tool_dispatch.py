@@ -535,7 +535,7 @@ class TestExecuteTool:
 
         assert result["success"] is False
         assert result["error_code"] == "execution_failed"
-        assert "disk full" in result["error"]
+        assert "disk full" not in result["error"]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(("failure", "code"), [(TypeError("inner error"), "execution_failed"), (TimeoutError(), "timeout")])
@@ -886,7 +886,8 @@ class TestToolDispatcherRetry:
         result = await d.run_turn("post it", "SYS")
         assert handler.await_count == 1
         assert result.tools_executed[0]["success"] is False
-        assert "timed out" in result.tools_executed[0]["error"]
+        assert result.tools_executed[0]["error_code"] == "execution_failed"
+        assert "timed out after side effect" not in result.tools_executed[0]["error"]
 
     async def test_approved_non_idempotent_tool_executes_once_per_approval(self):
         """One HITL approval authorizes exactly one handler execution."""
@@ -927,7 +928,8 @@ class TestToolDispatcherRetry:
         result = await d.run_turn("write it", "SYS")
         assert handler.await_count == 1
         assert result.tools_executed[0]["success"] is False
-        assert "disk full" in result.tools_executed[0]["error"]
+        assert result.tools_executed[0]["error_code"] == "execution_failed"
+        assert "disk full" not in result.tools_executed[0]["error"]
 
     async def test_tool_returning_error_dict_is_not_retried(self):
         """A tool RETURNING an {"error": ...} payload is a success — no retry."""
@@ -1032,7 +1034,8 @@ class TestExecuteSourceTool:
         )
         result = await execute_source_tool(src, "t", {}, retry_policy=_FAST_RETRY)
         assert result["success"] is False
-        assert "boom" in result["error"]
+        assert result["error"] == "Tool t failed while executing."
+        assert result["error_code"] == "execution_failed"
 
     async def test_unknown_tool_becomes_error_dict(self):
         src = FakeToolSource([])

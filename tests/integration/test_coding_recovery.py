@@ -194,6 +194,12 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     reject = workspace / "proposal-repair"
     reject_case = reject.read_text() if reject.exists() else None
     handler_failure = (workspace / "handler-failure").exists()
+    legacy_error_feedback = (workspace / "legacy-error-feedback").exists()
+    if legacy_error_feedback and crash:
+        from wairu.cli.commands import print_cmd
+        from wairu.sessions.tool_outcomes import LEGACY_HOST_TOOL_VALIDATION_POLICY
+
+        print_cmd.HOST_TOOL_VALIDATION_POLICY = LEGACY_HOST_TOOL_VALIDATION_POLICY
     if handler_failure:
         from wairu.plugins.builtin.files import FilesPlugin
 
@@ -290,10 +296,15 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
         if handler_failure:
+            content = context[-1].content
             if feedback:
                 assert [row.tool_call_id for row in feedback] == ["failing-read"]
-                assert "Tool read_file_lines failed while executing" in feedback[0].content
-                assert "Invalid arguments" not in feedback[0].content
+                content = feedback[0].content
+            if feedback or content.startswith("=== read_file_lines FAILED ==="):
+                assert "Tool read_file_lines failed while executing." in content
+                assert ("[execution_failed]" in content) is not legacy_error_feedback
+                assert "private fixture implementation detail" not in content
+                assert "Invalid arguments" not in content
                 return {"message": {"role": "assistant", "content": "The read failed inside the tool."}}
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": "failing-read", "type": "function",
@@ -754,12 +765,19 @@ def test_recorded_host_rejection_survives_restart_after_settlement(workspace):
     assert (workspace / "answer.py").read_text() == "value = 1\n"
 
 
-def test_handler_failure_reaches_feedback_jsonl_and_trace_after_restart(workspace):
+@pytest.mark.parametrize("feedback", ["native", "flat", "historical"])
+def test_handler_failure_reaches_feedback_jsonl_and_trace_after_restart(workspace, feedback):
     (workspace / "handler-failure").touch()
+    if feedback == "flat":
+        with (workspace / "fixture.toml").open("a") as config:
+            config.write('\n[wairu.protocol]\ntool_role="off"\n')
+    elif feedback == "historical":
+        (workspace / "legacy-error-feedback").touch()
     turn = interrupted(workspace, "tool.result")
     key = turn.call_key(0, "failing-read")
     assert turn.results[key]["executed"] is True
     assert turn.results[key]["result"]["error_code"] == "execution_failed"
+    assert turn.results[key]["result"]["error"] == "Tool read_file_lines failed while executing."
     capture = workspace / "handler-failure.jsonl"
     entry = """
 from pathlib import Path

@@ -181,6 +181,7 @@ from wairu.sessions.tool_outcomes import (
     failed_tool_round,
     shell_detached,
     tool_effect_ok,
+    tool_error_summary,
     tool_failure,
     tool_outcome_ok,
 )
@@ -1109,12 +1110,14 @@ async def _run_tool_invocation(
         return tool_failure("timeout", f"Tool {tool_name} timed out while executing.")
     except Exception as e:
         logger.error("Tool %s raised %s", tool_name, type(e).__name__)
-        return tool_failure("execution_failed", f"Tool {tool_name} failed while executing: {e}")
+        return tool_failure("execution_failed", f"Tool {tool_name} failed while executing.")
 
 
 def format_tool_results_as_message(
     tool_results: list[dict[str, Any]],
     continuation: Optional[str] = None,
+    *,
+    include_error_code: bool = False,
 ) -> str:
     """Format tool execution results into a user-message string.
 
@@ -1133,6 +1136,7 @@ def format_tool_results_as_message(
             same instruction as the native tool-role path (risk register
             #4 — no unconditional constant append).  ``None`` appends
             nothing (bare formatting).
+        include_error_code: Include the recorded host classification in failure text.
 
     Returns:
         Formatted string describing all tool results.
@@ -1143,7 +1147,6 @@ def format_tool_results_as_message(
         tool_name = tr.get("tool_name", "unknown")
         success = tr.get("success", False)
         result = tr.get("result")
-        error = tr.get("error")
 
         if success:
             status = "executed successfully" if tool_outcome_ok(tool_name, tr) else "FAILED"
@@ -1155,7 +1158,7 @@ def format_tool_results_as_message(
             parts.append(f"=== end of {tool_name} output ===")
         else:
             parts.append(f"=== {tool_name} FAILED ===")
-            parts.append(f"Error: {error or 'unknown error'}")
+            parts.append(format_tool_result_content(tr, include_error_code=include_error_code))
             parts.append(f"=== end of {tool_name} output ===")
 
         parts.append("")  # blank line separator
@@ -1168,7 +1171,7 @@ def format_tool_results_as_message(
     return "\n".join(parts)
 
 
-def format_tool_result_content(tool_result: dict[str, Any]) -> str:
+def format_tool_result_content(tool_result: dict[str, Any], *, include_error_code: bool = False) -> str:
     """Format ONE tool result as the content of a ``role="tool"`` message (R-2).
 
     Same rendering as the matching block of
@@ -1186,7 +1189,9 @@ def format_tool_result_content(tool_result: dict[str, Any]) -> str:
     tool_name = tool_result.get("tool_name", "unknown")
     if tool_result.get("success", False):
         return _format_result_value(tool_name, tool_result.get("result"))
-    return f"Error: {tool_result.get('error') or 'unknown error'}"
+    code = tool_error_summary(tool_result).get("error_code") if include_error_code else None
+    prefix = f"[{code}] " if code else ""
+    return f"Error: {prefix}{tool_result.get('error') or 'unknown error'}"
 
 
 def _format_result_value(tool_name: str, result: Any) -> str:
@@ -2535,7 +2540,8 @@ class ToolDispatcher:
             self.coding_loop and self._context_window is None and self._retains_tool_requests()
             and getattr(self._llmcore, "supports_tool_proposal_validation", False) is True
         )
-        host_tool_validation = receipts is None or receipts.opened.get("host_tool_validation") == HOST_TOOL_VALIDATION_POLICY
+        host_validation_policy = receipts.opened.get("host_tool_validation") if receipts else HOST_TOOL_VALIDATION_POLICY
+        include_error_code = host_validation_policy == HOST_TOOL_VALIDATION_POLICY
         start = 0
         if receipts:
             if receipts.compact_feedback and not self._supports_required_feedback():
@@ -2575,8 +2581,8 @@ class ToolDispatcher:
                 runtime["repeated_tool_failure"] = policy
             if limit_synthesis:
                 runtime["tool_limit_synthesis"] = TOOL_LIMIT_SYNTHESIS_POLICY
-            if host_tool_validation:
-                runtime["host_tool_validation"] = HOST_TOOL_VALIDATION_POLICY
+            if host_validation_policy:
+                runtime["host_tool_validation"] = host_validation_policy
             if repair_tools:
                 runtime["tool_proposal_repair"] = 1
             legacy_digest = contract_digest(runtime)
@@ -2907,7 +2913,7 @@ class ToolDispatcher:
                     response_text = f"Tool round rejected: {exc}."
                     tool_calls = []
                     rejected_round = True
-                    if strict and host_tool_validation:
+                    if strict and host_validation_policy:
                         tool_rejection = {"reason": HOST_TOOL_REJECTION, "repair": False}
             tool_route = None
             if tool_calls:
@@ -3132,6 +3138,7 @@ class ToolDispatcher:
                 tool_calls, round_results, output_reader=bool(output_reader and any(
                     tool.name == OUTPUT_READER_TOOL for tool in llmcore_tools or []
                 )),
+                include_error_code=include_error_code,
             )
             if feedback_messages is not None and self._context_window is not None:
                 feedback_messages[0] = self._windowed_tool_request(feedback_messages[0], raw_response, response_text)
@@ -3151,7 +3158,9 @@ class ToolDispatcher:
             continuation = TOOL_STALL_SYNTHESIS if tool_stall else self._continuation
             if not tool_stall and limit_reached:
                 continuation = TOOL_LIMIT_SYNTHESIS
-            results_text = format_tool_results_as_message(round_results, continuation=continuation)
+            results_text = format_tool_results_as_message(
+                round_results, continuation=continuation, include_error_code=include_error_code,
+            )
             if feedback_messages is not None:
                 request_text = continuation
                 request_options = {
@@ -5556,7 +5565,7 @@ class ToolDispatcher:
         self,
         tool_calls: list[dict[str, Any]],
         round_results: list[dict[str, Any]],
-        *, output_reader: bool = False,
+        *, output_reader: bool = False, include_error_code: bool = False,
     ) -> Optional[list[Any]]:
         """Build the native tool-role feedback turn, or ``None`` (R-2).
 
@@ -5590,7 +5599,7 @@ class ToolDispatcher:
                 Message(role=Role.ASSISTANT, content="", tool_calls=calls_payload)
             ]
             for tr in round_results:
-                content = format_tool_result_content(tr)
+                content = format_tool_result_content(tr, include_error_code=include_error_code)
                 if output_reader:
                     for name, record in tr.get("output_artifacts", {}).items():
                         if artifact_id := record.get("artifact_id"):

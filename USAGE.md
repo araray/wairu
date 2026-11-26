@@ -106,6 +106,11 @@ an edit in a later assignment, and compare both results even when the service
 reuses a tool-call ID. Recorded coding turns check the feedback protocol on
 recovery. Resume with a build that supports the protocol used to save the turn.
 
+New Lite turns include a failure code in native and flattened tool feedback, such as
+`invalid_args`, `denied`, `stale_target`, or `execution_failed` when available.
+Unexpected tool exceptions produce a short generic failure message. Their
+implementation details stay out of model feedback and new tool receipts.
+
 #### Limit the tool schemas sent to the model
 
 Set a schema token budget for models with a smaller context window.

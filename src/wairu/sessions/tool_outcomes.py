@@ -5,7 +5,9 @@ from typing import Any
 from wairu.sessions.journal import contract_digest
 
 REPEATED_TOOL_FAILURE_POLICY = 1
-HOST_TOOL_VALIDATION_POLICY = 1
+LEGACY_HOST_TOOL_VALIDATION_POLICY = 1
+# Version 2 adds the failure code to the provider-bound tool result text.
+HOST_TOOL_VALIDATION_POLICY = 2
 DEFAULT_TOOL_ROUNDS = 5
 TOOL_LIMIT_SYNTHESIS_POLICY = 1
 HOST_TOOL_REJECTION = "host_validation"

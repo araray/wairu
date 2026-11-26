@@ -298,8 +298,7 @@ class TestToolRoleFeedback:
         assert [m.tool_call_id for m in extra[1:]] == ["call_1", "call_2"]
         assert extra[1].content == "fine"
         # The failed tool's result is an error content, still id-paired.
-        assert extra[2].content.startswith("Error:")
-        assert "kaput" in extra[2].content
+        assert extra[2].content == "Error: [execution_failed] Tool beta failed while executing."
 
     async def test_unknown_tool_result_is_paired_too(self):
         llm = ToolRoleLLMCore(
@@ -310,7 +309,7 @@ class TestToolRoleFeedback:
         await d.run_turn("go", "SYS")
         extra = llm.chat_calls[1]["extra_messages"]
         assert extra[1].tool_call_id == "call_x"
-        assert extra[1].content == "Error: Unknown tool: ghost"
+        assert extra[1].content == "Error: [unknown_tool] Unknown tool: ghost"
 
     async def test_format_tool_result_content_matches_legacy_rendering(self):
         tr = {
