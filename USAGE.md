@@ -4526,6 +4526,15 @@ the same override to launch Darwin from a recording-enabled profile.
 `wairu run --resume-turn ID` reopens the saved turn with recording enabled.
 Headless `wairu -p` uses its own `--record-turn` option.
 
+#### Generate workspace instructions
+
+Run `/init` after selecting a model. Wairu inspects the project and proposes
+an `AGENTS.md` at the nearest checkout root, or in the current directory
+outside Git. It reads existing instructions before proposing an update. File
+changes use the session's normal edit permissions and approvals.
+Set `scoped_instructions = true` in `[wairu.project]` to load `AGENTS.md`
+automatically on recorded turns.
+
 #### Choose providers and models in the terminal
 
 Start the local build with `/av/venvs/wairu/bin/wairu-next` for the AVUI

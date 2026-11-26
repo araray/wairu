@@ -1965,6 +1965,22 @@ class REPLCommandHandler:
         console.print("Use /steer TEXT in the owning or attached AVUI terminal while a recorded Lite turn runs.")
         return True
 
+    @command("init", help="Analyze this checkout and create or update its AGENTS.md through the normal edit review")
+    async def _cmd_init(self, args: str) -> bool:
+        from wairu.workspace_instructions import instruction_scope
+
+        if args.strip():
+            console.print("Use /init to analyze the current checkout.")
+        elif self.session.needs_model_selection:
+            console.print("Choose a model with /model before running /init.")
+        else:
+            root, _ = await asyncio.to_thread(instruction_scope, Path.cwd())
+            prompt = self.session._require_grimoire_runtime().render(
+                "wairu/repl/init_project", target=json.dumps(str(root / "AGENTS.md"), ensure_ascii=False),
+            )
+            await self.session._chat("/init", model_prompt=prompt)
+        return True
+
     @command(
         "swarm",
         help=(
