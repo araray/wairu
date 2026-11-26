@@ -181,6 +181,90 @@ async def test_socket_attachment_keeps_selection_and_draft_across_generation_cha
     assert not (observer / ".local/share/wairu/journal").exists()
 
 
+@pytest.mark.parametrize("move_during_compose", [False, True])
+async def test_socket_avui_messages_the_selected_workers_pinned_head(tmp_path, move_during_compose):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from tests.unit.test_swarm_addresses import continuation, open_batch
+    from wairu.sessions.swarm_addresses import read_worker_message
+
+    workspace, home, observer = (tmp_path / name for name in ("workspace", "host", "observer"))
+    workspace.mkdir()
+    observer.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    origin = await open_batch(journal, workspace=str(workspace))
+    worker = f"{origin.id}/1"
+    successor = SwarmReceipts(journal, str(workspace), origin.parent)
+    await successor.record("open", "batch.opened", continuation(origin, worker))
+    target = f"{successor.id}/1"
+    moved = SwarmReceipts(journal, str(workspace), origin.parent)
+    loop = asyncio.get_running_loop()
+
+    def type_message():
+        if move_during_compose:
+            transfer = asyncio.run_coroutine_threadsafe(
+                moved.record("open", "batch.opened", continuation(successor, worker)), loop,
+            )
+            transfer.result(timeout=5)
+        return b"Review the revised evidence\r"
+
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint):
+            command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
+                       "swarm", "attach", origin.id, "--socket", str(endpoint)]
+            outcome = b"Stale worker address" if move_during_compose else b"Queued message"
+            await asyncio.to_thread(
+                run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+                [(b"roster verified", b"\x1b[Bm"),
+                 (f"Message to {target}".encode(), type_message),
+                 (outcome, b"\x11")],
+                cwd=workspace, line_input=False,
+            )
+
+    assert not read_swarm(journal, str(workspace), origin.id)["members"][0].get("messages")
+    messages = read_swarm(journal, str(workspace), successor.id)["members"][0].get("messages", [])
+    if move_during_compose:
+        assert messages == []
+        assert not read_swarm(journal, str(workspace), moved.id)["members"][0].get("messages")
+    else:
+        [message] = messages
+        receipt = read_worker_message(journal, str(workspace), origin.parent, worker, message["client_message_id"])
+        assert receipt["text"] == "Review the revised evidence" and receipt["target"] == target
+    assert not (observer / ".local/share/wairu/journal").exists()
+
+
+async def test_socket_avui_queues_wake_from_the_selected_parked_worker(tmp_path):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from tests.unit.test_swarm_peer_wakes import branches
+    from wairu.sessions.swarm_wake import list_wakes
+
+    workspace, home, observer = (tmp_path / name for name in ("workspace", "host", "observer"))
+    workspace.mkdir()
+    observer.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    scope, _, _, _, parked = await branches(tmp_path, journal=journal, workspace=str(workspace))
+    worker = f"{parked.id}/1"
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint):
+            command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
+                       "swarm", "attach", parked.id, "--socket", str(endpoint)]
+            await asyncio.to_thread(
+                run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+                [(b"roster verified", b"\x1b[Bm"),
+                 (f"Wake instruction for {worker}".encode(), b"Read the latest check\r"),
+                 (b"queued", b"\x11")],
+                cwd=workspace, line_input=False,
+            )
+    [wake] = list_wakes(*scope)
+    assert wake["source"] == wake["worker_id"] == worker
+    assert wake["source_generation"] == 1 and wake["state"] == "queued"
+    assert wake["destination"] is None
+    assert not (observer / ".local/share/wairu/journal").exists()
+
+
 async def test_socket_swarm_opens_wake_pages_on_a_read_only_host(tmp_path):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case

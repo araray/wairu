@@ -28,6 +28,7 @@ from avui.widgets import (
     Stack,
     TextBuffer,
     TextBufferConfig,
+    TextLocation,
     TextView,
     TextWrap,
 )
@@ -37,6 +38,7 @@ from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_addresses import worker_message_args
 from wairu.sessions.swarm_broadcast import format_broadcast
+from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_control import format_members_stop
 from wairu.sessions.swarm_diff import SWARM_DIFF_READ, format_swarm_diff, read_swarm_diff
 from wairu.sessions.swarm_peer_authority import (
@@ -74,6 +76,7 @@ _PEER_PREVIEW = "swarm.peer_authority.preview"
 _PEER_APPLY = "swarm.peer_authority.apply"
 _PEER_CANDIDATES = "swarm.peer_authority.candidates"
 _WAKE_HISTORY = "swarm.wake.history"
+_WORKER_MESSAGES = ("swarm.address", "swarm.steer", "swarm.wake")
 _TREE = "swarm.tree"
 _USAGE = "swarm.usage"
 _USAGE_ROW_LIMIT = 512
@@ -223,7 +226,7 @@ class SwarmInspector(AgentTaskActionService):
                           self.worker_reads, self.peer_picker, self.usage_dialog)
         self.composer = None
         self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 5)])
-        self.surface = _InspectorSurface(self.root, self._result_key)
+        self.surface = _InspectorSurface(self.root, self._graph_key)
         self.surface.set_tracks([Length.fill()])
         self.app.set_root(self.surface)
 
@@ -411,6 +414,10 @@ class SwarmInspector(AgentTaskActionService):
                         self.status.set_text(f"Head {receipt['target']} · generation {receipt['generation']} · {phase}")
                 elif "source_generation" in receipt and "id" in receipt:
                     self.status.set_text(f"Wake {receipt['state']} · request {receipt['id']}")
+                elif method == "swarm.steer":
+                    self.status.set_text(
+                        f"Queued message {receipt['sequence']} · {receipt['target']} · g{receipt['generation']}"
+                    )
                 else:
                     self.status.set_text(f"Queued message {receipt['sequence']} for member {receipt['member']}")
                 done(True, "")
@@ -515,7 +522,7 @@ class SwarmInspector(AgentTaskActionService):
             self.surface.set_tracks([Length.fill()])
             self.tree_view = None
 
-    def _result_key(self, context):
+    def _graph_key(self, context):
         if self.diff_view is not None:
             return
         event = context.event
@@ -537,9 +544,11 @@ class SwarmInspector(AgentTaskActionService):
                 self._request_diff(self.result_view.page.ref)
             else:
                 return
-        elif key in {"o", "p"} and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}:
+        elif key in {"m", "o", "p"} and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}:
             selected = self.graph.selected_node
-            if key == "p":
+            if key == "m":
+                self._queue_worker_draft(selected)
+            elif key == "p":
                 ref = self._selected_result(selected.task_id) if selected else None
                 if ref and self._has_edits(ref):
                     self._request_diff(ref)
@@ -556,6 +565,62 @@ class SwarmInspector(AgentTaskActionService):
         context.mark_handled()
         context.prevent_default()
         context.stop_propagation()
+
+    def _queue_worker_draft(self, node):
+        if not self._can_draft_worker_message():
+            self.status.set_text("Worker messaging is unavailable on this host")
+            return
+        worker = next((entry.get("worker_id") for entry in self.last_roster["nodes"]
+                       if node is not None and entry["id"] == node.task_id), None)
+        if worker is None:
+            self.status.set_text("Select a worker to message")
+            return
+        if self.composer.value or self.composer.submission_pending:
+            self.status.set_text("The composer already has a draft")
+            return
+        if "swarm.address" not in self.pending:
+            self.pending["swarm.address"] = asyncio.create_task(self._open_worker_draft(worker, node.task_id))
+
+    async def _open_worker_draft(self, worker, position):
+        try:
+            member_ref(worker)
+            address = await self._action("swarm.address", {"worker_id": worker, "batch_id": self.batch})
+            if (address["worker_id"], address["workspace"]) != (worker, self.workspace):
+                raise ValueError("The host returned a different worker address")
+            target = address["target"]
+            if member_ref(target) != (address["batch_id"], address["member"]):
+                raise ValueError("The host returned a different worker position")
+            if address["accepts_messages"] and self._permits("swarm.steer"):
+                command, generation = "/steer-worker", address["generation"]
+                heading = "Message to"
+            elif address.get("can_wake") and self._permits("swarm.wake"):
+                command, generation = "/wake-worker", address["wake_generation"]
+                heading = "Wake instruction for"
+            else:
+                raise ValueError(address.get("reason") or "This worker is unavailable for messages")
+            if type(generation) is not int or generation < 1:
+                raise ValueError("The host returned an invalid worker generation")
+            tree = self.surface.tree
+            selected = self.graph.selected_node
+            if tree is None or selected is None or selected.task_id != position:
+                return
+            if tree.focused_widget not in {self.graph, self.graph.tree_view, self.graph.detail_view}:
+                return
+            if self.composer.value or self.composer.submission_pending:
+                raise ValueError("The composer already has a draft")
+            prefix = f"{command} {worker} {target} {generation} "
+            self.composer.set_text(prefix)
+            self.composer.set_cursor(TextLocation(self.composer.cursor.line_id, len(prefix)))
+            tree.focus_manager.request_focus(self.composer, "worker-message")
+            self.status.set_text(f"{heading} {target} · g{generation} · Enter queues")
+        except (KeyError, TypeError, ValueError, OSError, sqlite3.Error) as exc:
+            self.status.set_text(str(exc))
+        finally:
+            self.pending.pop("swarm.address", None)
+
+    def _can_draft_worker_message(self):
+        address, *actions = _WORKER_MESSAGES
+        return self._permits(address) and any(self._permits(method) for method in actions)
 
     def _selected_result(self, node_id):
         node = next((item for item in self.last_roster["nodes"] if item["id"] == node_id), None)
@@ -1029,7 +1094,7 @@ class SwarmInspector(AgentTaskActionService):
 
     def _show_view(self, view: dict) -> None:
         previous = self.last_roster
-        optional = {method for method in (_TREE, _USAGE, _WAKE_HISTORY, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE,
+        optional = {method for method in (_TREE, _USAGE, _WAKE_HISTORY, *_WORKER_MESSAGES, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE,
                                           _READ_EVIDENCE, SWARM_RESULT_READ, SWARM_DIFF_READ)
                     if self._permits(method)}
         if previous == view and optional == self.optional_actions:
@@ -1038,6 +1103,9 @@ class SwarmInspector(AgentTaskActionService):
         shortcut = "o Result · " if SWARM_RESULT_READ in optional else ""
         if SWARM_DIFF_READ in optional and any(node.get("worktree_edits") is True for node in view["nodes"]):
             shortcut += "p Edits · "
+        can_message = self._can_draft_worker_message() and any(node.get("worker_id") for node in view["nodes"])
+        if can_message:
+            shortcut += "m Message · "
         self.graph_hint.set_text(shortcut + self.graph_help + " · Ctrl+Q")
         current = set()
         for item in view["nodes"]:
@@ -1069,7 +1137,7 @@ class SwarmInspector(AgentTaskActionService):
         self.retryable = {key: tuple(value) for key, value in view["retryable"].items()}
         self.last_roster = view
         if self.composer is None and (
-            view["composer"] or _PEER_APPLY in optional
+            view["composer"] or can_message or _PEER_APPLY in optional
             or _TREE in optional or _USAGE in optional
             or (view.get("steering") and self._permits("swarm.broadcast.status"))
         ):

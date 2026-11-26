@@ -1997,9 +1997,14 @@ wairu swarm steer-worker "$worker" "Review the revised evidence" --parent "$pare
 wairu swarm worker-message "$worker" revised-evidence --parent "$parent"
 ```
 
+In an attached graph, select a worker and press **m**. Wairu resolves its
+current batch and generation and fills in the command. Type the instruction
+and press Enter. If the reviewer is parked and can be woken, the shortcut
+prepares a wake instruction. An existing draft stays in the composer.
+
 In the parent composer use `/swarm address WORKER` and
-`/swarm steer-worker WORKER TARGET GENERATION MESSAGE`. In an attached graph,
-Tab opens the composer for the same commands without the `/swarm` prefix.
+`/swarm steer-worker WORKER TARGET GENERATION MESSAGE`. The graph composer
+accepts the same commands without the `/swarm` prefix.
 This works from an older batch in the same parent. A move or new generation
 after inspection returns a stale-address error with the current target.
 Inspect it before sending again. A settled worker can be continued with a
