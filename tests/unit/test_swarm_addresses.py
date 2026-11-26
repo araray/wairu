@@ -1,16 +1,23 @@
 """Stable operator addresses share the worker's durable admission boundary."""
 
 import asyncio
+import json
 import time
 from threading import Event
 
 import pytest
 
 from wairu.sessions.journal import JournalConflict, SessionJournal
-from wairu.sessions.swarm_addresses import inspect_worker_address, submit_worker_message
+from wairu.sessions.swarm_addresses import (
+    WORKER_MESSAGE_HISTORY,
+    WORKER_MESSAGE_PAGE_SIZE,
+    inspect_worker_address,
+    read_worker_messages,
+    submit_worker_message,
+)
 from wairu.sessions.swarm_continuations import WorkerAddress
 from wairu.sessions.swarm_control import member_stops, request_worker_stop
-from wairu.sessions.swarm_inbox import read_message
+from wairu.sessions.swarm_inbox import WorkerInbox, read_message
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.tasks import ConversationTasks
 
@@ -69,6 +76,63 @@ async def test_message_identity_is_scoped_to_worker_and_repeated_submissions_com
         # The batch-position reader still accepts its own published message ID.
         stored = read_message(journal, batch.workspace, batch.parent, batch.id, message["message_id"])
         assert stored["text"] == text
+
+
+async def test_addressed_message_history_keeps_receipts_across_transfers_and_retries(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+    from wairu.host.service import HostService
+
+    journal = SessionJournal(tmp_path)
+    origin = await open_batch(journal, workspace=str(tmp_path))
+    worker = f"{origin.id}/1"
+    scope = journal, origin.workspace, origin.parent
+    first = submit_worker_message(*scope, worker, worker, 1, "original", "private instruction")
+    sibling = f"{origin.id}/2"
+    submit_worker_message(*scope, sibling, sibling, 1, "sibling", "private instruction")
+    successor = SwarmReceipts(*scope)
+    await successor.record("open", "batch.opened", continuation(origin, worker))
+    target = f"{successor.id}/1"
+    receipts = [submit_worker_message(*scope, worker, target, 1, f"msg-{n}", "private instruction")
+                for n in range(WORKER_MESSAGE_PAGE_SIZE)]
+    newest = receipts[-1]["sequence"]
+    await successor.member_event(1, None)
+    inbox = WorkerInbox(*scope, successor.id, 1, 1, lambda service: None)
+    inbox._record_dispatch(newest, {"private": "checkpoint"})
+    inbox.confirm()
+    successor.generation = 2
+    await successor.record("resume", "batch.resumed", {
+        "ordinals": [1], "retry_unknown": True, "steering": 1, "member_control": 1,
+        "generation_deadline": time.time() + 300,
+    })
+    retry = WorkerInbox(*scope, successor.id, 1, 2, lambda service: None)
+    retry._record_dispatch(newest, {"private": "checkpoint"})
+
+    page = read_worker_messages(*scope, worker)
+    assert [row["sequence"] for row in page["entries"]] == [row["sequence"] for row in reversed(receipts)]
+    assert page["entries"][0]["delivery"] == {
+        "state": "delivered", "confirmed_generation": 1, "latest": {"generation": 2, "state": "unconfirmed"},
+    }
+    older = read_worker_messages(*scope, worker, before=page["next_before"])
+    assert older["entries"] == [{**first, "delivery": {"state": "queued"}}]
+    assert older["next_before"] is None
+    assert "private" not in str(page) and "private" not in str(older)
+    with pytest.raises(ValueError, match="Unknown worker"):
+        read_worker_messages(journal, origin.workspace, "other-owner", worker)
+    host = HostService(journal, origin.workspace, read_only=True)
+    assert host.call(WORKER_MESSAGE_HISTORY, {"worker_id": worker, "batch_id": origin.id}) == page
+    foreign = await open_batch(journal, workspace=origin.workspace, parent="other-owner")
+    with pytest.raises(ValueError, match="outside the inspected parent"):
+        host.call(WORKER_MESSAGE_HISTORY, {"worker_id": worker, "batch_id": foreign.id})
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.cli.commands.swarm.default_journal", lambda: journal)
+    result = CliRunner().invoke(app, [
+        "swarm", "worker-messages", worker, "--parent", origin.parent, "--before", str(page["next_before"]),
+    ])
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == older
 
 
 async def test_transfer_wins_journal_race_and_invalid_lineage_never_admits_a_message(tmp_path, monkeypatch):

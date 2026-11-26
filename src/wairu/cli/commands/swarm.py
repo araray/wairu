@@ -15,6 +15,7 @@ from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_addresses import (
     inspect_worker_address,
     read_worker_message,
+    read_worker_messages,
     submit_worker_message,
 )
 from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
@@ -720,6 +721,20 @@ def worker_message(worker: str, message_id: str, parent: str = typer.Option(...)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(receipt, ensure_ascii=False))
+
+
+@app.command("worker-messages")
+def worker_messages(
+    worker: str,
+    parent: str = typer.Option(...),
+    before: int | None = typer.Option(None, min=1, help="List messages before this inbox sequence."),
+) -> None:
+    """List a stable worker's message receipts across transfers."""
+    try:
+        page = read_worker_messages(default_journal(), str(Path.cwd().resolve()), parent, worker, before=before)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(page, ensure_ascii=False))
 
 
 @app.command("wake-worker")

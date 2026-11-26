@@ -51,8 +51,10 @@ from wairu.sessions.process_jobs import (
     ProcessJobs,
 )
 from wairu.sessions.swarm_addresses import (
+    WORKER_MESSAGE_HISTORY,
     inspect_worker_address,
     read_worker_message,
+    read_worker_messages,
     submit_worker_message,
 )
 from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
@@ -96,7 +98,8 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "question.background.list", "question.background.page", "question.background.read",
          "swarm.list", "swarm.tree", "swarm.read", SWARM_RESULT_READ, SWARM_DIFF_READ, SWARM_DIFF_PAGE,
          "swarm.retry.status", "swarm.usage", "swarm.usage.page",
-         "swarm.address", "swarm.steer.status", "swarm.broadcast.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
+         "swarm.address", "swarm.steer.status", WORKER_MESSAGE_HISTORY,
+         "swarm.broadcast.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
          "swarm.peer_authority.candidates",
          "swarm.view", "swarm.view.page", "swarm.reads", "swarm.read.evidence", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
          "swarm.board.proposals", "swarm.board.proposal", "swarm.board.evidence")
@@ -629,6 +632,12 @@ class HostService:
                 parent = self._scope("swarm", _member_batch(worker))["parent"]
                 receipt = read_worker_message(self.journal, self.workspace, parent, worker, message)
                 return {key: value for key, value in receipt.items() if key != "text"}
+            case "swarm.steer.history":
+                require_fields(params, ("batch_id", "worker_id"), ("before",))
+                worker = params["worker_id"]
+                parent = self._worker_parent(worker, params)
+                before = _number(params["before"], "before", 1, _MAX_CURSOR) if "before" in params else None
+                return read_worker_messages(self.journal, self.workspace, parent, worker, before=before)
             case "swarm.wake.status":
                 require_fields(params, ("worker_id", "request_id"))
                 worker = params["worker_id"]

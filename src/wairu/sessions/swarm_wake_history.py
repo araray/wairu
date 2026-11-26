@@ -1,5 +1,6 @@
 """Read scoped wake and delivery receipts without projecting instruction text."""
 
+from wairu.sessions.swarm_inbox import message_delivery_summary
 from wairu.sessions.swarm_peer_wakes import actor_receipt
 from wairu.sessions.swarm_wake import has_wakes
 
@@ -15,26 +16,7 @@ def _delivery(db, row):
     ).fetchone()
     if message is None:
         return {"state": "unavailable"}
-    latest = db.execute(
-        """SELECT generation, delivered, json_extract(checkpoint,'$.budget_denied') AS budget_denied
-           FROM swarm_deliveries WHERE message=? ORDER BY generation DESC LIMIT 1""",
-        (row["message"],),
-    ).fetchone()
-    if latest is None:
-        return {"state": "queued"}
-    confirmed = db.execute(
-        """SELECT MAX(generation) FROM swarm_deliveries
-           WHERE message=? AND delivered=1 AND NOT coalesce(json_extract(checkpoint,'$.budget_denied'),0)""",
-        (row["message"],),
-    ).fetchone()[0]
-    latest_state = "budget_denied" if latest["budget_denied"] else (
-        "delivered" if latest["delivered"] else "unconfirmed"
-    )
-    return {
-        "state": "delivered" if confirmed is not None else latest_state,
-        "confirmed_generation": confirmed,
-        "latest": {"generation": latest["generation"], "state": latest_state},
-    }
+    return message_delivery_summary(db, row["message"])
 
 
 def read_batch_wakes(journal, workspace, batch, *, before=None):

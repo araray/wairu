@@ -36,7 +36,13 @@ from avui.widgets import (
 from wairu.host.client import HostConnectionError
 from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.swarm_addresses import worker_message_args
+from wairu.sessions.swarm_addresses import (
+    WORKER_MESSAGE_HISTORY,
+    WORKER_MESSAGE_HISTORY_SCHEMA,
+    WORKER_MESSAGE_PAGE_SIZE,
+    format_worker_messages,
+    worker_message_args,
+)
 from wairu.sessions.swarm_broadcast import format_broadcast
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_control import format_members_stop
@@ -187,7 +193,7 @@ class SwarmInspector(AgentTaskActionService):
         self.wake_dialog = Dialog(WidgetConfig("wake-history"))
         self.wake_dialog.set_auto_open(False)
         self.wake_dialog.set_dismiss_policy("dismiss")
-        self.wake_dialog.set_close_callback(self._close_wake_page)
+        self.wake_dialog.set_close_callback(self._close_receipt_page)
         self.wake_view = TextView(
             WidgetConfig("wake-receipts", focusable=True),
             TextBuffer(TextBufferConfig(max_lines=256, max_line_bytes=4096)),
@@ -195,7 +201,8 @@ class SwarmInspector(AgentTaskActionService):
         self.wake_view.set_wrap(TextWrap.CHAR)
         self.wake_view.set_selectable(True)
         self.wake_dialog.set_body_widget(self.wake_view)
-        self.wake_page_actions: dict[int, int | None] = {}
+        self.receipt_page_actions: dict[int, int | None] = {}
+        self.receipt_worker: str | None = None
         self.worker_reads = WorkerReadDialog(self._choose_read, self._move_reads)
         self.read_member = self.read_before = None
         self.peer_dialog = Dialog(WidgetConfig("peer-permission"))
@@ -451,7 +458,7 @@ class SwarmInspector(AgentTaskActionService):
             self.read_error = True
             if field:
                 self._unconfirmed[key] = command_id
-            message = "Shared host disconnected" if method in (_TREE, _USAGE, _WAKE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
+            message = "Shared host disconnected" if method in (_TREE, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
                                                                _READ_PAGE, _READ_EVIDENCE, SWARM_RESULT_READ, SWARM_DIFF_READ) else (
                 "Shared host disconnected · action outcome unconfirmed"
             )
@@ -544,10 +551,17 @@ class SwarmInspector(AgentTaskActionService):
                 self._request_diff(self.result_view.page.ref)
             else:
                 return
-        elif key in {"m", "o", "p"} and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}:
+        elif key in {"i", "m", "o", "p"} and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}:
             selected = self.graph.selected_node
             if key == "m":
                 self._queue_worker_draft(selected)
+            elif key == "i":
+                if not self._permits(WORKER_MESSAGE_HISTORY):
+                    self.status.set_text("Message history is unavailable on this host")
+                elif worker := self._worker_id(selected):
+                    self._request_receipt_page(None, worker)
+                else:
+                    self.status.set_text("Select a worker to inspect messages")
             elif key == "p":
                 ref = self._selected_result(selected.task_id) if selected else None
                 if ref and self._has_edits(ref):
@@ -566,12 +580,16 @@ class SwarmInspector(AgentTaskActionService):
         context.prevent_default()
         context.stop_propagation()
 
+    def _worker_id(self, node):
+        if node is None or self.last_roster is None:
+            return None
+        return next((entry.get("worker_id") for entry in self.last_roster["nodes"] if entry["id"] == node.task_id), None)
+
     def _queue_worker_draft(self, node):
         if not self._can_draft_worker_message():
             self.status.set_text("Worker messaging is unavailable on this host")
             return
-        worker = next((entry.get("worker_id") for entry in self.last_roster["nodes"]
-                       if node is not None and entry["id"] == node.task_id), None)
+        worker = self._worker_id(node)
         if worker is None:
             self.status.set_text("Select a worker to message")
             return
@@ -988,7 +1006,7 @@ class SwarmInspector(AgentTaskActionService):
             return CommandResult.failed("Select a worker or the swarm batch")
         self.graph.focus_graph()
         if node.task_id == self.batch:
-            self._request_wake_page(None)
+            self._request_receipt_page(None)
         else:
             self.read_member = self._member_ordinal(node.task_id)
             self._move_reads(None)
@@ -1030,45 +1048,56 @@ class SwarmInspector(AgentTaskActionService):
         finally:
             self.pending.pop(_READ_PAGE, None)
 
-    def _request_wake_page(self, before):
-        self.pending[_WAKE_HISTORY] = asyncio.create_task(self._open_wake_page(before))
+    def _request_receipt_page(self, before, worker=None):
+        if self.wake_dialog.is_open or _WAKE_HISTORY in self.pending:
+            return
+        self.pending[_WAKE_HISTORY] = asyncio.create_task(self._open_receipt_page(before, worker))
 
-    async def _open_wake_page(self, before):
+    async def _open_receipt_page(self, before, worker):
+        title = "Worker messages" if worker else "Wake history"
         try:
             params = {"batch_id": self.batch, **({"before": before} if before is not None else {})}
-            history = await self._action(_WAKE_HISTORY, params)
+            if worker:
+                member_ref(worker)
+                history = await self._action(WORKER_MESSAGE_HISTORY, {**params, "worker_id": worker})
+                scope_matches = (history.get("schema"), history.get("worker_id")) == (WORKER_MESSAGE_HISTORY_SCHEMA, worker)
+                page_size = WORKER_MESSAGE_PAGE_SIZE
+            else:
+                history = await self._action(_WAKE_HISTORY, params)
+                scope_matches = (history.get("schema"), history.get("batch_id")) == (WAKE_HISTORY_SCHEMA, self.batch)
+                page_size = PAGE_SIZE
             cursor = history.get("next_before")
             entries = history.get("entries")
             if (
-                history.get("schema") != WAKE_HISTORY_SCHEMA or history.get("batch_id") != self.batch
-                or not isinstance(entries, list) or len(entries) > PAGE_SIZE
+                not scope_matches or not isinstance(entries, list) or len(entries) > page_size
                 or (cursor is not None and (type(cursor) is not int or cursor < 1
                                            or (before is not None and cursor >= before)))
             ):
-                raise ValueError("The host returned a different wake history page")
-            content = format_batch_wakes(history)
+                raise ValueError("The host returned a different receipt history page")
+            content = format_worker_messages(history) if worker else format_batch_wakes(history)
             actions = [{"label": "Back", "role": "default"}]
-            self.wake_page_actions = {}
+            self.receipt_worker = worker
+            self.receipt_page_actions = {}
             if cursor is not None:
-                self.wake_page_actions[len(actions)] = cursor
+                self.receipt_page_actions[len(actions)] = cursor
                 actions.append({"label": "Older"})
             if before is not None:
-                self.wake_page_actions[len(actions)] = None
+                self.receipt_page_actions[len(actions)] = None
                 actions.append({"label": "Latest"})
-            self.wake_dialog.set_title("Wake history")
+            self.wake_dialog.set_title(title)
             self.wake_dialog.set_body(content[:256])
             self.wake_view.set_text(content)
             self.wake_view.scroll_to_line(0)
             self.wake_dialog.set_actions(actions)
             self.wake_dialog.open()
         except (TypeError, KeyError, OSError, ValueError, sqlite3.Error) as exc:
-            self.status.set_text(f"Cannot inspect wake history · {exc}")
+            self.status.set_text(f"Cannot inspect {title.lower()} · {exc}")
         finally:
             self.pending.pop(_WAKE_HISTORY, None)
 
-    def _close_wake_page(self, result):
-        if result.reason == "action" and result.action_index in self.wake_page_actions:
-            self._request_wake_page(self.wake_page_actions[result.action_index])
+    def _close_receipt_page(self, result):
+        if result.reason == "action" and result.action_index in self.receipt_page_actions:
+            self._request_receipt_page(self.receipt_page_actions[result.action_index], self.receipt_worker)
 
     def _put(self, node: AgentGraphNode) -> None:
         model = self.graph.model
@@ -1094,7 +1123,7 @@ class SwarmInspector(AgentTaskActionService):
 
     def _show_view(self, view: dict) -> None:
         previous = self.last_roster
-        optional = {method for method in (_TREE, _USAGE, _WAKE_HISTORY, *_WORKER_MESSAGES, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE,
+        optional = {method for method in (_TREE, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, *_WORKER_MESSAGES, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE,
                                           _READ_EVIDENCE, SWARM_RESULT_READ, SWARM_DIFF_READ)
                     if self._permits(method)}
         if previous == view and optional == self.optional_actions:
@@ -1103,15 +1132,19 @@ class SwarmInspector(AgentTaskActionService):
         shortcut = "o Result · " if SWARM_RESULT_READ in optional else ""
         if SWARM_DIFF_READ in optional and any(node.get("worktree_edits") is True for node in view["nodes"]):
             shortcut += "p Edits · "
-        can_message = self._can_draft_worker_message() and any(node.get("worker_id") for node in view["nodes"])
+        has_worker = any(node.get("worker_id") for node in view["nodes"])
+        can_message = self._can_draft_worker_message() and has_worker
         if can_message:
             shortcut += "m Message · "
-        self.graph_hint.set_text(shortcut + self.graph_help + " · Ctrl+Q")
+        message_hint = " · i Messages" if WORKER_MESSAGE_HISTORY in optional and has_worker else ""
+        self.graph_hint.set_text(shortcut + self.graph_help + message_hint + " · Ctrl+Q")
         current = set()
         for item in view["nodes"]:
             current.add(item["id"])
             is_root = item["id"] == self.batch
             detail = item["detail"]
+            if item.get("worker_id") and WORKER_MESSAGE_HISTORY in optional:
+                detail += "\ni Messages"
             if is_root and _PEER_APPLY in optional:
                 commands = "/peer-group-create"
                 if view.get("peer_group"):

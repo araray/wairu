@@ -222,6 +222,30 @@ def has_addressed_messages(db):
     ).fetchone() is not None
 
 
+def message_delivery_summary(db, sequence):
+    """Keep a prior confirmation visible alongside the newest attempt."""
+    latest = db.execute(
+        """SELECT generation, delivered, json_extract(checkpoint,'$.budget_denied') AS budget_denied
+           FROM swarm_deliveries WHERE message=? ORDER BY generation DESC LIMIT 1""",
+        (sequence,),
+    ).fetchone()
+    if latest is None:
+        return {"state": "queued"}
+    confirmed = db.execute(
+        """SELECT MAX(generation) FROM swarm_deliveries
+           WHERE message=? AND delivered=1 AND NOT coalesce(json_extract(checkpoint,'$.budget_denied'),0)""",
+        (sequence,),
+    ).fetchone()[0]
+    latest_state = "budget_denied" if latest["budget_denied"] else (
+        "delivered" if latest["delivered"] else "unconfirmed"
+    )
+    return {
+        "state": "delivered" if confirmed is not None else latest_state,
+        "confirmed_generation": confirmed,
+        "latest": {"generation": latest["generation"], "state": latest_state},
+    }
+
+
 def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dict[int, list[dict]]:
     """Public projection omits input text and the provider-context checkpoint."""
     with journal.transaction() as db:

@@ -9,9 +9,14 @@ from wairu.sessions.swarm_inbox import (
     _scope,
     _store_operator_message,
     has_addressed_messages,
+    message_delivery_summary,
     validate_message_id,
     validate_message_text,
 )
+
+WORKER_MESSAGE_HISTORY = "swarm.steer.history"
+WORKER_MESSAGE_HISTORY_SCHEMA = "wairu.swarm.steer.history.v1"
+WORKER_MESSAGE_PAGE_SIZE = 12
 
 
 def _address(db, workspace, parent, worker):
@@ -96,6 +101,8 @@ def submit_worker_message(journal, workspace, parent, worker, target, generation
             message INTEGER NOT NULL UNIQUE REFERENCES swarm_messages(seq),
             PRIMARY KEY(workspace,parent,worker,client_id)
         )""")
+        db.execute("""CREATE INDEX IF NOT EXISTS swarm_addressed_worker_page
+                      ON swarm_addressed_messages(workspace,parent,worker,message DESC)""")
         db.execute(
             "INSERT INTO swarm_addressed_messages VALUES (?,?,?,?,?,?)",
             (workspace, parent, worker, message_id, digest, sequence),
@@ -121,6 +128,54 @@ def read_worker_message(journal, workspace, parent, worker, message_id):
     if delivery is None:
         raise ValueError("Addressed message delivery receipt is unavailable")
     return {**receipt, "text": row["text"], "state": delivery["state"], "attempts": delivery["attempts"]}
+
+
+def read_worker_messages(journal, workspace, parent, worker, *, before=None):
+    """Read addressed receipts across the worker's positions in one snapshot."""
+    if before is not None and (type(before) is not int or not 1 <= before <= 2**63 - 1):
+        raise ValueError("Invalid worker message history cursor")
+    page = {"schema": WORKER_MESSAGE_HISTORY_SCHEMA, "worker_id": worker, "entries": [], "next_before": None}
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        stable_worker_head(db, workspace, parent, worker)
+        if not has_addressed_messages(db):
+            return page
+        rows = db.execute(
+            """SELECT a.client_id,m.seq,m.batch,m.member,m.origin
+               FROM swarm_addressed_messages a JOIN swarm_messages m ON m.seq=a.message
+               JOIN streams s ON s.id=m.batch AND s.workspace=a.workspace AND s.parent=a.parent AND s.category='swarm'
+               WHERE a.workspace=? AND a.parent=? AND a.worker=? AND a.message<=?
+               ORDER BY a.message DESC LIMIT ?""",
+            (workspace, parent, worker, 2**63 - 1 if before is None else before - 1, WORKER_MESSAGE_PAGE_SIZE + 1),
+        ).fetchall()
+        page["entries"] = [
+            {**_receipt(worker, row["client_id"], row), "delivery": message_delivery_summary(db, row["seq"])}
+            for row in rows[:WORKER_MESSAGE_PAGE_SIZE]
+        ]
+        if len(rows) > WORKER_MESSAGE_PAGE_SIZE:
+            page["next_before"] = page["entries"][-1]["sequence"]
+    return page
+
+
+def format_worker_messages(page):
+    heading = f"Worker {page['worker_id']}"
+    lines = [heading]
+    for receipt in page["entries"]:
+        delivery = receipt["delivery"]
+        state = delivery["state"].replace("_", " ")
+        lines.extend([
+            "",
+            f"Message #{receipt['sequence']} · {state}",
+            f"ID {receipt['message_id']}",
+            f"Accepted at {receipt['target']} · generation {receipt['generation']}",
+        ])
+        if latest := delivery.get("latest"):
+            lines.append(f"Latest attempt g{latest['generation']} · {latest['state'].replace('_', ' ')}")
+        if (confirmed := delivery.get("confirmed_generation")) is not None:
+            lines.append(f"Confirmed in generation {confirmed}")
+    if not page["entries"]:
+        lines.append("No addressed messages for this worker.")
+    return "\n".join(lines)
 
 
 def worker_message_args(command):

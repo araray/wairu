@@ -208,17 +208,28 @@ async def test_socket_avui_messages_the_selected_workers_pinned_head(tmp_path, m
             transfer.result(timeout=5)
         return b"Review the revised evidence\r"
 
+    def confirm_and_inspect():
+        [message] = read_swarm(journal, str(workspace), successor.id)["members"][0]["messages"]
+        inbox = WorkerInbox(journal, str(workspace), origin.parent, successor.id, 1, 1, lambda service: None)
+        inbox._record_dispatch(message["sequence"], {})
+        inbox.confirm()
+        return b"\ti"
+
     with TemporaryDirectory(prefix="wairu-sock-") as directory:
         endpoint = Path(directory) / "host.sock"
         with local_host(workspace, home, endpoint):
             command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
                        "swarm", "attach", origin.id, "--socket", str(endpoint)]
-            outcome = b"Stale worker address" if move_during_compose else b"Queued message"
+            actions = [(b"roster verified", b"\x1b[Bm"), (f"Message to {target}".encode(), type_message)]
+            if move_during_compose:
+                actions.append((b"Stale worker address", b"\x11"))
+            else:
+                actions.extend([(b"Queued message", confirm_and_inspect),
+                                ((b"Worker messages", b"Confirmed in generation 1"), b"\x1b"),
+                                (b"Stop selected member", b"\x11")])
             await asyncio.to_thread(
                 run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
-                [(b"roster verified", b"\x1b[Bm"),
-                 (f"Message to {target}".encode(), type_message),
-                 (outcome, b"\x11")],
+                actions,
                 cwd=workspace, line_input=False,
             )
 

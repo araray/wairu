@@ -2002,6 +2002,12 @@ current batch and generation and fills in the command. Type the instruction
 and press Enter. If the reviewer is parked and can be woken, the shortcut
 prepares a wake instruction. An existing draft stays in the composer.
 
+With that worker selected, press **i** to see its addressed message receipts
+across batches. The same history is available with
+`wairu swarm worker-messages WORKER --parent PARENT [--before SEQUENCE]`.
+Each receipt shows the accepted position, the newest delivery attempt, and
+the last confirmed generation when known. History omits instruction text.
+
 In the parent composer use `/swarm address WORKER` and
 `/swarm steer-worker WORKER TARGET GENERATION MESSAGE`. The graph composer
 accepts the same commands without the `/swarm` prefix.
