@@ -38,6 +38,77 @@ from wairu.sessions.swarm_submissions import (
 from wairu.sessions.tasks import ConversationTasks
 
 
+def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    entered = [threading.Event(), threading.Event()]
+    release = threading.Event()
+    assignments = ("Review the parser boundaries", "Review the formatter boundaries")
+
+    class DashboardReviews(Script):
+        def answer(self, body):
+            prompt = body["messages"][-1]["content"]
+            for index, assignment in enumerate(assignments):
+                if prompt == f"Task: {assignment}":
+                    def finish():
+                        entered[index].set()
+                        if not release.wait(30):
+                            raise ValueError("Owner did not return to chat while the review ran")
+                        return f"Dashboard worker {index + 1} checked its assignment. GOAL_COMPLETE"
+
+                    return finish
+            return "Owner can still chat."
+
+    with replacement.serve(script := DashboardReviews()) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
+        profile = tmp_path / "wairu.toml"
+        with Peer([str(entry), "--config", str(profile)], env, tmp_path, 45,
+                  tmp_path / "swarm-dashboard.log") as peer:
+            try:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/secondary-model deepseek:deepseek-chat\r")
+                peer.terminal(b"Default worker route")
+                peer.send(b"/swarm\r")
+                peer.terminal(b"Enter launches")
+                peer.send(b"\r")
+                peer.terminal(b"Launch review swarm")
+                peer.terminal(b"deepseek:deepseek-chat")
+                peer.send(b"\x1b")
+                peer.terminal(b"new swarm")
+                peer.send(b"\x1bOQ")
+                peer.terminal(b"Launch review swarm")
+                draft = "\n\n".join(assignments).encode()
+                peer.send(b"\x1b[200~" + draft + b"\x1b[201~\r")
+                peer.terminal(b"new swarm")
+                assert all(event.wait(10) for event in entered)
+                peer.send(b"\x1b")
+                peer.terminal(b"Enter sends")
+                peer.send(b"Check the foreground route.\r")
+                peer.terminal(b"Owner can still chat.")
+                release.set()
+                peer.terminal(b"Reviewer 1 completed")
+                peer.send(b"/swarm\r")
+                peer.terminal(b"Enter opens")
+                peer.send(b"\r")
+                peer.terminal(b"o result")
+                peer.send(b"\x1b[Bo")
+                peer.terminal(b"Dashboard worker 1 checked its assignment.")
+            finally:
+                release.set()
+
+    worker_models = {row["body"]["model"] for row in script.requests
+                     if row["body"]["messages"][-1]["content"].startswith("Task: ")}
+    [parent] = [row["body"]["model"] for row in script.requests
+                if row["body"]["messages"][-1]["content"] == "Check the foreground route."]
+    assert worker_models == {"deepseek-chat"} and parent == replacement.MODEL and not script.failures
+
+
 def _session_only_reviewer(monkeypatch, profile, journal, base, *, instance="deepseek", endpoint="/v1"):
     settings = {"type": "deepseek", "base_url": f"{base}{endpoint}"}
     monkeypatch.setattr(credentials, "_provider_settings", lambda _session: {instance: settings})

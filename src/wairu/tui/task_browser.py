@@ -23,12 +23,13 @@ from wairu.tui.trace_browser import TraceEntryList
 
 class TaskBrowser(Stack):
     def __init__(self, store, rows, close, open_council, review_comparison, review_edit=None, *,
-                 review_page=None, review_before=None, review_result=None):
+                 review_page=None, review_before=None, review_result=None, launch_swarm=None):
         self.store, self.close = store, close
         self.open_council = open_council
         self.review_comparison = review_comparison
         self.review_edit = review_edit
         self.review_result = review_result
+        self.launch_swarm = launch_swarm
         self.batch = self.worker = self.output = self.operation = None
         self.swarm_tree_view = self.tree_root = None
         self.has_review_tree = False
@@ -158,6 +159,9 @@ class TaskBrowser(Stack):
                 self.close(self)
         elif self.output is not None or self.message_target is not None:
             return
+        elif self.launch_swarm is not None and self.batch is None and (key == "F2" or (key == "Enter" and not self.rows)):
+            if self.operation is None or self.operation.done():
+                asyncio.get_running_loop().call_soon(self.launch_swarm, self)
         elif key == "n" and self.has_review_tree:
             self._start(self._open_swarm_tree)
         elif key == "i" and self.batch:
@@ -233,7 +237,7 @@ class TaskBrowser(Stack):
             if self.batch:
                 self._start(self._refresh_swarm, self.batch)
             else:
-                self._start(self._refresh_tasks)
+                self.refresh()
         elif self.review_page is not None and self.batch is None and key in ("[", "]"):
             if key == "[" and self.review_page["next_before"] is not None:
                 self._start(self._read_reviews, [*self.review_cursors, self.review_page["next_before"]])
@@ -261,6 +265,9 @@ class TaskBrowser(Stack):
             return False
         self.operation = asyncio.create_task(self._run(action, *args))
         return True
+
+    def refresh(self):
+        self._start(self._refresh_tasks)
 
     async def _run(self, action, *args):
         try:
@@ -307,11 +314,16 @@ class TaskBrowser(Stack):
         self.retry_attempt = self.retry_job = None
         self.retry_failure = None
         self.rows = {f"{row['kind']}:{row['id']}": row for row in rows}
-        self.title.set_text("Tasks")
+        self.title.set_text("Swarms" if self.launch_swarm is not None else "Tasks")
         label = review_history_label if self.review_page is not None else task_label
         self._menu([{"id": key, "label": label(row)} for key, row in self.rows.items()], previous)
-        self._show_detail("" if rows else "No jobs or swarms in this conversation.")
-        self.hint.set_text("Enter opens · o stdout · s stderr · r refreshes · Esc chat")
+        if self.launch_swarm is not None:
+            self._show_detail("" if rows else "No swarms in this conversation.")
+            enter = "Enter opens" if rows else "Enter launches"
+            self.hint.set_text(f"{enter} · F2 new swarm · r refreshes · Esc chat")
+        else:
+            self._show_detail("" if rows else "No jobs or swarms in this conversation.")
+            self.hint.set_text("Enter opens · o stdout · s stderr · r refreshes · Esc chat")
         self._focus(self.selection)
 
     async def _refresh_tasks(self):
@@ -321,7 +333,8 @@ class TaskBrowser(Stack):
             await self._read_reviews(self.review_cursors, previous=self.review_selection)
             return
         selected = f"swarm:{self.batch}" if self.batch else self.selection.cursor_key
-        self.show_tasks(await asyncio.to_thread(self.store.rows), previous=selected)
+        rows = await asyncio.to_thread(self.store.rows, swarms_only=self.launch_swarm is not None)
+        self.show_tasks(rows, previous=selected)
 
     def _show_reviews(self, page, *, previous=None):
         self.review_page = page
@@ -428,7 +441,13 @@ class TaskBrowser(Stack):
             for key, node in self.nodes.items()
         ], previous)
         self._show_detail(self.nodes.get(self.worker, self.nodes[self.batch])["detail"])
-        back = "Esc root roster" if self.tree_root else "Esc reviews" if self.review_page is not None else "Esc tasks"
+        back = "Esc tasks"
+        if self.tree_root:
+            back = "Esc root roster"
+        elif self.review_page is not None:
+            back = "Esc reviews"
+        elif self.launch_swarm is not None:
+            back = "Esc swarms"
         actions = [back, "Enter details"]
         if self.has_review_tree:
             actions.append("n tree")

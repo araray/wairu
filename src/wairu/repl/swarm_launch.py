@@ -193,8 +193,10 @@ class OperatorSwarmLaunch:
 
     @classmethod
     def for_session(cls, session, arguments):
+        worker_route = getattr(session, "worker_route", None)
+        default_route = worker_route.replace("/", ":", 1) if isinstance(worker_route, str) else _conversation_route(session)
         return cls(arguments, owner=session.session_id, config_path=session.config_path,
-                   inherited_budget=background_swarm_budget(session), default_route=_conversation_route(session),
+                   inherited_budget=background_swarm_budget(session), default_route=default_route,
                    session=session)
 
     @property

@@ -1831,7 +1831,8 @@ class REPLCommandHandler:
     @command(
         "swarm",
         help=(
-            "Review with parallel workers in one turn. /swarm TASK\n"
+            "Review with parallel workers. In AVUI, /swarm opens the swarm list.\n"
+            "/swarm TASK    Enable workers for one conversation turn\n"
             "/swarm launch --manifest PATH [--preset NAME]\n"
             "A manifest can assign managed worktree IDs through member_worktrees.\n"
             '/swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE]\n'

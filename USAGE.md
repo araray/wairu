@@ -1158,6 +1158,7 @@ and reasoning effort. The worker uses its selected route's default effort.
 `/secondary-model show` displays the session preference and `/secondary-model default`
 clears it. The preference carries into `/new`. A plain `/swarm on` or one-turn
 `/swarm TASK` uses it for fresh independent workers with no explicit model choice.
+Inline and guided `/swarm launch` use the same preference for fresh assignments.
 A swarm preset supplies its own default. An explicit route allowlist takes precedence
 when it excludes the session preference. `/swarm status` shows the active grant.
 
@@ -1291,6 +1292,10 @@ For a quick review, put the exact assignments in the command.
 /swarm launch --task "Check retry behavior in src/parser.py" --task "Review error messages in src/formatter.py"
 ```
 
+In AVUI, `/swarm` lists the conversation's recent review batches. Press **F2** to open
+a new review draft, **Enter** to inspect an existing batch, or **Esc** to chat
+while the workers run. Press **r** to refresh the list.
+
 In AVUI, `/swarm launch` with no assignments opens a draft. Type or paste
 two or more distinct assignments separated by a blank line. Use Ctrl+J to
 insert newlines, Enter to queue the review and Esc to discard the draft.
@@ -1313,9 +1318,10 @@ displays. If the preset changes before launch, press **F5** in the draft to
 reload it and **F2** to review the updated profiles. An explicit `NAME@SHA256`
 continues to require that revision when you reload.
 
-Each `--task` supplies one worker's full assignment. By default they use the
-conversation's selected model route. Pass `--model INSTANCE:MODEL` once for
-all tasks, or repeat it once per task in the same order. `--role ROLE` applies
+Each `--task` supplies one worker's full assignment. They use the `/secondary-model`
+selection when set and otherwise inherit the conversation's route. Pass
+`--model INSTANCE:MODEL` once for all tasks, or repeat it once per task in the
+same order. `--role ROLE` applies
 one Grimoire role to every task. `--preset NAME` selects a configured preset
 with its own model and role. Inline assignments are retained in the local job
 journal and limited to 16 KiB in total. Use a manifest for larger submissions.

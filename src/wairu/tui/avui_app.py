@@ -616,7 +616,7 @@ class WairuAvui:
             if problem := self._open_questions():
                 done(False, problem)
                 return
-        elif token in {"tasks", "task"}:
+        elif token in {"tasks", "task"} or command.casefold() == "/swarm":
             from wairu.sessions.swarm_job_notices import parse_review_history_args
 
             fields = command.casefold().split()[1:]
@@ -628,7 +628,8 @@ class WairuAvui:
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return
-            self.inspection = asyncio.create_task(self._open_tasks(reviews=bool(fields), before=before))
+            self.inspection = asyncio.create_task(self._open_tasks(reviews=bool(fields), before=before,
+                                                                  swarms_only=token == "swarm"))
         elif command == "/detach" or command.split()[:1] == ["/jobs"]:
             if command == "/detach":
                 if self.foreground_job_id is None:
@@ -1508,18 +1509,19 @@ class WairuAvui:
             raise ValueError("No open Wairu conversation")
         return LocalJobAccess(ProcessJobs(default_journal(), Path.cwd(), session))
 
-    async def _open_tasks(self, *, reviews=False, before=None):
+    async def _open_tasks(self, *, reviews=False, before=None, swarms_only=False):
         from wairu.sessions.tasks import ConversationTasks
         from wairu.tui.task_browser import TaskBrowser
 
         try:
             store = ConversationTasks.for_session(self.session)
-            rows = [] if reviews else await asyncio.to_thread(store.rows)
+            rows = [] if reviews else await asyncio.to_thread(store.rows, swarms_only=swarms_only)
             history = await asyncio.to_thread(store.jobs.review_history, before) if reviews else None
             if not self._closing:
                 browser = TaskBrowser(store, rows, self._close_tasks, self._tasks_council, self._review_swarm_comparison,
                                       review_edit=self._tasks_edit_council, review_page=history, review_before=before,
-                                      review_result=self._tasks_result_council)
+                                      review_result=self._tasks_result_council,
+                                      launch_swarm=self._launch_from_tasks if swarms_only else None)
                 self._mount_view(browser, browser.selection)
                 self.task_browser = browser
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -2332,20 +2334,38 @@ class WairuAvui:
             self.swarm_comparison = None
             self._unmount_view(view)
 
-    def _open_swarm_launch(self, launch):
+    def _launch_from_tasks(self, browser):
+        from wairu.repl.swarm_launch import OperatorSwarmLaunch
+
+        if self.task_browser is browser and self.swarm_launch_view is None and not self._closing:
+            try:
+                self._open_swarm_launch(OperatorSwarmLaunch.for_session(self.session, ""), from_tasks=browser)
+            except ValueError as exc:
+                browser.hint.set_text(plain_output(str(exc)))
+
+    def _open_swarm_launch(self, launch, *, from_tasks=None):
         from wairu.tui.swarm_launch_view import SwarmLaunchView
 
         if self._closing:
             return
-        view = SwarmLaunchView(launch, self._close_swarm_launch)
-        self._mount_view(view, view.editor)
+        view = SwarmLaunchView(launch, partial(self._close_swarm_launch, from_tasks=from_tasks))
+        self._mount_view(view, view.editor, covered=from_tasks)
         self.swarm_launch_view = view
 
-    def _close_swarm_launch(self, view, report=None):
+    def _close_swarm_launch(self, view, report=None, *, from_tasks=None):
         if self._closing or self.swarm_launch_view is not view or self.surface.tree is None:
             return
         self.swarm_launch_view = None
-        self._unmount_view(view)
+        if from_tasks is None:
+            self._unmount_view(view)
+        else:
+            tree = self.surface.tree
+            tree.unmount(view.identifier)
+            self.surface.set_tracks([Length.cells(0)] * 3 + [Length.fill()])
+            from_tasks.set_visibility(Visibility.VISIBLE)
+            tree.focus_manager.request_focus(from_tasks.selection, "swarm-launch-return")
+            if report:
+                from_tasks.refresh()
         if report:
             self._show_report(report)
 

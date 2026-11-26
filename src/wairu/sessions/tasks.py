@@ -125,10 +125,13 @@ class ConversationTasks:
             **({"job_id": job_id} if job_id is not None else {}),
         }
 
-    def rows(self) -> list[dict]:
+    def rows(self, *, swarms_only=False) -> list[dict]:
         rows, reviews = [], set()
         for job in self.jobs.list():
-            if (batch := job.get("swarm_batch")) and batch not in reviews:
+            batch = job.get("swarm_batch")
+            if swarms_only and (not batch or batch in reviews):
+                continue
+            if batch and batch not in reviews:
                 try:
                     if self._owns_background_swarm(batch, job_id=job["id"]):
                         rows.append(self._batch_row(batch, job["created"], job_id=job["id"]))
