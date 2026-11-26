@@ -686,7 +686,10 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
                 else []
             ),
             *(
-                [(b"Save roster as preset", b"Save roster\r"),
+                [(b"Quorum", b"Quorum\r"),
+                 (b"Minimum votes", b"\r"),
+                 (b"Back to quorum", b"\r" + down * 2 + b"\r" + down * 3 + b"\r"),
+                 (b"Save roster as preset", b"Save roster\r"),
                  (b"this council preset", b"daily-review\r"),
                  (b"Saved council preset", b"Choose a preset\r"),
                  ("Preset · daily-review".encode(), b"\r")]
@@ -720,6 +723,7 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
         [saved] = cli("council", "presets", "daily-review")
         assert memo["preset"] == saved
         assert saved["seats"] == ["reader=aa-kimi/moonshot-v1-8k", "critic=ab-deep/deepseek-chat"]
+        assert saved["quorum"] == memo["quorum"] == {"minimum_votes": 2, "required_seats": ["critic"]}
         pinned = f"daily-review@{saved['sha256']}"
         preview = cli("council", "run", "--preset", pinned, "--question", "Another decision?",
                       "--option", "A", "--option", "B", "--preview-roster")

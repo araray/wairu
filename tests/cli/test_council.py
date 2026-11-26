@@ -975,6 +975,30 @@ def test_recorded_preset_quorum(tmp_path, monkeypatch, minimum, verifier, peer, 
     assert json.loads(reopened.stdout) == memo and len(provider.calls) == (8 if owner_review else 4)
 
 
+def test_explicit_roster_quorum_pins_a_draft_and_recording(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    specs = ["one=p/a", "two=q/b", "peer=p/c", "verifier=q/d"]
+    outcomes = {"p:a#p": ("A", "a"), "q:b#q": ("A", "b"), "p:c#p": ("B", "c"), "q:d#q": ("A", "d")}
+    flags = ["--record", "--min-votes", "4", "--require-seat", "verifier"]
+    preview, provider = run_council(tmp_path, monkeypatch, specs, outcomes, *flags, "--preview-roster")
+    assert preview.exit_code == 0 and not provider.calls, (preview.output, preview.exception)
+    roster = json.loads(preview.stdout)["roster_preview"]
+    assert roster["quorum"] == {"minimum_votes": 4, "required_seats": ["verifier"]}
+    stale, provider = run_council(tmp_path, monkeypatch, specs, outcomes, "--min-votes", "3", "--require-seat", "verifier",
+                                 "--expect-roster", roster["sha256"])
+    assert stale.exit_code == 2 and "quorum changed" in stale.output and not provider.calls
+    invalid, provider = run_council(tmp_path, monkeypatch, specs, outcomes, "--require-seat", "missing")
+    assert invalid.exit_code == 2 and "must name voting seats" in invalid.output and not provider.calls
+    run, provider = run_council(tmp_path, monkeypatch, specs, outcomes, *flags, "--expect-roster", roster["sha256"])
+    assert run.exit_code == 0 and len(provider.calls) == 4, (run.output, run.exception)
+    memo = json.loads(run.stdout)
+    assert "preset" not in memo and memo["recommendation"] is None and memo["support"]["A"]["votes_short"] == 1
+    assert memo["quorum"] == roster["quorum"]
+    reopened = CliRunner().invoke(app, ["council", "show", memo["council_id"]])
+    assert reopened.exit_code == 0 and json.loads(reopened.stdout) == memo
+
+
 @pytest.mark.parametrize("record", [False, True])
 def test_council_trace_discloses_only_host_metadata_and_optional_journal_cursors(tmp_path, monkeypatch, record):
     from wairu.sessions.journal import default_journal

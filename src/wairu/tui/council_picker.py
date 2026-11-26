@@ -39,7 +39,7 @@ from wairu.repl.model_catalog import discovered_models, refresh_catalogs
 from wairu.repl.route_picker import close_provider_draft, prepare_provider_selection, provider_choices, route_candidates
 from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, parse_seats
 from wairu.sessions.council_blind import bind_swarm_budget, completed_finding, freeze_blind_swarm
-from wairu.sessions.council_decision import format_quorum
+from wairu.sessions.council_decision import council_quorum, format_quorum
 from wairu.sessions.council_presets import preset_names, resolve_preset, save_council_preset
 from wairu.sessions.council_roles import bind_voter, role_catalog, voter_system
 from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
@@ -83,6 +83,8 @@ class CouncilPicker:
         self.rounds = 1
         self.order = "concurrent"
         self.knowledge = "previous-round"
+        self.minimum_votes = None
+        self.required_seats: set[str] = set()
         self.question = "Should we keep this recorded edit?" if worker_edit else ""
         self.options = ["approve", "changes-requested"] if worker_edit else []
         self.worker_edit = worker_edit
@@ -123,6 +125,7 @@ class CouncilPicker:
         self.guarded_stream = prior.guarded_stream
         self.order = prior.order
         self.knowledge = prior.knowledge
+        self.minimum_votes, self.required_seats = prior.minimum_votes, set(prior.required_seats)
         self.seats, self.rounds, self.moderator = list(prior.seats), prior.rounds, prior.moderator
         self.cite_reads = list(prior.cite_reads)
         self.finding_batch, self.findings = prior.finding_batch, dict(prior.findings)
@@ -232,6 +235,9 @@ class CouncilPicker:
         choices.append(("Choose a preset", self.home))
         if len(self.seats) >= 2:
             choices.append(("Save roster as preset", self.name_preset))
+            minimum = f"{self.minimum_votes} votes" if self.minimum_votes else f"majority ({len(self.seats) // 2 + 1})"
+            required = f" · {len(self.required_seats)} required" if self.required_seats else ""
+            choices.append((f"Quorum · {minimum}{required}", self.choose_quorum))
         self.menu("Council seats", choices)
 
     def name_preset(self):
@@ -240,10 +246,12 @@ class CouncilPicker:
     def save_preset(self, name):
         if self.pending is not None and not self.pending.done():
             raise ValueError("Council preset save in progress.")
+        quorum = self.custom_quorum()
         settings = {
             "revision": 1, "seats": [f"{seat.name}={seat.route_spec}" for seat in self.seats],
             "max_rounds": self.rounds, "roles": dict(self.roles), "order": self.order, "knowledge": self.knowledge,
             **({"facilitator": self.moderator.route_spec} if self.moderator else {}),
+            **({"quorum": quorum} if quorum else {}),
         }
         self.pending = asyncio.create_task(self._save_preset(name, settings))
 
@@ -261,6 +269,41 @@ class CouncilPicker:
             self.section = {**self.section, "presets": {**self.section.get("presets", {}), name: preset.settings()}}
             self.custom()
             self.hint.set_text(f"Saved council preset · {name}")
+
+    def custom_quorum(self):
+        if self.minimum_votes is None and not self.required_seats:
+            return None
+        policy = {"required_seats": list(self.required_seats)}
+        if self.minimum_votes is not None:
+            policy["minimum_votes"] = self.minimum_votes
+        return council_quorum(policy, [seat.name for seat in self.seats])
+
+    def choose_quorum(self):
+        majority = len(self.seats) // 2 + 1
+        minimum = self.minimum_votes or f"majority ({majority})"
+        choices = [(f"Minimum votes · {minimum}", self.choose_minimum_votes)]
+        choices.extend(
+            (f"{'Required' if seat.name in self.required_seats else 'Require'} · {seat.name}",
+             partial(self.toggle_required_seat, seat.name))
+            for seat in self.seats
+        )
+        self.menu("Council quorum", [*choices, ("Back to roster", self.custom)],
+                  details="A recommended option needs the minimum votes and support from every required seat.")
+
+    def choose_minimum_votes(self):
+        majority = len(self.seats) // 2 + 1
+        choices = [(f"Majority · {majority}", partial(self.set_minimum_votes, None))]
+        choices.extend((f"{count} votes", partial(self.set_minimum_votes, count))
+                       for count in range(majority + 1, len(self.seats) + 1))
+        self.menu("Minimum votes", [*choices, ("Back to quorum", self.choose_quorum)])
+
+    def set_minimum_votes(self, count):
+        self.minimum_votes = count
+        self.choose_quorum()
+
+    def toggle_required_seat(self, name):
+        self.required_seats.symmetric_difference_update((name,))
+        self.choose_quorum()
 
     def toggle_order(self):
         choices = ("concurrent", "fixed", "facilitator") if self.moderator else ("concurrent", "fixed")
@@ -292,6 +335,7 @@ class CouncilPicker:
 
         def remove():
             self.roles.pop(seat.name, None)
+            self.required_seats.discard(seat.name)
             self.seats.pop(index)
             self.custom()
 
@@ -470,6 +514,9 @@ class CouncilPicker:
                 previous = self.seats[index].name
                 if previous != name and previous in self.roles:
                     self.roles[name] = self.roles.pop(previous)
+                if previous in self.required_seats:
+                    self.required_seats.remove(previous)
+                    self.required_seats.add(name)
                 self.seats[index] = seat
             if seat.pool_name:
                 self.guarded_stream = True
@@ -788,11 +835,13 @@ class CouncilPicker:
                 seats, moderator, rounds = preset.seats, preset.facilitator, preset.rounds
                 order = preset.order
                 knowledge = preset.knowledge
+                quorum = preset.quorum
                 args.extend(("--preset", f"{preset.name}@{preset.snapshot()['sha256']}"))
             else:
                 seats, moderator, rounds = self.seats, self.moderator, self.rounds
                 order = self.order
                 knowledge = self.knowledge
+                quorum = self.custom_quorum()
                 specs = [f"{s.name}={s.route_spec}" for s in seats]
                 parse_seats(specs)
                 for spec in specs:
@@ -804,6 +853,10 @@ class CouncilPicker:
                     args.extend(("--knowledge", knowledge))
                 if moderator:
                     args.extend(("--facilitator", moderator.route_spec))
+                if quorum:
+                    args.extend(("--min-votes", str(quorum["minimum_votes"])))
+                    for name in quorum["required_seats"]:
+                        args.extend(("--require-seat", name))
             selectors = self.selected.roles if self.selected else self.roles
             if not self.selected:
                 for name, role_id in selectors.items():
@@ -863,7 +916,7 @@ class CouncilPicker:
                 client, seats, moderator, rounds, budget,
                 selectors=selectors, runtime=self.session._require_grimoire_runtime() if selectors else None,
                 guarded_stream=guarded_stream, order=order, knowledge=knowledge,
-                quorum=self.selected.quorum if self.selected else None,
+                quorum=quorum,
             )
             args.extend(("--expect-roster", report["sha256"]))
             lines = [self.question, *[f"  {i}. {v}" for i, v in enumerate(self.options, 1)], ""]

@@ -666,11 +666,17 @@ async def deliberate(
     decision_method: str | None = None,
     conversation_id: str | None = None,
     blind_swarm: dict | None = None,
+    quorum: dict | None = None,
 ) -> dict:
     from wairu.sessions.council_polls import require_poll_parent, require_poll_voters
 
     poll = previous.opened.get("poll") if previous else poll
-    quorum = (previous.opened if previous else preset or {}).get("quorum")
+    if previous:
+        quorum = previous.opened.get("quorum")
+    elif preset is not None:
+        if quorum is not None and quorum != preset.get("quorum"):
+            raise ValueError("The selected council preset supplies its quorum")
+        quorum = preset.get("quorum")
     if quorum is not None:
         quorum = council_quorum(quorum, [seat.name for seat in seats])
     decision_method = previous.opened.get("decision_method") if previous else decision_method
@@ -701,12 +707,12 @@ async def deliberate(
     finding_owned = previous.finding_owned if previous else finding_review is not None
     if decision_method:
         if (writer is None or order != "fixed" or latest or poll or workflow_owned or finding_owned or worktree_review
-                or review_between_rounds or intent or source_refresh or preset
+                or review_between_rounds or intent or source_refresh or preset or quorum
                 or rounds != method_rounds(decision_method, len(seats), facilitator is not None)):
             raise ValueError("Decision methods require their recorded fixed assessment stages")
         validate_method_inputs(decision_method, source_packet, seats, facilitator)
     if poll and (writer is None or order != "fixed" or rounds != 1 or latest or facilitator
-                 or workflow_owned or profiled or finding_owned):
+                 or workflow_owned or profiled or finding_owned or quorum):
         raise ValueError("A named poll requires one recorded independent round with its frozen voters")
     if finding_owned and not previous and (
         not guarded_stream or writer is None or expected_roster is None

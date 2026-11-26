@@ -31,7 +31,7 @@ from wairu.sessions.council_blind import (
     freeze_blind_swarm,
     swarm_finding,
 )
-from wairu.sessions.council_decision import format_quorum, method_rounds, terminal_seal, validate_method_inputs
+from wairu.sessions.council_decision import council_quorum, format_quorum, method_rounds, terminal_seal, validate_method_inputs
 from wairu.sessions.council_evidence_requests import read_requests
 from wairu.sessions.council_history import read_council_history
 from wairu.sessions.council_memo import format_council_memo, read_council_memo
@@ -730,9 +730,17 @@ async def consult_options(
     blind_swarm: bool = False,
     finding: list[str] | None = None,
     swarm_edit: str | None = None,
+    minimum_votes: int | None = None,
+    required_seat: list[str] | None = None,
 ) -> dict:
     worktrees = None
     policy = None
+    custom_quorum = {
+        **({"minimum_votes": minimum_votes} if minimum_votes is not None else {}),
+        **({"required_seats": required_seat} if required_seat else {}),
+    }
+    if custom_quorum and (preset is not None or decision_method is not None):
+        raise ValueError("Use --min-votes and --require-seat with an explicit voting roster.")
     if decision_method is not None and (preset or worktree is not None or review_between_rounds or order or knowledge):
         raise ValueError("A decision method supplies its own stages and order. Supply explicit seats and options.")
     if blind_swarm and not swarm:
@@ -758,7 +766,7 @@ async def consult_options(
         policy = await asyncio.to_thread(worktrees.reviewer_profile, worktree)
         if policy:
             if any((question_file, question is not None, seat, option, preset, seat_role, rounds is not None,
-                    order is not None, knowledge is not None,
+                    order is not None, knowledge is not None, custom_quorum,
                     facilitator, budget, expected_roster, review_between_rounds, cite, cite_read, cite_index,
                     cite_search, cite_json, source_ref, source_workspace, seat_seconds != 120, evidence_requests)):
                 raise ValueError("The pinned reviewer profile supplies the roster, brief, sources and budget")
@@ -815,6 +823,9 @@ async def consult_options(
         "previous-round" if knowledge is None else knowledge, order,
     )
     selectors = selected.roles if selected else seat_roles(seat_role or [], seats)
+    quorum = selected.quorum if selected else (
+        council_quorum(custom_quorum, [voter.name for voter in seats]) if custom_quorum else None
+    )
     pooled = any(s.pool_name for s in seats) or bool(moderator and moderator.pool_name)
     if review_between_rounds and rounds < 2:
         raise ValueError("Review between rounds requires two or three rounds")
@@ -900,7 +911,7 @@ async def consult_options(
                 guarded_stream=guarded_stream, workspace=policy["workspace"] if policy else None,
                 bind_destinations=bool(decision_method or (policy and policy["version"] == 2)), order=order,
                 knowledge=knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
-                quorum=selected.quorum if selected else None,
+                quorum=quorum,
             )
             if policy and (result["sha256"] != expected_roster
                            or _worktree_prompts(runtime, moderator, knowledge, order) != policy["prompts_sha256"]):
@@ -917,7 +928,6 @@ async def consult_options(
         evidence = await asyncio.to_thread(
             worktrees.council_packet, worktree, worktree_base, worktree_head, verification or [],
         )
-    quorum = selected.quorum if selected else None
     parent = (
         review_owner(session)
         if evidence_requests or review_between_rounds or pooled or order != "concurrent" or blind_swarm or quorum
@@ -938,7 +948,7 @@ async def consult_options(
         source_packet=source_packet, budget_id=budget, facilitator=moderator,
         preset=selected.snapshot() if selected else None, expected_roster=expected_roster, role_selectors=selectors,
         review_between_rounds=review_between_rounds, guarded_stream=guarded_stream,
-        order=order, knowledge=knowledge, blind_swarm=anonymous_sources,
+        order=order, knowledge=knowledge, blind_swarm=anonymous_sources, quorum=quorum,
         evidence_requests=evidence_requests, decision_method=decision_method,
         reviewer_prompts_sha256=policy["prompts_sha256"] if policy else None,
     )
@@ -1639,6 +1649,8 @@ def run(
     seat: list[str] = typer.Option(
         [], "--seat", help="Repeat NAME=PROVIDER:MODEL[?effort=LEVEL] or NAME=pool:NAME for each seat.",
     ),
+    minimum_votes: int | None = typer.Option(None, "--min-votes", min=1, help="Minimum votes for an explicit roster."),
+    required_seat: list[str] = typer.Option([], "--require-seat", help="Repeat for each seat required to agree."),
     option: list[str] = typer.Option([], "--option", help="Repeat for each alternative."),
     decision_method: str | None = typer.Option(
         None, "--method", help="Use a fixed decision method: single, self-critique, paired or facilitated.",
@@ -2115,6 +2127,7 @@ async def council_command(
             "Use /council show ID to get the active round and its pause command. "
             "Use /council poll PARENT NAME --question TEXT --option A --option B --preview for a named follow-up. "
             "Use --method single, self-critique, paired or facilitated to select a fixed decision method. "
+            "Use --min-votes N and --require-seat NAME to set quorum for an explicit roster. "
             "Use /council usage ID to inspect spend and token usage for one council. "
             "Use /council memo ID [--shareable] to export a closed decision. "
             "Use /council plan ID or /council plan latest to preview a sealed decision as a reviewable session plan. "

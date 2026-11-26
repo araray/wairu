@@ -172,7 +172,8 @@ class CouncilReview:
                 type(voting_version) is not int or not LIVE_VERSION <= voting_version < QUORUM_COUNCIL_VERSION
                 or type(opened.get("pause_between_rounds")) is not bool
                 or quorum != council_quorum(quorum, [seat["name"] for seat in opened["pinned_seats"]])
-                or roster.get("quorum") != quorum or (opened.get("preset") or {}).get("quorum") != quorum
+                or roster.get("quorum") != quorum
+                or (opened.get("preset") is not None and opened["preset"].get("quorum") != quorum)
                 or roster.get("sha256") != contract_digest({
                     key: val for key, val in roster.items() if key not in {"sha256", "ballot_instructions"}
                 })

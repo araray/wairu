@@ -3445,8 +3445,15 @@ that majority. Every required seat must cast a valid vote for the same option.
 An abstention, dissent or failed request from a required seat leaves the option
 unresolved. Support still needs two distinct resolved routes and model identities.
 Recorded councils keep the quorum from their opening roster across later rounds.
+For an explicit `--seat` roster, use `--min-votes N` to raise the threshold and
+repeat `--require-seat NAME` for each reviewer who must agree. `--preview-roster`
+shows the quorum and includes it in the roster digest.
 
 ### Choose a council in AVUI
+
+In a custom roster, open **Quorum** to set the vote threshold and mark required
+seats. **Use this roster** applies the rules to the current decision. **Save
+roster as preset** keeps the rules with the named roster.
 
 To ask a council about a swarm finding, open its completed reviewer in
 `/tasks` and press `v`. The council picker starts with that exact finding
