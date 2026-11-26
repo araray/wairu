@@ -3417,9 +3417,14 @@ opened and carries over the source swarm's budget when it has one.
 
 Start `wairu run --tui-backend avui` and enter `/council` or `/council pick`.
 Choose a saved preset or **Build a custom roster**. For each voting seat, choose
-a configured instance, choose a text-capable model from its local cards or enter
-the deployment's model ID, choose an effort if offered, and name the seat. A custom roster needs at least two
-distinct seat names. For a second or third round, you can also select a facilitator
+a configured provider, choose a text-capable model, choose an effort if
+offered, and name the seat. The provider list shows which credentials are
+ready. Selecting a provider that needs a key opens hidden entry. Type to
+jump to a provider or model by name. Choose **Refresh from provider** to list
+live model IDs, or **Enter a model ID** for an exact deployment.
+Custom seats also work when the chat's default provider could not start.
+Selecting a seat leaves the chat route in place. A custom roster needs at least
+two distinct seat names. For a second or third round, you can also select a facilitator
 and pause after each nonfinal round for an owner decision.
 
 On the command line, use a seat such as

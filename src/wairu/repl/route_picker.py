@@ -67,7 +67,10 @@ def _card(llm, provider, model):
     return llm.get_model_card(provider.get_name(), model)
 
 
-def route_candidates(session, provider: str | None = None, *, draft_client=None, configured=None) -> list[str]:
+def route_candidates(
+    session, provider: str | None = None, *, draft_client=None, configured=None, model_types=CHAT_TYPES,
+    include_retired=False,
+) -> list[str]:
     """Read configured providers, bundled text cards and the latest explicit refresh."""
     from wairu.credentials import configured_providers
 
@@ -100,7 +103,7 @@ def route_candidates(session, provider: str | None = None, *, draft_client=None,
         default = instance.default_model
     models = {
         c.model_id for c in cards
-        if c.model_type in CHAT_TYPES and getattr(c, "status", None) != "retired"
+        if c.model_type in model_types and (include_retired or getattr(c, "status", None) != "retired")
     }
     excluded = {c.model_id for c in cards if c.model_id not in models}
     current = current_route(session)

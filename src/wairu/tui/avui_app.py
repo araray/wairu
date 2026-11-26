@@ -2071,6 +2071,9 @@ class WairuAvui:
             return
         self.picker = None
         picker.cancel()
+        cleanup = asyncio.create_task(picker.shutdown())
+        self.member_actions.add(cleanup)
+        cleanup.add_done_callback(self.member_actions.discard)
         origin, self._council_result_source = self._council_result_source, None
         if origin is None:
             self._unmount_view(picker.root)
@@ -3101,7 +3104,7 @@ class WairuAvui:
             if self.followup_action is not None:
                 await asyncio.gather(self.followup_action, return_exceptions=True)
             if self.picker is not None:
-                self.picker.cancel()
+                await self.picker.shutdown()
             if self.route_picker is not None:
                 await self.route_picker.shutdown()
             if self.route_picker_cleanup is not None:

@@ -27,6 +27,7 @@ from avui.widgets import (
 from wairu.cli.commands.council import (
     SWARM_EVIDENCE_BYTES,
     CouncilEvidenceChanged,
+    interactive_council_client,
     preview_evidence,
     preview_roster,
     read_swarm_edit_evidence,
@@ -34,6 +35,8 @@ from wairu.cli.commands.council import (
     swarm_evidence_rows,
 )
 from wairu.host.job_access import plain_output
+from wairu.repl.model_catalog import discovered_models, refresh_catalogs
+from wairu.repl.route_picker import close_provider_draft, prepare_provider_selection, provider_choices, route_candidates
 from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, parse_seats
 from wairu.sessions.council_blind import bind_swarm_budget, completed_finding, freeze_blind_swarm
 from wairu.sessions.council_presets import preset_names, resolve_preset
@@ -59,6 +62,7 @@ class _Menu(ListView):
         if type(index) is not int or not 0 <= index < len(self.actions):
             return False
         super().activate_cursor()
+        self._reset_typeahead()
         self.actions[index]()
         return True
 
@@ -67,7 +71,7 @@ class CouncilPicker:
     def __init__(self, session, section, close, *, read_batch=None, source_ref=None, source_workspace=False,
                  findings=None, finding_budget=None, saved_findings=None, worker_edit=None, return_to="chat"):
         self.session = session
-        self.llm = session._llmcore
+        self.draft_client = None
         self.section = section
         self.close = close
         self.return_to = return_to
@@ -141,6 +145,8 @@ class CouncilPicker:
             widget.tree.focus_manager.request_focus(widget, "council-picker")
 
     def _action(self, action):
+        if self.pending is not None and not self.pending.done():
+            return
         try:
             action()
         except Exception as exc:
@@ -313,9 +319,21 @@ class CouncilPicker:
         )
 
     def instances(self, moderator, index=None):
+        self.menu("Loading configured providers…", [("Back", self.custom)])
+        self.pending = asyncio.create_task(self._show_instances(moderator, index))
+
+    async def _show_instances(self, moderator, index):
+        try:
+            await self.close_draft()
+            choices = await provider_choices(self.session)
+            self._provider_menu(choices, moderator, index)
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
+
+    def _provider_menu(self, rows, moderator, index):
         choices = [
-            (name, partial(self.models, name, moderator, index))
-            for name in sorted(self.llm.get_available_providers())
+            (str(row), partial(self.select_provider, row.name, moderator, index))
+            for row in rows
         ]
         if getattr(self.llm, "supports_guarded_chat_pools", False) is True:
             choices.extend(
@@ -338,21 +356,30 @@ class CouncilPicker:
             [*choices, ("Back", self.custom)],
         )
 
+    @property
+    def llm(self):
+        return self.draft_client if self.draft_client is not None else self.session._llmcore
+
+    def select_provider(self, instance, moderator, index):
+        self.hint.set_text(f"Preparing {instance}…")
+        self.pending = asyncio.create_task(self._open_models(instance, moderator, index))
+
+    async def _open_models(self, instance, moderator, index):
+        try:
+            self.draft_client = await prepare_provider_selection(self.session, instance)
+            self.models(instance, moderator, index)
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
+
     def models(self, instance, moderator, index):
-        provider = self.llm.get_provider(instance)
-        if hasattr(self.llm, "list_chat_model_cards"):
-            cards = self.llm.list_chat_model_cards(provider)
-        else:
-            cards = self.llm.list_model_cards(provider_name=provider.get_name())
-        eligible = {c.model_id for c in cards if c.model_type in TEXT_COUNCIL_TYPES}
-        excluded = {c.model_id for c in cards} - eligible
-        default = provider.default_model
-        models = ([default] if default and default not in excluded else []) + sorted(
-            eligible - {default}
+        models = route_candidates(
+            self.session, instance, draft_client=self.draft_client, model_types=TEXT_COUNCIL_TYPES, include_retired=True,
         )
+        listed = discovered_models(self.session, instance, self.llm)
         select = partial(self.assign, instance, moderator, index)
         back = partial(self.instances, moderator, index)
-        choices = [(model, partial(select, model)) for model in models]
+        choices = [(f"{model} · provider catalog" if model in listed else model, partial(select, model))
+                   for model in models]
         choices.append(
             (
                 "Enter a model ID",
@@ -365,7 +392,20 @@ class CouncilPicker:
                 ),
             )
         )
+        choices.append(("Refresh from provider", partial(self.refresh_provider, instance, moderator, index)))
         self.menu(f"Choose a model on {instance}", [*choices, ("Back", back)])
+
+    def refresh_provider(self, instance, moderator, index):
+        self.hint.set_text(f"Fetching models from {instance}…")
+        self.pending = asyncio.create_task(self._refresh_provider(instance, moderator, index))
+
+    async def _refresh_provider(self, instance, moderator, index):
+        try:
+            result, = await refresh_catalogs(self.session, instance, client=self.draft_client)
+            self.models(instance, moderator, index)
+            self.hint.set_text(str(result))
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
 
     def assign(self, instance, moderator, index, model):
         from wairu.repl.route_picker import model_effort_choices
@@ -784,17 +824,13 @@ class CouncilPicker:
                 args.append("--guarded-stream")
             if swarm or packet:
                 args.extend(("--expect-evidence", preview_evidence(swarm, packet, blind_swarm=blind)["sha256"]))
+            client = self.llm
+            if client is None:
+                client = self.draft_client = await interactive_council_client(self.session, seats)
             report = await preview_roster(
-                self.llm,
-                seats,
-                moderator,
-                rounds,
-                budget,
-                selectors=selectors,
-                runtime=self.session._require_grimoire_runtime() if selectors else None,
-                guarded_stream=guarded_stream,
-                order=order,
-                knowledge=knowledge,
+                client, seats, moderator, rounds, budget,
+                selectors=selectors, runtime=self.session._require_grimoire_runtime() if selectors else None,
+                guarded_stream=guarded_stream, order=order, knowledge=knowledge,
             )
             args.extend(("--expect-roster", report["sha256"]))
             lines = [self.question, *[f"  {i}. {v}" for i, v in enumerate(self.options, 1)], ""]
@@ -892,3 +928,13 @@ class CouncilPicker:
     def cancel(self):
         if self.pending and not self.pending.done():
             self.pending.cancel()
+
+    async def close_draft(self):
+        client, self.draft_client = self.draft_client, None
+        await close_provider_draft(self.session, client)
+
+    async def shutdown(self):
+        self.cancel()
+        if self.pending is not None:
+            await asyncio.gather(self.pending, return_exceptions=True)
+        await self.close_draft()

@@ -19,6 +19,8 @@ def council_http(tmp_path):
     pytest.importorskip("openai")
     pytest.importorskip("llmcore.routing.reservations")
     calls = []
+    authorizations = []
+    catalog = []
     estimates = []
     hold_prefix = threading.Event()
     prefix_seen = threading.Event()
@@ -47,6 +49,7 @@ def council_http(tmp_path):
                 self.send_json({"data": {"total_tokens": 25}})
                 return
             east = self.path == "/east/v1/chat/completions"
+            authorizations.append((self.path, self.headers.get("Authorization")))
             calls.append((self.path, wire))
             if hold_ballots.is_set():
                 if len(calls) >= 2:
@@ -113,6 +116,15 @@ def council_http(tmp_path):
                 }
             )
 
+        def do_GET(self):
+            if self.path == "/west/v1/models":
+                catalog.append(self.headers.get("Authorization"))
+                self.send_json({"object": "list", "data": [
+                    {"id": "deepseek-team/reviewer-v2", "object": "model", "created": 1, "owned_by": "fixture"},
+                ]})
+            else:
+                self.send_error(404)
+
     server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -165,6 +177,7 @@ def council_http(tmp_path):
     try:
         yield SimpleNamespace(
             exe=exe, env=env, cli=cli, calls=calls, estimates=estimates, hold_prefix=hold_prefix,
+            authorizations=authorizations, catalog=catalog,
             prefix_seen=prefix_seen, release_prefix=release_prefix, coordinate_cut=coordinate_cut,
             hold_ballots=hold_ballots, ballots_waiting=ballots_waiting,
         )
@@ -180,6 +193,72 @@ def require_metered_streams():
 
     if not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
         pytest.skip("requires llmcore scheduled guarded streams")
+
+
+def test_council_picker_sets_up_a_provider_from_an_unconfigured_chat(tmp_path, council_http, monkeypatch):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    profile = tmp_path / "wairu.toml"
+    east, west = profile.read_text().split("[providers.ab-deep]")
+    profile.write_text(east + "[providers.ab-deep]" + west.replace("WAIRU_TEST_LOCAL_KEY", "WAIRU_COUNCIL_MISSING_KEY"))
+    command = [sys.executable, "-B", "-c", (
+        "from tests.unit.test_provider_credentials import FakeKeyring; "
+        "from wairu import credentials; from wairu.cli.main import main; "
+        "vault = FakeKeyring(); credentials.SecretServiceKeyring = lambda: vault; main()"
+    ), "--config", str(profile), "run", "--engine", "lite", "--tui-backend", "avui", "--provider", "offline-startup"]
+    key = b"fixture-council-session-secret"
+    authorization = "Bearer " + key.decode()
+    log = tmp_path / "setup-terminal.log"
+    down = b"\x1b[B"
+    with Peer(command, council_http.env, tmp_path, 60, log) as peer:
+        peer.terminal(b"Enter sends", b"Enter opens model picker")
+        peer.send(b"/council\r")
+        for marker, keys in (
+            (b"Build a custom roster", b"\r"),
+            (b"Add voting seat", b"\r"),
+            (b"configured instance", b"aa-kimi\r"),
+            (b"model on aa-kimi", b"\r"),
+            (b"Name the seat", b"reader\r"),
+            (b"Add voting seat", down + b"\r"),
+            (b"configured instance", b"ab-deep\r"),
+            (b"Keyring", b"\r"),
+            (b"Enter session-only key for ab-deep", key + b"\r"),
+            (b"model on ab-deep", b"Refresh\r"),
+            (b"reviewer-v2", b"deepseek-team/reviewer-v2\r"),
+            (b"Name the seat", b"critic\r"),
+            (b"Use this roster", down * 3 + b"\r"),
+            (b"enter question", b"\r"),
+            (b"Decision question", b"Ship the parser?\r"),
+            (b"Council brief", down + b"\r"),
+            (b"decision option", b"A\r"),
+            ("1 · A".encode(), down * 2 + b"\r"),
+            (b"decision option", b"B\r"),
+            ("2 · B".encode(), down * 5 + b"\r"),
+        ):
+            peer.terminal(marker)
+            peer.send(keys)
+        peer.terminal(b"Start recorded vote")
+        assert not council_http.calls and council_http.cli("council", "list") == []
+        assert council_http.catalog == [authorization]
+        peer.send(down + b"\r")
+        peer.terminal(b"Recommendation")
+        peer.send(b"/model show\r")
+        peer.terminal(b"Current route")
+        peer.terminal(b"offline-startup")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+
+    [entry] = council_http.cli("council", "list")
+    report = council_http.cli("council", "show", entry["id"])
+    assert report["votes"] == {"A": 1, "B": 1}
+    assert [(row["instance"], row["model"]) for row in report["roster_preview"]["seats"]] == [
+        ("aa-kimi", "moonshot-v1-8k"), ("ab-deep", "deepseek-team/reviewer-v2"),
+    ]
+    assert set(council_http.catalog) == {authorization}
+    assert dict(council_http.authorizations)["/west/v1/chat/completions"] == authorization
+    assert key not in log.read_bytes() and key not in profile.read_bytes()
 
 
 def test_terminal_stages_one_council_retry_and_fences_a_changed_cursor(tmp_path, council_http, monkeypatch):
@@ -539,6 +618,20 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
     down = b"\x1b[B"
     select_effort = guarded_stream and not fixed
     deepseek_model = "deepseek-v4-flash" if select_effort else "deepseek-chat"
+    from llmcore.model_cards import get_model_card_registry
+    from llmcore.providers.deepseek_provider import DeepSeekProvider
+
+    from wairu.repl.route_picker import model_effort_choices
+
+    provider = DeepSeekProvider({"api_key": "fixture-only", "base_url": "http://127.0.0.1:1/v1"})
+    client = SimpleNamespace(
+        get_available_providers=lambda: ["ab-deep"],
+        get_provider=lambda _: provider,
+        get_model_card=get_model_card_registry().get,
+    )
+    levels = model_effort_choices(client, "ab-deep", deepseek_model)
+    asyncio.run(provider.close())
+    effort_keys = down * levels.index("max") if select_effort else b""
     if select_effort:
         profile = tmp_path / "wairu.toml"
         profile.write_text(profile.read_text().replace('default_model="deepseek-chat"', f'default_model="{deepseek_model}"'))
@@ -572,7 +665,7 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
             (b"Add voting seat", down + b"\r"),
             (b"ab-deep", down + b"\r"),
             (b"model on", b"\r"),
-            *([(b"Choose effort", down * 3 + b"\r")] if select_effort else []),
+            *([(b"Choose effort", effort_keys + b"\r")] if len(levels) > 1 else []),
             (b"Name the seat", b"critic\r"),
             *(
                 [(b"Voting order", down * 5 + b"\r"), (b"Ballot visibility", down * 6 + b"\r"),

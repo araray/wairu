@@ -869,7 +869,7 @@ async def consult_options(
         if selectors or policy or decision_method:
             runtime = session._require_grimoire_runtime() if session else build_grimoire_runtime(grimoire or {})
         if session is not None:
-            client = session._llmcore
+            client = await interactive_council_client(session, seats)
         else:
             startup = runtime.llmcore_options() if runtime else {}
             client = await _create_llmcore(
@@ -886,7 +886,7 @@ async def consult_options(
                            or _worktree_prompts(runtime, moderator, knowledge, order) != policy["prompts_sha256"]):
                 raise ValueError("The pinned worktree reviewer roster or instructions changed")
         finally:
-            if session is None:
+            if session is None or client is not session._llmcore:
                 await client.close()
         return {
             "roster_preview": result, "question": brief, "options": options,
@@ -954,6 +954,19 @@ def review_owner(session: REPLSession | None) -> str:
     return f"session/{identifier}"
 
 
+async def interactive_council_client(session, seats):
+    """Borrow the chat client, or open a separate client when chat is unconfigured."""
+    if session._llmcore is not None:
+        return session._llmcore
+    first = next((seat for seat in seats if seat.provider), None)
+    if first is None:
+        raise ValueError("Select a direct model with /model before opening a council made entirely of pools.")
+    try:
+        return await session._build_route_client(first.provider, first.model)
+    except Exception as exc:
+        raise ValueError("Could not initialize the council route. Check the provider credentials with /auth.") from exc
+
+
 async def _drive(
     session, config, grimoire, seats, writer, trace_file, *,
     trace_context=False, trace_http=False, trace_http_bodies=None, **round_options,
@@ -977,10 +990,8 @@ async def _drive(
             config, first.provider, first.model, startup.pop("grimoire_instance", None), **startup,
         )
     else:
-        llm = session._llmcore
-        if llm is None:
-            raise ValueError("Council requires an initialized llmcore client")
         runtime = None if continuing else session._require_grimoire_runtime()
+        llm = await interactive_council_client(session, (seat for seat in seats if seat.name in active))
     trace = None
     exit_code = 1
     try:
@@ -998,7 +1009,7 @@ async def _drive(
     finally:
         if trace:
             await trace.aclose(exit_code)
-        if session is None and llm is not None:
+        if llm is not None and (session is None or llm is not session._llmcore):
             await llm.close()
 
 
