@@ -331,6 +331,69 @@ def test_installed_avui_saves_an_exact_route_and_effort_for_fresh_starts(tmp_pat
     assert not fixture.failures and profile.read_bytes() == original
 
 
+def test_installed_avui_reuses_named_routes_across_workspaces(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    fixture = Script()
+    with replacement.serve(fixture) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1")
+        profile = tmp_path / "wairu.toml"
+        original = profile.read_bytes().replace(replacement.MODEL.encode(), b"deepseek-chat")
+        profile.write_bytes(original)
+        run = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--tui-backend", "avui",
+               "--provider", "deepseek", "--model", "deepseek-chat"]
+
+        with Peer(run, env, tmp_path, 65, tmp_path / "save-named.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/model deepseek:deepseek-v4-flash --effort max\r")
+            peer.terminal(b"Route selected")
+            peer.send(b"/model save Deep\r")
+            peer.terminal(b"Saved route deep")
+            peer.send(b"/model saved deep\r")
+            peer.terminal(b"Use /model saved to list named routes.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        assert not fixture.requests and profile.read_bytes() == original
+
+        workspace = tmp_path / "second-workspace"
+        workspace.mkdir()
+        with Peer(run, env, workspace, 65, tmp_path / "open-named.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/model saved\r")
+            peer.terminal(b"deep \xc2\xb7 deepseek:deepseek-v4-flash \xc2\xb7 effort max")
+            peer.send(b"\r")
+            peer.terminal(b"Route selected")
+            assert not fixture.requests
+            peer.send(b"Reply with the fixture answer.\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        profile.write_bytes(original.replace(b"/v1", b"/changed/v1"))
+        with Peer(run, env, workspace, 65, tmp_path / "changed-named.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/model use deep\r")
+            peer.terminal(b"The saved provider configuration changed")
+            peer.send(b"/model show\r")
+            peer.terminal(b"Current route")
+            peer.terminal(b"deepseek:deepseek-chat")
+            peer.send(b"/model forget deep\r")
+            peer.terminal(b"Forgot saved route deep")
+            peer.send(b"/model use deep\r")
+            peer.terminal(b"No route saved under that name")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    [request] = fixture.requests
+    assert request["body"]["model"] == "deepseek-v4-flash"
+    assert request["body"]["reasoning_effort"] == "max" and not fixture.failures
+
+
 def test_installed_conversation_uses_its_latest_explicit_route_after_reopen(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")

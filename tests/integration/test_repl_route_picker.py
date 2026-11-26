@@ -509,7 +509,11 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
 ):
     from llmcore.providers import openai_provider, openrouter_provider
 
-    from wairu.repl.startup_route import read_startup_route, startup_route_command
+    from wairu.repl.startup_route import (
+        named_route_command,
+        read_startup_route,
+        startup_route_command,
+    )
 
     model = "team/model-without-a-bundled-card"
     levels = ["high", "none", "other-vendor-setting"]
@@ -576,6 +580,7 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
 
             assert (await choose_route(session, pick)).effort == "high"
             assert "Saved startup route" in await startup_route_command(session, ["save"])
+            assert "Saved route reason" in await named_route_command(session, ["save", "reason"])
             startup = read_startup_route(config)
             assert startup.choice.effort == "high" and startup.listed_effort
             assert await session._chat("Read source.txt and report what it says."), capsys.readouterr().out
@@ -591,6 +596,8 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
             assert "catalog changed the available effort" in capsys.readouterr().out
             with pytest.raises(ValueError, match="effort offered"):
                 await startup_route_command(session, ["save"])
+            with pytest.raises(ValueError, match="no longer offers that saved effort"):
+                await named_route_command(session, ["use", "reason"])
             assert read_startup_route(config) == startup
             assert len(fake.requests) == 2
             await apply_route(session, effort="low")
@@ -653,6 +660,9 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
             await fresh.initialize()
             assert fresh.model == model and fresh.reasoning_effort == "high" and fresh.listed_effort_required
             assert "Saved startup route" in await startup_route_command(fresh, ["save"])
+            await apply_route(fresh, model="fixture-default", effort="default")
+            assert "effort high" in await named_route_command(fresh, ["use", "reason"])
+            assert fresh.model == model and fresh.reasoning_effort == "high" and fresh.listed_effort_required
             assert len(fake.requests) == before and len(catalog_requests) == before_list
             levels[:] = ["low"]
             assert not await fresh._chat("Reject an effort removed since the previous launch.")

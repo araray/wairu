@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
@@ -11,7 +12,12 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.config import get_user_config_path
-from wairu.repl.model_catalog import MODEL_ID, discovered_efforts, provider_config_scope, refresh_catalogs
+from wairu.repl.model_catalog import (
+    MODEL_ID,
+    discovered_efforts,
+    provider_config_scope,
+    refresh_catalogs,
+)
 from wairu.repl.route_picker import (
     _INSTANCE,
     EFFORTS,
@@ -19,6 +25,7 @@ from wairu.repl.route_picker import (
     _adapter,
     _effort_unavailable,
     _validate_route,
+    apply_route,
     current_route,
     effort_choices,
     route_request,
@@ -29,6 +36,8 @@ _CATEGORY = "startup-route"
 _OWNER = "@wairu-operator"
 _PARENT = "interactive-preferences"
 _SESSION_CATEGORY = "session-route"
+_NAMED_CATEGORY = "named-route"
+_ROUTE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
 
 
 @dataclass(frozen=True)
@@ -98,6 +107,23 @@ def _route_fields(selection):
     return {"choice": asdict(selection.choice), "scope": selection.scope}
 
 
+def capture_route(session) -> StartupRoute:
+    """Capture the current direct route and the provider it was selected for."""
+    client = getattr(session, "_llmcore", None)
+    router = getattr(session, "_router", None)
+    if client is None or session.recorded_pool_name or (router is not None and router.enabled):
+        raise ValueError("Select a direct route with /model before saving it.")
+    route = current_route(session)
+    model = session.model or (route.model if route.model != "default" else None)
+    choice = _validate_route(session, client, route, route.provider, model, None)
+    listed_effort = choice.effort is not None and (
+        session.listed_effort_required or discovered_efforts(session, choice.provider, choice.model, client) is not None
+    )
+    if (scope := provider_config_scope(client, choice.provider)) is None:
+        raise ValueError("Choose a configured provider instance before saving the route.")
+    return StartupRoute(choice, scope, listed_effort)
+
+
 def _write(config_path, selection):
     journal = default_journal()
     if selection is None and not journal.path.is_file():
@@ -114,7 +140,7 @@ def _write_route(journal, stream, workspace, parent, category, body):
         if (json.loads(row["body"]) if row is not None else {}) == body:
             return
         at = row["tail"] if row is not None else 0
-        prefix = "startup" if category == _CATEGORY else "session"
+        prefix = category.removesuffix("-route")
         journal.append_in_transaction(
             db, stream=stream, workspace=workspace, parent=parent, category=category,
             expected_tail=at, command=f"{prefix}:{at + 1}",
@@ -162,26 +188,75 @@ async def startup_route_command(session, tokens) -> str:
                 return "Startup route uses configuration. Use /model default save to save the current route."
             return f"Saved startup route · {selected.choice}"
         if action == "save":
-            client = getattr(session, "_llmcore", None)
-            router = getattr(session, "_router", None)
-            if client is None or session.recorded_pool_name or (router is not None and router.enabled):
-                raise ValueError("Select a direct route with /model before saving a startup default.")
-            route = current_route(session)
-            model = session.model or (route.model if route.model != "default" else None)
-            choice = _validate_route(session, client, route, route.provider, model, None)
-            listed_effort = choice.effort is not None and (
-                session.listed_effort_required or discovered_efforts(session, choice.provider, choice.model, client) is not None
-            )
-            if (scope := provider_config_scope(client, choice.provider)) is None:
-                raise ValueError("Choose a configured provider instance for the startup route.")
-            await asyncio.to_thread(_write, session.config_path, StartupRoute(choice, scope, listed_effort))
-            return f"Saved startup route · {choice}"
+            selection = capture_route(session)
+            await asyncio.to_thread(_write, session.config_path, selection)
+            return f"Saved startup route · {selection.choice}"
         if action == "clear":
             await asyncio.to_thread(_write, session.config_path, None)
             return "Cleared the saved startup route. Future launches use configuration."
     except (OSError, sqlite3.Error, TypeError, KeyError):
         raise ValueError("Could not access the saved startup route for this config profile.") from None
     raise ValueError("Use /model default [show|save|clear].")
+
+
+def read_named_routes(config_path) -> dict[str, StartupRoute]:
+    """Read the current named routes for this config profile."""
+    try:
+        with default_journal().transaction() as db:
+            rows = db.execute("""SELECT e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
+                WHERE s.workspace=? AND s.parent=? AND s.category=? AND e.kind='named.route_saved'""",
+                (_OWNER, _stream(config_path), _NAMED_CATEGORY)).fetchall()
+        saved = {}
+        for row in rows:
+            body = json.loads(row["body"])
+            name = body.pop("name")
+            if not isinstance(name, str) or not _ROUTE_NAME.fullmatch(name) or name in saved:
+                raise ValueError("Invalid saved route name")
+            saved[name] = read_route_record(body)
+        return dict(sorted(saved.items()))
+    except (FileNotFoundError, UninitializedJournal):
+        return {}
+    except (OSError, sqlite3.Error, AttributeError, KeyError, TypeError, ValueError):
+        raise ValueError("Could not read the named routes for this config profile.") from None
+
+
+def _write_named_route(config_path, name, selection):
+    profile = _stream(config_path)
+    stream = uuid5(NAMESPACE_URL, f"wairu:named-route:{profile}:{name}").hex
+    body = {"name": name, **_route_fields(selection), "listed_effort": selection.listed_effort} if selection else {}
+    _write_route(default_journal(), stream, _OWNER, profile, _NAMED_CATEGORY, body)
+
+
+async def apply_named_route(session, route: StartupRoute) -> RouteChoice:
+    choice = route.choice
+    return await apply_route(session, provider=choice.provider, model=choice.model, effort=choice.effort or "default",
+                             saved_scope=route.scope, saved_listed_effort=route.listed_effort)
+
+
+async def named_route_command(session, words) -> str:
+    action, *arguments = words
+    if action == "saved":
+        if arguments:
+            raise ValueError("Use /model saved to list named routes.")
+        routes = await asyncio.to_thread(read_named_routes, session.config_path)
+        return ("\n".join(f"{name} · {route.choice}" for name, route in routes.items())
+                if routes else "No named routes. Select a model and use /model save NAME.")
+    if action not in {"save", "use", "forget"} or len(arguments) != 1 or not _ROUTE_NAME.fullmatch(name := arguments[0]):
+        raise ValueError("Use /model save|use|forget NAME. Start with a letter or digit and use up to 40 characters.")
+    if action == "save":
+        selection = capture_route(session)
+    else:
+        routes = await asyncio.to_thread(read_named_routes, session.config_path)
+        if name not in routes:
+            raise ValueError("No route saved under that name. Use /model saved to list routes.")
+        if action == "use":
+            return f"Route selected · {await apply_named_route(session, routes[name])}"
+        selection = None
+    try:
+        await asyncio.to_thread(_write_named_route, session.config_path, name, selection)
+    except (OSError, sqlite3.Error, TypeError, KeyError):
+        raise ValueError("Could not update the named routes for this config profile.") from None
+    return f"Saved route {name} · {selection.choice}" if selection else f"Forgot saved route {name}"
 
 
 async def apply_startup_route(session, saved: StartupRoute) -> str | None:

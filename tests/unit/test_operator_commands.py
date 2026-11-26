@@ -87,6 +87,8 @@ async def test_malformed_credential_command_never_reaches_the_auth_handler(capsy
 def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     from wairu import credentials
     from wairu.repl.model_catalog import ModelCatalog, provider_config_scope
+    from wairu.repl.route_picker import RouteChoice
+    from wairu.repl.startup_route import StartupRoute
 
     def unexpected(*_args, **_kwargs):
         raise AssertionError("Completion should not reload config or check credentials")
@@ -103,11 +105,15 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
         list_chat_model_cards=lambda instance: [], get_chat_model_card=lambda instance, model: None,
     )
     session = SimpleNamespace(
+        config_path=None,
         _llmcore=client, _completion_providers={"other": {"type": "deepseek"}},
         _model_catalogs={"openrouter": ModelCatalog(provider_config_scope(client, "openrouter"), {route: ("none", "high")})},
         get_session_info=lambda: {"provider": "openrouter", "model": route},
     )
     complete = REPLCommandHandler(session).registry.complete
+    monkeypatch.setattr("wairu.repl.startup_route.read_named_routes", lambda _: {
+        "deep": StartupRoute(RouteChoice("openrouter", route, "high"), "b" * 64, True),
+    })
     assert [text for text, _ in complete("/status atte")] == ["/status attempts"]
     assert [text for text, _ in complete("/s attempts openr")] == ["/s attempts openrouter"]
     assert [text for text, _ in complete("/status attempts openrouter --l")] == ["/status attempts openrouter --limit"]
@@ -122,6 +128,8 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert [text for text, _ in complete("/auth save ot")] == ["/auth save other"]
     assert not complete("/auth add openrouter fixture-private-key")
     assert [text for text, _ in complete("/model openr")] == ["/model openrouter:"]
+    assert complete("/models use de") == [("/models use deep", f"openrouter:{route} · effort high")]
+    assert [text for text, _ in complete("/model forget de")] == ["/model forget deep"]
     assert [text for text, _ in complete("/models pick openr")] == ["/models pick openrouter"]
     assert complete("/models openrouter:think") == [(f"/models openrouter:{route}", "Provider-listed model")]
     assert [text for text, _ in complete("/model openrouter/think")] == [f"/model openrouter/{route}"]

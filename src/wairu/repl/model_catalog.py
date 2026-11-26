@@ -91,6 +91,11 @@ def provider_config_scope(client, name) -> str | None:
     return _catalog_scope(name, settings) if settings is not None else None
 
 
+def session_provider_scope(session, name) -> str | None:
+    settings = _configured(_catalog_config(session, None)).get(name)
+    return _catalog_scope(name, settings) if settings is not None else None
+
+
 def _current_catalog(session, name, client):
     snapshot = getattr(session, "_model_catalogs", {}).get(name)
     if snapshot is not None:

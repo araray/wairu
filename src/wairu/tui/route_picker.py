@@ -110,7 +110,7 @@ class _ModelSearch(TextInput):
 
 class RoutePicker:
     def __init__(self, session, close, *, provider_only=False, worker=False, start_add=False, provider=None,
-                 assignment=False):
+                 assignment=False, start_saved=False):
         self.session = session
         self.close = close
         self.provider_only = provider_only
@@ -132,6 +132,8 @@ class RoutePicker:
         self.root = Stack(self.title, self.list, self.hint, self.search, self.model_search, id="route-picker")
         if start_add:
             self.add_endpoint()
+        elif start_saved:
+            self.saved_routes()
         elif provider is not None:
             self._menu(f"Opening models on {provider}…", [], back=self.providers)
             self.select_provider(provider)
@@ -189,12 +191,48 @@ class RoutePicker:
             choices = [(str(row), partial(self.select_provider, row.name)) for row in rows]
             if not self.worker and not self.assignment:
                 choices.append(("Add OpenAI-compatible endpoint", self.add_endpoint))
+                if not self.provider_only:
+                    choices.append(("Saved routes", self.saved_routes))
             subdued = {i for i, row in enumerate(rows) if row.needs_key or row.credential == "external setup"
                        or (self.assignment and row.credential == "session key")}
             self._menu(f"Choose a {target} · {current}" if choices else "No configured providers · Check /auth",
                        choices, subdued=subdued)
         except ValueError as exc:
             self.hint.set_text(str(exc))
+        finally:
+            self.pending = None
+
+    def saved_routes(self):
+        self._menu("Loading saved routes…", [], back=self.providers)
+        self.pending = asyncio.create_task(self._show_saved_routes())
+
+    async def _show_saved_routes(self):
+        from wairu.repl.startup_route import read_named_routes
+
+        try:
+            routes = await asyncio.to_thread(read_named_routes, self.session.config_path)
+            choices = [(f"{name} · {route.choice}", partial(self.select_saved_route, route))
+                       for name, route in routes.items()]
+            self._menu("Saved routes" if choices else "No saved routes · Use /model save NAME in chat",
+                       choices, back=self.providers)
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
+        finally:
+            self.pending = None
+
+    def select_saved_route(self, saved):
+        self.hint.set_text("Selecting saved route…")
+        self.pending = asyncio.create_task(self._apply_saved_route(saved))
+
+    async def _apply_saved_route(self, saved):
+        from wairu.repl.startup_route import apply_named_route
+
+        try:
+            route = await apply_named_route(self.session, saved)
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
+        else:
+            self.close(route)
         finally:
             self.pending = None
 

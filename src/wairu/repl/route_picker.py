@@ -20,6 +20,7 @@ from wairu.repl.model_catalog import (
     format_catalog_status,
     has_current_catalog,
     refresh_catalogs,
+    session_provider_scope,
 )
 
 _INSTANCE = re.compile(r"[\w.-]+")
@@ -294,7 +295,8 @@ def parse_launch_model(config_path, provider: str | None, model: str | None) -> 
 
 
 async def apply_route(session, *, provider: str | None = None, model: str | None = None,
-                      effort: str | None = None, default_model: bool = False, draft_client=None) -> RouteChoice:
+                      effort: str | None = None, default_model: bool = False, draft_client=None,
+                      saved_scope: str | None = None, saved_listed_effort: bool = False) -> RouteChoice:
     """Validate all selection fields before mutating the session."""
     from wairu.credentials import compatible_provider_needs_key
 
@@ -317,6 +319,13 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
             raise ValueError(reason)
     if getattr(session, "_record_coding_turns", False) and await session._pending_recorded_turn():
         raise ValueError("Settle the pending recorded turn before selecting a new route.")
+    if saved_scope is not None:
+        try:
+            observed_scope = await asyncio.to_thread(session_provider_scope, session, provider)
+        except Exception:
+            raise ValueError("Could not check the saved provider configuration.") from None
+        if observed_scope != saved_scope:
+            raise ValueError("The saved provider configuration changed. Select the route and save it again.")
     bootstrapping = llm is None
     if bootstrapping:
         if draft_client is None:
@@ -327,7 +336,17 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
     elif provider not in llm.get_available_providers() or compatible_provider_needs_key(llm.get_provider(provider)):
         await prepare_provider_selection(session, provider)
     try:
-        choice = _validate_route(session, llm, previous, provider, model, effort)
+        if saved_scope is None:
+            choice = _validate_route(session, llm, previous, provider, model, effort)
+        else:
+            from wairu.repl.startup_route import validate_launch_route
+
+            choice, saved_listed_effort = await validate_launch_route(
+                session, llm, provider, model, effort, scope=saved_scope, listed_effort=saved_listed_effort,
+            )
+            if (saved_listed_effort and has_current_catalog(session, provider, llm)
+                    and choice.effort not in effort_choices(session, provider, choice.model, draft_client=llm)):
+                raise ValueError("The provider catalog no longer offers that saved effort. Choose another with /model.")
         if bootstrapping:
             await session._activate_route_client(llm, choice)
     except BaseException:
@@ -336,7 +355,7 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
         raise
     session.listed_effort_required = (
         choice.effort is not None and (
-            choice.effort in (discovered_efforts(session, choice.provider, choice.model, llm) or ())
+            saved_listed_effort or choice.effort in (discovered_efforts(session, choice.provider, choice.model, llm) or ())
             or (effort is None and choice == previous and getattr(session, "listed_effort_required", False))
         )
     )

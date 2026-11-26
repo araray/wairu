@@ -852,7 +852,8 @@ class REPLCommandHandler:
     @command(
         "model",
         aliases=("models",),
-        options=("pick", "show", "auto", "default", "default show", "default save", "default clear"),
+        options=("auto", "default", "default show", "default save", "default clear", "forget", "pick", "save",
+                 "saved", "show", "use"),
         help=(
             "Choose a provider, model and reasoning effort\n"
             "/model [pick [INSTANCE]]                     Open the picker\n"
@@ -860,6 +861,10 @@ class REPLCommandHandler:
             "/model MODEL or /model INSTANCE:MODEL        Set the exact route\n"
             "Add --effort LEVEL to set a supported reasoning level.\n"
             "/model auto                                 Toggle configured tier routing\n"
+            "/model save NAME                            Save the active route under a name\n"
+            "/model saved                                List named routes\n"
+            "/model use NAME                             Select a named route\n"
+            "/model forget NAME                          Remove a named route\n"
             "/model default [show|save|clear]              Manage the startup route for this config profile"
         ),
     )
@@ -874,11 +879,13 @@ class REPLCommandHandler:
 
         args = args.strip()
         words = args.lower().split()
-        if words[:1] == ["default"]:
-            from wairu.repl.startup_route import startup_route_command
+        if words and words[0] in {"default", "forget", "save", "saved", "use"}:
+            from wairu.repl.startup_route import named_route_command, startup_route_command
 
             try:
-                console.print(Text(await startup_route_command(self.session, words[1:])))
+                result = (await startup_route_command(self.session, words[1:]) if words[0] == "default"
+                          else await named_route_command(self.session, words))
+                console.print(Text(result))
             except ValueError as exc:
                 console.print(Text(str(exc), style="yellow"))
             return True

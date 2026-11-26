@@ -4300,6 +4300,14 @@ the binding changes or the route becomes unavailable, choose a route with
 `/model` before sending another prompt. A first new request can recheck effort
 levels that came from a provider catalog.
 
+Use `/model save fast` to name the active provider, model and effort. Reuse it
+with `/model use fast`, or select it from **Saved routes** in the AVUI
+`/model` picker. `/model saved` opens that list directly. The classic REPL
+prints the list. Saving an existing name updates it. `/model forget fast` removes
+the name. Named routes stay available across workspaces using the same
+config profile. They keep a fingerprint of the provider configuration so
+selecting one after an endpoint change asks you to choose and save it again.
+
 Use `/model default save` to use the selected provider, model and effort in
 future interactive launches of this config profile. `/model default` shows
 the saved choice. `/model default clear` restores configuration-based startup.

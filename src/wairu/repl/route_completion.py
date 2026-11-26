@@ -12,6 +12,7 @@ from wairu.repl.route_picker import (
 )
 
 _ROUTE_COMMANDS = {"auth", "effort", "login", "logout", "model", "provider", "secondary-model", "status"}
+_MODEL_ACTIONS = {"auto", "default", "forget", "pick", "save", "saved", "show", "use"}
 
 
 def _model_token(value):
@@ -34,7 +35,7 @@ def _model_options(session, fragment, providers, configured, *, main):
             continue
         if delimiter:
             candidate = f"{provider}{delimiter}{model}"
-        elif (model.casefold() in {"auto", "default", "pick", "show"}
+        elif (model.casefold() in _MODEL_ACTIONS
               or split_model_reference(model, providers)[1]):
             candidate = f"{provider}:{model}"
         else:
@@ -44,7 +45,7 @@ def _model_options(session, fragment, providers, configured, *, main):
 
 def _model_flags(session, context, providers, configured):
     route, *flags = context
-    if route.casefold() in {"auto", "default", "pick", "show"}:
+    if route.casefold() in _MODEL_ACTIONS:
         return []
     provider, _, model = split_model_reference(route, providers)
     provider = provider or current_route(session).provider
@@ -108,6 +109,14 @@ def route_argument_completions(session, command, suffix):
         options = _model_options(session, fragment, providers, configured, main=command == "model")
     elif command == "model" and [word.casefold() for word in context] == ["pick"]:
         options = ((name, "Browse this provider's models") for name in providers)
+    elif command == "model" and len(context) == 1 and context[0].casefold() in {"use", "forget"}:
+        from wairu.repl.startup_route import read_named_routes
+
+        try:
+            routes = read_named_routes(session.config_path)
+        except (AttributeError, ValueError):
+            return []
+        options = ((name, str(route.choice)) for name, route in routes.items())
     elif command == "model" and len(context) in (1, 2):
         options = _model_flags(session, context, providers, configured)
     elif command == "effort" and not context:
