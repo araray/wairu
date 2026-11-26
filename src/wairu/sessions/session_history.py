@@ -128,13 +128,14 @@ _SEARCH = f"""
                     END AS assistant_match,NULL AS title_match
         FROM turns JOIN events question ON question.rowid=turns.start JOIN events reply ON reply.rowid=turns.position
         WHERE state='settled' AND turns.at>=:since AND turns.at<:before
+          AND (NOT :by_turn OR turns.position<:after)
         UNION ALL
         SELECT NULL,parent,position,at,NULL,NULL,history_match(name,:query)
-        FROM forks WHERE :role='any' AND at>=:since AND at<:before
+        FROM forks WHERE NOT :by_turn AND :role='any' AND at>=:since AND at<:before
           AND NOT EXISTS (SELECT 1 FROM titles WHERE titles.parent=forks.parent)
         UNION ALL
         SELECT NULL,parent,position,at,NULL,NULL,history_match(title,:query)
-        FROM titles WHERE :role='any' AND at>=:since AND at<:before
+        FROM titles WHERE NOT :by_turn AND :role='any' AND at>=:since AND at<:before
     ), excerpts AS MATERIALIZED (
         SELECT *,NULL AS tool_seq,NULL AS steering_position FROM ordinary
         UNION ALL
@@ -157,10 +158,12 @@ _SEARCH = f"""
               WHERE (:role='any' OR :role=json_extract(row.value,'$.role'))
                 AND history_match(json_extract(row.value,'$.content'),:query) IS NOT NULL
           )
-        WHERE l.at>=:since AND l.at<:before
+        WHERE NOT :by_turn AND l.at>=:since AND l.at<:before
     ), matches AS (
-        SELECT *,row_number() OVER (PARTITION BY parent ORDER BY position DESC,steering_position DESC,tool_seq DESC) AS rank
+        SELECT *,row_number() OVER (PARTITION BY CASE WHEN :by_turn THEN id ELSE parent END
+                                   ORDER BY position DESC,steering_position DESC,tool_seq DESC) AS rank
         FROM excerpts WHERE coalesce(user_match,assistant_match,title_match) IS NOT NULL
+          AND (NOT :by_turn OR id IS NOT NULL)
     )
     SELECT summaries.*,matches.position AS sort_position,
            matches.id AS match_turn_id,matches.at AS matched_at,matches.tool_seq AS match_tool_seq,
@@ -320,10 +323,17 @@ def _summary(row) -> dict:
     return value
 
 
+def session_search_args(arguments: str | None) -> tuple[str | None, bool]:
+    terms = (arguments or "").strip().split(maxsplit=1)
+    if terms[:1] == ["--turns"]:
+        return (terms[1] if len(terms) > 1 else None), True
+    return (arguments or "").strip() or None, False
+
+
 def browse_sessions(journal, workspace: str, *, query: str | None = None, role: str = "any",
                     since: str | None = None, before: str | None = None, cursor: str | None = None,
-                    limit: int = 20) -> dict:
-    """Page through parents or each parent's latest matching settled message."""
+                    limit: int = 20, by_turn: bool = False) -> dict:
+    """Page through recorded conversations or exact matches in settled turns."""
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("History page size must be between 1 and 100")
     query = query.strip() if query is not None else None
@@ -331,11 +341,15 @@ def browse_sessions(journal, workspace: str, *, query: str | None = None, role: 
         raise ValueError("Search role must be any, user or assistant")
     if query is not None and not 1 <= len(query) <= 160:
         raise ValueError("History query must contain between 1 and 160 characters")
+    if by_turn and query is None:
+        if cursor is not None:
+            raise ValueError("A turn search cursor requires its original query")
+        return {"sessions": [], "next_cursor": None}
     args = {"workspace": workspace, "query": query.casefold() if query else None, "role": role,
             "since": _day(since, ""), "before": _day(before, "~")}
     if args["since"] >= args["before"]:
         raise ValueError("History start date must precede the end date")
-    scope = contract_digest(args)
+    scope = contract_digest({**args, "by_turn": True} if by_turn else args)
     pinned = _cursor_data(cursor, scope) if cursor is not None else None
     try:
         with journal.transaction() as db:
@@ -360,6 +374,7 @@ def browse_sessions(journal, workspace: str, *, query: str | None = None, role: 
             rows = db.execute(_TURNS + statement, {
                 **args, "parent": None, "through": snapshot["position"],
                 "after": pinned["after"] if pinned else snapshot["position"] + 1, "limit": limit + 1,
+                "by_turn": by_turn,
             }).fetchall()
     except (FileNotFoundError, UninitializedJournal) as exc:
         if pinned:

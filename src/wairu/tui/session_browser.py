@@ -122,16 +122,18 @@ class RewindBrowser(Stack):
 
 
 class SessionBrowser(Stack):
-    def __init__(self, journal, workspace, first, query, close, reopen):
+    def __init__(self, journal, workspace, first, query, close, reopen, *, by_turn=False):
         self.journal = journal
         self.workspace = workspace
         self.query = query
+        self.by_turn = by_turn
         self.close = close
         self.reopen = reopen
         self.pages = [first]
         self.index = 0
         self.rows = {}
         self.task = None
+        self.router = None
         self.key_handler = None
         self.transcript = None
         self.transcript_first = None
@@ -152,12 +154,14 @@ class SessionBrowser(Stack):
 
     def on_mount(self):
         super().on_mount()
-        self.key_handler = self.tree.router.add_handler(self, "input.key.pressed", self._key, capture=True)
+        self.router = self.tree.router
+        self.key_handler = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
 
     def on_unmount(self):
         if self.key_handler is not None:
-            self.tree.router.remove_handler(self.key_handler)
+            self.router.remove_handler(self.key_handler)
             self.key_handler = None
+            self.router = None
         if self.task is not None and not self.task.done():
             self.task.cancel()
         super().on_unmount()
@@ -184,10 +188,14 @@ class SessionBrowser(Stack):
 
     def _display(self):
         page = self.pages[self.index]
-        heading = "Workspace sessions" + (f" · {self.query}" if self.query else "")
-        self.heading.set_text(f"{heading} · page {self.index + 1}")
-        self.rows = {f"session:{row['session_id']}": row for row in page["sessions"]}
-        rows = [{"id": key, "label": f"{row['state']} · {row['title']}"} for key, row in self.rows.items()]
+        self.heading.set_text(self._result_heading())
+        if self.by_turn:
+            self.rows = {f"turn:{row['match_turn_id']}": row for row in page["sessions"]}
+            rows = [{"id": key, "label": f"{row['excerpt']} · {row['title']}"}
+                    for key, row in self.rows.items()]
+        else:
+            self.rows = {f"session:{row['session_id']}": row for row in page["sessions"]}
+            rows = [{"id": key, "label": f"{row['state']} · {row['title']}"} for key, row in self.rows.items()]
         if self.query:
             rows.append({"id": "all", "label": "All workspace sessions"})
         if page["next_cursor"] is not None:
@@ -197,12 +205,25 @@ class SessionBrowser(Stack):
         self.list.model.replace_all(rows)
         self.list.move_cursor_edge(False)
         self._preview(self.list.cursor_key)
-        self.hint.set_text(_BROWSER_HINT)
+        self.hint.set_text(self._result_hint())
+
+    def _result_heading(self):
+        heading = "Matching turns" if self.by_turn else "Workspace sessions"
+        if self.query:
+            heading += f" · {self.query}"
+        return f"{heading} · page {self.index + 1}"
+
+    def _result_hint(self):
+        if self.by_turn and self.query is None:
+            return "Type words to find a saved turn · Esc back"
+        return "Enter reads the matched turn · Tab to search · Esc back" if self.by_turn else _BROWSER_HINT
 
     def _preview(self, key):
         if row := self.rows.get(key):
             excerpt = row.get("excerpt") or row["preview"]
             meta = f"{row['session_id']} · {row['updated_at'][:10]} · {row['settled_turns']} settled turns"
+            if self.by_turn:
+                meta = f"{row['session_id']} · turn {row['match_turn_id']} · {row['role']} · {row['matched_at'][:10]}"
             if row.get("source_parent"):
                 meta += f"\nForked from {row['source_parent']} · {row['source_turn_id'][:8]}"
             self.detail.set_text(f"{meta}\n{excerpt}" if excerpt else meta)
@@ -210,6 +231,8 @@ class SessionBrowser(Stack):
             self.detail.set_text("Press Enter to load this page.")
         elif key == "all":
             self.detail.set_text("Press Enter to clear the search.")
+        elif self.by_turn:
+            self.detail.set_text("Enter search text." if self.query is None else "No saved turns match.")
         else:
             self.detail.set_text("No recorded sessions match.")
         self.detail.scroll_to_line(0)
@@ -234,20 +257,25 @@ class SessionBrowser(Stack):
         if self.task is not None and not self.task.done():
             return False
         if key == "all":
-            return self._start(self._load, None, None)
+            return self._start(self._load, None, None, False)
         if key == "older" and self.index + 1 == len(self.pages):
             return self._start(self._load, self.query, self.pages[self.index]["next_cursor"])
         if key in {"older", "newer"}:
             self.index += 1 if key == "older" else -1
             self._display()
             return True
-        return self._start(self._select, self.rows[key]["session_id"])
+        row = self.rows[key]
+        if self.by_turn:
+            return self._start(self._read_transcript, row["session_id"], 0, row)
+        return self._start(self._select, row["session_id"])
 
-    async def _load(self, query, cursor):
+    async def _load(self, query, cursor, by_turn=None):
+        by_turn = self.by_turn if by_turn is None else by_turn
         page = await asyncio.to_thread(browse_sessions, self.journal, self.workspace,
-                                       query=query, cursor=cursor, limit=_PAGE_SIZE)
+                                       query=query, cursor=cursor, limit=_PAGE_SIZE, by_turn=by_turn)
         if cursor is None:
             self.query, self.pages, self.index = query, [page], 0
+            self.by_turn = by_turn
         else:
             self.pages.append(page)
             self.index += 1
@@ -328,8 +356,7 @@ class SessionBrowser(Stack):
         self.list.set_visibility(Visibility.VISIBLE)
         self.search.set_visibility(Visibility.VISIBLE)
         self.set_tracks(_BROWSER_TRACKS)
-        heading = "Workspace sessions" + (f" · {self.query}" if self.query else "")
-        self.heading.set_text(f"{heading} · page {self.index + 1}")
+        self.heading.set_text(self._result_heading())
         self._preview(self.list.cursor_key)
-        self.hint.set_text(_BROWSER_HINT)
+        self.hint.set_text(self._result_hint())
         self.tree.focus_manager.request_focus(self.list, "history-results")

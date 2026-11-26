@@ -68,9 +68,26 @@ def test_installed_avui_reopens_recorded_display_while_provider_is_unavailable(t
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         add_turn(journal, "newer", "An unrelated task", "Unrelated answer", workspace=str(workspace))
         del env["OFFLINE_TRANSCRIPT_FIXTURE_KEY"]
+        result = subprocess.run([str(entry), "--config", str(profile), "session", "search", "orchid reply", "--turns"],
+                                cwd=workspace, env=env, check=True, capture_output=True, text=True, timeout=20)
+        hits = json.loads(result.stdout)["sessions"]
+        assert [row["excerpt"] for row in hits] == [answers[1], answers[0]]
+        assert [row["session_id"] for row in hits] == ["orchid", "orchid"]
+        assert hits[0]["match_turn_id"] != hits[1]["match_turn_id"]
         with Peer([*command, "--resume", "orchid"], env, workspace, 70, tmp_path / "offline.log") as peer:
             peer.terminal(answers[0].encode())
             peer.terminal(answers[1].encode())
+            peer.send(b"/sessions --turns orchid reply\r")
+            peer.terminal(b"Matching turns")
+            peer.terminal(b"reads the matched turn")
+            peer.send(b"\x1b[B\r")
+            peer.terminal(b"Match")
+            peer.terminal(first.encode())
+            peer.terminal(b"Esc sessions")
+            peer.send(b"\x1b")
+            peer.terminal(b"reads the matched turn")
+            peer.send(b"\x1b")
+            peer.terminal(b"@ Tab files", b"Enter sends")
             peer.send(b"/status providers deepseek\r")
             peer.terminal(b"client not loaded")
             peer.send(b"/usage session\r")

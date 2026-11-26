@@ -1551,14 +1551,20 @@ class REPLCommandHandler:
         console.print(f"Rewound to turn {turn[:8]} · branch {selection.session_id}. {REWIND_EFFECTS}", markup=False)
         return False
 
-    @command("sessions", help="Browse workspace conversations with /sessions [SEARCH]")
+    @command(
+        "sessions", options=("--turns",),
+        help="Browse workspace conversations with /sessions [SEARCH] or find matching turns with /sessions --turns SEARCH",
+    )
     async def _cmd_sessions(self, args: str) -> bool:
         from wairu.sessions.journal import default_journal
-        from wairu.sessions.session_history import browse_sessions
+        from wairu.sessions.session_history import browse_sessions, session_search_args
 
         try:
+            query, by_turn = session_search_args(args)
+            if by_turn and query is None:
+                raise ValueError("Use /sessions --turns SEARCH to find matching turns.")
             page = await asyncio.to_thread(
-                browse_sessions, default_journal(), str(Path.cwd().resolve()), query=args.strip() or None,
+                browse_sessions, default_journal(), str(Path.cwd().resolve()), query=query, by_turn=by_turn,
             )
         except (OSError, ValueError, sqlite3.Error) as exc:
             console.print(Text(str(exc), style="yellow"))
@@ -1567,13 +1573,16 @@ class REPLCommandHandler:
             console.print("No matching recorded conversations in this workspace.")
             return True
 
-        table = Table(title="Workspace sessions", box=None)
+        table = Table(title="Matching turns" if by_turn else "Workspace sessions", box=None)
         table.add_column("Session ID", style="cyan")
-        table.add_column("State")
+        table.add_column("Turn ID" if by_turn else "State")
         table.add_column("Conversation")
         for row in page["sessions"]:
-            table.add_row(Text(row["session_id"]), row["state"], Text(row.get("excerpt") or row["title"]))
+            table.add_row(Text(row["session_id"]), row["match_turn_id"] if by_turn else row["state"],
+                          Text(row.get("excerpt") or row["title"]))
         console.print(table)
+        if by_turn:
+            console.print("Read a match with wairu session show SESSION_ID --at-turn TURN_ID.", style="dim")
         console.print("Use /resume SESSION_ID to reopen.", style="dim")
         return True
 

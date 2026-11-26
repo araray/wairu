@@ -213,11 +213,17 @@ conversation has an unfinished turn, Wairu opens its saved recovery point.
 Use `/resume SESSION_ID` to reopen the selected recorded conversation from
 either terminal. Use `/image clear` first if you have staged unsent images.
 
+Use `/sessions --turns TEXT` to see every matching settled turn, including
+several from the same conversation. In AVUI, Enter reads the selected match.
+Enter again opens that conversation at its latest saved point. The classic
+terminal prints the exact turn IDs for `session show --at-turn`.
+
 ```sh
 wairu --continue
 wairu --resume "$session_id"
 wairu session list --limit 20
 wairu session search 'parser update' --role assistant --since 2026-01-01
+wairu session search 'parser update' --turns --role assistant
 wairu session show "$session_id"
 wairu run --engine lite --tui-backend avui --resume-turn "$resume_turn_id"
 ```

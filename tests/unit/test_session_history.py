@@ -150,6 +150,30 @@ def test_pagination_holds_the_same_heads_after_a_new_turn_settles(tmp_path):
             browse_sessions(journal, workspace, query=query, cursor=cursor)
 
 
+def test_turn_search_keeps_multiple_matches_per_conversation_and_pins_the_page(tmp_path):
+    journal = SessionJournal(tmp_path)
+    earliest = add_turn(journal, "parent", "First short marker", "Earlier short marker answer")
+    latest = add_turn(journal, "parent", "Another turn", "Later short marker answer")
+    foreground = add_turn(journal, "parent", "Pending short marker")
+    set_session_title(journal, "/repo", "parent", "short marker title")
+    add_turn(journal, "foreign", "Foreign short marker", "Outside checkout", workspace="/other")
+    page = browse_sessions(journal, "/repo", query="short marker", by_turn=True, limit=1)
+    [hit] = page["sessions"]
+    assert hit["match_turn_id"] == latest and hit["resume_turn_id"] == foreground
+    assert hit["role"] == "assistant" and "Later short marker answer" in hit["excerpt"]
+    cursor = page["next_cursor"]
+    with pytest.raises(ValueError, match="Invalid history cursor"):
+        browse_sessions(journal, "/repo", query="short marker", cursor=cursor)
+    add_turn(journal, "another", "New short marker", "Later appended")
+    older = browse_sessions(journal, "/repo", query="SHORT MARKER", cursor=cursor, by_turn=True)
+    [hit] = older["sessions"]
+    assert hit["match_turn_id"] == earliest and hit["role"] == "user" and older["next_cursor"] is None
+    results = browse_sessions(journal, "/repo", query="short marker", role="assistant", by_turn=True)["sessions"]
+    assert [row["match_turn_id"] for row in results] == [latest, earliest]
+    page = show_session(journal, "/repo", "parent", at_turn=hit["match_turn_id"], limit=1)
+    assert page["turns"][0]["response"] == "Earlier short marker answer"
+
+
 def test_titles_are_workspace_scoped_and_follow_the_browsing_snapshot(tmp_path):
     journal = SessionJournal(tmp_path)
     assert read_session_title(journal, "/repo", "first") is None

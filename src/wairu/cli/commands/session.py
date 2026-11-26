@@ -42,9 +42,10 @@ def search(
     cursor: str | None = typer.Option(None, help="Use the next_cursor from the previous page."),
     since: str | None = typer.Option(None, help="Include turns settled on or after this UTC date."),
     before: str | None = typer.Option(None, help="Include turns settled before this UTC date."),
+    turns: bool = typer.Option(False, "--turns", help="Return every matching settled turn."),
 ) -> None:
-    """Find each conversation's latest settled match in this checkout."""
-    _history(browse_sessions, query=query, role=role, limit=limit, cursor=cursor, since=since, before=before)
+    """Find matches in recorded conversations in this checkout."""
+    _history(browse_sessions, query=query, role=role, limit=limit, cursor=cursor, since=since, before=before, by_turn=turns)
 
 
 @app.command("show")
