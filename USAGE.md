@@ -1470,6 +1470,14 @@ captured assignment and patch. Remove rows from the draft to skip files.
 Press **Enter** from the draft to launch. The queued assignments retain the
 captured patches if the checkout changes afterward.
 
+In the AVUI task roster or a saved result, press **x** to reopen that worker's
+recorded assignment and page through the captured patch with **Left** and
+**Right**. From a completed result, **a** adds the displayed assignment page
+and finding to your unsent draft. Each quote identifies its original admission
+or result receipt. In chat, use `/swarm assignment BATCH MEMBER --page N`.
+The shell command `wairu swarm assignment` also accepts `--sha256 DIGEST`
+to verify the assignment and `--json` to read its original text.
+
 For a direct shell run, use
 `wairu swarm run --changes main..HEAD --model INSTANCE:MODEL`.
 Git reviews accept 2–128 files, up to 48 KiB of patch per file and 384 KiB

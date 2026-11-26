@@ -9,7 +9,7 @@ from uuid import UUID
 _NAME = re.compile(r"[\w.-]{1,64}")
 _BATCH_ID = re.compile(r"[a-f0-9]{32}")
 _BATCH_PREFIX = re.compile(r"[a-f0-9]{0,32}")
-_SWARM_BATCH_ACTIONS = {"compare", "diff", "result", "status", "timeline", "tree", "usage", "watch"}
+_SWARM_BATCH_ACTIONS = {"assignment", "compare", "diff", "result", "status", "timeline", "tree", "usage", "watch"}
 _INDEX_PREFIX = re.compile(r"(?:[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}(?:@[a-fA-F0-9]{0,32})?)?")
 
 
@@ -120,7 +120,7 @@ def _saved_swarm_options(action, completed, fragment):
         return options
     if action == "compare" and len(completed) == 2 and fragment and "previous".startswith(fragment.casefold()):
         return [("previous", "Exact predecessor of the continued worker")]
-    if (action in {"compare", "diff", "result"}
+    if (action in {"assignment", "compare", "diff", "result"}
             and (len(completed) == 1 or (action == "compare" and len(completed) == 2))
             and re.fullmatch(r"[0-9]{0,3}", fragment)):
         batch, *members = completed

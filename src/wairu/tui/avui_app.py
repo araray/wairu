@@ -202,6 +202,7 @@ class WairuAvui:
         self.managed_jobs = None
         self.task_browser = None
         self.swarm_comparison = None
+        self.swarm_assignment = None
         self.swarm_history = None
         self.swarm_roster = None
         self.swarm_roster_watch: asyncio.Task | None = None
@@ -761,7 +762,7 @@ class WairuAvui:
             parts = command.split(maxsplit=2)
             self.inspection = asyncio.create_task(self._open_swarm_roster(parts[2] if len(parts) == 3 else ""))
         elif token == "swarm" and command.lower().split()[1:2] in (
-            ["commit"], ["compare"], ["diff"], ["launch"], ["follow"], ["retry"], ["status"], ["result"],
+            ["assignment"], ["commit"], ["compare"], ["diff"], ["launch"], ["follow"], ["retry"], ["status"], ["result"],
         ):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -1433,7 +1434,7 @@ class WairuAvui:
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
                                                 self.settings_view, self.recovery_view, self.council_retry_view, self.rewind_view,
-                                                self.swarm_launch_view, self.swarm_comparison, self.swarm_history,
+                                                self.swarm_launch_view, self.swarm_comparison, self.swarm_assignment, self.swarm_history,
                                                 self.swarm_roster, self.council_history, self.artifact_browser,
                                                 self.artifact_library))
 
@@ -1748,7 +1749,8 @@ class WairuAvui:
                                       review_edit=self._tasks_edit_council, review_page=history, review_before=before,
                                       review_result=self._tasks_result_council, review_batch=self._tasks_batch_council,
                                       launch_swarm=self._launch_from_tasks if swarms_only else None,
-                                      draft_findings=self._stage_task_findings, focused_launch=launch is not None)
+                                      draft_findings=self._stage_task_findings, draft_assignment=self._stage_swarm_assignment,
+                                      focused_launch=launch is not None)
                 self._mount_view(browser, browser.selection)
                 self.task_browser = browser
                 if launch is not None:
@@ -1781,18 +1783,24 @@ class WairuAvui:
     def _add_swarm_findings(self, pages, hint):
         if any(page.state != "completed" for page in pages):
             return False
+        return self._add_swarm_evidence(
+            (page.quote() for page in pages), hint,
+            "Review the saved swarm findings below and report what action the evidence supports.",
+        )
+
+    def _add_swarm_evidence(self, excerpts, hint, instruction):
         draft = self.composer.value
         if self.composer.submission_pending or self.composer.editor_active or draft.lstrip().startswith("/"):
-            hint.set_text("Return to a chat draft before adding findings.")
+            hint.set_text("Return to a chat draft before adding excerpts.")
             return False
-        quotes = [quote for page in pages if (quote := page.quote()) not in draft]
+        quotes = [quote for quote in excerpts if quote not in draft]
         if not quotes:
             hint.set_text("These pages are already in the draft · Esc back")
             return False
         if not draft.strip():
-            quotes.insert(0, "Review the saved swarm findings below and report what action the evidence supports.")
+            quotes.insert(0, instruction)
         if not self._append_draft_text("\n\n".join(quotes)):
-            hint.set_text("The findings would exceed the draft limits.")
+            hint.set_text("The excerpts would exceed the draft limits.")
             return False
         return True
 
@@ -2765,7 +2773,10 @@ class WairuAvui:
         from wairu.repl.swarm_launch import OperatorSwarmLaunch, operator_swarm_command
 
         try:
-            if action == "compare":
+            if action == "assignment":
+                await self._open_swarm_assignment(args)
+                return
+            elif action == "compare":
                 await self._open_swarm_comparison(args)
                 return
             elif action == "launch":
@@ -2790,6 +2801,40 @@ class WairuAvui:
             self._show_report(str(exc), TranscriptStatus.FAILED)
         else:
             self._show_report(report)
+
+    async def _open_swarm_assignment(self, args):
+        from wairu.sessions.swarm_assignments import workspace_worker_assignment
+        from wairu.tui.swarm_assignment_view import SwarmAssignmentView
+
+        assignment, page = await asyncio.to_thread(workspace_worker_assignment, args)
+        if not self._closing:
+            view = SwarmAssignmentView(
+                assignment, page, self._close_swarm_assignment, stage=partial(self._stage_swarm_assignment, None),
+            )
+            self._mount_view(view, view.body)
+            self.swarm_assignment = view
+
+    def _close_swarm_assignment(self, view):
+        if self.swarm_assignment is view and self.surface.tree is not None:
+            self.swarm_assignment = None
+            self._unmount_view(view)
+
+    def _stage_swarm_assignment(self, browser, view):
+        if self._closing:
+            return
+        if browser is None:
+            active = self.swarm_assignment is view
+        else:
+            active = self.task_browser is browser and browser.assignment_view is view
+        if not active or not self._add_swarm_evidence(
+            view.quotes(), view.hint, "Review the saved swarm evidence below and report what action it supports.",
+        ):
+            return
+        if browser is None:
+            self._close_swarm_assignment(view)
+        else:
+            self._finish_tasks(browser)
+        self.notices.announce("Swarm evidence added to draft · Enter sends")
 
     async def _open_swarm_comparison(self, args):
         from wairu.sessions.swarm_view import (

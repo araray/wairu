@@ -456,6 +456,25 @@ def result(
     typer.echo(report)
 
 
+@app.command("assignment")
+def assignment(
+    batch_id: str,
+    member: int = typer.Argument(..., min=1, max=128),
+    page: int = typer.Option(1, "--page", min=1),
+    digest: str | None = typer.Option(None, "--sha256", help="Require the saved assignment digest."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Read the assignment text saved when a worker was admitted."""
+    from wairu.sessions.swarm_assignments import read_worker_assignment
+
+    try:
+        saved = read_worker_assignment(default_journal(), str(Path.cwd().resolve()), batch_id, member, digest=digest)
+        report = json.dumps(saved.record(page)) if json_output else saved.report(page, prefix="wairu swarm")
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(report)
+
+
 @app.command("live")
 def live(
     batch_id: str,

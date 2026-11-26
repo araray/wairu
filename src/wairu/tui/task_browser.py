@@ -27,7 +27,7 @@ from wairu.tui.worker_live_view import WorkerLiveDialog
 class TaskBrowser(Stack):
     def __init__(self, store, rows, close, open_council, review_comparison, review_edit=None, *,
                  review_page=None, review_before=None, review_result=None, review_batch=None, launch_swarm=None,
-                 draft_findings=None, focused_launch=False):
+                 draft_findings=None, draft_assignment=None, focused_launch=False):
         self.store, self.close = store, close
         self.open_council = open_council
         self.review_comparison = review_comparison
@@ -38,6 +38,7 @@ class TaskBrowser(Stack):
         self.focused_launch = focused_launch
         self.pending_launch = None
         self.draft_findings = draft_findings
+        self.draft_assignment = draft_assignment
         self.batch = self.worker = self.output = self.operation = None
         self.swarm_tree_view = self.tree_root = None
         self.has_review_tree = False
@@ -62,7 +63,7 @@ class TaskBrowser(Stack):
         self.council_targets = {}
         self.result_targets = {}
         self.edit_targets = {}
-        self.worker_diff = None
+        self.worker_diff = self.assignment_view = None
         self.result_page = None
         self.result_refs = ()
         self.compare_ref = self.comparison = None
@@ -118,7 +119,8 @@ class TaskBrowser(Stack):
             await self.output.shutdown()
 
     def _key(self, context):
-        if self.live.is_open or self.comparison is not None or self.worker_diff is not None or self.swarm_tree_view is not None:
+        if (self.live.is_open or self.comparison is not None or self.worker_diff is not None
+                or self.assignment_view is not None or self.swarm_tree_view is not None):
             return
         payload = context.event.payload
         key = payload.get("text") if context.event.type == "input.text" else payload.get("key")
@@ -132,6 +134,9 @@ class TaskBrowser(Stack):
                 self._compare_result(self.result_page.ref)
             elif key == "p":
                 self._request_worker_diff(self.result_page.ref)
+            elif key == "x":
+                ref = self.result_page.ref
+                self._start(self._open_worker_assignment, ref.batch, ref.ordinal)
             elif key == "v" and self.review_result is not None and self.result_page.state == "completed":
                 if self.operation is None or self.operation.done():
                     asyncio.get_running_loop().call_soon(self.review_result, self, self.result_page)
@@ -259,6 +264,12 @@ class TaskBrowser(Stack):
                 self.hint.set_text("Select a worker with a saved result.")
             elif not self._start(self._open_worker_result, refs, refs[-1], 1):
                 self.hint.set_text("Wait for the current roster operation, then press o again.")
+        elif key == "x" and self.batch:
+            position = self._selected_worker()
+            if position not in self.nodes or position == self.batch:
+                self.hint.set_text("Select a worker to read its recorded assignment.")
+            else:
+                self._start(self._open_worker_assignment, *member_ref(position))
         elif key == "d" and self.batch:
             refs = self.result_targets.get(self._selected_worker())
             self._compare_result(refs[-1] if refs else None)
@@ -461,7 +472,7 @@ class TaskBrowser(Stack):
     async def _refresh_swarm(self, batch, following=False, *, tree_root=None):
         finished_retry = None
         if (self.message_target is not None or self.retry_review is not None or self.result_page is not None
-                or self.comparison is not None or self.worker_diff is not None):
+                or self.comparison is not None or self.worker_diff is not None or self.assignment_view is not None):
             return
         if self.batch == batch and self.retry_job is not None:
             job = await asyncio.to_thread(self.store.jobs.inspect, self.retry_job)
@@ -469,7 +480,7 @@ class TaskBrowser(Stack):
                 finished_retry = job
         view = await asyncio.to_thread(self.store.swarm, batch)
         if (self.message_target is not None or self.retry_review is not None or self.result_page is not None
-                or self.comparison is not None or self.worker_diff is not None):
+                or self.comparison is not None or self.worker_diff is not None or self.assignment_view is not None):
             return
         nodes = {node["id"]: node for node in view["nodes"] if node.get("parent") in (None, batch)}
         targets = view["stop_targets"]
@@ -563,6 +574,7 @@ class TaskBrowser(Stack):
             actions.append("o result")
             actions.append(f"d compare with {self.compare_ref.ordinal}@{self.compare_ref.generation}"
                            if self.compare_ref else "d compare")
+        actions.append("x assignment")
         if self.edit_targets:
             actions.append("p edits")
         if self.stop_targets:
@@ -588,7 +600,8 @@ class TaskBrowser(Stack):
             await asyncio.sleep(1)
             if (self.batch == batch and self.swarm_tree_view is None
                     and self.message_target is None and self.retry_review is None
-                    and self.result_page is None and self.comparison is None and self.worker_diff is None):
+                    and self.result_page is None and self.comparison is None and self.worker_diff is None
+                    and self.assignment_view is None):
                 self._start(self._refresh_swarm, batch, True)
 
     async def _load_swarm_tree(self, batch, *, before=None):
@@ -636,7 +649,7 @@ class TaskBrowser(Stack):
         edits = " · p edits" if ref in self.edit_targets.get(self.worker, ()) else ""
         council = " · v council" if self.review_result is not None and result.state == "completed" else ""
         draft = " · a draft" if self.draft_findings is not None and result.state == "completed" else ""
-        self.hint.set_text(f"{pages} · d compare{edits}{council}{draft} · Esc roster")
+        self.hint.set_text(f"{pages} · x assignment · d compare{edits}{council}{draft} · Esc roster")
         self._focus(self.detail)
 
     def _step_worker_result(self, key):
@@ -656,6 +669,30 @@ class TaskBrowser(Stack):
         self.selection.set_visibility(Visibility.VISIBLE)
         self._render_swarm(self.worker)
         self._focus(self.selection)
+
+    async def _open_worker_assignment(self, batch, ordinal):
+        from wairu.tui.swarm_assignment_view import SwarmAssignmentView
+
+        assignment = await asyncio.to_thread(self.store.worker_assignment, batch, ordinal)
+        finding = self.result_page if self.result_page and self.result_page.state == "completed" else None
+        view = SwarmAssignmentView(
+            assignment, 1, self._close_worker_assignment, finding=finding,
+            stage=partial(self.draft_assignment, self) if self.draft_assignment else None,
+        )
+        self.tree.mount(self, view)
+        self.assignment_view = view
+        self.panel.set_visibility(Visibility.HIDDEN)
+        self.set_tracks([Length.cells(0), Length.fill()])
+        self._focus(view.body)
+
+    def _close_worker_assignment(self, view):
+        if self.assignment_view is not view or self.tree is None:
+            return
+        self.assignment_view = None
+        self.panel.set_visibility(Visibility.VISIBLE)
+        self._focus(self.detail if self.result_page else self.selection)
+        self.tree.unmount(view.identifier)
+        self.set_tracks([Length.fill()])
 
     def _render_inbox(self, previous=None, *, keep_scroll=False):
         position = self.inbox_position

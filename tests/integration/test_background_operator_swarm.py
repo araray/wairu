@@ -38,7 +38,7 @@ from wairu.sessions.swarm_submissions import (
 from wairu.sessions.tasks import ConversationTasks
 
 
-def test_avui_watches_an_inline_launch_through_admission_and_reads_a_finding(tmp_path, monkeypatch):
+def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -53,7 +53,7 @@ def test_avui_watches_an_inline_launch_through_admission_and_reads_a_finding(tmp
     class WatchedReviews(Script):
         def answer(self, body):
             prompt = body["messages"][-1]["content"]
-            if prompt.endswith("Check parser boundaries."):
+            if prompt == "Task: Check parser boundaries.":
                 return finding + " GOAL_COMPLETE"
             if prompt.endswith("Check formatter boundaries."):
                 def finish():
@@ -63,7 +63,9 @@ def test_avui_watches_an_inline_launch_through_admission_and_reads_a_finding(tmp
                     return "The formatter needs a snapshot test. GOAL_COMPLETE"
 
                 return finish
-            assert prompt == "Continue the parent chat."
+            assert "Saved swarm assignment" in prompt and "> Check parser boundaries." in prompt
+            assert "Saved swarm finding" in prompt and f"> {finding}" in prompt
+            assert "Check formatter boundaries." not in prompt
             return parent_reply
 
     with replacement.serve(script := WatchedReviews()) as base:
@@ -87,11 +89,13 @@ def test_avui_watches_an_inline_launch_through_admission_and_reads_a_finding(tmp
                 [job] = jobs.list()
                 [first, second] = read_swarm(journal, str(tmp_path), job["swarm_batch"])["members"]
                 assert first["state"] == "completed" and second["state"] == "started"
-                peer.send(b"\x1b")
-                peer.terminal(b"Enter details")
-                peer.send(b"\x1b")
-                peer.terminal(b"after admission. Use /jobs read")
-                peer.send(b"Continue the parent chat.\r")
+                peer.send(b"x")
+                peer.terminal(b"recorded assignment")
+                peer.terminal(b"a draft both")
+                peer.send(b"a")
+                peer.terminal(b"Swarm evidence added to draft")
+                assert len(script.requests) == 2
+                peer.send(b"\r")
                 peer.terminal(parent_reply.encode())
                 assert jobs.inspect(job["id"])["state"] == "running"
                 peer.send(b"/quit\r")

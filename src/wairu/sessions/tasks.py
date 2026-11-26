@@ -242,6 +242,12 @@ class ConversationTasks:
         self._batch_parent(ref.batch)
         return read_worker_result_page(self.journal, self.workspace, ref, page)
 
+    def worker_assignment(self, batch: str, ordinal: int):
+        from wairu.sessions.swarm_assignments import read_worker_assignment
+
+        self._batch_parent(batch)
+        return read_worker_assignment(self.journal, self.workspace, batch, ordinal)
+
     def worker_edits(self, ref: WorkerResultRef, *, operation=None, page=1):
         from wairu.sessions.swarm_diff import read_swarm_diff
 

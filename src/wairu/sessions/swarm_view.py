@@ -472,6 +472,11 @@ def format_swarm_comparison(results) -> str:
 
 def swarm_batch_report(action: str, arguments: str) -> str:
     """Inspect a recorded worker or publish the exact confirmed changes."""
+    if action == "assignment":
+        from wairu.sessions.swarm_assignments import workspace_worker_assignment
+
+        assignment, page = workspace_worker_assignment(arguments)
+        return assignment.report(page)
     if action == "compare":
         fields, pages = parse_swarm_comparison(arguments)
         results = read_worker_comparison(default_journal(), str(Path.cwd().resolve()), *fields, **pages)
