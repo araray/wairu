@@ -1580,6 +1580,7 @@ class REPLSession:
         self, receipts: CodingReceipts, recorder: "TraceRecorder | None" = None, *, spending=None, swarm_retry=None,
     ) -> str:
         from wairu.credentials import missing_provider_credential
+        from wairu.sessions.followups import pause_followups
         from wairu.sessions.turn_steering import SteeringAdvanced, require_steering_drained
 
         opened = receipts.opened
@@ -1651,6 +1652,13 @@ class REPLSession:
 
                     await publish_recovered_handoff(self._llmcore, receipts)
                 response = clean_assistant_text(turn.response_text)
+
+                def close_turn(db):
+                    if receipts.steering_enabled:
+                        require_steering_drained(db, receipts)
+                    if turn.tool_stop:
+                        pause_followups(db, receipts.workspace, receipts.parent)
+
                 try:
                     await receipts.add(
                         "turn.closed", "", response=response, turn_id=receipts.id, session_id=self.llmcore_session_id,
@@ -1658,8 +1666,7 @@ class REPLSession:
                         **receipts.question_markers,
                         **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
                         **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
-                        **({"before_insert": lambda db: require_steering_drained(db, receipts)}
-                           if receipts.steering_enabled else {}),
+                        before_insert=close_turn if receipts.steering_enabled or turn.tool_stop else None,
                     )
                 except SteeringAdvanced:
                     continue
@@ -1667,7 +1674,7 @@ class REPLSession:
                     self._recorded_notice(tool_limit_notice(turn.tool_round_limit_reached))
                 if receipts.planning and (await self._session_plan()).get("turn") == receipts.id:
                     self._recorded_notice("Plan ready for review. Use /plan show to inspect the exact revision.")
-                return response
+                return _UnavailableReply(response) if turn.tool_stop else response
 
     @property
     def has_turn_to_resume(self) -> bool:
@@ -1763,7 +1770,7 @@ class REPLSession:
                 else:
                     self._ui.assistant_message(response)
             self._show_usage_footer()
-            return True
+            return not isinstance(response, _UnavailableReply)
         except UnsettledTurn as exc:
             self._recorded_error(exc, attempt=self._provider_attempts.since(previous_attempt))
         except ValueError as exc:
@@ -1915,7 +1922,7 @@ class REPLSession:
                 reply = clean_assistant_text(turn.response_text)
                 if turn.tool_round_limit_reached:
                     self._recorded_notice(tool_limit_notice(turn.tool_round_limit_reached))
-                return _UnavailableReply(reply) if turn.moderation is not None else reply
+                return _UnavailableReply(reply) if turn.moderation is not None or turn.tool_stop else reply
             except UnsettledTurn:
                 raise
             except Exception as e:

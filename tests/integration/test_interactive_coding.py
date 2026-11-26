@@ -2494,6 +2494,54 @@ def _recorded_avui_terminal(workspace, monkeypatch):
     return terminal
 
 
+@pytest.mark.parametrize("cut", ["", "turn.closed"], ids=["live", "hard-stop"])
+def test_avui_tool_stall_pauses_followups_at_turn_settlement(workspace, monkeypatch, cut):
+    from wairu.sessions.followups import ConversationFollowups
+    from wairu.sessions.tool_outcomes import TOOL_STALLED, TOOL_STALL_MESSAGE
+
+    (workspace / "repeat-failure").write_text("pause")
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    queue = ConversationFollowups(journal, str(workspace), "owner")
+    with terminal("queue-stalled.log", "--record-turns", "--session", "owner", fault=cut) as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(PROMPT.encode() + b"\r")
+        peer.terminal(b"Recorded coding turn")
+        peer.send(LOCAL_DRAFT.encode() + b"\r")
+        peer.terminal(b"1 waiting")
+        [waiting] = queue.entries()
+        (workspace / "release-proposal").touch()
+        if cut:
+            while not _turn_closed(workspace):
+                assert peer.process.poll() is None and time.monotonic() < peer.deadline
+                time.sleep(0.02)
+            peer.kill()
+        else:
+            peer.terminal(TOOL_STALL_MESSAGE.encode())
+            peer.terminal(b"paused")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    turn = _turn(workspace)
+    assert turn.closed["tool_stop"] == TOOL_STALLED
+    [paused] = queue.entries()
+    assert (paused.turn_id, paused.text, paused.state) == (waiting.turn_id, LOCAL_DRAFT, "paused")
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+
+    with terminal("queue-stalled-reopen.log", "--resume-turn", turn.id) as peer:
+        peer.terminal(b"1 paused")
+        peer.terminal(b"Enter sends")
+        assert queue.entries() == [paused]
+        assert not (workspace / "owner-prompts").exists()
+        peer.send(b"/queue resume\r")
+        peer.terminal(b"Local draft completed.")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+
+    assert queue.entries() == []
+    assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT]
+
+
 @pytest.mark.parametrize("image_source", [
     pytest.param(None, id="text"),
     pytest.param("file", id="image"),

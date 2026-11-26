@@ -364,15 +364,25 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             } for key, name, args in calls]}}
         if repeat_case is not None:
             changed = repeat_case == "recover"
-            paths = ("missing.py", "different.py", "answer.py") if changed else ("missing.py", "missing.py")
+            repair_between = repeat_case == "repair-between"
+            if repeat_case == "pause" and not feedback:
+                while not (workspace / "release-proposal").exists():
+                    await asyncio.sleep(0.02)
+            paths = ("missing.py", "different.py" if changed else "missing.py")
+            if repair_between or changed:
+                paths += ("answer.py",)
             if len(feedback) < len(paths):
                 assert any(tool.name == "read_file_lines" for tool in tools)
+                repairing = context[-1].content.startswith("Your last native tool proposal was rejected")
+                broken = repair_between and len(feedback) == 1 and not repairing
                 return {"message": {"role": "assistant", "content": "", "tool_calls": [{
-                    "id": f"read-{len(feedback)}", "type": "function", "function": {
-                        "name": "read_file_lines", "arguments": json.dumps({"path": paths[len(feedback)]}),
+                    "id": "broken-read" if broken else f"read-{len(feedback)}", "type": "function", "function": {
+                        "name": "read_file_lines", "arguments": (
+                            "{malformed" if broken else json.dumps({"path": paths[len(feedback)]})
+                        ),
                     },
                 }]}}
-            if changed:
+            if changed or repair_between:
                 assert [row.tool_call_id for row in feedback] == ["read-0", "read-1", "read-2"]
                 assert "value = 1" in feedback[2].content
                 return {"message": {"role": "assistant", "content": "Found the file."}}
@@ -534,7 +544,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     if historic_shell or load_race.exists() or feedback_race.exists() or crash in {
         "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "attempt.reconciled",
         "response.repair_requested", "attempt.settled", "tool.result",
-        "tools.stalled",
+        "tools.stalled", "turn.closed",
         "before-tool-stall",
     } or saved_step is not None:
         add = CodingReceipts.add
@@ -755,6 +765,31 @@ def test_changed_failed_arguments_allow_a_repair_in_the_same_turn(workspace):
     assert result["response"] == "Found the file." and "tool_stop" not in result
     assert [call["ok"] for call in result["tool_calls"]] == [False, False, True]
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+
+
+@pytest.mark.parametrize("cut", [None, "response-saved/1"])
+def test_repaired_proposal_breaks_the_repeated_failure_sequence(workspace, cut):
+    from llmcore.api import LLMCore
+
+    if not getattr(LLMCore, "supports_tool_proposal_validation", False):
+        pytest.skip("requires saved native tool proposal validation")
+    (workspace / "repeat-failure").write_text("repair-between")
+    if cut:
+        turn = interrupted(workspace, cut)
+        assert list(turn.steps) == [0] and len(turn.results) == 1
+        code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+        turn.load()
+    else:
+        code, result, stderr = run_host(workspace, ["--record-turn", "-p", PROMPT])
+        journal = SessionJournal(workspace / ".local/share/wairu/journal")
+        turn = CodingReceipts(journal, str(workspace), result["turn_id"])
+        turn.load()
+    assert code == 0 and result["response"] == "Found the file.", (result, stderr)
+    assert turn.steps[1]["tool_rejection"] == {"reason": "malformed", "repair": True}
+    assert not turn.tool_stall and "tool_stop" not in result
+    assert [call["ok"] for call in result["tool_calls"]] == [False, False, True]
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 5
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * 3
 
 
 def test_unrecorded_lite_also_repairs_a_rejected_group(workspace):

@@ -3069,6 +3069,7 @@ class ToolDispatcher:
             if not tool_calls:
                 if tool_rejection:
                     if tool_rejection["repair"]:
+                        previous_failure = None
                         repaired_tool_proposal = True
                         request_text, request_options = _TOOL_REPAIR_PROMPT, {}
                         continue

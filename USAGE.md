@@ -6560,7 +6560,9 @@ holds up to 16 prompts of at most 32 KiB of UTF-8 text each.
 - `/queue remove ID` withdraws one pending prompt.
 - `/queue pause` holds the waiting prompts. `/queue resume` lets them run
   again when chat is idle. `/cancel` interrupts the current turn and pauses
-  its waiting follow-ups. A failed turn also pauses the queue.
+  its waiting follow-ups. A failed turn also pauses the queue. A recorded
+  tool-loop stall or terminal tool-proposal rejection pauses waiting prompts
+  when the turn closes. Use `/queue resume` after reviewing the stop.
 
 In recorded Lite, `Ctrl+C` or `/cancel` in the owner terminal saves the stop
 request and pauses waiting follow-ups together. Wairu stops and archives the
