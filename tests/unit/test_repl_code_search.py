@@ -10,6 +10,22 @@ import pytest
 from wairu.repl.commands import REPLCommandHandler
 
 
+_SEARCH_TERMINAL = """import asyncio
+from pathlib import Path
+
+from tests.unit.test_avui_app import ReviewSession
+from wairu.tui.avui_app import WairuAvui
+
+class Session(ReviewSession):
+    async def _chat(self, prompt):
+        Path("submitted.txt").write_text(prompt)
+        self.ui.assistant_message("Fixture accepted the staged prompt.")
+        return True
+
+asyncio.run(WairuAvui(Session()).run())
+"""
+
+
 async def test_classic_search_reads_live_code_without_opening_a_provider(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -91,20 +107,6 @@ def test_avui_search_revalidates_the_excerpt_and_stages_it_without_sending(tmp_p
     source = tmp_path / "native.py"
     source.write_text("reconcile_receipt = 'ORIGINAL-SEARCH-EVIDENCE'\n")
     submitted = tmp_path / "submitted.txt"
-    script = """import asyncio
-from pathlib import Path
-
-from tests.unit.test_avui_app import ReviewSession
-from wairu.tui.avui_app import WairuAvui
-
-class Session(ReviewSession):
-    async def _chat(self, prompt):
-        Path("submitted.txt").write_text(prompt)
-        self.ui.assistant_message("Fixture accepted the staged prompt.")
-        return True
-
-asyncio.run(WairuAvui(Session()).run())
-"""
 
     def change_and_select():
         source.write_text("reconcile_receipt = 'UPDATED-SEARCH-EVIDENCE'\n")
@@ -115,7 +117,7 @@ asyncio.run(WairuAvui(Session()).run())
         return b"\r"
 
     command = b"/search reconcile_receipt\r"
-    run_terminal_case([sys.executable, "-B", "-c", script], {**os.environ, "HOME": str(tmp_path), "TERM": "xterm-256color"}, [
+    run_terminal_case([sys.executable, "-B", "-c", _SEARCH_TERMINAL], {**os.environ, "HOME": str(tmp_path), "TERM": "xterm-256color"}, [
         (b"Enter sends", command),
         (b"ORIGINAL-SEARCH-EVIDENCE", change_and_select),
         (b"Source changed since the search", b"\x1b"),
@@ -129,3 +131,43 @@ asyncio.run(WairuAvui(Session()).run())
     assert f'Search excerpt from "native.py" lines 1-1 (sha256:{digest})' in prompt
     assert "reconcile_receipt = 'UPDATED-SEARCH-EVIDENCE'" in prompt
     assert "ORIGINAL-SEARCH-EVIDENCE" not in prompt
+
+
+def test_avui_search_panel_keeps_the_prompt_and_adds_multiple_verified_excerpts(tmp_path):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    files = {
+        "native.py": "reconcile_receipt = 'FIRST-SEARCH-EVIDENCE'\n",
+        "revision.py": "validate_revision = 'SECOND-SEARCH-EVIDENCE'\n",
+    }
+    for name, code in files.items():
+        (tmp_path / name).write_text(code)
+    draft = "Compare these checks before proposing any changes."
+    submitted = tmp_path / "submitted.txt"
+
+    def send_staged_draft():
+        assert not submitted.exists()
+        return b"\r"
+
+    run_terminal_case([sys.executable, "-B", "-c", _SEARCH_TERMINAL],
+                      {**os.environ, "HOME": str(tmp_path), "TERM": "xterm-256color"}, [
+        (b"Enter sends", b"/search\r"),
+        (b"Search workspace code", b"\x1b"),
+        (b"Enter sends", draft.encode() + b"\x06"),
+        (b"Search workspace code", b"reconcile_receipt\r"),
+        (b"FIRST-SEARCH-EVIDENCE", b" "),
+        (b"Added to draft (1)", b" "),
+        (b"Excerpt already added", b"\x06\x01validate_revision\r"),
+        (b"SECOND-SEARCH-EVIDENCE", b" "),
+        (b"Added to draft (2)", b"\x1b"),
+        (b"Search excerpt added to draft", send_staged_draft),
+        (b"Fixture accepted the staged prompt", b"/quit\r"),
+    ], cwd=tmp_path, dimensions=(30, 116), line_input=False)
+
+    prompt = submitted.read_text()
+    assert prompt.startswith(draft + "\n\n")
+    for name, code in files.items():
+        digest = hashlib.sha256(code.encode()).hexdigest()
+        assert prompt.count(f'Search excerpt from "{name}" lines 1-1 (sha256:{digest})') == 1
+        assert code in prompt

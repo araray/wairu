@@ -6824,6 +6824,11 @@ the draft until you send it and keeps the staged text if the file changes.
 
 ### Find and quote code from search
 
+Press **Ctrl+F** in the AVUI composer to search without losing your draft.
+Enter runs the query. In the results, Space verifies and appends the selected
+excerpt. Use Ctrl+F again to refine the query or Esc to return to the prompt.
+You can also open the search panel with `/search` on its own.
+
 Use `/search parse_request` to find a live identifier in the current workspace.
 Configured language servers can contribute exact declarations. Questions such as
 `/search what imports acme.store?` use the live dependency graph. Other phrases

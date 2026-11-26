@@ -150,9 +150,9 @@ class WairuAvui:
         )
         self.composer.set_submission_handler(self.submit)
         self.status = Label(
-            "Enter sends · @ Tab files · Ctrl+G edits · Ctrl+C stops · /sessions · F8 questions"
+            "Enter sends · @ Tab files · Ctrl+F search · Ctrl+G edits · Ctrl+C stops · /sessions · F8 questions"
             if self._background_enabled() else
-            "Enter sends · @ Tab files · Ctrl+G edits · Ctrl+C stops · /sessions · /council"
+            "Enter sends · @ Tab files · Ctrl+F search · Ctrl+G edits · Ctrl+C stops · /sessions · /council"
         )
         self.inline_view = TextView(WidgetConfig("inline-details", focusable=True, tab_index=2))
         self.inline_view.set_visibility(Visibility.HIDDEN)
@@ -522,7 +522,10 @@ class WairuAvui:
                 done(False, "Finish the current inspection before searching code")
                 return
             parts = command.split(maxsplit=1)
-            self.inspection = asyncio.create_task(self._search_workspace(parts[1] if len(parts) == 2 else ""))
+            if len(parts) == 1:
+                asyncio.get_running_loop().call_soon(self._open_code_search)
+            else:
+                self.inspection = asyncio.create_task(self._search_workspace(parts[1]))
         elif token in ("image", "img", "image-ref"):
             parts = command.split(maxsplit=1)
             args = parts[1] if len(parts) == 2 else ""
@@ -1388,6 +1391,24 @@ class WairuAvui:
             done(True, "")
             self.notices.announce("Quote added to draft · Enter sends")
 
+    def _open_code_search(self):
+        from wairu.repl.code_search import search_workspace
+        from wairu.tui.code_search import CodeSearchView
+
+        if self._closing or self._inspection_open() or self.composer.submission_pending or self.composer.editor_active:
+            return
+        if self.inspection is not None and not self.inspection.done():
+            self.notices.waiting("Finish the current inspection before searching code")
+            return
+        try:
+            view = CodeSearchView(None, self._draft_files(), self._close_code_search,
+                                  search=partial(search_workspace, self.session), add_quote=self._append_code_search_quote)
+            self._mount_view(view, view.query)
+        except (OSError, ValueError) as exc:
+            self.notices.waiting(str(exc))
+        else:
+            self.code_search = view
+
     async def _search_workspace(self, args):
         from wairu.repl.code_search import search_summary, search_workspace
         from wairu.tui.code_search import CodeSearchView
@@ -1417,15 +1438,24 @@ class WairuAvui:
     def _close_code_search(self, view, quote):
         if self._closing or self.code_search is not view or self.surface.tree is None:
             return
-        if quote is not None:
-            self.composer.move_document_edge(True)
-            prefix = "\n\n" if self.composer.value else ""
-            if not self.composer.paste(prefix + quote):
-                view.status.set_text("The excerpt would exceed the draft limits")
-                return
+        if quote is not None and not self._append_code_search_quote(view, quote):
+            return
+        if quote is not None or view.added:
             self.notices.announce("Search excerpt added to draft · Enter sends")
         self.code_search = None
         self._unmount_view(view)
+
+    def _append_code_search_quote(self, view, quote):
+        if self._closing or self.code_search is not view or self.composer.submission_pending:
+            return False
+        cursor = self.composer.cursor
+        self.composer.move_document_edge(True)
+        prefix = "\n\n" if self.composer.value else ""
+        if not self.composer.paste(prefix + quote):
+            self.composer.set_cursor(cursor)
+            view.status.set_text("The excerpt would exceed the draft limits")
+            return False
+        return True
 
     def _open_side_chat(self, question):
         from wairu.repl.side_chat import SideConversation, validate_question
@@ -1849,6 +1879,13 @@ class WairuAvui:
             asyncio.get_running_loop().call_soon(self._close_side_chat)
             return
         if self.side_chat is not None:
+            return
+        if key == "Ctrl+F" and self.surface.tree.focused_widget is self.composer:
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            if not context.event.payload.get("repeat"):
+                asyncio.get_running_loop().call_soon(self._open_code_search)
             return
         if key == "Ctrl+V" and self.surface.tree.focused_widget is self.composer and (helpers := clipboard_helpers()):
             context.mark_handled()

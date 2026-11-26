@@ -51,7 +51,7 @@ def search_summary(report):
     strategy = report.get("strategy_selected") or report.get("strategy_requested", "search")
     lines = [f"Code search · {count} {'match' if count == 1 else 'matches'} · {strategy}"]
     if report.get("status") == "not_indexed":
-        lines.append("No index for this collection. Run `wairu index build` or search a single live identifier.")
+        lines.append("No index for this collection. Run `wairu index build --keyword-only` or search a live identifier.")
     elif problem := report.get("error"):
         lines.append(problem)
     elif report.get("status") != "success":
