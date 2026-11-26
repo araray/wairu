@@ -6,7 +6,7 @@ import asyncio
 import json
 import sqlite3
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
@@ -79,6 +79,19 @@ def _exact_route(body):
             or not isinstance(scope, str) or len(scope) != 64):
         raise ValueError("Invalid saved startup route")
     return StartupRoute(choice, scope, listed_effort)
+
+
+def read_route_record(body) -> StartupRoute:
+    """Validate the complete route record used to admit a headless turn."""
+    if not isinstance(body, dict) or set(body) != {"choice", "scope", "listed_effort"}:
+        raise ValueError("Invalid saved headless route")
+    try:
+        route = _exact_route(body)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Invalid saved headless route") from exc
+    if not all(char in "0123456789abcdef" for char in route.scope):
+        raise ValueError("Invalid saved headless route scope")
+    return route
 
 
 def _route_fields(selection):
@@ -179,6 +192,32 @@ async def apply_startup_route(session, saved: StartupRoute) -> str | None:
     )
 
 
+async def validate_launch_route(
+    session, client, provider: str, model: str | None, effort: str | None, *,
+    scope: str | None = None, listed_effort: bool = False,
+) -> tuple[RouteChoice, bool]:
+    """Check a submitted route or revalidate the binding of a saved route."""
+    if scope is not None and provider_config_scope(client, provider) != scope:
+        raise ValueError("The saved provider configuration changed. Select the route and save it again.")
+    previous = RouteChoice(provider, model or "default")
+    route = _validate_route(session, client, previous, provider, model, "default")
+    if effort in (None, "default"):
+        return route, False
+    model = route.model
+    if scope is None:
+        instance = client.get_provider(provider)
+        if (_adapter(instance) == "openrouter" and "reasoning_effort" in instance.get_supported_parameters(model)
+                and effort not in effort_choices(session, provider, model, draft_client=client)):
+            [result] = await refresh_catalogs(session, provider, client=client)
+            if result.problem:
+                raise ValueError(result.problem)
+            listed_effort = effort in (discovered_efforts(session, provider, model, client) or ())
+    if listed_effort:
+        route_request(client, provider, model, effort, listed_effort=True)
+        return replace(route, effort=effort), True
+    return _validate_route(session, client, previous, provider, model, effort), False
+
+
 async def apply_exact_launch_route(
     session, provider: str, model: str | None, effort: str | None, *, scope=None, listed_effort=False,
 ) -> str | None:
@@ -190,25 +229,10 @@ async def apply_exact_launch_route(
     except Exception:
         return "The selected provider could not initialize. Check /auth or choose another route."
     try:
-        if scope is not None and provider_config_scope(client, provider) != scope:
-            return "The saved provider configuration changed. Select the route and save it again."
-        previous = RouteChoice(provider, model or "default")
-        route = _validate_route(session, client, previous, provider, model, "default")
-        model = route.model
-        if scope is None and effort not in (None, "default"):
-            instance = client.get_provider(provider)
-            if (_adapter(instance) == "openrouter" and "reasoning_effort" in instance.get_supported_parameters(model)
-                    and effort not in effort_choices(session, provider, model, draft_client=client)):
-                [result] = await refresh_catalogs(session, provider, client=client)
-                if result.problem:
-                    return result.problem
-                listed_effort = effort in (discovered_efforts(session, provider, model, client) or ())
-        if effort not in (None, "default") and (scope is None or not listed_effort):
-            route = _validate_route(session, client, previous, provider, model, effort)
-        if listed_effort:
-            route_request(client, provider, model, effort, listed_effort=True)
-        session.provider, session.model = provider, model
-        session.reasoning_effort = effort if listed_effort else route.effort
+        route, listed_effort = await validate_launch_route(
+            session, client, provider, model, effort, scope=scope, listed_effort=listed_effort,
+        )
+        session.provider, session.model, session.reasoning_effort = route.provider, route.model, route.effort
         session.manual_route = True
         session.listed_effort_required = listed_effort
         session._explicit_model = True

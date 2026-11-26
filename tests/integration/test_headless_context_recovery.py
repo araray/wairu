@@ -96,6 +96,8 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     flags = ["--record-turn", "--allowed-tools", "run_command,read_file_lines,read_tool_output", "-p", prompt]
     if budget:
         flags += ["--budget", budget]
+    else:
+        flags += ["--model", "deepseek:deepseek-fixture"]
     if mode == "history":
         flags += ["--pool", "review"]
     rejected_path = workspace / "rejected.json"

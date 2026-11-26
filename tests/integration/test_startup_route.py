@@ -1,5 +1,6 @@
 """Save an operator route in AVUI and use it in a fresh CLI process."""
 
+import json
 import re
 import subprocess
 import sys
@@ -101,6 +102,66 @@ def test_headless_qualified_model_uses_the_named_instance_and_keeps_the_namespac
 
     [request] = fixture.requests
     assert request["body"]["model"] == "example-team/a-model" and not fixture.failures
+
+
+def test_headless_effort_and_destination_are_pinned_through_process_death(tmp_path):
+    fixture = Script(use_tool=True)
+    with replacement.serve(fixture) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        profile = tmp_path / "wairu.toml"
+        profile_text = profile.read_text().replace('[providers.deepseek]', '[providers.alt]\ntype="deepseek"')
+        profile.write_text(profile_text)
+        (tmp_path / "source.txt").write_text("Fixture evidence.\n")
+        crash_after_tool = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+add = CodingReceipts.add
+
+async def stop_after_tool(self, kind, *args, **kwargs):
+    await add(self, kind, *args, **kwargs)
+    if kind == 'tool.result':
+        os._exit(86)
+
+CodingReceipts.add = stop_after_tool
+main()
+"""
+
+        def run(entry, *flags):
+            return subprocess.run(
+                [sys.executable, *entry, "--config", str(profile), "--output-format", "json", *flags],
+                cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=25,
+            )
+
+        start = run(["-c", crash_after_tool], "--record-turn", "-p", "Read source.txt and report.",
+                    "--model", "alt:deepseek-v4-flash", "--effort", "max")
+        assert start.returncode == 86, start.stderr
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [entry] = journal.streams(str(tmp_path), "coding")
+        from wairu.sessions.coding_receipts import CodingReceipts
+
+        turn = CodingReceipts(journal, str(tmp_path), entry["id"])
+        turn.load()
+        assert turn.status()["headless_route"] == {"provider": "alt", "model": "deepseek-v4-flash", "effort": "max"}
+        assert len(turn.results) == 1 and not turn.closed and len(fixture.requests) == 1
+        profile.write_text(profile_text.replace("/v1", "/other/v1"))
+        changed = run(["-m", "wairu.cli.main"], "--resume-turn", turn.id)
+        assert changed.returncode == 1 and json.loads(changed.stdout)["state"] == "contract_changed"
+        assert len(fixture.requests) == 1
+
+        profile.write_text(profile_text)
+        resumed = run(["-m", "wairu.cli.main"], "--resume-turn", turn.id)
+        assert resumed.returncode == 0, resumed.stderr
+        assert json.loads(resumed.stdout)["response"] == "Wairu route verified."
+        turn.load()
+        assert len(turn.results) == 1 and turn.closed is not None
+
+    assert len(fixture.requests) == 2 and not fixture.failures
+    for request in fixture.requests:
+        assert request["body"]["model"] == "deepseek-v4-flash"
+        assert request["body"]["reasoning_effort"] == "max"
+        assert request["body"]["thinking"] == {"type": "enabled"}
 
 
 def test_startup_route_is_scoped_to_the_config_profile_and_can_be_cleared(tmp_path, monkeypatch):

@@ -42,10 +42,14 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional
 
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.plugins.mcp_bridge import build_mcp_sources, load_mcp_config
+from wairu.repl.model_catalog import EFFORTS, provider_config_scope
+from wairu.repl.route_picker import parse_launch_model
+from wairu.repl.startup_route import StartupRoute, read_route_record, validate_launch_route
 from wairu.sessions.approval_policy import build_approval_callback, parse_allowed_tools
 from wairu.sessions.coding_pool import bind_coding_pool
 from wairu.sessions.coding_program_contract import (
@@ -57,6 +61,7 @@ from wairu.sessions.coding_receipts import (
     CODING_RECEIPT_VERSION,
     GRIMOIRE_SKILLDOC_PROFILE,
     HEADLESS_CONTEXT_TURN_VERSION,
+    HEADLESS_ROUTE_TURN_VERSION,
     OUTPUT_READER_VERSION,
     POOLED_CODING_RECEIPT_VERSION,
     SHELL_OUTPUT_EXCERPT_VERSION,
@@ -132,6 +137,7 @@ def print_command(
     trace_http_bodies: int | None = None,
     stream: HeadlessJsonl | None = None,
     response_schema_path: Path | None = None,
+    effort: str | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -141,6 +147,7 @@ def print_command(
         config: Path to configuration file (same chain as ``wairu run``).
         provider: LLM provider override.
         model: Model override.
+        effort: Reasoning effort for a direct Lite route.
         output_format: ``"text"``, ``"json"`` or ``"jsonl"``.
         allowed_tools: Comma-separated tool names auto-approved by policy.
         permission_mode: See :data:`wairu.sessions.approval_policy.PERMISSION_MODES`.
@@ -188,10 +195,8 @@ def print_command(
     if pool is not None and (not budget or not pool.strip() or provider is not None or model is not None):
         print("Error: --pool requires --budget and selects the route for this recorded turn", file=sys.stderr)
         return EXIT_FATAL
-    from wairu.repl.route_picker import parse_launch_model
-
     try:
-        provider, model, _ = parse_launch_model(config, provider, model)
+        provider, model, qualified = parse_launch_model(config, provider, model)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
@@ -247,6 +252,17 @@ def print_command(
     if not isinstance(darwin_section, dict):
         darwin_section = {}
     effective_engine = engine or str(darwin_section.get("engine", "") or "").strip() or "lite"
+    if effort is not None:
+        effort = effort.casefold()
+        if effort not in ("default", *EFFORTS):
+            print(f"Error: choose --effort from default, {', '.join(EFFORTS)}", file=sys.stderr)
+            return EXIT_FATAL
+        if effective_engine != "lite" or resume_turn is not None or budget is not None:
+            print("Error: --effort requires a new direct Lite route", file=sys.stderr)
+            return EXIT_FATAL
+        if provider is not None and model is None:
+            effective_model = None  # Resolve the selected instance's default after loading it.
+    direct_route = resume_turn is None and effective_engine == "lite" and budget is None and (qualified or effort is not None)
 
     # F6: the memory plugin resolves its [wairu.memory] long_term gate from
     # this run's effective config (which honors --config), not from its own
@@ -345,6 +361,8 @@ def print_command(
         return EXIT_FATAL
     recorder = None
     receipts = None
+    saved_route = None
+    direct_opening = None
     exit_code = EXIT_FATAL
     try:
         receipts = (
@@ -365,6 +383,13 @@ def print_command(
                 receipts.load()
                 if receipts.interactive:
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
+                if "headless_route" in receipts.opened:
+                    saved_route = read_route_record(receipts.opened["headless_route"])
+                    selected = saved_route.choice
+                    if provider not in (None, selected.provider) or model not in (None, selected.model):
+                        raise UnsettledTurn("contract_changed", "Resume with the recorded provider and model")
+                    direct_route = True
+                    effective_provider, effective_model = selected.provider, selected.model
                 if response_schema is not None and (
                     not receipts.response_schema or response_schema.digest != receipts.response_schema.digest
                 ):
@@ -393,7 +418,7 @@ def print_command(
                     tool_limits = {"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}
                     if CODING_RECEIPT_VERSION > 1:
                         tool_limits["tool_limit_synthesis"] = TOOL_LIMIT_SYNTHESIS_POLICY
-                binding = contract_digest({
+                binding_fields = {
                     "provider": effective_provider,
                     "model": effective_model,
                     "tool_role": tool_role,
@@ -406,7 +431,9 @@ def print_command(
                     "persona_allow": persona_tool_allow,
                     **tool_limits,
                     **({"mcp_sources": [asdict(source.server) for source in mcp_sources]} if mcp_sources else {}),
-                })
+                    **({"headless_route": asdict(saved_route)} if saved_route else {}),
+                }
+                binding = contract_digest(binding_fields)
                 if resume_turn is not None:
                     if receipts.opened["binding"] != binding:
                         raise UnsettledTurn(
@@ -437,32 +464,31 @@ def print_command(
                         version = HEADLESS_CONTEXT_TURN_VERSION
                     if budget is not None:
                         BudgetLedger(receipts.journal, receipts.workspace).status(budget)
-                    asyncio.run(
-                        receipts.add(
-                            "turn.opened",
-                            "",
-                            version=version,
-                            repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
-                            host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
-                            **context_fields,
-                            **({"program_profile_version": profile_version} if program_opt_in else {}),
-                            **({"budget_id": budget} if budget is not None else {}),
-                            **({"pool_name": pool} if pool is not None else {}),
-                            **({"response_schema": response_schema.record} if response_schema else {}),
-                            **({"output_reader": OUTPUT_READER_VERSION,
-                                "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
-                                "mcp_output": MCP_OUTPUT_VERSION}
-                               if CODING_RECEIPT_VERSION > 1 else {}),
-                            **({"headless_mcp": True} if mcp_sources else {}),
-                            local_skills=GRIMOIRE_SKILLDOC_PROFILE,
-                            **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
-                            **tool_limits,
-                            prompt=resolved_prompt,
-                            attachments=attachments,
-                            binding=binding,
-                        )
+                    opening = dict(
+                        version=version,
+                        repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
+                        host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
+                        **context_fields,
+                        **({"program_profile_version": profile_version} if program_opt_in else {}),
+                        **({"budget_id": budget} if budget is not None else {}),
+                        **({"pool_name": pool} if pool is not None else {}),
+                        **({"response_schema": response_schema.record} if response_schema else {}),
+                        **({"output_reader": OUTPUT_READER_VERSION,
+                            "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
+                            "mcp_output": MCP_OUTPUT_VERSION}
+                           if CODING_RECEIPT_VERSION > 1 else {}),
+                        **({"headless_mcp": True} if mcp_sources else {}),
+                        local_skills=GRIMOIRE_SKILLDOC_PROFILE,
+                        **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
+                        **tool_limits,
+                        prompt=resolved_prompt,
+                        attachments=attachments,
+                        binding=binding,
                     )
-                    print(f"Recorded coding turn {receipts.id}", file=sys.stderr, flush=True)
+                    if direct_route:
+                        direct_opening = opening, binding_fields
+                    else:
+                        asyncio.run(_open_headless_turn(receipts, opening))
             exit_code = asyncio.run(
                 _run_headless(
                     prompt=resolved_prompt,
@@ -490,6 +516,8 @@ def print_command(
                     persona_tool_allow=persona_tool_allow,
                     mcp_sources=mcp_sources,
                     **({"program_config": early_config} if program_opt_in else {}),
+                    **({"direct_route": True, "effort": effort, "saved_route": saved_route,
+                        "direct_opening": direct_opening} if direct_route else {}),
                 )
             )
         return exit_code
@@ -533,6 +561,11 @@ def print_command(
             recorder.close(exit_code)
 
 
+async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any]) -> None:
+    await receipts.add("turn.opened", "", **opening)
+    print(f"Recorded coding turn {receipts.id}", file=sys.stderr, flush=True)
+
+
 async def _run_headless(
     prompt: str,
     config: Optional[Path],
@@ -559,6 +592,10 @@ async def _run_headless(
     response_schema: ResponseSchema | None = None,
     program_config: dict | None = None,
     mcp_sources: list[MCPToolSource] | None = None,
+    direct_route: bool = False,
+    effort: str | None = None,
+    saved_route: StartupRoute | None = None,
+    direct_opening: tuple[dict, dict] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
@@ -588,6 +625,35 @@ async def _run_headless(
     # (hook failures are logged inside the runner, never fatal).
     registry: Optional[Any] = None
     try:
+        route_options = {}
+        if direct_route:
+            catalog = SimpleNamespace(config_path=config, _llmcore=llmcore, _model_catalogs={})
+            provider = provider or llmcore.config.get("llmcore.default_provider")
+            if not provider:
+                raise ValueError("Select a provider with --provider or --model INSTANCE:MODEL")
+            try:
+                choice, listed_effort = await validate_launch_route(
+                    catalog, llmcore, provider, model, saved_route.choice.effort if saved_route else effort,
+                    scope=saved_route.scope if saved_route else None,
+                    listed_effort=saved_route.listed_effort if saved_route else False,
+                )
+            except ValueError as exc:
+                if saved_route:
+                    raise UnsettledTurn("contract_changed", str(exc)) from None
+                raise
+            provider, model = choice.provider, choice.model
+            route_options = {"provider": provider, "model": model, "manual_route": True,
+                             "effort": choice.effort, "listed_effort": listed_effort}
+            if direct_opening is not None:
+                opening, binding_fields = direct_opening
+                if (scope := provider_config_scope(llmcore, provider)) is None:
+                    raise ValueError("Select a configured provider instance for a recorded direct route")
+                route = asdict(StartupRoute(choice, scope, listed_effort))
+                binding = contract_digest({**binding_fields, "provider": provider, "model": model, "headless_route": route})
+                await _open_headless_turn(receipts, {
+                    **opening, "headless_route_profile_version": opening["version"], "version": HEADLESS_ROUTE_TURN_VERSION,
+                    "headless_route": route, "binding": binding,
+                })
         enrollment = {}
         capacity = None
         if receipts and receipts.pool_name:
@@ -705,6 +771,7 @@ async def _run_headless(
                 turn = await dispatcher.run_turn(
                     prompt, system_prompt, attachments=attachments,
                     **({"receipts": receipts} if receipts else {}),
+                    **route_options,
                     **response_options,
                 )
         except UnsettledTurn:

@@ -122,7 +122,8 @@ class HeadlessJsonl:
         self.turn_id = turn_id
         origin = {"at": at, "replayed": replayed}
         if kind == "turn.opened":
-            self.emit("turn.opened", **origin)
+            route = body.get("headless_route")
+            self.emit("turn.opened", **origin, **({"route": route["choice"]} if route else {}))
         elif kind == "program.admitted":
             profile = body["profile"]
             self.emit("program.admitted", available=profile is not None, bindings=profile["bindings"] if profile else [],

@@ -92,6 +92,7 @@ POOLED_CODING_RECEIPT_VERSION = 12
 POOLED_INTERACTIVE_RECEIPT_VERSION = 13
 SWARM_INTERACTIVE_RECEIPT_VERSION = 14
 HEADLESS_CONTEXT_TURN_VERSION = 24
+HEADLESS_ROUTE_TURN_VERSION = 25
 # Older readers must refuse these profiles before resuming a turn with an output contract.
 STRUCTURED_CODING_VERSIONS = {
     CODING_RECEIPT_VERSION: 15,
@@ -450,6 +451,20 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = body.get("version")
+            if version == HEADLESS_ROUTE_TURN_VERSION:
+                from wairu.repl.startup_route import read_route_record
+
+                version = body.get("headless_route_profile_version")
+                if (
+                    self.stream_category != "coding" or self.parent or body.get("parent_session")
+                    or "budget_id" in body or "pool_name" in body
+                    or version not in (CODING_RECEIPT_VERSION, STRUCTURED_CODING_VERSIONS[CODING_RECEIPT_VERSION],
+                                       HEADLESS_PROGRAM_TURN_VERSION, HEADLESS_CONTEXT_TURN_VERSION)
+                ):
+                    raise ValueError("Invalid headless direct route profile")
+                read_route_record(body.get("headless_route"))
+            elif {"headless_route", "headless_route_profile_version"} & body.keys():
+                raise ValueError("Unsupported headless direct route profile")
             if version == HEADLESS_CONTEXT_TURN_VERSION:
                 version = body.get("headless_context_profile_version")
                 keep = body.get("headless_context_keep_recent")
@@ -1917,7 +1932,7 @@ class CodingReceipts(JournalWriter):
     @property
     def version(self) -> int | None:
         for key in ("swarm_profile", "program_profile_version", "plan_profile_version", "task_profile_version",
-                    "headless_context_profile_version", "version"):
+                    "headless_context_profile_version", "headless_route_profile_version", "version"):
             if key in self.opened:
                 return self.opened[key]
         return None
@@ -1932,12 +1947,16 @@ class CodingReceipts(JournalWriter):
 
     @property
     def headless_program(self) -> bool:
-        profile = self.opened.get("headless_context_profile_version", self.opened.get("version"))
+        profile = self.opened.get("headless_context_profile_version", self._headless_profile)
         return profile == HEADLESS_PROGRAM_TURN_VERSION
 
     @property
     def headless_context(self) -> bool:
-        return self.opened.get("version") == HEADLESS_CONTEXT_TURN_VERSION
+        return self._headless_profile == HEADLESS_CONTEXT_TURN_VERSION
+
+    @property
+    def _headless_profile(self) -> int | None:
+        return self.opened.get("headless_route_profile_version", self.opened.get("version"))
 
     @property
     def program_profile(self) -> dict | None:
@@ -2419,6 +2438,7 @@ class CodingReceipts(JournalWriter):
             "turn_id": self.id,
             "through_seq": self.tail,
             "closed": self.closed is not None,
+            **({"headless_route": self.opened["headless_route"]["choice"]} if "headless_route" in self.opened else {}),
             **({"max_tool_rounds": self.opened["max_tool_rounds"]} if "max_tool_rounds" in self.opened else {}),
             **({"tool_round_limit_reached": limit_reached} if limit_reached is not None else {}),
             **({"tool_schema_budget": self.opened["tool_schema_budget"]} if "tool_schema_budget" in self.opened else {}),

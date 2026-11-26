@@ -333,7 +333,7 @@ def main_callback(
         help="Model ID or INSTANCE:MODEL.",
     ),
     effort: str | None = typer.Option(
-        None, "--effort", help="Reasoning effort for a new interactive Lite route.",
+        None, "--effort", help="Reasoning effort for a new direct Lite route.",
     ),
     engine: Optional[str] = typer.Option(
         None,
@@ -379,8 +379,8 @@ def main_callback(
             selector = "--continue" if continue_session else "--resume SESSION_ID"
             raise typer.BadParameter(f"Use wairu {selector} on its own, or wairu run {selector} with run options.")
 
-    if effort is not None and any(value is not None for value in (print_prompt, resume_turn, ctx.invoked_subcommand)):
-        raise typer.BadParameter("Use --effort when starting interactive Lite, for example wairu run --effort high.")
+    if effort is not None and ctx.invoked_subcommand is not None:
+        raise typer.BadParameter("Place --effort after the run subcommand, or use it with --print.")
 
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if record_turn and print_prompt is None:
@@ -422,6 +422,7 @@ def main_callback(
                 config=config,
                 provider=provider,
                 model=model,
+                **({"effort": effort} if effort is not None else {}),
                 output_format=output_format,
                 **({"response_schema_path": response_schema} if response_schema is not None else {}),
                 allowed_tools=allowed_tools,
