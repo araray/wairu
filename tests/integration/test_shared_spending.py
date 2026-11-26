@@ -3508,11 +3508,21 @@ async def test_two_native_swarm_readers_follow_revision_bound_columns(pinned_rou
         await client.close()
 
 
-@pytest.mark.parametrize(("routes", "guarded", "stale"), [
-    ("budgeted", True, False), ("budgeted", True, True), ("unbudgeted", False, False),
-], indirect=["routes"], ids=["guarded", "changed-source", "buffered"])
-async def test_recorded_swarm_worker_runs_line_reads_in_parallel_and_recovers(
-    pinned_routes, guarded, stale, monkeypatch,
+@pytest.mark.parametrize(("routes", "guarded", "stale", "fast_tool"), [
+    ("budgeted", True, False, "read_file_lines"),
+    ("budgeted", True, True, "read_file_lines"),
+    ("unbudgeted", False, False, "read_file_lines"),
+    ("budgeted", True, False, "grep"),
+    ("budgeted", True, True, "grep"),
+    ("unbudgeted", False, False, "grep"),
+    ("unbudgeted", False, False, "glob"),
+    ("unbudgeted", False, True, "glob"),
+], indirect=["routes"], ids=[
+    "guarded", "changed-source", "buffered", "guarded-grep", "changed-grep", "buffered-grep", "buffered-glob",
+    "changed-glob",
+])
+async def test_recorded_swarm_worker_runs_reads_in_parallel_and_recovers(
+    pinned_routes, guarded, stale, fast_tool, monkeypatch,
 ):
     from collections import Counter
     from pathlib import Path
@@ -3547,6 +3557,20 @@ async def test_recorded_swarm_worker_runs_line_reads_in_parallel_and_recovers(
         return original(self, path, offset, limit, column, expected, budget, stop, tail_lines)
 
     monkeypatch.setattr(FilesPlugin, "_read_line_page", read)
+    fast_arguments = {
+        "read_file_lines": {"path": paths[1], "limit": 1},
+        "grep": {"path": paths[1], "pattern": "Original", "include_ignored": False},
+        "glob": {"path": ".", "pattern": paths[1]},
+    }[fast_tool]
+    if fast_tool != "read_file_lines":
+        search_impl = f"_{fast_tool}"
+        original_search = getattr(FilesPlugin, search_impl)
+
+        def search(self, *arguments):
+            reads[paths[1]] += 1
+            return original_search(self, *arguments)
+
+        monkeypatch.setattr(FilesPlugin, search_impl, search)
 
     async def respond(payload, default):
         if payload["model"] == "kimi-fixture":
@@ -3559,15 +3583,22 @@ async def test_recorded_swarm_worker_runs_line_reads_in_parallel_and_recovers(
                 with pytest.raises(ValueError, match="Ineligible swarm members"):
                     select_retry_members(roster, [1], retry_unknown=False)
             assert [row["tool_call_id"] for row in feedback] == list(paths)
-            assert [json.loads(row["content"])["lines"] for row in feedback] == [
-                [f"1|Original {name}"] for name in paths
-            ]
+            slow, fast = [json.loads(row["content"]) for row in feedback]
+            assert slow["lines"] == [f"1|Original {paths[0]}"]
+            if fast_tool == "read_file_lines":
+                assert fast["lines"] == [f"1|Original {paths[1]}"]
+            elif fast_tool == "grep":
+                assert [match["content"] for match in fast["matches"]] == [f"Original {paths[1]}"]
+            else:
+                assert fast["matches"] == [str(config.parent / paths[1])]
             return {"role": "assistant", "content": "Read both files. GOAL_COMPLETE"}
         return {"role": "assistant", "content": None, "tool_calls": [
             {"id": name, "type": "function", "function": {
-                "name": "read_file_lines", "arguments": json.dumps({"path": name, "limit": 1}),
+                "name": tool, "arguments": json.dumps(arguments),
             }}
-            for name in paths
+            for name, tool, arguments in (
+                (paths[0], "read_file_lines", {"path": paths[0], "limit": 1}), (paths[1], fast_tool, fast_arguments),
+            )
         ]}
 
     calls.scripted_reply = respond
@@ -3617,7 +3648,9 @@ async def test_recorded_swarm_worker_runs_line_reads_in_parallel_and_recovers(
         await asyncio.gather(task, return_exceptions=True)
         await client.close()
 
-    if stale:
+    if stale and fast_tool == "glob":
+        (config.parent / paths[1]).unlink()
+    elif stale:
         (config.parent / paths[1]).write_text("Changed after the interrupted turn\n")
     if not guarded:
         roster = read_swarm_roster(journal, workspace, submission.batch)
@@ -3633,12 +3666,12 @@ async def test_recorded_swarm_worker_runs_line_reads_in_parallel_and_recovers(
         resumed = await swarm.resume(submission.batch, members=[1], generation=1)
         assert "members" in resumed, resumed
         member = next(member for member in resumed["members"] if member["item"] == "two files")
-        assert reads == {paths[0]: 2, paths[1]: 1}
+        assert reads == {paths[0]: 2, paths[1]: 1 if fast_tool == "read_file_lines" else 2}
         assert tool_results(turn_id) == [paths[1], paths[0]]
         if stale:
             assert not member["ok"] and "worker_source_changed" in member["error"]
         else:
-            assert member["ok"], resumed
+            assert member["ok"], member.get("error")
         expected = ["deepseek-fixture", "kimi-fixture"]
         if not stale:
             expected.append("deepseek-fixture")

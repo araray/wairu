@@ -78,6 +78,8 @@ from wairu.sessions.tool_routes import ToolRoute
 from wairu.sessions.turn_usage import valid_model_usage
 
 CODING_RECEIPT_VERSION = 2
+WORKER_SEARCH_TOOLS = frozenset({"glob", "grep"})
+WORKER_REPEATABLE_READS = WORKER_SEARCH_TOOLS | {"read_file_lines"}
 EDITOR_HANDOFF_VERSION = 1
 EDITOR_HANDOFF_DIFF_LIMIT = 120 * 1024
 SAVED_EDIT_DIFF_LIMIT = 120 * 1024
@@ -1447,7 +1449,7 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid recorded foreground job binding")
             if isinstance(proof, dict) and "local_read" in proof:
                 step = body.get("step")
-                readers = LOCAL_FILE_READS if self.stream_category == "coding" else {"read_file_lines"}
+                readers = LOCAL_FILE_READS if self.stream_category == "coding" else WORKER_REPEATABLE_READS
                 if (
                     not self.repeatable_file_reads or key in self.effects
                     or set(proof) != {"local_read"} or proof["local_read"] is not True

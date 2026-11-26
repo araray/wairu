@@ -1179,9 +1179,10 @@ when the turn exits. Use `/swarm TASK` for another turn or `/swarm on` for a
 session-wide grant.
 
 Recorded buffered swarms with `worker_checkpoint` in their status can retain
-an interrupted worker's native file results. Wairu verifies the file revision
-before sending saved feedback. A worker shown as **saved tool request** can
-resume its line reads with `/swarm recover` or `/swarm resume` without
+an interrupted worker's native file results. Wairu verifies file revisions and
+rechecks the exact `grep` or `glob` page before sending saved feedback. A worker
+shown as **saved tool request** can resume a round of line reads and searches
+with `/swarm recover` or `/swarm resume` without
 `--retry-unknown`. If the roster reports `worker_source_changed`
 or `worker_read_unverifiable`, inspect the current generation and restart the
 affected member in the reopened AVUI to collect fresh evidence.

@@ -9,6 +9,7 @@ from itertools import count
 from typing import TYPE_CHECKING, Any
 
 from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.coding_receipts import WORKER_REPEATABLE_READS
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops
@@ -381,7 +382,7 @@ def _saved_reader_request(db, worker):
         step = max(turn.steps)
         keys = [
             turn.call_key(step, call["id"]) for call in turn.steps[step]["calls"]
-            if call["name"] == "read_file_lines"
+            if call["name"] in WORKER_REPEATABLE_READS
         ]
         started = [turn.effects[key].get("proof") for key in keys if key in turn.effects]
         return len(keys) == len(turn.steps[step]["calls"]) and bool(started) and all(

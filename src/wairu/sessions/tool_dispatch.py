@@ -73,6 +73,8 @@ from wairu.sessions.coding_receipts import (
     EDITOR_HANDOFF_DIFF_LIMIT,
     GRIMOIRE_SKILLDOC_PROFILE,
     OUTPUT_READER_TOOL,
+    WORKER_REPEATABLE_READS,
+    WORKER_SEARCH_TOOLS,
     CodingReceipts,
     RecordedOutputReader,
     UnsettledTurn,
@@ -3272,17 +3274,10 @@ class ToolDispatcher:
             if worker_turn and cached and not recovered:
                 if checkout := worker_turn.worker.checkout:
                     await asyncio.to_thread(verify_worktree_feedback, checkout, tool_calls, round_results)
-                elif not guarded_worker:
-                    await asyncio.to_thread(verify_buffered_feedback, worker_turn.worker, tool_calls, round_results)
                 else:
-                    reads = [
-                        (call, result) for call, result in zip(tool_calls, round_results, strict=True)
-                        if worker_turn.effects.get(worker_turn.call_key(_round, call["id"]), {}).get("proof")
-                        == {"local_read": True}
-                    ]
-                    if reads:
-                        read_calls, read_results = zip(*reads)
-                        await asyncio.to_thread(verify_buffered_feedback, worker_turn.worker, read_calls, read_results)
+                    await self._verify_worker_read_feedback(
+                        worker_turn, _round, tool_entries, tool_calls, round_results, guarded=guarded_worker,
+                    )
             if worker_turn and request_id and feedback_messages:
                 feedback_messages, pending_reads = await asyncio.to_thread(
                     worker_turn.feedback, _round, request_id, round_results, feedback_messages, observe=observe_reads,
@@ -3988,6 +3983,31 @@ class ToolDispatcher:
         """Bind recovery to the exact messages that will prefix the next model request."""
         return (await saved_history(self._llmcore, self._session_id))["digest"]
 
+    async def _verify_worker_read_feedback(self, turn, step, entries, calls, results, *, guarded):
+        other_reads = []
+        for call, result in zip(calls, results, strict=True):
+            key = turn.call_key(step, call["id"])
+            local = turn.effects.get(key, {}).get("proof") == {"local_read": True}
+            if guarded and not local:
+                continue
+            name = call["name"]
+            if not local or name not in WORKER_SEARCH_TOOLS:
+                other_reads.append((call, result))
+                continue
+            page = turn.results[key]["result"].get("result")
+            if not result["success"] or (isinstance(page, dict) and page.get("error")):
+                continue
+            definition, source = self._resolve_tool(name, entries)
+            if not self._is_tool_allowed(name) or not self._local_read_eligible(definition, source, turn):
+                raise UnsettledTurn("contract_changed", f"Current policy blocks rechecking {name}")
+            # Searching again checks ignore rules, added matches and cursor validity as well as file revisions.
+            current = await execute_tool(definition, call["arguments"])
+            if not current["success"] or current["result"] != page:
+                raise UnsettledTurn("worker_source_changed", f"Restart the worker to refresh {name} evidence")
+        if other_reads:
+            read_calls, read_results = zip(*other_reads)
+            await asyncio.to_thread(verify_buffered_feedback, turn.worker, read_calls, read_results)
+
     def _local_read_eligible(self, definition, source, receipts=None):
         from wairu.sessions.session_plans import trusted_plan_read
 
@@ -3995,7 +4015,7 @@ class ToolDispatcher:
             from wairu.subagents import ScopedToolSource
 
             if (
-                not receipts.repeatable_file_reads or definition is None or definition.name != "read_file_lines"
+                not receipts.repeatable_file_reads or definition is None or definition.name not in WORKER_REPEATABLE_READS
                 or type(source) is not ScopedToolSource or source.direct_handler(definition.name) is not definition.handler
             ):
                 return False
