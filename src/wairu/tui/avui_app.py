@@ -189,6 +189,7 @@ class WairuAvui:
         self.route_picker_cleanup: asyncio.Task | None = None
         self.evidence = None
         self.trace_browser = None
+        self.attempt_history = None
         self.turn_diff_view = None
         self.tower_batches = None
         self.question_inbox = None
@@ -1319,7 +1320,7 @@ class WairuAvui:
 
     def _inspection_open(self):
         return any(view is not None for view in (self.picker, self.file_picker, self.code_search, self.evidence,
-                                                self.trace_browser, self.turn_diff_view, self.question_inbox,
+                                                self.trace_browser, self.attempt_history, self.turn_diff_view, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
                                                 self.settings_view, self.recovery_view, self.council_retry_view, self.rewind_view,
@@ -2447,6 +2448,10 @@ class WairuAvui:
         # capture, or awaiting an approval. Only append the independent read.
         title, reader = ("Usage", usage_rows) if token == "usage" else (status_title(args), status_rows)
         try:
+            parts = args.split()
+            if token != "usage" and len(parts) >= 2 and parts[0].casefold() == "attempts" and parts[1] == "--turn":
+                await self._open_attempt_history(parts[1:])
+                return
             rows = await reader(self.session, args, activity=self._terminal_activity())
         except ValueError as exc:
             report, report_status = str(exc), TranscriptStatus.FAILED
@@ -2467,6 +2472,36 @@ class WairuAvui:
             lines = [title, *(f"{name} · {value}" for name, value in rows)]
             report, report_status = "\n".join(lines), TranscriptStatus.COMPLETE
         self._show_report(report, report_status)
+
+    async def _open_attempt_history(self, terms):
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.recorded_provider import parse_turn_attempt_options, read_turn_attempts
+        from wairu.sessions.tool_inventory_receipts import read_tool_inventory
+        from wairu.tui.attempt_history import AttemptHistoryView
+
+        parent = self.session.get_session_info().get("session_id")
+        if not parent:
+            raise ValueError("No recorded conversation is selected")
+        options = parse_turn_attempt_options(terms)
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        turn_id = options["turn_id"]
+
+        async def read(before):
+            return await asyncio.to_thread(read_turn_attempts, journal, workspace, turn_id, parent=parent,
+                                           limit=options.get("limit", 12), before=before)
+
+        async def tools(sequence):
+            return await asyncio.to_thread(read_tool_inventory, journal, workspace, turn_id, sequence)
+
+        before = options.get("before")
+        view = AttemptHistoryView(await read(before), before, read, tools, self._close_attempt_history, return_to="Chat")
+        self._mount_view(view, view.selection if view.requests else view.body)
+        self.attempt_history = view
+
+    def _close_attempt_history(self):
+        if self.attempt_history is not None and self.surface.tree is not None:
+            self._unmount_view(self.attempt_history)
+            self.attempt_history = None
 
     async def _inspect_context_recovery(self, args: str) -> None:
         try:

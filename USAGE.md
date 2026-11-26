@@ -4707,6 +4707,9 @@ The attached view starts at the turn ID supplied to `attach`. With
 conversation. Use `]` for older requests, `[` to return to a newer page, `r`
 to refresh the current page and Escape to return to the transcript. These
 reads work with a read-only host.
+In either AVUI browser, select a request with the arrow keys and press Enter
+to see its prepared tools, approvals, effects, and results. Escape returns
+to the selected request, then to the conversation.
 
 `/usage last` shows the active recorded turn's settled model steps, provider-tool
 calls and spending holds, including receipts from before a restart. While idle

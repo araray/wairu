@@ -149,21 +149,27 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
         if retry:
             await turn.add("attempt.not_sent", "0", step=0, required_input_tokens=100, available_input_tokens=80)
             await turn.add("attempt.started", "0/1", step=0)
-        await turn.add("attempt.settled", "0", step=0, text="Private fixture answer", calls=[], model_usage={
+        calls = [{"id": "fixture-read", "name": "read_file_lines", "arguments": {"path": "Private fixture path"}}] if retry else []
+        await turn.add("attempt.settled", "0", step=0, text="Private fixture answer", calls=calls, model_usage={
             "version": 1, "source": "provider-reported", "fields": {
                 "provider": "openrouter", "configured_instance": "research", "model": "team/chat-model",
                 "prompt_tokens": input_tokens, "completion_tokens": 3, "cached_tokens": 2,
                 "reported_cost_usd": 0.0,
             },
         })
-        await turn.add("turn.closed", "", response="Private fixture answer")
         if retry:
+            await turn.add_call("effect.started", 0, "fixture-read", call_id="fixture-read", proof=None)
+            await turn.add_call("tool.result", 0, "fixture-read", executed=True, result={
+                "tool_name": "read_file_lines", "call_id": "fixture-read", "success": True,
+                "result": {"lines": ["Private fixture content"]},
+            })
             _record(journal, str(directory), turn.id, 4, {
                 "step": 0, "attempt_sequence": 4, "observed_routes": 2, "routes": [
                     {"instance": "primary", "model": "team/chat-model", "outcome": "failed", "status_code": 429},
                     {"instance": "research", "model": "team/chat-model", "outcome": "returned", "status_code": 200},
                 ],
             })
+        await turn.add("turn.closed", "", response="Private fixture answer")
         return turn.id
 
     anchor = await close_turn("owner", 12, retry=True)
@@ -248,12 +254,28 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
                     assert observer.composer.submit()
                     await until(lambda: "HTTP 429" in backend.plain_text())
                     assert "HTTP 200" in backend.plain_text()
+                    keypress("Enter")
+                    await until(lambda: "read_file_lines · succeeded" in backend.plain_text())
+                    tool_view = backend.plain_text()
+                    assert "Tools · request #4" in tool_view and "effect start #6 · result #7" in tool_view
+                    assert "Private fixture" not in tool_view
+                    keypress("Esc")
+                    await until(lambda: "Provider request history" in backend.plain_text())
                     keypress("]")
                     await until(lambda: "not sent · receipt #3" in backend.plain_text())
                     keypress("[")
                     await until(lambda: "HTTP 429" in backend.plain_text())
                     keypress("Esc")
                     await until(lambda: observer.attempt_view is None and observer.composer.tree.focused_widget is observer.composer)
+                    observer.composer.set_text("/status attempts --limit 2")
+                    assert observer.composer.submit()
+                    await until(lambda: observer.attempt_view is not None and "Request #2 · step 1" in backend.plain_text())
+                    assert observer.attempt_view.tree.focused_widget is observer.attempt_view.selection
+                    keypress("Down")
+                    await until(lambda: "not sent · receipt #3" in backend.plain_text())
+                    keypress("Enter")
+                    await until(lambda: "Tools · request #2" in backend.plain_text())
+                    assert "Attempt outcome · not sent" in backend.plain_text()
                 finally:
                     observer.app.stop(reason="test complete")
                     await run

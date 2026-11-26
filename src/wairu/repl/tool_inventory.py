@@ -175,9 +175,12 @@ def _saved_report(session, query: str) -> str:
         if row is None:
             return "No recorded turns in this conversation. Supply a turn ID to inspect another recorded turn."
         turn = row["id"]
-    view = read_tool_inventory(journal, workspace, turn, attempt)
+    return format_saved_tool_inventory(read_tool_inventory(journal, workspace, turn, attempt))
+
+
+def format_saved_tool_inventory(view: dict, *, include_attempts: bool = True) -> str:
     lines = [f"Saved tool inventory · {view['turn_id']}"]
-    if view["attempts"]:
+    if include_attempts and view["attempts"]:
         attempts = " · ".join(f"{row['sequence']} (step {row['step']})" for row in view["attempts"])
         lines.append(f"Attempt receipts · {attempts}{' · …' if view['more_attempts'] else ''}")
     if view["selected_attempt"] is not None:

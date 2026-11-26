@@ -15,10 +15,7 @@ from avui.widgets import (
     AgentTranscriptModel,
     Label,
     Stack,
-    TextBuffer,
-    TextBufferConfig,
     TextView,
-    TextWrap,
     TranscriptRole,
     TranscriptStatus,
 )
@@ -56,80 +53,6 @@ def _question_method(question, action):
     if "stage" in question:
         return f"question.background.{action}"
     return f"question.form.{action}" if "questions" in question else f"question.{action}"
-
-
-class _AttemptHistoryView(Stack):
-    def __init__(self, report, before, read, close):
-        self.read, self.close = read, close
-        self.cursors = [before]
-        self.task = None
-        self.handlers = ()
-        self.title = Label("Provider request history")
-        self.body = TextView(
-            WidgetConfig("turn-attempt-history-body", focusable=True),
-            TextBuffer(TextBufferConfig(max_lines=512, max_line_bytes=8192)),
-        )
-        self.body.set_wrap(TextWrap.CHAR)
-        self.body.set_selectable(True)
-        self.hint = Label("")
-        super().__init__(self.title, self.body, self.hint, id="turn-attempt-history")
-        self.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
-        self.show(report)
-
-    def show(self, report):
-        from wairu.sessions.recorded_provider import turn_attempt_rows
-
-        self.next_before = report["next_before"]
-        self.body.set_text("\n".join(f"{label}: {value}" for label, value in turn_attempt_rows(report)))
-        self.body.scroll_to_line(0)
-        hints = ["Esc Transcript", "PgUp/PgDn Scroll", "r Refresh"]
-        if self.next_before is not None:
-            hints.append("] Older")
-        if len(self.cursors) > 1:
-            hints.append("[ Newer")
-        self.hint.set_text(" · ".join(hints))
-
-    def on_mount(self):
-        super().on_mount()
-        self.router = self.tree.router
-        self.handlers = tuple(self.router.add_handler(self, kind, self._key, capture=True)
-                              for kind in ("input.key.pressed", "input.text"))
-
-    def on_unmount(self):
-        if self.task is not None:
-            self.task.cancel()
-        for handle in self.handlers:
-            self.router.remove_handler(handle)
-        super().on_unmount()
-
-    def _key(self, context):
-        event = context.event
-        key = event.payload.get("text" if event.type == "input.text" else "key")
-        if key in ("Esc", "Escape"):
-            asyncio.get_running_loop().call_soon(self.close)
-        elif key not in ("[", "]", "r"):
-            return
-        elif self.task is None:
-            if key == "]" and self.next_before is not None:
-                self.task = asyncio.create_task(self._page([*self.cursors, self.next_before]))
-            elif key == "[" and len(self.cursors) > 1:
-                self.task = asyncio.create_task(self._page(self.cursors[:-1]))
-            elif key == "r":
-                self.task = asyncio.create_task(self._page(self.cursors))
-        context.mark_handled()
-        context.prevent_default()
-        context.stop_propagation()
-
-    async def _page(self, cursors):
-        try:
-            report = await self.read(cursors[-1])
-        except (OSError, ValueError) as exc:
-            self.hint.set_text(f"{exc} · r Retry · Esc Transcript")
-        else:
-            self.cursors = cursors
-            self.show(report)
-        finally:
-            self.task = None
 
 
 class TurnObserver:
@@ -536,6 +459,7 @@ class TurnObserver:
 
     async def _open_attempts(self, terms):
         from wairu.sessions.recorded_provider import parse_turn_attempt_options
+        from wairu.tui.attempt_history import AttemptHistoryView
 
         if self.artifact_browser is not None or self.job_output is not None or self.attempt_view is not None:
             raise ValueError("Close the current inspection view first")
@@ -552,12 +476,19 @@ class TurnObserver:
                 limit=options.get("limit", 12), before=before,
             )
 
+        async def read_tools(sequence):
+            if self.client is None:
+                raise ValueError("Wait for the shared host to reconnect")
+            return await self.client.turn_tools(turn_id, attempt=sequence)
+
         before = options.get("before")
-        view = _AttemptHistoryView(await read(before), before, read, self._close_attempts)
+        report = await read(before)
+        tools = read_tools if self.client is not None and "turn.tools" in self.client.hello["capabilities"] else None
+        view = AttemptHistoryView(report, before, read, tools, self._close_attempts)
         tree = self.surface.tree
         tree.mount(self.surface, view)
         self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.fill()])
-        tree.focus_manager.request_focus(view.body, "turn-attempt-history")
+        view.focus()
         self.root.set_visibility(Visibility.HIDDEN)
         self.attempt_view = view
 
