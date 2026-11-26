@@ -580,6 +580,8 @@ class CouncilReview:
             "unconfirmed": self.unconfirmed(),
             "events": self.events,
         }
+        if retry := self.undispatched_retry:
+            report["authorized_retry"] = retry
         if active is not None:
             report["active"] = active
         if self.ordered:
@@ -736,6 +738,14 @@ class CouncilReview:
                 for item in body["requests"]:
                     pending.pop((item["role"], item["seat"]), None)
         return list(pending.values())
+
+    @property
+    def undispatched_retry(self) -> dict | None:
+        last = self.events[-1]
+        body = last["body"]
+        if last["kind"] == "owner.retry_authorized" and body.get("selected_request"):
+            return {"through_seq": body["through_seq"], "request": body["requests"][0]}
+        return None
 
     def attempt_numbers(self) -> dict[tuple[str, str | None], int]:
         numbers = {}

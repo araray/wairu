@@ -3636,6 +3636,12 @@ shown by `/council show`. A retry that already started and lost its outcome
 requires consent at the new cursor. The `--pause-seq` option continues to
 resolve a live pause using the existing pause authorization.
 
+In AVUI, enter `/council resume ID` to pick an interrupted request. The list
+shows the participant, request number, and next attempt. Selecting a row
+puts its exact retry command in the composer. Press Enter there to send it.
+If an authorization was saved before dispatch, the picker can continue that
+same authorization.
+
 Use a fresh `--trace-file` on each command you want to observe.
 
 For timings and outcomes, pass `--trace-file council.jsonl` and read it with

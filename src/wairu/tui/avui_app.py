@@ -197,6 +197,7 @@ class WairuAvui:
         self.session_browser = None
         self.settings_view = None
         self.recovery_view = None
+        self.council_retry_view = None
         self.side_chat = None
         self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
@@ -468,7 +469,7 @@ class WairuAvui:
             if problem := self._queue_compaction(chat, parts[1] if len(parts) == 2 else ""):
                 done(False, problem)
                 return
-        elif self.picker is not None:
+        elif self.picker is not None or self.council_retry_view is not None:
             done(False, "Finish or close the council picker")
             return
         elif self.route_picker is not None:
@@ -1216,7 +1217,8 @@ class WairuAvui:
                                                 self.trace_browser, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
-                                                self.settings_view, self.recovery_view, self.swarm_launch_view))
+                                                self.settings_view, self.recovery_view, self.council_retry_view,
+                                                self.swarm_launch_view))
 
     def _draft_files(self):
         from wairu.workspace_instructions import instruction_scope
@@ -1574,11 +1576,11 @@ class WairuAvui:
                 return
         elif key in ("Tab", "Esc", "Escape"):
             self._cancel_prediction()
-        if key in ("Esc", "Escape") and self.recovery_view is not None:
+        if key in ("Esc", "Escape") and (view := self.recovery_view or self.council_retry_view) is not None:
             context.mark_handled()
             context.prevent_default()
             context.stop_propagation()
-            asyncio.get_running_loop().call_soon(self.recovery_view.back)
+            asyncio.get_running_loop().call_soon(view.back)
             return
         if key in ("Esc", "Escape") and self.settings_view is not None:
             context.mark_handled()
@@ -2346,14 +2348,46 @@ class WairuAvui:
             text = await council_command(
                 self.session, parts[1] if len(parts) == 2 else "",
                 on_evidence_preview=lambda report, draft: self._present_council_evidence(report, draft, command),
+                on_retry_review=lambda report: self._open_council_retry(report, command),
             )
-            self._show_report(text)
+            if text:
+                self._show_report(text)
         except (CouncilRosterChanged, CouncilEvidenceChanged) as exc:
             if picker is not None:
                 await self._open_picker(picker, exc)
             self.error(str(exc))
         except Exception as exc:
             self._show_report(f"Council command failed. {exc}", TranscriptStatus.FAILED)
+
+    def _open_council_retry(self, report, submitted):
+        from wairu.tui.council_retry_view import CouncilRetryView
+
+        if self._closing:
+            return ""
+
+        def close(command):
+            asyncio.get_running_loop().call_soon(self._finish_council_retry, view, command, submitted)
+
+        view = CouncilRetryView(report, close)
+        self._mount_view(view, view.selection)
+        self.council_retry_view = view
+        return ""
+
+    def _finish_council_retry(self, view, command, submitted):
+        if self.council_retry_view is not view or self.surface.tree is None:
+            return
+        self.council_retry_view = None
+        self._unmount_view(view)
+        if command is None:
+            return
+        current = self.composer.value
+        if current in ("", submitted):
+            self.composer.set_text(command)
+            if self.composer.value == command:
+                self._show_report("Council retry ready. Enter sends it.")
+                return
+            self.composer.set_text(current)
+        self._show_report(f"Prepared council retry\n{command}")
 
     async def _run_prompt_recipe(self, ritual_id: str) -> None:
         prior_status = self.status.text
@@ -2446,6 +2480,7 @@ class WairuAvui:
             and self.session.active_engine == "lite"
             and self.picker is None
             and self.recovery_view is None
+            and self.council_retry_view is None
             and self.file_picker is None
             and self.route_picker is None
             and self.question_inbox is None

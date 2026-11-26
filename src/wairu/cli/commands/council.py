@@ -1021,6 +1021,7 @@ async def resume_options(
     trace_http_bodies: int | None = None,
     pause_seq: int | None = None,
     retry_request: int | None = None,
+    review_unknown: bool = False,
     session=None,
     config=None,
 ) -> dict:
@@ -1031,7 +1032,7 @@ async def resume_options(
     return await _continue_council(
         council_id, None, retry_unknown_at if control is None else None, trace_file, session, config, control,
         trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
-        retry_request=retry_request,
+        retry_request=retry_request, review_unknown=review_unknown,
     )
 
 
@@ -1060,6 +1061,7 @@ async def _close_council(writer, report, trace_file, *, trace_context=False, tra
 async def _continue_council(
     council_id, intent, retry_unknown_at, trace_file, session, config, control=None, *,
     trace_context=False, trace_http=False, trace_http_bodies=None, pinned_writer=None, retry_request=None,
+    review_unknown=False,
 ):
     if trace_context and trace_file is None:
         raise ValueError("--trace-context requires --trace-file")
@@ -1133,7 +1135,10 @@ async def _continue_council(
                     writer, report, trace_file, trace_context=trace_context,
                     trace_http=trace_http, trace_http_bodies=trace_http_bodies,
                 )
-            if saved.unconfirmed() and retry_unknown_at is None:
+            unconfirmed = saved.unconfirmed()
+            if review_unknown and (unconfirmed or saved.undispatched_retry):
+                return saved.inspect()
+            if unconfirmed and retry_unknown_at is None:
                 detail = (
                     "A council request has an unconfirmed outcome. Inspect it and use "
                     "--retry-unknown-at to authorize another attempt."
@@ -1753,12 +1758,11 @@ def format_memo(report: dict) -> str:
             lines.append(pause)
         if report["status"] == "incomplete" and "through_seq" in report:
             command = ["/council", "resume", report["council_id"]]
-            last_event = report["events"][-1]
-            if last_event["kind"] == "owner.retry_authorized" and last_event["body"].get("selected_request"):
-                receipt = last_event["body"]
+            if receipt := report.get("authorized_retry"):
+                selected = receipt["request"]["started_seq"]
                 command.extend(("--retry-unknown-at", str(receipt["through_seq"]),
-                                "--retry-request", str(receipt["selected_request"])))
-                lines.append(f"Request #{receipt['selected_request']} · retry authorized, dispatch pending")
+                                "--retry-request", str(selected)))
+                lines.append(f"Request #{selected} · retry authorized, dispatch pending")
             elif report.get("unconfirmed"):
                 command.extend(("--retry-unknown-at", str(report["through_seq"])))
                 lines.append("Another attempt for each unconfirmed request requires owner consent.")
@@ -1968,6 +1972,7 @@ def _preview_run_draft(context, report: dict, section: dict) -> str:
 
 async def council_command(
     session: REPLSession, args: str, *, on_evidence_preview: Callable[[dict, str], str] | None = None,
+    on_retry_review: Callable[[dict], str] | None = None,
 ) -> str:
     """Use the same run options as the CLI without nesting an event loop or closing the session."""
 
@@ -2104,7 +2109,11 @@ async def council_command(
             receipt = await pause_options(session=session, **context.params)
             return f"Round {receipt['round']} paused at #{receipt['pause_seq']} · {receipt['council_id']}"
         if verb == "resume":
-            return format_memo(await resume_options(session=session, **context.params))
+            review = on_retry_review is not None and tokens == ["resume", context.params["council_id"]]
+            report = await resume_options(session=session, review_unknown=review, **context.params)
+            if review and report["status"] == "incomplete" and (report.get("unconfirmed") or report.get("authorized_retry")):
+                return on_retry_review(report)
+            return format_memo(report)
         if verb == "review":
             return format_memo(await review_options(session=session, **context.params))
         section = {}

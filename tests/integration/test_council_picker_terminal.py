@@ -1,5 +1,6 @@
 """Drive the installed council picker and the native Kimi and DeepSeek clients over loopback."""
 
+import asyncio
 import json
 import os
 import subprocess
@@ -7,6 +8,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +25,8 @@ def council_http(tmp_path):
     release_prefix = threading.Event()
     coordinate_cut = threading.Event()
     peer_entered = threading.Event()
+    hold_ballots = threading.Event()
+    ballots_waiting = threading.Event()
 
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -44,6 +48,11 @@ def council_http(tmp_path):
                 return
             east = self.path == "/east/v1/chat/completions"
             calls.append((self.path, wire))
+            if hold_ballots.is_set():
+                if len(calls) >= 2:
+                    ballots_waiting.set()
+                release_prefix.wait(35)
+                return
             if not east:
                 peer_entered.set()
             elif coordinate_cut.is_set() and not peer_entered.wait(20):
@@ -157,6 +166,7 @@ def council_http(tmp_path):
         yield SimpleNamespace(
             exe=exe, env=env, cli=cli, calls=calls, estimates=estimates, hold_prefix=hold_prefix,
             prefix_seen=prefix_seen, release_prefix=release_prefix, coordinate_cut=coordinate_cut,
+            hold_ballots=hold_ballots, ballots_waiting=ballots_waiting,
         )
     finally:
         release_prefix.set()
@@ -170,6 +180,86 @@ def require_metered_streams():
 
     if not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
         pytest.skip("requires llmcore scheduled guarded streams")
+
+
+def test_terminal_stages_one_council_retry_and_fences_a_changed_cursor(tmp_path, council_http, monkeypatch):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from wairu.sessions.council_review import CouncilReview
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+
+    command = [*council_http.exe, "run", "--engine", "lite", "--tui-backend", "avui", "--session", "owner"]
+    opening = (b'/council run --question "Ship?" --option A --option B '
+               b'--seat reader=aa-kimi/moonshot-v1-8k --seat critic=ab-deep/deepseek-chat '
+               b'--max-rounds 2 --review-between-rounds\r')
+    council_http.hold_ballots.set()
+    try:
+        with Peer(command, council_http.env, tmp_path, 50, tmp_path / "original.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(opening)
+            assert council_http.ballots_waiting.wait(18)
+            peer.kill()
+    finally:
+        council_http.hold_ballots.clear()
+        council_http.release_prefix.set()
+
+    [identity] = council_http.cli("council", "list")
+    identifier = identity["id"]
+    show = ("council", "show", identifier)
+    observed = council_http.cli(*show)
+    requests = {row["seat"]: row for row in observed["unconfirmed"]}
+    assert set(requests) == {"reader", "critic"} and len(council_http.calls) == 2
+    start = dict(council_http.calls)
+    resume = f"/council resume {identifier}\r".encode()
+    critic_index = next(i for i, row in enumerate(observed["unconfirmed"]) if row["seat"] == "critic")
+
+    with Peer(command, council_http.env, tmp_path, 120, tmp_path / "recovery.log") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(resume)
+        peer.terminal(b"Council request recovery")
+        peer.send(b"\x1b[B" * critic_index + b"\r")
+        peer.terminal(b"Council retry ready. Enter sends it.")
+        assert len(council_http.calls) == 2 and council_http.cli(*show)["through_seq"] == observed["through_seq"]
+
+        journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+        writer = JournalWriter(journal, str(tmp_path), "session/owner", "council", identifier)
+
+        async def authorize_reader():
+            with writer.claim():
+                review = CouncilReview.read(writer)
+                writer.tail = review.events[-1]["seq"]
+                await review.authorize_retry(writer, None, observed["through_seq"], requests["reader"]["started_seq"])
+
+        asyncio.run(authorize_reader())
+        peer.send(b"\r")
+        peer.terminal(b"Retry selection changed")
+        assert len(council_http.calls) == 2
+
+        peer.send(resume)
+        peer.terminal(b"Continue authorized retry for reader")
+        peer.send(b"\r")
+        peer.terminal(b"Council retry ready. Enter sends it.")
+        assert len(council_http.calls) == 2
+        peer.send(b"\r")
+        peer.terminal(b"critic \xc2\xb7 outcome unconfirmed")
+        partial = council_http.cli(*show)
+        assert partial["unconfirmed"] == [requests["critic"]]
+        assert council_http.calls[2:] == [("/east/v1/chat/completions", start["/east/v1/chat/completions"])]
+
+        peer.send(resume)
+        peer.terminal(b"Retry critic")
+        peer.send(b"\r")
+        peer.terminal(b"Council retry ready. Enter sends it.")
+        peer.send(b"\r")
+        peer.terminal(b"Awaiting owner after round 1")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=15) == 0
+
+    final = council_http.cli(*show)
+    assert final["status"] == "awaiting_owner" and final["votes"] == {"A": 1, "B": 1}
+    assert council_http.calls[3:] == [("/west/v1/chat/completions", start["/west/v1/chat/completions"])]
 
 
 @pytest.mark.parametrize(("source", "drift"), [
