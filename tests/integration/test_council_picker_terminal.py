@@ -620,6 +620,42 @@ def test_terminal_previews_a_changed_json_value_before_drafting_approval(tmp_pat
     assert council_http.cli("council", "show", identifier)["boundary"] == first["boundary"]
 
 
+def test_terminal_browses_council_memos_and_adds_one_to_an_existing_draft(tmp_path, council_http):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from tests.unit.test_council_memo import decision
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+
+    workspace = str(tmp_path.resolve())
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+
+    async def seal():
+        for parent, question in (("owner", "Older review question"), ("owner", "Newer review question"),
+                                 ("peer", "Another conversation question")):
+            writer = JournalWriter(journal, workspace, parent, "council")
+            ballot = decision(question, 1)
+            await writer.record("open", "council.opened", {"conversation_id": parent, "question": question})
+            await writer.record("seal", "round.sealed", {"round": 1, "decision": ballot})
+            await writer.record("close", "council.closed", {**ballot, "council_id": writer.id, "rounds": [ballot]})
+
+    asyncio.run(seal())
+    run_terminal_case(
+        [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite", "--session", "owner"],
+        council_http.env,
+        [
+            (b"Enter sends", b"/council history --workspace\r"),
+            (b"Another conversation question", b"\x1b"),
+            (b"Enter sends", b"Which verifier should I use?\x1b[15~"),
+            (b"Council history", b"\x1b[B\r"),
+            ((b"Tab to scroll memo", b"Older review question"), b"\r"),
+            (b"Council discussion added to the draft", b"\x1b[1;5H"),
+            ((b"Which verifier should I use?", b"Saved council"), b"\x11"),
+        ],
+        cwd=tmp_path, dimensions=(32, 120), line_input=False,
+    )
+    assert council_http.calls == []
+
+
 @pytest.mark.parametrize(("with_role", "guarded_stream", "fixed"), [
     (False, False, False), (True, False, False), (False, True, False), (False, True, True),
 ], ids=["buffered", "role", "guarded", "latest-guarded"])

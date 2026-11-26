@@ -2200,6 +2200,7 @@ async def council_command(
             "Use --order fixed for roster order or --order facilitator for a facilitator-chosen follow-up. Add --knowledge latest to share eligible earlier ballots. Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
             "and --guarded-stream for supported budgeted seats are available. "
             "Use /council show ID to get the active round and its pause command. "
+            "Use /council history [--workspace] to browse sealed decisions. "
             "Use /council poll PARENT NAME --question TEXT --option A --option B --preview for a named follow-up. "
             "Use --method single, self-critique, paired or facilitated to select a fixed decision method. "
             "Use --min-votes N and --require-seat NAME to set quorum for an explicit roster. "
@@ -2214,6 +2215,17 @@ async def council_command(
             "Use --finding MEMBER@GENERATION with --swarm-evidence BATCH --blind-swarm to review exact saved reports. "
             "Use --swarm-evidence BATCH with --member and optional --blind-swarm. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for source lines or --cite-json SEAT=PATH#POINTER for a JSON value. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/#SEQUENCE or SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
+    if tokens[0].casefold() == "history":
+        from wairu.sessions.council_history import read_council_decision_page
+
+        if tokens[1:] not in ([], ["--workspace"]):
+            raise ValueError("Use /council history [--workspace].")
+        page = await asyncio.to_thread(
+            read_council_decision_page, default_journal(), str(Path.cwd().resolve()),
+            parent=None if len(tokens) > 1 else session.session_id,
+        )
+        text = _format_council_list(page["decisions"]) or "No sealed council decisions in this scope."
+        return text + "\nUse /council list for more decisions." if page["next_before"] is not None else text
     if tokens[0] == "index-register":
         raise ValueError("Run wairu council index-register from the workspace terminal")
     if tokens[0] == "inspect":

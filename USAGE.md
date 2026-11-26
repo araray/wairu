@@ -3847,7 +3847,12 @@ checks, and the exact memo and seal references. An unresolved decision
 keeps its unresolved outcome.
 
 In AVUI, press `F4` with a chat draft open to append the latest decision
-while keeping your question. In either terminal, edit the draft and press
+while keeping your question. Press `F5` to choose an earlier decision. You can
+also open `/council history` for this conversation or
+`/council history --workspace` for the checkout. Select a decision to read the
+sealed memo, including dissent and observed spend, then choose **Add decision
+to draft**. The classic terminal lists the IDs for `/council discuss ID`.
+In either terminal, edit the draft and press
 Enter when ready to send. ACP returns the prepared text for the editor.
 To print the same draft from the shell, use
 `wairu council discuss latest --session SESSION`.

@@ -210,6 +210,7 @@ class WairuAvui:
         self.settings_view = None
         self.recovery_view = None
         self.council_retry_view = None
+        self.council_history = None
         self.side_chat = None
         self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
@@ -716,6 +717,15 @@ class WairuAvui:
                 return
             args = command.split(maxsplit=2)[2:]
             self.inspection = asyncio.create_task(self._open_council_timeline(args[0] if args else ""))
+        elif token == "council" and command.casefold().split()[1:2] == ["history"]:
+            args = command.split()[2:]
+            if args not in ([], ["--workspace"]):
+                done(False, "Use /council history [--workspace].")
+                return
+            if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
+                done(False, "Close the current inspection before opening council history")
+                return
+            self.inspection = asyncio.create_task(self._open_council_history(whole_workspace=bool(args)))
         elif command.split()[:2] in (["/council", "list"], ["/council", "polls"], ["/council", "show"], ["/council", "diff"], ["/council", "sources"],
                                      ["/council", "reads"], ["/council", "requests"], ["/council", "presets"],
                                      ["/council", "memo"], ["/council", "discuss"], ["/council", "usage"], ["/council", "workgroups"],
@@ -1416,7 +1426,7 @@ class WairuAvui:
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
                                                 self.settings_view, self.recovery_view, self.council_retry_view, self.rewind_view,
                                                 self.swarm_launch_view, self.swarm_comparison, self.swarm_history,
-                                                self.swarm_roster))
+                                                self.swarm_roster, self.council_history))
 
     def _draft_files(self):
         from wairu.workspace_instructions import instruction_scope
@@ -2087,12 +2097,15 @@ class WairuAvui:
             if not context.event.payload.get("repeat"):
                 asyncio.get_running_loop().call_soon(self._open_task_shortcut)
             return
-        if key == "F4" and self.surface.tree.focused_widget is self.composer:
+        if key in {"F4", "F5"} and self.surface.tree.focused_widget is self.composer:
             context.mark_handled()
             context.prevent_default()
             context.stop_propagation()
             if not context.event.payload.get("repeat"):
-                self._open_recent_council_draft()
+                if key == "F5":
+                    self._open_council_history_from_draft()
+                else:
+                    self._open_recent_council_draft()
             return
         if key == "Ctrl+V" and self.surface.tree.focused_widget is self.composer and (helpers := clipboard_helpers()):
             context.mark_handled()
@@ -3180,6 +3193,57 @@ class WairuAvui:
         self.composer.move_document_edge(True)
         return "Council discussion added to the draft · Enter sends"
 
+    def _open_council_history_from_draft(self):
+        if self._closing or self._inspection_open() or self.composer.submission_pending or self.composer.editor_active:
+            return
+        if self.composer.value.lstrip().startswith("/"):
+            self.notices.waiting("Use a chat draft before adding a council decision.")
+            return
+        if self.inspection is None or self.inspection.done():
+            self.inspection = asyncio.create_task(self._open_council_history())
+
+    async def _open_council_history(self, *, whole_workspace=False):
+        from wairu.sessions.council_history import read_council_decision_page
+        from wairu.sessions.council_memo import read_council_memo
+        from wairu.tui.council_history import CouncilHistory
+
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        parent = None if whole_workspace else self.session.session_id
+
+        async def read_page(before):
+            return await asyncio.to_thread(read_council_decision_page, journal, workspace, parent=parent, before=before)
+
+        async def read_memo(identifier):
+            return await asyncio.to_thread(read_council_memo, journal, workspace, identifier)
+
+        def close(view, memo=None):
+            asyncio.get_running_loop().call_soon(self._close_council_history, view, memo)
+
+        try:
+            page = await read_page(None)
+            if not self._closing:
+                view = CouncilHistory(
+                    page, scope="workspace" if whole_workspace else "conversation",
+                    read_page=read_page, read_memo=read_memo, add_to_draft=close, close=close,
+                )
+                self._mount_view(view, view.selection)
+                self.council_history = view
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._show_report(str(exc), TranscriptStatus.FAILED)
+
+    def _close_council_history(self, view, memo):
+        if self._closing or self.council_history is not view or self.surface.tree is None:
+            return
+        if memo is not None:
+            added, message = self._add_council_to_draft(memo)
+            if not added:
+                view.hint.set_text(message)
+                return
+        self.council_history = None
+        self._unmount_view(view)
+        if memo is not None:
+            self.notices.announce(message)
+
     def _open_recent_council_draft(self):
         if self._closing or self._inspection_open() or self.composer.submission_pending or self.composer.editor_active:
             return
@@ -3190,7 +3254,7 @@ class WairuAvui:
             self.inspection = asyncio.create_task(self._append_recent_council(self._clipboard_draft()))
 
     async def _append_recent_council(self, draft):
-        from wairu.sessions.council_memo import format_council_discussion, quote_council_decision, read_council_memo
+        from wairu.sessions.council_memo import read_council_memo
 
         try:
             memo = await asyncio.to_thread(
@@ -3203,14 +3267,21 @@ class WairuAvui:
         if not self._same_paste_draft(draft):
             self.notices.waiting("Draft changed while opening the council. Press F4 again.")
             return
-        text = quote_council_decision(memo) if draft[0].strip() else format_council_discussion(memo)
-        if text in draft[0]:
-            self.notices.announce("This council is already in the draft.")
-            return
-        if self._append_draft_text(text):
-            self.notices.announce("Council discussion added to the draft · Enter sends")
-        else:
-            self.notices.waiting("The council discussion exceeds the composer limits.")
+        added, message = self._add_council_to_draft(memo)
+        (self.notices.announce if added else self.notices.waiting)(message)
+
+    def _add_council_to_draft(self, memo):
+        from wairu.sessions.council_memo import format_council_discussion, quote_council_decision
+
+        draft = self.composer.value
+        if self.composer.submission_pending or draft.lstrip().startswith("/"):
+            return False, "Use a chat draft before adding a council decision."
+        text = quote_council_decision(memo) if draft.strip() else format_council_discussion(memo)
+        if text in draft:
+            return True, "This council is already in the draft."
+        if not self._append_draft_text(text):
+            return False, "The council discussion exceeds the composer limits."
+        return True, "Council discussion added to the draft · Enter sends"
 
     def _open_council_retry(self, report, submitted):
         from wairu.tui.council_retry_view import CouncilRetryView
@@ -3333,6 +3404,7 @@ class WairuAvui:
             and self.picker is None
             and self.recovery_view is None
             and self.council_retry_view is None
+            and self.council_history is None
             and self.file_picker is None
             and self.route_picker is None
             and self.question_inbox is None

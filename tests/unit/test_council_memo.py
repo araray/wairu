@@ -42,6 +42,35 @@ def decision(question, revision, *, carry=None):
     }
 
 
+async def test_sealed_council_history_pages_by_completion_within_its_scope(tmp_path):
+    from wairu.sessions.council_history import (
+        COUNCIL_DECISION_PAGE_SIZE,
+        read_council_decision_page,
+        read_council_history,
+    )
+
+    journal, workspace = SessionJournal(tmp_path), "/fixture"
+    older = []
+    for number in range(COUNCIL_DECISION_PAGE_SIZE + 1):
+        writer = JournalWriter(journal, workspace, "owner", "council")
+        await writer.record("open", "council.opened", {"question": f"Question {number}", "conversation_id": "owner"})
+        older.append(writer)
+    foreign = JournalWriter(journal, workspace, "other", "council")
+    await foreign.record("open", "council.opened", {"question": "Another conversation", "conversation_id": "other"})
+    pending = JournalWriter(journal, workspace, "owner", "council")
+    await pending.record("open", "council.opened", {"question": "Open vote", "conversation_id": "owner"})
+    for writer in (*reversed(older), foreign):
+        await writer.record("close", "council.closed", {"status": "unresolved"})
+
+    first = read_council_decision_page(journal, workspace, parent="owner")
+    assert [row["id"] for row in first["decisions"]] == [writer.id for writer in older[:-1]]
+    last = read_council_decision_page(journal, workspace, parent="owner", before=first["next_before"])
+    assert [row["id"] for row in last["decisions"]] == [older[-1].id]
+    assert last["next_before"] is None
+    assert read_council_decision_page(journal, workspace, parent=None)["decisions"][0]["id"] == foreign.id
+    assert "cursor" not in read_council_history(journal, workspace, parent="owner")[0]
+
+
 async def test_private_and_shareable_memos_use_the_same_closed_roster(tmp_path):
     from wairu.cli.commands.council import council_discussion_command
 

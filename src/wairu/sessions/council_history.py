@@ -5,6 +5,8 @@ import json
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal
 
+COUNCIL_DECISION_PAGE_SIZE = 24
+
 
 def conversation_councils_in(db, workspace: str, parent: str):
     """Find the admissions owned by this conversation, including unambiguous legacy records."""
@@ -42,9 +44,10 @@ def conversation_councils_in(db, workspace: str, parent: str):
     """, {"workspace": workspace, "parent": parent}).fetchall()
 
 
-def _catalog_in(db, workspace, parent, limit, *, decisions_only=False):
+def _catalog_in(db, workspace, parent, limit, *, decisions_only=False, before=None):
     owned = None if parent is None else json.dumps([row["id"] for row in conversation_councils_in(db, workspace, parent)])
-    rows = db.execute("""
+    cursor_column = ", head.rowid AS cursor" if decisions_only else ""
+    rows = db.execute(f"""
         SELECT s.id, s.parent, s.created, s.tail,
                head.at AS updated_at,
                CASE WHEN head.kind='council.closed' THEN json_extract(head.body,'$.status') ELSE 'open' END AS state,
@@ -52,15 +55,17 @@ def _catalog_in(db, workspace, parent, limit, *, decisions_only=False):
                                json_extract(opening.body,'$.question')),1,240) AS question_preview,
                CASE WHEN head.kind='council.closed' THEN json_extract(head.body,'$.recommendation') END AS recommendation,
                (SELECT count(*) FROM events sealed WHERE sealed.stream=s.id AND sealed.kind='round.sealed') AS rounds
+               {cursor_column}
         FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='council.opened'
         JOIN events head ON head.stream=s.id AND head.seq=s.tail
         WHERE s.workspace=:workspace AND s.category='council'
           AND (:owned IS NULL OR s.id IN (SELECT value FROM json_each(:owned)))
           AND (NOT :decisions OR (head.kind='council.closed'
                                   AND json_extract(head.body,'$.status') IN ('advisory','unresolved')))
+          AND (:before IS NULL OR head.rowid<:before)
         ORDER BY CASE WHEN :decisions THEN head.rowid END DESC, s.created DESC, s.id
         LIMIT :limit
-    """, {"workspace": workspace, "owned": owned, "decisions": decisions_only, "limit": limit})
+    """, {"workspace": workspace, "owned": owned, "decisions": decisions_only, "before": before, "limit": limit})
     return [dict(row) for row in rows]
 
 
@@ -78,3 +83,15 @@ def read_council_history(journal, workspace: str, *, parent: str | None = None, 
             return _catalog_in(db, workspace, parent, limit)
     except (FileNotFoundError, UninitializedJournal):
         return []
+
+
+def read_council_decision_page(journal, workspace: str, *, parent: str | None, before: int | None = None) -> dict:
+    """Page backwards by how recently a decision sealed, including unresolved decisions."""
+    limit = COUNCIL_DECISION_PAGE_SIZE
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            rows = _catalog_in(db, workspace, parent, limit + 1, decisions_only=True, before=before)
+    except (FileNotFoundError, UninitializedJournal):
+        rows = []
+    return {"decisions": rows[:limit], "next_before": rows[limit - 1]["cursor"] if len(rows) > limit else None}
