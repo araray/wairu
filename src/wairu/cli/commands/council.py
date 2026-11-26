@@ -24,6 +24,7 @@ from wairu.sessions.council import (
     council_roster,
     deliberate,
     parse_seats,
+    reviewed_council_roster,
 )
 from wairu.sessions.council_blind import (
     bind_swarm_budget,
@@ -620,7 +621,7 @@ def roles(ctx: typer.Context, role_id: str | None = typer.Argument(None)) -> Non
 
 async def preview_roster(
     llm, seats, moderator, rounds, budget, *, runtime=None, selectors=None, guarded_stream=False, workspace=None,
-    bind_destinations=False, order="concurrent", knowledge="previous-round", journal=None, evidence_requests=False,
+    bind_destinations=None, order="concurrent", knowledge="previous-round", journal=None, evidence_requests=False,
     decision_method=None, quorum=None,
 ):
     from wairu.sessions.spending import BudgetLedger, require_guarded_chat
@@ -639,7 +640,7 @@ async def preview_roster(
     decision_prompts = None
     if decision_method:
         decision_prompts = reviewer_prompts_digest(base, facilitator_system(runtime, order) if moderator else None)
-    _, _, preview = council_roster(
+    _, _, preview = reviewed_council_roster(
         llm, seats, moderator, rounds, budget, limit, roles=roles, guarded_stream=guarded_stream,
         bind_destinations=bind_destinations, order=order, knowledge=knowledge,
         evidence_requests=evidence_requests, decision_method=decision_method, decision_prompts_sha256=decision_prompts,
@@ -905,11 +906,14 @@ async def consult_options(
             client = await _create_llmcore(
                 config, seats[0].provider, seats[0].model, startup.pop("grimoire_instance", None), **startup,
             )
+        bind_destinations = policy["version"] == 2 if policy is not None else None
+        if decision_method:
+            bind_destinations = True
         try:
             result = await preview_roster(
                 client, seats, moderator, rounds, budget, runtime=runtime, selectors=selectors,
                 guarded_stream=guarded_stream, workspace=policy["workspace"] if policy else None,
-                bind_destinations=bool(decision_method or (policy and policy["version"] == 2)), order=order,
+                bind_destinations=bind_destinations, order=order,
                 knowledge=knowledge, evidence_requests=evidence_requests, decision_method=decision_method,
                 quorum=quorum,
             )

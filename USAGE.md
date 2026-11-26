@@ -3509,6 +3509,9 @@ On the command line, use a seat such as
 `--facilitator 'deepseek:deepseek-v4-pro?effort=high'`. Presets use the same
 route suffix. The preview and saved council pin each effort. Different effort
 settings on the same model do not count as different models in the tally.
+New budgeted roster previews also pin the provider destinations when llmcore
+supports destination binding. If a configured instance changes its endpoint,
+the reviewed roster must be previewed again before the council can send.
 
 Set **Voting order** to **fixed** to send requests one at a time. Select a seat
 and use **Move seat earlier** or **Move seat later** to change its position.

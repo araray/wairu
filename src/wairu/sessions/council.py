@@ -317,6 +317,26 @@ def council_roster(
     return pinned, moderator, {**projection, "sha256": contract_digest(projection)}
 
 
+def reviewed_council_roster(
+    llm, seats, facilitator, rounds, budget_id, output_limit, *, bind_destinations=None, expected=None, **options,
+):
+    """Pin reviewed budgeted requests when the client can enforce the destination."""
+    assemble = partial(council_roster, llm, seats, facilitator, rounds, budget_id, output_limit, **options)
+    if bind_destinations is not None:
+        return assemble(bind_destinations=bind_destinations)
+    if (
+        not budget_id or not callable(getattr(llm, "preview_chat_destination", None))
+        or "expected_destinations" not in inspect.signature(llm.chat_with_usage).parameters
+    ):
+        return assemble()
+    # A digest from an older preview remains valid under its original contract.
+    if expected is not None:
+        legacy = assemble()
+        if legacy[2]["sha256"] == expected:
+            return legacy
+    return assemble(bind_destinations=True)
+
+
 def _read_object(text: str) -> dict:
     def fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result = dict(pairs)
@@ -807,14 +827,16 @@ async def deliberate(
             require_guarded_chat(llm, stream=guarded_stream, scheduled=scheduled)
         if expected_roster is not None or ((guarded_stream or ordered or has_effort or quorum) and previous is None):
             try:
-                seats, facilitator, preview = council_roster(
+                binding_required = bind_decision_destinations or workflow_owned or finding_owned or bool(
+                    evidence and evidence.get("reviewer_profile_version") == 2
+                )
+                seats, facilitator, preview = reviewed_council_roster(
                     llm, seats, facilitator, rounds, budget_id, output_limit, roles=roles,
                     order=order, knowledge=knowledge, guarded_stream=guarded_stream, quorum=quorum,
                     evidence_requests=evidence_requests, decision_method=decision_method,
                     decision_prompts_sha256=(reviewer_prompts_digest(system, facilitator_system) if decision_method else None),
-                    bind_destinations=bind_decision_destinations or workflow_owned or finding_owned or bool(
-                        evidence and evidence.get("reviewer_profile_version") == 2
-                    ),
+                    bind_destinations=True if binding_required else (None if expected_roster else False),
+                    expected=expected_roster,
                 )
             except ValueError as exc:
                 if expected_roster is not None:
@@ -824,17 +846,19 @@ async def deliberate(
                 preview["ballot_instructions"] = system
             if expected_roster is not None and preview["sha256"] != expected_roster:
                 raise CouncilRosterChanged(
-                    "Preview the roster again. A route, role, price, transport or quorum changed, "
+                    "Preview the roster again. A route, destination, role, price, transport or quorum changed, "
                     "or the voting order or knowledge differs."
                 )
         elif preset or owner_review or roles or has_effort:
             pinned = [
-                seat.pin(llm, output_limit, guarded_stream=guarded_stream, bind_destinations=bind_decision_destinations)
+                seat.pin(llm, output_limit, guarded_stream=guarded_stream,
+                         bind_destinations=bind_decision_destinations or bool(seat.destination_bindings()))
                 if seat.name in review_seats else seat
                 for seat in seats
             ]
             moderator = (
-                facilitator.pin(llm, output_limit, guarded_stream=guarded_stream, bind_destinations=bool(decision_method))
+                facilitator.pin(llm, output_limit, guarded_stream=guarded_stream,
+                                bind_destinations=bool(decision_method or facilitator.destination_bindings()))
                 if facilitator and not source_refresh
                 else facilitator
             )

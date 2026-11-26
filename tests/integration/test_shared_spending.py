@@ -2706,6 +2706,97 @@ def test_council_named_instances_of_one_adapter_do_not_supply_model_diversity(pi
         assert memo["support"]["A"]["distinct_model_identities"] == 1
 
 
+@pytest.mark.parametrize("guarded_stream", [False, True])
+def test_reviewed_council_keeps_efforts_and_refuses_changed_destinations(pinned_routes, monkeypatch, guarded_stream):
+    from llmcore.api import LLMCore
+    from llmcore.model_cards.schema import ModelCapabilities
+    from llmcore.providers.deepseek_provider import DeepSeekProvider
+    from llmcore.providers.manager import ProviderManager
+
+    if not hasattr(LLMCore, "preview_chat_destination"):
+        pytest.skip("requires llmcore destination revision support")
+    config, calls = pinned_routes
+    register = ProviderManager._load_configured_providers
+    card = LLMCore.get_model_card
+    destination = "approved.invalid"
+
+    def configure(manager):
+        register(manager)
+        manager._providers["deepseek"] = DeepSeekProvider({
+            "api_key": "offline-fixture", "base_url": f"https://{destination}/v1",
+            "default_model": "deepseek-v4-pro", "thinking": "disabled",
+        })
+
+    def reasoning_card(client, provider, model):
+        return card(client, provider, model).model_copy(update={"capabilities": ModelCapabilities(reasoning=True)})
+
+    async def respond(request, default):
+        if "source_round" in json.loads(request["messages"][-1]["content"]):
+            return {"role": "assistant", "content": '{"challenges":[]}'}
+        return default
+
+    monkeypatch.setattr(ProviderManager, "_load_configured_providers", configure)
+    monkeypatch.setattr(LLMCore, "get_model_card", reasoning_card)
+    calls.scripted_reply = respond
+    budget = create("0.0001")
+    root = ["--config", str(config), "council"]
+    model = "deepseek:deepseek-v4-pro"
+    run = [*root, "run", "--question", "Ship the fix?", "--option", "A", "--option", "B",
+           "--seat", f"high={model}?effort=high", "--seat", f"max={model}?effort=max",
+           "--facilitator", f"{model}?effort=none", "--budget", budget,
+           "--max-rounds", "2", "--review-between-rounds"]
+    if guarded_stream:
+        run.append("--guarded-stream")
+    preview = cli([*run, "--preview-roster"])["roster_preview"]
+    assert [row["effort"] for row in preview["seats"]] == ["high", "max", "none"]
+    assert preview["distinct_adapter_models"] == 1
+    assert all(len(row["destination_revision"]) == 64 for row in preview["seats"])
+    admit = [*run, "--expect-roster", preview["sha256"]]
+    destination = "changed.invalid"
+    rejected = CliRunner().invoke(app, admit)
+    assert rejected.exit_code != 0 and "Preview the roster again" in rejected.output
+    assert not calls and cli(["budget", "show", budget, "--attempts"])["attempts"] == []
+
+    destination = "approved.invalid"
+    first = cli(admit)
+    assert first["status"] == "awaiting_owner" and first["recommendation"] is None
+    assert [seat["destination_revision"] for seat in first["seats"]] == [
+        row["destination_revision"] for row in preview["seats"][:2]
+    ]
+    assert sorted(request["reasoning_effort"] for _, request in calls) == ["high", "max"]
+    proceed = [*root, "review", first["council_id"], "pass", "--seal", str(first["boundary"]["seal_seq"]), "--revision", "1"]
+    destination = "changed.invalid"
+    refused = CliRunner().invoke(app, proceed)
+    assert refused.exit_code != 0 and "Configured council routes changed" in refused.output
+    assert len(calls) == 2
+
+    destination = "approved.invalid"
+    final = cli(proceed)
+    assert final["recommendation"] is None and final["support"]["A"]["distinct_model_identities"] == 1
+    assert len(calls) == 5 and set(calls.hosts) == {"approved.invalid"}
+    facilitator, *voters = (request for _, request in calls[2:])
+    assert facilitator["thinking"] == {"type": "disabled"}
+    assert "reasoning_effort" not in facilitator
+    assert sorted(vote["reasoning_effort"] for vote in voters) == ["high", "max"]
+
+
+def test_budgeted_council_admits_an_older_roster_preview(pinned_routes, monkeypatch):
+    from llmcore.api import LLMCore
+
+    config, calls = pinned_routes
+    budget = create("0.0001")
+    run = ["--config", str(config), "council", "run", "--record", "--question", "Release?",
+           "--option", "A", "--option", "B", "--seat", f"reader={KIMI}", "--seat", f"reviewer={DEEP}",
+           "--budget", budget]
+    with monkeypatch.context() as legacy:
+        legacy.setattr(LLMCore, "preview_chat_destination", None, raising=False)
+        preview = cli([*run, "--preview-roster"])["roster_preview"]
+    memo = cli([*run, "--expect-roster", preview["sha256"]])
+    assert memo["roster_preview"]["sha256"] == preview["sha256"]
+    assert all("destination_revision" not in row for row in memo["seats"])
+    assert len(calls) == 2
+
+
 def test_exhausted_budget_refuses_moderator_and_followup_before_transport(pinned_routes):
     config, calls = pinned_routes
     budget = create("0.000008217")

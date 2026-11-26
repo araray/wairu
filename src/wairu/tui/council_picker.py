@@ -935,6 +935,10 @@ class CouncilPicker:
                 f"{report['voting_seats']} voting seats · {report['distinct_voting_routes']} configured routes"
                 f" · {report['distinct_adapter_models']} {possible}adapter/model identities"
             )
+            if all(row.get("destination_revision") or (
+                row.get("candidates") and all(offer.get("destination_revision") for offer in row["candidates"])
+            ) for row in report["seats"]):
+                lines.append("Provider destinations pinned for this roster")
             for row in report["seats"]:
                 if row.get("pool_name"):
                     lines.append(f"{row['name']} ({row['role']}) · pool:{row['pool_name']}")
