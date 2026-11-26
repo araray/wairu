@@ -220,16 +220,20 @@ class SessionJournal:
             db.execute("BEGIN")
             yield from self.replay_in(db, workspace, category, stream)
 
-    def replay_in(self, db, workspace: str, category: str, stream: str) -> Iterator[dict[str, Any]]:
+    def replay_in(self, db, workspace: str, category: str, stream: str, *,
+                  through: int | None = None) -> Iterator[dict[str, Any]]:
         """Read a scoped stream using the caller's journal transaction."""
         if not db.execute(
             "SELECT 1 FROM streams WHERE workspace=? AND category=? AND id=?",
             (workspace, category, stream),
         ).fetchone():
             raise ValueError("Unknown stream in this workspace")
-        for row in db.execute(
-            "SELECT seq, at, kind, body FROM events WHERE stream=? ORDER BY seq", (stream,)
-        ):
+        query = "SELECT seq, at, kind, body FROM events WHERE stream=?"
+        if through is not None:
+            rows = db.execute(query + " AND seq<=? ORDER BY seq", (stream, through))
+        else:
+            rows = db.execute(query + " ORDER BY seq", (stream,))
+        for row in rows:
             yield {"seq": row["seq"], "at": row["at"], "kind": row["kind"], "body": json.loads(row["body"])}
 
 

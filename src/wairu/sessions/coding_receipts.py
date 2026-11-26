@@ -1734,10 +1734,11 @@ class CodingReceipts(JournalWriter):
             db.execute("BEGIN")
             self.load_in(db)
 
-    def load_in(self, db) -> None:
+    def load_in(self, db, *, through: int | None = None) -> None:
         """Project the turn within an existing read snapshot."""
         self._reset_projection()
-        for event in self.journal.replay_in(db, self.workspace, self.category, self.id):
+        options = {"through": through} if through is not None else {}
+        for event in self.journal.replay_in(db, self.workspace, self.category, self.id, **options):
             self._apply(event["kind"], event["body"], event["seq"])
             self.tail = event["seq"]
         if not self.opened:

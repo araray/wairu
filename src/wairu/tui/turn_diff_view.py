@@ -14,10 +14,12 @@ from wairu.tui.trace_browser import TraceEntryList
 
 
 class TurnDiffView(Stack):
-    def __init__(self, report, workspace, read, close, *, undo=None):
+    def __init__(self, report, workspace, read, close, *, undo=None, formatter=None, return_to="chat"):
         self.workspace, self.read, self.close = workspace, read, close
         self.report = report
         self.undo = undo
+        self.formatter = formatter
+        self.return_to = return_to
         self.undo_report = self.router = self.pending = None
         self.key_handlers = []
         self.list = TraceEntryList(self._activate, identifier="turn-diff-operations")
@@ -121,7 +123,8 @@ class TurnDiffView(Stack):
     def _render(self, report):
         self.undo_report = None
         self.report = report
-        self.detail.set_text(format_turn_diff(report, self.workspace, inventory=False))
+        self.detail.set_text(self.formatter(report, inventory=False) if self.formatter else
+                             format_turn_diff(report, self.workspace, inventory=False))
         self.detail.scroll_to_line(0)
         undo = " · u undo preview" if self._undo_available() else ""
-        self.hint.set_text(f"Enter selects · Tab to diff · ←/→ pages{undo} · Esc chat")
+        self.hint.set_text(f"Enter selects · Tab to diff · ←/→ pages{undo} · Esc {self.return_to}")

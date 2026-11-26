@@ -5682,6 +5682,18 @@ make a new revision-bound proposal for remaining edits. A batch started with
 the earlier single-file catalog keeps that catalog during recovery and
 continuation.
 
+In AVUI `/tasks`, open the swarm, select a writer, and press **p** to see its
+recorded edits. You can also press **p** inside a saved result after choosing
+its generation. The view shows each operation's reviewed diff, execution
+outcome and receipt. Later checkout edits do not change this view.
+
+```sh
+wairu swarm diff BATCH_ID MEMBER --generation N --operation 1
+```
+
+Use `--receipt SEQ` to select the exact worker result and `--page N` for a
+long diff. `/swarm diff` takes the same arguments in chat.
+
 `wairu swarm status BATCH` and `wairu swarm attach BATCH` show the worktree and
 latest recorded review. The operator can then use the existing `worktree`
 commands to review and prepare a fast-forward branch.

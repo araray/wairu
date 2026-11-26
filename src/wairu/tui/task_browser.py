@@ -39,6 +39,8 @@ class TaskBrowser(Stack):
         self.retry_targets = {}
         self.council_targets = {}
         self.result_targets = {}
+        self.edit_targets = {}
+        self.worker_diff = None
         self.result_page = None
         self.result_refs = ()
         self.compare_ref = self.comparison = None
@@ -90,7 +92,7 @@ class TaskBrowser(Stack):
             await self.output.shutdown()
 
     def _key(self, context):
-        if self.comparison is not None:
+        if self.comparison is not None or self.worker_diff is not None:
             return
         payload = context.event.payload
         key = payload.get("text") if context.event.type == "input.text" else payload.get("key")
@@ -102,6 +104,8 @@ class TaskBrowser(Stack):
                 self._step_worker_result(key)
             elif key == "d":
                 self._compare_result(self.result_page.ref)
+            elif key == "p":
+                self._request_worker_diff(self.result_page.ref)
             else:
                 return
         elif self.retry_review is not None:
@@ -172,6 +176,9 @@ class TaskBrowser(Stack):
         elif key == "d" and self.batch:
             refs = self.result_targets.get(self._selected_worker())
             self._compare_result(refs[-1] if refs else None)
+        elif key == "p" and self.batch:
+            refs = self.edit_targets.get(self._selected_worker())
+            self._request_worker_diff(refs[-1] if refs else None)
         elif key == "s" and self.batch and self.retry_failure is not None:
             self._start(self._follow, self.retry_failure, "stderr")
         elif key == "r":
@@ -237,6 +244,7 @@ class TaskBrowser(Stack):
         self.retry_targets = {}
         self.council_targets = {}
         self.result_targets = {}
+        self.edit_targets = {}
         self.compare_ref = None
         self.retry_attempt = self.retry_job = None
         self.retry_failure = None
@@ -254,7 +262,7 @@ class TaskBrowser(Stack):
     async def _refresh_swarm(self, batch, following=False):
         finished_retry = None
         if (self.message_target is not None or self.retry_review is not None or self.result_page is not None
-                or self.comparison is not None):
+                or self.comparison is not None or self.worker_diff is not None):
             return
         if self.retry_job is not None:
             job = await asyncio.to_thread(self.store.jobs.inspect, self.retry_job)
@@ -262,7 +270,7 @@ class TaskBrowser(Stack):
                 finished_retry = job
         view = await asyncio.to_thread(self.store.swarm, batch)
         if (self.message_target is not None or self.retry_review is not None or self.result_page is not None
-                or self.comparison is not None):
+                or self.comparison is not None or self.worker_diff is not None):
             return
         nodes = {node["id"]: node for node in view["nodes"] if node.get("parent") in (None, batch)}
         targets = view["stop_targets"]
@@ -271,11 +279,12 @@ class TaskBrowser(Stack):
         follows = view["follow_targets"]
         findings = view["council_targets"]
         results = view["result_targets"]
+        edits = view.get("edit_targets", {})
         if following and finished_retry is None and (
             self.nodes, self.stop_targets, self.message_targets, self.retry_targets, self.follow_targets, self.council_targets,
-            self.result_targets,
+            self.result_targets, self.edit_targets,
         ) == (
-            nodes, targets, messages, retries, follows, findings, results,
+            nodes, targets, messages, retries, follows, findings, results, edits,
         ):
             return
         previous = self.selection.cursor_key if self.batch == batch else batch
@@ -295,6 +304,7 @@ class TaskBrowser(Stack):
         self.follow_targets = follows
         self.council_targets = findings
         self.result_targets = results
+        self.edit_targets = edits
         self._render_swarm(previous)
         if not following:
             self._focus(self.selection)
@@ -320,6 +330,8 @@ class TaskBrowser(Stack):
             actions.append("o result")
             actions.append(f"d compare with {self.compare_ref.ordinal}@{self.compare_ref.generation}"
                            if self.compare_ref else "d compare")
+        if self.edit_targets:
+            actions.append("p edits")
         if self.stop_targets:
             actions.append("c stop")
         if self.message_targets:
@@ -338,7 +350,7 @@ class TaskBrowser(Stack):
         while self.batch == batch:
             await asyncio.sleep(1)
             if (self.batch == batch and self.message_target is None and self.retry_review is None
-                    and self.result_page is None and self.comparison is None):
+                    and self.result_page is None and self.comparison is None and self.worker_diff is None):
                 self._start(self._refresh_swarm, batch, True)
 
     async def _open_worker_result(self, refs, ref, page):
@@ -352,7 +364,8 @@ class TaskBrowser(Stack):
         self.detail.set_text(result.text)
         self.detail.scroll_to_line(0)
         pages = "←/→ pages · [/] saved generations" if len(refs) > 1 else "←/→ pages"
-        self.hint.set_text(f"{pages} · d compare · Esc roster")
+        edits = " · p edits" if ref in self.edit_targets.get(self.worker, ()) else ""
+        self.hint.set_text(f"{pages} · d compare{edits} · Esc roster")
         self._focus(self.detail)
 
     def _step_worker_result(self, key):
@@ -372,6 +385,40 @@ class TaskBrowser(Stack):
         self.selection.set_visibility(Visibility.VISIBLE)
         self._render_swarm(self.worker)
         self._focus(self.selection)
+
+    def _request_worker_diff(self, ref):
+        if ref is None or ref not in self.edit_targets.get(f"{ref.batch}/{ref.ordinal}", ()):
+            self.hint.set_text("Select a worktree worker with a saved result.")
+        elif not self._start(self._open_worker_diff, ref):
+            self.hint.set_text("Wait for the current roster operation, then press p again.")
+
+    async def _open_worker_diff(self, ref):
+        from pathlib import Path
+
+        from wairu.sessions.swarm_diff import format_swarm_diff
+        from wairu.tui.turn_diff_view import TurnDiffView
+
+        read = partial(self.store.worker_edits, ref)
+        report = await asyncio.to_thread(read)
+        if not report["operations"]:
+            self.hint.set_text("No recorded file edits for this worker result.")
+            return
+        view = TurnDiffView(report, Path(report["checkout"]), read, self._close_worker_diff,
+                            formatter=format_swarm_diff, return_to="result" if self.result_page else "roster")
+        self.tree.mount(self, view)
+        self.worker_diff = view
+        self.panel.set_visibility(Visibility.HIDDEN)
+        self.set_tracks([Length.cells(0), Length.fill()])
+        self._focus(view.list)
+
+    def _close_worker_diff(self, view):
+        if self.worker_diff is not view or self.tree is None:
+            return
+        self.worker_diff = None
+        self.panel.set_visibility(Visibility.VISIBLE)
+        self._focus(self.detail if self.result_page else self.selection)
+        self.tree.unmount(view.identifier)
+        self.set_tracks([Length.fill()])
 
     def _compare_result(self, ref):
         if ref is None:

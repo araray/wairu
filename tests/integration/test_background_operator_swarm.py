@@ -128,10 +128,30 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
             writer, reviewer = read_swarm(journal, jobs.workspace, job["swarm_batch"])["members"]
             assert writer["worktree"]["assignment"] == assignment and writer["state"] == "completed"
             assert "worktree" not in reviewer and reviewer["state"] == "completed"
+            assert (checkout / "source.txt").read_text() == "after\n"
+            (checkout / "source.txt").write_text("later owner edit\n")
+            peer.send(b"/tasks\r")
+            peer.terminal(b"Esc chat")
+            peer.send(b"\r")
+            peer.terminal(b"p edits")
+            peer.send(b"\x1b[Bp")
+            peer.terminal(b"Recorded file edits")
+            peer.terminal(b"+after")
+            peer.send(b"\x1b")
+            peer.terminal(b"Esc tasks")
+            peer.send(b"\x1b")
+            peer.terminal(b"Esc chat")
+            peer.send(b"\x1b")
+            peer.terminal(b"Enter sends")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
+        diff = subprocess.run([str(entry), "--config", str(profile), "swarm", "diff", job["swarm_batch"], "1", "--json"],
+                              capture_output=True, check=True, cwd=origin, env=env, timeout=20)
+        selected = json.loads(diff.stdout)["selected"]
+        assert selected["state"] == "applied" and "+after" in selected["reviewed_diff"]
+        assert "later owner edit" not in selected["reviewed_diff"]
 
-    assert (checkout / "source.txt").read_text() == "after\n"
+    assert (checkout / "source.txt").read_text() == "later owner edit\n"
     assert (origin / "source.txt").read_text() == "before\n" and not script.failures
 
 

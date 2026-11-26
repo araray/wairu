@@ -343,11 +343,15 @@ def swarm_batch_report(action: str, arguments: str) -> str:
     fields = arguments.split()
     if action == "status" and len(fields) != 1:
         raise ValueError("Use /swarm status [BATCH].")
-    if action == "result":
+    if action in {"result", "diff"}:
         options = dict(zip(fields[2::2], fields[3::2], strict=False))
+        allowed = {"--generation", "--receipt", "--page"}
+        if action == "diff":
+            allowed.add("--operation")
         if (len(fields) < 2 or len(options) * 2 != len(fields) - 2
-                or options.keys() - {"--generation", "--receipt", "--page"}):
-            raise ValueError("Use /swarm result BATCH MEMBER [--generation N] [--receipt SEQ] [--page N].")
+                or options.keys() - allowed):
+            operation = " [--operation N]" if action == "diff" else ""
+            raise ValueError(f"Use /swarm {action} BATCH MEMBER [--generation N] [--receipt SEQ]{operation} [--page N].")
     try:
         batch = UUID(fields[0]).hex
     except ValueError:
@@ -375,8 +379,14 @@ def swarm_batch_report(action: str, arguments: str) -> str:
         generation = int(value) if (value := options.get("--generation")) else None
         receipt = int(value) if (value := options.get("--receipt")) else None
         page = int(options.get("--page", 1))
+        operation = int(value) if (value := options.get("--operation")) else None
     except ValueError:
-        raise ValueError("Use integer member, generation, receipt and page numbers.") from None
+        raise ValueError("Use integer member and option numbers.") from None
+    if action == "diff":
+        from wairu.sessions.swarm_diff import format_swarm_diff, read_swarm_diff
+
+        return format_swarm_diff(read_swarm_diff(journal, workspace, batch, ordinal, generation=generation,
+                                                 receipt=receipt, operation=operation, page=page), prefix="/swarm")
     return swarm_result_report(journal, workspace, batch, ordinal, generation=generation, receipt=receipt, page=page)
 
 

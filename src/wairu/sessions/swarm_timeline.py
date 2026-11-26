@@ -105,7 +105,7 @@ def _batch_timeline(rows, size, batch):
     return entries, starts
 
 
-def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures, *, turn_id=None):
+def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures, *, turn_id=None, before_event=None):
     """Resolve worker streams against their original admitted batch positions."""
     from wairu.sessions.tower_surveys import worker_context
 
@@ -120,8 +120,8 @@ def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures,
            WHERE s.workspace=? AND s.category='swarm-turn' AND s.parent=? AND e.kind='turn.opened'
              AND json_extract(e.body,'$.worker.batch')=?
              AND (? IS NULL OR json_extract(e.body,'$.worker.member')=?)
-             AND (? IS NULL OR s.id=?)""",
-        (receipt.workspace, receipt.parent, receipt.id, member, member, turn_id, turn_id),
+             AND (? IS NULL OR s.id=?) AND (? IS NULL OR e.rowid<?)""",
+        (receipt.workspace, receipt.parent, receipt.id, member, member, turn_id, turn_id, before_event, before_event),
     ):
         opening = json.loads(row["body"])
         binding = opening["worker"]

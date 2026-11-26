@@ -682,7 +682,7 @@ class WairuAvui:
             parts = command.split(maxsplit=2)
             self.inspection = asyncio.create_task(self._inspect_swarm_usage(parts[2] if len(parts) == 3 else ""))
         elif token == "swarm" and command.lower().split()[1:2] in (
-            ["compare"], ["launch"], ["follow"], ["retry"], ["status"], ["result"],
+            ["compare"], ["diff"], ["launch"], ["follow"], ["retry"], ["status"], ["result"],
         ):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")

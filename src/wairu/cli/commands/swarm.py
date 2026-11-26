@@ -409,6 +409,27 @@ def result(
     typer.echo(report)
 
 
+@app.command("diff")
+def worker_diff(
+    batch_id: str,
+    member: int = typer.Argument(..., min=1, max=128),
+    generation: int | None = typer.Option(None, "--generation", min=1),
+    receipt: int | None = typer.Option(None, "--receipt", min=1),
+    operation: int | None = typer.Option(None, "--operation", min=1),
+    page: int = typer.Option(1, "--page", min=1),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Read the saved edits and outcomes at one worktree worker result."""
+    from wairu.sessions.swarm_diff import format_swarm_diff, read_swarm_diff
+
+    try:
+        report = read_swarm_diff(default_journal(), str(Path.cwd().resolve()), uuid.UUID(batch_id).hex, member,
+                                 generation=generation, receipt=receipt, operation=operation, page=page)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False) if json_output else format_swarm_diff(report))
+
+
 @app.command("compare")
 def compare(
     batch_id: str,

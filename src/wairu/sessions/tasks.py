@@ -180,6 +180,7 @@ class ConversationTasks:
             for member in roster["members"] if completed_finding(row := swarm_finding(member))
         }
         view["result_targets"] = {}
+        view["edit_targets"] = {}
         for member in roster["members"]:
             refs = tuple(
                 ref
@@ -188,11 +189,20 @@ class ConversationTasks:
             )
             if refs:
                 view["result_targets"][member["id"]] = refs
+                if member.get("worktree"):
+                    view["edit_targets"][member["id"]] = refs
         return view
 
     def worker_result(self, ref: WorkerResultRef, page: int):
         self._batch_parent(ref.batch)
         return read_worker_result_page(self.journal, self.workspace, ref, page)
+
+    def worker_edits(self, ref: WorkerResultRef, *, operation=None, page=1):
+        from wairu.sessions.swarm_diff import read_swarm_diff
+
+        self._batch_parent(ref.batch)
+        return read_swarm_diff(self.journal, self.workspace, ref.batch, ref.ordinal, generation=ref.generation,
+                               receipt=ref.receipt, operation=operation, page=page)
 
     def compare_workers(self, left: WorkerResultRef, right: WorkerResultRef):
         from wairu.sessions.swarm_view import read_worker_comparison

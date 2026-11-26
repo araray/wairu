@@ -111,6 +111,27 @@ def recorded_file_edits(turn):
             if call["name"] in _EDIT_TOOLS]
 
 
+def turn_edit_entries(turn, *, offset=0):
+    return [_entry(turn, step, call, index) for index, (step, call) in enumerate(recorded_file_edits(turn), offset + 1)]
+
+
+def select_edit_page(rows, operation, page):
+    if operation is not None and not 1 <= operation <= len(rows):
+        raise ValueError("No edit at that operation number")
+    if not rows:
+        if page != 1:
+            raise ValueError("No saved diff pages")
+        return None
+    newest = next((entry["operation"] for entry, _ in reversed(rows) if entry["state"] in _PENDING), len(rows))
+    entry, diff = rows[(operation or newest) - 1]
+    count = max(1, (len(diff or "") + _PATCH_PAGE_CHARS - 1) // _PATCH_PAGE_CHARS)
+    if not 1 <= page <= count:
+        raise ValueError(f"Use a diff page from 1 through {count}")
+    offset = (page - 1) * _PATCH_PAGE_CHARS
+    return {**entry, "page": page, "page_count": count,
+            "reviewed_diff": diff[offset:offset + _PATCH_PAGE_CHARS] if diff is not None else None}
+
+
 def read_turn_diff(journal, workspace: str, turn_id: str | None = None, *, parent: str | None = None,
                    operation: int | None = None, page: int = 1) -> dict:
     """Select one bounded reviewed diff from the local journal, including interrupted turns."""
@@ -132,22 +153,8 @@ def read_turn_diff(journal, workspace: str, turn_id: str | None = None, *, paren
             raise ValueError("No recorded turn in this workspace") from None
         return {"turn_id": None, "operations": [], "selected": None}
 
-    edits = recorded_file_edits(turn)
-    rows = [_entry(turn, step, call, index) for index, (step, call) in enumerate(edits, 1)]
-    selected = None
-    if operation is not None and not 1 <= operation <= len(rows):
-        raise ValueError("No edit at that operation number")
-    if rows:
-        newest = next((entry["operation"] for entry, _ in reversed(rows) if entry["state"] in _PENDING), len(rows))
-        entry, diff = rows[(operation or newest) - 1]
-        count = max(1, (len(diff or "") + _PATCH_PAGE_CHARS - 1) // _PATCH_PAGE_CHARS)
-        if not 1 <= page <= count:
-            raise ValueError(f"Use a diff page from 1 through {count}")
-        offset = (page - 1) * _PATCH_PAGE_CHARS
-        selected = {**entry, "page": page, "page_count": count,
-                    "reviewed_diff": diff[offset:offset + _PATCH_PAGE_CHARS] if diff is not None else None}
-    elif page != 1:
-        raise ValueError("No saved diff pages in this turn")
+    rows = turn_edit_entries(turn)
+    selected = select_edit_page(rows, operation, page)
     turn_state = "archived" if turn.archived else "closed" if turn.closed else "open"
     return {"turn_id": turn.id, "through_seq": turn.tail, "state": turn_state,
             "operations": [entry for entry, _ in rows], "selected": selected}
@@ -166,12 +173,14 @@ def turn_diff_command(parent: str, arguments: str) -> dict:
     return read_turn_diff(default_journal(), str(Path.cwd().resolve()), turn_id, parent=parent, **params)
 
 
-def format_turn_diff(report: dict, workspace: Path, *, prefix: str = "/diff", inventory: bool = True) -> str:
-    if not (turn := report["turn_id"]):
+def format_turn_diff(report: dict, workspace: Path, *, prefix: str = "/diff", inventory: bool = True,
+                     heading: str | None = None, command: str | None = None) -> str:
+    turn = report.get("turn_id")
+    if not turn and heading is None:
         return "No recorded file edits in this conversation."
-    lines = [f"Recorded edits · turn {turn} · {report['state']} · through #{report['through_seq']}"]
+    lines = [heading or f"Recorded edits · turn {turn} · {report['state']} · through #{report['through_seq']}"]
     if (selected := report["selected"]) is None:
-        return lines[0] + "\nNo recorded file edits in this turn."
+        return lines[0] + "\nNo recorded file edits."
 
     def display(path):
         source = Path(path)
@@ -184,7 +193,8 @@ def format_turn_diff(report: dict, workspace: Path, *, prefix: str = "/diff", in
         ("review_sequence", "review"), ("approval_sequence", "decision"),
         ("effect_sequence", "effect"), ("result_sequence", "result"),
     ) if selected[key] is not None)
-    lines.extend(("", f"Operation {selected['operation']} · step {selected['step']} · {selected['state']}"))
+    iteration = f"worker turn {selected['iteration'] + 1} · " if "iteration" in selected else ""
+    lines.extend(("", f"Operation {selected['operation']} · {iteration}step {selected['step']} · {selected['state']}"))
     if sequence:
         lines.append(sequence)
     for file in selected["files"]:
@@ -197,5 +207,6 @@ def format_turn_diff(report: dict, workspace: Path, *, prefix: str = "/diff", in
     else:
         lines.extend(("", f"Reviewed diff · page {selected['page']}/{selected['page_count']}", diff.rstrip("\n")))
     if selected["page"] < selected["page_count"]:
-        lines.append(f"Next page · {prefix} {turn} --operation {selected['operation']} --page {selected['page'] + 1}")
+        lines.append(f"Next page · {command or f'{prefix} {turn}'} --operation {selected['operation']} "
+                     f"--page {selected['page'] + 1}")
     return _CONTROL.sub("", "\n".join(lines))
