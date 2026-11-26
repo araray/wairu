@@ -1,6 +1,7 @@
 """Browse bounded catalog and byte ranges from settled artifacts."""
 
 import asyncio
+import sqlite3
 
 from avui import Application
 from avui.backend import ColorLevel
@@ -19,6 +20,7 @@ from avui.widgets import (
 )
 
 from wairu.host.artifact_access import format_artifact_page, visible_artifact_text
+from wairu.repl.artifact_commands import catalog_label
 from wairu.tui.artifact_images import (
     IMAGE_FORMATS,
     IMAGE_PREVIEW_BYTES,
@@ -214,6 +216,71 @@ class ArtifactBrowser(Stack):
             )
         finally:
             self.status.set_text("↑↓ Select · Enter Open · Tab Scroll text · Esc Close")
+            self.lookup = None
+
+
+class ArtifactLibrary(Stack):
+    def __init__(self, first, before, read_page, open_catalog, close):
+        self.page = first
+        self.starts = [before]
+        self.read_page = read_page
+        self.open_catalog = open_catalog
+        self.close = close
+        self.lookup = None
+        self.selection = TraceEntryList(self.activate, identifier="artifact-catalogs")
+        self.hint = Label("")
+        super().__init__(Label("Retained workspace artifacts"), self.selection, self.hint, id="artifact-library")
+        self.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
+        self._show_page()
+
+    def on_mount(self):
+        super().on_mount()
+        self.router = self.tree.router
+        self.key_handler = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
+
+    def on_unmount(self):
+        if self.lookup is not None:
+            self.lookup.cancel()
+        self.router.remove_handler(self.key_handler)
+        super().on_unmount()
+
+    def _key(self, context):
+        payload = context.event.payload
+        if isinstance(payload, dict) and payload.get("key") == "Esc":
+            self.close(self)
+            context.mark_handled()
+
+    def _show_page(self):
+        rows = [{"id": row["catalog_id"], "label": catalog_label(row)} for row in self.page["catalogs"]]
+        if self.page["next_before"] is not None:
+            rows.append({"id": "older", "label": "Older catalogs"})
+        if len(self.starts) > 1:
+            rows.append({"id": "newer", "label": "Newer catalogs"})
+        rows.append({"id": "close", "label": "Return to chat"})
+        self.selection.model.replace_all(rows)
+        self.selection.move_cursor_edge(False)
+        self.hint.set_text("↑↓ Select · Enter Open · Esc Chat" if self.page["catalogs"] else
+                           "No saved catalogs on this page · Esc Chat")
+
+    def activate(self, key):
+        if key == "close":
+            self.close(self)
+        elif self.lookup is None:
+            self.lookup = asyncio.create_task(self._select(key))
+
+    async def _select(self, key):
+        try:
+            if key in ("older", "newer"):
+                starts = [*self.starts, self.page["next_before"]] if key == "older" else self.starts[:-1]
+                self.page = await self.read_page(starts[-1])
+                self.starts = starts
+                self._show_page()
+            else:
+                row = next(row for row in self.page["catalogs"] if row["catalog_id"] == key)
+                await self.open_catalog(self, row)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.hint.set_text(visible_artifact_text(str(exc)))
+        finally:
             self.lookup = None
 
 

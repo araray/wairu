@@ -35,6 +35,64 @@ async def wait_for(check):
             await asyncio.sleep(0.01)
 
 
+async def test_artifacts_command_reopens_verified_workspace_output(tmp_path, monkeypatch):
+    from avui.runtime import EventEmitter, VirtualClock
+
+    from wairu.repl.artifact_commands import artifact_command_report, parse_artifact_command
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.produced_artifacts import ProducedArtifact, publish_artifact_batch
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    journal = default_journal()
+    workspace = str(tmp_path.resolve())
+    monkeypatch.setattr("wairu.sessions.produced_artifacts.PRODUCED_CATALOG_PAGE_SIZE", 1)
+    report, (artifact,) = publish_artifact_batch(
+        journal, workspace, "research", kind="research",
+        outputs=(ProducedArtifact("Workspace report", "text/plain", b"Verified evidence in the saved report."),),
+    )
+    publish_artifact_batch(
+        journal, workspace, "generate", kind="media",
+        outputs=(ProducedArtifact("Generated speech", "audio/mpeg", b"ID3"),),
+    )
+    publish_artifact_batch(
+        journal, str(tmp_path / "elsewhere"), "foreign", kind="media",
+        outputs=(ProducedArtifact("Foreign catalog", "audio/mpeg", b"ID3"),),
+    )
+    direct = await artifact_command_report(*parse_artifact_command(f"research {report} {artifact['artifact_id']}"))
+    assert "Verified evidence in the saved report." in direct
+
+    backend = HeadlessBackend(HeadlessConfig(Size(90, 24)))
+    host = WairuAvui(ReviewSession(), backend)
+    run = asyncio.create_task(host.run())
+    emitter = EventEmitter(lambda: 1, VirtualClock(), "artifact-library-test")
+
+    def press(key):
+        backend.push_event(emitter.emit("input.key.pressed", {"key": key, "repeat": False}))
+
+    try:
+        await wait_for(lambda: host.composer.tree is not None)
+        host.composer.set_text("/artifacts")
+        assert host.composer.submit()
+        await wait_for(lambda: "Generated speech" in backend.plain_text())
+        assert "Foreign catalog" not in backend.plain_text()
+        assert "Workspace report" not in backend.plain_text()
+        library = host.artifact_library
+        library.activate("older")
+        await wait_for(lambda: "Workspace report" in backend.plain_text())
+        press("Enter")
+        await wait_for(lambda: host.artifact_browser is not None)
+        press("Enter")
+        await wait_for(lambda: "Verified evidence in the saved report." in backend.plain_text())
+        press("Esc")
+        await wait_for(lambda: host.artifact_browser is None and host.surface.tree.focused_widget is library.selection)
+        press("Esc")
+        await wait_for(lambda: host.artifact_library is None and host.surface.tree.focused_widget is host.composer)
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_copy_reads_completed_history_during_an_active_stream(monkeypatch):
     from unittest.mock import AsyncMock
 

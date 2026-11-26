@@ -212,6 +212,7 @@ class WairuAvui:
         self.council_retry_view = None
         self.council_history = None
         self.artifact_browser = None
+        self.artifact_library = None
         self.side_chat = None
         self.foreground_job_id = None
         self.turn: asyncio.Task | None = None
@@ -612,6 +613,12 @@ class WairuAvui:
                 return
             parts = command.split(maxsplit=1)
             self.inspection = asyncio.create_task(self._inspect_tools(parts[1] if len(parts) == 2 else ""))
+        elif token == "artifacts":
+            if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
+                done(False, "Close the current inspection view first")
+                return
+            parts = command.split(maxsplit=1)
+            self.inspection = asyncio.create_task(self._inspect_artifacts(parts[1] if len(parts) == 2 else ""))
         elif token == "notices":
             if len(command.split()) != 1:
                 done(False, "Use /notices")
@@ -1427,7 +1434,8 @@ class WairuAvui:
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
                                                 self.settings_view, self.recovery_view, self.council_retry_view, self.rewind_view,
                                                 self.swarm_launch_view, self.swarm_comparison, self.swarm_history,
-                                                self.swarm_roster, self.council_history, self.artifact_browser))
+                                                self.swarm_roster, self.council_history, self.artifact_browser,
+                                                self.artifact_library))
 
     def _draft_files(self):
         from wairu.workspace_instructions import instruction_scope
@@ -2992,24 +3000,77 @@ class WairuAvui:
 
     async def _open_tool_output(self, turn_id):
         from wairu.sessions.turn_checks import tool_output_access
-        from wairu.tui.artifact_browser import ArtifactBrowser
 
         if self._inspection_open():
             raise ValueError("Close the current inspection before opening tool output.")
         access = await asyncio.to_thread(tool_output_access, self.session.session_id, turn_id)
+        await self._open_artifact_browser(access)
+
+    async def _inspect_artifacts(self, args):
+        from wairu.host.artifact_access import ArtifactAccess
+        from wairu.repl.artifact_commands import artifact_command_report, parse_artifact_command
+        from wairu.repl.commands import _escape_terminal_controls
+        from wairu.sessions.produced_artifacts import produced_catalog_page
+        from wairu.tui.artifact_browser import ArtifactLibrary
+
+        try:
+            kind, before, catalog, artifact, offset = parse_artifact_command(args)
+            workspace = str(Path.cwd().resolve())
+            if artifact is not None:
+                report = await artifact_command_report(kind, before, catalog, artifact, offset)
+                self._show_report(_escape_terminal_controls(report))
+            elif catalog is not None:
+                await self._open_artifact_browser(ArtifactAccess(workspace, kind, catalog))
+            else:
+                journal = default_journal()
+
+                async def read_page(cursor):
+                    return await asyncio.to_thread(produced_catalog_page, journal, workspace, kind=kind, before=cursor)
+
+                async def open_catalog(library, row):
+                    access = ArtifactAccess(workspace, row["kind"], row["catalog_id"])
+                    await self._open_artifact_browser(access, library=library)
+
+                page = await read_page(before)
+                if not self._closing:
+                    view = ArtifactLibrary(page, before, read_page, open_catalog, self._close_artifact_library)
+                    self._mount_view(view, view.selection)
+                    self.artifact_library = view
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._show_report(_escape_terminal_controls(str(exc)), TranscriptStatus.FAILED)
+
+    def _close_artifact_library(self, view):
+        asyncio.get_running_loop().call_soon(self._finish_artifact_library, view)
+
+    def _finish_artifact_library(self, view):
+        if self.artifact_library is view and self.artifact_browser is None and self.surface.tree is not None:
+            self.artifact_library = None
+            self._unmount_view(view)
+
+    async def _open_artifact_browser(self, access, *, library=None):
+        from wairu.tui.artifact_browser import ArtifactBrowser
+
         catalog = await access.catalog()
-        if not self._closing:
+        if not self._closing and (library is None or self.artifact_library is library):
             def close():
-                asyncio.get_running_loop().call_soon(self._close_tool_output, view)
+                asyncio.get_running_loop().call_soon(self._close_artifact_browser, view)
 
             view = ArtifactBrowser(access, catalog, close)
-            self._mount_view(view, view.selection)
+            self._mount_view(view, view.selection, covered=library)
             self.artifact_browser = view
 
-    def _close_tool_output(self, view):
+    def _close_artifact_browser(self, view):
         if self.artifact_browser is view and self.surface.tree is not None:
             self.artifact_browser = None
-            self._unmount_view(view)
+            library = self.artifact_library
+            if library is None:
+                self._unmount_view(view)
+            else:
+                tree = self.surface.tree
+                library.set_visibility(Visibility.VISIBLE)
+                tree.focus_manager.request_focus(library.selection, "return-to-artifacts")
+                tree.unmount(view.identifier)
+                self.surface.set_tracks([Length.cells(0)] * 3 + [Length.fill()])
 
     def _tower_report(self, text: str, status=TranscriptStatus.COMPLETE) -> None:
         from wairu.repl.commands import _escape_terminal_controls
@@ -3437,6 +3498,7 @@ class WairuAvui:
             and self.council_retry_view is None
             and self.council_history is None
             and self.artifact_browser is None
+            and self.artifact_library is None
             and self.file_picker is None
             and self.route_picker is None
             and self.question_inbox is None

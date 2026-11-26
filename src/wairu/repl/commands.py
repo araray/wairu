@@ -2407,6 +2407,26 @@ class REPLCommandHandler:
         return True
 
     @command(
+        "artifacts",
+        options=("--before", "media", "media --before", "research", "research --before"),
+        help=(
+            "Browse retained media and research in this workspace\n"
+            "/artifacts [media|research] [--before CURSOR]    List recent catalogs\n"
+            "/artifacts KIND CATALOG [ARTIFACT [OFFSET]]    Open a catalog or read verified bytes"
+        ),
+    )
+    async def _cmd_artifacts(self, args: str) -> bool:
+        from wairu.repl.artifact_commands import artifact_command_report, parse_artifact_command
+
+        try:
+            report = await artifact_command_report(*parse_artifact_command(args))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(_escape_terminal_controls(str(exc)), style="red"), soft_wrap=True)
+        else:
+            console.print(Text(_escape_terminal_controls(report)), soft_wrap=True)
+        return True
+
+    @command(
         "tools",
         options=("all", "checks", "explain", "limit", "limit default", "output", "saved", "search", "sources"),
         help=(

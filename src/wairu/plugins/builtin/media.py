@@ -466,10 +466,12 @@ class MediaPlugin(WairuPlugin):
         from wairu.sessions.produced_artifacts import ProducedArtifact, publish_artifact_batch
 
         workspace, session_id = self._artifact_scope
+        filename = "".join(char for char in Path(written_path).name if char.isprintable())[:90]
+        artifact_label = f"{label} · {filename}" if filename else label
         try:
             catalog_id, (record,) = await asyncio.to_thread(
                 publish_artifact_batch, default_journal(), workspace, session_id, kind="media",
-                outputs=(ProducedArtifact(label, media_type, payload),),
+                outputs=(ProducedArtifact(artifact_label, media_type, payload),),
             )
         except (OSError, ValueError, sqlite3.Error):
             return {**result, "artifact_state": "unavailable", "artifact_note": "Could not retain generated media"}

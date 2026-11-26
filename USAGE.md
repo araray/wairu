@@ -8523,6 +8523,12 @@ copy for 24 hours under the shared workspace quota, even if the generated
 file is later moved or deleted. Results that contain only a URL do not have
 retained bytes.
 
+In chat, use `/artifacts` for all retained media and research in the current
+workspace, or `/artifacts media` and `/artifacts research` to filter by producer.
+In AVUI, select a catalog and then an artifact. Images open as verified
+previews. Reports and other files open as verified text or byte ranges.
+The classic REPL prints commands to open each catalog and artifact directly.
+
 ```bash
 wairu artifact recent media
 wairu artifact list media CATALOG_ID --tui
