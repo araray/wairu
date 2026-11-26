@@ -155,6 +155,7 @@ app()
             assert len(script.requests) == count
             peer.send(branch.encode() + b"\r")
             assert peer.terminal(branch_reply.encode(), b"Agent error:") == branch_reply.encode(), script.failures
+            peer.terminal(b"COMPLETE]")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
 
