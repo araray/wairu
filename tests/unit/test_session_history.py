@@ -1,3 +1,4 @@
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -14,16 +15,29 @@ from wairu.sessions.turn_steering import bind_steering, queue_steering
 
 
 def add_turn(journal, parent, prompt, response=None, *, workspace="/repo", archived=False, native_id=None,
-             tool_texts=()):
+             tool_texts=(), steering=None):
     ident = uuid4().hex
     args = {"stream": ident, "workspace": workspace, "parent": parent, "category": "coding"}
     journal.append(**args, expected_tail=0, command="open", kind="turn.opened", body={
         "parent_session": parent, "display_prompt": prompt, "prompt": "private assembly marker",
         **({"llmcore_session_id": native_id} if native_id else {}),
+        **({"attached_steering": True} if steering is not None else {}),
     })
     tail = 1
+    if steering is not None:
+        message = {"command_id": uuid4().hex, "text": steering}
+        queue_steering(journal, workspace, ident, message["command_id"], tail, steering)
+        receipts = SimpleNamespace(workspace=workspace, id=ident, tail=tail)
+        journal.append(**args, expected_tail=tail, command="steer-start", kind="attempt.started",
+                       body={"step": 0, "steering": [message]},
+                       before_insert=lambda db: bind_steering(db, receipts, 0, [message]))
+        journal.append(**args, expected_tail=tail + 1, command="steer-done", kind="attempt.settled", body={"step": 0})
+        tail += 2
     for step, text in enumerate(tool_texts):
-        journal.append(**args, expected_tail=tail, command=f"start-{step}", kind="attempt.started", body={"step": step})
+        step += int(steering is not None)
+        journal.append(**args, expected_tail=tail, command=f"start-{step}", kind="attempt.started", body={
+            "step": step, **({"steering": []} if steering is not None else {}),
+        })
         journal.append(**args, expected_tail=tail + 1, command=f"settle-{step}", kind="attempt.reconciled", body={
             "step": step, "attempt_sequence": tail + 1, "stream_finish_reason": "tool_calls",
             "text": text, "calls": [{"arguments": "private tool arguments"}],
@@ -187,15 +201,13 @@ def test_transcript_pages_preserve_the_original_parent_head_and_order(tmp_path):
 
 
 def test_transcript_includes_only_steering_bound_to_a_settled_attempt(tmp_path):
-    from types import SimpleNamespace
-
     journal = SessionJournal(tmp_path)
     turn_id = uuid4().hex
     scope = {"stream": turn_id, "workspace": "/repo", "parent": "parent", "category": "coding"}
     journal.append(**scope, expected_tail=0, command="open", kind="turn.opened", body={
         "parent_session": "parent", "display_prompt": "Operator prompt", "attached_steering": True,
     })
-    steer = {"command_id": uuid4().hex, "text": "Keep the successful result"}
+    steer = {"command_id": uuid4().hex, "text": "Keep the Straße result"}
     queue_steering(journal, "/repo", turn_id, steer["command_id"], 1, steer["text"])
     tail = SimpleNamespace(workspace="/repo", id=turn_id, tail=1)
     journal.append(**scope, expected_tail=1, command="started", kind="attempt.started", body={"step": 0, "steering": [steer]},
@@ -207,7 +219,17 @@ def test_transcript_includes_only_steering_bound_to_a_settled_attempt(tmp_path):
                    before_insert=lambda db: bind_steering(db, tail, 1, [unconfirmed]))
     journal.append(**scope, expected_tail=3, command="retried", kind="attempt.started", body={"step": 0, "steering": [steer]})
     journal.append(**scope, expected_tail=4, command="settled", kind="attempt.settled", body={"step": 0})
+    assert not browse_sessions(journal, "/repo", query="strasse")["sessions"]
     journal.append(**scope, expected_tail=5, command="closed", kind="turn.closed", body={"response": "Finished"})
-    [record] = show_session(journal, "/repo", "parent")["turns"]
+    pending = add_turn(journal, "parent", "Later pending prompt")
+    for role in ("any", "user"):
+        [hit] = browse_sessions(journal, "/repo", query="STRASSE", role=role)["sessions"]
+        assert hit["role"] == "user" and hit["excerpt"] == steer["text"]
+        assert hit["match_steering_position"] == 1
+        assert hit["match_turn_id"] == turn_id and hit["resume_turn_id"] == pending
+    assert not browse_sessions(journal, "/repo", query="strasse", role="assistant")["sessions"]
+    assert not browse_sessions(journal, "/repo", query="provider never settled")["sessions"]
+    assert not browse_sessions(journal, "/elsewhere", query="strasse")["sessions"]
+    [record] = show_session(journal, "/repo", "parent", at_turn=hit["match_turn_id"])["turns"]
     [delivery] = record["steering"]
     assert delivery == steer | {"timestamp": journal.events("/repo", "coding", turn_id, after=4, limit=1)[0]["at"]}

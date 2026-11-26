@@ -284,7 +284,12 @@ class SessionBrowser(Stack):
                 f"{row['role'].capitalize()}\n{row['content']}" for row in history
             ))
         if index == 0 and (match := self.transcript_match):
-            source = "Wairu during tools" if "match_tool_seq" in match else ("You" if match["role"] == "user" else "Wairu")
+            if "match_steering_position" in match:
+                source = "Your steering"
+            elif "match_tool_seq" in match:
+                source = "Wairu during tools"
+            else:
+                source = "You" if match["role"] == "user" else "Wairu"
             blocks.insert(0, f"Match · {source}\n{match['excerpt']}")
         self.detail.set_text("\n\n".join(blocks) or "No settled turns.")
         self.detail.scroll_to_line(0)

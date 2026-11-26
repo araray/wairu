@@ -183,10 +183,11 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         oldest_page, newest_page = "MAPLE_SAVED_FIRST_PAGE", "ORCHID_RECORDED_PAGE_TAIL"
         tool_finding = "MAPLE_TOOL_ROUND_FINDING"
+        correction = "ROWAN_STEERING_CORRECTION"
         for i in range(6):
             answer = oldest_page if i == 1 else newest_page if i == 5 else f"Transcript answer {i}"
             add_turn(journal, "paged", f"Transcript question {i}", answer, workspace=str(workspace),
-                     tool_texts=(tool_finding + ".",) if i == 1 else ())
+                     tool_texts=(tool_finding + ".",) if i == 1 else (), steering=correction if i == 1 else None)
         pinned_page = cli("show", "paged", "--limit", "4")
         older = cli("show", "paged", "--cursor", pinned_page["next_cursor"])
         assert pinned_page["turns"][-1]["response"] == newest_page and older["turns"][-1]["response"] == oldest_page
@@ -194,6 +195,9 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
         anchored = cli("show", "paged", "--at-turn", tool_hit["match_turn_id"])
         assert anchored["turns"][-1]["tool_texts"][0]["text"] == tool_finding + "."
         assert anchored["resume_turn_id"] == pinned_page["resume_turn_id"]
+        [steering_hit] = cli("search", correction, "--role", "user")["sessions"]
+        assert steering_hit["match_turn_id"] == tool_hit["match_turn_id"]
+        assert steering_hit["match_steering_position"] == 1
         original_requests = len(script.requests)
 
         with Peer([*launch, "starter"], env, workspace, 100, tmp_path / "browser.log") as peer:
@@ -216,6 +220,14 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
             peer.terminal(tool_finding.encode() + b" \xc2\xb7 page 1")
             peer.send(b"\x1b[C")
             peer.terminal(b"Wairu during tools")
+            peer.terminal(oldest_page.encode())
+            peer.send(b"\x1b")
+            peer.terminal(b"Tab to search")
+            peer.send(b"\t\t")
+            peer.send(correction.encode() + b"\r")
+            peer.terminal(correction.encode() + b" \xc2\xb7 page 1")
+            peer.send(b"\x1b[C")
+            peer.terminal(b"Your steering")
             peer.terminal(oldest_page.encode())
             peer.send(b"\x1b")
             peer.terminal(b"Tab to search")

@@ -21,7 +21,7 @@ from wairu.sessions.transcript_tool_text import (
     settled_tool_texts,
     visible_tool_text,
 )
-from wairu.sessions.turn_steering import delivered_steering
+from wairu.sessions.turn_steering import DELIVERED_STEERING_JOINS, delivered_steering, has_steering_inbox
 
 _VISIBLE = "'turn.opened','turn.closed','turn.archived'"
 _TITLE_CATEGORY = "session-title"
@@ -111,6 +111,14 @@ _TURNS = f"""
         WHERE NOT EXISTS (SELECT 1 FROM parents WHERE parents.parent=legacy.parent)
     )
 """
+_STEERING_MATCHES = f"""
+    UNION ALL
+    SELECT turn.id,turn.parent,turn.position,turn.at,history_match(m.text,:query),NULL,NULL,NULL,m.position
+    FROM coding_turn_steering m {DELIVERED_STEERING_JOINS}
+    JOIN ordinary turn ON turn.id=m.turn_id AND turn.position=closed.rowid
+    WHERE m.workspace=:workspace AND :role<>'assistant'
+      AND turn.user_match IS NULL AND turn.assistant_match IS NULL
+"""
 _SEARCH = f"""
     , ordinary AS MATERIALIZED (
         SELECT turns.id,parent,position,turns.at,
@@ -128,19 +136,20 @@ _SEARCH = f"""
         SELECT NULL,parent,position,at,NULL,NULL,history_match(title,:query)
         FROM titles WHERE :role='any' AND at>=:since AND at<:before
     ), excerpts AS MATERIALIZED (
-        SELECT *,NULL AS tool_seq FROM ordinary
+        SELECT *,NULL AS tool_seq,NULL AS steering_position FROM ordinary
         UNION ALL
-        SELECT m.id,m.parent,m.position,m.at,NULL,history_tool_match(json_extract(e.body,'$.text'),:query),NULL,e.seq
+        SELECT m.id,m.parent,m.position,m.at,NULL,history_tool_match(json_extract(e.body,'$.text'),:query),NULL,e.seq,NULL
         FROM ordinary m JOIN events e ON e.stream=m.id AND e.rowid<m.position
         WHERE :role<>'user' AND m.user_match IS NULL AND m.assistant_match IS NULL
           AND ({TOOL_TEXT_EVENT}) AND EXISTS ({TOOL_TEXT_ATTEMPT})
+        {{steering_matches}}
         UNION ALL
         SELECT NULL,l.parent,l.position,l.at,
                CASE WHEN json_extract(match.value,'$.role')='user'
                     THEN history_match(json_extract(match.value,'$.content'),:query) END,
                CASE WHEN json_extract(match.value,'$.role')='assistant'
                     THEN history_match(json_extract(match.value,'$.content'),:query) END,
-               NULL,NULL
+               NULL,NULL,NULL
         FROM legacy l JOIN events import ON import.rowid=l.position
         JOIN json_each(import.body,'$.history') match
           ON match.key=(
@@ -150,11 +159,12 @@ _SEARCH = f"""
           )
         WHERE l.at>=:since AND l.at<:before
     ), matches AS (
-        SELECT *,row_number() OVER (PARTITION BY parent ORDER BY position DESC, tool_seq DESC) AS rank
+        SELECT *,row_number() OVER (PARTITION BY parent ORDER BY position DESC,steering_position DESC,tool_seq DESC) AS rank
         FROM excerpts WHERE coalesce(user_match,assistant_match,title_match) IS NOT NULL
     )
     SELECT summaries.*,matches.position AS sort_position,
            matches.id AS match_turn_id,matches.at AS matched_at,matches.tool_seq AS match_tool_seq,
+           matches.steering_position AS match_steering_position,
            coalesce(matches.user_match,matches.assistant_match,matches.title_match) AS excerpt,
            CASE WHEN matches.user_match IS NOT NULL THEN 'user'
                 WHEN matches.assistant_match IS NOT NULL THEN 'assistant' ELSE 'title' END AS role
@@ -299,8 +309,9 @@ def _summary(row) -> dict:
     value.pop("sort_position", None)
     if value.pop("legacy_position", None) is not None:
         value["migrated"] = True
-    if value.get("match_tool_seq") is None:
-        value.pop("match_tool_seq", None)
+    for key in ("match_tool_seq", "match_steering_position"):
+        if value.get(key) is None:
+            value.pop(key, None)
     if value["source_turn_id"] is None:
         value.pop("source_turn_id")
         value.pop("source_parent")
@@ -341,7 +352,12 @@ def browse_sessions(journal, workspace: str, *, query: str | None = None, role: 
             db.create_function("history_match", 2, _match, deterministic=True)
             db.create_function("history_tool_match", 2, lambda text, term: _match(visible_tool_text(text), term),
                                deterministic=True)
-            rows = db.execute(_TURNS + (_SEARCH if query else _LIST), {
+            if query is not None:
+                steering_matches = _STEERING_MATCHES if role != "assistant" and has_steering_inbox(db) else ""
+                statement = _SEARCH.format(steering_matches=steering_matches)
+            else:
+                statement = _LIST
+            rows = db.execute(_TURNS + statement, {
                 **args, "parent": None, "through": snapshot["position"],
                 "after": pinned["after"] if pinned else snapshot["position"] + 1, "limit": limit + 1,
             }).fetchall()

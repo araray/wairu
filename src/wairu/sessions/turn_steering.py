@@ -14,18 +14,31 @@ _TERMINAL = """
     SELECT 1 FROM events WHERE stream=? AND kind IN
     ('turn.closed','turn.cancelled','archive.requested','turn.archived') LIMIT 1
 """
+DELIVERED_STEERING_JOINS = """
+    JOIN events entered ON entered.stream=m.turn_id AND entered.seq=m.attempt_seq
+         AND entered.kind='attempt.started' AND json_extract(entered.body,'$.step')=m.step
+         AND EXISTS (SELECT 1 FROM json_each(entered.body,'$.steering') item
+                     WHERE json_extract(item.value,'$.command_id')=m.command_id
+                       AND json_extract(item.value,'$.text')=m.text)
+    JOIN events settled ON settled.stream=m.turn_id AND settled.seq=(
+        SELECT e.seq FROM events e WHERE e.stream=m.turn_id AND e.seq>m.attempt_seq
+        AND e.kind IN ('attempt.settled','attempt.reconciled') AND json_extract(e.body,'$.step')=m.step
+        ORDER BY e.seq LIMIT 1
+    )
+    JOIN events closed ON closed.stream=m.turn_id AND closed.kind='turn.closed' AND settled.seq<closed.seq
+"""
 
 
 class SteeringAdvanced(JournalConflict):
     """The owner must take another snapshot before dispatch or settlement."""
 
 
-def _installed(db):
+def has_steering_inbox(db):
     return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='coding_turn_steering'").fetchone()
 
 
 def _install_inbox(db):
-    if _installed(db):
+    if has_steering_inbox(db):
         return
     db.execute("""
         CREATE TABLE coding_turn_steering (
@@ -70,7 +83,7 @@ def validate_steer_text(text):
 
 
 def _row(db, workspace, turn, command):
-    if _installed(db):
+    if has_steering_inbox(db):
         return db.execute(
             "SELECT * FROM coding_turn_steering WHERE workspace=? AND turn_id=? AND command_id=?",
             (workspace, turn, command),
@@ -150,22 +163,12 @@ def describe_steering(receipt):
 
 def delivered_steering(db, workspace, turns):
     """Return operator text whose original selection reached a settled model step."""
-    if not turns or not _installed(db):
+    if not turns or not has_steering_inbox(db):
         return {}
-    rows = db.execute("""
+    rows = db.execute(f"""
         SELECT m.turn_id,m.command_id,m.text,settled.at AS timestamp
-        FROM coding_turn_steering m JOIN events entered ON entered.stream=m.turn_id AND entered.seq=m.attempt_seq
-        JOIN events settled ON settled.stream=m.turn_id AND settled.seq=(
-            SELECT e.seq FROM events e WHERE e.stream=m.turn_id AND e.seq>m.attempt_seq
-            AND e.kind IN ('attempt.settled','attempt.reconciled') AND json_extract(e.body,'$.step')=m.step
-            ORDER BY e.seq LIMIT 1
-        )
-        JOIN events closed ON closed.stream=m.turn_id AND closed.kind='turn.closed' AND settled.seq<closed.seq
+        FROM coding_turn_steering m {DELIVERED_STEERING_JOINS}
         WHERE m.workspace=? AND m.turn_id IN (SELECT value FROM json_each(?))
-          AND entered.kind='attempt.started' AND json_extract(entered.body,'$.step')=m.step
-          AND EXISTS (SELECT 1 FROM json_each(entered.body,'$.steering') item
-                      WHERE json_extract(item.value,'$.command_id')=m.command_id
-                        AND json_extract(item.value,'$.text')=m.text)
         ORDER BY m.turn_id,m.position
     """, (workspace, json.dumps(turns)))
     delivered = {}
@@ -176,7 +179,7 @@ def delivered_steering(db, workspace, turns):
 
 
 def _queued(db, workspace, turn):
-    if _installed(db):
+    if has_steering_inbox(db):
         return [dict(row) for row in db.execute(
             "SELECT command_id,text FROM coding_turn_steering "
             "WHERE workspace=? AND turn_id=? AND attempt_seq IS NULL ORDER BY position",

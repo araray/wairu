@@ -225,10 +225,12 @@ settled prompts, replies, and delivered steering recorded for the selected
 workspace conversation and history. Restoring a provider with `/auth` or
 `/model` lets later prompts use the saved model history.
 
-Search matches settled user and assistant text, including visible assistant
-messages from settled tool rounds. Each result includes the latest match and
-the current `resume_turn_id`. Use `wairu session show SESSION --at-turn TURN`
-with the result's `match_turn_id` to read the page ending at that exact turn.
+Search matches settled user and assistant text, including delivered steering
+and visible assistant messages from settled tool rounds. Steering becomes
+searchable once the model step that used it and the turn have both settled.
+Each result includes the latest match and the current `resume_turn_id`.
+Use `wairu session show SESSION --at-turn TURN` with the result's
+`match_turn_id` to read the page ending at that exact turn.
 `--since` includes that UTC date and `--before` excludes it. Pass
 `next_cursor` back to `list` or `search`
 with the same filters to see older results from the same snapshot.
