@@ -128,7 +128,7 @@ class RoutePicker:
         self.pending = None
         self.draft_client = None
         self.title = Label("")
-        self.details = (Label(""), Label(""), Label(""))
+        self.details = (Label(""), Label(""), Label(""), Label(""))
         self.hint = Label("")
         self.list = _RouteMenu()
         self.route_search = _RouteSearch(self.list, self._submit_search)
@@ -390,7 +390,7 @@ class RoutePicker:
     async def _show_local_models(self, query):
         try:
             await self.close_draft()
-            rows = await local_model_routes(self.session)
+            rows = await local_model_routes(self.session, card_only=self.vision_required)
             self._show_filter("Filter provider or model", query)
             self.local_models_page = rows
             self._render_local_matches(query)
@@ -421,7 +421,9 @@ class RoutePicker:
         self.pending = asyncio.create_task(self._prepare_provider(provider, model))
 
     def _show_models(self, provider, query, notice=""):
-        models, labels = model_picker_options(self.session, provider, draft_client=self.draft_client)
+        models, labels = model_picker_options(
+            self.session, provider, draft_client=self.draft_client, card_only=self.vision_required,
+        )
         status = catalog_status(self.session, provider, self.draft_client)
         self._show_filter("Filter models", query)
         self.model_page = (provider, models, labels, status)

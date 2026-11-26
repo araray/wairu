@@ -16,6 +16,7 @@ from wairu.repl.model_catalog import (
     MODEL_ID,
     catalog_status,
     discovered_efforts,
+    discovered_model_details,
     discovered_models,
     format_catalog_status,
     has_current_catalog,
@@ -92,6 +93,27 @@ def _model_capabilities(card) -> tuple[str, ...]:
     ) if supported)
 
 
+def _catalog_capabilities(card, details) -> tuple[str, ...]:
+    if card is not None:
+        return _model_capabilities(card)
+    return details.capabilities if details is not None else ()
+
+
+def _listing_preview(session, provider, model, llm) -> tuple[str, ...]:
+    details = discovered_model_details(session, provider, llm).get(model)
+    if details is None:
+        return ()
+    source = catalog_status(session, provider, llm)["source"]
+    entries = []
+    if details.context_tokens is not None:
+        entries.append(f"{details.context_tokens:,} context tokens")
+    if details.output_tokens is not None:
+        entries.append(f"{details.output_tokens:,} output tokens")
+    if details.capabilities:
+        entries.append(", ".join(details.capabilities))
+    return (f"{source.capitalize()} · {' · '.join(entries)}",)
+
+
 def model_preview(session, provider: str, model: str, *, draft_client=None) -> tuple[str, ...]:
     """Describe the model card for this route using local metadata only."""
     if not MODEL_ID.fullmatch(model) or not model.isprintable():
@@ -99,8 +121,11 @@ def model_preview(session, provider: str, model: str, *, draft_client=None) -> t
     llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
     _, instance = _provider(llm, provider)
     card = _card(llm, instance, model)
+    listing = _listing_preview(session, provider, model, llm)
     if card is None:
-        return ("No model card · token limits, capabilities and rates unknown",)
+        return (*listing, "No model card · base rates unknown") if listing else (
+            "No model card · token limits, capabilities and rates unknown",
+        )
 
     source = _CARD_LABELS.get(card.source, "model card")
     if card.context and card.context.max_input_tokens > 0:
@@ -120,7 +145,7 @@ def model_preview(session, provider: str, model: str, *, draft_client=None) -> t
         price = f"Card base {currency}/1M tokens · {rates.input:g} in · {rates.output:g} out"
         if pricing.context_tiers:
             price += " · context tiers apply"
-    return (f"{limits} · {source}", capabilities, price)
+    return (f"{limits} · {source}", capabilities, price, *listing)
 
 
 def route_candidates(
@@ -219,8 +244,9 @@ def model_catalog_rows(session, tokens: list[str]) -> list[str]:
     if instance is None:
         raise ValueError("Use /provider list INSTANCE [QUERY].")
     models, find_card = _model_inventory(session, instance, prefer_saved=True)
+    details = discovered_model_details(session, instance)
     matches = matching_model_capabilities(
-        models, " ".join(tokens[1:]), lambda model: _model_capabilities(find_card(model)),
+        models, " ".join(tokens[1:]), lambda model: _catalog_capabilities(find_card(model), details.get(model)),
     )
     rows = [f"Models on {instance} · {len(matches)} of {len(models)}"]
     if status := catalog_status(session, instance):
@@ -234,19 +260,21 @@ def model_catalog_rows(session, tokens: list[str]) -> list[str]:
 
 
 def model_capability_inventory(
-    session, provider: str, *, draft_client=None, configured=None,
+    session, provider: str, *, draft_client=None, configured=None, card_only=False,
 ) -> dict[str, tuple[str, ...]]:
     models, find_card = _model_inventory(session, provider, draft_client=draft_client, configured=configured)
-    return {model: _model_capabilities(find_card(model)) for model in models}
+    details = {} if card_only else discovered_model_details(session, provider, draft_client)
+    return {model: _catalog_capabilities(find_card(model), details.get(model)) for model in models}
 
 
 def model_picker_options(
-    session, provider: str, *, draft_client=None,
+    session, provider: str, *, draft_client=None, card_only=False,
 ) -> tuple[dict[str, tuple[str, ...]], dict[str, str]]:
     """Return selectable IDs, local capabilities and labels in picker order."""
     models, find_card = _model_inventory(session, provider, draft_client=draft_client, prefer_saved=True)
+    details = {} if card_only else discovered_model_details(session, provider, draft_client)
     return (
-        {model: _model_capabilities(find_card(model)) for model in models},
+        {model: _catalog_capabilities(find_card(model), details.get(model)) for model in models},
         {model: f"{model} · {', '.join(sources)}" if sources else model for model, sources in models.items()},
     )
 
@@ -262,7 +290,7 @@ async def provider_choices(session, *, configured=None) -> list[ProviderChoice]:
     return sorted(choices, key=lambda row: row.needs_key or row.credential == "external setup")
 
 
-async def local_model_routes(session) -> dict[str, LocalModelRoute]:
+async def local_model_routes(session, *, card_only=False) -> dict[str, LocalModelRoute]:
     """List exact chat routes and credential states without preparing a provider."""
     from wairu.credentials import configured_providers
 
@@ -272,7 +300,7 @@ async def local_model_routes(session) -> dict[str, LocalModelRoute]:
     def collect():
         rows = {}
         for provider in providers:
-            models = model_capability_inventory(session, provider.name, configured=configured)
+            models = model_capability_inventory(session, provider.name, configured=configured, card_only=card_only)
             rows.update({
                 f"{provider.name}:{model}": LocalModelRoute(provider, capabilities)
                 for model, capabilities in models.items() if MODEL_ID.fullmatch(model) and model.isprintable()

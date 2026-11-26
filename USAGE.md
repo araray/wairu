@@ -4687,9 +4687,11 @@ models. The model list puts your saved `/provider default INSTANCE MODEL`
 preference first, even for a custom ID, and marks the current and configured
 default models. In AVUI, type to filter the list, use the arrow keys to move, and press Enter
 to choose. The effort screen shows token limits, capabilities and base rates from
-the model card when available. In the classic picker, type `?MODEL` to see the
-same details before choosing. These previews use local metadata. Search matches
-every typed word anywhere in the model ID. Use `/model find [QUERY]` or choose
+the model card when available. It also shows context, output and capability
+details from the last provider listing, where llmcore supplied them. In the
+classic picker, type `?MODEL` to see the same details before choosing. Previews
+use local metadata. Search matches every typed word anywhere in the model ID.
+Use `/model find [QUERY]` or choose
 **Find models across providers** in the AVUI picker to search all configured
 providers at once. For example, `/model find openrouter inkling` matches the
 provider and model together. The search uses local catalogs and cards, puts
@@ -4700,7 +4702,11 @@ Use `/model find has:vision has:tools` to require both capabilities. The
 same filters work after choosing a provider in the picker and in
 `/provider list INSTANCE [QUERY]`. Use `has:schemas` for structured output
 and `has:reasoning` for reasoning. Combine these terms with model names.
-Capability matches require a local model card that declares every requested feature.
+A model card supplies the capability filters when available. For a model without
+a card, the filters use tools, vision and reasoning flags from its listing.
+The `has:schemas` filter and the dedicated picker for a staged image use model cards.
+Listing details are suggestions for choosing a model. Request validation and
+runtime context preparation still use the adapter and model configuration.
 
 A typed route uses `INSTANCE:MODEL`, so slashes in model IDs are
 preserved. The older `INSTANCE/MODEL` spelling also works for configured
@@ -4736,7 +4742,8 @@ Inside `/model`, submit `:refresh` in the model search or choose **Refresh from
 provider** in AVUI. Use `=MODEL` to enter an exact ID outside the listing. The
 picker keeps the current and configured defaults first,
 then shows provider-listed IDs and bundled models. Successful refreshes save
-model IDs for the current profile and gateway in the private local journal.
+model IDs and bounded capability and token-limit details for the current profile
+and gateway in the private local journal.
 The picker labels a restored list and shows when it was fetched. You can also
 see that date with `/status providers INSTANCE`. If a refresh fails, the last
 matching listing remains available. Listings fetched with a session-only key

@@ -9,6 +9,7 @@ from prompt_toolkit.document import Document
 from prompt_toolkit.history import FileHistory
 
 from wairu.repl.catalog_cache import (
+    CatalogModelDetails,
     SavedCatalog,
     cache_profile,
     read_saved_catalogs,
@@ -41,6 +42,28 @@ def test_saved_catalog_is_advisory_profile_data_and_credential_changes_fence_old
     assert read_saved_catalogs(other, scopes)
 
 
+def test_saved_model_details_follow_the_listing_across_cache_versions(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    profile = cache_profile(tmp_path / "fixture.toml")
+    journal = default_journal()
+    ids = ("team/chat-v1",)
+    scopes = {"example": "gateway"}
+    with journal.transaction(write=True) as db:
+        db.execute("""CREATE TABLE model_catalog_cache (
+                      profile TEXT, provider TEXT, started_ns INTEGER,
+                      scope TEXT, observed_at INTEGER, ids TEXT, PRIMARY KEY(profile, provider))""")
+        db.execute("INSERT INTO model_catalog_cache VALUES (?,?,?,?,?,?)",
+                   (profile, "example", 1, "gateway", 1795634568, '["team/chat-v1"]'))
+    assert read_saved_catalogs(profile, scopes)["example"] == SavedCatalog("gateway", 1795634568, ids)
+    details = {"team/chat-v1": CatalogModelDetails(("tools", "vision"), 65536, None)}
+    snapshot = SavedCatalog("gateway", 1795634569, ids, details)
+    assert write_saved_catalog(profile, "example", 2, snapshot)
+    assert read_saved_catalogs(profile, scopes)["example"] == snapshot
+    with journal.transaction(write=True) as db:
+        db.execute("UPDATE model_catalog_cache SET started_ns=3, observed_at=1795634570 WHERE profile=?", (profile,))
+    assert read_saved_catalogs(profile, scopes)["example"] == SavedCatalog("gateway", 1795634570, ids)
+
+
 @pytest.mark.parametrize("invalidate", [False, True])
 async def test_late_model_list_cannot_replace_newer_state(tmp_path, monkeypatch, invalidate):
     from wairu import credentials
@@ -56,10 +79,10 @@ async def test_late_model_list_cannot_replace_newer_state(tmp_path, monkeypatch,
 
     async def fetch(*args, **kwargs):
         if fetching.is_set():
-            return {"current-model": ("low",)}
+            return {"current-model": ("low",)}, {}
         fetching.set()
         await finish.wait()
-        return {"old-model": ("high",)}
+        return {"old-model": ("high",)}, {}
 
     monkeypatch.setattr(model_catalog, "_fetch", fetch)
     older = asyncio.create_task(model_catalog.refresh_catalogs(session, "gateway"))

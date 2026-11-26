@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from benchmarks import replacement
-from wairu.repl.catalog_cache import read_saved_catalogs
+from wairu.repl.catalog_cache import CatalogModelDetails, read_saved_catalogs
 from wairu.repl.model_catalog import discovered_efforts, discovered_models, has_current_catalog
 from wairu.repl.route_picker import (
     apply_route,
@@ -497,8 +497,11 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
             if status == 200:
                 body = {"data": [
                     {"id": item, "object": "model", "owned_by": "fixture",
+                     "context_length": 65536, "top_provider": {"max_completion_tokens": 4096},
+                     "supported_parameters": ["tools"],
                      "reasoning": {"supported_efforts": ["low"]},
-                     "architecture": {"output_modalities": ["image" if item.endswith("/renderer") else "text"]}}
+                     "architecture": {"input_modalities": ["text", "image"],
+                                      "output_modalities": ["image" if item.endswith("/renderer") else "text"]}}
                     for item in listed
                 ]}
             else:
@@ -596,6 +599,22 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
         assert "research-team/replacement · saved listing" in capsys.readouterr().out
         assert not has_current_catalog(reopened, "openrouter")
         assert discovered_efforts(reopened, "openrouter", "research-team/replacement") is None
+        if public:
+            from wairu.repl.route_picker import local_model_routes, model_preview
+
+            await reopened.process_input("/provider list openrouter has:vision has:tools")
+            assert "research-team/replacement · saved listing" in capsys.readouterr().out
+            route = "openrouter:research-team/replacement"
+            assert (await local_model_routes(reopened))[route].capabilities == ("tools", "vision", "reasoning")
+            assert not (await local_model_routes(reopened, card_only=True))[route].capabilities
+            client = await prepare_provider_selection(reopened, "openrouter")
+            try:
+                assert model_preview(reopened, "openrouter", "research-team/replacement", draft_client=client) == (
+                    "Saved listing · 65,536 context tokens · 4,096 output tokens · tools, vision, reasoning",
+                    "No model card · base rates unknown",
+                )
+            finally:
+                await client.close()
     if public:
         assert requests == [("/v1/models?output_modalities=all&limit=1000&offset=0", None)] * 3
     else:
@@ -1337,7 +1356,7 @@ async def test_bulk_refresh_and_classic_picker_limit_requests_to_eligible_provid
     monkeypatch.setattr(credentials, "credential_states", lambda session: {
         "openrouter": "environment", "missing": "missing", "incomplete": "local", "unsupported": "saved",
     })
-    fetch = AsyncMock(side_effect=[{"team/previous": None}, {"team/new": None}])
+    fetch = AsyncMock(side_effect=[({"team/previous": None}, {}), ({"team/new": None}, {})])
     monkeypatch.setattr(model_catalog, "_fetch", fetch)
     result, = await model_catalog.refresh_catalogs(session)
     assert result.provider == "openrouter" and result.count == 1
@@ -1591,7 +1610,8 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         "missing": {"type": "openai", "default_model": "thinkingmachines/inkling-2-mini"},
         "openrouter": {"type": "openrouter"},
     })
-    fetch = AsyncMock(return_value={"thinkingmachines/inkling-2-mini": ("none", "high")})
+    model = "thinkingmachines/inkling-2-mini"
+    fetch = AsyncMock(return_value=({model: ("none", "high")}, {model: CatalogModelDetails(("vision",), 100000, 4096)}))
     register = AsyncMock(return_value=(False, "Credential setup cancelled."))
     monkeypatch.setattr(credentials, "register_provider_credential", register)
     session._llmcore.get_provider("openrouter").get_supported_parameters = lambda model: {
@@ -1711,8 +1731,8 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         await until(lambda: "1 listed by provider" in backend.plain_text())
         fetch.assert_awaited_once()
         assert session.model == "fixture-default"
-        backend.push_event(emitter.emit("input.text", {"text": "mini INKLING"}))
-        await until(lambda: "1 match for mini INKLING" in backend.plain_text())
+        backend.push_event(emitter.emit("input.text", {"text": "mini INKLING has:vision"}))
+        await until(lambda: "1 match for mini INKLING has:vision" in backend.plain_text())
         assert "thinkingmachines/inkling-2-mini · listed by provider" in backend.plain_text()
         backend.push_event(emitter.emit("input.key.pressed", {"key": "Down", "repeat": False}))
         await until(lambda: host.route_picker.list.cursor_key == 1)
@@ -1720,7 +1740,8 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         await until(lambda: host.route_picker.list.cursor_key == 0)
         backend.push_event(emitter.emit("input.key.pressed", {"key": "Enter", "repeat": False}))
         await until(lambda: "Choose effort" in backend.plain_text())
-        assert "No model card · token limits, capabilities and rates unknown" in backend.plain_text()
+        assert "100,000 context tokens · 4,096 output tokens · vision" in backend.plain_text()
+        assert "No model card · base rates unknown" in backend.plain_text()
         assert [host.route_picker.list.model.at(i)["label"] for i in range(3)] == ["default", "none", "high"]
         host.route_picker.list.move_cursor(2)
         assert host.route_picker.list.activate_cursor()
@@ -1764,7 +1785,7 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         picker.route_search.set_value("MINI HAS:VISION has:schemas")
         await until(lambda: "1 of " in backend.plain_text())
         assert picker.route_search.submit()
-        await until(lambda: "Choose effort" in backend.plain_text())
+        await until(lambda: "Choose effort" in backend.plain_text() and "100,000 context tokens" in backend.plain_text())
         assert picker.list.model.at(picker.list.cursor_key)["label"] == "high"
         keypress("End")
         await until(lambda: picker.list.model.at(picker.list.cursor_key)["label"] == "Return to chat")
@@ -1797,7 +1818,7 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         assert session.worker_route == "openrouter/other-team/second-model"
         assert session.model == "thinkingmachines/inkling-2-mini" and session.reasoning_effort == "high"
 
-        fetch.return_value = {session.model: ("low",)}
+        fetch.return_value = {session.model: ("low",)}, {}
         await model_catalog.refresh_catalogs(session, "openrouter")
         session._chat = AsyncMock(return_value=True)
         draft = "Keep this draft after the catalog changes."

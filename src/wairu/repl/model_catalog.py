@@ -10,10 +10,12 @@ import re
 import time
 from collections.abc import Mapping
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from wairu.repl.catalog_cache import (
+    CATALOG_CAPABILITIES,
+    CatalogModelDetails,
     SavedCatalog,
     cache_profile,
     read_saved_catalogs,
@@ -48,6 +50,7 @@ class ModelCatalog:
     models: dict[str, tuple[str, ...] | None]
     observed_at: int | None = None
     saved: bool = False
+    details: dict[str, CatalogModelDetails] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -147,6 +150,11 @@ def discovered_efforts(session, name, model, client=None) -> tuple[str, ...] | N
     return snapshot.models.get(model) if snapshot is not None and not snapshot.saved else None
 
 
+def discovered_model_details(session, name, client=None) -> dict[str, CatalogModelDetails]:
+    snapshot = _current_catalog(session, name, client)
+    return snapshot.details if snapshot is not None else {}
+
+
 def _catalog_refresh_starts(session) -> dict[str, int]:
     starts = getattr(session, "_catalog_refresh_starts", None)
     if starts is None:
@@ -192,7 +200,7 @@ def restore_catalogs(session) -> None:
         session._completion_providers = configured_providers(session, config=config)
     for name, snapshot in read_saved_catalogs(profile, scopes).items():
         session._model_catalogs.setdefault(name, ModelCatalog(
-            snapshot.scope, dict.fromkeys(snapshot.ids), snapshot.observed_at, saved=True,
+            snapshot.scope, dict.fromkeys(snapshot.ids), snapshot.observed_at, saved=True, details=snapshot.details,
         ))
 
 
@@ -212,6 +220,7 @@ def _text_models(details, namespaces, *, native_openrouter):
     registry = get_model_card_registry()
     cards = {card.model_id: card for namespace in namespaces for card in registry.list_cards(provider=namespace)}
     models = {}
+    metadata = {}
     for row in details:
         if row.model_type not in CHAT_TYPES or not MODEL_ID.fullmatch(row.id) or not row.id.isprintable():
             continue
@@ -221,7 +230,12 @@ def _text_models(details, namespaces, *, native_openrouter):
         card = cards.get(row.id)
         if card is None or (card.model_type in CHAT_TYPES and getattr(card, "status", None) != "retired"):
             models[row.id] = _advertised_efforts(row.metadata) if native_openrouter else None
-    return models
+            capabilities = tuple(cap for cap in CATALOG_CAPABILITIES if getattr(row, f"supports_{cap}", None) is True)
+            context = CatalogModelDetails.bounded_limit(row.context_length)
+            output = CatalogModelDetails.bounded_limit(row.max_output_tokens)
+            if capabilities or context is not None or output is not None:
+                metadata[row.id] = CatalogModelDetails(capabilities, context, output)
+    return models, metadata
 
 
 def _runtime_vllm_provider(client, name, settings):
@@ -357,8 +371,8 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
                 return superseded
             scope = _catalog_scope(provider, settings)
             try:
-                models = await _fetch(provider, settings, client=client,
-                                      session_keys=getattr(session, "_session_provider_keys", None))
+                models, details = await _fetch(provider, settings, client=client,
+                                               session_keys=getattr(session, "_session_provider_keys", None))
             except TimeoutError:
                 return CatalogRefresh(provider, problem="Model listing timed out.")
             except Exception as exc:
@@ -368,10 +382,10 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
         previous = catalogs.get(provider)
         old_models = previous.models.keys() if previous is not None and previous.scope == scope else set()
         observed_at = int(time.time())
-        catalogs[provider] = ModelCatalog(scope, models, observed_at)
+        catalogs[provider] = ModelCatalog(scope, models, observed_at, details=details)
         note = ""
         if profile and states.get(provider) != "session key":
-            saved = SavedCatalog(scope, observed_at, tuple(models))
+            saved = SavedCatalog(scope, observed_at, tuple(models), details)
             if not await asyncio.to_thread(write_saved_catalog, profile, provider, started_ns, saved):
                 note = "Listing available for this run"
             if starts[provider] != started_ns:

@@ -1374,7 +1374,7 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
 
     async def list_models(name, settings, *, session_keys):
         assert name == "fixture"
-        return {"text": None}
+        return {"text": None}, {}
 
     monkeypatch.setattr("wairu.repl.provider_check._fetch", list_models)
     session._tool_dispatcher = SimpleNamespace(

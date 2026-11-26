@@ -75,7 +75,7 @@ async def check_provider(session, reference=None) -> dict:
     try:
         # A catalog refresh may reuse the active vLLM adapter to learn context
         # limits. An inspection leaves that adapter and the catalog untouched.
-        models = await _fetch(name, providers[name], session_keys=getattr(session, "_session_provider_keys", None))
+        models, _ = await _fetch(name, providers[name], session_keys=getattr(session, "_session_provider_keys", None))
     except Exception as exc:
         status, http_status = listing_failure(exc)
         outcome = {"status": status, **({"http_status": http_status} if http_status is not None else {})}
