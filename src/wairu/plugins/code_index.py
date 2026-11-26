@@ -434,12 +434,22 @@ class WorkspaceCodeIndex:
         except (FileNotFoundError, UninitializedJournal):
             return None, []
 
-    def _pending_swarm(
-        self, db, collection: str, generation: CodeGeneration, *, discard_closed_swarm_retries: bool,
+    def _swarm_retention(
+        self, journal, db, collection: str, generation: CodeGeneration, *,
+        discard_closed_swarm_retries: bool, discard_saved_swarm_followups: bool,
     ) -> dict[str, str] | None:
+        from wairu.sessions.swarm_follow_up import can_follow_review
+        from wairu.sessions.swarm_receipts import read_swarm
+
         prefix = str(self.root).rstrip("/") + "/"
-        batch = db.execute(
-            """SELECT s.id, a.kind FROM streams s
+        batches = db.execute(
+            """SELECT s.id, s.workspace, CASE
+                    WHEN a.kind<>'batch.closed' THEN 1
+                    WHEN ?=0 AND json_extract(a.body,'$.state') IN ('partial','failed','timed_out','cancelled')
+                        AND json_extract(a.body,'$.coding_result') IS NULL THEN 2
+                    WHEN ?=0 AND json_extract(o.body,'$.operator_submission.version') IN (1,3,4) THEN 3
+                 END AS priority
+               FROM streams s
                JOIN events o ON o.stream=s.id AND o.seq=1 AND o.kind='batch.opened'
                JOIN events a ON a.stream=s.id AND a.seq=(SELECT max(seq) FROM events
                     WHERE stream=s.id AND kind IN ('batch.opened','batch.resumed','batch.closed'))
@@ -447,21 +457,24 @@ class WorkspaceCodeIndex:
                  AND json_extract(o.body,'$.code_index_grant.collection')=?
                  AND json_extract(o.body,'$.code_index_grant.generation')=?
                  AND json_extract(o.body,'$.code_index_grant.source_root')=?
-                 AND (a.kind<>'batch.closed' OR (
-                     ?=0 AND json_extract(a.body,'$.state') IN ('partial','failed','timed_out','cancelled')
-                     AND json_extract(a.body,'$.coding_result') IS NULL))
-               ORDER BY s.id LIMIT 1""",
-            (str(self.root), prefix, prefix, collection, generation.generation, generation.source_root,
-             discard_closed_swarm_retries),
-        ).fetchone()
-        if batch is None:
-            return None
-        status = "retained_for_swarm_retry" if batch["kind"] == "batch.closed" else "retained_for_swarm"
-        return {"status": status, "batch": batch["id"]}
+                 AND priority IS NOT NULL
+               ORDER BY priority, s.id""",
+            (discard_closed_swarm_retries, discard_saved_swarm_followups,
+             str(self.root), prefix, prefix, collection, generation.generation, generation.source_root),
+        )
+        for batch in batches:
+            if batch["priority"] == 1:
+                return {"status": "retained_for_swarm", "batch": batch["id"]}
+            if batch["priority"] == 2:
+                return {"status": "retained_for_swarm_retry", "batch": batch["id"]}
+            swarm = read_swarm(journal, batch["workspace"], batch["id"])
+            if any(can_follow_review(member) for member in swarm["members"]):
+                return {"status": "retained_for_swarm_followup", "batch": batch["id"]}
+        return None
 
     async def prune(
         self, api: Any, collection: str, *, keep: int = 2, dry_run: bool = False,
-        discard_closed_swarm_retries: bool = False,
+        discard_closed_swarm_retries: bool = False, discard_saved_swarm_followups: bool = False,
     ) -> dict:
         """Remove superseded generations while respecting live and recorded swarm readers."""
         if type(keep) is not int or keep < 1:
@@ -494,8 +507,10 @@ class WorkspaceCodeIndex:
                 row["status"] = "outside_file_scope"
             elif dry_run:
                 with journal.transaction() as db:
-                    retention = self._pending_swarm(
-                        db, collection, generation, discard_closed_swarm_retries=discard_closed_swarm_retries,
+                    retention = self._swarm_retention(
+                        journal, db, collection, generation,
+                        discard_closed_swarm_retries=discard_closed_swarm_retries,
+                        discard_saved_swarm_followups=discard_saved_swarm_followups,
                     )
                 row.update(retention or {"status": "eligible"})
             else:
@@ -509,6 +524,7 @@ class WorkspaceCodeIndex:
                         present,
                         api,
                         discard_closed_swarm_retries=discard_closed_swarm_retries,
+                        discard_saved_swarm_followups=discard_saved_swarm_followups,
                     )
                 )
             rows.append(row)
@@ -517,7 +533,8 @@ class WorkspaceCodeIndex:
         return report
 
     async def _prune_generation(
-        self, journal, stream, collection, seq, generation, present, api, *, discard_closed_swarm_retries,
+        self, journal, stream, collection, seq, generation, present, api, *,
+        discard_closed_swarm_retries, discard_saved_swarm_followups,
     ):
         try:
             with JournalWriter(
@@ -534,8 +551,10 @@ class WorkspaceCodeIndex:
                     ).fetchone():
                         return {"status": "pruned"}
                     # Swarm admission takes the shared generation lease before journaling its grant.
-                    if retention := self._pending_swarm(
-                        db, collection, generation, discard_closed_swarm_retries=discard_closed_swarm_retries,
+                    if retention := self._swarm_retention(
+                        journal, db, collection, generation,
+                        discard_closed_swarm_retries=discard_closed_swarm_retries,
+                        discard_saved_swarm_followups=discard_saved_swarm_followups,
                     ):
                         return retention
                 keyword_path = _keyword_path(journal, generation.generation)

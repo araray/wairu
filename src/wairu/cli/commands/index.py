@@ -132,6 +132,10 @@ def prune(
         False, "--discard-closed-swarm-retries",
         help="Allow removal of old indexes needed only for retrying closed swarms.",
     ),
+    discard_saved_swarm_followups: bool = typer.Option(
+        False, "--discard-saved-swarm-followups",
+        help="Allow removal of old indexes needed by saved reviewers for follow-ups.",
+    ),
 ):
     """Remove older index data for the current checkout and collection."""
     from wairu.sessions.code_index_job import run_index_prune
@@ -144,6 +148,7 @@ def prune(
                 keep=keep,
                 dry_run=dry_run,
                 discard_closed_swarm_retries=discard_closed_swarm_retries,
+                discard_saved_swarm_followups=discard_saved_swarm_followups,
             )
         )
     )

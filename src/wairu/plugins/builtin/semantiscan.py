@@ -285,7 +285,8 @@ class SemantiscanPlugin(WairuPlugin):
         )
 
     async def prune_workspace_index(
-        self, collection: str, *, keep: int, dry_run: bool, discard_closed_swarm_retries: bool = False,
+        self, collection: str, *, keep: int, dry_run: bool,
+        discard_closed_swarm_retries: bool = False, discard_saved_swarm_followups: bool = False,
     ) -> dict:
         if self._workspace_index is None:
             raise ValueError("No workspace code index is bound.")
@@ -298,6 +299,7 @@ class SemantiscanPlugin(WairuPlugin):
         return await self._workspace_index.prune(
             api, collection or self.collection, keep=keep, dry_run=dry_run,
             discard_closed_swarm_retries=discard_closed_swarm_retries,
+            discard_saved_swarm_followups=discard_saved_swarm_followups,
         )
 
     # ------------------------------------------------------------------

@@ -1118,6 +1118,10 @@ shows the batch ID and either `retained_for_swarm` for an open batch or
 `retained_for_swarm_retry` for a closed one. Add
 `--discard-closed-swarm-retries` to `wairu index prune` if you want to reclaim
 the indexes for closed batches at the cost of losing their retries.
+An index required by a saved reviewer stays available for follow-ups. The
+prune report lists its batch as `retained_for_swarm_followup`. Use
+`--discard-saved-swarm-followups` to reclaim that generation at the cost of
+losing indexed follow-ups against it. Both options still protect open batches.
 
 In an ACP editor, send `/swarm task TEXT` or `/swarm TEXT` and review the batch
 through the editor's permission prompt. The grant lasts one recorded turn.

@@ -118,12 +118,12 @@ def test_operator_swarm_keeps_its_keyword_index_for_a_cold_mixed_followup(tmp_pa
         env, _ = replacement.configure("wairu", tmp_path, endpoint)
         config_path = tmp_path / "wairu.toml"
 
-        def cli(*args, ok=True):
+        def cli(*args, expected_status=0):
             status, expired, output, error = replacement.invoke(
                 entry, ["--config", str(config_path), *args], env, workspace, 35,
             )
-            assert not expired and (status == 0) == ok, error.decode(errors="replace")
-            return json.loads(output) if ok else error.decode()
+            assert not expired and status == expected_status, error.decode(errors="replace")
+            return json.loads(output) if output else error.decode()
 
         build = ("index", "build", "--keyword-only", "--foreground", "--collection", "review")
         first = cli(*build)
@@ -143,6 +143,23 @@ def test_operator_swarm_keeps_its_keyword_index_for_a_cold_mixed_followup(tmp_pa
         assert cli("swarm", "run", "--manifest", str(manifest), "--code-index", "review",
                    "--request-id", REQUEST_ID)["submission_reused"]
 
+        prune = ("index", "prune", "--collection", "review", "--keep", "1")
+        retained = {
+            "generation": script.generation, "vector_index": False,
+            "status": "retained_for_swarm_followup", "batch": initial["batch_id"],
+        }
+        assert cli(*prune, "--dry-run", "--discard-closed-swarm-retries")["generations"] == [retained]
+        assert cli(*prune, "--dry-run", "--discard-saved-swarm-followups")["generations"] == [
+            {"generation": script.generation, "vector_index": False, "status": "eligible"},
+        ]
+        current = cli(*build)
+        report = cli(*prune, expected_status=1)
+        assert report["status"] == "partial" and report["active_generation"] == current["generation"]
+        assert report["generations"] == [
+            retained,
+            {"generation": latest["generation"], "vector_index": False, "status": "pruned", "keyword_removed": True},
+        ]
+
         worker = initial["members"][0]["agent_id"]
         manifest.write_text(json.dumps({
             "description": "Follow-up", "prompt_template": "Inspect {{item}}", "items": ["one fresh concern"],
@@ -150,7 +167,8 @@ def test_operator_swarm_keeps_its_keyword_index_for_a_cold_mixed_followup(tmp_pa
             "model": f"deepseek:{replacement.MODEL}",
         }))
         refusal = cli(
-            "swarm", "run", "--manifest", str(manifest), "--code-index", f"review@{latest['generation']}", ok=False,
+            "swarm", "run", "--manifest", str(manifest),
+            "--code-index", f"review@{current['generation']}", expected_status=2,
         )
         assert "original code index grant" in refusal, refusal
         assert len(script.requests) == 6
