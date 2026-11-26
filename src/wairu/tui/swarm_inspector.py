@@ -36,6 +36,7 @@ from avui.widgets import (
 from wairu.host.client import HostConnectionError
 from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.live_response import live_response_supported
 from wairu.sessions.swarm_addresses import (
     WORKER_MESSAGE_HISTORY,
     WORKER_MESSAGE_HISTORY_SCHEMA,
@@ -47,6 +48,7 @@ from wairu.sessions.swarm_broadcast import format_broadcast
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_control import format_members_stop
 from wairu.sessions.swarm_diff import SWARM_DIFF_READ, format_swarm_diff, read_swarm_diff
+from wairu.sessions.swarm_live import SWARM_LIVE
 from wairu.sessions.swarm_peer_authority import (
     PEER_AUTHORITY_PLAN,
     PEER_CANDIDATES,
@@ -67,6 +69,7 @@ from wairu.sessions.swarm_wake_history import PAGE_SIZE, WAKE_HISTORY_SCHEMA, fo
 from wairu.tui.swarm_connection import SwarmConnection
 from wairu.tui.swarm_peer_picker import PeerPicker
 from wairu.tui.trace_timeline_view import TraceTimelineView
+from wairu.tui.worker_live_view import WorkerLiveDialog
 from wairu.tui.worker_read_view import WorkerReadDialog
 
 _STATES = {
@@ -190,6 +193,7 @@ class SwarmInspector(AgentTaskActionService):
         self.result_view = None
         self.result_return_focus = None
         self.diff_view = self.diff_return_focus = None
+        self.live_dialog = WorkerLiveDialog(self._read_live)
         self.wake_dialog = Dialog(WidgetConfig("wake-history"))
         self.wake_dialog.set_auto_open(False)
         self.wake_dialog.set_dismiss_policy("dismiss")
@@ -230,9 +234,9 @@ class SwarmInspector(AgentTaskActionService):
         )
         self.graph_hint = Label(self.graph_help + " · Ctrl+Q")
         self.root = Stack(self.graph, self.status, self.graph_hint, self.wake_dialog, self.peer_dialog,
-                          self.worker_reads, self.peer_picker, self.usage_dialog)
+                          self.worker_reads, self.peer_picker, self.usage_dialog, self.live_dialog)
         self.composer = None
-        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 5)])
+        self.root.set_tracks([Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 6)])
         self.surface = _InspectorSurface(self.root, self._graph_key)
         self.surface.set_tracks([Length.fill()])
         self.app.set_root(self.surface)
@@ -262,7 +266,7 @@ class SwarmInspector(AgentTaskActionService):
         self.root.add_child(Label(hint))
         self.root.add_child(self.composer)
         self.root.set_tracks([
-            Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 5),
+            Length.fill(), Length.cells(1), Length.cells(1), *([Length.cells(0)] * 6),
             Length.cells(1), Length.cells(3),
         ])
 
@@ -433,6 +437,8 @@ class SwarmInspector(AgentTaskActionService):
         self.pending[target] = asyncio.create_task(send())
 
     def _permits(self, method):
+        if method == SWARM_LIVE and self.connection is None:
+            return not self.read_error and live_response_supported()
         return not self.read_error and (self.connection is None or self.connection.permits(method))
 
     async def _action(self, method, params):
@@ -459,7 +465,7 @@ class SwarmInspector(AgentTaskActionService):
             if field:
                 self._unconfirmed[key] = command_id
             message = "Shared host disconnected" if method in (_TREE, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
-                                                               _READ_PAGE, _READ_EVIDENCE, SWARM_RESULT_READ, SWARM_DIFF_READ) else (
+                                                               _READ_PAGE, _READ_EVIDENCE, SWARM_LIVE, SWARM_RESULT_READ, SWARM_DIFF_READ) else (
                 "Shared host disconnected · action outcome unconfirmed"
             )
             raise HostConnectionError(message) from exc
@@ -551,9 +557,11 @@ class SwarmInspector(AgentTaskActionService):
                 self._request_diff(self.result_view.page.ref)
             else:
                 return
-        elif key in {"i", "m", "o", "p"} and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}:
+        elif key in {"i", "m", "o", "p", "L"} and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}:
             selected = self.graph.selected_node
-            if key == "m":
+            if key == "L":
+                self._open_live(selected)
+            elif key == "m":
                 self._queue_worker_draft(selected)
             elif key == "i":
                 if not self._permits(WORKER_MESSAGE_HISTORY):
@@ -579,6 +587,18 @@ class SwarmInspector(AgentTaskActionService):
         context.mark_handled()
         context.prevent_default()
         context.stop_propagation()
+
+    def _open_live(self, node):
+        target = self.eligible.get(node.task_id) if node else None
+        if not self._permits(SWARM_LIVE):
+            self.status.set_text("Live worker previews are unavailable on this host")
+        elif target is None or len(self.graph.selected_task_ids) > 1:
+            self.status.set_text("Select one active worker for its live preview")
+        elif not self.live_dialog.show_worker(self.batch, *target):
+            self.status.set_text("Could not open the live preview")
+
+    async def _read_live(self, batch, member, generation):
+        return await self._action(SWARM_LIVE, {"batch_id": batch, "member": member, "generation": generation})
 
     def _worker_id(self, node):
         if node is None or self.last_roster is None:
@@ -1124,12 +1144,14 @@ class SwarmInspector(AgentTaskActionService):
     def _show_view(self, view: dict) -> None:
         previous = self.last_roster
         optional = {method for method in (_TREE, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, *_WORKER_MESSAGES, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE,
-                                          _READ_EVIDENCE, SWARM_RESULT_READ, SWARM_DIFF_READ)
+                                          _READ_EVIDENCE, SWARM_RESULT_READ, SWARM_DIFF_READ, SWARM_LIVE)
                     if self._permits(method)}
         if previous == view and optional == self.optional_actions:
             return
         self.optional_actions = optional
         shortcut = "o Result · " if SWARM_RESULT_READ in optional else ""
+        if SWARM_LIVE in optional:
+            shortcut += "L Live · "
         if SWARM_DIFF_READ in optional and any(node.get("worktree_edits") is True for node in view["nodes"]):
             shortcut += "p Edits · "
         has_worker = any(node.get("worker_id") for node in view["nodes"])

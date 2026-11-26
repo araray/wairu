@@ -3517,7 +3517,8 @@ class ToolDispatcher:
                     streaming = transport in ("tools", "text")
                     live = (
                         publish_live_response(receipts.journal.path, receipts.id, receipts.tail)
-                        if streaming and receipts.category == "coding" and not receipts.response_schema
+                        if streaming and (receipts.category == "coding" or isinstance(receipts, RecordedWorkerTurn))
+                        and not receipts.response_schema
                         and live_response_supported() else nullcontext()
                     )
                     tracked_capacity = (

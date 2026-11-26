@@ -13,12 +13,15 @@ from avui.widget import WidgetConfig
 from avui.widgets import AgentComposer, AgentComposerConfig, Label, Stack, TextView, TextWrap
 
 from wairu.host.job_access import LocalJobAccess, plain_output
+from wairu.sessions.live_response import live_response_supported
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES
+from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_job_notices import review_history_label
 from wairu.sessions.swarm_view import WorkerResultRef
 from wairu.sessions.tasks import task_label
 from wairu.tui.job_output import open_job_output
 from wairu.tui.trace_browser import TraceEntryList
+from wairu.tui.worker_live_view import WorkerLiveDialog
 
 
 class TaskBrowser(Stack):
@@ -72,7 +75,8 @@ class TaskBrowser(Stack):
         )
         self.editor.set_submission_handler(self._submit_message)
         self.editor.set_visibility(Visibility.HIDDEN)
-        self.panel = Stack(self.title, self.selection, self.detail, self.hint, self.editor, id="task-list")
+        self.live = WorkerLiveDialog(self._read_live)
+        self.panel = Stack(self.title, self.selection, self.detail, self.hint, self.editor, self.live, id="task-list")
         super().__init__(self.panel, id="task-browser")
         self.set_tracks([Length.fill()])
         if review_page is not None:
@@ -109,7 +113,7 @@ class TaskBrowser(Stack):
             await self.output.shutdown()
 
     def _key(self, context):
-        if self.comparison is not None or self.worker_diff is not None or self.swarm_tree_view is not None:
+        if self.live.is_open or self.comparison is not None or self.worker_diff is not None or self.swarm_tree_view is not None:
             return
         payload = context.event.payload
         key = payload.get("text") if context.event.type == "input.text" else payload.get("key")
@@ -174,6 +178,12 @@ class TaskBrowser(Stack):
                 self.inbox_position = self.worker = position
                 self._render_inbox()
                 self._focus(self.selection)
+        elif key == "L" and self.batch and live_response_supported():
+            target = self.stop_targets.get(self._selected_worker())
+            if target is None:
+                self.hint.set_text("Select one active worker for its live preview")
+            elif not self.live.show_worker(*member_ref(target.position), target.generation):
+                self.hint.set_text("Could not open the live preview")
         elif key == "c" and self.batch:
             target = self.stop_targets.get(self._selected_worker())
             if target is None:
@@ -260,6 +270,9 @@ class TaskBrowser(Stack):
     def _selected_worker(self):
         return self.selection.cursor_key if self.tree.focused_widget is self.selection else self.worker
 
+    async def _read_live(self, batch, member, generation):
+        return await asyncio.to_thread(self.store.live_worker, batch, member, generation)
+
     def _start(self, action, *args):
         if self.operation is not None and not self.operation.done():
             return False
@@ -282,7 +295,7 @@ class TaskBrowser(Stack):
         if previous in keys:
             self.selection.move_cursor(keys.index(previous))
         self.panel.set_tracks([Length.cells(1), Length.cells(min(8, max(1, len(entries)))),
-                               Length.fill(), Length.cells(1), Length.cells(0)])
+                               Length.fill(), Length.cells(1), Length.cells(0), Length.cells(0)])
 
     def _focus(self, widget):
         if self.tree is not None:
@@ -470,6 +483,8 @@ class TaskBrowser(Stack):
             actions.append("p edits")
         if self.stop_targets:
             actions.append("c stop")
+            if live_response_supported():
+                actions.append("L live")
         if self.message_targets:
             actions.append("m message")
         if self.follow_targets:
@@ -522,7 +537,7 @@ class TaskBrowser(Stack):
         self.result_page, self.result_refs = result, refs
         self.worker = f"{ref.batch}/{ref.ordinal}"
         self.selection.set_visibility(Visibility.HIDDEN)
-        self.panel.set_tracks([Length.cells(1), Length.cells(0), Length.fill(), Length.cells(1), Length.cells(0)])
+        self.panel.set_tracks([Length.cells(1), Length.cells(0), Length.fill(), Length.cells(1), Length.cells(0), Length.cells(0)])
         state = result.state.replace("_", " ")
         self.title.set_text(f"Worker {ref.ordinal} · generation {ref.generation} · {state} · {result.label}")
         self.detail.set_text(result.text)
@@ -693,7 +708,7 @@ class TaskBrowser(Stack):
         self.selection.set_visibility(Visibility.HIDDEN)
         self.editor.set_text("")
         self.editor.set_visibility(Visibility.VISIBLE)
-        self.panel.set_tracks([Length.cells(1), Length.cells(0), Length.fill(), Length.cells(1), Length.cells(4)])
+        self.panel.set_tracks([Length.cells(1), Length.cells(0), Length.fill(), Length.cells(1), Length.cells(4), Length.cells(0)])
         self._focus(self.editor)
 
     def _close_message(self):

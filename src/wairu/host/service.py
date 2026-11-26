@@ -41,7 +41,7 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
-from wairu.sessions.live_response import live_response_supported, read_live_snapshot
+from wairu.sessions.live_response import LIVE_BOUNDARY, live_response_supported, read_live_snapshot
 from wairu.sessions.process_jobs import (
     COMPLETION_LIMIT,
     PAGE_BYTES,
@@ -62,6 +62,7 @@ from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_control import request_member_stop, request_members_stop
 from wairu.sessions.swarm_diff import SWARM_DIFF_PAGE, SWARM_DIFF_READ, read_swarm_diff
 from wairu.sessions.swarm_inbox import submit_message, validate_message_id, validate_message_text
+from wairu.sessions.swarm_live import SWARM_LIVE, read_swarm_live
 from wairu.sessions.swarm_peer_authority import apply_peer_authority, peer_candidates, preview_peer_authority
 from wairu.sessions.swarm_reads import inspect_read_evidence, inspect_read_page
 from wairu.sessions.swarm_peer_groups import revoke_peer_group
@@ -113,16 +114,6 @@ _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "q
 _MAX_CURSOR = 2**63 - 1
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _STEP = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}(?::[1-9][0-9]?)?")
-_LIVE_BOUNDARY = """
-    SELECT seq,kind,CASE WHEN kind='attempt.started'
-        THEN json_extract(body,'$.completion.stream') END AS streaming
-    FROM events
-    WHERE stream=? AND kind IN (
-        'attempt.started','attempt.settled','attempt.reconciled','attempt.not_sent',
-        'attempt.input_changed','attempt.feedback_input_changed','attempt.context_rejected','attempt.owner_retry',
-        'recovery.blocked','turn.closed','turn.cancelled','archive.requested','turn.archived'
-    ) ORDER BY seq DESC LIMIT 1
-"""
 
 # The public feed selects metadata in SQLite. Large tool replies, prompts,
 # reports and request arguments stay off the wire.
@@ -187,7 +178,7 @@ class HostService:
         self.workspace = workspace
         self.read_only = read_only
         self.config_path = config_path
-        reads = _READ + (("session.live",) if live_response_supported() else ())
+        reads = _READ + (("session.live", SWARM_LIVE) if live_response_supported() else ())
         self.capabilities = reads if read_only else reads + _CONTROL
         self._view: tuple[str, str, bytes] | None = None
         self._artifact_transfer: ArtifactTransfer | None = None
@@ -505,6 +496,14 @@ class HostService:
                 page = _number(params["page"], "page", 1)
                 self._scope("swarm", batch)
                 return read_worker_result_page(self.journal, self.workspace, ref, page).record()
+            case "swarm.member.live" if live_response_supported():
+                require_fields(params, ("batch_id", "member", "generation"))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                self._scope("swarm", batch)
+                return read_swarm_live(
+                    self.journal, self.workspace, batch, _number(params["member"], "member", 1, 128),
+                    generation=_number(params["generation"], "generation", 1),
+                )
             case "swarm.diff":
                 require_fields(params, ("batch_id", "member", "generation", "receipt", "page"), ("operation",))
                 batch = _stream_id(params["batch_id"], "batch_id")
@@ -759,7 +758,7 @@ class HostService:
             else:
                 self._scope_in(db, "coding", target)
                 turn = target
-            row = db.execute(_LIVE_BOUNDARY, (turn,)).fetchone() if turn is not None else None
+            row = db.execute(LIVE_BOUNDARY, (turn,)).fetchone() if turn is not None else None
         if row is None or row["kind"] != "attempt.started" or row["streaming"] != 1:
             return {"turn_id": turn, "attempt_seq": None, "state": "idle"}
         attempt = row["seq"]

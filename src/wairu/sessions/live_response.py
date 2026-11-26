@@ -17,6 +17,16 @@ from wairu.host.local_socket import is_owner
 from wairu.sessions import signals
 
 MAX_LIVE_TEXT = 32 * 1024
+LIVE_BOUNDARY = """
+    SELECT seq,kind,json_extract(body,'$.completion.stream') AS streaming,
+           json_extract(body,'$.worker_generation') AS worker_generation
+    FROM events
+    WHERE stream=? AND kind IN (
+        'attempt.started','attempt.settled','attempt.reconciled','attempt.not_sent',
+        'attempt.input_changed','attempt.feedback_input_changed','attempt.context_rejected','attempt.owner_retry',
+        'recovery.blocked','turn.closed','turn.cancelled','archive.requested','turn.archived'
+    ) ORDER BY seq DESC LIMIT 1
+"""
 _LOCAL_FRAME = 2 * MAX_LIVE_TEXT + 1024
 _READ_TIME = 0.25
 _TAGS = ("<think>", "<thinking>", "</think>", "</thinking>")

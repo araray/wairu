@@ -157,6 +157,12 @@ class ConversationTasks:
                 })
         return sorted(rows, key=lambda row: (not row["active"], -row["created"], row["id"]))
 
+    def live_worker(self, batch: str, member: int, generation: int) -> dict:
+        from wairu.sessions.swarm_live import read_swarm_live
+
+        self._batch_parent(batch)
+        return read_swarm_live(self.journal, self.workspace, batch, member, generation=generation)
+
     def swarm(self, batch: str) -> dict:
         self._batch_parent(batch)
         roster = read_swarm_roster(self.journal, self.workspace, batch, include_result_sequences=True)

@@ -1305,6 +1305,16 @@ result. Use Left and Right to turn pages and `[` and `]` to move between saved
 generations. The foreground conversation and worker histories
 are separate. A completed job posts a link to its batch in AVUI.
 
+Select an active guarded worker in the AVUI `/tasks` swarm roster or in
+`wairu swarm attach` and press `L` to watch its current response. This also
+works on a read-only local shared host.
+From a shell, use `wairu swarm live BATCH_ID MEMBER --follow` for changed JSON
+snapshots, or omit `--follow` for one snapshot. The preview keeps up to 32 KiB
+of visible text from one admitted attempt. It omits model reasoning and tool
+payloads. It stays in memory and ends when the worker settles or the selected
+generation ends.
+Buffered workers provide their saved results through `swarm result`.
+
 In the swarm roster, press **d** on a saved result, select another reviewer,
 and press **d** again to compare both reports. You can also press **d** in the
 result reader after selecting a saved generation with **[** or **]**. AVUI

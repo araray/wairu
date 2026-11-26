@@ -46,6 +46,7 @@ def routes(tmp_path, monkeypatch, request):
         scripted_reply = None
         http_failure = None
         stream_workers = False
+        hold_worker_stream = None
         usage_override = None
         record_raw_requests = False
         gzip_kimi = False
@@ -177,6 +178,21 @@ def routes(tmp_path, monkeypatch, request):
                 {**header, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tools else "stop"}]},
                 {**header, "choices": [], "usage": usage},
             ]
+            if calls.hold_worker_stream and text.endswith(calls.hold_worker_stream[0]):
+                _, entered, release = calls.hold_worker_stream
+
+                class WorkerPrefix(byte_stream_types[type(request)]):
+                    async def __aiter__(self):
+                        for index, frame in enumerate(frames):
+                            if index == 1:
+                                entered.set()
+                                await release.wait()
+                            yield f"data: {json.dumps(frame)}\n\n".encode()
+                        yield b"data: [DONE]\n\n"
+
+                return response_types[type(request)](
+                    200, stream=WorkerPrefix(), headers={"Content-Type": "text/event-stream"},
+                )
             return response_types[type(request)](
                 200, content="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in frames) + "data: [DONE]\n\n",
                 headers={"Content-Type": "text/event-stream"},
@@ -1106,6 +1122,96 @@ async def test_guarded_swarm_worker_sends_its_selected_effort(pinned_routes, mon
         workers = cli(["swarm", "status", result["batch_id"]])["members"]
         assert [worker["requested_route"]["grant"] for worker in workers] == [grant, DEEP]
     finally:
+        await client.close()
+
+
+async def test_live_guarded_swarm_worker_preview_is_scoped_and_volatile(pinned_routes):
+    import os
+    import sys
+
+    from llmcore.api import LLMCore
+
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.host.protocol import HostError
+    from wairu.host.service import HostService
+    from wairu.sessions.live_response import live_response_supported
+    from wairu.sessions.swarm_live import SWARM_LIVE
+
+    if not live_response_supported() or not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
+        pytest.skip("requires local peer credentials and guarded native streams")
+    config, calls = pinned_routes
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls.stream_workers = True
+    calls.hold_worker_stream = ("live preview", entered, release)
+
+    async def reply(request, message):
+        if request["messages"][-1]["content"].endswith("live preview"):
+            return {**message, "content": "<think>Private draft</think>A live finding."}
+        return message
+
+    calls.scripted_reply = reply
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    job = None
+    try:
+        journal, workspace = default_journal(), str(config.parent)
+        budget = create("0.0001")
+        swarm = await make_guarded_swarm(config, client, journal, budget, "live-workers", "deepseek")
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, budget_id=budget, routes=[DEEP], guarded_streams=True)
+        job = asyncio.create_task(swarm.execute("agent_swarm", {
+            "description": "Live judgment", "prompt_template": "Review {{item}}", "items": ["live preview", "sibling"],
+        }))
+        await asyncio.wait_for(entered.wait(), timeout=12)
+        [record] = journal.streams(workspace, "swarm", limit=2)
+        batch = record["id"]
+        service = HostService(journal, workspace, read_only=True)
+        target = {"batch_id": batch, "member": 1, "generation": 1}
+        assert SWARM_LIVE in service.capabilities
+        report = await asyncio.to_thread(service.call, SWARM_LIVE, target)
+        assert report["state"] == "streaming" and report["text"] == "A live finding."
+        assert report["batch_id"] == batch and report["offset"] == 0
+        assert await asyncio.to_thread(cli, ["swarm", "live", batch, "1"]) == report
+        stale = await asyncio.to_thread(service.call, SWARM_LIVE, {**target, "generation": 2})
+        assert stale["state"] == "generation_changed" and "text" not in stale
+        sibling = await asyncio.to_thread(service.call, SWARM_LIVE, {**target, "member": 2})
+        assert "A live finding." not in sibling.get("text", "")
+        with pytest.raises(HostError) as foreign:
+            await asyncio.to_thread(HostService(journal, "/foreign").call, SWARM_LIVE, target)
+        assert foreign.value.error["code"] == "not_found"
+        env = {**os.environ, "TERM": "xterm-256color"}
+        companion = f"""
+import asyncio
+from wairu.sessions.journal import default_journal
+from wairu.tui.swarm_inspector import SwarmInspector
+asyncio.run(SwarmInspector(default_journal(), {workspace!r}, {batch!r}).run())
+"""
+        owner = """
+import asyncio
+from tests.unit.test_avui_app import ReviewSession
+from wairu.tui.avui_app import WairuAvui
+ReviewSession.session_id = 'live-workers'
+asyncio.run(WairuAvui(ReviewSession()).run())
+"""
+        await asyncio.gather(
+            asyncio.to_thread(run_terminal_case, [sys.executable, "-c", companion], env, [
+                (b"L Live", b"\x1b[BL"), (b"A live finding.", b"\x11"),
+            ], cwd=workspace, line_input=False),
+            asyncio.to_thread(run_terminal_case, [sys.executable, "-c", owner], env, [
+                (b"Enter sends", b"/tasks\r"), (b"Live judgment", b"\r"),
+                (b"L live", b"\x1b[BL"), (b"A live finding.", b"\x11"),
+            ], cwd=workspace, line_input=False),
+        )
+        release.set()
+        result = await asyncio.wait_for(job, timeout=12)
+        assert result["ok"], result
+        settled = await asyncio.to_thread(service.call, SWARM_LIVE, target)
+        assert settled["state"] == "ended" and "text" not in settled
+        assert not list(journal.path.parent.glob("*live*"))
+    finally:
+        release.set()
+        if job is not None and not job.done():
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
         await client.close()
 
 

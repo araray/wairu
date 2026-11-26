@@ -5,6 +5,7 @@ import json
 import sqlite3
 import uuid
 from pathlib import Path
+from time import sleep
 
 import typer
 
@@ -408,6 +409,35 @@ def result(
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(report)
+
+
+@app.command("live")
+def live(
+    batch_id: str,
+    member: int = typer.Argument(..., min=1, max=128),
+    generation: int | None = typer.Option(None, "--generation", min=1),
+    follow: bool = typer.Option(False, "--follow", help="Emit changed snapshots as JSON lines until the worker ends."),
+) -> None:
+    """Read the visible response of an active guarded swarm worker."""
+    from wairu.sessions.swarm_live import TERMINAL_LIVE_STATES, read_swarm_live
+
+    try:
+        batch = uuid.UUID(batch_id).hex
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        previous = None
+        while True:
+            report = read_swarm_live(journal, workspace, batch, member, generation=generation)
+            if report != previous:
+                typer.echo(json.dumps(report))
+            if not follow or report["state"] in TERMINAL_LIVE_STATES:
+                return
+            generation = report["generation"]
+            previous = report
+            sleep(0.5)
+    except KeyboardInterrupt:
+        raise typer.Exit(130) from None
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command("diff")
