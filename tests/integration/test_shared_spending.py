@@ -170,6 +170,8 @@ def routes(tmp_path, monkeypatch, request):
             delta = {"content": message["content"]}
             if tools := message.get("tool_calls"):
                 delta = {"tool_calls": [{"index": index, **call} for index, call in enumerate(tools)]}
+            if reasoning := message.get("reasoning_content"):
+                delta["reasoning_content"] = reasoning
             frames = [
                 {**header, "choices": [{"index": 0, "delta": delta}]},
                 {**header, "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls" if tools else "stop"}]},
@@ -1043,6 +1045,66 @@ async def test_one_batch_spreads_workers_across_routes_and_reports_each_receipt(
         assert len(cli(["budget", "show", budget, "--attempts"])["attempts"]) == len(calls)
         await repl.handle("/swarm on")
         assert "member_models" not in props and "model" not in props
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_guarded_swarm_worker_sends_its_selected_effort(pinned_routes, monkeypatch, streamed):
+    from llmcore.api import LLMCore
+    from llmcore.model_cards.schema import ModelCapabilities
+
+    if streamed and not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
+        pytest.skip("requires llmcore guarded streams")
+    card = LLMCore.get_model_card
+
+    def reasoning_card(client, provider, model):
+        capabilities = ModelCapabilities(reasoning=True, tool_use=True, function_calling=True)
+        return card(client, provider, model).model_copy(update={"capabilities": capabilities})
+
+    monkeypatch.setattr(LLMCore, "get_model_card", reasoning_card)
+    config, calls = pinned_routes
+    calls.stream_workers = streamed
+    calls.usage_override = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
+    (config.parent / "example.py").write_text("verifier_value = 17\n")
+
+    async def reply(request, message):
+        if request["model"] == "deepseek-v4-pro" and "tool_calls" in message:
+            return {**message, "reasoning_content": "Read the requested file."}
+        return message
+
+    calls.scripted_reply = reply
+    budget = create("0.0001")
+    grant = "deepseek/deepseek-v4-pro?effort=max"
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, default_journal(), budget, "effort", "deepseek")
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, budget_id=budget, routes=[grant, DEEP], guarded_streams=streamed)
+        result = await swarm.execute(
+            "agent_swarm",
+            {
+                "description": "inspect", "prompt_template": "Review {{item}}",
+                "items": ["request a file", "default"], "member_models": [grant, DEEP],
+            },
+        )
+        assert result["ok"], [worker.get("error") for worker in result["members"]]
+        assert len(calls) == 3
+        first, followup = (request for _, request in calls if request["model"] == "deepseek-v4-pro")
+        for request in (first, followup):
+            assert request.get("stream", False) is streamed
+            assert request["thinking"] == {"type": "enabled"}
+            assert request["reasoning_effort"] == "max"
+        [proposal] = [message for message in followup["messages"] if message.get("tool_calls")]
+        assert proposal["reasoning_content"] == "Read the requested file."
+        [feedback] = [message for message in followup["messages"] if message["role"] == "tool"]
+        assert feedback["tool_call_id"] == "read"
+        assert "verifier_value = 17" in feedback["content"]
+        [sibling] = [request for _, request in calls if request["model"] == "deepseek-fixture"]
+        assert sibling["thinking"] == {"type": "disabled"}
+        assert "reasoning_effort" not in sibling
+        workers = cli(["swarm", "status", result["batch_id"]])["members"]
+        assert [worker["requested_route"]["grant"] for worker in workers] == [grant, DEEP]
     finally:
         await client.close()
 
