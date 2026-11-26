@@ -742,7 +742,15 @@ class REPLSession:
 
     @property
     def needs_model_selection(self) -> bool:
-        return self._llmcore is None and self._tool_dispatcher is None and not self.recorded_pool_name
+        from wairu.credentials import released_provider_needs_key
+
+        if self.recorded_pool_name:
+            return False
+        if self._llmcore is None:
+            return self._tool_dispatcher is None
+        return not getattr(self._router, "enabled", False) and released_provider_needs_key(
+            self._llmcore, self.provider,
+        ) is not None
 
     async def _chat(self, message: str, *, submission=None, selected_skill=None, swarm_task=False,
                     draft_images=None, model_prompt: str | None = None) -> bool:

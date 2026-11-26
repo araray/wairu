@@ -4410,6 +4410,8 @@ with the new credential, the previous client stays released.
 and remove the vault entry for the current destination. Wairu releases the
 affected client, including the launch's default provider. Use `/login` to
 restore access in the same conversation or switch with `/provider`.
+If you submit a prompt while the explicitly selected provider still needs a
+key, the terminal keeps the draft and opens model setup.
 Environment and configuration keys retain their precedence. Wairu reports
 an unconfirmed vault deletion separately from releasing the active client.
 If you edit a provider's destination during a launch, reopen Wairu to apply it.

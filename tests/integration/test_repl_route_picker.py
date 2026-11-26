@@ -833,8 +833,14 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
                     "description": "Independent reviews", "items": ["first file", "second file"],
                     "prompt_template": "Review {{item}} independently.",
                 }
-            if messages[-1]["content"] == "Check the saved provider key.":
-                return "The saved provider key works."
+            replies = {
+                "Check the saved provider key.": "The saved provider key works.",
+                "Check the new conversation.": "The key works in a fresh conversation.",
+                "Check the reopened conversation.": "The key works in the reopened conversation.",
+                "Keep this draft after logout.": "The replacement key works.",
+            }
+            if reply := replies.get(messages[-1]["content"]):
+                return reply
             if len(feedback := replacement.native_feedback(messages, "private-reviews")) == 2:
                 assert "/auth save openai" in feedback[1][1]
                 return "The proposed reviewers need a saved key."
@@ -861,6 +867,7 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
         command.extend(["--tui-backend", "avui", "--session", "owner", "--record-turns"])
     ready = b"wairu [" if backend == "classic" else b"Enter sends"
     key = b"fixture-terminal-private-key"
+    replacement_key = b"fixture-terminal-restored-key"
     transcript = tmp_path / "terminal.log"
     with replacement.serve(fake) as base:
         env, _ = replacement.configure("wairu", tmp_path, base)
@@ -873,6 +880,12 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
             '[wairu.plugins.jobs]\nenabled=true\n'
         )
         with Peer(command, env, tmp_path, 90, transcript) as peer:
+            def submit_after_reply(text, marker):
+                peer.send(text + b"\r")
+                if peer.terminal(marker, b"Press Enter to retry.") != marker:
+                    peer.send(b"\r")
+                    peer.terminal(marker)
+
             peer.terminal(ready)
             peer.send(b"/provider opena")
             if backend == "classic":
@@ -907,20 +920,15 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
             peer.send(b"Check the private provider route.\r")
             peer.terminal(b"Wairu route verified.")
             if backend == "avui":
-                peer.terminal(b"turn 1")
-                peer.send(b"/new\r")
-                peer.terminal(b"Started a fresh conversation.")
+                submit_after_reply(b"/new", b"Started a fresh conversation.")
                 peer.send(b"Check the new conversation.\r")
-                peer.terminal(b"Wairu route verified.")
-                peer.terminal(b"turn 1")
-                peer.send(b"/resume owner\r")
-                peer.terminal(b"Reopening recorded turn")
+                peer.terminal(b"The key works in a fresh conversation.")
+                submit_after_reply(b"/resume owner", b"Reopening recorded turn")
                 peer.terminal(b"Wairu route verified.")
                 assert len(authorization) == 2
                 peer.send(b"Check the reopened conversation.\r")
-                peer.terminal(b"turn 2")
-                peer.send(b'/swarm launch --task "Check A" --task "Check B"\r')
-                peer.terminal(b"Run /auth save openai")
+                peer.terminal(b"The key works in the reopened conversation.")
+                submit_after_reply(b'/swarm launch --task "Check A" --task "Check B"', b"Run /auth save openai")
                 from wairu.sessions.journal import SessionJournal
                 from wairu.sessions.process_jobs import ProcessJobs
 
@@ -932,44 +940,54 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
                 remedy = b"Run /auth save openai"
                 assert peer.terminal(remedy, b"/allow 1", b"Agent error") == remedy, fake.failures
                 peer.terminal(b"The proposed reviewers need a saved key.")
-                peer.terminal(b"turn 3")
                 [turn] = [row["id"] for row in jobs.session_journal.streams(workspace, "coding") if row["id"] not in before]
                 events = list(jobs.session_journal.replay(workspace, "coding", turn))
                 [result] = [event["body"] for event in events if event["kind"] == "tool.result"]
                 assert result["executed"] is False and result["result"]["error_code"] == "unavailable"
                 assert all(event["kind"] not in {"approval.requested", "effect.started"} for event in events)
                 assert jobs.list() == [] and len(authorization) == 5
-                peer.send(b"/auth save openai\r")
-                peer.terminal(b"Saved the session key for openai")
+                submit_after_reply(b"/auth save openai", b"Saved the session key for openai")
                 peer.send(b"/auth\r")
                 peer.terminal(b"openai \xc2\xb7 saved")
                 peer.send(b"Check the saved provider key.\r")
                 peer.terminal(b"The saved provider key works.")
-                peer.send(b"/logout openai\r")
-                removed = b"Removed the saved credential"
-                if peer.terminal(removed, b"Press Enter to retry.") != removed:
-                    peer.send(b"\r")
-                    peer.terminal(removed)
-                peer.terminal(b"Released the active openai client")
-                peer.send(b"Check that logout took effect.\r")
-                peer.terminal(b"Provider openai needs a credential")
-                peer.send(b"/new\r")
-                started = b"Started a fresh conversation."
-                if peer.terminal(started, b"Press Enter to retry.") != started:
-                    peer.send(b"\r")
-                    peer.terminal(started)
-                peer.send(b"/auth\r")
-                peer.terminal(b"openai \xc2\xb7 missing")
-                peer.send(b"/provider openai\r")
-                peer.terminal(b"Keyring")
+
+            submit_after_reply(b"/logout openai", b"Released the active openai client")
+            before_repair = len(fake.requests)
+            draft = b"Keep this draft after logout."
+            peer.send(draft + b"\r")
+            if backend == "avui":
+                peer.terminal(b"Filter providers")
                 peer.send(b"\x1b")
-                peer.terminal(b"Credential setup cancelled")
+                peer.terminal(b"Enter opens model picker")
+                peer.send(b"\r")
+                peer.terminal(b"Filter providers")
+                peer.send(b"openai missing\r")
             else:
-                peer.send(b"/logout openai\r")
-                peer.terminal(b"Removed the saved credential")
-                peer.terminal(b"Released the active openai client")
-                peer.send(b"Check that logout took effect.\r")
-                peer.terminal(b"Provider openai needs a credential")
+                peer.terminal(b"Choose a provider")
+                peer.send(b"\r")
+                peer.terminal(draft)
+                peer.send(b"\r")
+                peer.terminal(b"Choose a provider")
+                peer.send(b"openai\r")
+            peer.terminal(b"Keyring")
+            peer.send(b"\r")
+            peer.terminal(b"Enter session-only key for openai")
+            peer.send(replacement_key + b"\r")
+            peer.terminal(b":refresh lists" if backend == "avui" else b"Choose a model on openai")
+            peer.send(b"=gpt-4.1-mini\r")
+            if backend == "avui":
+                peer.terminal(b"Choose effort")
+                peer.send(b"\r")
+            peer.terminal(b"Route selected")
+            peer.terminal(b"Draft kept" if backend == "avui" else b"Draft restored. Press Enter to send.")
+            assert len(fake.requests) == before_repair
+            peer.send(b"\r")
+            peer.terminal(b"The replacement key works.")
+            assert len(fake.requests) == before_repair + 1
+            assert fake.requests[-1]["body"]["messages"][-1]["content"] == draft.decode()
+            if backend == "classic":
+                peer.terminal(b"wairu [")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         if backend == "avui":
@@ -980,9 +998,14 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
 
-    assert authorization == ["Bearer " + key.decode()] * (6 if backend == "avui" else 1)
+    assert authorization == ["Bearer " + key.decode()] * (6 if backend == "avui" else 1) + [
+        "Bearer " + replacement_key.decode(),
+    ]
     assert not fake.failures
-    assert all(key not in path.read_bytes() for path in tmp_path.rglob("*") if path.is_file() and not path.is_symlink())
+    for path in tmp_path.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            content = path.read_bytes()
+            assert key not in content and replacement_key not in content
 
 
 @pytest.mark.parametrize("record", [False, True])

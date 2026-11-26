@@ -69,7 +69,7 @@ def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(
                 peer.send(b"\r")
                 peer.terminal(b"openai \xc2\xb7 environment")
                 peer.send(b"\x1b[B\r")
-                peer.terminal(b"Filter models")
+                peer.terminal(b":refresh lists")
                 peer.send(b"\r")
                 peer.terminal(b"Choose effort")
                 peer.send(b"\r")
