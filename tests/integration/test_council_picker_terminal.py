@@ -702,7 +702,7 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
             (b"brief", down * 2 + b"\r"),
             (b"option", b"B\r"),
             (b"brief", down * 4 + b"\r"),
-            (b"budget ID", budget.encode() + b"\r"),
+            (f"{budget} \u00b7 $1 available of $1".encode(), b"\r"),
             *(
                 [(b"brief", down * 5 + b"\r"), (b"guarded text stream", down * 6 + b"\r")]
                 if guarded_stream else [(b"brief", down * 6 + b"\r")]

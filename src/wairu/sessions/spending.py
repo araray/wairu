@@ -69,6 +69,13 @@ def format_usd(nanodollars: int) -> str:
     return f"${whole}.{fraction:09d}".rstrip("0").rstrip(".")
 
 
+def format_budget_choice(balance: dict) -> str:
+    return (
+        f"{balance['budget_id']} · {format_usd(balance['available'])} available of {format_usd(balance['limit'])}"
+        f" · {balance['output_token_limit']:,} output tokens per call"
+    )
+
+
 def require_guarded_chat(client: Any, *, stream: bool = False, scheduled: bool = False) -> None:
     for method in ("chat", "chat_with_usage"):
         call = getattr(client, method, None)
@@ -207,15 +214,7 @@ class BudgetLedger:
     def status_in(self, db, budget: str, *, attempts: bool = False, owner_prefix: str | None = None) -> dict:
         """Read the shared balance and optionally project operation-scoped attempt receipts."""
         row = self._budget(db, budget)
-        totals = self._totals(db, budget)
-        summary = {
-            "budget_id": budget,
-            "unit": "nanoUSD",
-            "limit": row["cap"],
-            **totals.report(),
-            "available": 0 if totals.quote_breached else max(0, row["cap"] - totals.held - totals.settled),
-            "output_token_limit": row["output_limit"],
-        }
+        summary = self._balance(db, row)
         if attempts:
             query = "SELECT * FROM spend_attempts WHERE budget=?"
             params = (budget,)
@@ -235,6 +234,29 @@ class BudgetLedger:
                 for r in db.execute(query + " ORDER BY rowid", params)
             ]
         return summary
+
+    def list_balances(self) -> list[dict]:
+        """Read this workspace's budgets and available balances from one snapshot."""
+        try:
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='budgets'").fetchone():
+                    rows = db.execute("SELECT * FROM budgets WHERE workspace=? ORDER BY rowid DESC", (self.workspace,))
+                    return [self._balance(db, row) for row in rows]
+        except (FileNotFoundError, UninitializedJournal):
+            pass
+        return []
+
+    def _balance(self, db, row):
+        totals = self._totals(db, row["id"])
+        return {
+            "budget_id": row["id"],
+            "unit": "nanoUSD",
+            "limit": row["cap"],
+            **totals.report(),
+            "available": 0 if totals.quote_breached else max(0, row["cap"] - totals.held - totals.settled),
+            "output_token_limit": row["output_limit"],
+        }
 
     def recovery_balance_in(self, db, budget, owner):
         """Summarize one turn's holds and the available workspace balance."""

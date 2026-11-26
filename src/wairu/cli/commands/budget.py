@@ -37,6 +37,16 @@ def show(budget_id: str, attempts: bool = False) -> None:
         raise typer.BadParameter(str(exc)) from exc
 
 
+@app.command("list")
+def list_budgets() -> None:
+    """List allocated ceilings and available balances in the current workspace."""
+    ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
+    try:
+        typer.echo(json.dumps(ledger.list_balances()))
+    except (ValueError, OSError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 @app.command("quote")
 def quote(ctx: typer.Context, budget_id: str, route: str) -> None:
     """Price a guarded route, or quote each member with pool:NAME."""

@@ -29,6 +29,7 @@ class SwarmLaunchView(Stack):
         self.choice_worker = None
         self.choice_values = []
         self.preset_choices = None
+        self.budget_choices = None
         self.saved_reviewers = None
         self.saved_rows = []
         self.saved_index = None
@@ -74,15 +75,16 @@ class SwarmLaunchView(Stack):
         self.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
 
     def _editor_hint(self):
-        workers = "F2 profiles · F5 reload" if self.launch.reviewed_preset else "F2 workers"
-        return f"Enter launches · {workers} · F6 presets · F4 saved reviewers · Ctrl+J newline · Esc cancels"
+        workers = "F2 profiles · F5 reload" if self.launch.reviewed_preset else "F2 workers · F3 shared route"
+        budget = "" if self.launch.continued else " · F7 budget"
+        return f"Enter launches · {workers} · F4 saved · F6 presets{budget} · Esc cancels"
 
     def _update_sources(self):
         budget = self.launch.budget
         self.budget_label.set_text(plain_output(f"Workspace budget {budget}" if budget else "No workspace budget selected"))
         count = len(self.launch.continued)
-        self.guidance.set_text(f"Continuing {count} saved · separate fresh assignments with a blank line." if count else
-                               "Separate at least two distinct reviewer assignments with a blank line.")
+        self.guidance.set_text(f"Continuing {count} saved · original budget · Ctrl+J for newlines." if count else
+                               "Separate two or more distinct assignments with a blank line · Ctrl+J for newlines.")
 
     def _selection_text(self):
         if preset := self.launch.reviewed_preset:
@@ -172,13 +174,17 @@ class SwarmLaunchView(Stack):
             return
         if self.preset_choices is not None:
             self._select_preset(index)
+        elif self.budget_choices is not None:
+            self.launch.choose_budget(self.budget_choices[index])
+            self._update_sources()
+            self._return_to_editor()
         elif self.saved_reviewers is not None:
             self._open_follow_editor(index)
         elif self.choice_worker is not None:
             self._apply_worker_choice(index)
         elif self.launch.reviewed_preset is not None:
             self._open_profiles(index)
-        elif self._picker_cleanup is None or self._picker_cleanup.done():
+        else:
             self._open_model_picker(index)
 
     def _open_presets(self):
@@ -305,9 +311,34 @@ class SwarmLaunchView(Stack):
             self._update_sources()
             self._show_saved_reviewers(index)
 
-    def _open_model_picker(self, index):
+    def _open_budgets(self):
+        self.status.set_text("Loading workspace budgets…")
+        self.task = asyncio.create_task(self._read_budgets())
+
+    async def _read_budgets(self):
+        from wairu.sessions.spending import format_budget_choice
+
+        try:
+            budgets = await asyncio.to_thread(self.launch.available_budgets)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.status.set_text(plain_output(str(exc)))
+        else:
+            self.budget_choices = [None, *(row["budget_id"] for row in budgets)]
+            inherited = self.launch.inherited_budget or "no budget"
+            labels = [f"Use conversation default · {inherited}", *(format_budget_choice(row) for row in budgets)]
+            current = self.launch.flags.budget
+            selected = self.budget_choices.index(current) if current in self.budget_choices else 0
+            hint = "Enter selects · Esc assignments" if budgets else "Create a budget with wairu budget create · Esc assignments"
+            self._show_options("Choose a workspace budget", hint, labels, selected)
+            self._show_page(self.options, self.roster)
+        finally:
+            self.task = None
+
+    def _open_model_picker(self, index=None):
         from wairu.tui.route_picker import RoutePicker
 
+        if self._picker_cleanup is not None and not self._picker_cleanup.done():
+            return
         picker = RoutePicker(self.launch.session, partial(self._close_model_picker, index), assignment=True)
         self.tree.mount(self, picker.root)
         self.model_picker = picker
@@ -322,10 +353,16 @@ class SwarmLaunchView(Stack):
         if route is not None:
             from wairu.sessions.swarm_routes import worker_grant
 
-            self.model_overrides[self.worker_tasks[index]] = worker_grant(
-                route.provider, route.model, route.effort,
-            ).replace("/", ":", 1)
-        self._show_workers(index)
+            spec = worker_grant(route.provider, route.model, route.effort).replace("/", ":", 1)
+            if index is None:
+                self.launch.flags.model = [spec]
+                self.selection.set_text(self._selection_text())
+            else:
+                self.model_overrides[self.worker_tasks[index]] = spec
+        if index is None:
+            self._return_to_editor()
+        else:
+            self._show_workers(index)
 
     def _open_roles(self, index):
         from wairu.sessions.swarm_roles import worker_catalog
@@ -440,7 +477,7 @@ class SwarmLaunchView(Stack):
                 action = partial(self.model_picker.close, None)
             elif self.task is not None:
                 action = None
-            elif self.preset_choices is not None:
+            elif self.preset_choices is not None or self.budget_choices is not None:
                 action = self._return_to_editor
             elif self.saved_index is not None:
                 action = partial(self._show_saved_reviewers, self.saved_index)
@@ -452,7 +489,7 @@ class SwarmLaunchView(Stack):
                 action = self._return_to_editor
             else:
                 action = partial(self.close, self)
-        elif self.preset_choices is not None:
+        elif self.model_picker is not None or self.preset_choices is not None or self.budget_choices is not None:
             return
         elif self.saved_reviewers is not None:
             if (key == "Delete" and self.task is None and self.saved_index is None
@@ -462,12 +499,16 @@ class SwarmLaunchView(Stack):
                 return
         elif key == "F2" and not self.worker_tasks and self.task is None:
             action = self._open_workers
+        elif key == "F3" and not self.worker_tasks and self.launch.reviewed_preset is None and self.task is None:
+            action = self._open_model_picker
         elif key == "F4" and not self.worker_tasks and self.task is None:
             action = self._open_saved_reviewers
         elif key == "F5" and self.launch.reviewed_preset and not self.worker_tasks and self.task is None:
             action = self._reload_preset
         elif key == "F6" and not self.worker_tasks and self.task is None:
             action = self._open_presets
+        elif key == "F7" and not self.worker_tasks and not self.launch.continued and self.task is None:
+            action = self._open_budgets
         elif (self.worker_tasks and self.task is None and self.model_picker is None and self.choice_worker is None
               and isinstance(index := self.roster.cursor_key, int)):
             if key == "F3" and self.launch.reviewed_preset is None:
@@ -519,6 +560,7 @@ class SwarmLaunchView(Stack):
     def _return_to_editor(self):
         self.worker_tasks = ()
         self.preset_choices = None
+        self.budget_choices = None
         self.saved_reviewers = self.saved_index = None
         self._changed(None)
         self.status.set_text(self._editor_hint())

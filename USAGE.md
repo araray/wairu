@@ -1357,8 +1357,14 @@ two or more distinct assignments separated by a blank line. Use Ctrl+J to
 insert newlines, Enter to queue the review and Esc to discard the draft.
 The heading shows the configured model or preset and the workspace budget.
 You can open the draft with `--model`, `--role`, `--preset`, `--budget` or
-`--request-id`. The draft keeps the launch options it opened with, and a
-queue error leaves the assignments available to edit or retry.
+`--request-id`. A queue error leaves the assignments available to edit or retry.
+
+Press **F3** in the assignment editor to choose one provider, model and effort
+for all fresh assignments that use the shared route. Per-worker selections
+made with F2 take precedence. A named preset supplies its own routes.
+Press **F7** to browse workspace budgets by available balance and output cap,
+or restore the conversation default. Saved reviewers keep their original budget.
+`wairu budget list` shows the same balances in JSON.
 
 Press F2 in the draft to see each assignment's worker model and role. Select a
 worker and press Enter to choose its provider and model, or F3 to choose a
@@ -3812,6 +3818,10 @@ Files must be regular UTF-8 files, up to 8 MiB by default. Trusted config can
 set `wairu.council.workspace_source_max_mib` to an integer from 1 to 64.
 
 ### Stream budgeted council ballots
+
+In the AVUI council brief, select **Budget** to browse this workspace's
+balances and output caps. A council drawn from a budgeted swarm uses that
+swarm's budget.
 
 Add `--guarded-stream` to a council with an existing `--budget ID`. Use it on
 both the preview and the run when passing `--expect-roster`. Every voter and

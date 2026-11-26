@@ -735,11 +735,23 @@ def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_pa
                    "--provider", "deepseek", "--model", replacement.MODEL, "--tui-backend", "avui"]
         with Peer(command, env, tmp_path, 100, tmp_path / "guided-workers.log") as peer:
             peer.terminal(b"Enter sends")
-            options = f"--model review-backend:{replacement.MODEL}"
-            peer.send(f"/swarm launch {options}\r".encode())
+            options = f" --model review-backend:{replacement.MODEL}" if mode == "preset" else ""
+            peer.send(f"/swarm launch{options}\r".encode())
             peer.terminal(b"Launch review swarm")
             peer.send(b"\x1b[200~Check the parser\n\nCheck the serializer\x1b[201~")
             peer.terminal(b"Check the serializer")
+            if mode == "explicit":
+                peer.send(b"\x1bOR")  # F3
+                peer.terminal(b"Choose a worker provider")
+                peer.send(b"review-backend")
+                peer.terminal(b"1 matching provider")
+                peer.send(b"\r")
+                peer.terminal(b"model on review-backend")
+                peer.send(b"\r")
+                chosen = f"Models \u00b7 review-backend:{replacement.MODEL}".encode()
+                if peer.terminal(b"Choose effort", chosen) == b"Choose effort":
+                    peer.send(b"\r")
+                    peer.terminal(chosen)
             if mode == "preset":
                 peer.send(b"\x1b[17~")  # F6
                 peer.terminal(b"Choose a worker preset")
@@ -844,6 +856,10 @@ def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         ledger = BudgetLedger(journal, workspace)
         limited, funded = ledger.create(1, 25), ledger.create(10_000_000_000, 25)
+        other = BudgetLedger(journal, str(tmp_path.parent)).create(500, 25)
+        listing = subprocess.check_output([str(entry), "budget", "list"], cwd=workspace, env=env, timeout=20)
+        assert [row["budget_id"] for row in json.loads(listing)] == [funded, limited]
+        assert other.encode() not in listing
         jobs = ProcessJobs(journal, workspace, "owner")
         command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite", "--session", "owner"]
         command.extend(["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"])
@@ -888,8 +904,21 @@ def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_
                 peer.terminal(ready)
 
             request = uuid4().hex
-            peer.send((f'/swarm launch --task "Funded review A" --task "Funded review B" '
-                       f'--budget {funded} --request-id {request}\r').encode())
+            if backend == "avui":
+                peer.send(f"/swarm launch --request-id {request}\r".encode())
+                peer.terminal(b"Launch review swarm")
+                peer.terminal(f"Workspace budget {limited}".encode())
+                peer.send(b"\x1b[200~Funded review A\n\nFunded review B\x1b[201~")
+                peer.terminal(b"Funded review B")
+                peer.send(b"\x1b[18~")  # F7
+                peer.terminal(b"Choose a workspace budget")
+                peer.terminal(f"{funded} \u00b7 $10 available of $10".encode())
+                peer.send(b"\x1b[B\r")
+                peer.terminal(f"Workspace budget {funded}".encode())
+                peer.send(b"\r")
+            else:
+                peer.send((f'/swarm launch --task "Funded review A" --task "Funded review B" '
+                           f'--budget {funded} --request-id {request}\r').encode())
             completed = result(request)
             assert completed["budget_id"] == funded and completed["state"] == "completed"
             assert len(script.requests) == 2 and not script.failures

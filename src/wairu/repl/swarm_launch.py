@@ -201,6 +201,7 @@ class OperatorSwarmLaunch:
         self.owner = owner
         self.config_path = config_path
         self.default_route = default_route
+        self.inherited_budget = inherited_budget
         self.budget = self._fresh_budget = self.flags.budget or inherited_budget
         self.session = session
         self.reviewed_preset = None
@@ -251,6 +252,17 @@ class OperatorSwarmLaunch:
         args = _inline_submission(self.flags, self.default_route, (), self.continued)
         self.budget, submission = self._bind_follow_up(jobs, args)
         self.reviewed_sources = submission.source_pins
+
+    def available_budgets(self):
+        from wairu.sessions.spending import BudgetLedger
+
+        return BudgetLedger(default_journal(), str(self.workspace)).list_balances()
+
+    def choose_budget(self, budget):
+        if self.continued:
+            raise ValueError("Saved reviewers keep their original workspace budget.")
+        self.flags.budget = budget
+        self.budget = self._fresh_budget = budget or self.inherited_budget
 
     def saved_reviewers(self):
         return recent_saved_reviewers(ProcessJobs(default_journal(), self.workspace, self.owner))

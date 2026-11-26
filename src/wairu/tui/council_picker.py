@@ -44,7 +44,7 @@ from wairu.sessions.council_presets import preset_names, resolve_preset, save_co
 from wairu.sessions.council_roles import bind_voter, role_catalog, voter_system
 from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
 from wairu.sessions.journal import contract_digest, default_journal
-from wairu.sessions.spending import format_usd
+from wairu.sessions.spending import BudgetLedger, format_budget_choice, format_usd
 from wairu.sessions.swarm_reads import inspect_read_evidence, read_confirmation_label, read_receipts
 from wairu.tui.worker_read_view import format_worker_read
 
@@ -804,20 +804,38 @@ class CouncilPicker:
         if self.source_budget:
             self.hint.set_text("Voting uses the source swarm's spending limit.")
             return
+        self.hint.set_text("Loading workspace budgets…")
+        self.pending = asyncio.create_task(self._show_budgets())
 
-        def save(value):
-            self.budget = value or None
-            if self.budget is None:
-                self.guarded_stream = False
-            self.brief()
-
-        self.field("Workspace budget ID", self.budget or "", save, self.brief)
+    async def _show_budgets(self):
+        ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
+        try:
+            budgets = await asyncio.to_thread(ledger.list_balances)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.hint.set_text(plain_output(str(exc)))
+            return
+        choices = []
+        selected = 0
+        for index, row in enumerate(budgets):
+            budget = row["budget_id"]
+            label = format_budget_choice(row)
+            if budget == self.budget:
+                label += " · selected"
+                selected = index
+            choices.append((label, partial(self._set_budget, budget)))
         if self.budget:
-            self.menu(
-                "Workspace budget ID",
-                [("Remove budget", partial(save, "")), ("Back", self.brief)],
-                editing=True,
-            )
+            choices.append(("Remove budget", partial(self._set_budget, None)))
+        choices.append(("Enter budget ID", partial(self.field, "Workspace budget ID", self.budget or "",
+                                                   self._set_budget, self.edit_budget)))
+        self.menu("Choose a workspace budget", [*choices, ("Back", self.brief)])
+        if selected:
+            self.list.move_cursor(selected)
+
+    def _set_budget(self, value):
+        self.budget = value or None
+        if self.budget is None:
+            self.guarded_stream = False
+        self.brief()
 
     def start_preview(self):
         if not self.question or len(self.options) < 2:
