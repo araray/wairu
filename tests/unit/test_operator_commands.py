@@ -141,7 +141,7 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     monkeypatch.setattr(credentials, "_load_provider_config", unexpected)
     monkeypatch.setattr(credentials, "credential_states", unexpected)
     route = "thinkingmachines/inkling-2-mini"
-    instance = SimpleNamespace(default_model="fixture-default", get_supported_parameters=lambda model: {
+    instance = SimpleNamespace(default_model="fixture-default", get_name=lambda: "openrouter", get_supported_parameters=lambda model: {
         "effort": {}, "reasoning_effort": {},
     })
     client = SimpleNamespace(
@@ -190,6 +190,26 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert [text for text, _ in complete("/effort n")] == ["/effort none"]
     assert not complete("/model openrouter:fixture-private-key --e")
 
+    swarm = '/swarm launch --task "Inspect the tests"'
+    assert [text for text, _ in complete(swarm + " --mo")] == [swarm + " --model"]
+    assert [text for text, _ in complete(swarm + " --model openrouter:think")] == [
+        f"{swarm} --model openrouter:{route}",
+    ]
+    continuation = '/swarm launch --continue-worker first "Recheck --draft"'
+    assert [text for text, _ in complete(continuation + " --ta")] == [continuation + " --task"]
+    assert not complete('/swarm launch --task "Still typing --mo')
+    assert not complete(swarm + " --budget workspace --bu")
+    council = '/council run --question "Which route?"'
+    assert [text for text, _ in complete(council + " --seat reviewer=openrouter:think")] == [
+        f"{council} --seat reviewer=openrouter:{route}",
+    ]
+    assert not complete(council + f" --facilitator=openrouter:{route}?effort=h")
+    client.get_chat_model_card = lambda instance, model: SimpleNamespace(capabilities=SimpleNamespace(reasoning=True))
+    assert [text for text, _ in complete(council + f" --facilitator=openrouter:{route}?effort=h")] == [
+        f"{council} --facilitator=openrouter:{route}?effort=high",
+    ]
+    assert complete(council + " --order conc") == [(council + " --order concurrent", "Order of council ballots")]
+
     client.config["providers"]["openrouter"]["base_url"] = "https://different.example/v1"
     session.get_session_info = lambda: {"provider": "openrouter", "model": "fixture-default"}
     assert not complete("/model openrouter:think")
@@ -205,6 +225,21 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     ]
     session._completion_catalog_scopes.clear()
     assert not complete("/model openrouter:fixture-only/")
+
+
+def test_roster_preset_completions_use_local_names(monkeypatch):
+    from wairu.sessions import council_presets
+
+    config = {"wairu": {"swarm": {"presets": {"review-team": {}}}, "council": {}}}
+    monkeypatch.setattr("wairu.config.resolver.resolve_config", lambda *args, **kwargs: SimpleNamespace(values=config))
+    monkeypatch.setattr(council_presets, "council_presets_for_profile", lambda path, section: {
+        "presets": {"review-panel": {}},
+    })
+    complete = REPLCommandHandler(SimpleNamespace(config_path=None)).registry.complete
+    assert [text for text, _ in complete("/swarm launch --preset re")] == ["/swarm launch --preset review-team"]
+    assert [text for text, _ in complete("/swarm presets re")] == ["/swarm presets review-team"]
+    assert [text for text, _ in complete("/council run --preset re")] == ["/council run --preset review-panel"]
+    assert [text for text, _ in complete("/council presets --forget re")] == ["/council presets --forget review-panel"]
 
 
 def test_file_history_ignores_potential_secret_input(tmp_path):

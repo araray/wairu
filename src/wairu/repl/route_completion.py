@@ -87,18 +87,35 @@ def _provider_setup_options(context):
     ) if flag not in used and (flag not in auth_flags or not auth_flags & used)]
 
 
-def route_argument_completions(session, command, suffix):
-    """Use only public provider definitions and already-loaded model metadata."""
-    if command not in _ROUTE_COMMANDS or not callable(getattr(session, "get_session_info", None)):
-        return []
-    stem, space, fragment = suffix.rpartition(" ")
-    context = stem.split()
+def _inventory(session):
     client = getattr(session, "_llmcore", None)
     configured = {
         **getattr(session, "_completion_providers", {}),
         **configured_providers(session, config=getattr(client, "config", None) or {}),
     }
     providers = [name for name in route_candidates(session, configured=configured) if provider_instance_name(name) == name]
+    return client, configured, providers
+
+
+def worker_route_completions(session, fragment):
+    _, configured, providers = _inventory(session)
+    route, sep, effort = fragment.partition("?effort=")
+    if not sep:
+        return list(_model_options(session, fragment, providers, configured, main=False))
+    provider, _, model = split_model_reference(route, providers)
+    if not provider or model not in route_candidates(session, provider, configured=configured):
+        return []
+    return [(f"{route}{sep}{level}", "Reasoning effort") for level in worker_effort_choices(session, provider, model)
+            if level != "default" and level.startswith(effort.casefold())]
+
+
+def route_argument_completions(session, command, suffix):
+    """Use only public provider definitions and already-loaded model metadata."""
+    if command not in _ROUTE_COMMANDS or not callable(getattr(session, "get_session_info", None)):
+        return []
+    stem, space, fragment = suffix.rpartition(" ")
+    context = stem.split()
+    client, configured, providers = _inventory(session)
     loaded = set(client.get_available_providers()) if client is not None else set()
     if command == "provider" and context and context[0].casefold() == "add":
         options = _provider_setup_options(context)

@@ -63,6 +63,10 @@ def _entries(section):
     return presets
 
 
+def swarm_preset_names(section):
+    return sorted(name for name in _entries(section) if _name(name))
+
+
 def swarm_preset_rows(section, runtime, selector=None):
     names = [selector] if selector is not None else sorted(_entries(section))
     return [resolve_swarm_preset(section, runtime, name) for name in names]

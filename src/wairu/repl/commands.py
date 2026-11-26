@@ -264,19 +264,23 @@ class REPLCommandHandler:
 
     def __init__(self, session: "REPLSession"):
         self.session = session
-        self.registry = CommandRegistry(_argument_options=self._route_argument_options)
+        self.registry = CommandRegistry(_argument_options=self._argument_options)
         # Most recent /resume listing — indexes given to ``/resume <n>``
         # resolve against it.
         self._resume_listing: Optional[list[Any]] = None
         self._register_builtin_commands()
 
-    def _route_argument_options(self, command: str, suffix: str) -> list[tuple[str, str]]:
-        from wairu.repl.route_completion import route_argument_completions
-
+    def _argument_options(self, command: str, suffix: str) -> list[tuple[str, str]]:
         try:
+            if command in {"swarm", "council"}:
+                from wairu.repl.multi_agent_completion import multi_agent_completions
+
+                return multi_agent_completions(self.session, command, suffix)
+            from wairu.repl.route_completion import route_argument_completions
+
             return route_argument_completions(self.session, command, suffix)
         except Exception as exc:
-            logger.debug("Route argument completion unavailable (%s)", type(exc).__name__)
+            logger.debug("Command argument completion unavailable (%s)", type(exc).__name__)
             return []
 
     def _register_builtin_commands(self) -> None:

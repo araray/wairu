@@ -46,7 +46,7 @@ class SlashMenu(Stack):
         self.draft, self.candidates = draft, candidates
         self.selected = self.dismissed = False
         self.options.model.replace_all([
-            {"id": idx, "label": text.strip() + (f" · {help_text}" if help_text else "")}
+            {"id": idx, "label": self.label(text) + (f" · {help_text}" if help_text else "")}
             for idx, (text, help_text) in enumerate(candidates)
         ])
         self.options.move_cursor_edge(False)
@@ -63,11 +63,15 @@ class SlashMenu(Stack):
         self._show_hint()
 
     def _show_hint(self):
-        value = self.candidates[self.options.cursor_key or 0][0].strip()
+        value = self.label(self.candidates[self.options.cursor_key or 0][0])
         if self.selected:
             self.hint.set_text(f"Enter inserts · {value} · Esc closes")
         else:
             self.hint.set_text(f"Tab completes · {value} · ↑↓ choose · Esc closes")
+
+    def label(self, candidate):
+        stem, space, _ = self.draft.rpartition(" ")
+        return candidate.removeprefix(stem + space).strip()
 
     def completion(self):
         if self.selected:

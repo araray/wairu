@@ -1350,6 +1350,14 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         assert host.composer.value == "/" and host.composer.tree.focused_widget is host.composer
 
         host.composer.set_text("")
+        assignment = '/swarm launch --task "Only in the draft"'
+        assert host.composer.insert(assignment + " --mo")
+        await until(lambda: "Tab completes · --model" in backend.plain_text())
+        assert host.slash_menu.options.model.at(0)["label"] == "--model · Choose a worker route"
+        keypress("Tab")
+        await until(lambda: host.composer.value == assignment + " --model ")
+
+        host.composer.set_text("")
         assert host.composer.insert("/prov")
         await until(lambda: "Alias for /provider" in backend.plain_text())
         keypress("Down")

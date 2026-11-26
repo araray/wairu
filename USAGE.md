@@ -3426,6 +3426,12 @@ pending request. Use `/cancel` during a turn and `/quit` to leave. The preview
 uses the existing Wairu session, permissions and slash commands. The AVUI
 checkout's wheel currently carries version 0.0.0. The tested consumer used Python 3.12.
 
+In AVUI, the slash menu completes flags and locally available preset names for
+`/swarm launch` and `/council run`. Complete a provider-qualified route in
+`/swarm launch --model` or `/council run --seat reviewer=`, then type `?effort=`
+to browse supported effort levels for that route. Tab inserts the selection and
+preserves earlier arguments in the draft.
+
 ### Consult a model council
 
 Supply a question file, alternatives and named seats. Replace the example route

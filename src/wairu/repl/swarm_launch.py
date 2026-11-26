@@ -153,15 +153,30 @@ _LAUNCH_USAGE = ('Use /swarm launch --task "PROMPT" [--task "PROMPT" ...], '
                  'add --continue-worker WORKER "INSTRUCTION" to include saved reviewers, '
                  'or use --manifest PATH. Use --draft in AVUI to write fresh assignments.')
 
+LAUNCH_OPTIONS = {
+    "--manifest": (1, False, "Read assignments from a local manifest"),
+    "--budget": (1, False, "Use a workspace spending budget"),
+    "--preset": (1, False, "Choose a configured swarm preset"),
+    "--request-id": (1, False, "Use an explicit request ID"),
+    "--role": (1, False, "Assign one Grimoire role to the workers"),
+    "--task": (1, True, "Add a worker assignment"),
+    "--model": (1, True, "Choose a worker route"),
+    "--continue-worker": (2, True, "Continue a saved worker with a new assignment"),
+    "--draft": (0, False, "Open an assignment draft in AVUI"),
+}
+
 
 def _launch_flags(arguments):
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
-    for flag in ("--manifest", "--budget", "--preset", "--request-id", "--role"):
-        parser.add_argument(flag)
-    for flag in ("--task", "--model"):
-        parser.add_argument(flag, action="append")
-    parser.add_argument("--continue-worker", action="append", nargs=2, default=[])
-    parser.add_argument("--draft", action="store_true")
+    for flag, (arity, repeated, help_text) in LAUNCH_OPTIONS.items():
+        options = {"help": help_text}
+        if not arity:
+            options["action"] = "store_true"
+        elif repeated:
+            options["action"] = "append"
+            if arity > 1:
+                options.update(nargs=arity, default=[])
+        parser.add_argument(flag, **options)
     try:
         flags, rest = parser.parse_known_args(shlex.split(arguments))
     except argparse.ArgumentError as exc:
