@@ -775,6 +775,28 @@ async def test_required_feedback_refuses_a_guarded_route_before_reserving(routes
     assert ledger.status(budget, attempts=True)["attempts"] == []
 
 
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+def test_recorded_council_usage_labels_only_matching_provider_samples(routes, observations):
+    config, sends = routes
+    sends.usage_override = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11,
+                            "prompt_tokens_details": {"cached_tokens": 2}}
+    memo = cli([
+        "--config", str(config), "council", "run", "--record",
+        "--question", "Review an unmetered ballot", "--option", "A", "--option", "B",
+        "--seat", "reader=kimi/kimi-fixture", "--seat", "critic=deepseek/deepseek-fixture",
+    ])
+    requests = len(sends)
+    usage = cli(["council", "usage", memo["council_id"], "--attempts"])
+    by_seat = {row["seat"]: row["usage"] for row in usage["observations"]}
+    assert by_seat["critic"] == {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11,
+                                 "token_source": "provider", "cached_tokens": 2}
+    assert "token_source" not in by_seat["reader"]
+    assert usage["token_sources"]["provider"] == 1
+    assert usage["cached_input_tokens"] == 2 and usage["cached_input_samples"] == 1
+    assert len(sends) == requests
+    assert sum(path.endswith("/chat/completions") for path, _ in sends) == 2
+
+
 @pytest.mark.parametrize("capture_context", [False, True])
 def test_council_trace_links_guarded_dispatches_to_their_seats(routes, observations, capture_context):
     if capture_context:

@@ -418,7 +418,7 @@ async def test_saved_swarm_usage_checks_background_job_bindings_and_counts_ledge
     current = session()
     rows = dict(await usage_rows(current, "session"))
     assert rows["Saved swarm"] == "1 batch (1 background) · 5 in / 2 out · 1/2 records"
-    assert rows["Saved swarm · review-account/review-model"] == "5 in / 2 out · 1/2 records"
+    assert rows["Saved swarm · review-account/review-model"] == "5 in / 2 out · 1/2 records · 1 from spending receipts"
     assert rows["Saved swarm token sources"] == "1 from spending receipts"
     assert rows["Saved swarm unresolved"] == "1 record"
     assert rows["Saved swarm spending · USD"] == "$0.009 settled · $0.04 held ($0.04 unconfirmed)"

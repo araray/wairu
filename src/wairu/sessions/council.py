@@ -54,7 +54,7 @@ from wairu.sessions.council_sources import (
     MIXED_SCHEMA, WORKSPACE_SCHEMA, WORKSPACE_SOURCE_PROTOCOL, bind_citations, granted_references,
     mixed_sources, passage_type, scoped_ballots, scoped_material, source_origin,
 )
-from wairu.sessions.council_usage import council_budget_snapshot, council_owner_prefix
+from wairu.sessions.council_usage import CouncilUsageObservation, council_budget_snapshot, council_owner_prefix
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
 from wairu.sessions.recorded_provider import observe_provider_options, record_provider_outcomes
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
@@ -359,6 +359,7 @@ async def _ask(
         except ValueError as exc:
             return {**record, "status": "pool_changed", "error": str(exc)}
     destinations = seat.destination_bindings()
+    observed_usage = CouncilUsageObservation()
     try:
         chat = llm.chat_with_usage
         observation = trace.provider_options(
@@ -368,6 +369,7 @@ async def _ask(
         async with provider_capture or nullcontext() as diagnostics:
             if diagnostics is not None:
                 observation = observe_provider_options(chat, observation, diagnostics)
+            observation = observed_usage.options(chat, observation)
             request = chat(
                 brief,
                 system_message=system,
@@ -418,6 +420,7 @@ async def _ask(
         "prompt_tokens": usage.prompt_tokens,
         "completion_tokens": usage.completion_tokens,
         "total_tokens": usage.total_tokens,
+        **observed_usage.counts(usage, provider, guarded=guard is not None),
     }
     if record["resolved"] is None:
         return {**record, "status": "identity_unknown", **({} if seat.pool else {"response": text})}

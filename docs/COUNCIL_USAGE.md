@@ -40,6 +40,12 @@ unmetered council. `--attempts` shows the round, participant, request number,
 and journal sequence. It labels the requested route when the serving route
 is unavailable.
 
+A completed request uses provider-reported counts from llmcore's terminal
+observation when it matches the reply's serving route. The report shows
+any matching provider cache-read count separately. Older replies and
+replies without matching evidence appear as stored counts with unverified
+source. Metered totals identify their spending receipts as the source.
+
 Qualification includes two councils sharing a real local ledger, a killed
 synthesis, an authorized retry, a later settlement, an older unmetered
 journal and the AVUI inspection command. Provider responses in these cases
@@ -55,3 +61,4 @@ Archive destinations count as history bindings. The view uses a budgeted
 council's ledger attempts, or its recorded voter and facilitator requests
 when it has no budget. The unresolved count includes starts without a return.
 The council subtotal appears separately from the shared workspace budget.
+The conversation view shows the same token source and cache-read coverage.

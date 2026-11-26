@@ -84,6 +84,7 @@ def test_unmetered_history_counts_returned_usage_without_pricing_or_carries(tmp_
     assert not report["metered"] and report["settled"] is report["held"] is None
     assert [row["sequence"] for row in report["observations"]] == [2, 4]
     assert (report["input_tokens"], report["output_tokens"], report["usage_samples"]) == (11, 3, 1)
+    assert report["token_sources"] == {"recorded": 1}
 
 
 def test_unmetered_usage_keeps_unconfirmed_starts_when_a_revised_brief_returns(tmp_path, monkeypatch):
@@ -119,7 +120,7 @@ def test_unmetered_usage_keeps_unconfirmed_starts_when_a_revised_brief_returns(t
     assert rows["Saved councils"] == "1 council · 11 in / 3 out · 1/2 records"
     assert rows["Saved councils unresolved"] == "1 record"
     assert rows["Saved councils · Serving route unavailable"] == "Tokens unavailable · 1 record"
-    assert rows["Saved councils · lab/team/model:tag"] == "11 in / 3 out · 1/1 records"
+    assert rows["Saved councils · lab/team/model:tag"] == "11 in / 3 out · 1/1 records · 1 from stored counts"
     assert _saved_council_rows(workspace, "other") == []
 
 
@@ -143,7 +144,7 @@ def test_conversation_usage_joins_legacy_history_and_uses_one_source_per_council
     ledger = BudgetLedger(journal, workspace)
     budget, current, legacy = ledger.create(10_000, 8), uuid4().hex, uuid4().hex
     ballot = {"seat": "analyst", "status": "voted", "resolved": "fixture:team/model", "configured_instance": "lab",
-              "usage": {"prompt_tokens": 11, "completion_tokens": 3}}
+              "usage": {"prompt_tokens": 11, "completion_tokens": 3, "token_source": "provider", "cached_tokens": 4}}
     append(journal, workspace, current, 0, "council.opened", {"conversation_id": "owner", "budget_id": budget},
            parent="session/live-history")
     append(journal, workspace, current, 1, "seat.returned", {"round": 1, "record": ballot}, parent="session/live-history")
@@ -174,6 +175,8 @@ def test_conversation_usage_joins_legacy_history_and_uses_one_source_per_council
     assert usage["councils"] == 2 and usage["usage_entries"] == 3
     assert (usage["input_tokens"], usage["output_tokens"], usage["usage_samples"]) == (16, 6, 2)
     assert usage["states"] == {"settled": 1, "unknown": 1, "voted": 1}
+    assert usage["token_sources"] == {"ledger": 1, "provider": 1}
+    assert usage["cached_input_tokens"] == 4 and usage["cached_input_samples"] == 1
     assert usage["spending"]["settled"] == 19
     assert usage["spending"]["held"] == usage["spending"]["unconfirmed_hold"] == quote.ceiling_nusd
     assert set(usage["routes"]) == {UsageRoute("fixture", "text", "direct"), UsageRoute("fixture", "team/model", "lab")}

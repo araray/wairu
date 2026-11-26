@@ -35,6 +35,12 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
+_TOKEN_SOURCE_LABELS = {"provider": "provider-reported", "ledger": "from spending receipts", "recorded": "from stored counts"}
+
+
+def format_token_sources(sources: dict) -> str:
+    return " · ".join(f"{count:,} {label}" for key, label in _TOKEN_SOURCE_LABELS.items() if (count := sources.get(key)))
+
 
 @dataclass(frozen=True)
 class UsageRoute:

@@ -16,7 +16,7 @@ from pathlib import Path
 from wairu import __version__
 from wairu.sessions.context_observation import read_live_context, read_saved_context
 from wairu.sessions.provider_tool_usage import saved_provider_usage
-from wairu.sessions.usage import UsageRoute, UsageTally, estimate_route_cost, nonnegative_usd
+from wairu.sessions.usage import UsageRoute, UsageTally, estimate_route_cost, format_token_sources, nonnegative_usd
 
 logger = logging.getLogger(__name__)
 Rows = list[tuple[str, str]]
@@ -922,18 +922,13 @@ def _turn_swarm_rows(workspace: str, parent: str, turn_id: str, *, details: bool
 
 
 def _swarm_usage_rows(label: str, report: dict, *, details: bool = True) -> Rows:
-    from wairu.sessions.swarm_usage import format_swarm_token_sources
-
     batches = report["batches"]
     scope = f"{batches:,} {'batch' if batches == 1 else 'batches'}"
     if background := report.get("background_batches"):
         scope += f" ({background:,} background)"
     if jobs := report.get("jobs"):
         scope += f" · {len(jobs):,} {'job' if len(jobs) == 1 else 'jobs'} admitted"
-    rows = _saved_coordination_rows(label, scope, report, details=details)
-    if details and (sources := format_swarm_token_sources(report.get("token_sources", {}))):
-        rows.insert(1, (f"{label} token sources", sources))
-    return rows
+    return _saved_coordination_rows(label, scope, report, details=details)
 
 
 def _saved_council_rows(workspace: str, parent: str | None) -> Rows:
@@ -966,6 +961,10 @@ def _saved_coordination_rows(label: str, scope: str, report: dict, *, details: b
         return detail
 
     rows = [(label, f"{scope} · {token_summary(report)}")]
+    if details and (sources := format_token_sources(report.get("token_sources", {}))):
+        rows.append((f"{label} token sources", sources))
+    if details and (samples := report.get("cached_input_samples")):
+        rows.append((f"{label} cache read", f"{report['cached_input_tokens']:,} tokens · {samples:,}/{report['usage_entries']:,} records"))
     if unconfirmed := sum(report["states"].get(state, 0) for state in ("started", "unknown", "unconfirmed")):
         rows.append((f"{label} unresolved", _records(unconfirmed)))
     if spending := report["spending"]:
@@ -973,7 +972,11 @@ def _saved_coordination_rows(label: str, scope: str, report: dict, *, details: b
                      f"{format_usd(spending['settled'])} settled · {format_usd(spending['held'])} held "
                      f"({format_usd(spending['unconfirmed_hold'])} unconfirmed)"))
     if details:
-        rows.extend((f"{label} · {name}", token_summary(totals)) for name, totals in _named_routes(report["routes"]))
+        for name, totals in _named_routes(report["routes"]):
+            summary = token_summary(totals)
+            if sources := format_token_sources(totals.get("token_sources", {})):
+                summary += f" · {sources}"
+            rows.append((f"{label} · {name}", summary))
     return rows
 
 

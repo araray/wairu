@@ -21,12 +21,12 @@ from wairu.sessions.swarm_submissions import operator_admission
 from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader, swarm_worker_turns
 from wairu.sessions.swarm_wake import recorded_wake_source
 from wairu.sessions.usage import UsageRoute
+from wairu.sessions.usage import format_token_sources as format_swarm_token_sources
 
 SWARM_USAGE = "wairu.swarm.usage.v1"
 _OWNER = re.compile(r"generation/([1-9][0-9]*)/member/([1-9][0-9]*)")
 _HELD = {"reserved", "started", "unknown"}
 _UNCONFIRMED = {"started", "unknown"}
-_TOKEN_SOURCE_LABELS = {"provider": "provider-reported", "ledger": "from spending receipts", "recorded": "from stored counts"}
 _BUFFERED_END = {
     "attempt.settled": "observed",
     "attempt.reconciled": "reconciled",
@@ -347,10 +347,6 @@ def parse_swarm_usage_args(args: str) -> tuple[str, dict]:
 def swarm_usage_command(args: str) -> dict:
     batch, options = parse_swarm_usage_args(args)
     return local_swarm_usage(batch, **options)
-
-
-def format_swarm_token_sources(sources: dict) -> str:
-    return " · ".join(f"{count:,} {label}" for key, label in _TOKEN_SOURCE_LABELS.items() if (count := sources.get(key)))
 
 
 def _summary(row: dict) -> str:

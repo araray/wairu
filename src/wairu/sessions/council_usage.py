@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 from collections import Counter, defaultdict
@@ -10,7 +11,7 @@ from uuid import UUID
 from wairu.sessions.council_history import conversation_councils_in
 from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.spending import BudgetLedger, format_usd
-from wairu.sessions.usage import UsageRoute
+from wairu.sessions.usage import UsageRoute, format_token_sources
 
 _OWNER = re.compile(
     r"(?:revision/(?P<revision>[1-9][0-9]*)/)?round/(?P<round>[1-9][0-9]*)/"
@@ -18,6 +19,56 @@ _OWNER = re.compile(
 )
 _HELD = frozenset({"reserved", "started", "unknown"})
 _UNCONFIRMED = frozenset({"started", "unknown"})
+
+
+class CouncilUsageObservation:
+    """Collect the terminal usage observation belonging to one council call."""
+
+    def __init__(self):
+        self.terminal = None
+
+    def options(self, method, options):
+        prior = options.get("attempt_observer")
+        if prior is None:
+            try:
+                if "attempt_observer" not in inspect.signature(method).parameters:
+                    return options
+            except (TypeError, ValueError):
+                return options
+
+        def observe(event):
+            phase = getattr(event, "phase", None)
+            if phase == "resolved":
+                self.terminal = None
+            elif phase == "finished":
+                from wairu.sessions.trace_provider import provider_fields
+
+                self.terminal = None
+                if getattr(event, "outcome", None) == "returned":
+                    try:
+                        self.terminal = provider_fields(event)
+                    except ValueError:
+                        pass
+            return prior(event) if prior is not None else None
+
+        return {**options, "attempt_observer": observe}
+
+    def counts(self, usage, provider, *, guarded):
+        fields = self.terminal
+        expected = {"provider": provider, "configured_instance": getattr(usage, "configured_instance", None),
+                    "model": usage.model}
+        if fields is None or any(value is None or fields.get(key) != value for key, value in expected.items()):
+            return {}
+        prompt, completion = fields.get("prompt_tokens"), fields.get("completion_tokens")
+        if prompt is None or completion is None:
+            return {}
+        if guarded and (prompt, completion) != (usage.prompt_tokens, usage.completion_tokens):
+            return {}
+        counts = {"prompt_tokens": prompt, "completion_tokens": completion,
+                  "total_tokens": prompt + completion, "token_source": "provider"}
+        if (cached := fields.get("cached_prompt_tokens")) is not None and cached <= prompt:
+            counts["cached_tokens"] = cached
+        return counts
 
 
 def council_owner_prefix(council_id: str) -> str:
@@ -88,6 +139,8 @@ def _observations(db, council_id):
 
 def _total(rows: list[dict], metered: bool) -> dict:
     input_tokens = output_tokens = samples = 0
+    cached_tokens = cached_samples = 0
+    sources = Counter()
     for row in rows:
         if usage := row["usage"]:
             prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
@@ -95,12 +148,20 @@ def _total(rows: list[dict], metered: bool) -> dict:
                 input_tokens += prompt
                 output_tokens += completion
                 samples += 1
+                source = "ledger" if "id" in row else "provider" if usage.get("token_source") == "provider" else "recorded"
+                sources[source] += 1
+                cached = usage.get("cached_tokens")
+                if source == "provider" and type(cached) is int and 0 <= cached <= prompt:
+                    cached_tokens += cached
+                    cached_samples += 1
     return {
         "states": dict(Counter(row["state"] for row in rows)),
         "settled": sum(row["settled"] or 0 for row in rows) if metered else None,
         "held": sum(row["held"] for row in rows) if metered else None,
         "unconfirmed_hold": sum(row["unconfirmed_hold"] for row in rows) if metered else None,
         "usage_samples": samples, "input_tokens": input_tokens, "output_tokens": output_tokens,
+        "token_sources": dict(sources),
+        **({"cached_input_tokens": cached_tokens, "cached_input_samples": cached_samples} if cached_samples else {}),
     }
 
 
@@ -216,6 +277,10 @@ def format_council_usage(report: dict) -> str:
     lines.append(spend_line(report) if report["metered"] else "Cost unavailable · no metered budget")
     if report["usage_samples"]:
         lines.append(f"Known tokens · {_tokens(report)}")
+    if sources := format_token_sources(report.get("token_sources", {})):
+        lines.append(f"Token sources · {sources}")
+    if samples := report.get("cached_input_samples"):
+        lines.append(f"Provider cache read · {report['cached_input_tokens']:,} tokens · {samples:,} records")
     if report["states"]:
         lines.append(" · ".join(f"{count} {state.replace('_', ' ')}" for state, count in report["states"].items()))
     for row in report["participants"]:
