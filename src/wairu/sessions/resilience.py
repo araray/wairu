@@ -163,6 +163,8 @@ def _classify_llmcore(exc: BaseException, exc_mod: Any) -> Optional[ErrorClass]:
 
 def _classify_generic(exc: BaseException) -> ErrorClass:
     """Classification fallback keyed on stdlib types and common attributes."""
+    if isinstance(exc, TypeError):
+        return ErrorClass.FATAL
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return ErrorClass.TRANSIENT
     if isinstance(exc, ConnectionError):

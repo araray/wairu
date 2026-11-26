@@ -1382,7 +1382,7 @@ class TestDispatcherStreaming:
         assert "".join(tokens) == "async ok"
 
     async def test_backend_without_stream_kwarg_falls_back(self):
-        """A backend whose chat() rejects stream= disables streaming for good."""
+        """A legacy signature selects buffered chat before dispatch."""
         tokens: list[str] = []
         # FakeLLMCore.chat has no stream parameter → TypeError on first try.
         llm = FakeLLMCore(chat_texts=["plain one", "plain two"], raw_seq=[None, None])
@@ -1392,8 +1392,26 @@ class TestDispatcherStreaming:
         assert r1.response_text == "plain one"
         assert r2.response_text == "plain two"
         assert tokens == []  # nothing ever streamed
-        assert d._stream_unsupported is True
         assert len(llm.chat_calls) == 2  # failed stream attempts never bound
+
+    async def test_stream_error_does_not_resend_or_disable_the_next_route(self):
+        calls = []
+        tokens = []
+
+        class Backend(StreamingFakeLLMCore):
+            async def chat(self, *, provider_name=None, stream=False, **kwargs):
+                calls.append((provider_name, stream))
+                if provider_name == "broken":
+                    raise TypeError("could not decode the rate limit header after dispatch")
+                return await super().chat(provider_name=provider_name, stream=stream, **kwargs)
+
+        dispatcher = ToolDispatcher(Backend(["streamed on the new route"], [None]), "sid", on_token=tokens.append)
+        with pytest.raises(TypeError, match="after dispatch"):
+            await dispatcher.run_turn("hi", "SYS", provider="broken")
+        assert calls == [("broken", True)] and not tokens
+        result = await dispatcher.run_turn("hi again", "SYS", provider="healthy")
+        assert calls == [("broken", True), ("healthy", True)]
+        assert "".join(tokens) == result.response_text == "streamed on the new route"
 
     async def test_backend_ignoring_stream_treated_as_non_streamed(self):
         tokens: list[str] = []

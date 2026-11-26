@@ -436,8 +436,10 @@ class TestToolDispatchLoop:
 
         # Should not crash — error captured
         assert result["phase"] == "act"
-        assert result["tools_executed"][0]["success"] is False
-        assert "disk full" in result["tools_executed"][0]["error"]
+        [failure] = result["tools_executed"]
+        assert failure["success"] is False
+        assert failure["error_code"] == "execution_failed"
+        assert failure["error"] == "Tool write_file failed while executing."
 
     @pytest.mark.asyncio
     async def test_max_tool_rounds_respected(self):

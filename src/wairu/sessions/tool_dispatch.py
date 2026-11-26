@@ -1045,7 +1045,7 @@ async def execute_tool(
         ``error`` and ``error_code`` keys.
     """
     handler = tool_def.handler
-    if not _accepts_tool_arguments(handler, arguments):
+    if not _accepts_arguments(handler, arguments):
         return _invalid_handler_arguments(tool_def.name)
     return await _run_tool_invocation(
         lambda: handler(**arguments),
@@ -1086,9 +1086,9 @@ async def execute_source_tool(
     )
 
 
-def _accepts_tool_arguments(handler, arguments):
+def _accepts_arguments(callable_obj, arguments):
     try:
-        signature = inspect.signature(handler)
+        signature = inspect.signature(callable_obj)
     except (TypeError, ValueError):
         return True
     try:
@@ -1567,17 +1567,12 @@ class ToolDispatcher:
         self._undo_manager = undo_manager
         # F3: user-configured [wairu.hooks] pre/post-tool commands.
         self._hooks = hooks
-        # Set when the backend rejects stream= (TypeError) — never retried.
-        self._stream_unsupported = False
         # F12: per-session usage accounting.  Every chat call records into
         # the tally — via llmcore's chat_with_usage when available, else
         # best-effort from the per-session introspection cache.  The tally
         # deliberately survives attach_session(): it meters THIS process
         # run, not any one llmcore session.
         self._usage_tally = UsageTally()
-        # Set when the backend rejects chat_with_usage (TypeError) — the
-        # dispatcher then permanently falls back to plain chat().
-        self._usage_unsupported = False
         # R-2: [wairu.protocol] tool_role guard ("auto" uses native tool-role
         # feedback when llmcore supports it; "off" forces the legacy text
         # path).  Support detection runs once, lazily, and is cached.
@@ -3766,7 +3761,7 @@ class ToolDispatcher:
     def _can_stream_recorded_tools(self, options: dict[str, Any], *, use_preferences: bool = True) -> bool:
         return (
             (not use_preferences or (self._stream_tools and self._on_token is not None))
-            and self.coding_loop and not self._stream_unsupported
+            and self.coding_loop
             and self._member_route is None and self._request_schedule is None and self._spend_guard is None
             and (bool(options.get("tools")) or bool(options.get("required_tool_result_ids")))
             and "context_recovery" not in options and self._retains_tool_requests()
@@ -4594,7 +4589,7 @@ class ToolDispatcher:
                     continue
 
             execution_arguments = call["arguments"]
-            if tool_source is None and not _accepts_tool_arguments(tool_def.handler, execution_arguments):
+            if tool_source is None and not _accepts_arguments(tool_def.handler, execution_arguments):
                 if recorder:
                     recorder.tool_event("call.blocked", ref)
                 await self._emit_tool_activity(call["name"], call["arguments"], "error")
@@ -5513,8 +5508,16 @@ class ToolDispatcher:
     def _supports_required_feedback(self) -> bool:
         return self._supports_chat_field("required_tool_result_ids")
 
+    def _usage_method(self):
+        # This optional entry point must be exposed by the client. Probing a
+        # dynamic attribute alone cannot establish a dispatch capability.
+        if inspect.getattr_static(self._llmcore, "chat_with_usage", None) is None:
+            return None
+        method = self._llmcore.chat_with_usage
+        return method if callable(method) else None
+
     def _supports_chat_field(self, field: str) -> bool:
-        with_usage = getattr(self._llmcore, "chat_with_usage", None)
+        with_usage = self._usage_method()
         return _accepts_kwarg(self._llmcore.chat, field) and (
             with_usage is None or _accepts_kwarg(with_usage, field)
         )
@@ -5534,8 +5537,8 @@ class ToolDispatcher:
         chat = getattr(self._llmcore, "chat", None)
         if chat is None or not _accepts_kwarg(chat, "extra_messages"):
             return False
-        chat_with_usage = getattr(self._llmcore, "chat_with_usage", None)
-        if chat_with_usage is not None and not self._usage_unsupported:
+        chat_with_usage = self._usage_method()
+        if chat_with_usage is not None:
             return _accepts_kwarg(chat_with_usage, "extra_messages")
         return True
 
@@ -5561,8 +5564,8 @@ class ToolDispatcher:
         chat = getattr(self._llmcore, "chat", None)
         if chat is None or not _accepts_kwarg(chat, "extra_messages"):
             return False
-        chat_with_usage = getattr(self._llmcore, "chat_with_usage", None)
-        if chat_with_usage is not None and not self._usage_unsupported:
+        chat_with_usage = self._usage_method()
+        if chat_with_usage is not None:
             return _accepts_kwarg(chat_with_usage, "extra_messages")
         return True
 
@@ -5907,14 +5910,14 @@ class ToolDispatcher:
                 kwargs["observe_tool_results"] = self._observe_result_ids
             chat = self._llmcore.chat
             keyed = "completion_key" in kwargs
-            try:
-                response = await chat(stream=True, **kwargs, **self._provider_trace_options(chat))
-            except TypeError as e:
-                if keyed:
-                    raise UnsettledTurn("provider_outcome_unknown", "The recorded model stream could not be opened") from e
-                logger.debug("Streaming unsupported by llmcore backend: %s", e)
-                self._stream_unsupported = True
-            else:
+            stream_args = {**kwargs, **self._provider_trace_options(chat), "stream": True}
+            if _accepts_arguments(chat, stream_args):
+                try:
+                    response = await chat(**stream_args)
+                except TypeError as exc:
+                    if keyed:
+                        raise UnsettledTurn("provider_outcome_unknown", "The recorded model stream could not be opened") from exc
+                    raise
                 if hasattr(response, "__aiter__"):
                     try:
                         async with aclosing(response) if keyed else nullcontext():
@@ -5945,6 +5948,8 @@ class ToolDispatcher:
                     raise UnsettledTurn("provider_outcome_unknown", "The recorded model request returned no stream")
                 await self._record_usage_from_context_info()
                 return response
+            if keyed:
+                raise UnsettledTurn("contract_changed", "The client cannot open the recorded model stream")
         return await self._chat_nonstreaming(kwargs)
 
     async def _read_stream_completion(self, kwargs, text):
@@ -5963,7 +5968,7 @@ class ToolDispatcher:
     def _can_stream_chat(self, options: dict[str, Any], *, use_preferences: bool = True) -> bool:
         return (
             (not use_preferences or self._on_token is not None)
-            and options["tools"] is None and not self._stream_unsupported
+            and options["tools"] is None
             and self._member_route is None and self._request_schedule is None and self._spend_guard is None
             and not options.get("required_tool_result_ids")
             and not any(key in options for key in (
@@ -5978,38 +5983,24 @@ class ToolDispatcher:
         (tools, session id, staged items, ``save_session`` all compose) but
         additionally returns the per-call :class:`llmcore.usage.ChatUsage`,
         which is folded into :attr:`usage_tally`.  Backends without it
-        (older llmcore, simple test doubles) permanently fall back to plain
-        ``chat()`` with best-effort usage from the introspection cache.
+        fall back to plain ``chat()`` when capability or argument binding
+        rules out calling the usage API before dispatch.
         """
         required_context = kwargs.get("required_tool_result_ids") or (
             any(key in kwargs for key in (
                 "history_handoff", "request_guidance", "context_recovery", "session_input_pin", "request_schedule",
             ))
         )
-        if not self._usage_unsupported and hasattr(self._llmcore, "chat_with_usage"):
-            try:
-                result = await self._metered_chat(kwargs)
-            except TypeError as e:
-                if required_context:
-                    raise
-                # Signature mismatch — mirror the stream= fallback pattern.
-                logger.debug("chat_with_usage unsupported by llmcore backend: %s", e)
-                self._usage_unsupported = True
-            else:
-                if isinstance(result, tuple) and len(result) == 2:
-                    text, usage = result
-                    self._record_usage(usage)
-                    return text
-                if required_context:
-                    raise ValueError("Required context returned no completion receipt")
-                # Not the (text, usage) contract — e.g. a bare AsyncMock
-                # double auto-creating the attribute.  Treat the backend as
-                # usage-incapable and serve THIS call via plain chat() too.
-                logger.debug(
-                    "chat_with_usage returned unexpected shape (%s) — falling back to chat()",
-                    type(result).__name__,
-                )
-                self._usage_unsupported = True
+        metered = self._usage_method()
+        if metered is not None and (required_context or _accepts_arguments(metered, kwargs)):
+            result = await self._metered_chat(kwargs)
+            if isinstance(result, tuple) and len(result) == 2:
+                text, usage = result
+                self._record_usage(usage)
+                return text
+            if required_context:
+                raise ValueError("Required context returned no completion receipt")
+            raise ValueError("The model call returned no usage result envelope")
         chat = self._llmcore.chat
         response = await chat(**kwargs, **self._provider_trace_options(chat))
         await self._record_usage_from_context_info()

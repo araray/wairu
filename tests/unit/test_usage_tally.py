@@ -335,26 +335,26 @@ class TestDispatcherUsageAccumulation:
         assert tally.unmetered_calls == 2
 
     @pytest.mark.asyncio
-    async def test_non_tuple_usage_result_falls_back_to_plain_chat(self, make_mock_llmcore):
-        """Regression: a bare AsyncMock double auto-creates chat_with_usage
-        returning a MagicMock — the dispatcher must not surface that object
-        as the response text; it re-serves the call via plain chat()."""
+    @pytest.mark.parametrize("failure", ["envelope", "exception"])
+    async def test_bad_usage_response_does_not_repeat_the_call(self, make_mock_llmcore, failure):
+        """The usage method may already have dispatched a provider request."""
 
         class WeirdUsageMock(make_mock_llmcore):
             async def chat_with_usage(
                 self, message: str = "", session_id: str = "", **kwargs: Any
             ) -> Any:
-                return object()  # not the (text, usage) contract
+                await self.chat(message=message, session_id=session_id, **kwargs)
+                if failure == "exception":
+                    raise TypeError("invalid usage after dispatch")
+                return object()
 
         llm = WeirdUsageMock()
         dispatcher = _make_dispatcher(llm)
 
-        result = await dispatcher.run_turn("do it", "system prompt")
-
-        assert "GOAL_COMPLETE" in result.response_text
-        assert llm.call_count == 2  # plain chat() served both rounds
-        assert dispatcher.usage_tally.calls == 0
-        assert dispatcher.usage_tally.unmetered_calls == 2
+        kind, message = (TypeError, "after dispatch") if failure == "exception" else (ValueError, "no usage result envelope")
+        with pytest.raises(kind, match=message):
+            await dispatcher.run_turn("do it", "system prompt")
+        assert llm.call_count == 1
 
     @pytest.mark.asyncio
     async def test_streamed_response_usage_from_introspection_cache(self):
