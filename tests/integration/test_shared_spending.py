@@ -1958,6 +1958,13 @@ def test_moderated_council_seals_dissent_and_charges_each_actual_request(pinned_
     assert moderator["source_round"] == 1
     receipts = second["facilitation"]
     assert receipts["status"] == "published" and receipts["usage"]["total_tokens"] == 11
+    reports = [*blind["seats"], *second["seats"], receipts]
+    for report in reports:
+        [route] = report["provider_diagnostics"]["routes"]
+        [exchange] = route["http"]["exchanges"]
+        assert route["outcome"] == "returned" and exchange["status_code"] == 200
+        assert exchange.keys() == {"exchange", "outcome", "status_code", "duration_ns"}
+    assert all("provider_diagnostics" not in raw for raw in briefs)
     source = next(r for r in moderator["previous_round"] if r["seat"] == "reviewer")
     [sent] = receipts["challenges"]
     assert sent == {**challenge, "source_round": 1, "source_text": "Concurrent writers lose rows.",
@@ -1985,6 +1992,8 @@ def test_moderated_council_seals_dissent_and_charges_each_actual_request(pinned_
         )
     }
     assert cli(["council", "show", memo["council_id"]]) == memo and len(calls) == 5
+    exported = cli(["council", "memo", memo["council_id"], "--shareable", "--format", "json"])
+    assert "provider_diagnostics" not in json.dumps(exported)
 
 
 def test_guarded_council_binds_transport_and_rejects_a_complete_ballot_without_usage(pinned_routes, monkeypatch):
@@ -2242,6 +2251,16 @@ def test_council_stream_429_defers_the_same_route_and_keeps_the_paid_hold(pinned
     [attempt] = [row for row in cli(["trace", "show", str(trace)])["provider_attempts"]
                  if row["configured_instance"] == "deepseek"]
     assert attempt["outcome"] == "unconfirmed" and attempt["status_code"] == 429
+    reopened = cli(["council", "show", first["council_id"]])
+    [observed] = reopened["seats"][1]["provider_diagnostics"]["routes"]
+    [exchange] = observed["http"]["exchanges"]
+    assert observed["outcome"] == "unconfirmed" and exchange["status_code"] == 429
+    assert "too many requests" not in json.dumps(observed)
+    timeline = cli(["council", "timeline", first["council_id"]])
+    [returned] = [event for event in timeline["events"] if event.get("outcome") == "budget_unconfirmed"]
+    assert timeline["captures"] == [] and returned["ordinal"] == 2 and returned["start_sequence"] < returned["sequence"]
+    assert returned["provider_diagnostics"]["routes"] == [observed]
+    assert "Throttle?" not in json.dumps(timeline)
     with default_journal().transaction() as db:
         route = db.execute("SELECT capacity,blocked_until FROM swarm_routes WHERE provider='deepseek'").fetchone()
         assert route["capacity"] == 1 and route["blocked_until"] >= started + 75

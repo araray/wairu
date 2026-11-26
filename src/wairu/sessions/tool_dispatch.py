@@ -3475,10 +3475,8 @@ class ToolDispatcher:
                         self.recorded_capacity(replace(capacity, generation=receipts.tail, track_dispatch=True))
                         if capacity is not None else nullcontext()
                     )
-                    outcomes = (record_provider_outcomes(receipts, step, receipts.tail)
-                                if receipts.category == "coding" else nullcontext())
                     with tracked_capacity, throttle.tracking() if throttle else nullcontext():
-                        async with live, outcomes:
+                        async with live, record_provider_outcomes(receipts, step, receipts.tail):
                             answer = await self._chat(
                                 attempt_text, system_prompt,
                                 **prepared_options,

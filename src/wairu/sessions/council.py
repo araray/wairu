@@ -55,6 +55,7 @@ from wairu.sessions.council_sources import (
 )
 from wairu.sessions.council_usage import council_budget_snapshot, council_owner_prefix
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
+from wairu.sessions.recorded_provider import ProviderObservation, observe_provider_options
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
 from wairu.sessions.swarm_routes import pool_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule, RouteScheduler, SchedulePaused
@@ -346,6 +347,7 @@ async def _ask(
     trace_inputs: dict | None = None,
     guarded_stream: bool = False,
     schedule: MemberSchedule | None = None,
+    observe_attempts: bool = False,
 ) -> dict:
     record = {"requested": seat.target, "resolved": None, "usage": None}
     if guarded_stream:
@@ -362,24 +364,29 @@ async def _ask(
             chat, council_inputs=(trace_inputs, system, brief) if trace_inputs is not None else None,
             **(trace_scope or {}),
         ) if trace else {}
-        text, usage = await asyncio.wait_for(
-            chat(
-                brief,
-                system_message=system,
-                **({"pool": seat.pool.name} if seat.pool else
-                   {"target": f"{seat.target}#{seat.instance}" if seat.instance else seat.target}),
-                save_session=False,
-                enable_rag=False,
-                tools=None,
-                **{_output_cap_parameter(llm, seat): 1200},
-                **({"spend_guard": guard} if guard else {}),
-                **({"stream": True} if guarded_stream else {}),
-                **({"request_schedule": schedule} if schedule else {}),
-                **({"expected_destinations": destinations} if destinations else {}),
-                **observation,
-            ),
-            timeout=seat_seconds,
+        diagnostics = ProviderObservation() if observe_attempts else None
+        if diagnostics is not None:
+            observation = observe_provider_options(chat, observation, diagnostics)
+        request = chat(
+            brief,
+            system_message=system,
+            **({"pool": seat.pool.name} if seat.pool else
+               {"target": f"{seat.target}#{seat.instance}" if seat.instance else seat.target}),
+            save_session=False,
+            enable_rag=False,
+            tools=None,
+            **{_output_cap_parameter(llm, seat): 1200},
+            **({"spend_guard": guard} if guard else {}),
+            **({"stream": True} if guarded_stream else {}),
+            **({"request_schedule": schedule} if schedule else {}),
+            **({"expected_destinations": destinations} if destinations else {}),
+            **observation,
         )
+        try:
+            text, usage = await asyncio.wait_for(request, timeout=seat_seconds)
+        finally:
+            if diagnostics is not None and (summary := diagnostics.summary()):
+                record["provider_diagnostics"] = summary
     except asyncio.TimeoutError:
         if guarded_stream and guard.admissions:
             return {**record, "status": "budget_unconfirmed", "error": "Seat timed out before confirming spend"}
@@ -538,7 +545,7 @@ def _facilitator_plan(text, prior, number, *, choose_order):
 async def _facilitate(
     llm, facilitator, material, system, number, seat_seconds, guard, publish, *,
     sort_brief_keys, ordinals, source_seal_sequence, choose_order=False,
-    trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None,
+    trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None, observe_attempts=False,
 ) -> dict:
     prior = material["previous_round"]
     brief = json.dumps(
@@ -575,6 +582,7 @@ async def _facilitate(
     reply = await _ask(
         llm, facilitator, brief, system, seat_seconds, guard, trace=trace,
         guarded_stream=guarded_stream, schedule=schedule, trace_inputs=trace_inputs,
+        observe_attempts=observe_attempts,
         trace_scope={"participant": "facilitator", "round": number, "brief_revision": revision, "attempt": attempt},
     )
     receipt.update(reply)
@@ -819,7 +827,7 @@ async def deliberate(
                         origins[record_key] = mapped
                 carried[row["seat"]] = {
                     **{k: v for k, v in row.items()
-                       if k not in {"source_basis_reads", "source_basis_searches"}},
+                       if k not in {"source_basis_reads", "source_basis_searches", "provider_diagnostics"}},
                     **origins,
                     "usage": None,
                     "carried_from": {"round": seal["round"], "seal_seq": intent["seal_seq"]},
@@ -1176,6 +1184,7 @@ async def deliberate(
             reply = await _ask(
                 llm, seat, brief, seat_system, seat_seconds, guard, trace=trace, guarded_stream=guarded_stream,
                 schedule=schedule_for(ordinals[seat.name]), trace_inputs=trace_inputs,
+                observe_attempts=writer is not None,
                 trace_scope={"participant": "seat", "round": number, "brief_revision": revision,
                              "attempt": attempt, "seat": ordinals[seat.name]},
             )
@@ -1281,6 +1290,7 @@ async def deliberate(
                 attempt=moderator_attempt,
                 guarded_stream=guarded_stream,
                 schedule=schedule_for(len(seats) + 1),
+                observe_attempts=writer is not None,
             )
             if agenda is None:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()

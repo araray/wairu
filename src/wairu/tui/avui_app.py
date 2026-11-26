@@ -662,6 +662,12 @@ class WairuAvui:
                 done(False, "Inspection in progress")
                 return
             self.inspection = asyncio.create_task(self._open_evidence(command.split(maxsplit=1)[1]))
+        elif command.split()[:2] == ["/council", "timeline"]:
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            args = command.split(maxsplit=2)[2:]
+            self.inspection = asyncio.create_task(self._open_council_timeline(args[0] if args else ""))
         elif command.split()[:2] in (["/council", "list"], ["/council", "polls"], ["/council", "show"], ["/council", "sources"],
                                      ["/council", "reads"], ["/council", "requests"], ["/council", "presets"],
                                      ["/council", "memo"], ["/council", "usage"], ["/council", "workgroups"],
@@ -2099,6 +2105,14 @@ class WairuAvui:
             raise ValueError("Usage: /trace timeline FILE [FILE ...]")
         report = await asyncio.to_thread(inspect_local_timeline, paths)
         self._mount_timeline(report)
+
+    async def _open_council_timeline(self, args: str) -> None:
+        from wairu.cli.commands.council import council_timeline_snapshot
+
+        try:
+            self._mount_timeline(await council_timeline_snapshot(args))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
 
     async def _open_swarm_timeline(self, action: str, args: str) -> None:
         from wairu.sessions.swarm_lineage import inspect_swarm_lineage_command

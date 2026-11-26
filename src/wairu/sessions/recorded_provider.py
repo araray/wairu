@@ -21,7 +21,7 @@ from wairu.sessions.trace_http import HttpProjection, http_fields
 from wairu.sessions.trace_provider import provider_fields
 
 logger = logging.getLogger(__name__)
-_active: ContextVar[_Observation | None] = ContextVar("recorded_provider_observation", default=None)
+_active: ContextVar[ProviderObservation | None] = ContextVar("recorded_provider_observation", default=None)
 _LIMIT = 8
 _LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+#-]{0,199}")
 _OUTCOMES = {
@@ -41,7 +41,9 @@ class RecordedProviderAttempt:
     omitted_routes: int
 
 
-class _Observation:
+class ProviderObservation:
+    """Collect bounded observations for one dispatched model request."""
+
     def __init__(self):
         self.resolved = None
         self.routes = deque(maxlen=_LIMIT)
@@ -96,6 +98,11 @@ class _Observation:
             self._wire.attempts.clear()
             self._wire_capability = None
 
+    def summary(self):
+        if self.routes:
+            return {"observed_routes": self.count, "routes": list(self.routes)}
+        return None
+
 
 def _valid_route(route):
     required = {"instance", "model", "outcome"}
@@ -112,8 +119,10 @@ def _valid_route(route):
 
 def recorded_provider_options(method, options):
     observation = _active.get()
-    if observation is None:
-        return options
+    return observe_provider_options(method, options, observation) if observation is not None else options
+
+
+def observe_provider_options(method, options, observation: ProviderObservation):
     prior = options.get("attempt_observer")
     try:
         parameters = inspect.signature(method).parameters
@@ -151,19 +160,20 @@ def recorded_provider_options(method, options):
 
 @asynccontextmanager
 async def record_provider_outcomes(turn, step, sequence):
-    observation = _Observation()
+    observation = ProviderObservation()
     token = _active.set(observation)
     try:
         yield
     finally:
         _active.reset(token)
-        if observation.routes:
-            result = {"step": step, "attempt_sequence": sequence, "observed_routes": observation.count,
-                      "routes": list(observation.routes)}
-            await asyncio.to_thread(_record, turn.journal, turn.workspace, turn.id, sequence, result)
+        if summary := observation.summary():
+            result = {"step": step, "attempt_sequence": sequence, **summary}
+            await asyncio.to_thread(
+                _record, turn.journal, turn.workspace, turn.id, sequence, result, category=turn.category,
+            )
 
 
-def _record(journal, workspace, turn_id, sequence, result):
+def _record(journal, workspace, turn_id, sequence, result, *, category="coding"):
     try:
         with journal.transaction(write=True) as db:
             db.execute("""
@@ -178,8 +188,8 @@ def _record(journal, workspace, turn_id, sequence, result):
             db.execute("""
                 INSERT OR IGNORE INTO coding_provider_outcomes (turn_id, attempt_seq, result)
                 SELECT s.id, a.seq, ? FROM streams s JOIN events a ON a.stream=s.id
-                WHERE s.id=? AND s.workspace=? AND s.category='coding' AND a.seq=? AND a.kind='attempt.started'
-            """, (json.dumps(result), turn_id, workspace, sequence))
+                WHERE s.id=? AND s.workspace=? AND s.category=? AND a.seq=? AND a.kind='attempt.started'
+            """, (json.dumps(result), turn_id, workspace, category, sequence))
     except (OSError, sqlite3.Error, ValueError) as exc:
         logger.debug("Recorded provider outcome unavailable (%s)", type(exc).__name__)
 
@@ -197,8 +207,26 @@ def provider_outcomes_in(db, turn_id, *, attempt_sequence, step):
                      (turn_id, attempt_sequence)).fetchone()
     if row is None:
         return None
+    return _decode_outcome(row["result"], attempt_sequence, step)
+
+
+def provider_outcomes_for_turn_in(db, turn_id):
+    if not _has_outcomes(db):
+        return {}
+    return {
+        row["attempt_seq"]: result
+        for row in db.execute("""
+            SELECT o.attempt_seq, o.result, json_extract(a.body,'$.step') AS step
+            FROM coding_provider_outcomes o JOIN events a ON a.stream=o.turn_id AND a.seq=o.attempt_seq
+            WHERE o.turn_id=? AND a.kind='attempt.started'
+        """, (turn_id,))
+        if (result := _decode_outcome(row["result"], row["attempt_seq"], row["step"])) is not None
+    }
+
+
+def _decode_outcome(raw, attempt_sequence, step):
     try:
-        result = json.loads(row["result"])
+        result = json.loads(raw)
     except (TypeError, ValueError):
         return None
     return result if valid_provider_outcome(result, attempt_sequence=attempt_sequence, step=step) else None
@@ -250,6 +278,13 @@ def valid_provider_outcome(result, *, attempt_sequence, step):
         isinstance(result, dict) and result.keys() == {"step", "attempt_sequence", "observed_routes", "routes"}
         and type(result["step"]) is int and 0 <= result["step"] == step
         and type(result["attempt_sequence"]) is int and result["attempt_sequence"] == attempt_sequence
+        and valid_provider_summary({key: result[key] for key in ("observed_routes", "routes")})
+    )
+
+
+def valid_provider_summary(result):
+    return (
+        isinstance(result, dict) and result.keys() == {"observed_routes", "routes"}
         and isinstance(routes := result["routes"], list) and 0 < len(routes) <= _LIMIT
         and type(count := result["observed_routes"]) is int and len(routes) <= count < 2**63
         and min(count, _LIMIT) == len(routes) and all(map(_valid_route, routes))
@@ -276,3 +311,15 @@ def provider_outcome_lines(observed):
         yield f"Provider observation · request #{observed['attempt_sequence']} · {format_route_outcome(route)}"
         if "http" in route:
             yield format_wire(route["http"])
+
+
+def provider_diagnostic_lines(summary):
+    if not valid_provider_summary(summary):
+        return
+    routes, total = summary["routes"], summary["observed_routes"]
+    if total > len(routes):
+        yield f"Showing the latest {len(routes)} of {total} observed routes."
+    for route in routes:
+        yield format_route_outcome(route)
+        if "http" in route:
+            yield f"  {format_wire(route['http'])}"

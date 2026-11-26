@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from wairu.sessions.journal import SessionJournal, default_journal
+from wairu.sessions.recorded_provider import provider_diagnostic_lines
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION,
     shell_detached,
@@ -418,6 +419,11 @@ def inspect_local_timeline(paths: list[Path]) -> dict:
     return inspect_timeline(paths, journal=default_journal(), workspace=str(Path.cwd().resolve()))
 
 
+def inspect_local_council_timeline(council_id: str, captures: list[Path] | None = None) -> dict:
+    return inspect_timeline(captures or [], journal=default_journal(), workspace=str(Path.cwd().resolve()),
+                            council_id=council_id)
+
+
 def _format_route(route):
     target = "/".join(part for part in (route["instance"], route["model"]) if part) or "unknown provider"
     status = f" · HTTP {route['status_code']}" if "status_code" in route else ""
@@ -539,6 +545,7 @@ def format_timeline_entry(entry):
     for key, label in (("authorized_starts", "Authorized starts"), ("sealed_seat_sequences", "Sealed seat receipts")):
         if entry.get(key):
             lines.append(f"  {label} · " + ", ".join(f"#{sequence}" for sequence in entry[key]))
+    lines.extend(f"  {line}" for line in provider_diagnostic_lines(entry.get("provider_diagnostics")))
     for observation in entry.get("observed_in", ()):
         label = _OBSERVATIONS[observation["kind"]]
         line = f"  Capture {observation['capture']} · {label}"

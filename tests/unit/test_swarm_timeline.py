@@ -47,6 +47,8 @@ def test_worker_receipts_require_workspace_parent_and_deterministic_identity(tmp
 
 
 def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(tmp_path):
+    from wairu.sessions.recorded_provider import _record
+
     journal = SessionJournal(tmp_path / "journal")
     batch = "b" * 32
     workspace = str(tmp_path)
@@ -72,6 +74,16 @@ def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(t
         journal.append(**scope, stream=stream, category="swarm-turn", expected_tail=generation,
                        command=f"attempt-{generation}", kind="attempt.started",
                        body={"step": 0, "worker_generation": generation})
+        number = generation + 1
+        code = 429 if generation == 1 else 200
+        _record(journal, workspace, stream, number, {
+            "step": 0, "attempt_sequence": number, "observed_routes": 1,
+            "routes": [{
+                "instance": "fixture", "model": "model", "outcome": "failed" if code == 429 else "returned",
+                "http": {"state": "observed", "missing": 0, "limited": False,
+                         "exchanges": [{"exchange": 1, "status_code": code, "outcome": "eof"}]},
+            }],
+        }, category="swarm-turn")
 
     def capture(name, *, after, cursor, ordinal=1):
         path = tmp_path / name
@@ -98,6 +110,8 @@ def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(t
     [observation] = report["worker_events"][2]["observed_in"]
     assert observation["capture"] == 2 and observation["routes"][0]["instance"] == "fixture"
     assert report["captures"][1]["batch_start_sequence"] == 4
+    assert [entry["provider_diagnostics"]["routes"][0]["http"]["exchanges"][0]["status_code"]
+            for entry in report["worker_events"][1:]] == [429, 200]
     assert "private" not in json.dumps(report)
     wrong_member = capture("wrong-member.jsonl", after=2, cursor=3, ordinal=2)
     with pytest.raises(ValueError, match="differs from the admitted turn"):

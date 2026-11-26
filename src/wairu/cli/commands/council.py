@@ -80,6 +80,7 @@ from wairu.sessions.journal import (
     contract_digest,
     default_journal,
 )
+from wairu.sessions.recorded_provider import provider_diagnostic_lines
 from wairu.sessions.swarm_reads import read_confirmation_label, read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_view import parse_worker_result_selector, select_worker_attempt
@@ -268,6 +269,22 @@ def show(council_id: str) -> None:
         typer.echo(json.dumps(recorded_memo(council_id), ensure_ascii=False, indent=2))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("timeline")
+def timeline(
+    council_id: str,
+    capture: list[Path] | None = typer.Option(None, "--capture", help="Attach a private trace capture."),
+    tree: bool = typer.Option(False, "--tree", help="Show a text timeline."),
+) -> None:
+    """Inspect saved council dispatches, votes and transport outcomes."""
+    from wairu.sessions.trace_timeline import format_timeline, inspect_local_council_timeline
+
+    try:
+        report = inspect_local_council_timeline(council_id, capture)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(format_timeline(report) if tree else json.dumps(report, ensure_ascii=False, indent=2))
 
 
 class MemoFormat(str, Enum):
@@ -1762,6 +1779,7 @@ def format_memo(report: dict) -> str:
                 ballot = seat.get("ballot") or {}
                 status = f"{seat['status']} · late after pause #{body['late_at']}" if "late_at" in body else seat["status"]
                 lines.append(f"Round {body['round']} · {seat['seat']} · {status}")
+                lines.extend(f"  {line}" for line in provider_diagnostic_lines(seat.get("provider_diagnostics")))
                 if ballot:
                     lines.append(f"  {ballot['choice'] or 'abstained'} · {ballot['rationale']}")
                     lines.append(f"  Objection · {ballot['strongest_objection']}")
@@ -1777,6 +1795,7 @@ def format_memo(report: dict) -> str:
                 pending.pop(("facilitator", body["for_round"], ""), None)
                 status = f"{body['status']} · late after pause #{body['late_at']}" if "late_at" in body else body["status"]
                 lines.append(f"Round {body['for_round']} · facilitator · {status}")
+                lines.extend(f"  {line}" for line in provider_diagnostic_lines(body.get("provider_diagnostics")))
                 if plan := body.get("voting_order"):
                     lines.append(_format_voting_order(plan))
             elif kind == "owner.pause_resolved":
@@ -1871,6 +1890,7 @@ def format_memo(report: dict) -> str:
             lines.append(f"  Redirect · {decision['reason']}")
         if agenda := result.get("facilitation"):
             lines.append(f"Facilitator {agenda['requested']} · {agenda['status']}")
+            lines.extend(f"  {line}" for line in provider_diagnostic_lines(agenda.get("provider_diagnostics")))
             if "pool_spend" in agenda:
                 lines.append(f"  Served by {agenda['configured_instance']} · {agenda['resolved']}")
             for c in agenda["challenges"]:
@@ -1880,6 +1900,7 @@ def format_memo(report: dict) -> str:
             ballot = row.get("ballot")
             vote = ballot["choice"] if ballot and ballot["choice"] is not None else row["status"]
             lines.append(f"{row['seat']} ({row['requested']}) · {vote}")
+            lines.extend(f"  {line}" for line in provider_diagnostic_lines(row.get("provider_diagnostics")))
             if "pool_spend" in row:
                 lines.append(f"  Served by {row['configured_instance']} · {row['resolved']}")
             if row.get("role_id"):
@@ -1970,7 +1991,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, poll, polls, plan, memo, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show or usage")
+        raise ValueError("Use /council run, poll, polls, plan, memo, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show, timeline or usage")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -1983,6 +2004,16 @@ async def council_memo_command(args, journal, workspace):
     _, context = _council_context(["memo", *shlex.split(args)])
     with context:
         return await asyncio.to_thread(_memo_text, journal, workspace, **context.params)
+
+
+async def council_timeline_snapshot(args):
+    from wairu.sessions.trace_timeline import inspect_local_council_timeline
+
+    _, context = _council_context(["timeline", *shlex.split(args)])
+    with context:
+        return await asyncio.to_thread(
+            inspect_local_council_timeline, context.params["council_id"], context.params["capture"],
+        )
 
 
 async def council_evidence_snapshot(args: str, *, config_path: Path | None = None) -> tuple[dict, bool]:
@@ -2057,6 +2088,10 @@ async def council_command(
     if tokens[0] == "inspect":
         snapshot, _ = await council_evidence_snapshot(args, config_path=getattr(session, "config_path", None))
         return json.dumps(snapshot, ensure_ascii=True, indent=2)
+    if tokens[0] == "timeline":
+        from wairu.sessions.trace_timeline import format_timeline
+
+        return format_timeline(await council_timeline_snapshot(shlex.join(tokens[1:])))
     verb, context = _council_context(tokens)
     with context:
         if verb == "memo":

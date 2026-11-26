@@ -2240,8 +2240,11 @@ use the arrow keys and Enter to inspect a receipt, Tab to read the detail and
 Esc to return to your current turn or pending approval. The classic composer
 prints the same detail as `--tree`. The default CLI output is JSON. The view
 reads local journals and displays available batch receipts for older workers.
+On new recorded worker requests, the selected model-start receipt also
+shows the observed routes, HTTP exchanges, and response endings for that
+worker and generation. The summary is saved when the request exits.
 
-To capture provider routes for recorded workers, add `--trace-workers` to a
+For richer provider and prepared-input traces, add `--trace-workers` to a
 recorded or resumed lite run with an existing `--trace-dir`. Use `--trace-http`
 to include native exchange metadata. Use `--trace-worker-http-bodies MINUTES`
 to enable worker capture and opt into retaining the supported request and
@@ -2919,9 +2922,14 @@ after checking both links against the local journal.
 
 ### Investigate a recorded council across captures
 
-Use the same timeline command with private captures for one recorded council.
-Create the captures with `--trace-file` when opening, reviewing, or resuming the
-council. From the original workspace, run:
+Use `/council timeline COUNCIL_ID` in AVUI to select a saved voter or
+facilitator result by round and request. Their observed routes, HTTP statuses,
+response endings, and timings appear in the local journal view. Use
+`wairu council timeline COUNCIL_ID --tree` for the same view in the shell.
+
+To add private captures, create them with `--trace-file` when opening,
+reviewing, or resuming the council. Either timeline command can use
+`--capture FILE` more than once. You can also open captures directly:
 
 ```sh
 wairu trace timeline opening.jsonl interrupted.jsonl recovered.jsonl --tree

@@ -1610,7 +1610,8 @@ class REPLCommandHandler:
     @command(
         "council",
         options=("index-search", "index-search-revoke", "inspect", "list", "memo", "pause", "plan", "poll", "polls", "presets",
-                 "reads", "requests", "resume", "review", "roles", "run", "show", "sources", "usage", "workgroup", "workgroups"),
+                 "reads", "requests", "resume", "review", "roles", "run", "show", "sources", "timeline", "usage",
+                 "workgroup", "workgroups"),
         help="Consult selected models and inspect recorded decisions. Use /council for options.",
     )
     async def _cmd_council(self, args: str) -> bool:

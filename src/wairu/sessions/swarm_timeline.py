@@ -10,6 +10,7 @@ from functools import partial
 from pathlib import Path
 
 from wairu.sessions.journal import JournalWriter, SessionJournal, default_journal
+from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
 from wairu.sessions.swarm_continuations import continuation_records
 from wairu.sessions.swarm_history_inputs import inspect_handoff_inputs
 from wairu.sessions.swarm_nested import nested_child_in, nested_parent_start
@@ -208,8 +209,13 @@ def _project_worker(rows, starts, ordinal, origin, needed, db, owner, turn, work
             yield row
 
     entries, receipts, tail = project_coding_timeline(bound_rows(), needed)
+    diagnostics = provider_outcomes_for_turn_in(db, turn)
     for sequence, start in observed.items():
         entries[sequence].update(generation=start["generation"], batch_start_sequence=start["sequence"])
+        if summary := diagnostics.get(sequence):
+            entries[sequence]["provider_diagnostics"] = {
+                key: summary[key] for key in ("observed_routes", "routes")
+            }
     for sequence, child in children.items():
         entries[sequence]["nested_batch"] = child
     for sequence, evidence in archived.items():
