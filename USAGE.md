@@ -3644,6 +3644,11 @@ recorded advisory workflow. `paired` collects two independent drafts and
 asks the first seat to synthesize them. `facilitated` adds a facilitator
 between two rounds of independent voting.
 
+In AVUI, open `/council`, select **Build a custom roster**, and choose
+**Decision method**. Assign the required seats and fill in the brief. For
+`paired`, move the synthesizer to the first seat. The preview shows the
+stages, call count, and spending estimate before you start the vote.
+
 ```sh
 wairu council run --method paired \
   --seat primary=deepseek/deepseek-flash --seat critic=deepseek/deepseek-v4-pro \

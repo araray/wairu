@@ -4464,8 +4464,10 @@ def test_roster_preview_prices_each_pinned_seat_and_refuses_drift_before_dispatc
     assert record["recommendation"] == "A" and record["roster_preview"]["sha256"] == preview["sha256"]
 
 
-@pytest.mark.parametrize("pooled", [False, True], ids=["exact", "pool"])
-async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft(pinned_routes, pooled):
+@pytest.mark.parametrize(("pooled", "method"), [(False, None), (True, None), (False, "single"), (False, "self-critique"),
+                                               (False, "paired"), (False, "facilitated")],
+                         ids=["exact", "pool", "single", "self-critique", "paired", "facilitated"])
+async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft(pinned_routes, pooled, method):
     pytest.importorskip("avui")
     from avui.backend import HeadlessBackend, HeadlessConfig
     from avui.core import Size
@@ -4474,6 +4476,16 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
     from wairu.tui.avui_app import WairuAvui
 
     config, calls = pinned_routes
+    if method == "facilitated":
+        async def respond(payload, default):
+            brief = json.loads(payload["messages"][-1]["content"])
+            if "source_round" not in brief:
+                return default
+            challenge = {"source": "critic", "target": "reader", "field": "strongest_objection",
+                         "question": "What evidence supports that cost?"}
+            return {**default, "content": json.dumps({"challenges": [challenge]})}
+
+        calls.scripted_reply = respond
     if pooled:
         from llmcore.api import LLMCore
 
@@ -4531,7 +4543,18 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
         assert host.composer.tree.focused_widget is host.composer
         await chat("/council pick")
         await choose("Build a custom roster")
-        for provider, name in [("kimi", "reader"), ("deepseek", "critic")]:
+        if method:
+            await choose("Decision method · standard vote")
+            labels = {
+                "single": "single · One model assesses the options",
+                "self-critique": "self-critique · One model assesses and then critiques its ballot",
+                "paired": "paired · Two models draft independently, then the first synthesizes",
+                "facilitated": "facilitated · Blind ballots, facilitator questions, then final ballots",
+            }
+            await choose(labels[method])
+        solo = method in {"single", "self-critique"}
+        seats = [("deepseek", "critic")] if solo else [("kimi", "reader"), ("deepseek", "critic")]
+        for provider, name in seats:
             await choose("Add voting seat")
             if pooled and provider == "kimi":
                 await choose("Pool · review")
@@ -4539,6 +4562,14 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
                 await choose(f"{provider} · configured key")
                 await choose(provider + "-fixture")
             await fill(name)
+        if method == "paired":
+            await choose("critic · deepseek/deepseek-fixture")
+            await choose("Move seat earlier")
+        if method == "facilitated":
+            await choose("Facilitator · none")
+            await choose("deepseek · configured key")
+            await choose("Enter a model ID")
+            await fill("deepseek-facilitator")
         await choose("Use this roster")
         await choose("Question · enter question")
         question = """Ship the parser's "--seat" change?"""
@@ -4557,7 +4588,13 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
         backend.resize(Size(62, 18))
         await until(lambda: "Start recorded vote" in backend.plain_text())
         backend.resize(Size(100, 30))
-        await until(lambda: "$0.000016434" in backend.plain_text())
+        planned = {"single": 1, "paired": 3, "facilitated": 5}.get(method, 2)
+        estimated = 8217 * planned
+        await until(lambda: f"$0.{estimated:09d}" in backend.plain_text())
+        if method:
+            await until(lambda: f"Decision method · {method}" in backend.plain_text())
+        if method == "paired":
+            assert "Synthesis seat · critic" in backend.plain_text()
         if pooled:
             await until(lambda: "Shared candidate deepseek/deepseek-fixture" in backend.plain_text())
         assert calls == [] and cli(["council", "list"]) == []
@@ -4568,6 +4605,9 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
         assert args[args.index("--question") + 1] == question
         assert args[args.index("--budget") + 1] == budget
         assert len(args[args.index("--expect-roster") + 1]) == 64
+        if method:
+            assert args[args.index("--method") + 1] == method
+            assert all(flag not in args for flag in ("--max-rounds", "--order", "--min-votes", "--review-between-rounds"))
         if pooled:
             assert "reader=pool:review" in args and "--guarded-stream" in args
         assert host.composer.tree.focused_widget is host.composer and not calls
@@ -4577,14 +4617,25 @@ async def test_avui_builds_a_custom_priced_council_and_hands_off_the_exact_draft
         memo = cli(["council", "show", row["id"]])
         assert memo["question"] == question and memo["options"] == ["A", "B"]
         preview = memo["roster_preview"]
-        assert preview["budget_id"] == budget and preview["one_attempt_total_nusd"] == 16434
+        assert preview["budget_id"] == budget and preview["one_attempt_total_nusd"] == estimated
+        assert preview["sha256"] == args[args.index("--expect-roster") + 1]
         if pooled:
             assert preview["seats"][0]["pool_name"] == "review"
             assert [row["instance"] for row in preview["seats"][0]["candidates"]] == ["kimi", "deepseek"]
             assert memo["seats"][0]["pool_spend"] and memo["seats"][0]["configured_instance"] == "kimi"
+        elif solo:
+            assert [s["instance"] for s in preview["seats"]] == ["deepseek"]
+        elif method == "paired":
+            assert [s["instance"] for s in preview["seats"]] == ["deepseek", "kimi"]
+        elif method == "facilitated":
+            assert [(s["role"], s["model"]) for s in preview["seats"]] == [
+                ("voter", "kimi-fixture"), ("voter", "deepseek-fixture"), ("facilitator", "deepseek-facilitator"),
+            ]
         else:
             assert [s["instance"] for s in preview["seats"]] == ["kimi", "deepseek"]
-        assert len(calls) == 2 and memo["budget"]["held"] == 0
+        if method:
+            assert memo["decision_method"] == method and memo["decision_stage"]["state"] == "complete"
+        assert len(calls) == preview["max_model_calls"] == planned and memo["budget"]["held"] == 0
     finally:
         host.app.stop(reason="test complete")
         await run

@@ -39,7 +39,7 @@ from wairu.repl.model_catalog import discovered_models, refresh_catalogs
 from wairu.repl.route_picker import close_provider_draft, prepare_provider_selection, provider_choices, route_candidates
 from wairu.sessions.council import TEXT_COUNCIL_TYPES, Seat, parse_seats
 from wairu.sessions.council_blind import bind_swarm_budget, completed_finding, freeze_blind_swarm
-from wairu.sessions.council_decision import council_quorum, format_quorum
+from wairu.sessions.council_decision import METHODS, council_quorum, format_quorum, method_rounds, validate_method_inputs
 from wairu.sessions.council_presets import preset_names, resolve_preset, save_council_preset
 from wairu.sessions.council_roles import bind_voter, role_catalog, voter_system
 from wairu.sessions.council_sources import freeze_evidence, scan_evidence_in_thread
@@ -50,6 +50,12 @@ from wairu.sessions.swarm_routes import guarded_pool_names
 from wairu.tui.worker_read_view import format_worker_read
 
 _READS_PER_PAGE = 20
+_METHOD_HELP = {
+    "single": "One model assesses the options",
+    "self-critique": "One model assesses and then critiques its ballot",
+    "paired": "Two models draft independently, then the first synthesizes",
+    "facilitated": "Blind ballots, facilitator questions, then final ballots",
+}
 
 
 class _Menu(ListView):
@@ -81,6 +87,7 @@ class CouncilPicker:
         self.seats = []
         self.roles = {}
         self.moderator = None
+        self.method = None
         self.rounds = 1
         self.order = "concurrent"
         self.knowledge = "previous-round"
@@ -124,6 +131,7 @@ class CouncilPicker:
         self.roles = dict(prior.roles)
         self.budget, self.pause_rounds = prior.budget, prior.pause_rounds
         self.guarded_stream = prior.guarded_stream
+        self.method = prior.method
         self.order = prior.order
         self.knowledge = prior.knowledge
         self.minimum_votes, self.required_seats = prior.minimum_votes, set(prior.required_seats)
@@ -223,23 +231,36 @@ class CouncilPicker:
             for i, s in enumerate(self.seats)
         ]
         choices.append(("Add voting seat", partial(self.instances, False)))
-        if len(self.seats) >= 2:
+        minimum = 1 if self.method in {"single", "self-critique"} else 2
+        if len(self.seats) >= minimum:
             choices.append(("Use this roster", self.brief))
-        choices.append((f"Rounds · {self.rounds}", self.choose_rounds))
-        if self.rounds > 1:
+        if self.method is None:
+            choices.append((f"Rounds · {self.rounds}", self.choose_rounds))
+        if self.method == "facilitated" or (self.method is None and self.rounds > 1):
             label = self.moderator.target if self.moderator else "none"
             choices.append((f"Facilitator · {label}", partial(self.instances, True)))
-        choices.append((f"Voting order · {self.order}", self.toggle_order))
-        if self.order != "concurrent":
-            label = "earlier voters in this round" if self.knowledge == "latest" else "sealed previous round"
-            choices.append((f"Ballot visibility · {label}", self.toggle_knowledge))
+        if self.method is None:
+            choices.append((f"Voting order · {self.order}", self.toggle_order))
+            if self.order != "concurrent":
+                label = "earlier voters in this round" if self.knowledge == "latest" else "sealed previous round"
+                choices.append((f"Ballot visibility · {label}", self.toggle_knowledge))
         choices.append(("Choose a preset", self.home))
-        if len(self.seats) >= 2:
+        if self.method is None and len(self.seats) >= 2:
             choices.append(("Save roster as preset", self.name_preset))
             minimum = f"{self.minimum_votes} votes" if self.minimum_votes else f"majority ({len(self.seats) // 2 + 1})"
             required = f" · {len(self.required_seats)} required" if self.required_seats else ""
             choices.append((f"Quorum · {minimum}{required}", self.choose_quorum))
+        choices.append((f"Decision method · {self.method or 'standard vote'}", self.choose_method))
         self.menu("Council seats", choices)
+
+    def choose_method(self):
+        choices = [("Standard vote · Configure rounds and quorum", partial(self.set_method, None))]
+        choices.extend((f"{name} · {_METHOD_HELP[name]}", partial(self.set_method, name)) for name in METHODS)
+        self.menu("Choose a decision method", [*choices, ("Back", self.custom)])
+
+    def set_method(self, method):
+        self.method = method
+        self.custom()
 
     def name_preset(self):
         self.field("Name this council preset", "", self.save_preset, self.custom)
@@ -251,7 +272,7 @@ class CouncilPicker:
         settings = {
             "revision": 1, "seats": [f"{seat.name}={seat.route_spec}" for seat in self.seats],
             "max_rounds": self.rounds, "roles": dict(self.roles), "order": self.order, "knowledge": self.knowledge,
-            **({"facilitator": self.moderator.route_spec} if self.moderator else {}),
+            **({"facilitator": self.moderator.route_spec} if self.moderator and self.rounds > 1 else {}),
             **({"quorum": quorum} if quorum else {}),
         }
         self.pending = asyncio.create_task(self._save_preset(name, settings))
@@ -345,7 +366,7 @@ class CouncilPicker:
             self.custom()
 
         moves = []
-        if self.order != "concurrent":
+        if self.method == "paired" or (self.method is None and self.order != "concurrent"):
             if index > 0:
                 moves.append(("Move seat earlier", partial(move, index - 1)))
             if index < len(self.seats) - 1:
@@ -412,12 +433,13 @@ class CouncilPicker:
             (str(row), partial(self.select_provider, row.name, moderator, index))
             for row in rows
         ]
-        choices.extend(
-            (f"Pool · {name}", partial(
-                self.assign_route, f"pool:{name}", moderator, index, partial(self.instances, moderator, index),
-            ))
-            for name in guarded_pool_names(self.llm)
-        )
+        if self.method is None:
+            choices.extend(
+                (f"Pool · {name}", partial(
+                    self.assign_route, f"pool:{name}", moderator, index, partial(self.instances, moderator, index),
+                ))
+                for name in guarded_pool_names(self.llm)
+            )
         if moderator and self.moderator:
 
             def remove():
@@ -556,7 +578,8 @@ class CouncilPicker:
         if source_budget or self.budget:
             transport = "guarded text stream" if self.guarded_stream else "buffered"
             choices.append((f"Transport · {transport}", self.toggle_transport))
-        if (self.selected.rounds if self.selected else self.rounds) > 1:
+        method = None if self.selected else self.method
+        if method is None and (self.selected.rounds if self.selected else self.rounds) > 1:
             choices.append(
                 (
                     "Between rounds · "
@@ -573,6 +596,8 @@ class CouncilPicker:
             choices.append((f"Recorded worker edit · operation {edit['operation']}", self.show_worker_edit))
         else:
             choices.append((f"Blind swarm findings · {len(self.findings)} selected", self.choose_findings))
+        if method:
+            choices.append((f"Decision method · {method}", self.choose_method))
         self.menu("Council brief", choices)
 
     def show_worker_edit(self):
@@ -845,6 +870,7 @@ class CouncilPicker:
 
     async def preview(self):
         try:
+            method = None if self.selected else self.method
             args = ["/council", "run", "--record", "--question", self.question]
             for option in self.options:
                 args.extend(("--option", option))
@@ -856,19 +882,23 @@ class CouncilPicker:
                 quorum = preset.quorum
                 args.extend(("--preset", f"{preset.name}@{preset.snapshot()['sha256']}"))
             else:
-                seats, moderator, rounds = self.seats, self.moderator, self.rounds
-                order = self.order
-                knowledge = self.knowledge
-                quorum = self.custom_quorum()
-                specs = [f"{s.name}={s.route_spec}" for s in seats]
-                parse_seats(specs)
+                specs = [f"{s.name}={s.route_spec}" for s in self.seats]
+                seats = parse_seats(specs, minimum=1 if method else 2)
                 for spec in specs:
                     args.extend(("--seat", spec))
-                args.extend(("--max-rounds", str(rounds)))
-                if order != "concurrent":
-                    args.extend(("--order", order))
-                if knowledge == "latest":
-                    args.extend(("--knowledge", knowledge))
+                moderator = self.moderator if method == "facilitated" or (method is None and self.rounds > 1) else None
+                if method:
+                    rounds = method_rounds(method, len(seats), moderator is not None)
+                    order, knowledge, quorum = "fixed", "previous-round", None
+                    args.extend(("--method", method))
+                else:
+                    rounds, order, knowledge = self.rounds, self.order, self.knowledge
+                    quorum = self.custom_quorum()
+                    args.extend(("--max-rounds", str(rounds)))
+                    if order != "concurrent":
+                        args.extend(("--order", order))
+                    if knowledge == "latest":
+                        args.extend(("--knowledge", knowledge))
                 if moderator:
                     args.extend(("--facilitator", moderator.route_spec))
                 if quorum:
@@ -879,7 +909,8 @@ class CouncilPicker:
             if not self.selected:
                 for name, role_id in selectors.items():
                     args.extend(("--seat-role", f"{name}={role_id}"))
-            if rounds > 1 and self.pause_rounds:
+            pause_rounds = method is None and rounds > 1 and self.pause_rounds
+            if pause_rounds:
                 args.append("--review-between-rounds")
             packet = swarm = blind = None
             source_budget = None
@@ -927,19 +958,26 @@ class CouncilPicker:
                 args.append("--guarded-stream")
             if swarm or packet:
                 args.extend(("--expect-evidence", preview_evidence(swarm, packet, blind_swarm=blind)["sha256"]))
+            if method:
+                validate_method_inputs(method, packet, seats, moderator)
             client = self.llm
             if client is None:
                 client = self.draft_client = await interactive_council_client(self.session, seats)
             report = await preview_roster(
                 client, seats, moderator, rounds, budget,
-                selectors=selectors, runtime=self.session._require_grimoire_runtime() if selectors else None,
+                selectors=selectors, runtime=self.session._require_grimoire_runtime() if selectors or method else None,
                 guarded_stream=guarded_stream, order=order, knowledge=knowledge,
-                quorum=quorum,
+                quorum=quorum, decision_method=method, bind_destinations=True if method else None,
             )
             args.extend(("--expect-roster", report["sha256"]))
             lines = [self.question, *[f"  {i}. {v}" for i, v in enumerate(self.options, 1)], ""]
             if self.selected:
                 lines.append(f"Preset {self.selected.name} · revision {self.selected.revision}")
+            if method:
+                stages = " → ".join(stage.replace("_", " ") for stage in METHODS[method])
+                lines.append(f"Decision method · {method} · {stages}")
+                if method == "paired":
+                    lines.append(f"Synthesis seat · {seats[0].name}")
             if quorum := report.get("quorum"):
                 lines.append(format_quorum(quorum))
             if order == "fixed":
@@ -989,7 +1027,7 @@ class CouncilPicker:
                          if budget else "No shared spending limit")
             if guarded_stream:
                 lines.append("Transport · guarded text stream · shared route queue")
-            if rounds > 1 and self.pause_rounds:
+            if pause_rounds:
                 lines.append("Return to owner after each nonfinal round")
             for name, role in report.get("voter_roles", {}).items():
                 lines.extend(
