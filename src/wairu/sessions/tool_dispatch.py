@@ -176,6 +176,8 @@ from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS,
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
+    OUTPUT_LIMIT_REDRAFT,
+    OUTPUT_LIMIT_REDRAFT_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS,
     TOOL_LIMIT_SYNTHESIS_POLICY,
@@ -185,6 +187,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_STALL_SYNTHESIS,
     compact_search_feedback,
     failed_tool_round,
+    output_limited_answer,
     shell_detached,
     shell_exit_details,
     tool_effect_ok,
@@ -1375,6 +1378,7 @@ class ToolTurnResult:
     structured_output: dict[str, Any] | None = None
     tool_stop: str | None = None
     tool_round_limit_reached: int | None = None
+    output_truncated: bool = False
 
 
 class ToolDispatcher:
@@ -2642,6 +2646,7 @@ class ToolDispatcher:
         host_validation_policy = receipts.opened.get("host_tool_validation") if receipts else HOST_TOOL_VALIDATION_POLICY
         include_error_code = host_validation_policy == HOST_TOOL_VALIDATION_POLICY
         start = 0
+        output_redraft = bool(receipts and receipts.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY)
         if receipts:
             if receipts.compact_feedback and not self._supports_required_feedback():
                 raise UnsettledTurn("contract_changed", "Saved compact feedback requires a compatible llmcore")
@@ -2684,6 +2689,8 @@ class ToolDispatcher:
                 runtime["host_tool_validation"] = host_validation_policy
             if repair_tools:
                 runtime["tool_proposal_repair"] = 1
+            if output_redraft:
+                runtime["output_limit_redraft"] = OUTPUT_LIMIT_REDRAFT_POLICY
             legacy_digest = contract_digest(runtime)
             if self._retains_tool_requests():
                 runtime["retain_tool_requests"] = True
@@ -2741,7 +2748,9 @@ class ToolDispatcher:
             if receipts.steps:
                 start = max(receipts.steps)
                 cached = receipts.steps[start]
-                if (cached["calls"] or cached.get("tool_rejection") or worker_turn or receipts.steering_enabled) and not recovered:
+                cut_off = output_redraft and output_limited_answer(cached)
+                if (cached["calls"] or cached.get("tool_rejection") or worker_turn or receipts.steering_enabled
+                        or cut_off) and not recovered:
                     if await self._history_digest() != cached["history"]:
                         raise UnsettledTurn("history_changed", "The saved llmcore history changed")
                 if worker_turn:
@@ -2813,12 +2822,22 @@ class ToolDispatcher:
         round_limit = max(0, max_tool_rounds) + 1 + (MAX_STEERS_PER_TURN if steering_enabled else 0)
         if response_schema:
             round_limit += 1
+        redraft_step = None
+        if output_redraft:
+            round_limit += 1
+            redraft_step = next((number + 1 for number, step in sorted(receipts.steps.items())
+                                 if number < start and output_limited_answer(step)), None)
+        output_truncated = False
         for _round in range(start, round_limit):
             input_changed = False
             if tool_stall and _round > tool_stall["step"]:
                 llmcore_tools = None
             if _round == repair_step:
                 request_text, request_options, llmcore_tools = response_repair_instruction, {}, None
+            if redraft_step is not None and _round >= redraft_step:
+                llmcore_tools = None
+                if _round == redraft_step:
+                    request_text, request_options = OUTPUT_LIMIT_REDRAFT, {}
             peer_input = worker_turn.peer_input(_round) if guarded_peers else None
             if peers and llmcore_tools:
                 current = (
@@ -2872,7 +2891,7 @@ class ToolDispatcher:
                 guard = self._spend_guard if steered else None
                 admissions = guard.admissions if guard else None
                 self._observe_result_ids = tuple(pending_reads)
-                self._suppress_model_text = tool_stall is not None or response_schema is not None
+                self._suppress_model_text = tool_stall is not None or response_schema is not None or _round == redraft_step
                 if repair_tools and llmcore_tools:
                     self._tool_proposal_validator = partial(
                         _valid_retained_proposal, catalog={tool.name: tool.parameters for tool in llmcore_tools},
@@ -2894,6 +2913,7 @@ class ToolDispatcher:
                         response = await self._chat_recorded(
                             receipts, _round, request_text, system_prompt, chat_options,
                             runtime_digest=runtime_digest, tool_inventory=tool_inventory,
+                            output_redraft=_round == redraft_step,
                             review_jobs=review_jobs if any(tool.name == WAIT_SWARM for tool in llmcore_tools or ()) else None,
                             **({"peer_input": peer_input} if peer_input is not None else {}),
                             output_reader=bool(output_reader and output_reader.allowed() and any(
@@ -2936,6 +2956,7 @@ class ToolDispatcher:
             request_id = None
             rejected_round = bool(cached and cached.get("tool_round_rejected"))
             reply = saved or (self._stream_completion if not cached else None)
+            finish_reason = cached.get("stream_finish_reason") if cached else getattr(reply, "stream_finish_reason", None)
             tool_rejection = cached.get("tool_rejection") if cached else None
             if repair_tools and not cached and _round < max_tool_rounds and llmcore_tools:
                 rejection = reply.assistant.metadata.get(_TOOL_PROPOSAL_REJECTION) if reply else None
@@ -3094,7 +3115,8 @@ class ToolDispatcher:
                             recovered=saved is not None, session=saved_session,
                         )} if worker_turn else {}),
                         runtime=runtime_digest,
-                        history=history if tool_calls or tool_rejection or worker_turn or steering_enabled or response_schema else None,
+                        history=history if (tool_calls or tool_rejection or worker_turn or steering_enabled
+                                            or response_schema or (output_redraft and finish_reason == "length")) else None,
                         **({"tool_round_rejected": True} if rejected_round and (steering_enabled or tool_rejection) else {}),
                         **({"tool_rejection": tool_rejection} if tool_rejection else {}),
                         **({"unexpected_response_tool_call": True} if unexpected_response_call else {}),
@@ -3145,6 +3167,11 @@ class ToolDispatcher:
                         continue
                     structured_output = response_schema.result(check, repair_step is not None)
                     break
+                clipped = finish_reason == "length" and not rejected_round
+                if (output_redraft and clipped and not tool_stall
+                        and redraft_step is None and _round + 1 < round_limit):
+                    redraft_step = _round + 1
+                    continue
                 if steering_enabled and _round + 1 < round_limit and (
                     _round + 1 in receipts.steering_steps or await asyncio.to_thread(queued_steering, receipts)
                 ):
@@ -3155,6 +3182,9 @@ class ToolDispatcher:
                     if _round + 1 >= max_tool_rounds:
                         llmcore_tools = None
                     continue
+                output_truncated = output_redraft and not tool_stall and (
+                    clipped or (redraft_step is not None and finish_reason != "stop")
+                )
                 break
 
             # SF-1: post-flight moderation on the model output, BEFORE any
@@ -3290,6 +3320,7 @@ class ToolDispatcher:
             structured_output=structured_output,
             tool_stop=TOOL_STALLED if tool_stall else TOOL_REJECTED if tool_rejection else None,
             tool_round_limit_reached=limit_reached,
+            output_truncated=output_truncated,
         )
 
     async def _prepare_file_guidance(self, receipts: CodingReceipts, step: int, tool_entries: list) -> str | None:
@@ -3346,7 +3377,7 @@ class ToolDispatcher:
     async def _chat_recorded(
         self, receipts: CodingReceipts, step: int, request_text: str, system_prompt: str, options: dict[str, Any],
         *, output_reader: bool, file_reader: bool, runtime_digest: str, peer_input: dict | None = None,
-        tool_inventory: list[dict] | None = None, review_jobs=None, mcp_reader=None,
+        tool_inventory: list[dict] | None = None, review_jobs=None, mcp_reader=None, output_redraft=False,
     ) -> Any:
         """Admit an exact request, using a smaller projection after a proved no-send."""
         from wairu.sessions.recorded_provider import record_provider_outcomes
@@ -3446,6 +3477,7 @@ class ToolDispatcher:
             retired = (receipts.provider_attempt or {}).get("completion") if owner_retry else None
             completion = await self._bind_saved_completion(
                 receipts, step, initial, prepared_options, runtime_digest, original=retired,
+                prefer_text_stream=output_redraft,
             )
             if completion is None:
                 self._tool_proposal_validator = None
@@ -3752,10 +3784,11 @@ class ToolDispatcher:
             raise UnsettledTurn("history_changed", "The saved model reply changed during recovery")
         return session
 
-    async def _bind_saved_completion(self, receipts, step, initial, options, runtime, *, original=None):
+    async def _bind_saved_completion(self, receipts, step, initial, options, runtime, *, original=None,
+                                     prefer_text_stream=False):
         if original is None:
             tool_stream = bool(receipts.budget_id) or self._can_stream_recorded_tools(options)
-            streams = tool_stream or self._can_stream_recorded_text(options)
+            streams = tool_stream or self._can_stream_recorded_text(options, use_preferences=not prefer_text_stream)
         else:
             tool_stream = original.get("tool_stream") is True
             streams = original.get("stream") is True

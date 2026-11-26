@@ -65,7 +65,9 @@ class ConversationGoal:
         if goal["state"] != "active":
             return goal["state"]
         if turn is not None:
-            if turn.cancelled or turn.archived or (turn.closed and turn.closed.get("tool_stop")):
+            if turn.cancelled or turn.archived or (
+                turn.closed and (turn.closed.get("tool_stop") or turn.closed.get("output_truncated"))
+            ):
                 return "stopped"
             if turn.closed is None:
                 return "pending"
@@ -109,7 +111,7 @@ class ConversationGoal:
                 body["state"] = "cancelled"
             elif action == "complete":
                 turn = self._latest(db, previous)
-                if not turn or not turn.closed or turn.closed.get("tool_stop"):
+                if not turn or not turn.closed or turn.closed.get("tool_stop") or turn.closed.get("output_truncated"):
                     raise ValueError("Complete the goal after reviewing a settled round.")
                 body["state"] = "completed"
             else:

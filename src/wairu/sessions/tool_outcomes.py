@@ -26,6 +26,13 @@ TOOL_LIMIT_SYNTHESIS = (
     "Summarize the settled results and identify any work or verification that remains pending. "
     "Only claim actions and checks confirmed by those results."
 )
+OUTPUT_LIMIT_REDRAFT_POLICY = 1
+OUTPUT_LIMIT_REDRAFT = (
+    "The previous answer was cut off by the model's output limit. "
+    "Write a shorter, complete answer using the settled results already in this conversation. "
+    "Do not repeat any action. State what remains unfinished or unverified."
+)
+OUTPUT_LIMIT_NOTICE = "The model reached its output limit. The saved answer is incomplete."
 TOOL_ERROR_CODES = frozenset({
     "invalid_args", "unknown_tool", "denied", "stale_target", "unavailable", "timeout", "execution_failed",
     "outcome_unknown",
@@ -41,6 +48,11 @@ def max_tool_rounds_from_config(section: object) -> int:
 
 def tool_limit_notice(limit: int) -> str:
     return f"Tool round limit reached ({limit}). The final request had tools disabled."
+
+
+def output_limited_answer(step: dict) -> bool:
+    return (step.get("stream_finish_reason") == "length" and not step.get("calls")
+            and not step.get("tool_round_rejected") and not step.get("tool_rejection"))
 
 
 def tool_failure(code: str, message: str) -> dict:

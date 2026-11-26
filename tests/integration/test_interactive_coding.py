@@ -292,6 +292,24 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
         return await respond(context=context, **kwargs)
 
     async def reply(*, context, **kwargs):
+        from wairu.sessions.tool_outcomes import OUTPUT_LIMIT_REDRAFT
+
+        output_limit = root / "output-limit"
+        query = next(m.content for m in reversed(context) if m.role == "user")
+        if output_limit.is_file() and query == OUTPUT_LIMIT_REDRAFT:
+            assert kwargs.get("stream") and not kwargs.get("tools")
+            assert any(m.role == "assistant" and m.content == "Clipped first answer." for m in context)
+            assert any(m.role == "tool" and "file checked" in m.content for m in context)
+            with (root / "requests").open("a") as log:
+                log.write("redraft\n")
+
+            async def redraft():
+                truncated = output_limit.read_text() == "twice"
+                text = "Clipped compact answer." if truncated else "The edit was applied and the verifier passed."
+                yield {"choices": [{"index": 0, "delta": {"content": text},
+                                    "finish_reason": "length" if truncated else "stop"}]}
+
+            return redraft()
         response = await fixture_reply(context=context, **kwargs)
         if not kwargs.get("stream") or not isinstance(response, dict):
             return response
@@ -303,7 +321,9 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
             message = response["message"]
             calls = message.get("tool_calls") or []
             if not calls:
-                yield event({"content": message.get("content", "")}, "stop")
+                content = message.get("content", "")
+                limited = output_limit.is_file() and content == "Verified the edit."
+                yield event({"content": "Clipped first answer." if limited else content}, "length" if limited else "stop")
                 return
             yield event({"content": "Preparing a tool call. "})
             for index, call in enumerate(calls):
@@ -327,6 +347,16 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
         return tool_stream()
 
     provider.chat_completion.side_effect = reply
+    if crash == "output-limit-settled":
+        original_add = CodingReceipts.add
+
+        async def cut_after_output_limit(self, kind, key, **body):
+            await original_add(self, kind, key, **body)
+            if kind == "attempt.settled" and body.get("stream_finish_reason") == "length":
+                (root / "length-saved").touch()
+                await asyncio.Event().wait()
+
+        CodingReceipts.add = cut_after_output_limit
     admission_field = {"background-admitted": "background_reply", "submission-admitted": "submission_id"}.get(crash)
     if admission_field:
         original_add = CodingReceipts.add
@@ -2603,6 +2633,58 @@ def _recorded_avui_terminal(workspace, monkeypatch):
         return Peer(command, env, workspace, 40, workspace / log)
 
     return terminal
+
+
+@pytest.mark.parametrize("repeated", [False, True], ids=["redrafted", "still-incomplete"])
+def test_recorded_output_limit_redraft_reuses_the_settled_tools_after_restart(workspace, monkeypatch, repeated):
+    from wairu.host.transcript import read_page
+
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    (workspace / "output-limit").write_text("twice" if repeated else "once")
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write("\n[wairu.protocol]\nstream_tools=true\n")
+    session = ("--session", "owner", "--record-turns")
+    with terminal("length.log", *session, fault="output-limit-settled") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(PROMPT.encode() + b"\r")
+        peer.terminal(b"/allow 1")
+        peer.send(b"/allow 1\r")
+        peer.terminal(b"/allow 2")
+        peer.send(b"/allow 2\r")
+        while not (workspace / "length-saved").exists():
+            assert time.monotonic() < peer.deadline and peer.process.poll() is None
+            time.sleep(0.02)
+        previous = _turn(workspace)
+        assert previous.steps[3]["stream_finish_reason"] == "length" and previous.closed is None
+        peer.kill()
+
+    with terminal("length-resumed.log", *session) as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(b"/resume-turn\r")
+        if repeated:
+            peer.terminal(b"The saved answer is incomplete.")
+            peer.terminal(b"Clipped compact answer.")
+        else:
+            peer.terminal(b"The edit was applied and the verifier passed.")
+        while not _turn_closed(workspace):
+            assert time.monotonic() < peer.deadline and peer.process.poll() is None
+            time.sleep(0.02)
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+
+    final = _turn(workspace)
+    assert final.id == previous.id
+    assert final.closed.get("output_truncated", False) is repeated
+    assert final.status().get("output_truncated", False) is repeated
+    with final.journal.transaction() as db:
+        page = read_page(db, str(workspace), final.id, 0, final.tail, final.tail)
+    [closing] = [row for row in page["records"] if row["kind"] == "turn.closed"]
+    assert closing.get("output_truncated", False) is repeated
+    assert final.steps[4]["stream_finish_reason"] == ("length" if repeated else "stop")
+    assert not final.steps[4]["calls"]
+    assert (workspace / "checks").read_text() == "file checked\n"
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4 + ["redraft"]
 
 
 def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(tmp_path, monkeypatch):

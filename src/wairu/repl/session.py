@@ -71,7 +71,7 @@ from wairu.sessions.tool_dispatch import (
     tool_role_mode_from_config,
 )
 from wairu.sessions.tool_outcomes import (
-    DEFAULT_TOOL_ROUNDS, TOOL_LIMIT_SYNTHESIS_POLICY, max_tool_rounds_from_config, tool_limit_notice,
+    DEFAULT_TOOL_ROUNDS, OUTPUT_LIMIT_NOTICE, TOOL_LIMIT_SYNTHESIS_POLICY, max_tool_rounds_from_config, tool_limit_notice,
 )
 from wairu.sessions.usage import UsageTally
 from wairu.tui.components import (
@@ -1811,7 +1811,7 @@ class REPLSession:
                 def close_turn(db):
                     if receipts.steering_enabled:
                         require_steering_drained(db, receipts)
-                    if turn.tool_stop:
+                    if turn.tool_stop or turn.output_truncated:
                         pause_followups(db, receipts.workspace, receipts.parent)
 
                 try:
@@ -1821,12 +1821,15 @@ class REPLSession:
                         **receipts.question_markers,
                         **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
                         **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
-                        before_insert=close_turn if receipts.steering_enabled or turn.tool_stop else None,
+                        **({"output_truncated": True} if turn.output_truncated else {}),
+                        before_insert=close_turn if receipts.steering_enabled or turn.tool_stop or turn.output_truncated else None,
                     )
                 except SteeringAdvanced:
                     continue
                 if turn.tool_round_limit_reached:
                     self._recorded_notice(tool_limit_notice(turn.tool_round_limit_reached))
+                if turn.output_truncated:
+                    self._recorded_notice(OUTPUT_LIMIT_NOTICE)
                 if receipts.planning and (await self._session_plan()).get("turn") == receipts.id:
                     self._recorded_notice("Plan ready for review. Use /plan show to inspect the exact revision.")
                 return self._recorded_display_answer(receipts.closed)
@@ -1836,7 +1839,7 @@ class REPLSession:
         if reason := closing.get("response_validation", {}).get("reason"):
             return _UnavailableReply(response_failure_text(reason))
         response = closing["response"]
-        return _UnavailableReply(response) if closing.get("tool_stop") else response
+        return _UnavailableReply(response) if closing.get("tool_stop") or closing.get("output_truncated") else response
 
     @property
     def has_turn_to_resume(self) -> bool:
@@ -1912,7 +1915,10 @@ class REPLSession:
                 if receipts.closed is not None:
                     if recorder:
                         recorder.receipt("turn.replayed", receipts.tail)
-                    response = (self._recorded_display_answer(receipts.closed) if receipts.response_schema
+                    truncated = receipts.closed.get("output_truncated")
+                    if truncated:
+                        self._recorded_notice(OUTPUT_LIMIT_NOTICE)
+                    response = (self._recorded_display_answer(receipts.closed) if receipts.response_schema or truncated
                                 else receipts.closed["response"])
                     if receipts.steering_steps:
                         await self._record_delivered_steering(receipts)

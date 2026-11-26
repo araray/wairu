@@ -109,6 +109,14 @@ expose it in `wairu turn show TURN_ID` once the last group has settled.
 The field describes the tool boundary. Completion and verification still
 depend on the results of the individual calls.
 
+When llmcore saves a native stream with an output-limit ending in a recorded
+Lite text conversation, Wairu asks once for a shorter answer using the
+settled tool results. Tools are disabled for that request, and restarting
+between replies preserves the original effects and verifier results. If
+the redraft still lacks a verified normal ending, Wairu shows the saved
+answer as incomplete and pauses queued follow-ups. The turn journal and
+`/trace` retain both endings.
+
 On a compatible llmcore build, native tool results attach to the assistant
 message that requested them. A reviewer can read a file, read it again after
 an edit in a later assignment, and compare both results even when the service

@@ -219,6 +219,8 @@ def project_coding_timeline(rows, needed=()):
         if type(step) is int and step >= 0:
             entry["step"] = step
         if kind in ("attempt.settled", "attempt.reconciled") and "step" in entry:
+            if body.get("stream_finish_reason") == "length":
+                entry["outcome"] = "output limit reached"
             calls = body.get("calls")
             if isinstance(calls, list):
                 identifiers = defaultdict(list)
@@ -251,6 +253,8 @@ def project_coding_timeline(rows, needed=()):
             state = body.get("state")
             if isinstance(state, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,47}", state):
                 entry["recovery_state"] = state
+        elif kind == "turn.closed" and body.get("output_truncated") is True:
+            entry["outcome"] = "answer incomplete"
         if kind in ("attempt.reconciled", "attempt.owner_retry", "attempt.undispatched_retry", "attempt.capacity_retry",
                     "attempt.throttled_retry"):
             source = body.get("attempt_sequence")
@@ -528,7 +532,8 @@ def focus_coding_timeline(report: dict) -> int:
         entry = events[index]
         routes = entry.get("provider_diagnostics", {}).get("routes", ())
         if (entry["kind"] in {"attempt.not_sent", "attempt.context_rejected", "context.retry.stopped", "tools.stalled"}
-                or entry.get("outcome") in {"failed", "denied"} or entry.get("error_code")
+                or entry.get("outcome") in {"failed", "denied", "output limit reached", "answer incomplete"}
+                or entry.get("error_code")
                 or any(route["outcome"] in {"failed", "schedule_denied", "schedule_release_failed", "budget_denied"}
                        for route in routes)):
             return len(report["captures"]) + index

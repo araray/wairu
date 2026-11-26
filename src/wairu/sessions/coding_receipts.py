@@ -69,9 +69,10 @@ from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICY, LEGACY_HOST_TOOL_VALIDATION_POLICY,
+    OUTPUT_LIMIT_REDRAFT_POLICY,
     REPEATED_TOOL_FAILURE_POLICY, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE,
     compact_search_feedback, failed_tool_round,
-    tool_error_summary, tool_failure,
+    output_limited_answer, tool_error_summary, tool_failure,
 )
 from wairu.sessions.tool_routes import ToolRoute
 from wairu.sessions.turn_usage import valid_model_usage
@@ -771,6 +772,13 @@ class CodingReceipts(JournalWriter):
                         or type(origin["ordinal"]) is not int or origin["ordinal"] < 1
                         or "submission_id" in body or "background_reply" in body):
                     raise ValueError("Invalid conversation goal round")
+            if "output_limit_redraft" in body and (
+                version not in _INTERACTIVE_VERSIONS
+                or type(body["output_limit_redraft"]) is not int
+                or body["output_limit_redraft"] != OUTPUT_LIMIT_REDRAFT_POLICY
+                or "plan_policy" in body or "response_schema" in body
+            ):
+                raise ValueError("Invalid output limit redraft policy")
             if "attached_steering" in body and (
                 version not in _INTERACTIVE_VERSIONS or body["attached_steering"] is not True
             ):
@@ -1672,6 +1680,13 @@ class CodingReceipts(JournalWriter):
             expected_stop = TOOL_STALLED if self.tool_stall else TOOL_REJECTED if last else None
             if body.get("tool_stop") != expected_stop or (last and last["repair"]):
                 raise ValueError("The closed result differs from the tool failure receipt")
+            final = self.steps.get(max(self.steps, default=-1), {}).get("stream_finish_reason")
+            truncated = (
+                self.opened.get("output_limit_redraft") and not expected_stop and final != "stop"
+                and any(map(output_limited_answer, self.steps.values()))
+            )
+            if body.get("output_truncated") is not (True if truncated else None):
+                raise ValueError("The closed result differs from the saved output limit")
             reached = body.get("tool_round_limit_reached")
             if (reached is not None and type(reached) is not int) or reached != self.tool_round_limit_reached:
                 raise ValueError("The closed result differs from the recorded tool round limit")
@@ -2026,6 +2041,8 @@ class CodingReceipts(JournalWriter):
             "turn.opened", "", version=version,
             repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
             host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
+            **({"output_limit_redraft": OUTPUT_LIMIT_REDRAFT_POLICY}
+               if "plan_policy" not in body and "response_schema" not in body else {}),
             parent_session=self.parent, before_insert=require_idle,
             output_reader=(HANDOFF_OUTPUT_READER_VERSION if (pin or body.get("compaction")) and "plan_policy" not in body
                            else OUTPUT_READER_VERSION),
@@ -2580,6 +2597,7 @@ class CodingReceipts(JournalWriter):
             "turn_id": self.id,
             "through_seq": self.tail,
             "closed": self.closed is not None,
+            **({"output_truncated": True} if self.closed and self.closed.get("output_truncated") else {}),
             **({"headless_route": self.opened["headless_route"]["choice"]} if "headless_route" in self.opened else {}),
             **({"max_tool_rounds": self.opened["max_tool_rounds"]} if "max_tool_rounds" in self.opened else {}),
             **({"tool_round_limit_reached": limit_reached} if limit_reached is not None else {}),
