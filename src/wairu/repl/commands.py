@@ -992,12 +992,13 @@ class REPLCommandHandler:
     @command(
         "provider",
         aliases=("providers",),
-        options=("add", "list", "refresh"),
+        options=("add", "default", "list", "refresh"),
         help=(
             "Choose a provider, with key setup for missing credentials\n"
             "/provider             Open the provider picker\n"
-            "/provider INSTANCE    Select that provider's default model\n"
+            "/provider INSTANCE    Select that provider's preferred or configured model\n"
             "/provider list        List configured providers\n"
+            "/provider default [INSTANCE [MODEL|--clear]]    Show, save or clear a preferred model\n"
             "/provider refresh [INSTANCE]    Fetch one provider's model list or all ready lists\n"
             "/provider add                  Open guided endpoint setup\n"
             "/provider add NAME BASE_URL MODEL [--protocol openai-chat|openai-responses]\n"
@@ -1011,7 +1012,11 @@ class REPLCommandHandler:
 
         try:
             parts = shlex.split(args)
-            if parts and parts[0].casefold() == "add":
+            if parts and parts[0].casefold() == "default":
+                from wairu.repl.startup_route import provider_default_command
+
+                console.print(Text(await provider_default_command(self.session, parts[1:])))
+            elif parts and parts[0].casefold() == "add":
                 from wairu.config.provider_setup import add_provider, prompt_provider_setup
 
                 classic = getattr(self.session, "_ui", None) is None and getattr(self.session, "_prompt_session", None)

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -1114,6 +1115,68 @@ async def test_provider_picker_orders_ready_instances_and_uses_provider_default(
 
     selected = await choose_route(session, pick, provider_only=True)
     assert selected.model == "fixture-default"
+
+
+async def test_preferred_provider_model_survives_reopen_and_stays_bound_to_destination(tmp_path, monkeypatch, capsys):
+    fake = Script()
+    with replacement.serve(fake) as base:
+        name = "openai"
+        configured = "gpt-4.1-mini"
+        preferred = "team/chat-model"
+        config = setup_workspace(tmp_path, monkeypatch, base, startup=name, name=name,
+                                 adapter=name, model=configured)
+        original = config.read_text()
+        session = REPLSession(config_path=config, provider=name, model=configured, enable_tui=False)
+        await session.initialize()
+        try:
+            complete = session._command_handler.registry.complete
+            assert ("/providers default openai", "Provider client loaded") in complete("/providers default op")
+            assert (f"/provider default OPENAI {configured}", "Chat model") in complete("/provider default OPENAI gpt-4.1-m")
+            await session.process_input(f"/provider default {name} {preferred}")
+            assert current_route(session).model == configured
+            assert config.read_text() == original and not fake.requests
+            capsys.readouterr()
+            await session.process_input("/provider default")
+            assert f"{name}:{preferred}" in capsys.readouterr().out
+
+            await session.process_input(f"/provider {name}")
+            assert current_route(session).model == preferred
+            assert await session._run_cognitive_cycle("Check the preferred route.") == "Wairu route verified."
+            assert [request["body"]["model"] for request in fake.requests] == [preferred]
+        finally:
+            await session._llmcore.close()
+
+        async def reopen(expected, *, model=None, stale=False):
+            launch = REPLSession(config_path=config, provider=name, model=model, launch_effort="default",
+                                 enable_tui=False)
+            await launch.initialize()
+            try:
+                assert current_route(launch).model == expected
+                if stale:
+                    capsys.readouterr()
+                    await launch.process_input(f"/provider default {name}")
+                    assert "Saved preference belongs to a different destination" in " ".join(capsys.readouterr().out.split())
+                    await launch.process_input(f"/provider default {name} --clear")
+            finally:
+                await launch._llmcore.close()
+
+        await reopen(preferred)
+        await reopen("gpt-6-luna", model="gpt-6-luna")
+        result = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-B", "-c", "from wairu.cli.main import main; main()",
+             "--config", str(config), "--provider", name, "-p", "Check the headless preferred route."],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "Wairu route verified." in result.stdout
+        assert [request["body"]["model"] for request in fake.requests] == [preferred, preferred]
+
+        config.write_text(original.replace(base, "http://127.0.0.1:1"))
+        await reopen(configured, stale=True)
+        config.write_text(original)
+        await reopen(configured)
+        assert len(fake.requests) == 2
 
 
 async def test_selecting_a_missing_provider_registers_it_and_uses_its_default(monkeypatch):

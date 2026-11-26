@@ -4303,6 +4303,16 @@ from the local catalog. In a draft such as `/model openrouter:thinking`, Tab
 uses the model name within that provider. `/provider`, `/provider refresh`,
 `/login`, `/logout` and the instance field of `/auth` also accept Tab completion.
 
+Use `/provider default INSTANCE MODEL` to remember a preferred chat model for a
+provider. For example, `/provider default openrouter thinkingmachines/inkling-2-mini`
+keeps the full model ID. The preference is scoped to the current configuration
+profile and provider destination. It applies to `/provider INSTANCE`, the
+provider-only picker, and direct `--provider INSTANCE` launches without a model,
+including headless Lite.
+Saving it leaves the current conversation and recorded turns as they are.
+`/provider default [INSTANCE]` shows the preference or configured model.
+`/provider default INSTANCE --clear` restores the configured model.
+
 Use `/provider refresh INSTANCE` to fetch that configured provider's model
 list. Omit the instance to refresh ready providers that support live listing.
 Inside `/model`, submit `:refresh` in the model search or choose **Refresh from

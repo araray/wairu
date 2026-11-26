@@ -347,6 +347,10 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
         await prepare_provider_selection(session, provider)
     try:
         if saved_scope is None:
+            if default_model and model is None:
+                from wairu.repl.startup_route import preferred_provider_model
+
+                model = await preferred_provider_model(session, llm, provider)
             choice = _validate_route(session, llm, previous, provider, model, effort)
         else:
             from wairu.repl.startup_route import validate_launch_route

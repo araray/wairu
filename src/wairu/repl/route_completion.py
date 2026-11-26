@@ -103,11 +103,17 @@ def route_argument_completions(session, command, suffix):
     if command == "provider" and context and context[0].casefold() == "add":
         options = _provider_setup_options(context)
     elif ((command in {"provider", "login", "logout"} and not context)
-            or (command == "provider" and [word.casefold() for word in context] == ["refresh"])
+            or (command == "provider" and len(context) == 1 and context[0].casefold() in {"default", "refresh"})
             or (command == "auth" and len(context) == 1 and context[0] in AUTH_PROVIDER_OPERATIONS)):
-        reserved = {"add", "list", "pick", "refresh"} if command == "provider" and not context else set()
+        reserved = {"add", "default", "list", "pick", "refresh"} if command == "provider" and not context else set()
         options = ((name, "Provider client loaded" if name in loaded else "Configured provider")
                    for name in providers if name not in reserved)
+    elif (command == "provider" and len(context) == 2 and context[0].casefold() == "default"
+          and (instance := provider_instance_name(context[1])) in providers):
+        options = [("--clear", "Restore the configured default"), *(
+            (model, "Chat model") for model in route_candidates(session, instance, configured=configured)
+            if _model_token(model) and not model.startswith("-")
+        )]
     elif command in {"model", "secondary-model"} and not context:
         options = _model_options(session, fragment, providers, configured, main=command == "model")
     elif command == "model" and [word.casefold() for word in context] == ["pick"]:
