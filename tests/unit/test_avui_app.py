@@ -1370,7 +1370,7 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
         await inspect("/compact cancel", "Queued compaction cancelled.")
         await inspect("/swarm status", "Local swarm unavailable.")
         await inspect(f"/swarm usage {batch.id} --attempts", "tokens from 1/2 entries")
-        await inspect("/usage invalid-scope", "Usage: /usage [session|run|last]")
+        await inspect("/usage invalid-scope", "Use /usage [session|run|last|recorded]")
         assert host.turn is turn and not turn.done()
         assert host.streaming_block == block and host.model.block(block).content == "Alpha "
         settle.set()

@@ -2694,7 +2694,8 @@ class WairuAvui:
             if token != "usage" and len(parts) >= 2 and parts[0].casefold() == "attempts" and parts[1] == "--turn":
                 await self._open_attempt_history(parts[1:])
                 return
-            rows = await reader(self.session, args, activity=self._terminal_activity())
+            activity = self._terminal_activity()
+            rows = await reader(self.session, args, activity=activity)
         except ValueError as exc:
             report, report_status = str(exc), TranscriptStatus.FAILED
         except Exception:
@@ -2711,6 +2712,11 @@ class WairuAvui:
                     observed += f" · {tally.unmetered_calls} unmetered"
                 rows.append(("Prompt prediction · this run", observed))
                 rows.append(("Prediction budget · USD", await budget_balance(prediction.budget)))
+            # Transcript blocks follow the bottom. Inline reports open at the top.
+            activity_row = ("Activity", activity.label)
+            if self.streaming_block is None and activity.current_turn_meter is not None and activity_row in rows:
+                rows.remove(activity_row)
+                rows.append(activity_row)
             lines = [title, *(f"{name} · {value}" for name, value in rows)]
             report, report_status = "\n".join(lines), TranscriptStatus.COMPLETE
         self._show_report(report, report_status)
