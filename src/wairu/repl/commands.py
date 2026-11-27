@@ -388,7 +388,7 @@ class REPLCommandHandler:
             True to continue REPL, False to exit
         """
         # Remove leading /
-        command_line = command_line.lstrip().lstrip("/").strip()
+        command_line = command_line.lstrip().lstrip("/").lstrip()
 
         if not command_line:
             return await self._cmd_help("")
@@ -397,6 +397,8 @@ class REPLCommandHandler:
         parts = command_line.split(maxsplit=1)
         cmd = parts[0].lower()
         args = parts[1] if len(parts) > 1 else ""
+        if cmd != "shell":
+            args = args.rstrip()
 
         # Look up command
         spec = self.registry.resolve(cmd)
@@ -404,7 +406,7 @@ class REPLCommandHandler:
         if spec is not None:
             from wairu.repl.command_input import credential_command_has_extra_input
 
-            if credential_command_has_extra_input(f"/{command_line}"):
+            if credential_command_has_extra_input(f"/{command_line.rstrip()}"):
                 console.print("Use /help auth for key setup. Only enter the key at the hidden prompt.", style="yellow")
                 return True
             return await self._invoke(spec, args)
@@ -2168,6 +2170,21 @@ class REPLCommandHandler:
             job = await asyncio.to_thread(start_index_job, request, owner=self.session.session_id)
             message = f"Code index job {job['job_id']}. Use /jobs read {job['job_id']} for output."
         except (OSError, ValueError, sqlite3.Error) as exc:
+            message = str(exc)
+        console.print(message, markup=False, highlight=False)
+        return True
+
+    @command("shell", help="Run a local shell command. /shell COMMAND (shortcut: !COMMAND).")
+    async def _cmd_shell(self, args: str) -> bool:
+        from wairu.host.job_access import LocalJobAccess
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.process_jobs import ProcessJobs
+
+        try:
+            jobs = LocalJobAccess(ProcessJobs(default_journal(), Path.cwd(), self.session.session_id))
+            job = await jobs.start_shell(args, self.session._config)
+            message = f"Started shell job {job['job_id']}. Use /jobs read {job['job_id']} [stdout|stderr] for output."
+        except (ValueError, OSError, sqlite3.Error) as exc:
             message = str(exc)
         console.print(message, markup=False, highlight=False)
         return True

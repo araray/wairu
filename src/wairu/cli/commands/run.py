@@ -704,7 +704,7 @@ async def _simple_repl(session: REPLSession) -> None:
                 continue
 
             # Process input through session
-            await session.process_input(user_input)
+            await session.process_input(user_input, operator_shell=True)
 
         except EOFError:
             # Ctrl+D - exit cleanly

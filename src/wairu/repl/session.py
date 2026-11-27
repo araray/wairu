@@ -647,7 +647,7 @@ class REPLSession:
                 if not draft:
                     retained_draft = ""
                     continue
-                if interactive and not draft.startswith("/"):
+                if interactive and not draft.startswith(("/", "!")):
                     if await self._pending_recorded_turn():
                         retained_draft = user_input
                         await self.process_input("/recovery")
@@ -676,7 +676,7 @@ class REPLSession:
                         console.print("[dim]Draft kept. Press Enter when ready to send.[/dim]")
                         continue
                     retained_draft = ""
-                await self.process_input(user_input)
+                await self.process_input(user_input, operator_shell=True)
                 if draft.casefold().split(maxsplit=2) == ["/queue", "resume"]:
                     attempted_local = None
                 if self._next_prompt_draft is not None:
@@ -706,7 +706,7 @@ class REPLSession:
         self._next_prompt_draft = draft
         return "Council discussion added to the draft. Press Enter to send."
 
-    async def process_input(self, user_input: str) -> None:
+    async def process_input(self, user_input: str, *, operator_shell: bool = False) -> None:
         """
         Process user input.
 
@@ -715,18 +715,21 @@ class REPLSession:
 
         Args:
             user_input: The raw user input string
+            operator_shell: Allow the ! shortcut at a local terminal prompt.
         """
-        user_input = user_input.strip()
+        user_input = user_input.lstrip()
 
         if not user_input:
             return
 
         self._processing_input = True
         try:
-            if user_input.startswith("/"):
+            if operator_shell and user_input.startswith("!"):
+                await self._handle_command(f"/shell {user_input[1:]}")
+            elif user_input.startswith("/"):
                 await self._handle_command(user_input)
             else:
-                await self._chat(user_input)
+                await self._chat(user_input.rstrip())
         finally:
             self._processing_input = False
 

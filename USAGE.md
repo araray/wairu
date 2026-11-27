@@ -3465,6 +3465,21 @@ from the child process environment. Build variables and tools on `PATH`
 remain available. Operator-started `wairu jobs start` commands inherit the
 environment you supply.
 
+#### Run a shell command from chat
+
+Type `!git status --short` or `/shell git status --short` in local Wairu.
+The command runs through `/bin/sh` in the current workspace on POSIX and
+inherits the terminal's environment. Wairu saves the command and its
+retained output in a conversation-owned job. The shortcut works before
+you choose a model and keeps shell activity out of the model conversation.
+
+AVUI opens the live output. Use the left and right arrow keys to switch
+between stdout and stderr. The footer shows the exit code when the
+command finishes. Press Esc to return to chat while it runs, and use
+`/jobs follow ID` to reopen it. In the classic terminal, use the printed
+job ID with `/jobs read ID stdout` or `/jobs read ID stderr`. Use
+`/jobs stop ID` in either terminal to stop the job.
+
 #### Detach a running shell command
 
 To make approved `run_command` calls detachable in recorded Lite turns, set both

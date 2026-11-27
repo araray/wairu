@@ -1,4 +1,4 @@
-"""Follow one retained process stream with an independent byte cursor."""
+"""Follow retained stdout and stderr with independent byte cursors."""
 
 import asyncio
 import codecs
@@ -27,11 +27,16 @@ class JobOutputView(Stack):
         self.body.set_selectable(True)
         self.body.set_wrap(TextWrap.CHAR)
         job = first[0]["job"]
-        output_name = "terminal output" if job.get("terminal") == "pty" and stream == "stdout" else stream
-        self.title = Label(f"{job['label']} · {output_name} · Esc Close")
+        self.label, self.pty = job["label"], job.get("terminal") == "pty"
+        self.title = Label(self._heading())
         super().__init__(self.title, self.body, self.status, id="job-output-view")
         self.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
         self._worker = self._router = self._key_handler = None
+
+    def _heading(self):
+        output_name = "terminal output" if self.pty and self.stream == "stdout" else self.stream
+        shortcuts = "Esc Close" if self.pty else "← stdout · → stderr · Esc Close"
+        return f"{self.label} · {output_name} · {shortcuts}"
 
     def on_mount(self):
         super().on_mount()
@@ -48,9 +53,24 @@ class JobOutputView(Stack):
 
     def _key(self, context):
         payload = context.event.payload
-        if isinstance(payload, dict) and payload.get("key") == "Esc":
-            context.mark_handled()
+        key = payload.get("key") if isinstance(payload, dict) else None
+        if key == "Esc":
             asyncio.get_running_loop().call_soon(self.close)
+        elif not self.pty and key in {"Left", "Right"}:
+            stream = "stdout" if key == "Left" else "stderr"
+            if stream != self.stream:
+                self._worker.cancel()
+                self.stream, self.first = stream, None
+                self.body.set_text("")
+                self.body.set_follow(True)
+                self.title.set_text(self._heading())
+                self.status.set_text("Opening output…")
+                self._worker = asyncio.create_task(self._follow())
+        else:
+            return
+        context.mark_handled()
+        context.prevent_default()
+        context.stop_propagation()
 
     async def shutdown(self):
         if self._worker is not None:

@@ -48,6 +48,62 @@ def settled(jobs, job_id):
     return until(terminal)
 
 
+@pytest.mark.parametrize("classic", [False, True], ids=["avui", "classic"])
+def test_local_chat_launches_an_operator_shell_without_a_model(tmp_path, monkeypatch, classic):
+    if not classic:
+        pytest.importorskip("avui")
+    entry = Path(PYTHON).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    env, _ = fixture.configure("wairu", tmp_path, "http://127.0.0.1:1")
+    env.update(TERM="xterm-256color", WAIRU_OPERATOR_TEST="local operator")
+    profile = tmp_path / "wairu.toml"
+    profile.write_text(profile.read_text().replace(f'api_key="{fixture.KEY}"\n', ""))
+    release = tmp_path / "release"
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+    jobs = ProcessJobs(journal, tmp_path, "owner")
+    command = (
+        "printf 'stdout: %s\\n' \"$WAIRU_OPERATOR_TEST\" | tr 'a-z' 'A-Z'; "
+        "printf 'stderr: command started\\n' >&2; "
+        "while [ ! -f release ]; do sleep 0.05; done; exit 7"
+    )
+    launch = [str(entry), "--config", str(profile), "run", "--session", "owner"]
+    if classic:
+        launch.append("--no-tui")
+    with Peer(launch, env, tmp_path, 30, tmp_path / "shell.log") as peer:
+        peer.terminal(b"wairu [owner]>" if classic else b"Enter sends")
+        try:
+            peer.send((("/shell " if classic else "!") + command + "\r").encode())
+            if classic:
+                peer.terminal(b"Started shell job")
+            else:
+                peer.terminal(b"STDOUT: LOCAL OPERATOR")
+                peer.send(b"\x1b[C")
+                peer.terminal(b"stderr: command started")
+            job_id = until(jobs.list)[0]["id"]
+            until(lambda: jobs.inspect(job_id)["state"] == "running")
+        finally:
+            release.touch()
+        assert settled(jobs, job_id)["returncode"] == 7
+        if classic:
+            peer.send(f"/jobs read {job_id} stderr\r".encode())
+            peer.terminal(b"exit 7")
+            peer.terminal(b"stderr: command started")
+        else:
+            peer.terminal(b"exit 7")
+            peer.send(b"\x1b")
+            peer.terminal(b"Enter sends")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+
+    assert jobs.read(job_id, "stdout", 0, 4096)[1] == b"STDOUT: LOCAL OPERATOR\n"
+    assert jobs.read(job_id, "stderr", 0, 4096)[1] == b"stderr: command started\n"
+
+
 def test_cli_detaches_and_reads_both_streams_through_new_processes(tmp_path):
     workspace = tmp_path / "workspace"
     workspace.mkdir()

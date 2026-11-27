@@ -765,6 +765,14 @@ class WairuAvui:
                 return
             self.inspection = asyncio.create_task(self._open_tasks(reviews=bool(fields), before=before,
                                                                   swarms_only=token == "swarm"))
+        elif command.startswith("!") or token == "shell":
+            if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
+                done(False, "Close the current inspection view first")
+                return
+            parts = draft.lstrip().split(maxsplit=1)
+            shell_command = draft.lstrip()[1:] if command.startswith("!") else (parts[1] if len(parts) == 2 else "")
+            self.inspection = asyncio.create_task(self._start_operator_shell(shell_command, done))
+            return
         elif command == "/detach" or command.split()[:1] == ["/jobs"]:
             if command == "/detach":
                 if self.foreground_job_id is None:
@@ -2252,18 +2260,36 @@ class WairuAvui:
             self._open_swarm_council(refs, view.hint, leave, read_args=refs[0].batch, from_tasks=browser,
                                      from_comparison=view, from_roster=roster)
 
-    async def _job_command(self, args):
+    async def _open_job_output(self, access, args):
         from wairu.tui.job_output import open_job_output
 
+        view = await open_job_output(access, args, self._close_job_output)
+        self._mount_view(view, view.body)
+        self.job_output = view
+
+    async def _start_operator_shell(self, shell, done):
+        try:
+            access = self._job_access()
+            job = await access.start_shell(shell, self.session._config)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            done(False, str(exc))
+            return
+        job_id = job["job_id"]
+        done(True, "")
+        self._append(TranscriptRole.SYSTEM, f"Started shell job {job_id} · /jobs follow {job_id}")
+        try:
+            await self._open_job_output(access, [job_id])
+        except (LifecycleError, OSError, ValueError, sqlite3.Error) as exc:
+            self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
+
+    async def _job_command(self, args):
         try:
             if args == ["managed"]:
                 await self._open_managed_jobs()
                 return
             access = self._job_access()
             if args[:1] == ["follow"]:
-                view = await open_job_output(access, args[1:], self._close_job_output)
-                self._mount_view(view, view.body)
-                self.job_output = view
+                await self._open_job_output(access, args[1:])
             elif args[:1] == ["attach"]:
                 await self._attach_job(access.store, args[1:])
             else:

@@ -12,6 +12,15 @@ class LocalJobAccess:
     def __init__(self, store):
         self.store = store
 
+    async def start_shell(self, command, config):
+        if not command.strip():
+            raise ValueError("Use !COMMAND or /shell COMMAND.")
+        shell = (config or {}).get("wairu", {}).get("plugins", {}).get("shell", {})
+        blocked = shell.get("blocked_commands", ("rm -rf /", ":(){ :|:& };:"))
+        return await asyncio.to_thread(
+            self.store.start, ["/bin/sh", "-c", command], label="Operator shell", blocked=blocked,
+        )
+
     async def list(self):
         return await asyncio.to_thread(self.store.list)
 
