@@ -223,7 +223,7 @@ def test_trace_timing_counts_overlapping_windows_and_explicit_gaps(tmp_path):
                                         "phase": "adapter_entered"}),
         (4, 60, "provider.observation", {**provider, "observation_sequence": 2, "observed_ns": 40 * ms,
                                         "phase": "finished", "outcome": "returned"}),
-        (5, 70, "attempt.returned", {"attempt": 1}),
+        (5, 70, "attempt.returned", {"attempt": 1, "first_stream_text_at_ns": 50 * ms}),
         (6, 80, "effect.started", {"call": 1, "tool": "read_file_lines"}),
         (7, 90, "effect.started", {"call": 2, "tool": "read_file_lines"}),
         (8, 120, "effect.succeeded", {"call": 1}),
@@ -248,6 +248,8 @@ def test_trace_timing_counts_overlapping_windows_and_explicit_gaps(tmp_path):
     tools = categories["tool_invocation"]
     assert (tools["wall_ns"], tools["sum_ns"], tools["measured"], tools["unmeasured"]) == (50 * ms, 80 * ms, 2, 1)
     assert categories["model_request"]["wall_ns"] == 60 * ms and categories["model_request"]["unmeasured"] == 1
+    assert categories["first_stream_text"]["wall_ns"] == 40 * ms
+    assert categories["first_stream_text"]["longest"][0]["end_ns"] == 50 * ms
     assert categories["provider_adapter"]["wall_ns"] == 40 * ms and categories["approval_wait"]["wall_ns"] == 30 * ms
     assert tools["longest"][0]["reference"] == "Tool call 1 · read_file_lines"
     text = inspect_trace_command(f"timing {shlex.quote(str(path))}")
@@ -255,12 +257,16 @@ def test_trace_timing_counts_overlapping_windows_and_explicit_gaps(tmp_path):
 
     shareable = tmp_path / "summary.jsonl"
     export_shareable_trace(path, shareable)
+    assert "first_stream_text_at_ns" not in shareable.read_text()
     with pytest.raises(ValueError, match="original private capture"):
         inspect_trace_timing(shareable)
     path.write_text("".join(lines[:-1]))
     interrupted = inspect_trace_timing(path)
     assert not interrupted["capture_closed"] and interrupted["capture_span_ns"] is None
     assert interrupted["outside_measured_windows_ns"] is None and interrupted["observed_wall_ns"] == 140 * ms
+    invalid = {**json.loads(lines[4]), "first_stream_text_at_ns": 8 * ms}
+    path.write_text("".join([*lines[:4], json.dumps(invalid) + "\n", *lines[5:]]))
+    assert inspect_trace_timing(path)["categories"]["first_stream_text"]["unmeasured"] == 1
     backwards = {**json.loads(lines[-1]), "elapsed_ns": 100 * ms}
     path.write_text("".join(lines[:-1]) + json.dumps(backwards) + "\n")
     with pytest.raises(ValueError, match="elapsed clock moved backwards"):

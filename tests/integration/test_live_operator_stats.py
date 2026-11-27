@@ -146,15 +146,18 @@ def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatc
     from replacement_interactive import Peer
 
     from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.trace_timing import inspect_trace_timing
 
     model = Script()
+    captures = tmp_path / "traces"
+    captures.mkdir()
     with fixture.serve(model) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
         command = [
             str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite",
             "--provider", "deepseek", "--model", fixture.MODEL, "--session", "owner",
-            "--record-turns", "--tui-backend", "avui",
+            "--record-turns", "--tui-backend", "avui", "--trace-dir", str(captures),
         ]
         with Peer(command, env, tmp_path, 45, tmp_path / "record.log") as peer:
             peer.terminal(b"Enter sends")
@@ -173,6 +176,9 @@ def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatc
             peer.terminal(b"from dispatch")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
+    [capture] = captures.glob("*.jsonl")
+    timing = inspect_trace_timing(capture)["categories"]
+    assert 0 < timing["first_stream_text"]["wall_ns"] <= timing["model_request"]["wall_ns"]
     assert len(model.requests) == 1 and not model.failures
 
 

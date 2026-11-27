@@ -18,6 +18,7 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -219,6 +220,7 @@ class TraceRecorder:
         self._capacity = capacity
         self._seq = 0
         self._attempt = 0
+        self._stream_text_sample: ContextVar[list[int] | None] = ContextVar("stream_text_sample", default=None)
         self._context_bindings: dict = {}
         self._worker_input_probe = None
         self._worker_history = ()
@@ -378,13 +380,23 @@ class TraceRecorder:
             "attempt.started", attempt=attempt, schemas=schemas, feedback=feedback, staged=staged,
             **(self._context_bindings if self._turn else {}),
         )
+        sample: list[int] = []
+        token = self._stream_text_sample.set(sample)
+        terminal = "attempt.returned"
         try:
             yield
         except BaseException:
-            self._event("attempt.failed", attempt=attempt)
+            terminal = "attempt.failed"
             raise
-        else:
-            self._event("attempt.returned", attempt=attempt)
+        finally:
+            self._stream_text_sample.reset(token)
+            fields = {"first_stream_text_at_ns": sample[0]} if sample else {}
+            self._event(terminal, attempt=attempt, **fields)
+
+    def first_stream_text(self):
+        sample = self._stream_text_sample.get()
+        if sample is not None and not sample:
+            sample.append(time.monotonic_ns() - self._start)
 
     def usage(self, prompt, completion):
         self._event(

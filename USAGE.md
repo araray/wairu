@@ -3184,9 +3184,11 @@ wairu trace timing run.jsonl --tree
 ```
 
 `/trace timing FILE` and `wairu trace timing FILE --tree` break down an original
-private capture into model requests, provider adapter time, approval waits, and
-tool invocations. The wall time merges overlapping windows, while combined time
-adds each measured duration. The report separates unmeasured windows and time
+private capture into model requests, time to first streamed text, provider
+adapter time, approval waits, and tool invocations. The wall time merges
+overlapping windows, while combined time adds each measured duration. First
+text timing in a private capture requires a closing observation for that
+request. The report separates unmeasured windows and time
 outside known categories. Omit `--tree` for JSON with the longest windows and
 their capture-relative offsets.
 Use `/trace timing latest` for this conversation's latest saved capture. In

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import BinaryIO
 
@@ -11,6 +12,7 @@ from wairu.sessions.trace_tool_calls import TraceBoundary, ToolTraceCall, observ
 _HOST_ATTEMPT = {"attempt.started", "attempt.returned", "attempt.failed"}
 _LABELS = {
     "model_request": "Host model requests",
+    "first_stream_text": "First streamed text",
     "provider_adapter": "Provider adapter windows",
     "approval_wait": "Approval waits",
     "tool_invocation": "Tool invocations",
@@ -62,7 +64,15 @@ class TraceTiming:
             phases = self.provider.setdefault(row["provider_attempt"], {})
             _record_once(phases, row["phase"], boundary)
         elif kind in _HOST_ATTEMPT and type(attempt := row.get("attempt")) is int and attempt > 0:
-            _record_once(self.host.setdefault(attempt, {}), kind, boundary)
+            group = self.host.setdefault(attempt, {})
+            _record_once(group, kind, boundary)
+            if kind != "attempt.started" and "first_stream_text_at_ns" in row:
+                at = row["first_stream_text_at_ns"]
+                sample = (
+                    replace(boundary, elapsed_ns=at)
+                    if boundary and type(at) is int and 0 <= at <= boundary.elapsed_ns else None
+                )
+                _record_once(group, "first_stream_text", sample)
         elif (call := observed_call(row)) is not None:
             self.tools.setdefault(call, ToolTraceCall(call)).observe(row, self.gaps)
 
@@ -73,6 +83,11 @@ class TraceTiming:
         for attempt, row in self.host.items():
             interval = _closed_window(row, "attempt.started", ("attempt.returned", "attempt.failed"))
             groups["model_request"].append((f"Host attempt {attempt}", interval))
+            if "first_stream_text" in row:
+                text = observed_interval(row.get("attempt.started"), row["first_stream_text"]) if interval else None
+                groups["first_stream_text"].append((f"Host attempt {attempt}", text))
+        if not groups["first_stream_text"]:
+            del groups["first_stream_text"]
         for number, row in enumerate(self.provider.values(), 1):
             interval = _closed_window(row, "adapter_entered", ("finished",))
             groups["provider_adapter"].append((f"Provider attempt {number}", interval))

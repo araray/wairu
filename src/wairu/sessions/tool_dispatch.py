@@ -6361,6 +6361,8 @@ class ToolDispatcher:
             if not self._suppress_model_text:
                 if not visible and text.strip():
                     record_first_stream_text()
+                    if self._recorder is not None:
+                        self._recorder.first_stream_text()
                     visible = True
                 record_live_text(text)
                 if self._on_stream_preview is not None:
