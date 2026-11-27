@@ -50,6 +50,7 @@ class SwarmLaunchView(Stack):
         self.reused_destinations = {}
         self.assignment_divider = None
         self.choosing_worktree = False
+        self.creating_worktree = False
         self._router = self._keys = self._observer = None
         self.editor = AgentComposer(
             WidgetConfig("review-assignments", focusable=True, tab_index=1),
@@ -106,8 +107,22 @@ class SwarmLaunchView(Stack):
         )
         self.follow_panel.set_tracks([Length.cells(1), Length.cells(6), Length.fill(), Length.cells(1)])
         self.follow_panel.set_visibility(Visibility.HIDDEN)
-        super().__init__(self.compose, self.options, self.follow_panel, id="swarm-launch")
-        self.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
+        self.worktree_editor = AgentComposer(
+            WidgetConfig("review-worktree-input", focusable=True, tab_index=1),
+            AgentComposerConfig(persist_history=False),
+        )
+        self.worktree_editor.set_submission_handler(self._submit_worktree)
+        self.worktree_title, self.worktree_status = Label(""), Label("")
+        self.worktree_panel = Stack(
+            self.worktree_title,
+            Label("DIRECTORY OWNED_PATH [OWNED_PATH ...] [--target BRANCH]"),
+            Label("Example: ../writer src/parser.py · target defaults to the current branch"),
+            self.worktree_editor, self.worktree_status, id="review-worktree-create",
+        )
+        self.worktree_panel.set_tracks([Length.cells(1), Length.cells(1), Length.cells(1), Length.fill(), Length.cells(1)])
+        self.worktree_panel.set_visibility(Visibility.HIDDEN)
+        super().__init__(self.compose, self.options, self.follow_panel, self.worktree_panel, id="swarm-launch")
+        self.set_tracks([Length.fill(), *([Length.cells(0)] * 3)])
 
     def _seed_items(self, items, divider):
         lines = {line for item in items for line in item.splitlines()}
@@ -180,7 +195,7 @@ class SwarmLaunchView(Stack):
         return _assignments(draft)
 
     def _show_page(self, page, focus):
-        children = [self.compose, self.options, self.follow_panel]
+        children = [self.compose, self.options, self.follow_panel, self.worktree_panel]
         if self.model_picker is not None:
             children.append(self.model_picker.root)
         if self.patch_preview is not None:
@@ -660,8 +675,10 @@ class SwarmLaunchView(Stack):
                 f"{Path(row['path']).name} · {row['assignment'][:8]} · {', '.join(row['owned_paths'])} · {row['path']}"
                 for row in choices
             )]
-            hint = "Enter selects checkout · Esc worker list" if choices else "No clean unassigned worktrees · Esc worker list"
+            labels.append("Create checkout…")
+            hint = "Enter selects or creates checkout · Esc worker list"
             self._show_options(f"Choose worktree for worker {index + 1}", hint, labels, selected)
+            self._show_page(self.options, self.roster)
         finally:
             self.task = None
 
@@ -669,15 +686,59 @@ class SwarmLaunchView(Stack):
         worker = self.choice_worker
         task = self.worker_tasks[worker]
         if self.choosing_worktree:
-            if checkout := self.choice_values[index]:
-                self.worktree_overrides[task] = checkout
-            else:
-                self.worktree_overrides.pop(task, None)
+            if index == len(self.choice_values):
+                self._open_worktree_editor(worker)
+                return
+            self._choose_worktree(task, self.choice_values[index])
         elif self.launch.reviewed_preset is not None:
             self.profile_overrides[task] = self.choice_values[index]
         elif not self._set_role(task, index):
             return
         self._show_workers(worker)
+
+    def _choose_worktree(self, task, checkout):
+        if bool(checkout) != (task in self.worktree_overrides):
+            self.role_overrides.pop(task, None)
+        if checkout is None:
+            self.worktree_overrides.pop(task, None)
+        else:
+            self.worktree_overrides[task] = checkout
+
+    def _open_worktree_editor(self, worker):
+        self.creating_worktree = True
+        self.worktree_title.set_text(f"Create checkout for worker {worker + 1}")
+        self.worktree_status.set_text("Enter creates and selects checkout · Esc cancels")
+        self.worktree_editor.set_text("")
+        self._show_page(self.worktree_panel, self.worktree_editor)
+
+    def _close_worktree_editor(self):
+        self.creating_worktree = False
+        self._show_page(self.options, self.roster)
+
+    def _submit_worktree(self, draft, done):
+        if self.task is not None:
+            done(False, "Wait for the checkout to be created.")
+            return
+        if self.worktree_editor.paste_region and self.worktree_editor.paste_region.transport_truncated:
+            done(False, "The terminal truncated the input. Enter a shorter path list.")
+            return
+        self.worktree_status.set_text("Creating checkout…")
+        self.task = asyncio.create_task(self._create_worktree(self.choice_worker, draft, done))
+
+    async def _create_worktree(self, worker, draft, done):
+        try:
+            checkout = await asyncio.to_thread(self.launch.create_worktree, draft)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            error = plain_output(str(exc))
+            self.worktree_status.set_text(error)
+            done(False, error)
+        else:
+            self._choose_worktree(self.worker_tasks[worker], checkout)
+            self.creating_worktree = False
+            done(True, "")
+            self._show_workers(worker)
+        finally:
+            self.task = None
 
     def _set_role(self, task, index):
         from wairu.sessions.swarm_roles import bind_worker
@@ -729,6 +790,8 @@ class SwarmLaunchView(Stack):
                 action = partial(self.model_picker.close, None)
             elif self.task is not None:
                 action = None
+            elif self.creating_worktree:
+                action = self._close_worktree_editor
             elif self.preset_choices is not None or self.budget_choices is not None or self.index_choices is not None:
                 action = self._return_to_editor
             elif self.saved_index is not None:

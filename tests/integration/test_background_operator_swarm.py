@@ -497,8 +497,11 @@ def _session_only_reviewer(monkeypatch, profile, journal, base, *, instance="dee
                            _swarm=SimpleNamespace(journal=journal))
 
 
-def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_path, monkeypatch):
+@pytest.mark.parametrize("create_in_picker", [True, False], ids=["new", "existing"])
+def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_path, monkeypatch, create_in_picker):
     from tempfile import TemporaryDirectory
+
+    from wairu.sessions.worktrees import Worktrees
 
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
@@ -551,11 +554,11 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
             settings.write(f'\n[wairu.council.presets.edit-review]\nrevision=1\n'
                            f'seats=["reviewer=deepseek/{replacement.MODEL}","maintainer=deepseek/deepseek-chat"]\n')
         command = [str(entry), "--config", str(profile)]
-        created = subprocess.run(
-            [*command, "worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt"],
-            capture_output=True, check=True, cwd=origin, env=env, timeout=20,
-        )
-        assignment = json.loads(created.stdout)["assignment"]
+        if not create_in_picker:
+            subprocess.run(
+                [*command, "worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt"],
+                capture_output=True, check=True, cwd=origin, env=env, timeout=20,
+            )
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         jobs = ProcessJobs(journal, origin, "owner")
         command += ["run", "--engine", "lite", "--session", "owner", "--tui-backend", "avui",
@@ -570,9 +573,28 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
             peer.terminal(b"Review swarm workers")
             peer.send(b"\x1bOS")  # F4
             peer.terminal(b"Choose worktree for worker 1")
-            peer.terminal(b"writer-checkout")
-            peer.send(b"\x1b[B\r")
+            if create_in_picker:
+                peer.terminal(b"Create checkout")
+                peer.send(b"\x1b[B\r")
+                peer.terminal(b"target defaults to the current branch")
+                peer.send(b"../writer-checkout\r")
+                peer.terminal(b"Use DIRECTORY OWNED_PATH")
+                assert not checkout.exists() and not script.requests
+                peer.send(b"\x1b")
+                peer.terminal(b"Esc worker list")
+                peer.send(b"\r")
+                peer.terminal(b"target defaults to the current branch")
+                peer.send(b'"../writer-checkout" source.txt\r')
+            else:
+                peer.terminal(b"writer-checkout")
+                peer.send(b"\x1b[B\r")
             peer.terminal(b"Writer \xc2\xb7 writer-checkout")
+            [created] = Worktrees(journal, origin).list()
+            assignment = created["assignment"]
+            assert (created["target"], created["base"], created["owned_paths"]) == (
+                "refs/heads/main", parent.strip(), ["source.txt"],
+            )
+            assert not jobs.list() and not script.requests
             peer.send(b"\x1bOR")  # F3
             peer.terminal(coder.encode())
             peer.send(b"\x1b[B\r")

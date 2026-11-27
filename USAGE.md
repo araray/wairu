@@ -7003,10 +7003,17 @@ same schedules and share the occurrence receipts.
 
 In AVUI, run `/swarm launch` and enter the assignments. Press **F2**, select
 the worker, then press **F4** to choose a clean unassigned managed checkout.
-The picker shows the checkout and its owned paths. Choose **Read-only** to
-remove the worktree grant. With the checkout selected, press **F3** to choose
-**Worktree coder**. Press **Esc** to return to the draft and **Enter** to
-launch. Wairu checks the selected checkout again before queueing the job.
+The picker shows the checkout and its owned paths. Choose **Create checkout…**
+to provision and assign one from the picker. Enter a new directory followed by
+the repository-relative paths the worker can edit, such as
+`../writer src/parser.py`. Quote paths with spaces. Use `.` to allow the full
+checkout. The target defaults to the current local branch. Add `--target BRANCH`
+to use another local branch or when HEAD is detached. Enter creates the checkout
+immediately. It stays available if you close the draft without launching.
+
+Choose **Read-only** to remove the worktree grant. With the checkout selected,
+press **F3** to choose **Worktree coder**. Press **Esc** to return to the draft
+and **Enter** to launch. Wairu checks the checkout again before queueing the job.
 
 To launch writers directly, create managed assignments with `wairu worktree
 create`, then put their IDs in `member_worktrees` in the JSON manifest. Use

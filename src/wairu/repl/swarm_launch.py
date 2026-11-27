@@ -482,6 +482,31 @@ class OperatorSwarmLaunch:
             and row["head"] == row["base"]
         ]
 
+    def create_worktree(self, draft):
+        """Provision a checkout from the owner's picker input and pin its worker grant."""
+        from wairu.sessions.worktrees import Worktrees
+
+        syntax = "Use DIRECTORY OWNED_PATH [OWNED_PATH ...] [--target BRANCH]."
+        try:
+            terms = shlex.split(draft)
+        except ValueError:
+            raise ValueError(syntax) from None
+        target = None
+        if len(terms) >= 4 and terms[-2] == "--target":
+            target = terms[-1]
+            terms = terms[:-2]
+            if not target or target.startswith("--"):
+                raise ValueError(syntax)
+        if len(terms) < 2 or any(not term or term.startswith("--") for term in terms):
+            raise ValueError(syntax)
+        try:
+            destination = self.workspace / Path(terms[0]).expanduser()
+        except RuntimeError:
+            raise ValueError("Choose a directory with an existing parent.") from None
+        manager = Worktrees(default_journal(), self.workspace)
+        created = manager.create(destination, target, terms[1:])
+        return manager.bind_worker(created["assignment"])
+
     def _check_draft_worktrees(self, worktrees):
         from wairu.sessions.swarm_worktrees import assigned_worktrees
         from wairu.sessions.worktrees import Worktrees

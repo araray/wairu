@@ -452,7 +452,7 @@ class Worktrees:
         self._append(manifest, 1, "ready", "worktree.ready", {})
 
     def create(
-        self, path: Path, target: str, owned_paths: list[str], require_verification: bool = False,
+        self, path: Path, target: str | None, owned_paths: list[str], require_verification: bool = False,
         verification_profile: dict | None = None,
         reviewer_profile: dict | None = None,
         *, tower_id: str | None = None,
