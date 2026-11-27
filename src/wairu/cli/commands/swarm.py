@@ -479,6 +479,22 @@ def status(batch_id: str) -> None:
     typer.echo(json.dumps(roster))
 
 
+@app.command("brief")
+def brief(
+    batch_id: str,
+    member: list[str] = typer.Option([], "--member", metavar="N[@GENERATION]",
+                                     help="Choose a worker generation. Repeat to compare reports."),
+    focus: str | None = typer.Option(None, "--focus", help="Add a question to the synthesis prompt."),
+) -> None:
+    """Print a synthesis prompt with saved reports and their exact receipts."""
+    from wairu.sessions.swarm_brief import workspace_swarm_brief
+
+    try:
+        typer.echo(workspace_swarm_brief(batch_id, member, focus))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 @app.command("result")
 def result(
     batch_id: str,

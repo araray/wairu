@@ -9,7 +9,7 @@ from uuid import UUID
 _NAME = re.compile(r"[\w.-]{1,64}")
 _BATCH_ID = re.compile(r"[a-f0-9]{32}")
 _BATCH_PREFIX = re.compile(r"[a-f0-9]{0,32}")
-_SWARM_BATCH_ACTIONS = {"assignment", "compare", "diff", "result", "status", "timeline", "tree", "usage", "watch"}
+_SWARM_BATCH_ACTIONS = {"assignment", "brief", "compare", "diff", "result", "status", "timeline", "tree", "usage", "watch"}
 _INDEX_PREFIX = re.compile(r"(?:[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}(?:@[a-fA-F0-9]{0,32})?)?")
 
 
@@ -132,6 +132,23 @@ def _saved_swarm_options(action, completed, fragment):
             options.extend((row["id"], swarm_batch_label(row)) for row in rows[:SWARM_BATCH_PAGE_SIZE]
                            if _BATCH_ID.fullmatch(row["id"]))
         return options
+    if action == "brief":
+        try:
+            batch = UUID(completed[0]).hex
+        except ValueError:
+            return []
+        if len(completed) % 2:
+            options = [("--member", "Choose a worker or a saved generation")]
+            if "--focus" not in completed[1::2]:
+                options.append(("--focus", "Set the question for synthesis"))
+            return options
+        if completed[-1] == "--member" and re.fullmatch(r"[0-9]{0,3}", fragment):
+            selected = {value for option, value in zip(completed[1::2], completed[2::2], strict=False)
+                        if option == "--member"}
+            return [(ordinal, label) for ordinal, label in read_swarm_member_labels(
+                default_journal(), workspace, batch, fragment,
+            ) if ordinal not in selected]
+        return []
     if action == "compare" and len(completed) == 2 and fragment and "previous".startswith(fragment.casefold()):
         return [("previous", "Exact predecessor of the continued worker")]
     if (action in {"assignment", "compare", "diff", "result"}

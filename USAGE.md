@@ -1748,6 +1748,15 @@ Each quote includes its batch, member, generation, receipt and page. Press
 `F7` from the chat composer to browse tasks while keeping the current draft.
 Edit the draft as needed and press Enter to send it.
 
+To synthesize an entire review, press **a** in `/swarm watch BATCH` or run
+`/swarm brief BATCH`. AVUI stages a chat draft with an excerpt from each saved
+report, its worker generation and result receipt, and the state of workers
+whose reports are still pending. Add `--focus "Which issues block release?"`
+to set the review question. Repeat `--member N[@GENERATION]` to compare selected
+workers or earlier results. `wairu swarm brief BATCH` prints the same prompt
+for use outside AVUI. The brief uses the local journal. In AVUI, edit it before
+pressing Enter to send it to the conversation's model.
+
 In recorded Lite chat with `wait_swarm` available, Wairu also includes recent
 reviewer notices in the next model request. The notice identifies the job,
 member and worker generation.

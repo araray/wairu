@@ -39,6 +39,10 @@ from wairu.sessions.swarm_submissions import (
 
 
 async def operator_swarm_command(session, action: str, arguments: str) -> str:
+    if action == "brief":
+        from wairu.sessions.swarm_brief import swarm_brief_command
+
+        return await asyncio.to_thread(swarm_brief_command, arguments)
     if action == "launch":
         launch = OperatorSwarmLaunch.for_session(session, arguments)
         if launch.flags.draft or launch.flags.watch:

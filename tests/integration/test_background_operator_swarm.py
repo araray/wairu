@@ -278,6 +278,8 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
                 assert "Trace the changed behavior" in body["messages"][0]["content"]
                 return findings[self.index] + " GOAL_COMPLETE"
             assert self.index == 0 and all(prompt.count(f"> {finding}") == 1 for finding in findings)
+            if staged:
+                assert "Focus · Which regression should block release?" in prompt
             return "Both routed findings reached chat."
 
     primary, alternative = Review(0), Review(1)
@@ -331,9 +333,17 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
             read = read_swarm(journal, jobs.workspace, batch, include_result_sequences=True)
             assert read["model_comparison"] and [member["item"] for member in read["members"]] == [assignment] * 2
             assert [member["requested_route"]["instance"] for member in read["members"]] == ["deepseek", "review-backend"]
-            peer.send(f"/swarm compare {batch} 1 2\r".encode())
-            peer.terminal(b"a draft both")
-            peer.send(b"a")
+            if staged:
+                peer.send((f'/swarm brief {batch} --member 1@1 --member 2 --focus '
+                           '"Which regression should block release?"\r').encode())
+            elif git_review:
+                peer.send(f"/swarm compare {batch} 1 2\r".encode())
+                peer.terminal(b"a draft both")
+            else:
+                peer.send(f"/swarm watch {batch}\r".encode())
+                peer.terminal(b"a Brief to chat")
+            if not staged:
+                peer.send(b"a")
             peer.terminal(f"> {findings[-1]}".encode())
             assert len(primary.requests) == len(alternative.requests) == 1
             peer.send(b"\r")

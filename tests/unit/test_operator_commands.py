@@ -409,6 +409,11 @@ def test_saved_swarm_completions_use_workspace_admissions(tmp_path, monkeypatch)
     assert match.text == f"/swarm status {batch}"
     assert "Audit readers · 2 workers" in match.display_meta_text
     assert [text for text, _ in complete("/swarm watch ")] == ["/swarm watch history", f"/swarm watch {batch}"]
+    assert [text for text, _ in complete("/swarm brief a")] == [f"/swarm brief {batch}"]
+    assert [text for text, _ in complete(f"/swarm brief {batch} --f")] == [f"/swarm brief {batch} --focus"]
+    assert complete(f"/swarm brief {batch} --member 1 --member ") == [
+        (f"/swarm brief {batch} --member 1 --member 2", "Review the tests"),
+    ]
     assert complete("/swarm usage b") == []
     assert complete(f"/swarm result {other} ") == []
     assert complete(f"/swarm result {batch} 2") == [(f"/swarm result {batch} 2", "Review the tests")]

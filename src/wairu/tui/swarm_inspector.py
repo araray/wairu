@@ -170,7 +170,7 @@ class _WorkerResultView(Stack):
 class SwarmInspector(AgentTaskActionService):
     def __init__(self, journal: SessionJournal | None, workspace: str, batch: str, *, socket_path=None, backend=None,
                  close=None, owner=None, close_label="Esc chat", stage_comparison=None, review_comparison=None,
-                 stage_result=None, review_result=None):
+                 stage_result=None, review_result=None, stage_brief=None):
         self.journal = journal
         self.workspace = workspace
         self.batch = batch
@@ -182,6 +182,7 @@ class SwarmInspector(AgentTaskActionService):
         self.review_comparison = review_comparison
         self.stage_result = stage_result
         self.review_result = review_result
+        self.stage_brief = stage_brief
         self._service = HostService(journal, workspace, read_only=close is not None) if self.connection is None else None
         self.eligible: dict[str, tuple[int, int]] = {}
         self.retryable: dict[str, tuple[int, bool]] = {}
@@ -629,6 +630,9 @@ class SwarmInspector(AgentTaskActionService):
                 self.cancel(selected, None)
             else:
                 self.status.set_text("Select queued or running workers with no stop already pending")
+        elif (self.stage_brief is not None and key == "a" and self.tree_view is None
+              and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}):
+            asyncio.get_running_loop().call_soon(self.stage_brief, self)
         elif key in {"i", "m", "o", "p", "L", "l"} and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}:
             selected = self.graph.selected_node
             if key == "l":
@@ -1312,6 +1316,8 @@ class SwarmInspector(AgentTaskActionService):
         navigation.append(self.close_label if self.embedded_close is not None else "Ctrl+Q Quit")
         self.graph_hint.set_text(" · ".join(navigation))
         shortcuts = ["o Result"] if SWARM_RESULT_READ in optional else []
+        if self.stage_brief is not None:
+            shortcuts.append("a Brief to chat")
         if SWARM_LIVE in optional:
             shortcuts.append("L Live")
         if SWARM_DIFF_READ in optional and any(node.get("worktree_edits") is True for node in view["nodes"]):

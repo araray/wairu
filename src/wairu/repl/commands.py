@@ -2188,6 +2188,7 @@ class REPLCommandHandler:
             "/swarm resume BATCH [--member N] [--generation G] [--retry-unknown]\n"
             "/swarm recover BATCH --generation G [--member N] [--retry-unknown] [--restart]\n"
             "/swarm assignment BATCH MEMBER [--page N] [--sha256 DIGEST]\n"
+            "/swarm brief BATCH [--member N[@GENERATION]] [--focus QUESTION]    Prepare a synthesis draft\n"
             "/swarm find QUERY [--batch BATCH] [--before CURSOR]    Search saved worker findings\n"
             "/swarm result BATCH MEMBER [--generation N] [--receipt SEQ] [--page N]\n"
             "/swarm diff BATCH MEMBER [--generation N] [--receipt SEQ] [--operation N] [--page N]\n"
@@ -2196,14 +2197,14 @@ class REPLCommandHandler:
             "/swarm commit BATCH MEMBER [--generation N] [--receipt SEQ] [--apply DIGEST]\n"
             "Use MEMBER or MEMBER@GENERATION for each saved report."
         ),
-        options=("address", "assignment", "broadcast", "commit", "compare", "diff", "find", "follow", "launch", "lineage", "off", "on", "presets", "recover", "result", "resume",
+        options=("address", "assignment", "brief", "broadcast", "commit", "compare", "diff", "find", "follow", "launch", "lineage", "off", "on", "presets", "recover", "result", "resume",
                  "retry", "roles", "status", "steer", "stop", "task", "timeline", "tree", "usage", "watch"),
     )
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
         fields = args.strip().split(maxsplit=1)
-        if fields and (fields[0].lower() in {"assignment", "commit", "compare", "diff", "find", "launch", "follow", "retry", "result"}
+        if fields and (fields[0].lower() in {"assignment", "brief", "commit", "compare", "diff", "find", "launch", "follow", "retry", "result"}
                        or (len(fields) == 2 and fields[0].lower() == "status")):
             from wairu.repl.swarm_launch import operator_swarm_command
 

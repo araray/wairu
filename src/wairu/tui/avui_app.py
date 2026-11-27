@@ -767,6 +767,13 @@ class WairuAvui:
                 return
             parts = command.split(maxsplit=2)
             self.inspection = asyncio.create_task(self._open_swarm_roster(parts[2] if len(parts) == 3 else ""))
+        elif token == "swarm" and command.casefold().split()[1:2] == ["brief"]:
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            parts = command.split(maxsplit=2)
+            self.inspection = asyncio.create_task(self._stage_swarm_brief(draft, parts[2] if len(parts) == 3 else "", done))
+            return
         elif token == "review":
             from wairu.repl.swarm_launch import review_launch_arguments
 
@@ -2774,7 +2781,8 @@ class WairuAvui:
                                   close_label="Esc history" if history is not None else "Esc chat",
                                   stage_comparison=self._stage_roster_comparison,
                                   review_comparison=self._review_swarm_comparison,
-                                  stage_result=self._stage_roster_result, review_result=self._review_roster_result)
+                                  stage_result=self._stage_roster_result, review_result=self._review_roster_result,
+                                  stage_brief=self._request_roster_brief)
             await view._update()
             if self._closing or (history is not None and self.swarm_history is not history):
                 return
@@ -2854,6 +2862,23 @@ class WairuAvui:
             self._show_report(str(exc), TranscriptStatus.FAILED)
         else:
             self._show_report(format_swarm_usage(report))
+
+    async def _stage_swarm_brief(self, draft, args, done):
+        from wairu.sessions.swarm_brief import swarm_brief_command
+
+        try:
+            brief = await asyncio.to_thread(swarm_brief_command, args)
+            if self._closing or self.composer.value != draft or not self.composer.submission_pending:
+                raise ValueError("The draft changed. Run /swarm brief again.")
+            self.composer.select_all()
+            if not self.composer.paste(brief):
+                self.composer.clear_selection()
+                raise ValueError("The swarm brief exceeds the draft limits.")
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            done(False, str(exc))
+        else:
+            done(True, "")
+            self.notices.announce("Swarm brief added to draft · Enter sends")
 
     async def _operator_swarm(self, action: str, args: str) -> None:
         from wairu.repl.swarm_launch import OperatorSwarmLaunch, operator_swarm_command
@@ -2970,6 +2995,30 @@ class WairuAvui:
         if self._add_swarm_findings((result,), roster.result_view.hint):
             self._leave_roster_for_chat(roster)
             self.notices.announce("Swarm finding added to draft · Enter sends")
+
+    def _request_roster_brief(self, roster):
+        if self._closing or self.swarm_roster is not roster:
+            return
+        if self.inspection is not None and not self.inspection.done():
+            roster.status.set_text("Inspection in progress")
+            return
+        self.inspection = asyncio.create_task(self._stage_roster_brief(roster, self.composer.value))
+
+    async def _stage_roster_brief(self, roster, draft):
+        from wairu.sessions.swarm_brief import SYNTHESIS_INSTRUCTION, read_swarm_brief
+
+        try:
+            brief = await asyncio.to_thread(read_swarm_brief, roster.journal, roster.workspace, roster.batch)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            roster.status.set_text(plain_output(str(exc)))
+            return
+        if self._closing or self.swarm_roster is not roster:
+            return
+        if self.composer.value != draft:
+            roster.status.set_text("The chat draft changed. Press a again to add the brief.")
+        elif self._add_swarm_evidence((brief,), roster.status, SYNTHESIS_INSTRUCTION):
+            self._leave_roster_for_chat(roster)
+            self.notices.announce("Swarm brief added to draft · Enter sends")
 
     def _leave_roster_for_chat(self, roster):
         self._close_swarm_roster(roster)
