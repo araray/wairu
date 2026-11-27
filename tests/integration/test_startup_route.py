@@ -373,6 +373,9 @@ def test_session_route_is_scoped_and_saves_automatic_preference(tmp_path, monkey
     assert startup_route.read_session_route(profile, str(tmp_path / "elsewhere"), parent) is None
     assert startup_route.read_session_route(tmp_path / "other.toml", workspace, parent) is None
     assert startup_route.read_session_route(profile, workspace, "another-session") is None
+    assert startup_route.read_recent_session_routes(*args) == [exact]
+    assert startup_route.read_recent_session_routes(*args, excluding=exact.choice) == []
+    assert startup_route.read_recent_session_routes(profile, workspace, "another-session") == []
     assert startup_route.read_startup_route(profile) is None
     for enabled in (True, False):
         preference = startup_route.SessionRoute(automatic=enabled)
@@ -638,6 +641,13 @@ def test_installed_conversation_uses_its_latest_explicit_route_after_reopen(tmp_
             peer.terminal(b"Wairu route verified.")
             peer.send(b"/model show\r")
             peer.terminal(f"reviewed:{chosen} · effort max".encode())
+            peer.send(b"/model back\r")
+            peer.terminal(f"Route selected · deepseek:{configured} · effort default".encode())
+            peer.send(b"/model recent\r")
+            peer.terminal(b"Recent routes")
+            peer.terminal(f"reviewed:{chosen} · effort max".encode())
+            peer.send(b"\r")
+            peer.terminal(f"Route selected · reviewed:{chosen} · effort max".encode())
             assert len(model.requests) == 1
             peer.send(b"Continue the review.\r")
             peer.terminal(b"Wairu route verified.")

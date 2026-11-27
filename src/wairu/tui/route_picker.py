@@ -116,7 +116,7 @@ class _RouteSearch(TextInput):
 
 class RoutePicker:
     def __init__(self, session, close, *, provider_only=False, worker=False, start_add=False, provider=None,
-                 assignment=False, start_saved=False, effort_model=None, model_query=None, pools=(), preview_pool=None,
+                 assignment=False, route_group=None, effort_model=None, model_query=None, pools=(), preview_pool=None,
                  vision_required=False):
         self.session = session
         self.close = close
@@ -145,8 +145,8 @@ class RoutePicker:
                           id="route-picker")
         if start_add:
             self.add_endpoint()
-        elif start_saved:
-            self.saved_routes()
+        elif route_group:
+            self.saved_routes(recent=route_group == "recent")
         elif vision_required or model_query is not None:
             self.find_models(model_query or "")
         elif effort_model is not None:
@@ -226,21 +226,24 @@ class RoutePicker:
         terms = query.casefold().split()
         visible = [row for row in rows if all(term in f"{row.name} {row.credential}".casefold() for term in terms)]
         pools = [name for name in self.pools if all(term in f"pool:{name}".casefold() for term in terms)]
-        saved = (not self.worker and not self.provider_only and not self.vision_required
-                 and all(term in "saved routes" for term in terms))
-        self.matches = len(visible) + len(pools) + int(saved and bool(terms))
+        routes = []
+        if not self.worker and not self.provider_only and not self.vision_required:
+            if not self.assignment and all(term in "recent routes" for term in terms):
+                routes.append(("Recent routes", partial(self.saved_routes, recent=True)))
+            if all(term in "saved routes" for term in terms):
+                routes.append(("Saved routes", self.saved_routes))
+        self.matches = len(visible) + len(pools) + (len(routes) if terms else 0)
         choices = [(str(row), partial(self.select_provider, row.name)) for row in visible]
         choices.extend((f"pool:{name} · guarded provider pool", partial(self._select_pool, name)) for name in pools)
         subdued = {i for i, row in enumerate(visible) if row.needs_key or row.credential == "external setup"
                    or (self.assignment and row.credential == "session key")}
         if not self.worker and not self.assignment:
             choices.append(("Add OpenAI-compatible endpoint", self.add_endpoint))
-        if saved:
-            choices.append(("Saved routes", self.saved_routes))
+        choices.extend(routes)
         if not (self.worker or self.assignment or self.provider_only):
             choices.append(("Find models across providers", self.find_models))
         if terms:
-            kind = "route" if pools or saved else "provider"
+            kind = "route" if pools or routes else "provider"
             title = f"{self.matches} matching {kind}{'' if self.matches == 1 else 's'} · {title}"
         elif not choices:
             title = "No configured providers · Check /auth"
@@ -269,19 +272,24 @@ class RoutePicker:
         finally:
             self.pending = None
 
-    def saved_routes(self):
-        self._menu("Loading saved routes…", [], back=self.providers)
-        self.pending = asyncio.create_task(self._show_saved_routes())
+    def saved_routes(self, *, recent=False):
+        title = "Recent routes" if recent else "Saved routes"
+        self._menu(f"Loading {title.lower()}…", [], back=self.providers)
+        self.pending = asyncio.create_task(self._show_saved_routes(title, recent=recent))
 
-    async def _show_saved_routes(self):
-        from wairu.repl.startup_route import read_named_routes
+    async def _show_saved_routes(self, title, *, recent):
+        from wairu.repl.startup_route import read_named_routes, recent_route_choices
 
         try:
-            routes = await asyncio.to_thread(read_named_routes, self.session.config_path)
-            choices = [(f"{name} · {route.choice}", partial(self.select_saved_route, route))
-                       for name, route in routes.items()]
-            self._menu("Saved routes" if choices else "No saved routes · Use /model save NAME in chat",
-                       choices, back=self.providers)
+            if recent:
+                entries = [(str(route.choice), route) for route in await recent_route_choices(self.session)]
+                empty = "No earlier route selected in this conversation"
+            else:
+                routes = await asyncio.to_thread(read_named_routes, self.session.config_path)
+                entries = [(f"{name} · {route.choice}", route) for name, route in routes.items()]
+                empty = "No saved routes · Use /model save NAME in chat"
+            choices = [(label, partial(self.select_saved_route, route)) for label, route in entries]
+            self._menu(title if choices else empty, choices, back=self.providers)
         except ValueError as exc:
             self.hint.set_text(str(exc))
         finally:

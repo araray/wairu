@@ -3732,7 +3732,7 @@ class REPLSession:
             self.startup_route_notice = f"Could not restore the conversation route. {problem} Choose a route with /model."
         return True
 
-    async def remember_route(self, choice=None, *, automatic: bool | None = None) -> None:
+    async def remember_route(self, choice=None, *, automatic: bool | None = None, previous=None) -> None:
         """Keep an operator's route choice with this conversation and configuration profile."""
         from wairu.repl.model_catalog import provider_config_scope
         from wairu.repl.startup_route import SessionRoute, StartupRoute, write_session_route
@@ -3747,6 +3747,7 @@ class REPLSession:
         try:
             await asyncio.to_thread(
                 write_session_route, self.config_path, str(Path.cwd().resolve()), self.session_id, selection,
+                previous=previous,
             )
         except (OSError, ValueError, sqlite3.Error):
             self._recorded_notice("Route changed for this launch. Could not save the conversation route.")

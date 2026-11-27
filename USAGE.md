@@ -4797,6 +4797,14 @@ runtime context preparation still use the adapter and model configuration.
 A typed route uses `INSTANCE:MODEL`, so slashes in model IDs are
 preserved. The older `INSTANCE/MODEL` spelling also works for configured
 instances.
+
+Use `/model back` to switch to the last different route in this conversation.
+Use `/model recent` or **Recent routes** in the AVUI model picker to choose
+from up to eight distinct earlier provider, model and effort combinations.
+The first switch keeps the working launch route in this list. Reopening the
+conversation keeps the list within the same workspace and configuration
+profile. Wairu checks the saved provider destination again before switching.
+
 Tab completes configured instances, model IDs and supported effort levels
 from the local catalog. In a draft such as `/model openrouter:thinking`, Tab
 uses the model name within that provider. `/provider`, `/provider refresh`,

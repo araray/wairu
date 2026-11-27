@@ -970,13 +970,15 @@ class REPLCommandHandler:
     @command(
         "model",
         aliases=("models",),
-        options=("auto", "default", "default show", "default save", "default clear", "find", "forget", "pick", "save",
-                 "saved", "show", "use"),
+        options=("auto", "back", "default", "default show", "default save", "default clear", "find", "forget", "pick",
+                 "recent", "save", "saved", "show", "use"),
         help=(
             "Choose a provider, model and reasoning effort\n"
             "/model [pick [INSTANCE]]                     Open the picker\n"
             "/model find [QUERY]                          Search local models across providers\n"
             "                                             Filters: has:tools, has:vision, has:schemas, has:reasoning\n"
+            "/model recent                               Choose a previously selected route in this conversation\n"
+            "/model back                                 Switch to the most recent other route\n"
             "/model show                                 Show the active route\n"
             "/model MODEL or /model INSTANCE:MODEL        Set the exact route\n"
             "Add --effort LEVEL to set a supported reasoning level.\n"
@@ -1033,8 +1035,22 @@ class REPLCommandHandler:
             console.print(f"Current route · {current_route(self.session)}", markup=False)
             return True
         try:
-            if not args or words[0] in {"pick", "find"}:
+            if words[:1] == ["back"]:
+                from wairu.repl.startup_route import apply_named_route, recent_route_choices
+
+                if len(words) != 1:
+                    raise ValueError("Use /model back to switch to the most recent other route.")
+                routes = await recent_route_choices(self.session)
+                if not routes:
+                    raise ValueError("No earlier route selected in this conversation.")
+                route = await apply_named_route(self.session, routes[0])
+                console.print(f"Route selected · {route}", markup=False)
+                return True
+            if not args or words[0] in {"pick", "find", "recent"}:
                 argument = args.split(maxsplit=1)[1] if len(words) > 1 else ""
+                recent = words[:1] == ["recent"]
+                if recent and argument:
+                    raise ValueError("Use /model recent to choose a previously selected route.")
                 find = words[:1] == ["find"]
                 provider = None if find else model_picker_provider(argument)
                 prompt = getattr(self.session, "_prompt_session", None)
@@ -1046,6 +1062,7 @@ class REPLCommandHandler:
 
                 route = await choose_route(
                     self.session, PromptSession().prompt_async, provider=provider, model_query=argument if find else None,
+                    recent=recent,
                 )
             else:
                 parts = shlex.split(args)

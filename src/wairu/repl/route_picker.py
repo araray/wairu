@@ -553,6 +553,8 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
             llm = draft_client
     elif provider not in llm.get_available_providers() or compatible_provider_needs_key(llm.get_provider(provider)):
         await prepare_provider_selection(session, provider)
+    remember = getattr(type(session), "remember_route", None)
+    previous_selection = None
     try:
         if saved_scope is None:
             if default_model and model is None:
@@ -569,6 +571,11 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
             if (saved_listed_effort and has_current_catalog(session, provider, llm)
                     and choice.effort not in effort_choices(session, provider, choice.model, draft_client=llm)):
                 raise ValueError("The provider catalog no longer offers that saved effort. Choose another with /model.")
+        if remember and not bootstrapping and choice != previous:
+            from wairu.repl.startup_route import capture_route
+
+            with suppress(ValueError):
+                previous_selection = capture_route(session)
         if bootstrapping:
             await session._activate_route_client(llm, choice)
     except BaseException:
@@ -586,8 +593,8 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
     router = getattr(session, "_router", None)
     if router is not None:
         router.enabled = False
-    if remember := getattr(type(session), "remember_route", None):
-        await remember(session, choice)
+    if remember:
+        await remember(session, choice, previous=previous_selection)
     return choice
 
 
@@ -716,7 +723,8 @@ def matching_model_ids(models, query: str) -> list[str]:
 
 async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, provider_only: bool = False,
                        worker: bool = False, provider: str | None = None,
-                       effort_model: str | None = None, model_query: str | None = None) -> RouteChoice | None:
+                       effort_model: str | None = None, model_query: str | None = None,
+                       recent: bool = False) -> RouteChoice | None:
     """Select a route with a numbered picker on a prompt-toolkit terminal."""
     if not worker and getattr(session, "recorded_pool_name", None):
         raise ValueError("Start a new run to change the route of a guarded model pool.")
@@ -758,6 +766,14 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
 
     draft_client = None
     try:
+        if recent:
+            from wairu.repl.startup_route import apply_named_route, recent_route_choices
+
+            routes = {str(route.choice): route for route in await recent_route_choices(session)}
+            if not routes:
+                raise ValueError("No earlier route selected in this conversation.")
+            choice = await choose("Recent routes in this conversation", routes)
+            return await apply_named_route(session, routes[choice]) if choice is not None else None
         if model_query is not None:
             rows = await local_model_routes(session)
             if not rows:

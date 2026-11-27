@@ -140,18 +140,21 @@ def _write(config_path, selection):
     _write_route(journal, _stream(config_path), _OWNER, _PARENT, _CATEGORY, body)
 
 
-def _write_route(journal, stream, workspace, parent, category, body):
+def _write_route(journal, stream, workspace, parent, category, body, *, initial=None):
     with journal.transaction(write=True) as db:
         row = _latest(db, stream, workspace, parent, category)
         if (json.loads(row["body"]) if row is not None else {}) == body:
             return
         at = row["tail"] if row is not None else 0
         prefix = category.removesuffix("-route")
-        journal.append_in_transaction(
-            db, stream=stream, workspace=workspace, parent=parent, category=category,
-            expected_tail=at, command=f"{prefix}:{at + 1}",
-            kind=f"{prefix}.route_saved" if body else f"{prefix}.route_cleared", body=body,
-        )
+        entries = (initial, body) if row is None and initial is not None and initial != body else (body,)
+        for entry in entries:
+            journal.append_in_transaction(
+                db, stream=stream, workspace=workspace, parent=parent, category=category,
+                expected_tail=at, command=f"{prefix}:{at + 1}",
+                kind=f"{prefix}.route_saved" if entry else f"{prefix}.route_cleared", body=entry,
+            )
+            at += 1
 
 
 def _session_stream(config_path, workspace, parent):
@@ -167,7 +170,11 @@ def read_session_route(config_path, workspace, parent) -> SessionRoute | None:
         return None
     if row is None:
         return None
-    body = json.loads(row["body"])
+    return _decode_session_route(row["body"])
+
+
+def _decode_session_route(encoded) -> SessionRoute:
+    body = json.loads(encoded)
     if not isinstance(body, dict):
         raise ValueError("Invalid saved conversation route")
     if set(body) == {"automatic"} and type(body["automatic"]) is bool:
@@ -178,11 +185,53 @@ def read_session_route(config_path, workspace, parent) -> SessionRoute | None:
     raise ValueError("Invalid saved conversation route")
 
 
-def write_session_route(config_path, workspace, parent, selection: SessionRoute) -> None:
+def read_recent_session_routes(config_path, workspace, parent, *, excluding=None) -> list[StartupRoute]:
+    """Read recent explicit selections from this conversation in selection order."""
+    stream = _session_stream(config_path, workspace, parent)
+    routes = []
+    seen = {excluding}
+    try:
+        with default_journal().transaction() as db:
+            rows = db.execute("""
+                SELECT e.body FROM streams s JOIN events e ON e.stream=s.id
+                WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category=?
+                    AND e.kind='session.route_saved' AND json_type(e.body, '$.selected')='object'
+                ORDER BY e.seq DESC
+            """, (stream, workspace, parent, _SESSION_CATEGORY))
+            for row in rows:
+                route = _decode_session_route(row["body"]).selected
+                if route and route.choice not in seen:
+                    routes.append(route)
+                    seen.add(route.choice)
+                    if len(routes) == 8:
+                        break
+    except (FileNotFoundError, UninitializedJournal):
+        return []
+    return routes
+
+
+async def recent_route_choices(session) -> list[StartupRoute]:
+    router = getattr(session, "_router", None)
+    excluding = None if getattr(router, "enabled", False) else current_route(session)
+    try:
+        return await asyncio.to_thread(
+            read_recent_session_routes, session.config_path, str(Path.cwd().resolve()), session.session_id,
+            excluding=excluding,
+        )
+    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
+        raise ValueError("Could not read recent routes for this conversation.") from None
+
+
+def write_session_route(config_path, workspace, parent, selection: SessionRoute, *, previous=None) -> None:
+    def selected_fields(route):
+        return {"selected": _route_fields(route), "listed_effort": route.listed_effort}
+
     route = selection.selected
-    body = ({"automatic": selection.automatic} if route is None else
-            {"selected": _route_fields(route), "listed_effort": route.listed_effort})
-    _write_route(default_journal(), _session_stream(config_path, workspace, parent), workspace, parent, _SESSION_CATEGORY, body)
+    body = {"automatic": selection.automatic} if route is None else selected_fields(route)
+    _write_route(
+        default_journal(), _session_stream(config_path, workspace, parent), workspace, parent, _SESSION_CATEGORY, body,
+        initial=selected_fields(previous) if previous is not None else None,
+    )
 
 
 async def startup_route_command(session, tokens) -> str:

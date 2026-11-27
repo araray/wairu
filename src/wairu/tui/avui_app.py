@@ -881,8 +881,8 @@ class WairuAvui:
         elif command == "/council" or command.split()[:2] == ["/council", "pick"]:
             read_args = command.split(maxsplit=2)[2:]
             self.turn = asyncio.create_task(self._open_picker(read_args=read_args[0] if read_args else ""))
-        elif token in {"model", "models"} and command.casefold().split()[1:] == ["saved"]:
-            asyncio.get_running_loop().call_soon(partial(self._open_route_picker, start_saved=True))
+        elif token in {"model", "models"} and command.casefold().split()[1:] in (["saved"], ["recent"]):
+            asyncio.get_running_loop().call_soon(partial(self._open_route_picker, route_group=command.casefold().split()[1]))
         elif token in {"model", "models"} and (
             len(parts := command.split(maxsplit=2)) == 1 or parts[1].casefold() in {"pick", "find"}
         ):
@@ -1620,7 +1620,7 @@ class WairuAvui:
         self.member_actions.add(cleanup)
         cleanup.add_done_callback(self.member_actions.discard)
 
-    def _open_route_picker(self, provider_only=False, worker=False, start_add=False, *, provider=None, start_saved=False,
+    def _open_route_picker(self, provider_only=False, worker=False, start_add=False, *, provider=None, route_group=None,
                            effort_model=None, model_query=None, vision_required=False):
         from wairu.tui.route_picker import RoutePicker
 
@@ -1630,7 +1630,7 @@ class WairuAvui:
         try:
             picker = RoutePicker(
                 self.session, self._close_route_picker, provider_only=provider_only, worker=worker, start_add=start_add,
-                provider=provider, start_saved=start_saved, effort_model=effort_model, model_query=model_query,
+                provider=provider, route_group=route_group, effort_model=effort_model, model_query=model_query,
                 vision_required=vision_required,
             )
             self._mount_view(picker.root, picker.search if start_add else picker.list)
