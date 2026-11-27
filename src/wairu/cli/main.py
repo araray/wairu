@@ -1128,6 +1128,7 @@ def status(
     check_provider: Optional[str] = typer.Option(None, "--check-provider", metavar="INSTANCE[:MODEL]",
                                                 help="Query a configured model catalog without running inference"),
     check_chat: bool = typer.Option(False, "--check-chat", help="Make a bounded chat request with --check-provider"),
+    check_effort: str | None = typer.Option(None, "--check-effort", help="Reasoning level for --check-chat"),
     workspace: bool = typer.Option(False, "--workspace", help="Show recorded conversations and pending work in this checkout"),
     as_json: bool = typer.Option(False, "--json", help="Print provider or workspace status as JSON"),
 ) -> None:
@@ -1152,20 +1153,22 @@ def status(
     try:
         if check_provider is not None:
             if providers or provider is not None or verbose or workspace:
-                raise ValueError("Use --check-provider with optional --check-chat and --json.")
+                raise ValueError("Use --check-provider with optional --check-chat, --check-effort and --json.")
             import asyncio
             import json
             from types import SimpleNamespace
 
             from wairu.repl.provider_check import check_provider as probe, format_provider_check
 
-            report = asyncio.run(probe(SimpleNamespace(config_path=config_path), check_provider, chat=check_chat))
+            report = asyncio.run(probe(SimpleNamespace(config_path=config_path), check_provider,
+                                       chat=check_chat, effort=check_effort))
             typer.echo(json.dumps(report) if as_json else format_provider_check(report))
             if report["status"] != "responded":
                 raise typer.Exit(1)
             return
-        if check_chat:
-            raise ValueError("--check-chat requires --check-provider INSTANCE[:MODEL].")
+        if check_chat or check_effort is not None:
+            option = "--check-effort" if check_effort is not None else "--check-chat"
+            raise ValueError(f"{option} requires --check-provider INSTANCE[:MODEL].")
         status_command(config=config_path, verbose=verbose, providers_only=providers, provider=provider,
                        as_json=as_json, workspace_only=workspace)
     except ValueError as exc:

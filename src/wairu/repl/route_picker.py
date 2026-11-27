@@ -78,8 +78,13 @@ def _provider(llm, name):
 
 def _card(llm, provider, model):
     if lookup := getattr(llm, "get_chat_model_card", None):
-        return lookup(provider, model)
-    return llm.get_model_card(provider.get_name(), model)
+        card = lookup(provider, model)
+    else:
+        card = llm.get_model_card(provider.get_name(), model)
+    # Some named OpenAI instances report their configured name as their model-card namespace.
+    if card is None and _adapter(provider) == "openai" and provider.get_name() != "openai":
+        return llm.get_model_card("openai", model)
+    return card
 
 
 def _model_capabilities(card) -> tuple[str, ...]:
@@ -408,8 +413,8 @@ def _effort_unavailable(session) -> str | None:
 def _adapter(instance) -> str:
     # Named provider instances need the adapter namespace for capability metadata.
     settings = getattr(instance, "config", None)
-    if isinstance(settings, dict) and settings.get("type") == "openrouter":
-        return "openrouter"
+    if isinstance(settings, dict) and settings.get("type") in {"openai", "openrouter"}:
+        return settings["type"]
     try:
         from llmcore.providers.base import adapter_name
     except ImportError:
@@ -471,6 +476,11 @@ async def discover_selected_effort(session, llm, provider: str, model: str, effo
 
 def model_effort_choices(llm, provider: str, model: str, *, advertised=None) -> tuple[str, ...]:
     _, instance = _provider(llm, provider)
+    return instance_effort_choices(instance, model, read_card=lambda: _card(llm, instance, model),
+                                   advertised=advertised)
+
+
+def instance_effort_choices(instance, model: str, *, read_card=None, advertised=None) -> tuple[str, ...]:
     describe = getattr(instance, "get_supported_parameters", None)
     if not callable(describe):
         return ("default",)
@@ -482,7 +492,7 @@ def model_effort_choices(llm, provider: str, model: str, *, advertised=None) -> 
     if advertised is not None:
         verified = (value for value in advertised if value in levels) if "reasoning_effort" in parameters else ()
         return ("default", *verified)
-    card = _card(llm, instance, model)
+    card = read_card() if read_card is not None else None
     if card is None or not card.capabilities.reasoning:
         return ("default",)
     adapter = _adapter(instance)
@@ -730,6 +740,20 @@ def detached_route_choice(session, provider: str, model: str, *, effort="default
     return replace(route, effort=effort)
 
 
+def provider_effort_options(instance, model: str, effort: str, *, listed_effort=False) -> dict[str, Any]:
+    if effort not in EFFORTS:
+        raise ValueError("Invalid recorded reasoning effort.")
+    adapter = _adapter(instance)
+    if listed_effort and (adapter != "openrouter" or "reasoning_effort" not in instance.get_supported_parameters(model)):
+        raise ValueError("This provider adapter cannot send the recorded OpenRouter catalog effort.")
+    # OpenRouter clamps the canonical option against its own cached listing.
+    # A level chosen from a fresh Wairu catalog uses the native option.
+    options: dict[str, Any] = {"reasoning_effort" if listed_effort else "effort": effort}
+    if effort != "none" and adapter == "deepseek":
+        options["thinking"] = {"type": "enabled"}
+    return options
+
+
 def route_request(llm, provider: str, model: str, effort: str | None = None, *, listed_effort=False) -> dict[str, Any]:
     """Pin the configured instance even when llmcore has its own routing graph."""
     from llmcore.routing import Target
@@ -740,19 +764,7 @@ def route_request(llm, provider: str, model: str, effort: str | None = None, *, 
         raise ValueError("The selected provider is unavailable. Choose another with /model.")
     options: dict[str, Any] = {"target": Target(provider, model, instance=provider).spec()}
     if effort is not None:
-        if effort not in EFFORTS:
-            raise ValueError("Invalid recorded reasoning effort.")
-        instance = llm.get_provider(provider)
-        adapter = _adapter(instance)
-        if listed_effort and (
-            adapter != "openrouter" or "reasoning_effort" not in instance.get_supported_parameters(model)
-        ):
-            raise ValueError("This provider adapter cannot send the recorded OpenRouter catalog effort.")
-        # OpenRouter clamps the canonical option against its own cached listing.
-        # This level was selected from the explicit, refreshed Wairu catalog.
-        options["reasoning_effort" if listed_effort else "effort"] = effort
-        if effort != "none" and adapter == "deepseek":
-            options["thinking"] = {"type": "enabled"}
+        options.update(provider_effort_options(llm.get_provider(provider), model, effort, listed_effort=listed_effort))
     return options
 
 

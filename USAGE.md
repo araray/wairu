@@ -5024,6 +5024,10 @@ It requests at most 64 output tokens and can incur a provider charge.
 The report shows whether assistant text arrived, elapsed time, and any
 provider-reported token counts. Conversations using a spending budget or a model
 pool use regular chat for a metered test.
+To test a specific reasoning combination, add `--effort LEVEL` to the slash
+command or `--check-effort LEVEL` to `wairu status --check-chat`. Wairu checks
+known levels and consults the official OpenRouter catalog for that endpoint
+before sending. A probe leaves the conversation route in place.
 
 When present, the CLI uses the tokenizer files in the virtual environment’s
 `share/tiktoken` directory. `TIKTOKEN_CACHE_DIR` can select another location.

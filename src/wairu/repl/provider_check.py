@@ -8,12 +8,15 @@ from wairu.credentials import (
     NEEDS_PROVIDER_KEY, CredentialError, _load_provider_config, _origin, _provider_entries,
     provider_instance_name, provider_inventory,
 )
-from wairu.repl.model_catalog import MODEL_ID, _LIVE_ADAPTERS, _fetch, listing_failure
-from wairu.repl.route_picker import split_model_reference
+from wairu.repl.model_catalog import (
+    EFFORTS, MODEL_ID, _LIVE_ADAPTERS, _fetch, listing_failure, native_openrouter_catalog_settings,
+)
+from wairu.repl.route_picker import instance_effort_choices, provider_effort_options, split_model_reference
 
-_USAGE = "Use /provider check [INSTANCE[:MODEL]] [--chat] [--profile]."
+_USAGE = "Use /provider check [INSTANCE[:MODEL]] [--chat [--effort LEVEL]] [--profile]."
 _CHAT_TIMEOUT = 20
 _CHAT_MAX_TOKENS = 64
+_PROBE_EFFORTS = ("default", *EFFORTS)
 _OUTPUT_CAPS = ("max_tokens", "max_completion_tokens", "max_output_tokens", "num_predict", "max_new_tokens")
 _CHECK_LABELS = {
     "responded": "Model catalog answered",
@@ -34,6 +37,10 @@ _CHAT_LABELS = {
     "unsupported": "A bounded chat probe is unavailable for this route",
     "missing_model": "Choose an exact chat model with INSTANCE:MODEL",
     "route_not_found": "The chat endpoint or model was not found",
+    "unsupported_effort": "The selected model does not offer that reasoning effort",
+    "effort_catalog_unavailable": "Could not verify reasoning effort in the OpenRouter catalog",
+    "rate_limited": "The provider rate-limited the chat probe",
+    "provider_error": "The chat endpoint returned a service error",
     "request_rejected": "The provider rejected the chat request",
     "timed_out": "The chat probe timed out",
     "failed": "Could not run the chat probe. Check the provider configuration and key source",
@@ -66,7 +73,7 @@ def _target(session, providers, reference, *, use_profile_default):
     return name, model
 
 
-async def _chat_probe(name, model, settings, session_keys):
+async def _chat_probe(name, model, settings, session_keys, effort):
     from collections.abc import Mapping
 
     from llmcore.models import Message
@@ -76,6 +83,8 @@ async def _chat_probe(name, model, settings, session_keys):
     # Disable transport retries where the adapter exposes this setting. The
     # pinned instance uses its ordinary protocol and model parameter handling.
     settings = {**settings, "max_retries": 0}
+    if effort is not None:
+        settings["param_policy"] = "strict"
     async with asyncio.timeout(_CHAT_TIMEOUT):
         async with open_provider_instance(name, settings, session_keys=session_keys) as instance:
             require_compatible_provider_key(instance)
@@ -86,9 +95,29 @@ async def _chat_probe(name, model, settings, session_keys):
             limit = next((key for key in _OUTPUT_CAPS if key in parameters), None)
             if limit is None:
                 return {"status": "unsupported"}
+            options = {limit: _CHAT_MAX_TOKENS}
+            if effort is not None:
+                from llmcore.model_cards import get_model_card_registry
+
+                registry = get_model_card_registry()
+                levels = instance_effort_choices(instance, effective, read_card=lambda: (
+                    registry.get(name, effective) or registry.get(settings["type"], effective)
+                ))
+                if (catalog := native_openrouter_catalog_settings(instance)) is not None:
+                    try:
+                        models, _ = await _fetch(name, catalog, session_keys=session_keys)
+                    except Exception as exc:
+                        status, http_status = listing_failure(exc)
+                        return {"status": "effort_catalog_unavailable", "catalog_status": status,
+                                **({"http_status": http_status} if http_status is not None else {})}
+                    if (advertised := models.get(effective)) is not None:
+                        levels = instance_effort_choices(instance, effective, advertised=advertised)
+                if effort not in levels:
+                    return {"status": "unsupported_effort", "available_efforts": list(levels), "model": effective}
+                options.update(provider_effort_options(instance, effective, effort))
             response = await instance.chat_completion(
                 [Message(role="user", content="Reply with OK.")], model=effective, stream=False, tools=None,
-                **{limit: _CHAT_MAX_TOKENS},
+                **options,
             )
     if not isinstance(response, Mapping) or not isinstance(choices := response.get("choices"), list) or not choices:
         return {"status": "failed"}
@@ -104,8 +133,10 @@ async def _chat_probe(name, model, settings, session_keys):
     return result
 
 
-async def check_provider(session, reference=None, *, chat=False, profile=False) -> dict:
+async def check_provider(session, reference=None, *, chat=False, profile=False, effort=None) -> dict:
     """Probe the effective provider with an isolated adapter and keep the result local."""
+    if effort is not None and (not chat or effort not in _PROBE_EFFORTS):
+        raise ValueError(f"Use --effort with a chat probe. Choose one of {', '.join(_PROBE_EFFORTS)}.")
     if chat and (getattr(session, "_recorded_budget", None) or getattr(session, "recorded_pool_name", None)):
         raise ValueError("This conversation uses a spending budget or model pool. Use its regular chat for a metered test.")
     client = getattr(session, "_llmcore", None)
@@ -132,6 +163,8 @@ async def check_provider(session, reference=None, *, chat=False, profile=False) 
         report["pending_gateway_settings"] = changes
     if chat:
         report["check"] = "chat"
+        if effort is not None:
+            report["requested_effort"] = effort
     if (not chat and provider["adapter"] not in _LIVE_ADAPTERS) or provider["adapter"] is None:
         return {**report, "status": "unsupported"}
     if provider["credential"] in NEEDS_PROVIDER_KEY:
@@ -141,7 +174,7 @@ async def check_provider(session, reference=None, *, chat=False, profile=False) 
     try:
         keys = getattr(session, "_session_provider_keys", None)
         if chat:
-            outcome = await _chat_probe(name, model, settings, keys)
+            outcome = await _chat_probe(name, model, settings, keys, None if effort == "default" else effort)
         else:
             # A refresh can update an active adapter. A probe uses an isolated instance.
             models, _ = await _fetch(name, settings, session_keys=keys)
@@ -158,12 +191,21 @@ async def check_provider(session, reference=None, *, chat=False, profile=False) 
 
 async def check_provider_command(session, fields):
     flags = {"--chat", "--profile"}
-    if any(fields.count(flag) > 1 for flag in flags):
+    if any(fields.count(flag) > 1 for flag in (*flags, "--effort")):
         raise ValueError(_USAGE)
-    route = [field for field in fields if field not in flags]
+    effort = None
+    options = list(fields)
+    if "--effort" in options:
+        index = options.index("--effort")
+        if index + 1 == len(options) or options[index + 1].startswith("--"):
+            raise ValueError(_USAGE)
+        effort = options[index + 1]
+        del options[index:index + 2]
+    route = [field for field in options if field not in flags]
     if len(route) > 1 or any(field.startswith("--") for field in route):
         raise ValueError(_USAGE)
-    return await check_provider(session, route[0] if route else None, chat="--chat" in fields, profile="--profile" in fields)
+    return await check_provider(session, route[0] if route else None, chat="--chat" in fields,
+                                profile="--profile" in fields, effort=effort)
 
 
 def format_provider_check(report):
@@ -184,6 +226,10 @@ def format_provider_check(report):
     if model := report["model"]:
         classification = "" if chat else " · " + report["model_listing"].replace("_", " ")
         lines.append(f"Model · {model}{classification}")
+    if effort := report.get("requested_effort"):
+        lines.append(f"Requested effort · {effort}")
+    if levels := report.get("available_efforts"):
+        lines.append(f"Available efforts · {', '.join(levels)}")
     if (count := report.get("listed_text_models")) is not None:
         lines.append(f"{count:,} text models in listing")
     if chat:

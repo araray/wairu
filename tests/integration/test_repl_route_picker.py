@@ -271,6 +271,56 @@ async def test_provider_check_uses_the_exported_key_and_keeps_the_chat_route(tmp
             await session.cleanup()
 
 
+@pytest.mark.parametrize(("adapter", "model", "effort"), [
+    ("openai", "gpt-5.2", "high"),
+    ("deepseek", "deepseek-v4-pro", "max"),
+])
+async def test_provider_chat_probe_checks_the_exact_reasoning_effort(tmp_path, monkeypatch, capsys, adapter, model, effort):
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+
+    fake = Script()
+    with replacement.serve(fake) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="offline-startup", name="gateway",
+                                 adapter=adapter, model=model)
+        if adapter == "openai":
+            config.write_text(config.read_text().replace('thinking="disabled"', 'responses_api="never"'))
+        session = REPLSession(config_path=config, provider="offline-startup", enable_tui=False)
+        await session.initialize()
+        try:
+            before = current_route(session)
+            await session.process_input(f"/provider check gateway:{model} --effort {effort}")
+            assert "Use --effort with a chat probe" in capsys.readouterr().out
+            await session.process_input(f"/provider check gateway:unknown-model --chat --effort {effort}")
+            assert "Available efforts · default" in capsys.readouterr().out
+            assert not fake.requests
+
+            await session.process_input(f"/provider check gateway:{model} --chat --effort {effort}")
+            output = capsys.readouterr().out
+            assert f"Requested effort · {effort}" in output and "Assistant text received" in output
+            result = await asyncio.to_thread(CliRunner().invoke, app, [
+                "--config", str(config), "status", "--check-provider", f"gateway:{model}",
+                "--check-chat", "--check-effort", effort, "--json",
+            ])
+            assert result.exit_code == 0, result.output
+            assert json.loads(result.output)["requested_effort"] == effort
+            assert current_route(session) == before and session._llmcore is None
+            assert not has_current_catalog(session, "gateway")
+            selected = await apply_route(session, provider="gateway", model=model, effort=effort)
+            assert selected.effort == effort
+        finally:
+            await session.cleanup()
+    assert len(fake.requests) == 2 and not fake.failures
+    for request in fake.requests:
+        body = request["body"]
+        assert body["model"] == model and body["reasoning_effort"] == effort
+        assert body.get("max_tokens", body.get("max_completion_tokens")) == 64
+        assert body["messages"] == [{"role": "user", "content": "Reply with OK."}] and not body.get("tools")
+        if adapter == "deepseek":
+            assert body["thinking"] == {"type": "enabled"}
+
+
 async def test_cancelling_route_activation_releases_unpublished_resources(tmp_path, monkeypatch):
     from wairu.plugins.registry import PluginRegistry
 
@@ -892,7 +942,26 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
         [request] = fake.requests[before:]
         assert request["body"]["model"] == model and request["body"]["reasoning_effort"] == "high"
 
-    assert not fake.failures and len(fake.requests) == (7 if record else 6)
+        from wairu.repl.provider_check import check_provider
+
+        before, before_list = len(fake.requests), len(catalog_requests)
+        profile = SimpleNamespace(config_path=config)
+        reject_catalog = True
+        unavailable = await check_provider(profile, f"openrouter:{model}", chat=True, effort="high")
+        assert unavailable["status"] == "effort_catalog_unavailable" and unavailable["http_status"] == 503
+        reject_catalog = False
+        rejected = await check_provider(profile, f"openrouter:{model}", chat=True, effort="low")
+        assert rejected["status"] == "unsupported_effort" and rejected["available_efforts"] == ["default", "high"]
+        assert len(fake.requests) == before
+        probe = await check_provider(profile, f"openrouter:{model}", chat=True, effort="high")
+        assert probe["inference"] == "text_received", probe
+        assert len(catalog_requests) == before_list + 3
+        [request] = fake.requests[before:]
+        body = request["body"]
+        assert body["model"] == model and not body.get("tools")
+        assert (body.get("reasoning_effort") or body.get("reasoning", {}).get("effort")) == "high"
+
+    assert not fake.failures and len(fake.requests) == (8 if record else 7)
 
 
 async def test_council_pins_live_openrouter_effort_and_refuses_a_changed_listing(tmp_path, monkeypatch):
