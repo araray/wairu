@@ -3499,7 +3499,7 @@ class ToolDispatcher:
         if receipts.saved_answer_only:
             raise SavedAnswerNeedsReview
         from wairu.sessions.recorded_provider import record_provider_outcomes
-        from wairu.sessions.recorded_throttle import ThrottleProbe, wait_for_throttle_retry
+        from wairu.sessions.recorded_throttle import ThrottleProbe, can_observe_direct_throttle, wait_for_throttle_retry
 
         if receipts.headless_task_context:
             if not supports_request_guidance(self._llmcore):
@@ -3636,7 +3636,13 @@ class ToolDispatcher:
                 receipts.category == "coding" and not receipts.budget_id and completion and replay_pin
                 and self._retry_policy.max_attempts > 1 and owner_retry is None
                 and not receipts.throttle_retry_used(step) and not prepared_options.get("context_recovery")
-                and self._supports_chat_field("attempt_context") and self._can_seal_direct_stream(prepared_options)
+                and self._supports_chat_field("attempt_context") and (
+                    self._can_seal_direct_stream(prepared_options)
+                    or can_observe_direct_throttle(
+                        self._llmcore, prepared_options.get("provider") or self._provider,
+                        prepared_options.get("route_options") or {},
+                    )
+                )
             ) else None
             ancestry = None
             if self._recorder and self._recorder.captures_ancestry and prepared_options.get("history_handoff") is not None:

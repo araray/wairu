@@ -21,6 +21,29 @@ _active: ContextVar[ThrottleProbe | None] = ContextVar("recorded_throttle_probe"
 logger = logging.getLogger(__name__)
 
 
+def can_observe_direct_throttle(client, provider, route) -> bool:
+    """Check HTTP evidence support for a route without a dynamic fallback."""
+    if set(route) - {"target", "effort", "reasoning_effort"}:
+        return False
+    try:
+        from llmcore.exceptions import LLMCoreError
+        from llmcore.routing import RoutingSettings
+    except ImportError:
+        return False
+    try:
+        if target := route.get("target"):
+            provider = client.preview_chat_target(target).instance
+        elif route:
+            return False
+        else:
+            routing = RoutingSettings.from_config(client.config.get)
+            if routing.enabled and (routing.default_pool or routing.default_lane or routing.classifier_chain):
+                return False
+        return getattr(client.get_provider(provider), "supports_chat_http_observation", False) is True
+    except (AttributeError, TypeError, ValueError, LLMCoreError):
+        return False
+
+
 class ThrottleProbe:
     def __init__(self):
         self._events: list[dict] = []

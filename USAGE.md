@@ -1052,6 +1052,9 @@ an account quota or billing limit from throttling, or an unverified stream
 ending from an HTTP failure. The diagnosis uses fixed text and typed metadata.
 When a throttled or unavailable provider supplies a retry interval, Wairu
 shows the original interval live and in the saved diagnosis.
+Recorded Lite can retry a proved HTTP 429 once on the original direct
+unbudgeted route, including buffered OpenAI requests. After a tool step it
+resends the saved native tool feedback without running the tools again.
 The attempt's saved reply, billing and resend eligibility come from their
 own receipts.
 

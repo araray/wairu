@@ -636,8 +636,13 @@ def test_recorded_turn_recovers_only_a_proved_capacity_wait(tmp_path, cut):
         assert harness.cli(*resume)["response"] == result["response"] and len(harness.calls) == 1
 
 
-@pytest.mark.parametrize("scheduled", [True, False], ids=["scheduled-deepseek", "ungrouped-kimi"])
-def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, scheduled):
+@pytest.mark.parametrize(("provider", "model", "scheduled", "explicit"), [
+    ("deepseek", "deepseek-chat", True, False),
+    ("kimi", "moonshot-v1-8k", False, False),
+    ("openai", "gpt-4.1-mini", False, False),
+    ("openai", "gpt-4.1-mini", False, True),
+], ids=["scheduled-deepseek", "ungrouped-kimi", "buffered-openai", "explicit-buffered-openai"])
+def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, provider, model, scheduled, explicit):
     from benchmarks import replacement
     from wairu.host.client import connect_host
     from wairu.host.protocol import TURN_TOOLS_TRANSPORT
@@ -650,7 +655,6 @@ def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, schedule
     # An ungrouped OpenAI SDK client makes its normal two retries before
     # handing the error back. The host must account for all three requests.
     rejections = 1 if scheduled else 3
-    provider, model = ("deepseek", "deepseek-chat") if scheduled else ("kimi", "moonshot-v1-8k")
 
     def respond(request, wire):
         code, headers = 200, {}
@@ -680,8 +684,9 @@ def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, schedule
         if scheduled:
             RouteScheduler(journal, workspace).set_capacity("team", 1, [provider])
         trace = tmp_path / "throttle.jsonl"
+        selection = ["--provider", provider, "--model", model] if explicit else []
         process = subprocess.run([
-            *harness.exe, "--engine", "lite", "--record-turn", "--allowed-tools", "edit_file",
+            *harness.exe, "--engine", "lite", *selection, "--record-turn", "--allowed-tools", "edit_file",
             "--output-format", "jsonl", "--trace-file", str(trace), "--trace-http", "-p", "Set the answer to one.",
         ], cwd=tmp_path, env=harness.env, capture_output=True, text=True, timeout=35)
         assert process.returncode == 0, process.stderr
@@ -705,16 +710,17 @@ def test_headless_retries_an_http_429_on_native_tool_feedback(tmp_path, schedule
         assert (route["instance"], route["status_code"], route["outcome"]) == (provider, 429, "failed")
         wire = route["http"]
         assert wire["state"] == "observed" and wire["missing"] == 0 and not wire["limited"]
-        assert [(row["exchange"], row["status_code"], row["outcome"]) for row in wire["exchanges"]] == [
-            (index, 429, "eof") for index in range(1, rejections + 1)
+        assert [(row["exchange"], row["status_code"]) for row in wire["exchanges"]] == [
+            (index, 429) for index in range(1, rejections + 1)
         ]
+        assert all(row["outcome"] in {"eof", "closed"} for row in wire["exchanges"])
         accepted = read_tool_inventory(journal, workspace, turn["id"], rejected["attempts"][-1]["sequence"])
         assert accepted["selected_step"] == rejected["selected_step"] == 1
         assert accepted["outcome"] == "reply recorded"
         success = accepted["provider_outcome"]["routes"][-1]
         assert success["outcome"] == "returned"
         [exchange] = success["http"]["exchanges"]
-        assert exchange["status_code"] == 200 and exchange["outcome"] == "eof"
+        assert exchange["status_code"] == 200 and exchange["outcome"] in {"eof", "closed"}
 
         async def inspect_rejected():
             async with connect_host(tmp_path, command=(*harness.exe, "host"), env=harness.env, read_only=True) as client:
