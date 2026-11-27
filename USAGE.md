@@ -7712,6 +7712,11 @@ Use an editor that waits for the draft to close before exiting.
 
 ### Interrupt and quit in AVUI
 
+The line above the composer shows the active model request and provider phase,
+streaming response, running tools, or foreground shell job. The tool count
+updates as parallel calls finish. Approval and question prompts show their
+required action in the status line. Run `/status` during the turn for more detail.
+
 Press `Ctrl+C` to stop foreground work from the owning or attached terminal.
 When the focused widget has selected text, `Ctrl+C` copies the selection.
 Press `Ctrl+C` twice within one second, or `Ctrl+\`, to open the quit confirmation.

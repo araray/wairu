@@ -47,6 +47,7 @@ from wairu.repl.command_input import (
     split_path_argument,
 )
 from wairu.repl.prompt_prediction import DEBOUNCE_SECONDS, VISIBLE_SECONDS, PromptPrediction
+from wairu.repl.provider_attempt import current_attempt_row
 from wairu.repl.skill_actions import RecipeError, parse_skill_request, prepare_recipe, select_skill, skill_text
 from wairu.repl.tower import is_tower_inspection, is_tower_runner, run_tower, tower_report
 from wairu.repl.usage_stats import (
@@ -61,6 +62,7 @@ from wairu.sessions.followups import StaleFollowup, format_followups, parse_queu
 from wairu.sessions.handoff_images import VisionRouteUnavailable
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import ProcessJobs
+from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.swarm_broadcast import format_broadcast
 from wairu.sessions.tool_outcomes import recorded_reply_notices
 from wairu.sessions.turn_cancellation import describe_cancellation, queue_cancel
@@ -125,6 +127,7 @@ class _ForegroundChat:
     queued_compaction: Namespace | None = None
     finished: bool = False
     cancelled: bool = False
+    compacting: bool = False
 
 
 @dataclass(frozen=True)
@@ -164,10 +167,11 @@ class WairuAvui:
         self.followup_status = Label("")
         self.image_status = Label("")
         self.swarm_progress = Label("")
+        self.live_activity = Label("")
         self.slash_menu = SlashMenu()
         self._inline_lines = 0
         self.root = Stack(self.transcript, self.inline_view, self.followup_status, self.image_status, self.swarm_progress,
-                          self.slash_menu, self.status, self.composer)
+                          self.live_activity, self.slash_menu, self.status, self.composer)
         self._layout_chat()
         self.notices = ActivityNotices(review_history=True)
         self.recipe_review = Dialog(WidgetConfig("recipe-review"))
@@ -222,6 +226,7 @@ class WairuAvui:
         self.artifact_library = None
         self.side_chat = None
         self.foreground_job_id = None
+        self._running_tools: dict[asyncio.Task, str] = {}
         self.turn: asyncio.Task | None = None
         self._recorded_turn: _RecordedTurn | None = None
         self._cancel_attempt: tuple[_RecordedTurn, str] | None = None
@@ -280,6 +285,13 @@ class WairuAvui:
             self._append(TranscriptRole.ASSISTANT, text)
 
     def tool_activity(self, tool_name: str, arguments: dict, status: str) -> None:
+        if self.turn is not None and not self.turn.done() and (task := asyncio.current_task()) is not None:
+            # Each parallel read has its own task. One result only releases its own slot.
+            if status == "start":
+                name = " ".join(plain_output(redact_known_secrets(tool_name)).split())[:40]
+                self._running_tools[task] = name or "tool"
+            elif status in {"success", "error", "denied", "detached"}:
+                self._running_tools.pop(task, None)
         self._settle_stream(TranscriptStatus.COMPLETE)
         if status == "error" and arguments.get("error_code") == "stale_target":
             self._append(TranscriptRole.SYSTEM, f"{tool_name} · target changed · fresh approval required",
@@ -361,6 +373,7 @@ class WairuAvui:
             chat.cancelled = True
             self._discard_queued_compaction(chat)
         self.foreground_job_id = None
+        self._running_tools.clear()
         self._settle_stream(TranscriptStatus.CANCELLED)
         self.status.set_text("Turn cancelled")
 
@@ -1436,7 +1449,8 @@ class WairuAvui:
         self.root.set_tracks([Length.fill(), Length.cells(self._inline_lines),
                               Length.cells(int(bool(self.followup_status.text))),
                               Length.cells(int(bool(self.image_status.text))),
-                              Length.cells(int(bool(self.swarm_progress.text))), Length.cells(self.slash_menu.rows),
+                              Length.cells(int(bool(self.swarm_progress.text))), Length.cells(int(bool(self.live_activity.text))),
+                              Length.cells(self.slash_menu.rows),
                               Length.cells(1), Length.cells(3)])
 
     def _ready_followup(self):
@@ -1514,6 +1528,7 @@ class WairuAvui:
             if result is False or anchor is None:
                 self._append(TranscriptRole.SYSTEM, "Skipped queued compaction. No settled Lite conversation was available.")
                 return
+            chat.compacting = True
             try:
                 result = await self.session.compact_history(**vars(flags), anchor=anchor)
             except (OSError, ValueError, sqlite3.Error) as exc:
@@ -1526,6 +1541,7 @@ class WairuAvui:
         finally:
             if self._recorded_turn is not None and self._recorded_turn.owner is asyncio.current_task():
                 self._recorded_turn = None
+            self._running_tools.clear()
             self._foreground_chat = None
 
     def _mount_view(self, view, focus, *, covered=None):
@@ -2146,9 +2162,10 @@ class WairuAvui:
                     pass
             await asyncio.sleep(0.4)
 
-    async def _follow_swarm_progress(self):
+    async def _follow_activity(self):
         cursor = None
         while True:
+            self._show_live_activity()
             swarm = getattr(self.session, "_swarm", None) if self.swarm_roster is None else None
             refresh = getattr(swarm, "active_progress", None)
             try:
@@ -3271,10 +3288,21 @@ class WairuAvui:
         else:
             self.notices.announce(summary)
 
-    def _terminal_activity(self) -> TerminalActivity:
+    def _show_live_activity(self):
+        label = ""
+        if self.turn is not None and not self.turn.done() and self.pending is None and self.pending_question is None:
+            label = self._terminal_activity(include_provider_route=True).label
+        if label != self.live_activity.text:
+            changed_height = bool(label) != bool(self.live_activity.text)
+            self.live_activity.set_text(label)
+            if changed_height:
+                self._layout_chat()
+
+    def _terminal_activity(self, *, include_provider_route=False) -> TerminalActivity:
         chat = self._foreground_chat
         target = self._recorded_turn
         recorded_turn_id = target.receipts.id if target and target.owner is self.turn and target.started.done() else None
+        tools = [name for task, name in self._running_tools.items() if not task.done()]
         if self.pending is not None and not self.pending.done():
             label = f"Waiting for approval · /allow {self.decision_id} or /deny {self.decision_id}"
         elif self.pending_question is not None and not self.pending_question[1].done():
@@ -3283,10 +3311,17 @@ class WairuAvui:
             label = f"Waiting for shell job {self.foreground_job_id}"
         elif self.streaming_block is not None:
             label = "Receiving a response"
+        elif tools:
+            label = f"Running {tools[0]}" if len(tools) == 1 else f"Running {len(tools)} tools · {tools[0]}"
         elif chat is not None and chat.finished:
-            return TerminalActivity("Compacting conversation")
+            return TerminalActivity("Compacting conversation" if chat.compacting else "Finishing the turn")
         elif chat is not None or recorded_turn_id:
-            label = "Working on a turn"
+            if attempt := current_attempt_row(self.session):
+                label = "Waiting for model"
+                if include_provider_route:
+                    label += f" · {attempt[1]}"
+            else:
+                label = "Working on a turn"
         elif self.turn is not None and not self.turn.done():
             return TerminalActivity("Running a command")
         else:
@@ -4017,6 +4052,7 @@ class WairuAvui:
             return False
         finally:
             self.foreground_job_id = None
+            self._running_tools.clear()
             self._settle_stream(TranscriptStatus.COMPLETE)
 
     def _retry_owner(self, grant="accept_attached_retries"):
@@ -4241,7 +4277,7 @@ class WairuAvui:
                     self.composer.set_text(draft)
                 else:
                     self.composer.import_history([draft])
-                    self.notices.announce("Recovered draft is in prompt history. Press Up from an empty prompt.")
+                    self.notices.announce("Recovered draft is in prompt history. Press Alt+Up to recall it.")
 
     async def run(self, *, draft: str = ""):
         transcript = self.session.get_transcript()
@@ -4259,7 +4295,7 @@ class WairuAvui:
         follow_prompts = asyncio.create_task(self._follow_attached_prompts())
         follow_questions = asyncio.create_task(self._follow_question_offers())
         follow_jobs = asyncio.create_task(self._follow_jobs())
-        follow_swarm = asyncio.create_task(self._follow_swarm_progress())
+        follow_activity = asyncio.create_task(self._follow_activity())
         try:
             if getattr(self.session, "has_turn_to_resume", False):
                 self._start_foreground_chat(self._resume_with_draft, draft)
@@ -4280,8 +4316,8 @@ class WairuAvui:
             follow_prompts.cancel()
             follow_questions.cancel()
             follow_jobs.cancel()
-            follow_swarm.cancel()
-            await asyncio.gather(follow_retries, follow_prompts, follow_questions, follow_jobs, follow_swarm,
+            follow_activity.cancel()
+            await asyncio.gather(follow_retries, follow_prompts, follow_questions, follow_jobs, follow_activity,
                                  return_exceptions=True)
             if self.followup_action is not None:
                 await asyncio.gather(self.followup_action, return_exceptions=True)

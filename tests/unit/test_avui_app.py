@@ -1654,10 +1654,17 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
             "rune": None, "execution_target": None, "description": "Read numbered lines.",
         }], []),
     )
-    prepare, settle = asyncio.Event(), asyncio.Event()
+    first_read, prepare, settle = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def chat(_):
-        await prepare.wait()
+        async def read(release, path):
+            session.ui.tool_activity("read_file_lines", {"path": path}, "start")
+            await release.wait()
+            session.ui.tool_activity("read_file_lines", {"path": path}, "success")
+
+        async with asyncio.TaskGroup() as readers:
+            readers.create_task(read(first_read, "first.txt"))
+            readers.create_task(read(prepare, "second.txt"))
         tally.begin_turn()
         tally.record_call(12, 3, route=UsageRoute("deepseek", "text", "served"))
         session.ui.token("Alpha ")
@@ -1689,8 +1696,13 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
         turn = host.turn
         report = await inspect("/usage last", "No settled Lite usage observed yet")
         assert "600" not in report
+        await wait_for(lambda: host.live_activity.text == "Running 2 tools · read_file_lines")
+        await inspect("/status", "Activity · Running 2 tools · read_file_lines")
+        first_read.set()
+        await wait_for(lambda: host.live_activity.text == "Running read_file_lines")
         prepare.set()
         await wait_for(lambda: host.streaming_block is not None)
+        await wait_for(lambda: host.live_activity.text == "Receiving a response")
         block = host.streaming_block
         await inspect("/status", "Activity · Receiving a response")
         emitter = EventEmitter(lambda: 1, VirtualClock(), "statistics-test")
@@ -1713,11 +1725,12 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
         await inspect("/compact cancel", "Queued compaction cancelled.")
         await inspect("/swarm status", "Local swarm unavailable.")
         await inspect(f"/swarm usage {batch.id} --attempts", "tokens from 1/2 entries")
-        await inspect("/usage invalid-scope", "Use /usage [session|run|last|recorded]")
+        await inspect("/usage invalid-scope", "Use /usage [session|run|last|recorded|history|workspace]")
         assert host.turn is turn and not turn.done()
         assert host.streaming_block == block and host.model.block(block).content == "Alpha "
         settle.set()
         await wait_for(turn.done)
+        await wait_for(lambda: not host.live_activity.text)
         assert host.model.block(block).content == "Alpha beta"
         assert sum(row.content == "Alpha beta" for row in host.model.blocks) == 1
         assert host._stream_report is None

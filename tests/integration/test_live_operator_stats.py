@@ -81,6 +81,7 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
             peer.send(b"Please make the test change to quote.py.\r")
             try:
                 assert entered.wait(20)
+                peer.terminal(f"for model · deepseek:{fixture.MODEL}".encode())
                 peer.send(b"/status routes pool:diagnostics\r")
                 peer.terminal(b"Route Health")
                 peer.terminal(f"pool:diagnostics · deepseek:{fixture.MODEL}".encode())
