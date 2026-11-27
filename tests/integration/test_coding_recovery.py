@@ -453,6 +453,14 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         if (workspace / "one-tool-round").exists() and feedback:
             assert not tools and len(feedback) == 1
             assert feedback[0].tool_call_id == "read_file_lines" and "value = 1" in feedback[0].content
+            empty_synthesis = workspace / "empty-synthesis"
+            if empty_synthesis.exists():
+                if "The previous tools-disabled request returned no assistant text" in context[-1].content:
+                    text = empty_synthesis.read_text()
+                else:
+                    assert "This turn reached its tool round limit." in context[-1].content
+                    text = " "
+                return {"message": {"role": "assistant", "content": text}}
             assert "This turn reached its tool round limit." in context[-1].content
             return {"message": {"role": "assistant", "content": "Inspected the file. The edit is pending."}}
         if not feedback:
@@ -791,6 +799,29 @@ def test_headless_resume_keeps_the_recorded_tool_round_limit(workspace, monkeypa
     assert (workspace / "answer.py").read_text() == "value = 1\n"
     turn.load()
     assert turn.closed == result and turn.status()["tool_round_limit_reached"] == 1
+
+
+@pytest.mark.parametrize("answer", ["Inspected the file. The edit is pending.", ""])
+def test_empty_capped_synthesis_redrafts_once_after_restart(workspace, answer):
+    from wairu.sessions.tool_outcomes import EMPTY_SYNTHESIS_NOTICE, EXIT_OUTPUT_TRUNCATED, TOOL_SYNTHESIS_EMPTY
+
+    config = workspace / "fixture.toml"
+    config.write_text(config.read_text() + '\n[wairu.protocol]\nmax_tool_rounds = 1\n')
+    (workspace / "one-tool-round").touch()
+    (workspace / "empty-synthesis").write_text(answer)
+    turn = interrupted(workspace, "response-saved/1")
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == (0 if answer else EXIT_OUTPUT_TRUNCATED), (result, stderr)
+    assert result["response"] == (answer or EMPTY_SYNTHESIS_NOTICE)
+    assert result.get("tool_stop") == (None if answer else TOOL_SYNTHESIS_EMPTY)
+    assert result["tool_round_limit_reached"] == 1
+    assert [call["name"] for call in result["tool_calls"]] == ["read_file_lines"]
+    turn.load()
+    assert turn.closed == result
+    replay_code, replay, _ = run_host(workspace, ["--resume-turn", turn.id])
+    assert (replay_code, replay) == (code, result)
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
 
 
 @pytest.mark.parametrize("cut", ["before-tool-stall", "tools.stalled"])

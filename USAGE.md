@@ -114,6 +114,11 @@ Reopened AVUI conversations and session previews retain the notice.
 The field describes the tool boundary. Completion and verification still
 depend on the results of the individual calls.
 
+If the tools-disabled request returns no text, Wairu makes one more request
+using the settled results. This shares the single retry with the output-limit
+redraft. If the reply is still blank, Wairu flags the turn as incomplete
+(`empty_tool_synthesis`, exit code 8) and keeps the tool results.
+
 When llmcore saves a native stream with an output-limit ending in a recorded
 Lite text conversation, Wairu asks once for a shorter answer using the
 settled tool results. Tools are disabled for that request, and restarting

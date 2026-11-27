@@ -12,6 +12,7 @@ from wairu.sessions.coding_receipts import CodingReceipts, history_receipt
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import JournalWriter, UninitializedJournal, contract_digest
 from wairu.sessions.swarm_history import content_digest
+from wairu.sessions.tool_outcomes import TOOL_SYNTHESIS_EMPTY
 
 FORK_CATEGORY = "session-fork"
 
@@ -107,7 +108,7 @@ async def _source_prefix(client, turn, storage):
     if not turn.steps:
         raise ValueError("This turn has no saved model reply to fork")
     step = turn.steps[max(turn.steps)]
-    if step["calls"] or step.get("tool_round_rejected"):
+    if step["calls"] or step.get("tool_round_rejected") or (turn.closed or {}).get("tool_stop") == TOOL_SYNTHESIS_EMPTY:
         raise ValueError("The recorded turn did not settle a complete assistant reply")
     boundary = step.get("fork_boundary")
     attempt = (turn.provider_attempt or {}).get("completion") or turn.initial_input or {}

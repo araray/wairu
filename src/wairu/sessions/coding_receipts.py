@@ -70,11 +70,11 @@ from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
 from wairu.sessions.tool_outcomes import (
-    DEFAULT_TOOL_ROUNDS, HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY,
+    DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
-    TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE,
-    compact_search_feedback, failed_tool_round,
+    TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE,
+    TOOL_SYNTHESIS_EMPTY, compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
     output_limited_answer, shell_result_summary, tool_error_summary, tool_failure,
 )
 from wairu.sessions.tool_routes import ToolRoute
@@ -486,7 +486,7 @@ class CodingReceipts(JournalWriter):
         if kind == "turn.opened":
             if "tool_limit_synthesis" in body and (
                 self.stream_category != "coding" or type(body["tool_limit_synthesis"]) is not int
-                or body["tool_limit_synthesis"] != TOOL_LIMIT_SYNTHESIS_POLICY
+                or body["tool_limit_synthesis"] not in TOOL_LIMIT_SYNTHESIS_POLICIES
             ):
                 raise ValueError("Unsupported tool limit synthesis policy")
             if "repeated_tool_failure" in body and (
@@ -1693,11 +1693,17 @@ class CodingReceipts(JournalWriter):
             self._check_question_boundary(body)
             if self.response_schema:
                 self._check_structured_result(body)
-            last = self.steps.get(max(self.steps, default=-1), {}).get("tool_rejection")
+            final_step = self.steps.get(max(self.steps, default=-1), {})
+            last = final_step.get("tool_rejection")
             expected_stop = TOOL_STALLED if self.tool_stall else TOOL_REJECTED if last else None
+            if not expected_stop and empty_tool_synthesis(final_step, self.empty_synthesis_limit):
+                redraft = self.final_redraft
+                if not redraft or redraft[0] > final_step["step"] or body.get("response") != EMPTY_SYNTHESIS_NOTICE:
+                    raise ValueError("The closing synthesis lacks its recorded redraft or empty-answer diagnostic")
+                expected_stop = TOOL_SYNTHESIS_EMPTY
             if body.get("tool_stop") != expected_stop or (last and last["repair"]):
                 raise ValueError("The closed result differs from the tool failure receipt")
-            final = self.steps.get(max(self.steps, default=-1), {}).get("stream_finish_reason")
+            final = final_step.get("stream_finish_reason")
             truncated = (
                 self.opened.get("output_limit_redraft") and not expected_stop and final != "stop"
                 and any(map(output_limited_answer, self.steps.values()))
@@ -2166,6 +2172,28 @@ class CodingReceipts(JournalWriter):
         return None
 
     @property
+    def empty_synthesis_limit(self) -> int | None:
+        if self.response_schema is None and self.opened.get("tool_limit_synthesis") == TOOL_LIMIT_SYNTHESIS_POLICY:
+            return self.tool_round_limit_reached
+        return None
+
+    @property
+    def final_redraft(self) -> tuple[int, str] | None:
+        if self.tool_stall:
+            return None
+        output_redraft = self.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY
+        empty_limit = self.empty_synthesis_limit
+        if not output_redraft and empty_limit is None:
+            return None
+        for number, step in self.steps.items():
+            if prompt := final_redraft_prompt(step, output_redraft=output_redraft, empty_limit=empty_limit):
+                return number + 1, prompt
+        return None
+
+    def is_final_redraft(self, step: int) -> bool:
+        return (redraft := self.final_redraft) is not None and redraft[0] == step
+
+    @property
     def budget_id(self) -> str | None:
         return self.opened.get("budget_id")
 
@@ -2410,7 +2438,8 @@ class CodingReceipts(JournalWriter):
         if self.inflight == 0:
             return bool(self.initial_input and not self.steps)
         if previous and not previous["calls"]:
-            return bool((self.is_response_repair(self.inflight) or previous.get("tool_rejection", {}).get("repair"))
+            return bool((self.is_response_repair(self.inflight) or self.is_final_redraft(self.inflight)
+                         or previous.get("tool_rejection", {}).get("repair"))
                         and previous.get("history")) or bool(
                 self.steering_enabled and self.steering_steps.get(self.inflight)
                 and previous.get("history") and not previous.get("tool_round_rejected")

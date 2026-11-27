@@ -101,6 +101,7 @@ from wairu.sessions.tool_outcomes import (
     REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICY,
     TOOL_REJECTED,
+    TOOL_SYNTHESIS_EMPTY,
     max_tool_rounds_from_config,
     shell_result_summary,
     tool_error_summary,
@@ -899,6 +900,8 @@ def _emit_headless(payload: dict[str, Any], output_format: str, stream: Headless
 
 
 def _tool_stop_code(stop: str | None) -> int:
+    if stop == TOOL_SYNTHESIS_EMPTY:
+        return EXIT_OUTPUT_TRUNCATED
     if stop == TOOL_REJECTED:
         return EXIT_TOOL_REJECTED
     return EXIT_TOOL_STALLED if stop else EXIT_OK

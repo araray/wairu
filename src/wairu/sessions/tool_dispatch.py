@@ -176,20 +176,24 @@ from wairu.sessions.tool_artifacts import (
 )
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS,
+    EMPTY_SYNTHESIS_NOTICE,
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
-    OUTPUT_LIMIT_REDRAFT,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     REPEATED_TOOL_FAILURE_POLICIES,
     TOOL_LIMIT_SYNTHESIS,
+    TOOL_LIMIT_SYNTHESIS_POLICIES,
     TOOL_LIMIT_SYNTHESIS_POLICY,
     TOOL_REJECTED,
     TOOL_STALLED,
     TOOL_STALL_MESSAGE,
     TOOL_STALL_SYNTHESIS,
+    TOOL_SYNTHESIS_EMPTY,
     TYPED_HOST_TOOL_VALIDATION_POLICY,
     compact_search_feedback,
+    empty_tool_synthesis,
     failed_tool_round,
+    final_redraft_prompt,
     output_limited_answer,
     shell_detached,
     shell_exit_details,
@@ -2327,10 +2331,10 @@ class ToolDispatcher:
                 max_tool_rounds = DEFAULT_TOOL_ROUNDS
         if max_tool_rounds is None:
             max_tool_rounds = self.max_tool_rounds
-        limit_synthesis = self.coding_loop and (
-            self._tool_limit_synthesis if receipts is None
-            else receipts.opened.get("tool_limit_synthesis") == TOOL_LIMIT_SYNTHESIS_POLICY
-        )
+        synthesis_policy = (receipts.opened.get("tool_limit_synthesis") if receipts else
+                            TOOL_LIMIT_SYNTHESIS_POLICY if self._tool_limit_synthesis else None)
+        limit_synthesis = self.coding_loop and synthesis_policy in TOOL_LIMIT_SYNTHESIS_POLICIES
+        repair_empty = limit_synthesis and synthesis_policy == TOOL_LIMIT_SYNTHESIS_POLICY and response_schema is None
         limit_reached = receipts.tool_round_limit_reached if receipts and limit_synthesis else None
         route_options: dict[str, Any] = {}
         if manual_route:
@@ -2697,7 +2701,7 @@ class ToolDispatcher:
             if policy := receipts.opened.get("repeated_tool_failure"):
                 runtime["repeated_tool_failure"] = policy
             if limit_synthesis:
-                runtime["tool_limit_synthesis"] = TOOL_LIMIT_SYNTHESIS_POLICY
+                runtime["tool_limit_synthesis"] = synthesis_policy
             if host_validation_policy:
                 runtime["host_tool_validation"] = host_validation_policy
             if repair_tools:
@@ -2763,7 +2767,7 @@ class ToolDispatcher:
                 cached = receipts.steps[start]
                 cut_off = output_redraft and output_limited_answer(cached)
                 if (cached["calls"] or cached.get("tool_rejection") or worker_turn or receipts.steering_enabled
-                        or cut_off) and not recovered:
+                        or cut_off or empty_tool_synthesis(cached, receipts.empty_synthesis_limit)) and not recovered:
                     if await self._history_digest() != cached["history"]:
                         raise UnsettledTurn("history_changed", "The saved llmcore history changed")
                 if worker_turn:
@@ -2835,12 +2839,15 @@ class ToolDispatcher:
         round_limit = max(0, max_tool_rounds) + 1 + (MAX_STEERS_PER_TURN if steering_enabled else 0)
         if response_schema:
             round_limit += 1
-        redraft_step = None
-        if output_redraft:
+        redraft_step = redraft_instruction = None
+        if output_redraft or repair_empty:
             round_limit += 1
-            redraft_step = next((number + 1 for number, step in sorted(receipts.steps.items())
-                                 if number < start and output_limited_answer(step)), None)
-        output_truncated = False
+            if receipts and (redraft := receipts.final_redraft) and redraft[0] <= start:
+                redraft_step, redraft_instruction = redraft
+        output_truncated = empty_synthesis = False
+        saw_output_limit = output_redraft and any(
+            number < start and output_limited_answer(step) for number, step in receipts.steps.items()
+        )
         for _round in range(start, round_limit):
             input_changed = False
             if tool_stall and _round > tool_stall["step"]:
@@ -2850,7 +2857,7 @@ class ToolDispatcher:
             if redraft_step is not None and _round >= redraft_step:
                 llmcore_tools = None
                 if _round == redraft_step:
-                    request_text, request_options = OUTPUT_LIMIT_REDRAFT, {}
+                    request_text, request_options = redraft_instruction, {}
             peer_input = worker_turn.peer_input(_round) if guarded_peers else None
             if peers and llmcore_tools:
                 current = (
@@ -3050,6 +3057,10 @@ class ToolDispatcher:
                     if strict and host_validation_policy:
                         repair = repair_flat_proposal and not repaired_tool_proposal and _round + 1 < max_tool_rounds
                         tool_rejection = {"reason": HOST_TOOL_REJECTION, "repair": repair}
+            candidate = {"step": _round, "text": response_text, "calls": tool_calls, "stream_finish_reason": finish_reason,
+                         "tool_round_rejected": rejected_round, "tool_rejection": tool_rejection}
+            empty_limit = limit_reached if repair_empty else None
+            redraft = final_redraft_prompt(candidate, output_redraft=output_redraft, empty_limit=empty_limit)
             tool_route = None
             if tool_calls:
                 if cached and "tool_route" in cached:
@@ -3105,7 +3116,7 @@ class ToolDispatcher:
                     binding["worker_usage"] = worker_turn.usage_record(reply.usage)
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
-                elif (tool_calls or tool_rejection or steering_enabled or response_schema) and reply is None:
+                elif (tool_calls or tool_rejection or steering_enabled or response_schema or redraft) and reply is None:
                     history = await self._history_digest()
                 if receipts.interactive and not tool_calls and not rejected_round:
                     from wairu.sessions.session_forks import capture_fork_boundary
@@ -3130,7 +3141,7 @@ class ToolDispatcher:
                         )} if worker_turn else {}),
                         runtime=runtime_digest,
                         history=history if (tool_calls or tool_rejection or worker_turn or steering_enabled
-                                            or response_schema or (output_redraft and finish_reason == "length")) else None,
+                                            or response_schema or redraft) else None,
                         **({"tool_round_rejected": True} if rejected_round and (steering_enabled or tool_rejection) else {}),
                         **({"tool_rejection": tool_rejection} if tool_rejection else {}),
                         **({"unexpected_response_tool_call": True} if unexpected_response_call else {}),
@@ -3183,10 +3194,9 @@ class ToolDispatcher:
                         continue
                     structured_output = response_schema.result(check, repair_step is not None)
                     break
-                clipped = finish_reason == "length" and not rejected_round
-                if (output_redraft and clipped and not tool_stall
-                        and redraft_step is None and _round + 1 < round_limit):
-                    redraft_step = _round + 1
+                saw_output_limit |= output_redraft and output_limited_answer(candidate)
+                if redraft and not tool_stall and redraft_step is None and _round + 1 < round_limit:
+                    redraft_step, redraft_instruction = _round + 1, redraft
                     continue
                 if steering_enabled and _round + 1 < round_limit and (
                     _round + 1 in receipts.steering_steps or await asyncio.to_thread(queued_steering, receipts)
@@ -3198,9 +3208,8 @@ class ToolDispatcher:
                     if _round + 1 >= max_tool_rounds:
                         llmcore_tools = None
                     continue
-                output_truncated = output_redraft and not tool_stall and (
-                    clipped or (redraft_step is not None and finish_reason != "stop")
-                )
+                empty_synthesis = not tool_stall and empty_tool_synthesis(candidate, empty_limit)
+                output_truncated = saw_output_limit and not tool_stall and not empty_synthesis and finish_reason != "stop"
                 break
 
             # SF-1: post-flight moderation on the model output, BEFORE any
@@ -3322,12 +3331,18 @@ class ToolDispatcher:
                 request_text = results_text
                 request_options = {}
 
+        if tool_stall:
+            response_text, stop = TOOL_STALL_MESSAGE, TOOL_STALLED
+        elif empty_synthesis:
+            response_text, stop = EMPTY_SYNTHESIS_NOTICE, TOOL_SYNTHESIS_EMPTY
+        else:
+            stop = TOOL_REJECTED if tool_rejection else None
         return ToolTurnResult(
-            response_text=TOOL_STALL_MESSAGE if tool_stall else response_text,
+            response_text=response_text,
             tools_executed=tools_executed,
             pending_approvals=pending_approvals,
             structured_output=structured_output,
-            tool_stop=TOOL_STALLED if tool_stall else TOOL_REJECTED if tool_rejection else None,
+            tool_stop=stop,
             tool_round_limit_reached=limit_reached,
             output_truncated=output_truncated,
         )
@@ -3913,7 +3928,7 @@ class ToolDispatcher:
     def _provider_replay_pin(self, receipts, step, request, runtime, options, initial):
         previous = receipts.steps.get(step - 1)
         continuation = bool(previous and not previous["calls"] and (
-            receipts.steering_enabled or receipts.is_response_repair(step)
+            receipts.steering_enabled or receipts.is_response_repair(step) or receipts.is_final_redraft(step)
             or previous.get("tool_rejection", {}).get("repair")
         ))
         if not self._can_pin_provider_input(receipts) or (

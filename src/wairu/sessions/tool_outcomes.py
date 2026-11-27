@@ -16,13 +16,16 @@ HOST_TOOL_VALIDATION_POLICY = 3
 HOST_TOOL_VALIDATION_POLICIES = (LEGACY_HOST_TOOL_VALIDATION_POLICY, TYPED_HOST_TOOL_VALIDATION_POLICY,
                                  HOST_TOOL_VALIDATION_POLICY)
 DEFAULT_TOOL_ROUNDS = 5
-TOOL_LIMIT_SYNTHESIS_POLICY = 1
+LEGACY_TOOL_LIMIT_SYNTHESIS_POLICY = 1
+TOOL_LIMIT_SYNTHESIS_POLICY = 2
+TOOL_LIMIT_SYNTHESIS_POLICIES = (LEGACY_TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_LIMIT_SYNTHESIS_POLICY)
 HOST_TOOL_REJECTION = "host_validation"
 EXIT_TOOL_STALLED = 6
 EXIT_TOOL_REJECTED = 7
 EXIT_OUTPUT_TRUNCATED = 8
 TOOL_STALLED = "repeated_tool_failure"
 TOOL_REJECTED = "invalid_tool_proposal"
+TOOL_SYNTHESIS_EMPTY = "empty_tool_synthesis"
 TOOL_STALL_MESSAGE = "Tool loop stopped after two identical failed rounds."
 TOOL_STALL_SYNTHESIS = (
     "The last two tool rounds failed in the same way. Explain the blocker and any verified progress. "
@@ -33,6 +36,11 @@ TOOL_LIMIT_SYNTHESIS = (
     "Summarize the settled results and identify any work or verification that remains pending. "
     "Only claim actions and checks confirmed by those results."
 )
+EMPTY_SYNTHESIS_REDRAFT = (
+    "The previous tools-disabled request returned no assistant text. Give a short answer using the settled tool results. "
+    "State what remains unfinished or unverified. Do not call tools or repeat an action."
+)
+EMPTY_SYNTHESIS_NOTICE = "The model returned no final text after the tool round limit. Saved tool results are available."
 OUTPUT_LIMIT_REDRAFT_POLICY = 1
 OUTPUT_LIMIT_REDRAFT = (
     "The previous answer was cut off by the model's output limit. "
@@ -67,6 +75,20 @@ def recorded_reply_notices(result: dict):
 def output_limited_answer(step: dict) -> bool:
     return (step.get("stream_finish_reason") == "length" and not step.get("calls")
             and not step.get("tool_round_rejected") and not step.get("tool_rejection"))
+
+
+def empty_tool_synthesis(step: dict, limit: int | None) -> bool:
+    return (limit is not None and step["step"] >= limit and isinstance(text := step.get("text"), str)
+            and not text.strip() and not step.get("calls") and not step.get("tool_round_rejected")
+            and not step.get("tool_rejection"))
+
+
+def final_redraft_prompt(step: dict, *, output_redraft: bool, empty_limit: int | None) -> str | None:
+    if output_redraft and output_limited_answer(step):
+        return OUTPUT_LIMIT_REDRAFT
+    if empty_tool_synthesis(step, empty_limit):
+        return EMPTY_SYNTHESIS_REDRAFT
+    return None
 
 
 def tool_failure(code: str, message: str) -> dict:

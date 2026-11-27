@@ -13,6 +13,7 @@ from wairu.sessions.response_schema import response_failure_text
 from wairu.sessions.tool_outcomes import (
     TOOL_REJECTED,
     TOOL_STALLED,
+    TOOL_SYNTHESIS_EMPTY,
     shell_detached,
     tool_outcome_ok,
 )
@@ -80,7 +81,7 @@ def _record(row):
             record["background_reply"] = True
         if validation is not None:
             record["response_validation"] = validation
-        if row["tool_stop"] in (TOOL_REJECTED, TOOL_STALLED):
+        if row["tool_stop"] in (TOOL_REJECTED, TOOL_STALLED, TOOL_SYNTHESIS_EMPTY):
             record["tool_stop"] = row["tool_stop"]
         if limit := row["tool_round_limit_reached"]:
             record["tool_round_limit_reached"] = limit
