@@ -1993,7 +1993,9 @@ class REPLCommandHandler:
                 console.print(message, markup=False, highlight=False)
                 return True
             conversation = getattr(self.session, "session_id", None)
-            result = await asyncio.to_thread(conversation_trace, args, conversation)
+            result = await asyncio.to_thread(
+                conversation_trace, args, conversation, latest=getattr(self.session, "latest_darwin_trace", None),
+            )
             if isinstance(result, RecordedTrace):
                 result = await asyncio.to_thread(result.show)
             elif result is None:

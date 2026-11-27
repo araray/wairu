@@ -822,7 +822,7 @@ def run(
     pool: str | None = typer.Option(None, "--pool", help="Explicit llmcore pool for budgeted recorded lite turns."),
     trace_dir: Path | None = typer.Option(
         None, "--trace-dir", exists=True, file_okay=False, resolve_path=True,
-        help="Write a private trace for each recorded lite turn or recovery.",
+        help="Write a private trace for each recorded Lite or Darwin turn.",
     ),
     trace_context: bool = typer.Option(
         False, "--trace-context", help="Include private context and tool comparison evidence in these traces.",
@@ -831,7 +831,7 @@ def run(
     trace_http: bool = typer.Option(False, "--trace-http", help="Record supported model HTTP exchanges."),
     trace_http_bodies: int | None = typer.Option(
         None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
-        help="Retain private HTTP bodies from supported providers for this many minutes per recorded turn.",
+        help="Retain private HTTP bodies from supported providers for this many minutes per turn.",
     ),
     trace_worker_http_bodies: int | None = typer.Option(
         None, "--trace-worker-http-bodies", min=1, max=1440, metavar="MINUTES",
@@ -871,8 +871,9 @@ def run(
     trace_options = _interactive_trace_options(
         trace_dir, trace_context, trace_workers, trace_http, trace_http_bodies, trace_worker_http_bodies,
     )
-    if trace_dir is not None and not (recording or resume_turn or reopening_conversation):
-        raise typer.BadParameter("--trace-dir requires recording or a saved conversation to reopen.")
+    darwin_capture = normalize_engine(engine) == "darwin" and not (trace_workers or trace_worker_http_bodies)
+    if trace_dir is not None and not (recording or resume_turn or reopening_conversation or darwin_capture):
+        raise typer.BadParameter("--trace-dir requires recorded Lite turns, a saved conversation, or --engine darwin.")
     schema = None
     if response_schema is not None:
         from wairu.sessions.response_schema import ResponseSchema

@@ -585,7 +585,7 @@ def test_headless_darwin_exposes_typed_auth_failure_without_provider_body(tmp_pa
     capture = tmp_path / "failed.jsonl"
     result = CliRunner().invoke(app, [
         "--config", str(config), "-p", "Check a file with Darwin.", "--engine", "darwin",
-        "--trace-file", str(capture), "--output-format", "json",
+        "--trace-file", str(capture), "--trace-http", "--output-format", "json",
     ])
     assert result.exit_code == 1
     output = json.loads(result.stdout)
@@ -596,7 +596,96 @@ def test_headless_darwin_exposes_typed_auth_failure_without_provider_body(tmp_pa
     assert trace["provider_attempts"]
     assert all(row["outcome"] == "failed" and row["status_code"] == 401
                for row in trace["provider_attempts"])
+    assert all(row["http"]["status"] == "unsupported" for row in trace["provider_attempts"])
     assert "private provider detail" not in result.stdout + capture.read_text()
+
+
+@pytest.mark.parametrize("mode", ["headless", "retained", "avui"])
+def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch, mode):
+    if mode == "avui":
+        pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_bodies import inspect_http_body
+
+    script = Script()
+    reply = "Darwin transport verified."
+    script.answer = lambda body: f"Final Answer: {reply}"
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    traces = workspace / "captures"
+    traces.mkdir()
+    prompt = "Give a short answer about this private Darwin fixture."
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", NO_PROXY="127.0.0.1")
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().replace(
+            replacement.MODEL, "gpt-4.1-mini",
+        ).replace(
+            'default_provider="deepseek"', 'default_provider="openai"',
+        ).replace(
+            '[providers.deepseek]', '[providers.openai]\ntransport="httpx"',
+        ).replace('thinking="disabled"', 'responses_api="never"'))
+        command = ["--config", str(profile)]
+        capture_flags = ["--engine", "darwin", "--trace-context", "--trace-http"]
+        if mode == "avui":
+            with Peer([str(entry), *command, "run", "--tui-backend", "avui", "--no-record-turns",
+                       "--trace-dir", str(traces), *capture_flags],
+                      env, workspace, 60, tmp_path / "darwin.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(prompt.encode() + b"\r")
+                peer.terminal(b"Private trace", reply.encode())
+                peer.terminal(b"tokens:", b"turn 1")
+                peer.send(b"/trace http latest\r")
+                peer.terminal(b"HTTP exchanges", b"HTTP 200")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            [capture] = traces.glob("darwin-*.jsonl")
+        else:
+            capture = traces / "headless.jsonl"
+            retention = ["--trace-http-bodies", "2"] if mode == "retained" else []
+            code, timed_out, stdout, stderr = replacement.invoke(entry, [
+                *command, "-p", prompt, "--output-format", "json", "--trace-file", str(capture),
+                *capture_flags, *retention,
+            ], env, workspace, 45)
+            assert not timed_out and code == 0, (stdout, stderr)
+            assert json.loads(stdout)["response"] == reply
+
+    report = inspect_trace(capture, include_context=True)
+    assert report["closed"] and report["exit_code"] == 0 and report["missing_events"] == 0
+    assert not script.failures and script.requests
+    assert len(report["provider_attempts"]) == len(script.requests)
+    for attempt, request in zip(report["provider_attempts"], script.requests, strict=True):
+        assert attempt["context"]["messages"]["total"] == len(request["body"]["messages"])
+        assert attempt["context_manifest"]["messages"]["blocks"]
+        [http] = attempt["http"]["exchanges"]
+        assert http["request"]["endpoint"] == "chat_completions"
+        assert http["response"]["status_code"] == 200
+        assert http["response"]["byte_count"] > 0
+    evidence = capture.read_bytes()
+    assert prompt.encode() not in evidence and reply.encode() not in evidence and replacement.KEY.encode() not in evidence
+
+    if mode == "retained":
+        monkeypatch.chdir(workspace)
+        monkeypatch.setenv("HOME", env["HOME"])
+        attempt = report["provider_attempts"][-1]
+        [exchange] = attempt["http"]["exchanges"]
+        saved = traces / "response.body"
+        receipt = inspect_http_body(
+            capture, str(len(report["provider_attempts"])), exchange["exchange"], "response", output=saved,
+        )
+        assert receipt["state"] == "complete"
+        assert reply.encode() in saved.read_bytes() and replacement.KEY.encode() not in saved.read_bytes()
+    else:
+        assert "http_bodies" not in report
 
 
 @pytest.fixture

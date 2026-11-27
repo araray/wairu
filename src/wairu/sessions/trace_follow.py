@@ -23,7 +23,7 @@ class TraceSourceChanged(ValueError):
 @dataclass(frozen=True)
 class TraceBinding:
     run_id: str
-    turn_id: str
+    turn_id: str | None
     device: int
     inode: int
 

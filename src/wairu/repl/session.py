@@ -105,6 +105,7 @@ if TYPE_CHECKING:
     from wairu.sessions.mutation_preview import MutationPreview
     from wairu.sessions.session_history import SessionSelection
     from wairu.sessions.trace import TraceRecorder
+    from wairu.sessions.trace_catalog import RecordedTrace
 
 logger = logging.getLogger(__name__)
 console = Console()
@@ -333,6 +334,7 @@ class REPLSession:
         self._trace_http_bodies = trace_http_bodies
         self._trace_worker_http_bodies = trace_worker_http_bodies
         self._trace_capture_override = None
+        self.latest_darwin_trace: RecordedTrace | None = None
         self.enable_tui = enable_tui
 
         # Components initialized in initialize()
@@ -1858,9 +1860,9 @@ class REPLSession:
         return profile if profile in ("metadata", "http") else "off"
 
     def trace_capture_status(self) -> str:
-        """Describe capture for the next recorded turn in this terminal."""
-        if not self._record_coding_turns or self.active_engine != "lite":
-            return "Unavailable · requires recorded Lite turns"
+        """Describe capture for the next turn in this terminal."""
+        if not self._trace_capture_supported():
+            return "Unavailable · requires recorded Lite turns or Darwin"
         mode = self._interactive_trace_mode()
         if mode == "launch":
             details = ["Provider metadata"]
@@ -1877,9 +1879,42 @@ class REPLSession:
         return label
 
     def set_trace_capture(self, mode: str) -> None:
-        if mode in ("metadata", "http") and (not self._record_coding_turns or self.active_engine != "lite"):
-            raise ValueError("Trace capture requires recorded Lite turns. Reopen with --engine lite --record-turns.")
+        if mode in ("metadata", "http") and not self._trace_capture_supported():
+            raise ValueError("Trace capture requires recorded Lite turns or /engine darwin.")
         self._trace_capture_override = None if mode == "default" else mode
+
+    def _trace_capture_supported(self) -> bool:
+        return self.active_engine == ("lite" if self._record_coding_turns else "darwin")
+
+    async def _open_darwin_trace(self) -> "TraceRecorder | None":
+        mode = self._interactive_trace_mode()
+        if mode == "off":
+            return None
+        from wairu.sessions.trace import TraceRecorder
+        from wairu.sessions.trace_capture import local_capture_directory
+        from wairu.sessions.trace_catalog import RecordedTrace
+        from wairu.sessions.trace_follow import TraceBinding
+
+        try:
+            directory = self._trace_dir
+            if directory is None:
+                directory = await asyncio.to_thread(lambda: local_capture_directory(default_journal()))
+            path = (directory / f"darwin-{uuid.uuid4().hex}.jsonl").absolute()
+            launch = mode == "launch"
+            recorder = TraceRecorder(
+                path, agent_turn=True, provider_attempts=True, trace_context=launch and self._trace_context,
+                trace_http=self._trace_http if launch else mode == "http",
+                trace_http_bodies=self._trace_http_bodies if launch else None,
+            )
+        except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+            self._notice_trace(f"Could not open the private Darwin trace ({type(exc).__name__}).")
+            return None
+        run, device, inode = recorder.capture_identity()
+        self.latest_darwin_trace = RecordedTrace(
+            path, TraceBinding(run, None, device, inode), datetime.now(timezone.utc).isoformat(),
+        )
+        self._notice_trace(f"Private trace {shlex.quote(str(path))}")
+        return recorder
 
     def _notice_trace(self, message: str) -> None:
         self._recorded_notice(escape(message))
@@ -3216,7 +3251,9 @@ class REPLSession:
         final_reason: Optional[str] = None
         self._darwin_usage_turn = self._turn_count
         self._darwin_usage_tally.begin_turn()
-        usage = DarwinUsage(self._darwin_usage_tally, observer_factory=self._provider_attempts.observer)
+        trace = await self._open_darwin_trace()
+        usage = DarwinUsage(self._darwin_usage_tally, trace=trace, observer_factory=self._provider_attempts.observer)
+        trace_exit = 1
         updates = stream_cognitive_updates(
             manager,
             agent_state=state,
@@ -3247,10 +3284,20 @@ class REPLSession:
         except Exception as e:
             logger.warning("Darwin stream interrupted (%s)", type(e).__name__)
             return _UnavailableReply(DARWIN_INTERRUPTED_MESSAGE)
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            trace_exit = 130
+            raise
+        else:
+            if (getattr(state, "final_answer", None) or "").strip():
+                trace_exit = 0
         finally:
-            await record_darwin_usage(
-                self._llmcore, darwin_session_id, getattr(state, "iterations", None), observed=usage
-            )
+            try:
+                await record_darwin_usage(
+                    self._llmcore, darwin_session_id, getattr(state, "iterations", None), observed=usage
+                )
+            finally:
+                if trace is not None:
+                    await trace.aclose(trace_exit)
 
         # The cycle's synthesized answer lives on EnhancedAgentState.final_answer
         # — the SAME field llmcore's run() returns and the fly path reads.  The

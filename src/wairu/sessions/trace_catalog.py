@@ -72,7 +72,9 @@ class RecordedTrace:
         return format_http(inspect_http(report, attempt or str(len(attempts))))
 
 
-def conversation_trace(args: str, conversation: str | None) -> str | RecordedTrace | None:
+def conversation_trace(
+    args: str, conversation: str | None, *, latest: RecordedTrace | None = None,
+) -> str | RecordedTrace | None:
     """Handle conversation lookups, leaving explicit file commands to the regular parser."""
     words = args.split()
     if words == ["timing", "latest"]:
@@ -90,7 +92,10 @@ def conversation_trace(args: str, conversation: str | None) -> str | RecordedTra
         run = params[0]
     elif action == "open" or params:
         raise ValueError("Use /trace recent, /trace latest or /trace open CAPTURE_ID")
-    captures = recorded_traces(conversation, run=run, limit=10 if action == "recent" else 1)
+    if latest is not None and action != "recent" and (run is None or run == latest.binding.run_id):
+        captures = [latest]
+    else:
+        captures = recorded_traces(conversation, run=run, limit=10 if action == "recent" else 1)
     if not captures:
         if run is not None:
             raise ValueError("Unknown trace capture in this conversation")

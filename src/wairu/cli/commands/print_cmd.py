@@ -382,9 +382,6 @@ def print_command(
     if response_schema_path is not None and effective_engine != "lite":
         print("Error: --response-schema requires the lite engine", file=sys.stderr)
         return EXIT_FATAL
-    if effective_engine != "lite" and (trace_context or trace_http or trace_http_bodies is not None):
-        print("Error: Context and HTTP trace capture require --engine lite.", file=sys.stderr)
-        return EXIT_FATAL
     if trace_context and trace_file is None:
         print("Error: --trace-context requires --trace-file.", file=sys.stderr)
         return EXIT_FATAL

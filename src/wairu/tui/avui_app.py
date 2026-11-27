@@ -2856,7 +2856,9 @@ class WairuAvui:
                     return
                 self._show_report(text)
                 return
-            text = await asyncio.to_thread(conversation_trace, args, conversation)
+            text = await asyncio.to_thread(
+                conversation_trace, args, conversation, latest=getattr(self.session, "latest_darwin_trace", None),
+            )
             if isinstance(text, RecordedTrace):
                 follower, first = await asyncio.to_thread(text.follow)
                 self._mount_trace_browser(first.report, follower=follower, update=first)

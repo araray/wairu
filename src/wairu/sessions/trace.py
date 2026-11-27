@@ -411,19 +411,10 @@ class TraceRecorder:
             completion_tokens=completion if type(completion) is int else None,
         )
 
-    def semantic_provider_observer(self):
+    def darwin_provider_options(self):
         if self._schema not in _ATTEMPT_SCHEMAS:
-            return None
-        attempt = self._attempt
-
-        def observe(observation):
-            try:
-                fields = provider_fields(observation)
-            except ValueError:
-                return False
-            return self._event("provider.observation", attempt=attempt, **fields)
-
-        return observe
+            return {}
+        return self._observation_options({"attempt": self._attempt}, None, context_supported=True)
 
     @property
     def captures_council_inputs(self) -> bool:
@@ -446,7 +437,9 @@ class TraceRecorder:
         if "attempt_observer" not in parameters:
             self._event("provider.unavailable", **context)
             return {}
+        return self._observation_options(context, council_inputs, context_supported="attempt_context" in parameters)
 
+    def _observation_options(self, context, council_inputs, *, context_supported):
         wire_probe = None
         wire_requests = {}
 
@@ -484,7 +477,7 @@ class TraceRecorder:
         policy = probe = None
         worker_input = self._worker_input_probe
         feedback_count = len(worker_input.feedback) if worker_input is not None else None
-        if (key := self._context_key or self._http_key) is not None and "attempt_context" in parameters:
+        if (key := self._context_key or self._http_key) is not None and context_supported:
             try:
                 from llmcore.routing.context_manifest import AttemptContextPolicy
             except ImportError:

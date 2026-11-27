@@ -36,7 +36,7 @@ def interactive_trace_capture(session, args: str) -> str | None:
         raise ValueError("Use /trace capture [on|http|off|default].")
     if len(words) == 2:
         session.set_trace_capture(modes[words[1]])
-    return f"Trace capture for the next recorded turn · {session.trace_capture_status()}"
+    return f"Trace capture for the next turn · {session.trace_capture_status()}"
 
 
 @asynccontextmanager

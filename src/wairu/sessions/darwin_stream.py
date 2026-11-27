@@ -160,21 +160,18 @@ class _MeteredDarwinProvider:
         return getattr(self._provider, name)
 
     async def chat_completion(self, *, model: str, **kwargs: Any) -> Any:
-        attempt = None
-        if self._request is not None:
-            try:
-                from llmcore.providers.base import adapter_name
-
-                attempt = self._request.begin(
-                    adapter_name(self._provider), self._instance, model, streaming=False,
-                )
-                attempt.enter_adapter(kwargs.get("context"), kwargs.get("tools"))
-            except Exception as exc:
-                logger.debug("Darwin attempt observation could not start (%s)", type(exc).__name__)
         response = None
         failure = None
         try:
-            response = await self._provider.chat_completion(model=model, **kwargs)
+            if self._request is None:
+                response = await self._provider.chat_completion(model=model, **kwargs)
+            else:
+                from llmcore.routing.scheduling import call_provider
+
+                response = await call_provider(
+                    self._provider, schedule=None, model=model, instance=self._instance,
+                    observations=self._request, **kwargs,
+                )
             return response
         except BaseException as exc:
             failure = exc
@@ -188,13 +185,6 @@ class _MeteredDarwinProvider:
                     self._usage.failure = provider_failure_metadata(failure, observed_failure=True)
                 else:
                     self._usage.failure = None
-                if attempt is not None:
-                    if failure is None:
-                        attempt.received(response)
-                    outcome = "returned" if failure is None else "failed"
-                    if isinstance(failure, asyncio.CancelledError):
-                        outcome = "cancelled"
-                    attempt.finish(outcome, failure)
             except Exception as exc:
                 logger.debug("Darwin attempt accounting failed (%s)", type(exc).__name__)
 
@@ -213,14 +203,15 @@ class _MeteredDarwinProviderManager:
         trace = usage.trace
         phase = kwargs.get("operation", "").removeprefix("cognitive.")
         with trace.attempt(len(kwargs.get("tools") or ()), 0, 0, darwin_phase=phase) if trace else nullcontext():
-            observer = trace.semantic_provider_observer() if trace else None
+            options = trace.darwin_provider_options() if trace else {}
+            observer = options.get("attempt_observer")
             if usage.observer_factory is not None:
                 observer = usage.observer_factory(observer)
             request = instance = None
             if observer is not None:
                 from llmcore.routing.observations import ObservationRequest
 
-                request = ObservationRequest(observer, None)
+                request = ObservationRequest(observer, None, options.get("attempt_context"))
                 if callable(configured_name := getattr(self._manager, "configured_name", None)):
                     instance = configured_name(provider)
             wrapped = _MeteredDarwinProvider(provider, usage, instance, request)
