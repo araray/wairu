@@ -49,7 +49,7 @@ def settled(jobs, job_id):
 
 
 @pytest.mark.parametrize("classic", [False, True], ids=["avui", "classic"])
-def test_local_chat_launches_an_operator_shell_without_a_model(tmp_path, monkeypatch, classic):
+def test_local_chat_runs_and_reattaches_shells_without_a_model(tmp_path, monkeypatch, classic):
     if not classic:
         pytest.importorskip("avui")
     entry = Path(PYTHON).with_name("wairu-next")
@@ -60,9 +60,10 @@ def test_local_chat_launches_an_operator_shell_without_a_model(tmp_path, monkeyp
     from replacement_interactive import Peer
 
     env, _ = fixture.configure("wairu", tmp_path, "http://127.0.0.1:1")
-    env.update(TERM="xterm-256color", WAIRU_OPERATOR_TEST="local operator")
+    env.update(TERM="xterm-256color", WAIRU_OPERATOR_TEST="local operator", SHELL="/bin/sh", PS1="WairuShell$ ")
     profile = tmp_path / "wairu.toml"
     profile.write_text(profile.read_text().replace(f'api_key="{fixture.KEY}"\n', ""))
+    (tmp_path / "child").mkdir()
     release = tmp_path / "release"
     journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
     jobs = ProcessJobs(journal, tmp_path, "owner")
@@ -74,8 +75,9 @@ def test_local_chat_launches_an_operator_shell_without_a_model(tmp_path, monkeyp
     launch = [str(entry), "--config", str(profile), "run", "--session", "owner"]
     if classic:
         launch.append("--no-tui")
-    with Peer(launch, env, tmp_path, 30, tmp_path / "shell.log") as peer:
-        peer.terminal(b"wairu [owner]>" if classic else b"Enter sends")
+    prompt = b"wairu [owner]>" if classic else b"Enter sends"
+    with Peer(launch, env, tmp_path, 40, tmp_path / "shell.log") as peer:
+        peer.terminal(prompt)
         try:
             peer.send((("/shell " if classic else "!") + command + "\r").encode())
             if classic:
@@ -96,7 +98,27 @@ def test_local_chat_launches_an_operator_shell_without_a_model(tmp_path, monkeyp
         else:
             peer.terminal(b"exit 7")
             peer.send(b"\x1b")
-            peer.terminal(b"Enter sends")
+            peer.terminal(prompt)
+
+        peer.send(b"!\r" if classic else b"/shell\r")
+        terminal_id = None
+        try:
+            peer.terminal(b"WairuShell$ ")
+            terminal_id = next(row["id"] for row in jobs.list() if row.get("terminal") == "pty")
+            peer.send(b"cd child; export WAIRU_PTY_STATE=saved; printf 'state=%s\\n' \"$WAIRU_PTY_STATE\"\r")
+            peer.terminal(b"state=saved")
+            peer.send(b"\x1d")
+            peer.terminal(prompt)
+            assert jobs.inspect(terminal_id)["state"] == "running"
+            peer.send(f"/jobs attach {terminal_id}\r".encode())
+            peer.terminal(b"disconnects from this job")
+            peer.send(b"printf 'continued=%s:%s\\n' \"$WAIRU_PTY_STATE\" \"${PWD##*/}\"; exit 9\r")
+            peer.terminal(b"continued=saved:child")
+            peer.terminal(prompt)
+            assert settled(jobs, terminal_id)["returncode"] == 9
+        finally:
+            if terminal_id and jobs.inspect(terminal_id)["state"] in ACTIVE:
+                jobs.stop(terminal_id)
         peer.send(b"/quit\r")
         assert peer.process.wait(timeout=10) == 0
 

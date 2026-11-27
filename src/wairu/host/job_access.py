@@ -1,6 +1,8 @@
 """Use the same job commands and completion cursor in local and attached clients."""
 
 import asyncio
+import os
+import sys
 
 from rich.text import Text
 
@@ -13,12 +15,19 @@ class LocalJobAccess:
         self.store = store
 
     async def start_shell(self, command, config):
-        if not command.strip():
-            raise ValueError("Use !COMMAND or /shell COMMAND.")
+        terminal = not command.strip()
+        if terminal and (os.name != "posix" or not (sys.stdin.isatty() and sys.stdout.isatty())):
+            raise ValueError("Open /shell from a local POSIX terminal, or use /shell COMMAND.")
+        if terminal:
+            argv = [os.environ.get("SHELL") or "/bin/sh", "-i"]
+            label = "Interactive shell"
+        else:
+            argv = ["/bin/sh", "-c", command]
+            label = "Operator shell"
         shell = (config or {}).get("wairu", {}).get("plugins", {}).get("shell", {})
         blocked = shell.get("blocked_commands", ("rm -rf /", ":(){ :|:& };:"))
         return await asyncio.to_thread(
-            self.store.start, ["/bin/sh", "-c", command], label="Operator shell", blocked=blocked,
+            self.store.start, argv, label=label, blocked=blocked, terminal=terminal,
         )
 
     async def list(self):

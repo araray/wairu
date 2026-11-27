@@ -18,6 +18,7 @@ import asyncio
 import inspect
 import json
 import logging
+import os
 import re
 import shlex
 import sqlite3
@@ -2174,22 +2175,33 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("shell", help="Run a local shell command. /shell COMMAND (shortcut: !COMMAND).")
+    @command("shell", help="Open a local terminal or run one command. /shell [COMMAND] (shortcut: ![COMMAND]).")
     async def _cmd_shell(self, args: str) -> bool:
         from wairu.host.job_access import LocalJobAccess
         from wairu.sessions.journal import default_journal
         from wairu.sessions.process_jobs import ProcessJobs
 
         try:
+            if not args.strip() and getattr(self.session, "_ui", None) is not None:
+                raise ValueError("Open /shell in the AVUI or classic terminal.")
             jobs = LocalJobAccess(ProcessJobs(default_journal(), Path.cwd(), self.session.session_id))
             job = await jobs.start_shell(args, self.session._config)
-            message = f"Started shell job {job['job_id']}. Use /jobs read {job['job_id']} [stdout|stderr] for output."
+            job_id = job["job_id"]
+            if job.get("terminal") == "pty":
+                from wairu.sessions.job_terminal import attach_terminal
+
+                console.print(f"Interactive shell {job_id}. Use /jobs attach {job_id} to return.", markup=False)
+                await attach_terminal(jobs.store, job_id)
+                return True
+            message = f"Started shell job {job_id}. Use /jobs read {job_id} [stdout|stderr] for output."
         except (ValueError, OSError, sqlite3.Error) as exc:
             message = str(exc)
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("jobs", help="List jobs or use /jobs read ID [stdout|stderr] [OFFSET], /jobs stop ID or /jobs detach ID")
+    @command("jobs", options=("attach", "detach", "read", "stop"),
+             help="List jobs or use /jobs read ID [stdout|stderr] [OFFSET], /jobs attach ID [OFFSET], "
+                  "/jobs stop ID or /jobs detach ID")
     async def _cmd_jobs(self, args: str) -> bool:
         from wairu.host.job_access import LocalJobAccess, run_job_command
         from wairu.sessions.journal import default_journal
@@ -2197,7 +2209,17 @@ class REPLCommandHandler:
 
         jobs = ProcessJobs(default_journal(), Path.cwd(), self.session.session_id)
         try:
-            message = await run_job_command(LocalJobAccess(jobs), args.split())
+            fields = args.split()
+            if fields[:1] == ["attach"]:
+                if len(fields) not in (2, 3):
+                    raise ValueError("Use /jobs attach ID [OFFSET]")
+                if os.name != "posix" or getattr(self.session, "_ui", None) is not None:
+                    raise ValueError("Use /jobs attach in the AVUI or classic POSIX terminal.")
+                from wairu.sessions.job_terminal import attach_terminal
+
+                await attach_terminal(jobs, fields[1], int(fields[2]) if len(fields) == 3 else 0)
+                return True
+            message = await run_job_command(LocalJobAccess(jobs), fields)
         except (ValueError, OSError, sqlite3.Error) as exc:
             message = str(exc)
         console.print(message, markup=False, highlight=False)

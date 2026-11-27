@@ -2269,6 +2269,8 @@ class WairuAvui:
 
     async def _start_operator_shell(self, shell, done):
         try:
+            if not shell.strip() and not callable(getattr(self.app, "suspend_for", None)):
+                raise ValueError("Terminal takeover requires AVUI terminal handoff. Use /shell COMMAND.")
             access = self._job_access()
             job = await access.start_shell(shell, self.session._config)
         except (ValueError, OSError, sqlite3.Error) as exc:
@@ -2276,9 +2278,13 @@ class WairuAvui:
             return
         job_id = job["job_id"]
         done(True, "")
-        self._append(TranscriptRole.SYSTEM, f"Started shell job {job_id} · /jobs follow {job_id}")
         try:
-            await self._open_job_output(access, [job_id])
+            if job.get("terminal") == "pty":
+                self._append(TranscriptRole.SYSTEM, f"Interactive shell {job_id} · /jobs attach {job_id}")
+                await self._attach_job(access.store, [job_id])
+            else:
+                self._append(TranscriptRole.SYSTEM, f"Started shell job {job_id} · /jobs follow {job_id}")
+                await self._open_job_output(access, [job_id])
         except (LifecycleError, OSError, ValueError, sqlite3.Error) as exc:
             self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
 

@@ -3480,6 +3480,13 @@ command finishes. Press Esc to return to chat while it runs, and use
 job ID with `/jobs read ID stdout` or `/jobs read ID stderr`. Use
 `/jobs stop ID` in either terminal to stop the job.
 
+Use `/shell` or `!` without a command to open a new interactive shell in
+AVUI or Classic. Wairu launches `$SHELL` with `-i`, falling back to `/bin/sh`.
+Press Ctrl+] to return to chat while the shell stays open. `/jobs attach ID`
+returns to the same shell, with its working directory and variables intact.
+Use `/jobs` to find the ID after reopening the conversation. Terminal output
+and any input echoed by the shell are retained with the job.
+
 #### Detach a running shell command
 
 To make approved `run_command` calls detachable in recorded Lite turns, set both
