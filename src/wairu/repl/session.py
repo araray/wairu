@@ -123,7 +123,7 @@ class FreshConversation:
     manual_route: bool
     effort: str | None
     listed_effort_required: bool
-    worker_route: str | None
+    worker_route: "StartupRoute | None"
     record_turns: bool
     budget: str | None
     pool: str | None
@@ -354,6 +354,7 @@ class REPLSession:
         self._side_usage = UsageTally()
         self._swarm = None
         self.worker_route: str | None = None
+        self._worker_route_preference: StartupRoute | None = None
         self._goal_driver = None
         self.conversation_goal_armed = None
         self._next_prompt_draft: str | None = None
@@ -548,6 +549,8 @@ class REPLSession:
         from wairu.repl.model_catalog import restore_catalogs
 
         await asyncio.to_thread(restore_catalogs, self)
+        if self._requested_session:
+            await self.restore_worker_route()
         self._command_handler = REPLCommandHandler(self)
         if self._plugin_registry is not None:
             try:
@@ -1073,7 +1076,7 @@ class REPLSession:
             manual_route=self.manual_route,
             effort=self.reasoning_effort,
             listed_effort_required=self.listed_effort_required,
-            worker_route=self.worker_route,
+            worker_route=self._worker_route_preference,
             record_turns=self._record_coding_turns,
             budget=self._recorded_budget,
             pool=self.recorded_pool_name,
@@ -4061,6 +4064,66 @@ class REPLSession:
             )
         except (OSError, ValueError, sqlite3.Error):
             self._recorded_notice("Route changed for this launch. Could not save the conversation route.")
+
+    async def remember_worker_route(self, choice=None, *, pinned=None) -> None:
+        from wairu.repl.model_catalog import provider_config_scope
+        from wairu.repl.startup_route import StartupRoute
+
+        selection = None
+        if choice is not None:
+            scope = provider_config_scope(self._llmcore, choice.provider)
+            if scope is None:
+                raise ValueError("Choose a configured provider before saving the worker default.")
+            selection = StartupRoute(choice, scope)
+        async def save():
+            await self._save_worker_route(selection)
+            self._worker_route_preference = selection
+            self.worker_route = pinned.grant if pinned is not None else None
+            if self._swarm is not None and (pinned is None or self._swarm.enabled):
+                self._swarm.worker_default = pinned
+
+        task = asyncio.create_task(save())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            with suppress(ValueError):
+                await task
+            raise
+
+    async def _save_worker_route(self, selection: "StartupRoute | None") -> None:
+        from wairu.repl.startup_route import write_worker_route
+
+        try:
+            await asyncio.to_thread(
+                write_worker_route, self.config_path, str(Path.cwd().resolve()), self.session_id, selection,
+            )
+        except (OSError, sqlite3.Error, ValueError):
+            raise ValueError("Could not save the conversation's worker route.") from None
+
+    async def restore_worker_route(self, inherited: "StartupRoute | None" = None) -> None:
+        from wairu.repl.model_catalog import session_provider_scope
+        from wairu.repl.startup_route import read_worker_route
+        from wairu.sessions.swarm_routes import worker_grant
+
+        try:
+            selection = inherited or await asyncio.to_thread(
+                read_worker_route, self.config_path, str(Path.cwd().resolve()), self.session_id,
+            )
+            if selection is None:
+                return
+            route = selection.choice
+            scope = await asyncio.to_thread(session_provider_scope, self, route.provider)
+            if scope == selection.scope:
+                grant = worker_grant(route.provider, route.model, route.effort)
+                if inherited is not None:
+                    await self._save_worker_route(selection)
+                self._worker_route_preference = selection
+                self.worker_route = grant
+                return
+            notice = "The saved worker provider configuration changed. Choose it again with /secondary-model."
+        except (ImportError, OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+            notice = "Could not restore the saved worker route. Choose a route with /secondary-model."
+        self.startup_route_notice = " ".join(filter(None, (self.startup_route_notice, notice)))
 
     async def _build_route_client(self, provider: str | None, model: str | None) -> Any:
         """Build a candidate client with the same configuration as session startup."""

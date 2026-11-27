@@ -559,6 +559,8 @@ async def _run_interactive(
             repl_session._session_start_hook_fired = True
         # Initialize session (loads config, creates agent)
         await repl_session.initialize()
+        if fresh is not None and not fresh.reloading and fresh.worker_route is not None:
+            await repl_session.restore_worker_route(fresh.worker_route)
         startup_notice = repl_session.startup_route_notice or startup_notice
         if display_after_initialize:
             if not (launch_textual or launch_avui):
@@ -579,7 +581,6 @@ async def _run_interactive(
             if not fresh.reloading or launch_effort is None:
                 repl_session.reasoning_effort = fresh.effort
                 repl_session.listed_effort_required = fresh.listed_effort_required
-            repl_session.worker_route = fresh.worker_route
             if fresh.persona is None and repl_session.active_persona is not None:
                 repl_session.clear_persona()
             if fresh.reloading and launch_effort is not None and not repl_session.needs_model_selection:

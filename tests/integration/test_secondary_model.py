@@ -74,10 +74,11 @@ def test_secondary_model_routes_new_workers_and_survives_pending_approval(tmp_pa
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
-        with tty("initial", *launch) as peer:
-            peer.terminal(b"Enter sends")
-            select = f"/secondary-model review-fast:{fixture.MODEL} --effort max\r".encode()
-            if not recorded:
+        select = f"/secondary-model review-fast:{fixture.MODEL} --effort max\r".encode()
+        expected = f"Default worker route · review-fast:{fixture.MODEL} · effort max".encode()
+        if not recorded:
+            with tty("select", *launch) as peer:
+                peer.terminal(b"Enter sends")
                 peer.send(f"/swarm on --route deepseek:{fixture.MODEL}\r".encode())
                 peer.terminal(b"Local swarm on.")
                 peer.send(select)
@@ -88,8 +89,26 @@ def test_secondary_model_routes_new_workers_and_survives_pending_approval(tmp_pa
                 peer.terminal(f"Default worker route · review-fast:{fixture.MODEL}".encode())
                 peer.send(b"/secondary-model default\r")
                 peer.terminal("Default worker route · inherited routing".encode())
-            peer.send(select)
-            peer.terminal(f"Default worker route · review-fast:{fixture.MODEL} · effort max".encode())
+                peer.send(select)
+                peer.terminal(expected)
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            original = config.read_text()
+            config.write_text(original.replace("/review/v1", "/changed/v1"))
+            with tty("worker-moved", *launch) as peer:
+                peer.terminal(b"saved worker provider configuration changed")
+                peer.terminal(b"Enter sends")
+                peer.send(b"/secondary-model show\r")
+                peer.terminal("Default worker route · inherited routing".encode())
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            config.write_text(original)
+            assert not script.requests
+
+        with tty("initial", *launch) as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(select if recorded else b"/secondary-model show\r")
+            peer.terminal(expected)
             if not recorded:
                 peer.send(f"/swarm on --route review-fast:{fixture.MODEL}?effort=max\r".encode())
                 peer.terminal(b"Local swarm on.")

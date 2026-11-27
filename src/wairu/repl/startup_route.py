@@ -41,6 +41,7 @@ _CATEGORY = "startup-route"
 _OWNER = "@wairu-operator"
 _PARENT = "interactive-preferences"
 _SESSION_CATEGORY = "session-route"
+_WORKER_CATEGORY = "worker-route"
 _NAMED_CATEGORY = "named-route"
 _PROVIDER_CATEGORY = "provider-route"
 _ROUTE_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}")
@@ -157,8 +158,8 @@ def _write_route(journal, stream, workspace, parent, category, body, *, initial=
             at += 1
 
 
-def _session_stream(config_path, workspace, parent):
-    return uuid5(NAMESPACE_URL, json.dumps([_SESSION_CATEGORY, _stream(config_path), workspace, parent])).hex
+def _session_stream(config_path, workspace, parent, category=_SESSION_CATEGORY):
+    return uuid5(NAMESPACE_URL, json.dumps([category, _stream(config_path), workspace, parent])).hex
 
 
 def read_session_route(config_path, workspace, parent) -> SessionRoute | None:
@@ -232,6 +233,27 @@ def write_session_route(config_path, workspace, parent, selection: SessionRoute,
         default_journal(), _session_stream(config_path, workspace, parent), workspace, parent, _SESSION_CATEGORY, body,
         initial=selected_fields(previous) if previous is not None else None,
     )
+
+
+def read_worker_route(config_path, workspace, parent) -> StartupRoute | None:
+    journal = default_journal()
+    stream = _session_stream(config_path, workspace, parent, _WORKER_CATEGORY)
+    try:
+        with journal.transaction() as db:
+            row = _latest(db, stream, workspace, parent, _WORKER_CATEGORY)
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+    body = json.loads(row["body"]) if row is not None else {}
+    return read_route_record(body) if body != {} else None
+
+
+def write_worker_route(config_path, workspace, parent, selection: StartupRoute | None) -> None:
+    journal = default_journal()
+    if selection is None and not journal.path.is_file():
+        return
+    stream = _session_stream(config_path, workspace, parent, _WORKER_CATEGORY)
+    body = {**_route_fields(selection), "listed_effort": selection.listed_effort} if selection is not None else {}
+    _write_route(journal, stream, workspace, parent, _WORKER_CATEGORY, body)
 
 
 async def startup_route_command(session, tokens) -> str:

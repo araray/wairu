@@ -693,9 +693,7 @@ async def apply_worker_route(session, provider: str | None, model: str | None, e
     if getattr(session, "_record_coding_turns", False) and await session._pending_recorded_turn():
         raise ValueError("Settle the pending recorded turn before changing the worker default.")
     if provider is None and model is None:
-        if swarm is not None:
-            swarm.worker_default = None
-        session.worker_route = None
+        await session.remember_worker_route()
         return None
     if getattr(session, "active_engine", None) != "lite" or swarm is None or llm is None:
         raise ValueError("Select a working Lite parent route with /model before setting the worker default.")
@@ -706,9 +704,7 @@ async def apply_worker_route(session, provider: str | None, model: str | None, e
     route = detached_route_choice(session, provider, model, effort=effort)
     grant = worker_grant(route.provider, route.model, route.effort)
     pinned = await asyncio.to_thread(swarm.prepare_worker_default, grant)
-    if swarm.enabled:
-        swarm.worker_default = pinned
-    session.worker_route = grant
+    await session.remember_worker_route(route, pinned=pinned)
     return route
 
 

@@ -93,6 +93,10 @@ def test_new_conversation_keeps_the_route_and_leaves_history_reopenable(tmp_path
         reopen = [*launch, "--provider", "deepseek", "--model", "deepseek-v4-flash"]
         with Peer(reopen, env, workspace, 50, tmp_path / "reopened.log") as peer:
             peer.terminal(prompt)
+            peer.send(b"/secondary-model show\r")
+            peer.terminal(worker)
+            if backend == "classic":
+                peer.terminal(prompt)
             peer.send(b"Check the reopen marker.\r")
             peer.terminal(b"REOPENED-REPLY")
             peer.terminal(b"turn 2" if backend == "avui" else prompt)

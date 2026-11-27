@@ -1377,8 +1377,12 @@ worker effort. `/secondary-model openrouter:thinkingmachines/inkling-2-mini`
 keeps the namespace as part of the model ID and uses the provider's default
 effort. The parent keeps its own model and effort.
 
-`/secondary-model show` displays the session preference and `/secondary-model default`
-clears it. The preference carries into `/new`. A plain `/swarm on` or one-turn
+`/secondary-model show` displays the conversation's saved preference and
+`/secondary-model default` clears it. The preference survives reopening the
+conversation in the same checkout and config profile, and carries into `/new`.
+If the provider's destination or configuration identity changes, Wairu shows
+a notice and uses inherited routing until you choose a worker route again.
+A plain `/swarm on` or one-turn
 `/swarm TASK` uses it for fresh independent workers with no explicit model choice.
 Inline and guided `/swarm launch` use the same preference for fresh assignments.
 A swarm preset supplies its own default. An explicit route allowlist takes precedence
