@@ -5293,9 +5293,11 @@ your prompt in the composer. After selecting a route, press Enter to send it.
 Press **F6** in the AVUI composer to open the same picker with your draft in
 place. Choose a model, then use **Preview draft context** on the effort screen
 to estimate how much room the draft and current history leave on that route.
-Esc returns to the draft. Use `/model pick INSTANCE` to start at that provider’s
-models. The model list puts your saved `/provider default INSTANCE MODEL`
-preference first, even for a custom ID, and marks the current and configured
+Esc returns to the draft. Enter `/model INSTANCE:` to open that provider's
+model list. Use `/model pick INSTANCE QUERY` to open it with a filter, for
+example `/model pick openrouter gemini has:tools`. The model list puts your saved
+`/provider default INSTANCE MODEL` preference first, even for a custom ID,
+and marks the current and configured
 default models. In AVUI, type to filter the list, use the arrow keys to move, and press Enter
 to choose. The effort screen shows token limits, capabilities and base rates from
 the model card when available. It also shows context, output and capability

@@ -145,10 +145,8 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
         with Peer(launch, env, workspace, 90, tmp_path / "before.log") as peer:
             peer.terminal(b"Enter sends")
             if use_picker:
-                peer.send(b"/model\r")
-                peer.terminal(b"Choose a provider")
-                peer.send(b"openrouter\r")
-                peer.terminal(b"Choose a model on openrouter")
+                peer.send(b"/model openrouter:\r")
+                peer.terminal(b"Filter models")
                 peer.send((MODEL + "\r").encode())
                 peer.terminal(b"Choose effort")
                 # Effort choices are default, none, minimal, low, medium, high.

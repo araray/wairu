@@ -1933,6 +1933,8 @@ async def test_bulk_refresh_and_classic_picker_limit_requests_to_eligible_provid
 
 
 def test_model_parser_preserves_namespaces_and_tags(monkeypatch):
+    from wairu.repl.route_picker import model_picker_request
+
     session = picker_session(monkeypatch)
     assert parse_model_reference(session, "OpenRouter:thinkingmachines/inkling-2-mini") == (
         "openrouter", "thinkingmachines/inkling-2-mini",
@@ -1942,9 +1944,15 @@ def test_model_parser_preserves_namespaces_and_tags(monkeypatch):
     )
     assert parse_model_reference(session, "thinkingmachines/inkling-2-mini") == (None, "thinkingmachines/inkling-2-mini")
     assert parse_model_reference(session, "llama:latest") == (None, "llama:latest")
+    assert model_picker_request(session, "OpenRouter:") == ("openrouter", None)
+    assert model_picker_request(session, "openrouter/") == ("openrouter", None)
+    for reference in ("openrouter:thinkingmachines/inkling-2-mini", "llama:latest", "unknown:",
+                      "openrouter: --effort high"):
+        assert model_picker_request(session, reference) is None
 
 
-async def test_classic_model_pick_opens_the_requested_provider(monkeypatch, capsys):
+@pytest.mark.parametrize("command", ["/model pick OPENROUTER team has:vision", "/model OPENROUTER:"])
+async def test_classic_model_pick_opens_the_requested_provider(monkeypatch, capsys, command):
     import prompt_toolkit
     from llmcore.model_cards import ModelCard
     from llmcore.model_cards.schema import ModelCardSummary
@@ -1971,10 +1979,11 @@ async def test_classic_model_pick_opens_the_requested_provider(monkeypatch, caps
     prompt = AsyncMock(side_effect=answer)
     monkeypatch.setattr(prompt_toolkit, "PromptSession", lambda: SimpleNamespace(prompt_async=prompt))
     commands = REPLCommandHandler(session)
-    await commands.handle("/model pick OPENROUTER")
+    await commands.handle(command)
     assert session.model == "team/custom-chat"
     initial, known, unknown, filtered = (call.args[0] for call in prompt.await_args_list)
     assert "Choose a model on openrouter" in initial and "?MODEL" in initial
+    assert ("fixture-default" not in initial) == ("has:vision" in command)
     assert "openrouter:team/custom-chat" in known
     assert "131,072 input tokens · 32,768 output tokens · local card" in known
     assert "Card lists tools, vision, schemas" in known
@@ -1987,8 +1996,8 @@ async def test_classic_model_pick_opens_the_requested_provider(monkeypatch, caps
     catalog = capsys.readouterr().out
     assert "Models on openrouter · 1 of " in catalog
     assert "team/custom-chat · " in catalog and "fixture-default" not in catalog
-    await commands.handle("/model pick bad-instance extra")
-    assert "Use /model pick [INSTANCE]." in capsys.readouterr().out
+    await commands.handle("/model pick bad:instance extra")
+    assert "Use /model pick [INSTANCE [QUERY]]." in capsys.readouterr().out
     assert prompt.await_count == 4
 
 
@@ -2400,11 +2409,13 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         assert session.model == "thinkingmachines/inkling-2-mini" and session.reasoning_effort == "high"
 
         fetch.return_value = {session.model: ("low",)}, {}
-        host.composer.set_text("/model pick openrouter")
+        host.composer.set_text("/model pick openrouter thinkingmachines")
         assert host.composer.submit()
         await until(lambda: host.route_picker is not None and not host.route_picker.pending
                     and "Choose a model on openrouter" in backend.plain_text())
         search = host.route_picker.route_search
+        assert search.value == "thinkingmachines"
+        assert "fixture-default" not in backend.plain_text()
         search.set_value(":refresh")
         assert search.submit()
         await until(lambda: f"Updated {model}" in backend.plain_text())

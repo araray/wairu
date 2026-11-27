@@ -780,15 +780,28 @@ def route_request(llm, provider: str, model: str, effort: str | None = None, *, 
     return options
 
 
-def model_picker_provider(argument: str) -> str | None:
+def model_picker_request(session, argument: str) -> tuple[str | None, str | None] | None:
+    """Resolve picker shortcuts while leaving exact model IDs to the route parser."""
     from wairu.credentials import provider_instance_name
 
-    argument = argument.strip()
-    if not argument:
-        return None
-    if provider := provider_instance_name(argument):
-        return provider
-    raise ValueError("Use /model pick [INSTANCE].")
+    parts = argument.split(maxsplit=1)
+    if not parts:
+        return None, None
+    action, *rest = parts
+    if action.casefold() == "find":
+        return None, rest[0] if rest else ""
+    if action.casefold() == "pick":
+        if not rest:
+            return None, None
+        name, *query = rest[0].split(maxsplit=1)
+        if provider := provider_instance_name(name):
+            return provider, query[0] if query else None
+        raise ValueError("Use /model pick [INSTANCE [QUERY]].")
+    if not rest and action.endswith((":", "/")):
+        provider = provider_instance_name(action[:-1])
+        if provider is not None and provider in route_candidates(session):
+            return provider, None
+    return None
 
 
 def matching_model_ids(models, query: str) -> list[str]:
@@ -895,7 +908,7 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
                 raise ValueError("No earlier route selected in this conversation.")
             choice = await choose("Recent routes in this conversation", routes)
             return await apply_named_route(session, routes[choice]) if choice is not None else None
-        if model_query is not None or vision_required:
+        if (provider is None and model_query is not None) or vision_required:
             rows = await local_model_routes(session, card_only=vision_required)
             if vision_required:
                 rows = {key: row for key, row in rows.items() if "vision" in row.capabilities}
@@ -961,7 +974,7 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
                 notice += f"\n{format_catalog_status(status)}"
             model = await choose(
                 f"Choose a model on {provider}", choices, labels=labels, refresh=refresh,
-                preview=preview, notice=notice,
+                preview=preview, notice=notice, query=model_query or "",
                 match=lambda rows, query: matching_model_capabilities(rows, query, rows.__getitem__),
             )
         if model is None:

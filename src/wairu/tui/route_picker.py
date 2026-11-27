@@ -156,13 +156,13 @@ class RoutePicker:
             self.add_endpoint()
         elif route_group:
             self.saved_routes(recent=route_group == "recent")
-        elif vision_required or model_query is not None:
+        elif vision_required or (provider is None and model_query is not None):
             self.find_models(model_query or "")
         elif effort_model is not None:
             self.select_model(provider, effort_model)
         elif provider is not None:
             self._menu(f"Opening models on {provider}…", [], back=self.providers)
-            self.select_provider(provider)
+            self.select_provider(provider, query=model_query or "")
         else:
             self.providers()
 
@@ -441,18 +441,18 @@ class RoutePicker:
         finally:
             self.pending = None
 
-    def select_provider(self, provider):
+    def select_provider(self, provider, *, query=""):
         if self.provider_only:
             self.apply(provider, None, "default")
             return
         self.hint.set_text("Preparing provider…")
-        self.pending = asyncio.create_task(self._prepare_provider(provider))
+        self.pending = asyncio.create_task(self._prepare_provider(provider, query=query))
 
-    async def _prepare_provider(self, provider, model=None):
+    async def _prepare_provider(self, provider, model=None, *, query=""):
         try:
             self.draft_client = await prepare_provider_selection(self.session, provider, detached=self.assignment)
             if model is None:
-                self.models(provider)
+                self.models(provider, query)
             else:
                 self.select_model(provider, model, back=partial(self.find_models, self.route_search.value))
         except ValueError as exc:

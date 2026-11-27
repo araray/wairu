@@ -1067,7 +1067,8 @@ class REPLCommandHandler:
                  "recent", "reset-health", "save", "saved", "show", "use"),
         help=(
             "Choose a provider, model and reasoning effort\n"
-            "/model [pick [INSTANCE]]                     Open the picker\n"
+            "/model [pick [INSTANCE [QUERY]]]             Open the picker, optionally with a filter\n"
+            "/model INSTANCE:                            Browse that provider's models\n"
             "/model find [QUERY]                          Search local models across providers\n"
             "                                             Filters: has:tools, has:vision, has:schemas, has:reasoning\n"
             "/model recent                               Choose a previously selected route in this conversation\n"
@@ -1089,7 +1090,7 @@ class REPLCommandHandler:
             apply_route,
             choose_route,
             current_route,
-            model_picker_provider,
+            model_picker_request,
             parse_model_reference,
         )
 
@@ -1150,13 +1151,12 @@ class REPLCommandHandler:
                 route = await apply_named_route(self.session, routes[0])
                 console.print(f"Route selected · {route}", markup=False)
                 return True
-            if not args or words[0] in {"pick", "find", "recent"}:
-                argument = args.split(maxsplit=1)[1] if len(words) > 1 else ""
-                recent = words[:1] == ["recent"]
-                if recent and argument:
+            recent = words[:1] == ["recent"]
+            picker = model_picker_request(self.session, args)
+            if picker is not None or recent:
+                if recent and len(words) != 1:
                     raise ValueError("Use /model recent to choose a previously selected route.")
-                find = words[:1] == ["find"]
-                provider = None if find else model_picker_provider(argument)
+                provider, query = picker or (None, None)
                 prompt = getattr(self.session, "_prompt_session", None)
                 if getattr(self.session, "_ui", None) is not None or not prompt:
                     console.print(f"Current route · {current_route(self.session)}", markup=False)
@@ -1165,7 +1165,7 @@ class REPLCommandHandler:
                 from prompt_toolkit import PromptSession
 
                 route = await choose_route(
-                    self.session, PromptSession().prompt_async, provider=provider, model_query=argument if find else None,
+                    self.session, PromptSession().prompt_async, provider=provider, model_query=query,
                     recent=recent,
                 )
             else:

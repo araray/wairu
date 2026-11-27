@@ -498,6 +498,16 @@ class WairuAvui:
             self.error("Use /help auth for key setup. Only enter the key at the hidden prompt.")
             done(False, "Use the hidden key prompt")
             return
+        model_picker = None
+        if token in {"model", "models"}:
+            from wairu.repl.route_picker import model_picker_request
+
+            _, *args = command.split(maxsplit=1)
+            try:
+                model_picker = model_picker_request(self.session, args[0] if args else "")
+            except ValueError as exc:
+                done(False, str(exc))
+                return
         if token in {"quit", "exit", "q"}:
             args = command.split()[1:]
             if args not in ([], ["--after-turn"]):
@@ -976,21 +986,9 @@ class WairuAvui:
             self.turn = asyncio.create_task(self._open_picker(**picker_options))
         elif token in {"model", "models"} and command.casefold().split()[1:] in (["saved"], ["recent"]):
             asyncio.get_running_loop().call_soon(partial(self._open_route_picker, route_group=command.casefold().split()[1]))
-        elif token in {"model", "models"} and (
-            len(parts := command.split(maxsplit=2)) == 1 or parts[1].casefold() in {"pick", "find"}
-        ):
-            from wairu.repl.route_picker import model_picker_provider
-
-            argument = parts[2] if len(parts) == 3 else ""
-            if parts[1:2] and parts[1].casefold() == "find":
-                open_picker = partial(self._open_route_picker, model_query=argument)
-            else:
-                try:
-                    provider = model_picker_provider(argument)
-                except ValueError as exc:
-                    done(False, str(exc))
-                    return
-                open_picker = partial(self._open_route_picker, provider=provider)
+        elif model_picker is not None:
+            provider, query = model_picker
+            open_picker = partial(self._open_route_picker, provider=provider, model_query=query)
             asyncio.get_running_loop().call_soon(open_picker)
         elif token in {"provider", "providers"} and command.casefold().split()[1:] in ([], ["pick"]):
             asyncio.get_running_loop().call_soon(self._open_route_picker, True)
