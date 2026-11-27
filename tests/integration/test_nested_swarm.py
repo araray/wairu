@@ -1012,6 +1012,8 @@ main()
 def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, monkeypatch, compact):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
+    from tests.unit.test_avui_app import run_terminal_case
+
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
     from replacement_interactive import Peer
@@ -1161,6 +1163,35 @@ def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, mo
             rendered = format_swarm_timeline(timeline)
             assert f"Archived peer {worker} g1 receipt #{incoming['sequence']}" in rendered
             assert f"Recipient batch {recipient['batch_id']}" in rendered and PEER_NOTE not in rendered
+            batch = recipient["batch_id"]
+            viewer = tmp_path / "viewer"
+            viewer.mkdir()
+            with TemporaryDirectory(prefix="wairu-swarm-timeline-") as directory:
+                host_socket = Path(directory) / "host.sock"
+                with local_host(workspace, Path(env["HOME"]), host_socket, "--read-only", command=[*command, "host"]) as host:
+                    async def inspect_companion():
+                        async with ready_socket(host, host_socket, workspace) as client:
+                            report = await client.read_swarm_timeline(batch, member=1)
+                            assert PEER_NOTE not in json.dumps(report)
+                            [handoff] = [row for row in report["worker_events"] if "archived_inputs" in row]
+                            assert handoff == cut
+                            assert await client.read_swarm_archived_inbox(batch, handoff, archived) == PEER_NOTE
+                            with pytest.raises(HostError, match="could not be verified"):
+                                await client.read_swarm_archived_inbox(batch, handoff, {**archived, "member": 2})
+                            return len(report["batch_events"]) + report["worker_events"].index(handoff)
+
+                    row = asyncio.run(inspect_companion())
+                    remote = cli("swarm", "timeline", batch, "--member", "1", "--socket", str(host_socket))
+                    assert remote["worker_events"][row - len(remote["batch_events"])] == cut
+                    attach = [*command, "swarm", "attach", batch, "--socket", str(host_socket)]
+                    viewer_env = {**env, "HOME": str(viewer), "XDG_DATA_HOME": str(viewer)}
+                    run_terminal_case(attach, viewer_env, [
+                        (b"/timeline [MEMBER]", b"\t/timeline 1\r"),
+                        (b"Swarm timeline", b"\x1b[B" * row + b"\r"),
+                        (b"R Open inbox", b"r"),
+                        (PEER_NOTE.encode(), b"\x11"),
+                    ], cwd=workspace, dimensions=(30, 120), line_input=False)
+                    assert not (viewer / "wairu" / "journal").exists()
             with journal.transaction(write=True) as db:
                 db.execute("UPDATE swarm_cross_peer_messages SET sender_worker=? WHERE message=?",
                            (foreign, incoming["sequence"]))

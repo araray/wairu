@@ -658,6 +658,28 @@ class HostClient:
         """Read one immutable presentation across bounded frames on this pipe."""
         return await self._read_view("swarm.view", "swarm.view.page", batch_id=batch_id)
 
+    async def read_swarm_timeline(self, batch_id: str, *, member=None) -> dict[str, Any]:
+        batch = UUID(batch_id).hex
+        scope = {"member": member} if member is not None else {}
+        report = await self._read_view("swarm.timeline", "swarm.timeline.page", batch_id=batch, **scope)
+        if (report.get("schema") != "wairu.swarm.timeline.v1" or report.get("batch_id") != batch
+                or report.get("member") != member or report.get("captures") != []
+                or any(not isinstance(report.get(key), list) for key in ("batch_events", "worker_events"))):
+            raise HostConnectionError("The host returned a different swarm timeline")
+        return report
+
+    async def read_swarm_archived_inbox(self, batch_id, event, receipt):
+        from wairu.sessions.journal import contract_digest
+
+        reply = await self.call(
+            "swarm.timeline.inbox", batch_id=batch_id, member=event["member"], turn_id=event["turn_id"],
+            at=event["sequence"], handoff=event["archived_inputs"]["handoff_sequence"],
+            receipt=receipt["sequence"], expected=contract_digest(receipt),
+        )
+        if reply.get("receipt") != receipt or not isinstance(reply.get("text"), str):
+            raise HostConnectionError("The host returned a different archived inbox receipt")
+        return reply["text"]
+
     async def read_swarm_diff(self, batch_id, member, generation, receipt, *, operation=None, page=1):
         from wairu.sessions.swarm_diff import SWARM_DIFF_PAGE, SWARM_DIFF_READ, decode_swarm_diff
         from wairu.sessions.swarm_view import WorkerResultRef

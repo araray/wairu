@@ -2305,6 +2305,13 @@ outgoing receipts. A send receipt means the journal queued the observation.
 The recipient's `delivered` state records a model reply. To read the original
 text, use `wairu swarm message BATCH_ID MESSAGE_ID --parent SESSION_ID`.
 
+In a swarm inspector, press Tab and enter `/timeline [MEMBER]` to see the
+batch and worker receipts. This works over a read-only companion socket.
+Select a handoff receipt and press **R** to open its archived inbox. The host
+verifies the selected delivery before returning the original message text.
+Use `wairu swarm timeline BATCH_ID --member MEMBER --socket PATH` for the
+same timeline as JSON, or add `--tree` for a text report.
+
 To stop new peer sends, enter `/swarm revoke-peers 1` in the parent AVUI
 composer, or Tab and `/revoke-peers 1` in the attached graph. Substitute
 the generation shown in the roster. A second shell in the workspace can also run

@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 
-from wairu.sessions.journal import JournalWriter, SessionJournal, default_journal
+from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest, default_journal
 from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
 from wairu.sessions.swarm_continuations import continuation_records
 from wairu.sessions.swarm_history_inputs import inspect_handoff_inputs
@@ -246,19 +246,32 @@ def _handoff_evidence(db, worker, manifest, turn, kind, body):
 def read_archived_inbox_text(journal: SessionJournal, workspace: str, batch: str, event: dict,
                              archived_receipt: dict) -> str:
     """Resolve a displayed handoff receipt and its text in the same scoped snapshot."""
+    try:
+        return read_archived_inbox(
+            journal, workspace, batch, member=event["member"], turn_id=event["turn_id"], at=event["sequence"],
+            handoff=event["archived_inputs"]["handoff_sequence"], receipt=archived_receipt["sequence"],
+            expected=contract_digest(archived_receipt),
+        )["text"]
+    except (KeyError, TypeError) as exc:
+        raise ValueError("Archived inbox receipt could not be verified") from exc
+
+
+def read_archived_inbox(journal, workspace, batch, *, member, turn_id, at, handoff, receipt, expected):
+    """Reopen an exact handoff occurrence without trusting client-supplied attribution."""
     unavailable = "Archived inbox receipt could not be verified"
     try:
-        member, turn = event["member"], event["turn_id"]
         with journal.transaction() as db:
             db.execute("BEGIN")
             batch_scope = swarm_reader(journal, db, workspace, batch)
             _, manifest, _, starts = swarm_batch_events(db, batch_scope, member)
-            [turn_record] = swarm_worker_turns(journal, db, batch_scope, manifest, starts, member, {}, turn_id=turn)
+            [turn_record] = swarm_worker_turns(journal, db, batch_scope, manifest, starts, member, {}, turn_id=turn_id)
             _, _, _, _, _, worker = turn_record
-            row = db.execute("SELECT kind,body FROM events WHERE stream=? AND seq=?", (turn, event["sequence"])).fetchone()
-            evidence = row and _handoff_evidence(db, worker, manifest, turn, row["kind"], json.loads(row["body"]))
-            if (not evidence or evidence["handoff_sequence"] != event["archived_inputs"]["handoff_sequence"]
-                    or archived_receipt not in evidence["entries"]):
+            row = db.execute("SELECT kind,body FROM events WHERE stream=? AND seq=?", (turn_id, at)).fetchone()
+            evidence = row and _handoff_evidence(db, worker, manifest, turn_id, row["kind"], json.loads(row["body"]))
+            if not evidence or evidence["handoff_sequence"] != handoff:
+                raise ValueError(unavailable)
+            [archived_receipt] = [entry for entry in evidence["entries"] if entry["sequence"] == receipt]
+            if contract_digest(archived_receipt) != expected:
                 raise ValueError(unavailable)
             message = db.execute(
                 "SELECT text FROM swarm_messages WHERE batch=? AND member=? AND seq=?",
@@ -266,7 +279,7 @@ def read_archived_inbox_text(journal: SessionJournal, workspace: str, batch: str
             ).fetchone()
             if message is None:
                 raise ValueError(unavailable)
-            return message["text"]
+            return {"receipt": archived_receipt, "text": message["text"]}
     except (FileNotFoundError, KeyError, TypeError, ValueError, sqlite3.Error) as exc:
         raise ValueError(unavailable) from exc
 

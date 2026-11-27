@@ -38,6 +38,23 @@ def test_progress_keeps_settled_siblings_and_counts_only_current_worker_activity
     assert format_swarm_progress(roster) == "Swarm g2 · 1/4 completed · 1 running · 1 queued · 1 unconfirmed"
 
 
+async def test_roster_can_mount_the_command_composer_after_the_first_refresh(tmp_path):
+    from tests.unit.test_avui_app import wait_for
+
+    inspector = SwarmInspector(SessionJournal(tmp_path), "workspace", "batch", backend=HeadlessBackend())
+    run = asyncio.create_task(inspector.app.run_until_stopped())
+    try:
+        await wait_for(lambda: inspector.root.mounted)
+        assert inspector.composer is None
+        inspector.show({"description": "Review", "state": "open", "generation": 1, "through_seq": 1,
+                        "members": [{"id": "batch/1", "ordinal": 1, "item": "parser", "state": "queued"}]})
+        assert inspector.composer.mounted and inspector.composer_hint.mounted
+        assert "/timeline [MEMBER]" in inspector.composer_hint.text
+    finally:
+        inspector.app.stop(reason="test complete")
+        await run
+
+
 def test_batch_history_is_workspace_scoped_and_paginates_equal_timestamps(tmp_path):
     journal = SessionJournal(tmp_path)
     assert read_swarm_batch_page(journal, "workspace") == []

@@ -88,6 +88,8 @@ _PEER_CANDIDATES = "swarm.peer_authority.candidates"
 _WAKE_HISTORY = "swarm.wake.history"
 _WORKER_MESSAGES = ("swarm.address", "swarm.steer", "swarm.wake")
 _TREE = "swarm.tree"
+_TIMELINE = "swarm.timeline"
+_ARCHIVED_INBOX = "swarm.timeline.inbox"
 _USAGE = "swarm.usage"
 _USAGE_ROW_LIMIT = 512
 _READ_PAGE = "swarm.reads"
@@ -267,8 +269,13 @@ class SwarmInspector(AgentTaskActionService):
         self.composer = AgentComposer(WidgetConfig("steer", focusable=True, tab_index=2),
                                      AgentComposerConfig(persist_history=False))
         self.composer.set_submission_handler(self._submit_message)
-        self.root.add_child(self.composer_hint)
-        self.root.add_child(self.composer)
+        tree = self.root.tree
+        if tree is None:
+            self.root.add_child(self.composer_hint)
+            self.root.add_child(self.composer)
+        else:
+            tree.mount(self.root, self.composer_hint)
+            tree.mount(self.root, self.composer)
         self._layout_roster()
 
     def _composer_commands(self, view):
@@ -281,7 +288,8 @@ class SwarmInspector(AgentTaskActionService):
         commands.extend(
             command for method, command in (
                 ("swarm.retry", retry), ("swarm.stop.members", "/stop GEN MEMBER … or all"),
-                ("swarm.broadcast", "/broadcast GEN TEXT"), (_TREE, "/tree"), ("swarm.address", "/address WORKER"),
+                (_TIMELINE, "/timeline [MEMBER]"), ("swarm.broadcast", "/broadcast GEN TEXT"),
+                (_TREE, "/tree"), ("swarm.address", "/address WORKER"),
             ) if self._permits(method)
         )
         if self._permits("swarm.broadcast.status") and not self._permits("swarm.broadcast"):
@@ -304,11 +312,21 @@ class SwarmInspector(AgentTaskActionService):
         if parts and parts[0] in _PEER_COMMANDS:
             self._queue_peer_review(draft.split(), done)
             return
-        if parts == ["/tree"]:
-            if _TREE in self.pending or self.tree_view is not None:
-                self._reject(done, "A review tree is already open")
+        if parts == ["/tree"] or parts[:1] == ["/timeline"]:
+            method = _TREE if parts[0] == "/tree" else _TIMELINE
+            ordinal = parts[1] if len(parts) > 1 else None
+            if ordinal is not None and (
+                len(parts) != 2 or not ordinal.isascii() or not ordinal.isdecimal()
+                or len(ordinal) > 3 or not 1 <= int(ordinal) <= 128
+            ):
+                self._reject(done, "Enter /timeline [MEMBER]")
+            elif not self._permits(method):
+                self._reject(done, "This view is unavailable on the host")
+            elif self.tree_view is not None or _TREE in self.pending or _TIMELINE in self.pending:
+                self._reject(done, "Close the current swarm inspection first")
             else:
-                self.pending[_TREE] = asyncio.create_task(self._open_tree(done))
+                member = int(ordinal) if ordinal is not None else None
+                self.pending[method] = asyncio.create_task(self._open_inspection(method, done, member))
             return
         if parts[:1] == ["/usage"]:
             if not self._permits(_USAGE):
@@ -502,7 +520,7 @@ class SwarmInspector(AgentTaskActionService):
             self.read_error = True
             if field:
                 self._unconfirmed[key] = command_id
-            message = "Shared host disconnected" if method in (_TREE, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
+            message = "Shared host disconnected" if method in (_TREE, _TIMELINE, _ARCHIVED_INBOX, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
                                                                _READ_PAGE, _READ_EVIDENCE, SWARM_LIVE, SWARM_RESULT_READ, SWARM_DIFF_READ) else (
                 "Shared host disconnected · action outcome unconfirmed"
             )
@@ -518,11 +536,28 @@ class SwarmInspector(AgentTaskActionService):
             raise ValueError("The host returned a different review tree")
         return report
 
-    async def _open_tree(self, done):
+    async def _read_archived_inbox(self, batch, event, receipt):
+        if self.connection is not None:
+            return await self._action(_ARCHIVED_INBOX, {"batch_id": batch, "event": event, "receipt": receipt})
+        from wairu.sessions.swarm_timeline import read_archived_inbox_text
+
+        return await asyncio.to_thread(read_archived_inbox_text, self.journal, self.workspace, batch, event, receipt)
+
+    async def _open_inspection(self, method, done, member):
         try:
-            report = await self._read_tree(self.batch)
-            view = TraceTimelineView(report, self._close_tree,
-                                     return_label="Return to roster", tree_loader=self._read_tree)
+            if method == _TREE:
+                report = await self._read_tree(self.batch)
+            elif self.connection is not None:
+                report = await self._action(_TIMELINE, {"batch_id": self.batch, "member": member})
+            else:
+                from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+
+                report = await asyncio.to_thread(inspect_swarm_timeline, self.journal, self.workspace, self.batch, member)
+            view = TraceTimelineView(
+                report, self._close_tree, return_label="Return to roster",
+                tree_loader=self._read_tree if method == _TREE else None,
+                inbox_reader=self._read_archived_inbox if self._permits(_ARCHIVED_INBOX) else None,
+            )
             tree = self.surface.tree
             if tree is None:
                 return
@@ -536,9 +571,9 @@ class SwarmInspector(AgentTaskActionService):
             self._reject(done, str(exc))
         else:
             done(True, "")
-            tree.focus_manager.request_focus(view.selection, "swarm-review-tree")
+            tree.focus_manager.request_focus(view.selection, "swarm-inspection")
         finally:
-            self.pending.pop(_TREE, None)
+            self.pending.pop(method, None)
 
     def _close_tree(self):
         asyncio.get_running_loop().call_soon(self._restore_roster)
@@ -1318,7 +1353,7 @@ class SwarmInspector(AgentTaskActionService):
 
     def _show_view(self, view: dict) -> None:
         previous = self.last_roster
-        optional = {method for method in (_TREE, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, *_WORKER_MESSAGES, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE,
+        optional = {method for method in (_TREE, _TIMELINE, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, *_WORKER_MESSAGES, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE,
                                           _READ_EVIDENCE, SWARM_RESULT_READ, SWARM_DIFF_READ, SWARM_LIVE, "swarm.stop", "swarm.retry")
                     if self._permits(method)}
         commands = self._composer_commands(view)

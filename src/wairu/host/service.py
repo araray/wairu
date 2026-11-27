@@ -71,6 +71,7 @@ from wairu.sessions.swarm_peer_groups import revoke_peer_group
 from wairu.sessions.swarm_peer_wakes import revoke_peer_wake
 from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_retry import read_retry, request_retry
+from wairu.sessions.swarm_timeline import inspect_swarm_timeline, read_archived_inbox
 from wairu.sessions.swarm_tree import inspect_swarm_tree
 from wairu.sessions.swarm_usage import read_swarm_usage
 from wairu.sessions.swarm_view import (
@@ -102,7 +103,8 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "question.pending", "question.read",
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
-         "swarm.list", "swarm.tree", "swarm.read", SWARM_RESULT_READ, SWARM_DIFF_READ, SWARM_DIFF_PAGE,
+         "swarm.list", "swarm.tree", "swarm.timeline", "swarm.timeline.page", "swarm.timeline.inbox",
+         "swarm.read", SWARM_RESULT_READ, SWARM_DIFF_READ, SWARM_DIFF_PAGE,
          "swarm.retry.status", "swarm.usage", "swarm.usage.page",
          "swarm.address", "swarm.steer.status", WORKER_MESSAGE_HISTORY,
          "swarm.broadcast.status", "swarm.wake.status", "swarm.wake.history", "swarm.peer_authority.preview",
@@ -533,6 +535,30 @@ class HostService:
                 self._scope("swarm", batch)
                 before = _number(params["before"], "before", 1) if "before" in params else None
                 return inspect_swarm_tree(self.journal, self.workspace, batch, before=before)
+            case "swarm.timeline":
+                require_fields(params, ("batch_id",), ("member",))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                self._scope("swarm", batch)
+                member = _number(params["member"], "member", 1, 128) if "member" in params else None
+                return self._open_view("swarm timeline", inspect_swarm_timeline(self.journal, self.workspace, batch, member))
+            case "swarm.timeline.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                snapshot = _stream_id(params["snapshot_id"], "snapshot_id")
+                return self._view_page("swarm timeline", snapshot, _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
+            case "swarm.timeline.inbox":
+                require_fields(params, ("batch_id", "member", "turn_id", "at", "handoff", "receipt", "expected"))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                self._scope("swarm", batch)
+                address = dict(
+                    member=_number(params["member"], "member", 1, 128),
+                    turn_id=_stream_id(params["turn_id"], "turn_id"), at=_number(params["at"], "at", 1),
+                    handoff=_number(params["handoff"], "handoff", 1), receipt=_number(params["receipt"], "receipt", 1),
+                    expected=_digest(params["expected"], "expected"),
+                )
+                try:
+                    return read_archived_inbox(self.journal, self.workspace, batch, **address)
+                except ValueError as exc:
+                    raise HostError("conflict", "Archived inbox receipt could not be verified") from exc
             case "swarm.view":
                 require_fields(params, ("batch_id",))
                 batch = _stream_id(params["batch_id"], "batch_id")
