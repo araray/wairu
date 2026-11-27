@@ -128,6 +128,8 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
             assert len(model.requests) == 2
             peer.send(b"\x01/usage last\r")
             peer.terminal(b"Turn complete")
+            peer.terminal(b"Journal wall time")
+            peer.terminal(b"covered once")
             peer.terminal("Saved model steps · 2 records · 2 provider-reported".encode())
             peer.terminal("Recorded input / output · 40 / 10 tokens · 50 total".encode())
             peer.send(b"/quit\r")
@@ -171,6 +173,9 @@ def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatc
             peer.terminal(b"Provider Latency")
             peer.terminal(b"1/1 returned")
             peer.terminal(b"1/1 returns timed")
+            peer.send(b"/usage last\r")
+            peer.terminal("First streamed text · p50".encode())
+            peer.terminal(b"1/1 requests measured")
             peer.send(b"/usage last --attempts\r")
             peer.terminal(b"First streamed text")
             peer.terminal(b"from dispatch")

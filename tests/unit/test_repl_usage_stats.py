@@ -649,16 +649,44 @@ async def test_last_turn_counts_local_tools_and_measures_completed_receipt_inter
     assert rows["Request to receipt"] == "1/2 intervals measured · 1.00 s summed · 1.00 s longest"
     assert rows["Approval wait"] == "1/1 intervals measured · 2.00 s summed · 2.00 s longest"
     assert rows["Effect to result"] == "2/2 intervals measured · 3.00 s summed · 2.00 s longest"
+    assert rows["Journal wall time"] == "5.50 s covered once · 4.50 s outside measured windows"
+    assert rows["Wall time by category"] == "requests 1.00 s · approvals 2.00 s · tool effects 2.50 s"
+    assert rows["Wall timing gaps"] == "1 without an end receipt · 1 with unmeasurable bounds"
 
     rendered = await asyncio.to_thread(CliRunner().invoke, app, ["usage", turn.id, "--json"])
     assert rendered.exit_code == 0, rendered.output
     assert "fixture-argument" not in rendered.output and "fixture-source" not in rendered.output
     report = json.loads(rendered.output)
     assert report["journal_span_us"] == 10_000_000
+    assert report["wall_timing"] == {
+        "clock": "journal_utc", "covered_us": 5_500_000, "outside_measured_windows_us": 4_500_000,
+        "cross_category_overlap_us": 0,
+        "categories": {
+            "model_request": {"measured": 1, "unmeasured": 1, "open": 0, "wall_us": 1_000_000},
+            "approval_wait": {"measured": 1, "unmeasured": 0, "open": 0, "wall_us": 2_000_000},
+            "effect_to_result": {"measured": 2, "unmeasured": 0, "open": 1, "wall_us": 2_500_000},
+        },
+    }
     assert report["tool_activity"]["by_tool"]["patch_file"] == {"denied": 1}
     assert report["tool_activity"]["timings"]["effect_to_result_us"] == {
         "boundaries": 2, "measured": 2, "sum_us": 3_000_000, "longest_us": 2_000_000,
     }
+
+
+def test_wall_time_counts_shared_windows_once():
+    from wairu.sessions.turn_timing import covered_turn_timing
+
+    stamps = {seq: f"2026-11-26T12:00:{seq:02}+00:00" for seq in range(1, 12)}
+    timing = covered_turn_timing(stamps, 11, {
+        "model_request": [(2, 9)],
+        "approval_wait": [(3, 7), (5, 8)],
+        "effect_to_result": [(4, 6), (10, None)],
+    })
+    assert timing["covered_us"] == 7_000_000
+    assert timing["cross_category_overlap_us"] == 5_000_000
+    assert timing["outside_measured_windows_us"] == 3_000_000
+    assert timing["categories"]["approval_wait"]["wall_us"] == 5_000_000
+    assert timing["categories"]["effect_to_result"]["open"] == 1
 
 
 async def test_recorded_conversation_usage_survives_missing_store_and_route_switch(tmp_path, monkeypatch):
@@ -768,6 +796,13 @@ async def test_recorded_conversation_usage_survives_missing_store_and_route_swit
     assert newest["first_stream_text_ns"] == 600_000_000 and oldest["first_stream_text_ns"] is None
     assert oldest["usage"] is None
     assert "usage" not in latest
+    summary = await asyncio.to_thread(CliRunner().invoke, turn_app, ["usage", retried, "--json"])
+    assert summary.exit_code == 0, summary.output
+    assert json.loads(summary.stdout)["first_stream_text_timing"] == {
+        "requests": 2, "measured": 1, "p50_ns": 600_000_000, "p95_ns": 600_000_000,
+    }
+    rows = dict(await usage_rows(session(client=None), f"turn {retried}"))
+    assert rows["First streamed text"] == "p50 600.0 ms · p95 600.0 ms · 1/2 requests measured from dispatch"
     with pytest.raises(ValueError, match="Unknown recorded turn in this conversation"):
         await status_rows(session(client=None), f"attempts --turn {neighbor}")
     with pytest.raises(ValueError, match="Unknown recorded turn in this conversation"):

@@ -5210,9 +5210,14 @@ paging a completed turn while other turns are running.
 
 Recorded turn usage also counts local tool outcomes by tool name and shows
 the turn's journal span. Request, approval, and effect timings show coverage,
-summed durations, and the longest measured interval. Parallel intervals can
-overlap, and journal timings can span a restart. The shell JSON includes the
-same measurements in microseconds.
+summed durations, and the longest measured interval. The wall-time breakdown
+counts overlapping windows once, shows time shared by different categories,
+and identifies windows without an end receipt or usable pair. Time outside
+the measured windows includes unrecorded work and waits. Journal timings
+use the recorded UTC clock and may span a restart. When streaming samples
+exist, the report also shows p50 and p95 for first assistant text from
+dispatch, with the number of measured requests. JSON exposes the wall
+breakdown in microseconds and first-text percentiles in nanoseconds.
 If llmcore saved the exact reply before a restart, `/status` and `/recovery`
 show that it is available for `/resume-turn`. `/usage last` shows its token
 counts and any reported fee. For a guarded request, these views verify the

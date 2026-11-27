@@ -257,19 +257,16 @@ def _record_first_stream_text(journal, workspace, turn_id, sequence, elapsed, *,
         logger.debug("First streamed text timing unavailable (%s)", type(exc).__name__)
 
 
-def _add_first_text_timing(db, turn_id, page):
-    timings = {}
-    if page and db.execute(
+def read_first_stream_text_in(db, turn_id, sequences):
+    if not sequences or not db.execute(
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_first_stream_text'"
     ).fetchone():
-        sequences = [row["request_sequence"] for row in page]
-        placeholders = ",".join("?" for _ in sequences)
-        timings = dict(db.execute(f"""
-            SELECT attempt_seq, elapsed_ns FROM provider_first_stream_text
-            WHERE stream=? AND attempt_seq IN ({placeholders}) AND typeof(elapsed_ns)='integer' AND elapsed_ns>=0
-        """, (turn_id, *sequences)))
-    for request in page:
-        request["first_stream_text_ns"] = timings.get(request["request_sequence"])
+        return {}
+    return dict(db.execute("""
+        SELECT attempt_seq, elapsed_ns FROM provider_first_stream_text
+        WHERE stream=? AND attempt_seq IN (SELECT value FROM json_each(?))
+        AND typeof(elapsed_ns)='integer' AND elapsed_ns>=0
+    """, (turn_id, json.dumps(sequences))))
 
 
 def _record(journal, workspace, turn_id, sequence, result, *, category="coding", start_kind="attempt.started"):
@@ -446,7 +443,9 @@ def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, be
             page, more = page[:limit], len(page) > limit
             if include_usage:
                 add_request_usage(db, turn, page)
-                _add_first_text_timing(db, turn.id, page)
+                timings = read_first_stream_text_in(db, turn.id, [row["request_sequence"] for row in page])
+                for row in page:
+                    row["first_stream_text_ns"] = timings.get(row["request_sequence"])
             for row in page:
                 if outcome := provider_outcomes_in(db, turn.id, attempt_sequence=row["request_sequence"], step=row["step"]):
                     row["provider_outcome"] = outcome

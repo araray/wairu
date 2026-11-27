@@ -138,7 +138,7 @@ def turn_usage(
     if json_output:
         fields = (
             "turn_id", "through_seq", "phase", "recorded_route", "model_requests",
-            "journal_span_us", "model_request_timing", "tool_activity",
+            "journal_span_us", "model_request_timing", "wall_timing", "first_stream_text_timing", "tool_activity",
             "steps", "tools", "budget_id", "spending",
         )
         payload = {key: report[key] for key in fields}

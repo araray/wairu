@@ -230,27 +230,31 @@ def _timing_pairs(receipts):
             yield field, first, last
 
 
-def _add_tool_timings(db, turn_id, rows):
+def _add_tool_timings(db, turn_id, rows, *, stamps=None):
     pairs = [(row, field, first, last) for row in rows for field, first, last in _timing_pairs(row["receipts"])]
-    sequences = sorted({seq for _, _, first, last in pairs for seq in (first, last)})
-    if not sequences:
+    if not pairs:
         return
-    stamps = dict(db.execute("SELECT seq, at FROM events WHERE stream=? AND seq IN (SELECT value FROM json_each(?))",
-                             (turn_id, json.dumps(sequences))))
+    if stamps is None:
+        sequences = sorted({seq for _, _, first, last in pairs for seq in (first, last)})
+        stamps = dict(db.execute("SELECT seq, at FROM events WHERE stream=? AND seq IN (SELECT value FROM json_each(?))",
+                                 (turn_id, json.dumps(sequences))))
     for row, field, first, last in pairs:
         if (elapsed := journal_elapsed_us(stamps.get(first), stamps.get(last))) is not None:
             row[field] = elapsed
 
 
-def recorded_tool_activity_in(db, turn, *, live):
+def recorded_tool_activity_in(db, turn, *, live, stamps):
     """Project a loaded turn's native tool calls, without exposing arguments or result bodies."""
     ended = _ended(turn)
     rows = [_call_record(turn, step, call, live=live and not ended, ended=ended)
             for step, proposal in turn.steps.items() for call in proposal["calls"]]
-    _add_tool_timings(db, turn.id, rows)
+    _add_tool_timings(db, turn.id, rows, stamps=stamps)
     by_tool = {}
     for row in rows:
         by_tool.setdefault(row["tool"], Counter())[row["state"]] += 1
+    windows = {field: [(row["receipts"][first], row["receipts"].get(last))
+                       for row in rows if first in row["receipts"]]
+               for field, (first, last) in _TOOL_TIMINGS.items()}
     return {
         "outcomes": dict(Counter(row["state"] for row in rows)),
         "by_tool": {tool: dict(counts) for tool, counts in by_tool.items()},
@@ -258,7 +262,7 @@ def recorded_tool_activity_in(db, turn, *, live):
         "timings": {field: summarize_intervals(
             row.get(field) for row in rows for key, _, _ in _timing_pairs(row["receipts"]) if key == field
         ) for field in _TOOL_TIMINGS},
-    }
+    }, windows
 
 
 def tool_execution_lines(execution):

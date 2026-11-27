@@ -1086,6 +1086,29 @@ def _recorded_activity_rows(report) -> Rows:
                 total, longest = format_elapsed_us(timing["sum_us"]), format_elapsed_us(timing["longest_us"])
                 coverage += f" · {total} summed · {longest} longest"
             rows.append((label, coverage))
+    wall = report["wall_timing"]
+    categories = wall["categories"]
+    if (covered := wall["covered_us"]) is not None:
+        detail = (f"{format_elapsed_us(covered)} covered once · "
+                  f"{format_elapsed_us(wall['outside_measured_windows_us'])} outside measured windows")
+        if overlap := wall["cross_category_overlap_us"]:
+            detail += f" · {format_elapsed_us(overlap)} shared by categories"
+        rows.append(("Journal wall time", detail))
+        contributions = [
+            f"{label} {format_elapsed_us(value)}" for key, label in (
+                ("model_request", "requests"), ("approval_wait", "approvals"), ("effect_to_result", "tool effects"),
+            ) if (value := categories[key]["wall_us"]) is not None
+        ]
+        rows.append(("Wall time by category", " · ".join(contributions)))
+    unpaired = sum(category["open"] for category in categories.values())
+    unmeasured = sum(category["unmeasured"] for category in categories.values())
+    if unpaired or unmeasured:
+        rows.append(("Wall timing gaps", f"{unpaired:,} without an end receipt · {unmeasured:,} with unmeasurable bounds"))
+    first_text = report["first_stream_text_timing"]
+    if first_text["measured"]:
+        p50, p95 = (format_elapsed_us(first_text[key] // 1000) for key in ("p50_ns", "p95_ns"))
+        rows.append(("First streamed text", f"p50 {p50} · p95 {p95} · "
+                     f"{first_text['measured']:,}/{first_text['requests']:,} requests measured from dispatch"))
     return rows
 
 

@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 from collections import Counter
 from collections.abc import Mapping
+from math import ceil
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_turn
 from wairu.sessions.journal import UninitializedJournal, journal_elapsed_us, summarize_intervals
@@ -15,6 +16,7 @@ from wairu.sessions.provider_tool_usage import (
     saved_provider_usage,
     valid_recorded_usage_fields,
 )
+from wairu.sessions.turn_timing import covered_turn_timing
 
 _SOURCES = {"provider-reported", "locally estimated"}
 _REQUEST_BOUNDARIES = {
@@ -216,6 +218,18 @@ def read_recorded_conversation_usage(journal, workspace, parent):
     return {"turns": turns, "unavailable_turns": unavailable, "steps": steps, "model_requests": requests}
 
 
+def _first_text_stats(db, turn, requests):
+    from wairu.sessions.recorded_provider import read_first_stream_text_in
+
+    samples = sorted(read_first_stream_text_in(db, turn.id, [row["request_sequence"] for row in requests]).values())
+    count = len(samples)
+    return {
+        "requests": len(requests), "measured": count,
+        "p50_ns": samples[ceil(count * .50) - 1] if count else None,
+        "p95_ns": samples[ceil(count * .95) - 1] if count else None,
+    }
+
+
 def _read_turn_usage(journal, workspace, parent, turn_id):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.tool_inventory_receipts import recorded_tool_activity_in
@@ -241,9 +255,14 @@ def _read_turn_usage(journal, workspace, parent, turn_id):
             model_timing = summarize_intervals(
                 record.get("receipt_elapsed_us") for record in request_records if "boundary_sequence" in record
             )
-            tool_activity = recorded_tool_activity_in(db, turn, live=snapshot["coordinator_active"])
-            stamps = dict(db.execute("SELECT seq, at FROM events WHERE stream=? AND seq IN (1, ?)", (turn.id, turn.tail)))
+            stamps = dict(db.execute("SELECT seq, at FROM events WHERE stream=? AND seq<=?", (turn.id, turn.tail)))
             journal_span = journal_elapsed_us(stamps.get(1), stamps.get(turn.tail)) if turn.tail > 1 else None
+            tool_activity, tool_windows = recorded_tool_activity_in(db, turn, live=snapshot["coordinator_active"], stamps=stamps)
+            wall_timing = covered_turn_timing(stamps, turn.tail, {
+                "model_request": [(row["request_sequence"], row.get("boundary_sequence")) for row in request_records],
+                "approval_wait": tool_windows["approval_wait_us"],
+                "effect_to_result": tool_windows["effect_to_result_us"],
+            })
             tools = []
             for result in turn.results.values():
                 if "provider_tool_usage" in result:
@@ -256,6 +275,7 @@ def _read_turn_usage(journal, workspace, parent, turn_id):
                 "steps": list(_model_steps(db, turn)),
                 "model_requests": requests,
                 "model_request_timing": model_timing, "journal_span_us": journal_span,
+                "wall_timing": wall_timing, "first_stream_text_timing": _first_text_stats(db, turn, request_records),
                 "tool_activity": tool_activity,
                 **({"tool_round_limit_reached": limit} if (limit := turn.tool_round_limit_reached) is not None else {}),
                 "pending_reply": pending_saved_reply(turn, snapshot) if requests.get("unconfirmed") else None,
