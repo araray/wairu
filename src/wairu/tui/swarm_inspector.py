@@ -743,6 +743,8 @@ class SwarmInspector(AgentTaskActionService):
                 self.status.set_text("Background retry already queued for this batch")
             elif selected is not None and self.can_retry(selected, None):
                 self.retry(selected, None)
+            elif selected is not None and self._mixed_retry_selection(selected):
+                self.status.set_text("Select workers needing a fresh restart separately from workers that can retry")
             else:
                 self.status.set_text("Select or mark workers eligible for retry")
         elif (key == "P" and self.surface.tree.focused_widget in (self.graph, self.graph.tree_view, self.graph.detail_view)
@@ -1257,15 +1259,24 @@ class SwarmInspector(AgentTaskActionService):
 
     def _retry_selection(self, node):
         if self.graph.selected_node != node:
-            return []
+            return None
         marked = self.graph.selected_task_ids or (node.task_id,)
-        if any(key not in self.retryable for key in marked):
-            return []
-        targets = sorted(self.retryable[key] for key in marked)
+        restartable = (self.last_roster or {}).get("restartable", {}) if self.stage_retry is not None else {}
+        restart = all(key in restartable for key in marked)
+        available = restartable if restart else self.retryable
+        if any(key not in available for key in marked):
+            return None
+        targets = sorted(available[key] for key in marked)
         if (self.stage_retry is not None or self.background_tasks is not None
                 or (len(targets) == 1 and node.task_id in marked and not targets[0][1])):
-            return targets
-        return []
+            return targets, restart
+        return None
+
+    def _mixed_retry_selection(self, node):
+        marked = self.graph.selected_task_ids or (node.task_id,)
+        restartable = (self.last_roster or {}).get("restartable", {})
+        return (self.stage_retry is not None and any(key in restartable for key in marked)
+                and any(key in self.retryable for key in marked))
 
     def can_raise_approval(self, node, context):
         return False
@@ -1287,12 +1298,12 @@ class SwarmInspector(AgentTaskActionService):
     def retry(self, node, context):
         if not self.can_retry(node, context):
             return CommandResult.failed("Select workers eligible for retry")
-        targets = self._retry_selection(node)
+        targets, restart = self._retry_selection(node)
         generation, cursor = self.last_roster["generation"], self.last_roster["through_seq"]
         members = [ordinal for ordinal, _ in targets]
         unconfirmed = any(unknown for _, unknown in targets)
         if self.stage_retry is not None:
-            asyncio.get_running_loop().call_soon(self.stage_retry, self, generation, cursor, members, unconfirmed)
+            asyncio.get_running_loop().call_soon(self.stage_retry, self, generation, cursor, members, unconfirmed, restart)
         elif unconfirmed:
             numbers = " ".join(map(str, members))
             self._stage_worker_message(f"/retry {generation} {cursor} {numbers} --retry-unknown",
@@ -1477,7 +1488,8 @@ class SwarmInspector(AgentTaskActionService):
                 navigation.extend(("Space Mark", "c Stop selected members"))
             else:
                 navigation.append("wairu swarm stop")
-        elif (self.background_tasks is not None or self.stage_retry is not None) and view["retryable"]:
+        elif ((self.background_tasks is not None or self.stage_retry is not None) and view["retryable"]
+              or self.stage_retry is not None and view.get("restartable")):
             navigation.append("Space Mark")
         elif not (_DISPATCH in optional and view.get("dispatch_action")) and (
             self.connection is not None or self.embedded_close is not None
@@ -1510,6 +1522,8 @@ class SwarmInspector(AgentTaskActionService):
             "swarm.retry" in optional and (self.supports_actions or self.background_tasks is not None)
         )):
             shortcuts.insert(0, "r Retry workers")
+        elif self.stage_retry is not None and view.get("restartable"):
+            shortcuts.insert(0, "r Restart workers")
         self.graph_shortcuts.set_text(" · ".join(shortcuts))
         current = set()
         for item in view["nodes"]:

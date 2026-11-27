@@ -399,7 +399,13 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     assert refused["members"][2]["result"]["recovery_state"] == "worker_source_changed"
                     assert len(script.requests) == requests_at_death + 1
                     assert not cli("turn", "show", turn)["closed"]
-                    peer.send(f"/swarm recover {batch} --generation 2 --member 3 --restart --retry-unknown\r".encode())
+                    peer.send(f"/swarm watch {batch}\r".encode())
+                    peer.terminal(b"r Restart workers")
+                    peer.send(b"\x1b[B\x1b[B\x1b[B")
+                    peer.send(b"r")
+                    peer.terminal(b"Fresh worker restart staged")
+                    assert len(script.requests) == requests_at_death + 1
+                    peer.send(b"\r")
                 peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
                 peer.terminal(b"turn 1")
                 peer.send(b"/swarm status\r")

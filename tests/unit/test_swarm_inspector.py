@@ -283,6 +283,36 @@ async def test_background_roster_retries_only_marked_workers_at_the_displayed_cu
     assert not inspector.graph.selected_task_ids
 
 
+async def test_owner_roster_stages_only_fresh_restarts_for_stale_readers(tmp_path):
+    journal = SessionJournal(tmp_path)
+    restart = Mock()
+    inspector = SwarmInspector(journal, "workspace", "batch", close=lambda view: None, stage_retry=restart)
+    roster = {"description": "Review", "state": "open", "generation": 2, "through_seq": 9,
+              "retry_available": True, "worker_checkpoint": 1, "members": [
+        {"id": "batch/1", "ordinal": 1, "item": "stale source", "state": "failed",
+         "result": {"recovery_state": "worker_source_changed"}},
+        {"id": "batch/2", "ordinal": 2, "item": "retry", "state": "queued"},
+        {"id": "batch/3", "ordinal": 3, "item": "stale writable worker", "state": "failed",
+         "result": {"recovery_state": "worker_source_changed"},
+         "worktree": {"assignment": "writer", "path": "/checkout", "base": "base", "owned_paths": ["writer.txt"]}},
+    ]}
+    view = project_swarm_view("batch", roster)
+    assert view["restartable"] == {"batch/1": [1, False]}
+    assert view["retryable"] == {"batch/2": [2, False], "batch/3": [3, False]}
+
+    inspector.show(roster)
+    assert inspector.graph.tree_view.move_cursor(1)
+    node = inspector.graph.selected_node
+    inspector.graph.tree_view.replace_selection(("batch/1", "batch/2"))
+    assert not inspector.can_retry(node, None)
+    assert inspector._mixed_retry_selection(node)
+    inspector.graph.tree_view.clear_selection()
+    assert inspector.can_retry(node, None)
+    inspector.retry(node, None)
+    await asyncio.sleep(0)
+    restart.assert_called_once_with(inspector, 2, 9, [1], False, True)
+
+
 async def test_socket_draft_reuses_message_identity_after_lost_reply(tmp_path):
     journal = SessionJournal(tmp_path / "journal")
     workspace = str(tmp_path)

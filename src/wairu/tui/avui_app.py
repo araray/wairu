@@ -3428,7 +3428,7 @@ class WairuAvui:
         if self.swarm_history is not None:
             self._finish_swarm_history(self.swarm_history)
 
-    def _stage_owned_swarm_retry(self, operation, roster, generation, cursor, members, unconfirmed):
+    def _stage_owned_swarm_retry(self, operation, roster, generation, cursor, members, unconfirmed, restart):
         if self._closing or self.swarm_roster is not roster:
             return
         if self.turn is not None and not self.turn.done():
@@ -3439,12 +3439,21 @@ class WairuAvui:
             return
         selection = " ".join(f"--member {ordinal}" for ordinal in members)
         command = f"/swarm {operation} {roster.batch} --generation {generation} --at {cursor} {selection}"
+        if restart:
+            command += " --restart"
         if unconfirmed:
             command += " --retry-unknown"
         self._leave_roster_for_chat(roster)
         self.composer.set_text(command)
-        self.status.set_text("Worker outcome unconfirmed · Enter may incur another charge" if unconfirmed else
-                             "Worker retry staged · Enter authorizes retry")
+        if restart:
+            status = "Fresh worker restart staged · Enter starts a new child session"
+            if unconfirmed:
+                status += " and may incur another charge"
+        elif unconfirmed:
+            status = "Worker outcome unconfirmed · Enter may incur another charge"
+        else:
+            status = "Worker retry staged · Enter authorizes retry"
+        self.status.set_text(status)
 
     def _launch_from_tasks(self, browser):
         from wairu.repl.swarm_launch import OperatorSwarmLaunch

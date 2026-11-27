@@ -734,7 +734,7 @@ def project_swarm_view(batch, roster):
     title = f"Generation {generation}{pause} · {roster['description'][:140]}"
     nodes = [_node(batch, title, roster["state"], _batch_detail(batch, roster, requests))]
     activity = _provider_activity(roster, time.time())
-    eligible, retryable = {}, {}
+    eligible, retryable, restartable = {}, {}, {}
 
     for member in roster["members"]:
         ordinal, state, owner = member["ordinal"], member["state"], member["id"]
@@ -753,8 +753,14 @@ def project_swarm_view(batch, roster):
         retry_hint = ""
         if retry_available and retry_candidate(member):
             unknown = needs_replay_authority(member)
-            retryable[owner] = [ordinal, unknown]
-            retry_hint = f"/retry {generation} {roster['through_seq']} {ordinal}" + (" --retry-unknown" if unknown else "")
+            recovery_state = (member.get("result") or {}).get("recovery_state")
+            if (roster.get("worker_checkpoint") and not member.get("worktree")
+                    and recovery_state in {"worker_source_changed", "worker_read_unverifiable"}):
+                restartable[owner] = [ordinal, unknown]
+                retry_hint = "Saved reads need fresh evidence. Restart this worker from the owning conversation."
+            else:
+                retryable[owner] = [ordinal, unknown]
+                retry_hint = f"/retry {generation} {roster['through_seq']} {ordinal}" + (" --retry-unknown" if unknown else "")
             if state == "queued":
                 display = "queued for recovery"
         detail = (
@@ -788,6 +794,7 @@ def project_swarm_view(batch, roster):
     return {
         "schema": SWARM_VIEW, "batch_id": batch, "generation": generation, "through_seq": roster["through_seq"],
         "nodes": nodes, "eligible": eligible, "retryable": retryable,
+        **({"restartable": restartable} if restartable else {}),
         **({"dispatch_action": dispatch_action} if dispatch_action else {}),
         "steering": roster.get("steering"), "peer_messages": bool(roster.get("peer_messages")),
         "peer_group": roster.get("peer_group"),
