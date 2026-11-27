@@ -307,6 +307,10 @@ def main_callback(
     response_schema: Optional[Path] = typer.Option(
         None, "--response-schema", help="Validate a headless Lite answer against this local JSON Schema.",
     ),
+    require_check: str | None = typer.Option(
+        None, "--require-check", metavar="COMMAND",
+        help="Require a successful recorded local shell exit for this exact command. Enables Lite recording.",
+    ),
     allowed_tools: Optional[str] = typer.Option(
         None,
         "--allowed-tools",
@@ -390,6 +394,11 @@ def main_callback(
     if max_tool_rounds is not None and ctx.invoked_subcommand is not None:
         raise typer.BadParameter("Place --max-tool-rounds after the run subcommand, or use it with --print.")
 
+    if require_check is not None:
+        if print_prompt is None and resume_turn is None:
+            raise typer.BadParameter("--require-check requires --print or --resume-turn.")
+        record_turn |= print_prompt is not None
+
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if record_turn and print_prompt is None:
         raise typer.BadParameter("--record-turn requires --print.")
@@ -435,6 +444,7 @@ def main_callback(
                 **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
                 output_format=output_format,
                 **({"response_schema_path": response_schema} if response_schema is not None else {}),
+                **({"require_check": require_check} if require_check is not None else {}),
                 allowed_tools=allowed_tools,
                 permission_mode=permission_mode,
                 image=image,

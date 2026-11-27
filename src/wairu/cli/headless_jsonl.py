@@ -10,6 +10,7 @@ from contextlib import contextmanager, redirect_stdout, suppress
 
 from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
 from wairu.sessions.live_response import VisibleResponse
+from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE
 from wairu.sessions.tool_outcomes import (
     EXIT_OUTPUT_TRUNCATED,
@@ -85,6 +86,7 @@ class HeadlessJsonl:
             EXIT_TOOL_STALLED: "stalled",
             EXIT_TOOL_REJECTED: "invalid_tool_proposal",
             EXIT_OUTPUT_TRUNCATED: "incomplete",
+            EXIT_REQUIRED_CHECK_FAILED: "required_check_failed",
             EXIT_PROGRAM_APPROVAL_REQUIRED: "approval_required", 130: "interrupted",
         }
         fields = {"status": statuses.get(exit_code, "error"), "exit_code": exit_code}
@@ -92,6 +94,7 @@ class HeadlessJsonl:
             fields.update(status="unsettled", state=self.state)
         if self.payload is not None and exit_code in (
             0, 1, EXIT_INVALID_RESPONSE, EXIT_TOOL_STALLED, EXIT_TOOL_REJECTED, EXIT_OUTPUT_TRUNCATED,
+            EXIT_REQUIRED_CHECK_FAILED,
         ):
             fields.update(result=self.payload, replayed=self.replayed)
         if exit_code == EXIT_PROGRAM_APPROVAL_REQUIRED:

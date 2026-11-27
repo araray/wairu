@@ -1538,6 +1538,38 @@ def test_pending_shell_call_from_an_older_recording_keeps_its_inline_prefix(work
     assert (workspace / "checks").read_text() == "file checked\n"
 
 
+@pytest.mark.parametrize("case", ["passed", "failed", "missing"])
+def test_required_shell_check_controls_the_headless_exit(workspace, case):
+    from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
+
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    if case == "failed":
+        (workspace / "shell-nonzero").touch()
+        script = workspace / "verify.py"
+        script.write_text(script.read_text() + "\nraise SystemExit(7)\n")
+    if case == "missing":
+        command += " --exact"
+    flags = ["--require-check", command]
+    if case == "passed":
+        turn = interrupted(workspace, "run_command", launch_options=flags)
+        assert turn.status()["required_check"]["status"] == "pending"
+        resume = ["--resume-turn", turn.id]
+        wrong_code, wrong, _ = run_host(workspace, [*resume, "--require-check", "different"])
+        assert wrong_code == 1 and wrong["state"] == "contract_changed"
+        code, result, stderr = run_host(workspace, resume)
+    else:
+        code, result, stderr = run_host(workspace, [*flags, "-p", PROMPT])
+        resume = ["--resume-turn", result["turn_id"]]
+    assert code == (0 if case == "passed" else EXIT_REQUIRED_CHECK_FAILED), (result, stderr)
+    assert result["required_check"]["status"] == case
+    assert result["required_check"].get("exit_code") == {"passed": 0, "failed": 7}.get(case)
+    assert "verify.py" not in json.dumps(result["required_check"])
+    assert (workspace / "checks").read_text() == "file checked\n"
+    replay_code, replay, _ = run_host(workspace, resume)
+    assert (replay_code, replay) == (code, result)
+    assert (workspace / "checks").read_text() == "file checked\n"
+
+
 @pytest.mark.parametrize(
     ("mode", "returncode", "response"),
     [("success", 0, "Verified the edit."), ("nonzero", 7, "Verifier exited with code 7."),

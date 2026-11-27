@@ -29,7 +29,8 @@ Exit codes:
     3  provider / llmcore unavailable
     4  response schema validation failed
     5  a recorded program needs approval
-    8  the saved response is incomplete after reaching the model output limit
+    8  the saved response is incomplete
+    9  the required shell check lacks a qualifying successful exit
 """
 
 from __future__ import annotations
@@ -79,6 +80,12 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.deferred_tools import tool_schema_budget_from_config
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
+from wairu.sessions.required_check import (
+    EXIT_REQUIRED_CHECK_FAILED,
+    REQUIRED_CHECK_TURN_VERSION,
+    required_check_report,
+    valid_check_command,
+)
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema
 from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule
 from wairu.sessions.swarm_scheduling import recorded_capacity_schedule
@@ -150,6 +157,7 @@ def print_command(
     effort: str | None = None,
     route: str | None = None,
     tool_round_limit: int | None = None,
+    require_check: str | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -186,6 +194,11 @@ def print_command(
     if output_format == "jsonl" and stream is None:
         print("Error: JSONL requires a headless stream writer", file=sys.stderr)
         return EXIT_FATAL
+    if require_check is not None:
+        if not valid_check_command(require_check):
+            print("Error: --require-check requires a nonempty command of at most 8192 characters.", file=sys.stderr)
+            return EXIT_FATAL
+        record_turn |= resume_turn is None
 
     if engine is not None and engine not in ENGINES:
         print(
@@ -416,6 +429,9 @@ def print_command(
                 receipts.load()
                 if receipts.interactive:
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
+                if require_check is not None and require_check != receipts.opened.get("required_check"):
+                    raise UnsettledTurn("contract_changed", "Resume with the originally recorded required check")
+                require_check = receipts.opened.get("required_check")
                 if tool_round_limit is not None and tool_round_limit != receipts.opened.get(
                     "max_tool_rounds", DEFAULT_TOOL_ROUNDS,
                 ):
@@ -467,6 +483,7 @@ def print_command(
                     "allowed_tools": sorted(parse_allowed_tools(allowed_tools)),
                     "permission_mode": permission_mode,
                     "persona_allow": persona_tool_allow,
+                    **({"required_check": require_check} if require_check is not None else {}),
                     **tool_limits,
                     **({"mcp_sources": [source.server.binding_record() for source in mcp_sources]} if mcp_sources else {}),
                     **({"headless_route": asdict(saved_route)} if saved_route else {}),
@@ -519,6 +536,7 @@ def print_command(
                         **({"budget_id": budget} if budget is not None else {}),
                         **({"pool_name": pool} if pool is not None else {}),
                         **({"response_schema": response_schema.record} if response_schema else {}),
+                        **({"required_check": require_check} if require_check is not None else {}),
                         **({"output_reader": OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
                             "mcp_output": MCP_OUTPUT_VERSION}
@@ -608,6 +626,8 @@ def print_command(
 
 
 async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any]) -> None:
+    if "required_check" in opening:
+        opening = {**opening, "required_check_profile_version": opening["version"], "version": REQUIRED_CHECK_TURN_VERSION}
     await receipts.add("turn.opened", "", **opening)
     print(f"Recorded coding turn {receipts.id}", file=sys.stderr, flush=True)
 
@@ -809,6 +829,8 @@ async def _run_headless(
                     profile = await dispatcher.program_admission(receipts.workspace)
                     await receipts.add("program.admitted", "", profile=profile)
             system_prompt = _build_system_prompt(runtime, tools)
+            if receipts and (command := receipts.opened.get("required_check")) is not None:
+                system_prompt += "\n\n" + runtime.render("wairu/headless/required_check", command=json.dumps(command))
             response_options = {}
             if response_schema:
                 system_prompt += "\n\n" + runtime.render("wairu/headless/response_schema", schema=response_schema.text)
@@ -857,6 +879,8 @@ async def _run_headless(
                     payload["budget_id"] = receipts.budget_id
                 if receipts.pool_name:
                     payload["pool"] = receipts.pool_name
+                if check := required_check_report(receipts):
+                    payload["required_check"] = check
                 await receipts.add("turn.closed", "", **payload)
             return _emit_headless(payload, output_format, stream)
         print(answer["response"])
@@ -883,6 +907,9 @@ def _emit_headless(payload: dict[str, Any], output_format: str, stream: Headless
     invalid = validation.get("status") == "invalid_response"
     if invalid:
         print(f"Response validation failed ({validation['reason']})", file=sys.stderr)
+    check = payload.get("required_check")
+    if check and check["status"] != "passed":
+        print(f"Required shell check {check['status'].replace('_', ' ')}.", file=sys.stderr)
     if stream:
         stream.payload = payload
     elif output_format == "json":
@@ -896,7 +923,10 @@ def _emit_headless(payload: dict[str, Any], output_format: str, stream: Headless
     if payload.get("output_truncated"):
         print(OUTPUT_LIMIT_NOTICE, file=sys.stderr)
         return EXIT_OUTPUT_TRUNCATED
-    return _tool_stop_code(payload.get("tool_stop"))
+    stop_code = _tool_stop_code(payload.get("tool_stop"))
+    if stop_code == EXIT_OK and check and check["status"] != "passed":
+        return EXIT_REQUIRED_CHECK_FAILED
+    return stop_code
 
 
 def _tool_stop_code(stop: str | None) -> int:

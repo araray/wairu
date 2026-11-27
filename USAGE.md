@@ -7602,6 +7602,27 @@ sentinel. For a recorded Lite turn, use `wairu turn show TURN_ID` to inspect
 the saved outcome offline and `wairu turn output TURN_ID ARTIFACT_ID` to read
 an artifact's retained bytes in pages.
 
+### Require a recorded shell check
+
+Use `--require-check COMMAND` when a script needs evidence that its verifier
+passed. Wairu enables Lite recording and asks the model to run that exact
+command after its other tool work. The command goes to the model and into
+the private turn journal. Normal tool approval rules still apply.
+
+```sh
+wairu -p "Fix the failing tests" --allowed-tools run_command \
+  --require-check "python -m pytest -q" --output-format json
+```
+
+The check passes when the latest exact invocation has a recorded local shell
+exit of zero and no later tool effect started. Run the verifier again after
+further edits. Missing, denied, timed-out, unconfirmed, failed, or superseded
+checks yield exit code 9 when the turn otherwise succeeds. JSON and JSONL
+include a `required_check` result with its status, command digest, and the
+shell receipt sequence and exit code when available. `wairu turn show ID`
+reports the same state. `wairu --resume-turn ID` keeps the original requirement
+and reuses a saved result.
+
 ### Require a JSON Schema for the answer
 
 ```sh
@@ -8277,7 +8298,8 @@ approved" tool result and still produces a final answer.
 | 3 | Provider / llmcore unavailable |
 | 6 | Coding loop stopped after two identical failed tool rounds |
 | 7 | Coding loop stopped on an invalid native tool proposal |
-| 8 | The saved response is incomplete after reaching the model output limit |
+| 8 | The saved response is incomplete after reaching an output limit or returning blank at the tool round limit |
+| 9 | A required local shell check lacks a qualifying successful exit |
 | 130 | Interrupted (Ctrl-C) |
 
 ```bash

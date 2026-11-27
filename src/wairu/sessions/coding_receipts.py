@@ -36,6 +36,7 @@ from wairu.sessions.journal import (
 )
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION, compact_mcp_feedback, valid_mcp_inline_output, valid_mcp_output
 from wairu.sessions.mcp_recovery import MCP_OWNER_RESULT, validate_mcp_owner_result
+from wairu.sessions.required_check import REQUIRED_CHECK_TURN_VERSION, required_check_report, valid_check_command
 from wairu.sessions.shell_recovery import SHELL_OWNER_RESULT, matches_local_shell, validate_shell_owner_result
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
 from wairu.sessions.patch_undo import single_edit_undo_token
@@ -500,6 +501,17 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = body.get("version")
+            if version == REQUIRED_CHECK_TURN_VERSION:
+                version = body.get("required_check_profile_version")
+                if (
+                    self.stream_category != "coding" or self.parent or body.get("parent_session")
+                    or version not in (*_HEADLESS_CODING_VERSIONS, HEADLESS_ROUTE_TURN_VERSION,
+                                       HEADLESS_CONTEXT_TURN_VERSION, HEADLESS_PROGRAM_TURN_VERSION)
+                    or not valid_check_command(body.get("required_check"))
+                ):
+                    raise ValueError("Invalid recorded headless check")
+            elif {"required_check", "required_check_profile_version"} & body.keys():
+                raise ValueError("Unsupported recorded headless check")
             structured_interactive = version == STRUCTURED_INTERACTIVE_TURN_VERSION
             if structured_interactive:
                 version = body.get("response_schema_profile_version")
@@ -1693,6 +1705,8 @@ class CodingReceipts(JournalWriter):
             self._check_question_boundary(body)
             if self.response_schema:
                 self._check_structured_result(body)
+            if body.get("required_check") != required_check_report(self):
+                raise ValueError("The required check outcome differs from its shell receipt")
             final_step = self.steps.get(max(self.steps, default=-1), {})
             last = final_step.get("tool_rejection")
             expected_stop = TOOL_STALLED if self.tool_stall else TOOL_REJECTED if last else None
@@ -2080,7 +2094,8 @@ class CodingReceipts(JournalWriter):
     @property
     def version(self) -> int | None:
         for key in ("swarm_profile", "program_profile_version", "plan_profile_version", "task_profile_version",
-                    "headless_context_profile_version", "headless_route_profile_version", "response_schema_profile_version", "version"):
+                    "headless_context_profile_version", "headless_route_profile_version", "response_schema_profile_version",
+                    "required_check_profile_version", "version"):
             if key in self.opened:
                 return self.opened[key]
         return None
@@ -2108,7 +2123,8 @@ class CodingReceipts(JournalWriter):
 
     @property
     def _headless_profile(self) -> int | None:
-        return self.opened.get("headless_route_profile_version", self.opened.get("version"))
+        return self.opened.get("headless_route_profile_version",
+                               self.opened.get("required_check_profile_version", self.opened.get("version")))
 
     @property
     def program_profile(self) -> dict | None:
@@ -2649,6 +2665,7 @@ class CodingReceipts(JournalWriter):
             "turn_id": self.id,
             "through_seq": self.tail,
             "closed": self.closed is not None,
+            **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),
             **({"output_truncated": True} if self.closed and self.closed.get("output_truncated") else {}),
             **({"headless_route": self.opened["headless_route"]["choice"]} if "headless_route" in self.opened else {}),
             **({"max_tool_rounds": self.opened["max_tool_rounds"]} if "max_tool_rounds" in self.opened else {}),
