@@ -15,6 +15,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import ExitStack, asynccontextmanager
 from dataclasses import asdict, dataclass
 from functools import partial
+from itertools import chain, zip_longest
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -48,6 +49,8 @@ _CATEGORY = "workspace-code-index"
 _MAX_FILE_BYTES = 4 * 1024 * 1024
 _MAX_EXCERPT_BYTES = 48 * 1024
 _MAX_HITS = 50
+_MAX_STALE_PATHS = 32
+LOCAL_STALE_OVERLAY = "sparse+live-keyword"
 _CANDIDATES_PER_HIT = 3
 _GENERATION = re.compile(r"[a-f0-9]{32}")
 _REVISION = re.compile(r"sha256:[0-9a-f]{64}")
@@ -781,15 +784,18 @@ class WorkspaceCodeIndex:
             raise ValueError("Choose a current directory inside this checkout")
         return source
 
-    async def _live_scope(self, collection: str, target_path: str) -> tuple[Path, list[Path], list[Path]]:
-        source = await asyncio.to_thread(self._live_source_root, collection, target_path)
+    def _live_file_grants(self) -> list[Path]:
         grants: list[Path] = []
         for root in sorted(self.allowed_dirs or (self.root,)):
             if self.root.is_relative_to(root):
-                grants = [self.root]
-                break
+                return [self.root]
             if root.is_relative_to(self.root) and not any(root.is_relative_to(parent) for parent in grants):
                 grants.append(root)
+        return grants
+
+    async def _live_scope(self, collection: str, target_path: str) -> tuple[Path, list[Path], list[Path]]:
+        source = await asyncio.to_thread(self._live_source_root, collection, target_path)
+        grants = self._live_file_grants()
         if any(source.is_relative_to(root) for root in grants):
             roots = [source]
         else:
@@ -844,6 +850,68 @@ class WorkspaceCodeIndex:
         report["strategies_observed"] = ["dependency"] if count else []
         report["degradation"] = list(dict.fromkeys(report["degradation"]))
         return report
+
+    async def refresh_stale_keywords(self, report: dict, *, top_k: int, files_config: dict) -> None:
+        """Augment current index hits with newly observed keyword matches from stale candidate files."""
+        from wairu.plugins.builtin.files import FilesPlugin
+        from wairu.plugins.code_keywords import find_keywords, keyword_terms
+
+        indexed = report["results"]
+        source = self.root / report["source_root"]
+        limit = max(1, min(top_k, _MAX_HITS))
+        covered = {row["file_path"] for row in indexed}
+        stale = {
+            row["file_path"]: self.root / row["file_path"] for row in report["withheld"]
+            if row["status"] == "stale" and row["file_path"] not in covered
+            and (self.root / row["file_path"]).is_relative_to(source)
+        }
+        if limit < 2 or not stale or not (terms := keyword_terms(report["query"])):
+            return
+        notes = report["degradation"]
+        if len(stale) > _MAX_STALE_PATHS:
+            notes.append("stale_refresh_path_limit")
+        files = FilesPlugin(files_config)
+        await files.initialize()
+        budget = SearchBudget(files.search_timeout)
+        try:
+            async with asyncio.timeout(files.search_timeout):
+                ranked = await asyncio.to_thread(
+                    find_keywords, (), self._live_file_grants(), terms, limit, budget,
+                    selected=tuple(stale.values())[:_MAX_STALE_PATHS],
+                )
+        except TimeoutError:
+            notes.append("stale_refresh_timeout")
+            return
+        except SearchPageError as exc:
+            notes.append(exc.code)
+            return
+        finally:
+            budget.stop.set()
+
+        report["retrieval_components"].append("stale_keyword_scan")
+        notes.extend(ranked["degradation"])
+        if ranked["skipped"]:
+            report["skipped"] = dict(Counter(report.get("skipped", {})) + Counter(ranked["skipped"]))
+        if not ranked["matches"]:
+            return
+        live = [{**_live_evidence(self.root, match), "strategy": "live-keyword", "score": score}
+                for match, score in ranked["matches"]]
+        remaining, merged = _MAX_EXCERPT_BYTES, []
+        for hit in chain.from_iterable(zip_longest(indexed, live)):
+            if len(merged) == limit:
+                break
+            if hit is None:
+                continue
+            size = len(json.dumps(hit, ensure_ascii=False).encode("utf-8"))
+            if size > remaining:
+                if "output_budget" not in notes:
+                    notes.append("output_budget")
+                continue
+            remaining -= size
+            merged.append(hit)
+        if any(row["strategy"] == "live-keyword" for row in merged):
+            report.update(results=merged, count=len(merged), strategy_selected=LOCAL_STALE_OVERLAY)
+            report["strategies_observed"].append("live-keyword")
 
     async def search_live(
         self, query: str, collection: str, *, top_k: int, target_path: str, files_config: dict,

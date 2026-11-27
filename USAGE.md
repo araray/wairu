@@ -7585,10 +7585,13 @@ in current files, including unindexed edits. Quote phrases to preserve spacing
 and punctuation.
 Configured language servers can contribute exact declarations. Questions such as
 `/search what imports acme.store?` use the live dependency graph. Other phrases
-use the published keyword index when it has verified matches. In a fresh
-checkout, or when the index supplies no verified hits, Wairu ranks matching
-lines in current files. It splits snake_case and camelCase identifiers into
-words and ranks lines matching more query terms first. These defaults work
+use the published keyword index when it has verified matches. If some indexed
+candidates point to changed files, Wairu scans up to 32 of those files and
+interleaves current matches with the verified indexed results. It shows which
+hits came from live search and keeps the original stale candidates in the
+withheld count. In a fresh checkout, or when the index supplies no verified
+hits, Wairu ranks matching lines in current files. It splits snake_case and
+camelCase identifiers into words and ranks lines matching more query terms first. These defaults work
 without a provider request. Use `--strategy live-keyword` to search current
 files directly, even when a published index exists.
 Select `dense`, `hybrid`, or `auto` when you want to use configured retrieval.

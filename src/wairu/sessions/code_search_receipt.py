@@ -11,12 +11,14 @@ from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from threading import Event
 
+from wairu.plugins.code_index import LOCAL_STALE_OVERLAY
 from wairu.plugins.lexical_search import SearchSkip, display_lines, indexed_lines, snapshot_text
 from wairu.plugins.text_edits import byte_revision
 from wairu.plugins.workspace import write_new_private_file
 from wairu.sessions.journal import contract_bytes
 
 SCHEMA = "wairu.code-search-receipt.v1"
+MIXED_SCHEMA = "wairu.code-search-receipt.v2"
 _MAX_BYTES = 128 * 1024
 MAX_SEARCH_SOURCE_BYTES = 5_000_000
 _MAX_HITS = 50
@@ -122,7 +124,7 @@ def _hit(row: dict, rank: int, *, indexed: bool, source: str) -> dict:
     return result
 
 
-def _validate_hit(hit, rank: int, source: PurePosixPath, *, indexed: bool) -> None:
+def _validate_hit(hit, rank: int, source: PurePosixPath, *, indexed: bool, mixed: bool = False) -> None:
     _check(_fields(
         hit, {"rank", "path", "file_revision", "excerpt_revision", "locator", "excerpt", "score", "strategy"},
         frozenset({"chunk_id", "chunk_id_sha256", "candidate_rank", "excerpt_truncated", "match_columns", "symbol", "relationships"}),
@@ -151,7 +153,9 @@ def _validate_hit(hit, rank: int, source: PurePosixPath, *, indexed: bool) -> No
     if "chunk_id_sha256" in hit:
         _check(indexed and _matches(hit["chunk_id_sha256"], _REVISION), "Invalid receipt chunk digest")
     if "candidate_rank" in hit:
-        _check(indexed and _integer(hit["candidate_rank"], rank), "Invalid receipt candidate rank")
+        _check(indexed and _integer(hit["candidate_rank"], 1 if mixed else rank), "Invalid receipt candidate rank")
+    if mixed and not indexed:
+        _check(hit["strategy"] == "live-keyword", "Invalid live strategy in a mixed receipt")
     if "excerpt_truncated" in hit:
         _check(hit["excerpt_truncated"] is True, "Invalid receipt truncation marker")
     if "match_columns" in hit:
@@ -179,8 +183,10 @@ def _validate_hit(hit, rank: int, source: PurePosixPath, *, indexed: bool) -> No
 
 
 def _validate(payload: dict) -> None:
-    _check(_fields(payload, {"schema", "scope", "search", "hits", "sha256"}) and payload["schema"] == SCHEMA,
+    _check(_fields(payload, {"schema", "scope", "search", "hits", "sha256"})
+           and payload["schema"] in (SCHEMA, MIXED_SCHEMA),
            "Unsupported code search receipt")
+    mixed = payload["schema"] == MIXED_SCHEMA
     scope, search, hits = payload["scope"], payload["search"], payload["hits"]
     _check(_fields(scope, {"workspace_sha256", "source_root", "collection", "generation"})
            and _matches(scope["workspace_sha256"], _REVISION) and _matches(scope["collection"], _COLLECTION)
@@ -204,8 +210,14 @@ def _validate(payload: dict) -> None:
         _check(isinstance(values, list) and len(values) <= 64 and all(_matches(value, _LABEL) for value in values),
                "Invalid receipt retrieval components")
     _check(isinstance(hits, list) and len(hits) <= _MAX_HITS, "Invalid receipt result count")
+    normalizations = set()
     for rank, hit in enumerate(hits, 1):
-        _validate_hit(hit, rank, source, indexed=scope["generation"] is not None)
+        from_index = ("chunk_id_sha256" in hit if isinstance(hit, dict) else False) if mixed else scope["generation"] is not None
+        _validate_hit(hit, rank, source, indexed=from_index, mixed=mixed)
+        normalizations.add(from_index)
+    if mixed:
+        _check(scope["generation"] is not None and normalizations == {True, False}
+               and search["strategy_selected"] == LOCAL_STALE_OVERLAY, "Invalid mixed search provenance")
     checksum = byte_revision(contract_bytes({key: value for key, value in payload.items() if key != "sha256"}))
     _check(payload["sha256"] == checksum, "Code search receipt checksum mismatch")
 
@@ -225,9 +237,11 @@ def save_code_search_receipt(path: Path, workspace: Path, report: dict, *, elaps
         "observed_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
         "elapsed_ms": elapsed_ms,
     }
+    schema = MIXED_SCHEMA if search["strategy_selected"] == LOCAL_STALE_OVERLAY else SCHEMA
     payload = {
-        "schema": SCHEMA, "scope": scope, "search": search,
-        "hits": [_hit(row, rank, indexed=scope["generation"] is not None, source=scope["source_root"])
+        "schema": schema, "scope": scope, "search": search,
+        "hits": [_hit(row, rank, indexed=("chunk_id" in row if schema == MIXED_SCHEMA else scope["generation"] is not None),
+                      source=scope["source_root"])
                  for rank, row in enumerate(report["results"], 1)],
     }
     payload["sha256"] = byte_revision(contract_bytes(payload))
@@ -235,7 +249,7 @@ def save_code_search_receipt(path: Path, workspace: Path, report: dict, *, elaps
     data = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False).encode() + b"\n"
     _check(len(data) <= _MAX_BYTES, "Code search receipt exceeds 128 KiB")
     write_new_private_file(path, data)
-    return {"schema": SCHEMA, "sha256": payload["sha256"], "count": len(payload["hits"])}
+    return {"schema": schema, "sha256": payload["sha256"], "count": len(payload["hits"])}
 
 
 def _unique_fields(pairs) -> dict:

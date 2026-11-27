@@ -496,6 +496,11 @@ class SemantiscanPlugin(WairuPlugin):
                         api_factory=self._get_search_api,
                         generation=generation,
                     )
+                    if (
+                        requested == "local" and generation is None and strategy == "sparse"
+                        and report["status"] == "success" and report["results"]
+                    ):
+                        await self._workspace_index.refresh_stale_keywords(report, top_k=limit, files_config=files)
                     if (generation is None and (automatic or use_keyword_index) and not report["results"]
                             and (report["status"] in {"not_indexed", "success"} or any(
                                 reason in report["degradation"] for reason in ("sparse_unavailable", "vector_unavailable")
@@ -521,7 +526,8 @@ class SemantiscanPlugin(WairuPlugin):
                 if automatic or use_keyword_index:
                     report.update(
                         strategy_requested=requested,
-                        strategy_selected="lsp+lexical" if "language_servers" in report else strategy,
+                        strategy_selected=report.get("strategy_selected",
+                                                     "lsp+lexical" if "language_servers" in report else strategy),
                     )
                 return report
             if requested == "local" or strategy in {"lexical", "dependency", "live-keyword"}:

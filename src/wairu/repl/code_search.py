@@ -7,6 +7,7 @@ import shlex
 from collections import Counter
 from contextlib import nullcontext
 
+from wairu.plugins.code_index import LOCAL_STALE_OVERLAY
 from wairu.sessions.code_index_job import run_index_list, run_index_search, run_keyword_index_list
 from wairu.sessions.tool_routes import provider_tool_scope
 
@@ -95,6 +96,9 @@ def search_summary(report):
     lines = [f"Code search · {count} {'match' if count == 1 else 'matches'} · {strategy}"]
     if generation := report.get("generation"):
         lines.append(f"Index generation {generation}")
+    if strategy == LOCAL_STALE_OVERLAY:
+        changed = {row["file_path"] for row in report["results"] if "chunk_id" not in row}
+        lines.append(f"Live matches from {len(changed)} changed {'file' if len(changed) == 1 else 'files'}")
     if report.get("status") == "not_indexed":
         lines.append("No index for this collection. Use `--strategy lexical` for live text or run `wairu index build --keyword-only`.")
     elif problem := report.get("error"):

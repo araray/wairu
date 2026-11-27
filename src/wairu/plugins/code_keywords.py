@@ -80,13 +80,23 @@ def _files(roots, grants, budget, skipped):
             yield from discover_files(root, Path("*"), recursive=True, budget=budget, skipped=skipped, rules=rules)
 
 
-def find_keywords(roots, grants, terms: frozenset[str], limit: int, budget: SearchBudget) -> dict:
+def _selected_files(paths, grants, budget):
+    for path in paths:
+        budget.check()
+        grant = next((root for root in grants if path.is_relative_to(root)), None)
+        if grant is not None and inherited_ignore_rules(grant, path, directory=False, budget=budget) is not None:
+            # snapshot_text opens the canonical ancestry and leaf without following links.
+            yield path
+
+
+def find_keywords(roots, grants, terms: frozenset[str], limit: int, budget: SearchBudget, *, selected=None) -> dict:
     """Scan within the file, byte and time limits and keep the best matching lines."""
     ranked = []
     degradation = []
     skipped: Counter[str] = Counter()
     scanned_bytes = matches = 0
-    for file_count, path in enumerate(_files(roots, grants, budget, skipped)):
+    files = _files(roots, grants, budget, skipped) if selected is None else _selected_files(selected, grants, budget)
+    for file_count, path in enumerate(files):
         if file_count == _MAX_FILES:
             degradation.append("keyword_file_limit")
             break

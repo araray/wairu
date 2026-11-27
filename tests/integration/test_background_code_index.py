@@ -66,6 +66,66 @@ def test_cli_answers_import_questions_without_a_model_or_published_index(tmp_pat
     assert not (home / ".local/share/wairu/journal").exists()
 
 
+async def test_local_search_refreshes_stale_files_alongside_verified_index_hits(tmp_path, monkeypatch):
+    pytest.importorskip("semantiscan.retrieval.keyword_snapshot")
+    pytest.importorskip("avui")
+    from types import SimpleNamespace
+
+    from wairu.plugins.code_index import LOCAL_STALE_OVERLAY
+    from wairu.repl.code_search import search_summary, search_workspace
+    from wairu.sessions import code_index_job
+    from wairu.sessions.code_search_receipt import MIXED_SCHEMA, verify_code_search_receipt
+    from wairu.tui.file_picker import DraftFiles
+
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    await asyncio.to_thread(subprocess.run, ["git", "init", "--quiet", str(workspace)], check=True)
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    for filename in ("parser.py", "store.py", "changed.py", "hidden.py"):
+        (workspace / filename).write_text(f"# durable receipt originally indexed in {filename}\n")
+
+    async def unexpected_provider(*_args):
+        pytest.fail("Local search initialized a provider")
+
+    monkeypatch.setattr(code_index_job, "_client", unexpected_provider)
+    build = await code_index_job.run_index_build(code_index_job.prepare_index_request(None, keyword_only=True))
+    assert build["chunks_stored"] == 4
+    generation = build["generation"]
+    changed = workspace / "changed.py"
+    changed.write_bytes(b"# inserted line\r\n# durable receipt verified in the current file\r\n")
+    (workspace / "hidden.py").write_text("# durable receipt suppressed by a new ignore rule\n")
+    (workspace / ".gitignore").write_text("hidden.py\n")
+
+    report = await search_workspace(SimpleNamespace(config_path=None), "durable receipt --top 3")
+    assert report["strategy_selected"] == LOCAL_STALE_OVERLAY and report["generation"] == generation
+    assert report["retrieval_components"] == ["bm25", "stale_keyword_scan"]
+    assert {row["file_path"] for row in report["results"]} == {"parser.py", "store.py", "changed.py"}
+    assert {row["file_path"] for row in report["withheld"] if row["status"] == "stale"} == {"changed.py", "hidden.py"}
+    assert "Live matches from 1 changed file" in search_summary(report)
+    _, current, _ = report["results"]
+    assert current["file_path"] == "changed.py" and "chunk_id" not in current
+    assert current["start_line"] == 2 and current["content"] == "# durable receipt verified in the current file"
+    quote = DraftFiles(workspace, [workspace]).quote_search_hit(current)
+    assert "lines 2-2" in quote and current["file_revision"] in quote and current["content"] in quote
+
+    retained = await code_index_job.run_index_search(None, "durable receipt", generation=generation, top_k=3)
+    assert {row["file_path"] for row in retained["results"]} == {"parser.py", "store.py"}
+
+    receipt = tmp_path / "mixed.json"
+    saved = await code_index_job.run_index_search(None, "durable receipt", strategy="local", top_k=3, receipt=receipt)
+    assert saved["receipt"]["schema"] == MIXED_SCHEMA
+    verified = verify_code_search_receipt(receipt, expect=saved["receipt"]["sha256"], source_root=workspace)
+    assert verified["source_verified"] is True
+    assert [hit["locator"]["normalization"] for hit in verified["hits"]] == [
+        "indexed-lines-v1", "numbered-lines-v1", "indexed-lines-v1",
+    ]
+    changed.write_text("# later edit\n")
+    checked = verify_code_search_receipt(receipt, source_root=workspace)
+    assert checked["status"] == "source_mismatch"
+    assert [row["status"] for row in checked["source_checks"]] == ["current", "stale", "current"]
+
+
 async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypatch, capsys):
     pytest.importorskip("semantiscan.retrieval.keyword_snapshot")
     from types import SimpleNamespace
