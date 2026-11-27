@@ -53,6 +53,20 @@ def _pending(workspace: str, parent: str) -> CodingReceipts | None:
     return None
 
 
+def _archive_draft_text(turn: CodingReceipts) -> str | None:
+    """Return an owner prompt that can be submitted afresh without repeating tool work."""
+    opened = turn.opened
+    options = opened.get("options", {})
+    prompt = opened.get("display_prompt")
+    if (not turn.interactive or opened.get("parent_session") != turn.parent
+            or turn.closed or turn.cancelled or turn.steps or turn.effects or turn.results
+            or turn.session_hook or any(turn.steering_steps.values()) or opened.get("submission_id")
+            or opened.get("plan_policy") or options.get("attachments") or options.get("require_attachments")
+            or not isinstance(prompt, str) or not prompt.strip() or prompt.lstrip().startswith("/")):
+        return None
+    return prompt
+
+
 async def pending_terminal_answer(session):
     """Find a saved terminal reply when reopening a conversation on its existing route."""
     client = session._llmcore
@@ -172,6 +186,28 @@ class TurnRecovery:
             return detail + "\nAnother coordinator owns this turn.", None
         return detail, RecoveryReview(turn.workspace, turn.id, review["reviewed_at"])
 
+    async def archive_prompt(self, review: RecoveryReview) -> str | None:
+        turn = self._turn(review)
+        await asyncio.to_thread(turn.load)
+        archive = inspect_archive(turn)
+        if archive is None or archive["reviewed_at"] != review.cursor:
+            raise ValueError("Turn changed. Refresh the archive review.")
+        return _archive_draft_text(turn)
+
+    async def archived_prompt(self, turn_id: str) -> str:
+        try:
+            target = UUID(turn_id).hex
+        except ValueError:
+            raise ValueError("Use /recovery draft TURN_ID with an archived turn from this conversation.") from None
+        turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), target, parent=self._session.session_id)
+        try:
+            await asyncio.to_thread(turn.load)
+        except (FileNotFoundError, UninitializedJournal, ValueError):
+            raise ValueError("No restorable text draft for that archived turn in this conversation.") from None
+        if turn.archived is None or (prompt := _archive_draft_text(turn)) is None:
+            raise ValueError("No restorable text draft for that archived turn in this conversation.")
+        return prompt
+
     def _turn(self, review):
         if review.workspace != str(Path.cwd().resolve()):
             raise ValueError("The recovery review belongs to another workspace.")
@@ -235,6 +271,12 @@ class TurnRecovery:
         except (OSError, ValueError, sqlite3.Error):
             return report + "\nReopen the conversation with the original profile to attach the saved prefix."
         return report
+
+    async def archive_for_draft(self, review: RecoveryReview) -> tuple[str, str]:
+        if (prompt := await self.archive_prompt(review)) is None:
+            raise ValueError("This turn has no restorable text draft.")
+        report = await self.archive(review)
+        return report, prompt
 
     async def resume(self, observed: RecoveryReview | None = None, *, draft: str = "") -> str | None:
         turn = await self._pending(observed)
@@ -303,6 +345,10 @@ class TurnRecovery:
         return await self.archive(archive) if answer.strip().casefold() == "archive" else "Archive cancelled."
 
     async def command(self, name: str, args: str) -> str | None:
+        if name == "recovery" and (fields := args.split())[:1] == ["draft"]:
+            if len(fields) != 2:
+                raise ValueError("Use /recovery draft TURN_ID.")
+            return await self.archived_prompt(fields[1])
         if name == "recovery" and args.strip().casefold() == "pick":
             if not (sys.stdin.isatty() and sys.stdout.isatty()):
                 return "Use /recovery for the text report. The picker requires an interactive terminal."

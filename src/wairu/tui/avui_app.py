@@ -611,6 +611,12 @@ class WairuAvui:
             args = parts[1] if len(parts) == 2 else ""
             if token == "recovery" and args.casefold() == "pick":
                 self.inspection = asyncio.create_task(self._open_recovery())
+            elif token == "recovery" and (fields := args.split())[:1] == ["draft"]:
+                if len(fields) != 2:
+                    done(False, "Use /recovery draft TURN_ID.")
+                else:
+                    self.inspection = asyncio.create_task(self._stage_archived_prompt(draft, fields[1], done))
+                return
             else:
                 self.inspection = asyncio.create_task(self._inspect_turn_recovery(token, args))
         elif token == "tools" and command.casefold().split(maxsplit=2)[1:2] != ["limit"]:
@@ -3203,8 +3209,9 @@ class WairuAvui:
             recovery = self.session.turn_recovery
             snapshot, review = await recovery.inspect()
             if not self._closing:
+                restore = None if getattr(self.session, "recorded_pool_name", None) else self._archive_and_pick_route
                 view = RecoveryView(recovery, snapshot, review, can_change=self._can_change_recovery,
-                                    resume=self._resume_from_recovery, close=self._close_recovery)
+                                    resume=self._resume_from_recovery, close=self._close_recovery, restore_draft=restore)
                 self._mount_view(view, view.selection)
                 self.recovery_view = view
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -3226,6 +3233,35 @@ class WairuAvui:
         if message is None:
             self.app.stop(reason="reopen saved turn")
         return message
+
+    async def _archive_and_pick_route(self, review):
+        view = self.recovery_view
+        if self.composer.value or self._staged_images():
+            raise ValueError("Clear the current draft or save it before restoring the original prompt.")
+        detail, prompt = await self.session.turn_recovery.archive_for_draft(review)
+        if self._closing or self.recovery_view is not view:
+            return
+        self._finish_recovery(view)
+        self._show_report(f"{detail}\nRestore the original draft again with /recovery draft {review.turn_id}.")
+        if self.composer.value or not self.composer.paste(prompt):
+            self.notices.waiting("The original draft is still available in the archived turn.")
+            return
+        self._open_route_picker()
+
+    async def _stage_archived_prompt(self, submitted, turn_id, done):
+        try:
+            prompt = await self.session.turn_recovery.archived_prompt(turn_id)
+            if self._closing or self.composer.value != submitted or not self.composer.submission_pending or self._staged_images():
+                raise ValueError("Clear staged images or finish the current draft before restoring this prompt.")
+            self.composer.select_all()
+            if not self.composer.paste(prompt):
+                self.composer.clear_selection()
+                raise ValueError("The archived prompt exceeds the draft limits.")
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            done(False, str(exc))
+        else:
+            done(True, "")
+            self.notices.announce("Original prompt restored · Enter sends")
 
     def _close_recovery(self):
         asyncio.get_running_loop().call_soon(self._finish_recovery, self.recovery_view)

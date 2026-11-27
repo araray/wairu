@@ -1770,8 +1770,9 @@ class REPLCommandHandler:
             return True
         return False
 
-    @command("recovery", options=("pick",),
-             help="Inspect the pending turn, unfinished work, and spending holds. /recovery pick opens recovery actions.")
+    @command("recovery", options=("pick", "draft"),
+             help="Inspect the pending turn and spending holds. /recovery pick opens actions. "
+                  "/recovery draft TURN_ID retrieves an archived prompt.")
     async def _cmd_recovery(self, args: str) -> bool:
         return await self._run_recovery_command("recovery", args)
 
@@ -1807,7 +1808,7 @@ class REPLCommandHandler:
             return True
         if report is None:
             return False
-        console.print(Text(report))
+        console.print(Text(_escape_terminal_controls(report)))
         return True
 
     async def _fetch_recent_sessions(self, llmcore: Any, limit: int = 20) -> Optional[list[Any]]:

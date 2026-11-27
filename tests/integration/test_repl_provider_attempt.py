@@ -1,11 +1,13 @@
 """Verify provider status and error guidance through the native Lite loop."""
 
+import asyncio
 import json
 import subprocess
 import sys
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
+from types import SimpleNamespace
 
 import pytest
 
@@ -160,6 +162,85 @@ def test_installed_avui_replaces_a_rejected_session_key_and_resends_the_recorded
     assert first["body"] == second["body"] and not script.failures
     assert profile.read_bytes() == original
     assert all(key.encode() not in log.read_bytes() for key in (rejected, replacement_key))
+
+
+def test_installed_avui_archives_a_refused_route_and_restores_the_draft(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    new_model = "gpt-4.1-mini"
+    prompt = "Explain the validation boundary in this workspace."
+
+    class Refused(Script):
+        def answer(self, body):
+            assert body["messages"][-1]["content"] == prompt
+            if body["model"] != new_model:
+                return replacement.HttpFailure(401, {"message": "Fixture rejects the first route", "code": "invalid_api_key"})
+            return "The draft reached the selected route."
+
+    with replacement.serve(script := Refused()) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", OPENAI_API_KEY="fixture-alternative-route-key",
+                   TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        profile = tmp_path / "wairu.toml"
+        with profile.open("a") as config:
+            config.write(f'\n[providers.openai]\nbase_url="{base}/v1"\ndefault_model="{new_model}"\n')
+        command = [str(entry), "--config", str(profile), "run", "--session", "owner"]
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        with Peer(command, env, tmp_path, 60, tmp_path / "restore-route.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(prompt.encode() + b"\r")
+            peer.terminal(b"HTTP 401")
+            peer.send(b"/recovery pick\r")
+            peer.terminal(b"Resume saved turn")
+            peer.send(b"\x1b[F\x1b[A\x1b[A\r")
+            peer.terminal(b"and choose another model")
+            peer.send(b"\x1b[F\r")
+            peer.terminal(b"Choose a provider")
+            assert len(script.requests) == 1
+            [stream] = journal.streams(str(tmp_path), "coding")
+            original = CodingReceipts(journal, str(tmp_path), stream["id"], parent="owner")
+            original.load()
+            assert original.archived and not original.effects and not original.steps
+
+            peer.send(b"openai")
+            peer.terminal(b"1 matching provider")
+            peer.send(b"\r")
+            peer.terminal(b"Choose a model on openai")
+            peer.send(b"\r")
+            peer.terminal(b"Choose effort")
+            peer.send(b"\r")
+            peer.terminal(b"Route selected")
+            assert len(script.requests) == 1
+            peer.send(b"\r")
+            peer.terminal(b"The draft reached the selected route.")
+            peer.send(b"/quit --after-turn\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        from wairu.repl.recovery import TurnRecovery
+
+        with monkeypatch.context() as local:
+            local.chdir(tmp_path)
+            local.setenv("HOME", env["HOME"])
+            with pytest.raises(ValueError, match="No restorable text draft"):
+                asyncio.run(TurnRecovery(SimpleNamespace(session_id="another")).archived_prompt(original.id))
+
+        with Peer(command, env, tmp_path, 45, tmp_path / "recover-archived-text.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/recovery draft {original.id}\r".encode())
+            peer.terminal(b"Original prompt restored")
+            assert len(script.requests) == 2
+            peer.send(b"\r")
+            peer.terminal(b"The draft reached the selected route.")
+            peer.send(b"/quit --after-turn\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert len(script.requests) == 3 and not script.failures
 
 
 def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path, monkeypatch):

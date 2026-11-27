@@ -34,8 +34,9 @@ class _ResultPath(TextInput):
 
 
 class RecoveryView(Stack):
-    def __init__(self, recovery, snapshot, review, *, can_change, resume, close):
+    def __init__(self, recovery, snapshot, review, *, can_change, resume, close, restore_draft=None):
         self.recovery, self.can_change, self.resume, self.close = recovery, can_change, resume, close
+        self.restore_draft = restore_draft
         self.snapshot, self.review = snapshot, review
         self.operation = None
         self.confirming = False
@@ -195,6 +196,9 @@ class RecoveryView(Stack):
         choices = [("Back to recovery", self.show_summary)]
         if archive is not None:
             choices.append(("Archive and continue from saved prefix", partial(self._start, self._archive, archive, change=True)))
+            if self.restore_draft and await self.recovery.archive_prompt(archive) is not None:
+                choices.append(("Archive and choose another model", partial(self._start, self.restore_draft, archive, change=True)))
+                details += "\n\nThis option puts the original text back in your draft. Enter sends it after you choose a route."
         self._show("Review archive", details, choices, confirming=True)
 
     async def _archive(self, review):
