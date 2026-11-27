@@ -236,8 +236,8 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
     assert len(script.requests) == members + 2
 
 
-@pytest.mark.parametrize("git_review", [False, True], ids=["typed-assignment", "whole-git-change"])
-def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatch, git_review):
+@pytest.mark.parametrize("review_scope", ["typed-assignment", "whole-git-change", "staged-git-change"])
+def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatch, review_scope):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -247,6 +247,7 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
 
     assignment = "Check the parser boundary.\n\nCite one regression test."
     findings = ("The parser skips an empty token.", "The parser keeps its final separator.")
+    git_review, staged = review_scope != "typed-assignment", review_scope == "staged-git-change"
     if git_review:
         from wairu.sessions.swarm_changes import capture_git_assignments
 
@@ -259,8 +260,12 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
                         "commit", "-qm", "base")
         first.write_text("new parser\n")
         second.write_text("new consumer\n")
-        [assignment] = asyncio.run(capture_git_assignments(tmp_path, "HEAD", together=True)).values()
+        if staged:
+            replacement.git(tmp_path, "add", "parser.py", "consumer.py")
+            first.write_text("unstaged parser change\n")
+        [assignment] = asyncio.run(capture_git_assignments(tmp_path, "HEAD", together=True, staged=staged)).values()
         assert "+new parser" in assignment and "+new consumer" in assignment
+        assert "unstaged parser change" not in assignment
 
     class Review(Script):
         def __init__(self, index):
@@ -291,11 +296,13 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
         command = [str(entry), "--config", str(profile), "run", "--session", "owner"]
         with Peer(command, env, tmp_path, 65, tmp_path / "compare-models.log") as peer:
             peer.terminal(b"Enter sends")
-            verb = "/review" if git_review else "/swarm launch"
+            verb = "/review --staged" if staged else "/review" if git_review else "/swarm launch"
             peer.send((f"{verb} --compare-models --model deepseek:{replacement.MODEL} --role {ROLE}\r").encode())
             peer.terminal(b"F3 add model")
             if git_review:
                 first.write_text("later working copy\n")
+                if staged:
+                    replacement.git(tmp_path, "add", "parser.py")
             else:
                 peer.send(b"\x1b[200~" + assignment.encode() + b"\x1b[201~")
             peer.send(b"\r")

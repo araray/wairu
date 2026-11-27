@@ -12,6 +12,57 @@ from wairu.sessions.swarm_receipts import SwarmReceipts
 from wairu.sessions.swarm_view import swarm_batch_report
 
 
+async def test_git_review_scopes_keep_index_worktree_and_merge_base_diffs_distinct(tmp_path):
+    from benchmarks.replacement import git
+    from wairu.repl.swarm_launch import _launch_flags, review_launch_arguments
+
+    git(tmp_path, "init", "-q", "-b", "main")
+    source, upstream = tmp_path / "feature.py", tmp_path / "upstream.py"
+    source.write_text("base feature\n")
+    upstream.write_text("base upstream\n")
+    git(tmp_path, "add", ".")
+
+    def commit(name):
+        git(tmp_path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", name)
+
+    commit("base")
+    base = git(tmp_path, "rev-parse", "HEAD").strip()
+    git(tmp_path, "checkout", "-qb", "feature")
+    source.write_text("staged feature\n")
+    git(tmp_path, "add", "feature.py")
+    source.write_text("unstaged feature\n")
+    upstream.write_text("working upstream only\n")
+    (tmp_path / "untracked.py").write_text("untracked data\n")
+
+    staged = _launch_flags(review_launch_arguments("--staged"))
+    assert staged.changes == "HEAD" and staged.staged and staged.together
+    [index_patch] = (await capture_git_assignments(tmp_path, staged.changes, staged=True, together=True)).values()
+    assert "+staged feature" in index_patch and "captured index" in index_patch
+    assert "unstaged feature" not in index_patch and "upstream.py" not in index_patch
+    [worktree_patch] = (await capture_git_assignments(tmp_path, "HEAD", unstaged=True, together=True)).values()
+    assert "-staged feature" in worktree_patch and "+unstaged feature" in worktree_patch
+    assert "+working upstream only" in worktree_patch and "untracked data" not in worktree_patch
+    with pytest.raises(ValueError, match="either --staged or --unstaged"):
+        _launch_flags(review_launch_arguments("--staged --unstaged"))
+    with pytest.raises(ValueError, match="Omit the base"):
+        _launch_flags(review_launch_arguments("main --unstaged"))
+    with pytest.raises(ValueError, match="one base commit"):
+        _launch_flags(review_launch_arguments("main...HEAD --staged"))
+
+    source.write_text("staged feature\n")
+    upstream.write_text("base upstream\n")
+    commit("feature")
+    git(tmp_path, "checkout", "-q", "main")
+    upstream.write_text("upstream branch only\n")
+    git(tmp_path, "add", "upstream.py")
+    commit("upstream")
+    git(tmp_path, "checkout", "-q", "feature")
+    [branch] = (await capture_git_assignments(tmp_path, "main...HEAD", together=True)).values()
+    [endpoints] = (await capture_git_assignments(tmp_path, "main..HEAD", together=True)).values()
+    assert f"merge base {base}" in branch and "+staged feature" in branch
+    assert "upstream.py" not in branch and "-upstream branch only" in endpoints
+
+
 @pytest.mark.parametrize("together", [False, True], ids=["per-file", "complete-change"])
 async def test_git_assignment_pages_reopen_the_admitted_patch_after_the_checkout_changes(tmp_path, monkeypatch, together):
     workspace = tmp_path / "checkout"

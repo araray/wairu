@@ -216,7 +216,9 @@ _LAUNCH_USAGE = ('Use /swarm launch --task "PROMPT" [--task "PROMPT" ...], '
 LAUNCH_OPTIONS = {
     "--manifest": (1, False, "Read assignments from a local manifest"),
     "--compare-models": (0, False, "Give several model routes the same read-only assignment"),
-    "--changes": (1, False, "Capture tracked changes against BASE or between BASE..HEAD"),
+    "--changes": (1, False, "Capture tracked changes against BASE, BASE..HEAD or BASE...HEAD"),
+    "--staged": (0, False, "Compare the Git index with HEAD or a selected base"),
+    "--unstaged": (0, False, "Compare the tracked working tree with the Git index"),
     "--together": (0, False, "Review the selected Git patch as one cross-file change"),
     "--change-path": (1, True, "Include a literal path or directory in a Git change review"),
     "--review": (1, False, "Set the review focus for a Git change review"),
@@ -237,6 +239,7 @@ LAUNCH_OPTIONS = {
 
 
 def _launch_flags(arguments):
+    from wairu.sessions.swarm_changes import git_review_selector
     from wairu.sessions.swarm_index import parse_review_index
 
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
@@ -253,6 +256,7 @@ def _launch_flags(arguments):
         flags, rest = parser.parse_known_args(shlex.split(arguments))
     except argparse.ArgumentError as exc:
         raise ValueError(_LAUNCH_USAGE) from exc
+    flags.changes = git_review_selector(flags.changes, staged=flags.staged, unstaged=flags.unstaged)
     manifest_selected = flags.manifest is not None
     if flags.worktree and (not flags.task or manifest_selected or flags.changes is not None or flags.compare_models):
         raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments.")
@@ -332,7 +336,7 @@ class OperatorSwarmLaunch:
 
             self.change_assignments = await capture_git_assignments(
                 self.workspace, self.flags.changes, paths=self.flags.change_path or (), focus=self.flags.review,
-                together=self.flags.together,
+                together=self.flags.together, staged=self.flags.staged, unstaged=self.flags.unstaged,
             )
 
     def models_for(self, count):

@@ -139,12 +139,13 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
             script.release.set()
 
 
-@pytest.mark.parametrize(("committed", "paths", "compare", "together"), [
-    (False, ("alpha", "beta"), False, False), (True, ("alpha", "beta"), False, False),
-    (False, ("alpha",), False, False), (True, ("alpha",), True, False),
-    pytest.param(False, ("alpha", "beta"), True, True, id="whole-change"),
+@pytest.mark.parametrize(("committed", "paths", "compare", "together", "unstaged"), [
+    (False, ("alpha", "beta"), False, False, False), (True, ("alpha", "beta"), False, False, False),
+    (False, ("alpha",), False, False, False), (True, ("alpha",), True, False, False),
+    pytest.param(False, ("alpha", "beta"), True, True, False, id="whole-change"),
+    pytest.param(False, ("alpha", "beta"), True, True, True, id="unstaged-change"),
 ])
-def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths, compare, together):
+def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths, compare, together, unstaged):
     pytest.importorskip("openai")
     from benchmarks import replacement
 
@@ -162,6 +163,8 @@ def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths
     base = git("rev-parse", "HEAD")
     (workspace / "alpha.txt").write_text("staged alpha\n")
     git("add", "alpha.txt")
+    if unstaged:
+        (workspace / "alpha.txt").write_text("unstaged alpha\n")
     (workspace / "beta.txt").unlink()
     (workspace / "excluded.txt").write_text("excluded change\n")
     (workspace / "untracked.txt").write_text("untracked content\n")
@@ -178,12 +181,16 @@ def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths
             prompt = body["messages"][-1]["content"]
             if together:
                 path = "whole change"
-                assert "+staged alpha" in prompt and "-old beta" in prompt and "interactions between files" in prompt
+                assert "-old beta" in prompt and "interactions between files" in prompt
+                if unstaged:
+                    assert "-staged alpha\n+unstaged alpha" in prompt and "from the index" in prompt
+                else:
+                    assert "+staged alpha" in prompt
             else:
                 path, marker = ("alpha", "+staged alpha") if '"alpha.txt"' in prompt else ("beta", "-old beta")
                 other = "beta" if path == "alpha" else "alpha"
                 assert marker in prompt and f"{other}.txt" not in prompt
-            assert base in prompt and "Check the exceptional inputs" in prompt
+            assert ("from the index" if unstaged else base) in prompt and "Check the exceptional inputs" in prompt
             assert "diff --git" in prompt and "Patch SHA-256" in prompt and "later working copy" not in prompt
             assert "excluded change" not in prompt and "untracked content" not in prompt
             if (committed and path == "beta") or (compare and body["model"] == "deepseek-v4-pro"):
@@ -203,7 +210,7 @@ def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths
             model_arguments.append("--compare-models")
         status, expired, output, error = replacement.invoke(
             Path(sys.executable).with_name("wairu"),
-            ["--config", str(tmp_path / "wairu.toml"), "swarm", "run", "--changes", comparison,
+            ["--config", str(tmp_path / "wairu.toml"), "swarm", "run", *(["--unstaged"] if unstaged else ["--changes", comparison]),
              *(["--together"] if together else []), *model_arguments, *path_arguments, "--review", "Check the exceptional inputs"],
             env, workspace, 45,
         )

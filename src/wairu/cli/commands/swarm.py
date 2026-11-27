@@ -215,8 +215,10 @@ def run_swarm(
     preset: str | None = typer.Option(None, "--preset", help="Use a configured worker preset, optionally pinned as NAME@SHA256."),
     code_index: str | None = typer.Option(None, "--code-index", metavar="COLLECTION[@GENERATION]",
                                          help="Give read-only workers a workspace keyword index."),
-    changes: str | None = typer.Option(None, "--changes", metavar="BASE[..HEAD]",
-                                      help="Create one review assignment per tracked Git change."),
+    changes: str | None = typer.Option(None, "--changes", metavar="BASE[..HEAD|...HEAD]",
+                                      help="Capture tracked Git changes against a base, commit pair or merge base."),
+    staged: bool = typer.Option(False, "--staged", help="Review the index against HEAD or --changes BASE."),
+    unstaged: bool = typer.Option(False, "--unstaged", help="Review tracked working-tree changes against the index."),
     together: bool = typer.Option(False, "--together", help="Review the selected Git patch as one cross-file change."),
     change_path: list[str] = typer.Option([], "--change-path", help="Restrict Git changes to a literal workspace path."),
     review: str | None = typer.Option(None, "--review", help="Set the review focus for Git changes."),
@@ -235,8 +237,11 @@ def run_swarm(
     local_owner: str | None = typer.Option(None, "--local-owner", hidden=True),
 ) -> None:
     """Run literal assignments, a JSON manifest, or tracked Git reviews."""
+    from wairu.sessions.swarm_changes import capture_git_assignments, git_review_selector
+
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
+        changes = git_review_selector(changes, staged=staged, unstaged=unstaged)
         if sum((manifest is not None, changes is not None, bool(task))) > 1:
             raise ValueError("Choose --task, --manifest or --changes.")
         if changes is None and (change_path or review is not None or together):
@@ -279,10 +284,9 @@ def run_swarm(
         elif task or changes is not None:
             description = "Operator review"
             if changes is not None:
-                from wairu.sessions.swarm_changes import capture_git_assignments
-
                 assignments = asyncio.run(capture_git_assignments(
                     Path(workspace), changes, paths=change_path, focus=review, together=together,
+                    staged=staged, unstaged=unstaged,
                 ))
                 task = list(assignments.values())
                 description = "Git change review"

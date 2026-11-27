@@ -2130,10 +2130,12 @@ class REPLCommandHandler:
         return True
 
     @command(
-        "review", options=("--budget", "--change-path", "--compare-models", "--focus", "--model", "--preset", "--watch"),
+        "review", options=("--budget", "--change-path", "--compare-models", "--focus", "--model", "--preset",
+                           "--staged", "--unstaged", "--watch"),
         help=("Review the complete tracked Git change. AVUI opens a draft with the captured patch.\n"
-              "/review [BASE[..HEAD]] [--change-path PATH ...] [--focus TEXT]\n"
-              "Defaults to worktree changes against HEAD. Use --compare-models and repeat --model INSTANCE:MODEL "
+              "/review [BASE|BASE..HEAD|BASE...HEAD] [--staged|--unstaged] [--change-path PATH ...] [--focus TEXT]\n"
+              "Defaults to worktree changes against HEAD. BASE...HEAD compares the merge base to HEAD. "
+              "Use --compare-models and repeat --model INSTANCE:MODEL "
               "to send the same patch to independent reviewers."),
     )
     async def _cmd_review(self, args: str) -> bool:
@@ -2154,7 +2156,7 @@ class REPLCommandHandler:
             "/swarm TASK    Enable workers for one conversation turn\n"
             "/swarm launch --manifest PATH [--preset NAME]\n"
             "A manifest can assign managed worktree IDs through member_worktrees.\n"
-            "/swarm launch --changes BASE[..HEAD] [--change-path PATH ...] [--review FOCUS]\n"
+            "/swarm launch --changes BASE[..HEAD|...HEAD] [--staged|--unstaged] [--change-path PATH ...] [--review FOCUS]\n"
             "Add --together to keep the whole patch in one review assignment. /review uses this mode.\n"
             "Add --watch to follow the queued launch and open its roster in AVUI.\n"
             '/swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE]\n'
