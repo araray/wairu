@@ -502,22 +502,13 @@ def lsp_command(
     import asyncio
     import json
 
-    from wairu.plugins.builtin.lsp import LanguageNavigationPlugin
-    from wairu.plugins.registry import workspace_plugin_config
+    from wairu.plugins.builtin.lsp import query_disk_lsp
 
     effective = (ctx.obj or {}).get("early_config", {})
-    settings = workspace_plugin_config(effective.get("wairu", {}).get("plugins"))
-
-    async def navigate():
-        plugin = LanguageNavigationPlugin(settings.get("lsp"))
-        await plugin.initialize()
-        try:
-            return await plugin.lsp(operation, file_path, line, character, expected_revision, "disk")
-        finally:
-            await plugin.shutdown()
+    settings = effective.get("wairu", {}).get("plugins")
 
     try:
-        result = asyncio.run(navigate())
+        result = asyncio.run(query_disk_lsp(settings, operation, file_path, line, character, expected_revision))
     except (OSError, ValueError) as exc:
         result = {"error": str(exc), "code": "invalid_configuration"}
     typer.echo(json.dumps(result, ensure_ascii=False))

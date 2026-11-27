@@ -2010,6 +2010,24 @@ class REPLCommandHandler:
         return True
 
     @command(
+        "lsp",
+        options=("definition", "diagnostics", "hover", "implementation", "references", "symbols", "--expected-revision"),
+        help=("Query the configured language server for a workspace file.\n"
+              "/lsp {definition|references|implementation|hover} PATH LINE CHARACTER\n"
+              "/lsp {symbols|diagnostics} PATH\n"
+              "Positions are one-based, with UTF-16 characters. AVUI can quote a result into the draft."),
+    )
+    async def _cmd_lsp(self, args: str) -> bool:
+        from wairu.repl.lsp_commands import format_navigation, navigate
+
+        try:
+            text = format_navigation(await navigate(self.session, args))
+        except (OSError, ValueError) as exc:
+            text = str(exc)
+        console.print(_escape_terminal_controls(text), markup=False, highlight=False)
+        return True
+
+    @command(
         "context", options=("--text", "--recovery", "preset", "preset list", "preset save", "preset show",
                             "preset use", "preset delete"),
         help=("Show the last context, preview with /context [--text] DRAFT, "

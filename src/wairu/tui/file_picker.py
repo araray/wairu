@@ -30,6 +30,7 @@ from wairu.sessions.code_search_receipt import (
     search_hit_locator,
     search_source_excerpt,
 )
+from wairu.sessions.document_snapshot import MAX_DOCUMENT_BYTES, document_snapshot
 from wairu.sessions.handoff_images import (
     MAX_BYTES,
     MAX_IMAGES,
@@ -193,6 +194,29 @@ class DraftFiles:
         if hit.get("content_offset") or hit.get("excerpt_truncated"):
             locator += f" from column {span['start_column']} to column {span['end_column']} exclusive"
         return self._render_quote(f"Search excerpt from {locator} ({revision})", excerpt)
+
+    def quote_navigation(self, entry):
+        """Read source lines using the language server's coordinate and revision rules."""
+        source = Path(entry.path)
+        if source.is_absolute() or ".." in source.parts:
+            raise ValueError("Choose a workspace navigation result")
+        candidate = self.directory / source
+        path, relative = self._resolve(candidate)
+        if path != candidate:
+            raise ValueError("The source path changed. Run /lsp again.")
+        try:
+            snapshot = document_snapshot(snapshot_text(path, MAX_DOCUMENT_BYTES, Event()), "disk")
+        except SearchSkip as exc:
+            raise ValueError("The source is unavailable. Run /lsp again.") from exc
+        if snapshot.revision != entry.revision:
+            raise ValueError("The source changed. Run /lsp again.")
+        first, last = entry.first, min(entry.first + 19, entry.last)
+        if not 0 < first <= last <= len(snapshot.lines):
+            raise ValueError("The result no longer addresses these source lines.")
+        excerpt = "\n".join(f"{number}|{snapshot.lines[number - 1]}" for number in range(first, last + 1))
+        filename = json.dumps(relative, ensure_ascii=False)
+        label = f"Language navigation excerpt from {filename} lines {first}-{last} ({snapshot.revision})"
+        return self._render_quote(label, excerpt)
 
     def _search_snapshot(self, filename):
         source = Path(filename)

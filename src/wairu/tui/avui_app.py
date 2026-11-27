@@ -191,6 +191,7 @@ class WairuAvui:
         self._council_origin = None
         self.file_picker = None
         self.code_search = None
+        self.lsp_results = None
         self.skill_picker = None
         self.route_picker = None
         self.route_picker_cleanup: asyncio.Task | None = None
@@ -556,6 +557,12 @@ class WairuAvui:
                 asyncio.get_running_loop().call_soon(self._open_code_search)
             else:
                 self.inspection = asyncio.create_task(self._search_workspace(parts[1]))
+        elif token == "lsp":
+            if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
+                done(False, "Finish the current inspection before navigating code")
+                return
+            parts = command.split(maxsplit=1)
+            self.inspection = asyncio.create_task(self._inspect_lsp(parts[1] if len(parts) == 2 else ""))
         elif token in ("image", "img", "image-ref"):
             parts = command.split(maxsplit=1)
             args = parts[1] if len(parts) == 2 else ""
@@ -1544,7 +1551,8 @@ class WairuAvui:
         self.surface.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
 
     def _inspection_open(self):
-        return any(view is not None for view in (self.picker, self.file_picker, self.code_search, self.skill_picker, self.evidence,
+        return any(view is not None for view in (self.picker, self.file_picker, self.code_search, self.lsp_results,
+                                                self.skill_picker, self.evidence,
                                                 self.trace_browser, self.attempt_history, self.turn_diff_view, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
@@ -1660,6 +1668,39 @@ class WairuAvui:
             self._show_report(str(exc), TranscriptStatus.FAILED)
         else:
             self._show_report(report)
+
+    async def _inspect_lsp(self, args):
+        from wairu.repl.lsp_commands import format_navigation, navigate, navigation_entries
+        from wairu.tui.lsp_results import LspResults
+
+        try:
+            report = await navigate(self.session, args)
+            if "error" in report:
+                self._show_report(format_navigation(report), TranscriptStatus.FAILED)
+                return
+            entries = navigation_entries(report)
+            if not entries:
+                self._show_report(format_navigation(report))
+                return
+            if self._closing:
+                return
+            view = LspResults(report, entries, self._draft_files(), self._close_lsp_results)
+            self._mount_view(view, view.selection)
+        except (OSError, ValueError) as exc:
+            self._show_report(str(exc), TranscriptStatus.FAILED)
+        else:
+            self.lsp_results = view
+
+    def _close_lsp_results(self, view, quote):
+        if self._closing or self.lsp_results is not view or self.surface.tree is None or self.composer.submission_pending:
+            return
+        if quote is not None:
+            if not self._append_draft_text(quote):
+                view.status.set_text("The excerpt would exceed the draft limits")
+                return
+            self.notices.announce("Source excerpt added to draft · Enter sends")
+        self.lsp_results = None
+        self._unmount_view(view)
 
     def _close_code_search(self, view, quote):
         if self._closing or self.code_search is not view or self.surface.tree is None:

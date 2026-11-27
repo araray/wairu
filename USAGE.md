@@ -3055,8 +3055,15 @@ and prints JSON. In ACP, Wairu reads the editor’s current buffer when the
 editor offers file reads. The tool accepts `source = "disk"` to inspect the
 saved copy deliberately.
 
-Pass `--expected-revision` to the CLI or `expected_revision` to the tool if
-the query comes from an earlier read. The response identifies the text Wairu sent
+In either interactive terminal, use `/lsp definition src/main.cc 12 8` or
+`/lsp diagnostics src/main.cc`. These commands read saved files and work before
+you choose a model. In AVUI, use the arrow keys to select a result, Enter to
+read its source, Space to add the excerpt to your unsent draft, and Esc to
+return to chat. Wairu checks the file revision again before previewing or
+quoting it.
+
+Pass `--expected-revision` to the CLI or slash command, or `expected_revision`
+to the tool if the query comes from an earlier read. The response identifies the text Wairu sent
 and supplies both UTF-16 positions and zero-based code-point column offsets.
 A change observed during the query returns `stale_document`. When a server or
 operation is unavailable, use `grep` for literal matches or `search_code`

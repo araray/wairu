@@ -57,3 +57,15 @@ class LanguageNavigationPlugin(WairuPlugin):
             if exc.code in {"unavailable", "unsupported", "timeout", "transport", "server_error"}:
                 result["alternatives"] = {"lexical": "grep", "indexed": "search_code"}
             return result
+
+
+async def query_disk_lsp(settings, operation, file_path, line=None, character=None, expected_revision=""):
+    """Run a standalone query under the same file grants as the workspace tools."""
+    from wairu.plugins.registry import workspace_plugin_config
+
+    plugin = LanguageNavigationPlugin(workspace_plugin_config(settings).get("lsp"))
+    await plugin.initialize()
+    try:
+        return await plugin.lsp(operation, file_path, line, character, expected_revision, "disk")
+    finally:
+        await plugin.shutdown()

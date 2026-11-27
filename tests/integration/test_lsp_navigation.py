@@ -403,6 +403,45 @@ def test_cli_shares_workspace_policy_and_configuration(tmp_path):
     assert denied.returncode == 1 and json.loads(denied.stdout)["code"] == "outside_workspace"
 
 
+def test_installed_avui_lsp_checks_revision_before_staging(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement
+    from replacement_interactive import Peer
+
+    env, _ = replacement.configure("wairu", tmp_path, "http://127.0.0.1:1")
+    env["TERM"] = "xterm-256color"
+    profile = tmp_path / "wairu.toml"
+    profile.write_text(
+        '[llmcore]\ndefault_provider="offline-lsp"\n'
+        '[storage.vector]\ntype=""\n[embedding]\nenabled=false\n'
+        + profile_toml("push")
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = workspace / "answer.py"
+    source.write_bytes(BUFFER.encode())
+    query = b'/lsp definition "answer.py" 1 3\r'
+    with Peer([str(entry), "--config", str(profile)], env, workspace, 30, tmp_path / "lsp.log") as peer:
+        peer.terminal(b"Enter sends", b"Enter opens model picker")
+        peer.send(query)
+        peer.terminal(b"Space adds to draft")
+        peer.send(b"\r")
+        peer.terminal(b"Language navigation excerpt")
+        source.write_bytes(BUFFER.replace("2", "42").encode())
+        peer.send(b" ")
+        peer.terminal(b"The source changed")
+        peer.send(b"\x1b")
+        peer.terminal(b"Enter sends", b"Enter opens model picker")
+        peer.send(query)
+        peer.terminal(b"Space adds to draft")
+        peer.send(b" ")
+        peer.terminal(b"Source excerpt added to draft")
+
+
 @pytest.mark.parametrize("changes", [False, True])
 async def test_native_acp_tool_uses_unsaved_buffer_and_detects_stale_snapshot(plan_host, changes):
     workspace, connect, model, transport, command, _ = plan_host
