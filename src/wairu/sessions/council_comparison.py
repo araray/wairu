@@ -3,6 +3,7 @@
 import re
 from uuid import UUID
 
+from wairu.sessions.council_decision import quorum_explanation
 from wairu.sessions.council_round_diff import (
     sealed_council_rounds,
     sealed_round_summary,
@@ -151,6 +152,8 @@ def format_council_comparison(report):
         cost = spend_line(row["spend"]) if row["spend"] is not None else "Sealed cost unavailable"
         lines.extend(("", f"{index}. {method} · {row['council_id']}@{row['round']} · seal #{row['seal_sequence']}",
                       row["question"], f"{outcome} · {tally}", f"{row['order']} · {row['knowledge']}", counts, cost))
+        if quorum := row.get("quorum"):
+            lines.extend(quorum_explanation(quorum))
         for vote in row["seats"]:
             state = vote["choice"] or vote["status"]
             dissent = " · dissent" if vote["dissent"] else ""

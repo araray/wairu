@@ -7,7 +7,7 @@ import json
 import re
 from uuid import UUID
 
-from wairu.sessions.council_decision import METHODS
+from wairu.sessions.council_decision import METHODS, quorum_explanation, sealed_quorum_evidence
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.provider_failure import format_provider_failure, valid_provider_failure
 from wairu.sessions.spending import format_usd
@@ -108,6 +108,9 @@ def quote_council_decision(memo: dict) -> str:
         lines.extend(f"Tally · {labels[n]} · {count}" for n, count in votes[:16])
         if len(votes) > 16:
             lines.append(f"{len(votes) - 16} more choices in the sealed memo.")
+        if quorum := last.get("quorum"):
+            names = {seat["seat"]: _discussion_excerpt(seat["label"], 64) for seat in last["seats"]}
+            lines.extend(quorum_explanation(quorum, option_label=labels.__getitem__, seat_label=names.__getitem__))
         roster = sorted(last["seats"], key=lambda row: not row["dissent"])
         for seat in roster[:12]:
             label = _discussion_excerpt(seat["label"], 64)
@@ -188,6 +191,8 @@ def _project(memo, rounds, seals, *, shareable):
             "votes": votes,
             "seats": roster,
         }
+        if quorum := sealed_quorum_evidence(decision, option_ids=options, seat_ids=seats):
+            summary["quorum"] = quorum
         if not shareable:
             summary.update(question=decision["question"], seal_seq=at, seal_sha256=contract_digest(seal))
             facilitator = decision.get("facilitation") or {}
@@ -342,6 +347,10 @@ def format_council_memo(report: dict) -> str:
         lines.extend((f"**Outcome** {decision['status']} · **Tally** {tally}", ""))
         if decision["recommendation"]:
             lines.extend((f"**Round recommendation** {options[decision['recommendation']]}", ""))
+        if quorum := decision.get("quorum"):
+            names = {vote["seat"]: _md(vote.get("label", f"Seat {vote['seat']}")) for vote in decision["seats"]}
+            lines.extend(quorum_explanation(quorum, option_label=options.__getitem__, seat_label=names.__getitem__))
+            lines.append("")
         if failure := decision.get("facilitator_failure"):
             lines.extend((f"**Facilitator** {format_provider_failure(failure)}", ""))
         for vote in decision["seats"]:

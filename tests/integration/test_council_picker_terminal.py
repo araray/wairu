@@ -1077,6 +1077,12 @@ def test_terminal_custom_council_routes_votes_and_reopens_the_split(tmp_path, co
         cli("council", "presets", "daily-review", error="Unknown council preset")
         assert cli("council", "show", row["id"])["preset"] == saved
         assert (tmp_path / "wairu.toml").read_bytes() == original_profile
+        public = cli("council", "memo", row["id"], "--shareable", "--format", "json")
+        quorum = public["rounds"][0]["quorum"]
+        assert quorum["minimum_votes"] == 2 and quorum["required_seats"] == [2]
+        assert [choice["missing_required_seats"] for choice in quorum["choices"]] == [[2], []]
+        assert [choice["votes_short"] for choice in quorum["choices"]] == [1, 1]
+        assert "critic" not in json.dumps(public) and len(calls) == 2
     if guarded_stream:
         assert memo["transport"] == memo["roster_preview"]["transport"] == "guarded-text-stream-v2"
     routes = [

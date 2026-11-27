@@ -3,6 +3,7 @@
 from collections import Counter
 from uuid import UUID
 
+from wairu.sessions.council_decision import quorum_explanation, sealed_quorum_evidence
 from wairu.sessions.council_memo import closed_round_decisions
 from wairu.sessions.council_sources import packet_at
 from wairu.sessions.journal import contract_digest
@@ -89,12 +90,14 @@ def sealed_round_summary(number, seal, decision, packet):
         stats = support.get(option, {})
         tally.append({"option": option, "votes": decision["votes"][option],
                       **{key: stats[key] for key in _SUPPORT_FIELDS if key in stats}})
+    quorum = sealed_quorum_evidence(decision)
     return {
         "round": number, "seal_sequence": at, "seal_sha256": contract_digest(body),
         "brief_revision": decision.get("brief_revision", 1), "question": decision["question"],
         "status": decision["status"], "recommendation": decision["recommendation"],
         "packet_sha256": packet["sha256"] if packet else None,
         "tally": tally,
+        **({"quorum": quorum} if quorum else {}),
     }
 
 
@@ -172,6 +175,8 @@ def format_council_round_diff(report):
         recommendation = f" · recommends {row['recommendation']}" if row["recommendation"] is not None else ""
         lines.extend((f"Round {row['round']} · brief {row['brief_revision']} · seal #{row['seal_sequence']}",
                       f"  {row['question']}", f"  {row['status']}{recommendation} · {tally}"))
+        if quorum := row.get("quorum"):
+            lines.extend(f"  {line}" for line in quorum_explanation(quorum))
     for action in report["owner_actions"]:
         reason = f" · {action['reason']}" if "reason" in action else ""
         lines.append(f"Owner {action['action']} #{action['sequence']}{reason}")

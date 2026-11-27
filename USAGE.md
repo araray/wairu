@@ -4298,8 +4298,11 @@ report includes the decision question, each sealed round, dissenting
 ballots, proposed checks, and the journal coordinates for reopening the
 decision. The shareable profile uses numbered choices, seats, claims and
 passages. It preserves the tally, dissenting stances and carried-ballot
-links. The report checksum covers the exported data and lets you compare
-copies of the same projection. The CLI writes either format to standard
+links. Memos and round comparisons explain unresolved votes, including
+missing required seats and ballots that served too few distinct models.
+The shareable memo identifies required seats by number. The report checksum
+covers the exported data and lets you compare copies of the same projection.
+The CLI writes either format to standard
 output.
 
 Add `--retain-artifacts` to save that projection as Markdown and JSON in

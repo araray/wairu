@@ -24,6 +24,60 @@ def format_quorum(quorum: dict) -> str:
     return f"Quorum · {quorum['minimum_votes']} votes" + (f" · required {required}" if required else "")
 
 
+def sealed_quorum_evidence(decision, *, option_ids=None, seat_ids=None):
+    """Explain the ordinary voting gate using the sealed ballots and serving counts."""
+    policy = decision.get("quorum")
+    if decision.get("decision_stage") or (policy is None and decision["recommendation"] is not None):
+        return None
+    records = decision["seats"]
+    rules = council_quorum(policy, [row["seat"] for row in records]) if policy is not None else {
+        "minimum_votes": len(records) // 2 + 1, "required_seats": [],
+    }
+    minimum, required = rules["minimum_votes"], rules["required_seats"]
+    choice_id = option_ids.__getitem__ if option_ids is not None else str
+    seat_id = seat_ids.__getitem__ if seat_ids is not None else str
+    support = decision.get("support", {})
+    choices = []
+    for option in decision["options"]:
+        votes = decision["votes"].get(option, 0)
+        agreeing = {row["seat"] for row in records if row["status"] == "voted" and row["ballot"]["choice"] == option}
+        if type(votes) is not int or votes != len(agreeing):
+            raise ValueError("Sealed quorum differs from the recorded ballots")
+        evidence = support.get(option, {})
+        counts = {key: evidence[key] for key in ("distinct_routes", "distinct_model_identities") if key in evidence}
+        if any(type(value) is not int or not 0 <= value <= votes for value in counts.values()):
+            raise ValueError("Invalid serving counts in the sealed quorum")
+        choices.append({
+            "option": choice_id(option), "votes": votes, "votes_short": max(0, minimum - votes),
+            "missing_required_seats": [seat_id(name) for name in required if name not in agreeing],
+            "diversity_shortfall": votes >= minimum and any(value < 2 for value in counts.values()),
+            **counts,
+        })
+    return {"minimum_votes": minimum, "required_seats": [seat_id(name) for name in required], "choices": choices}
+
+
+def quorum_explanation(quorum, *, option_label=str, seat_label=str):
+    """Format only the binding quorum conditions for supported choices."""
+    lines = [format_quorum({**quorum, "required_seats": [seat_label(seat) for seat in quorum["required_seats"]]})]
+    for choice in quorum["choices"]:
+        if not choice["votes"]:
+            continue
+        reasons = []
+        if short := choice["votes_short"]:
+            reasons.append(f"{short} more {'vote' if short == 1 else 'votes'} needed")
+        if missing := choice["missing_required_seats"]:
+            reasons.append("missing support from " + ", ".join(seat_label(seat) for seat in missing))
+        if choice["diversity_shortfall"]:
+            if choice.get("distinct_model_identities", 2) < 2:
+                count = choice["distinct_model_identities"]
+                reasons.append(f"{count} distinct model {'identity' if count == 1 else 'identities'} · need 2")
+            else:
+                reasons.append("fewer than 2 distinct serving routes")
+        if reasons:
+            lines.append(" · ".join([option_label(choice["option"]), *reasons]))
+    return lines
+
+
 METHODS = {
     "single": ("assessment",),
     "self-critique": ("initial_assessment", "self_critique"),

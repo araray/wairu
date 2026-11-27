@@ -818,7 +818,7 @@ def test_two_aliases_of_one_reported_model_do_not_form_council_quorum(tmp_path, 
         "p:latest": ("A", "latest", "family/review:17"),
     }
     specs = ["first=p/fast", "second=p/latest"]
-    run, _ = run_council(tmp_path, monkeypatch, specs, same_build, "--record")
+    run, provider = run_council(tmp_path, monkeypatch, specs, same_build, "--record")
     assert run.exit_code == 0
     memo = json.loads(run.stdout)
     assert memo["votes"]["A"] == 2 and memo["recommendation"] is None
@@ -831,6 +831,10 @@ def test_two_aliases_of_one_reported_model_do_not_form_council_quorum(tmp_path, 
     assert format_memo(memo).count("Provider-reported model · family/review:17") == 2
     replay = CliRunner().invoke(app, ["council", "show", memo["council_id"]])
     assert json.loads(replay.stdout) == memo
+    excerpt = CliRunner().invoke(app, ["council", "memo", memo["council_id"], "--shareable"])
+    assert excerpt.exit_code == 0, excerpt.output
+    assert "Option 1 · 1 distinct model identity · need 2" in excerpt.stdout
+    assert "family/review:17" not in excerpt.stdout and len(provider.calls) == 2
 
     run, _ = run_council(
         tmp_path, monkeypatch, [*specs, "third=q/other"], {**same_build, "q:other": ("A", "other")}
@@ -1124,7 +1128,28 @@ def test_recorded_preset_quorum(tmp_path, monkeypatch, minimum, verifier, peer, 
     assert f"Quorum · {minimum} votes · required verifier" in format_memo(memo)
     reopened = cli.invoke(app, ["council", "show", memo["council_id"]])
     assert reopened.exit_code == 0, (reopened.output, reopened.exception)
-    assert json.loads(reopened.stdout) == memo and len(provider.calls) == (8 if owner_review else 4)
+    assert json.loads(reopened.stdout) == memo
+
+    ident = memo["council_id"]
+    exported = cli.invoke(app, ["council", "memo", ident, "--format", "json", "--shareable"])
+    assert exported.exit_code == 0, exported.output
+    public = json.loads(exported.stdout)
+    quorum = public["rounds"][-1]["quorum"]
+    assert quorum["minimum_votes"] == minimum and quorum["required_seats"] == [4]
+    first, _ = quorum["choices"]
+    assert first["option"] == 1 and first["votes_short"] == memo["support"]["A"]["votes_short"]
+    assert first["missing_required_seats"] == ([] if verifier == "A" else [4])
+    assert "Which migration?" not in exported.stdout and "verifier" not in exported.stdout
+    rendered = cli.invoke(app, ["council", "memo", ident])
+    assert rendered.exit_code == 0 and f"Quorum · {minimum} votes · required verifier" in rendered.stdout
+    if verifier != "A":
+        assert "A · missing support from verifier" in rendered.stdout
+    if owner_review:
+        for command in (["diff", ident], ["compare", f"{ident}@1", f"{ident}@2"]):
+            comparison = cli.invoke(app, ["council", *command])
+            assert comparison.exit_code == 0, comparison.output
+            assert comparison.stdout.count("A · missing support from verifier") == 2
+    assert len(provider.calls) == (8 if owner_review else 4)
 
 
 def test_explicit_roster_quorum_pins_a_draft_and_recording(tmp_path, monkeypatch):
