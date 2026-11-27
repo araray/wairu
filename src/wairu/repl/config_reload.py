@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+from contextlib import suppress
+from dataclasses import replace
 from typing import Any
 
 from wairu.config.resolver import resolve_config
@@ -61,8 +64,7 @@ def _restart_keys(previous: Any, proposed: Any, path: tuple[str, ...] = ()) -> l
     return [] if _same_value(previous, proposed) else [".".join(path)]
 
 
-async def reload_mcp_configuration(session) -> str:
-    await _check_mcp_update(session)
+async def _mcp_reload_candidate(session):
     snapshot = await asyncio.to_thread(resolve_config, session.config_path, scope="runtime",
                                        track_provenance=True, include_mcp=True)
     _validate_layers(snapshot)
@@ -71,11 +73,46 @@ async def reload_mcp_configuration(session) -> str:
         detail = ", ".join(changed[:5])
         raise ValueError(f"Restart required for {detail}")
 
-    configs = load_mcp_server_configs(snapshot.mcp, strict=True)
+    return snapshot, load_mcp_server_configs(snapshot.mcp, strict=True)
+
+
+async def reload_mcp_configuration(session) -> str:
+    await _check_mcp_update(session)
+    snapshot, configs = await _mcp_reload_candidate(session)
     changed = await _replace_mcp_sources(session, configs, snapshot=snapshot)
     if not changed:
         return "MCP configuration is current."
     return f"Reloaded MCP configuration. {len(session._mcp_sources)} enabled servers."
+
+
+async def set_mcp_enabled(session, name: str, enabled: bool) -> str:
+    """Persist the single explicit toggle, then apply it through live MCP reload."""
+    from wairu.config.mcp_write import set_mcp_profile_enabled
+
+    await _check_mcp_update(session)
+    current = session._mcp_server_configs or []
+    selected = next((item for item in current if item.name == name), None)
+    if selected is None:
+        raise ValueError("Choose a configured server from /mcp.")
+    write = asyncio.create_task(asyncio.to_thread(
+        set_mcp_profile_enabled, session.config_path, name, enabled, expected=selected,
+    ))
+    try:
+        await asyncio.shield(write)
+    except asyncio.CancelledError:
+        with suppress(OSError, ValueError):
+            await write
+        raise
+    action = "Enabled" if enabled else "Disabled"
+    try:
+        snapshot, configs = await _mcp_reload_candidate(session)
+        expected = [replace(item, enabled=enabled) if item is selected else item for item in current]
+        if configs != expected:
+            raise ValueError("Other MCP settings changed on disk.")
+        await _replace_mcp_sources(session, configs, snapshot=snapshot)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return f"{action} MCP server {name} in the profile. Live settings did not change. {exc} Retry with /config reload."
+    return f"{action} MCP server {name}. Saved to the active profile."
 
 
 async def reconnect_mcp_server(session, name: str) -> str:

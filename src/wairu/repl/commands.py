@@ -289,11 +289,19 @@ class REPLCommandHandler:
         try:
             if command == "mcp":
                 action, space, prefix = suffix.partition(" ")
-                if action != "reconnect" or not space:
+                action = action.casefold()
+                if not space:
                     return []
-                names = sorted(source.server.name for source in getattr(self.session, "_mcp_sources", ()))
-                return [(f"reconnect {name}", "Reconnect an enabled server") for name in names
-                        if name.startswith(prefix)]
+                if action == "reconnect":
+                    names = [source.server.name for source in getattr(self.session, "_mcp_sources", ())]
+                    hint = "Reconnect an enabled server"
+                elif action in {"enable", "disable"}:
+                    names = [config.name for config in (getattr(self.session, "_mcp_server_configs", None) or ())
+                             if config.enabled == (action == "disable")]
+                    hint = f"{action.capitalize()} a configured server"
+                else:
+                    return []
+                return [(f"{action} {shlex.quote(name)}", hint) for name in sorted(names) if name.startswith(prefix)]
             if command in {"swarm", "council"}:
                 from wairu.repl.multi_agent_completion import multi_agent_completions
 
@@ -2707,7 +2715,7 @@ class REPLCommandHandler:
 
         try:
             report = await mcp_report(self.session, args)
-        except (LookupError, OSError, ValueError) as exc:
+        except (LookupError, OSError, ValueError, sqlite3.Error) as exc:
             console.print(Text(_escape_terminal_controls(str(exc)), style="yellow"))
         else:
             console.print(Text(_escape_terminal_controls(report)), soft_wrap=True)

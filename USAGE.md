@@ -5994,7 +5994,7 @@ wairu plugin disable shell
 ### mcp
 
 ```bash
-wairu mcp [list|add|remove|test|resources|prompts|serve] [NAME] [ARGS...]
+wairu mcp [list|add|remove|enable|disable|test|resources|templates|prompts|serve] [NAME] [ARGS...]
 ```
 
 Manage Model Context Protocol servers (client) and expose wairu's own tools
@@ -8164,8 +8164,8 @@ require a pinned worktree verifier. `/goal set TEXT` retains its legacy behavior
 /skills run <ritual>      Review a recipe and render its prompt text
 ```
 
-> MCP servers are managed with the `wairu mcp` **CLI** command, not a slash
-> command; their tools appear automatically in the REPL as `<server>__<tool>`.
+Use `wairu mcp add` to register a server and `/mcp` to inspect or toggle it
+from the REPL. Enabled servers expose tools as `<server>__<tool>`.
 
 `/memory forget <id>` excludes the memory and its linked derivatives in the
 active memory namespace. The receipt summarizes recall exclusion in MetaStore
@@ -9348,9 +9348,9 @@ next step of that turn and follows the normal approval policy when called.
 If your persona restricts tools, include `find_tools` among its allowed
 tools to use discovery. The server inventory is still fetched at turn start.
 
-Use `/mcp` to see connection status, the currently known tool count, and the
-remaining retry delay without connecting. In AVUI and the classic terminal,
-you can inspect the running conversation's enabled servers with:
+Use `/mcp` to see configured servers, connection status, the known tool count
+and retry delays without connecting. Both AVUI and the classic terminal support
+these commands.
 
 | Command | Result |
 |---|---|
@@ -9360,12 +9360,20 @@ you can inspect the running conversation's enabled servers with:
 | `/mcp read SERVER URI` | Preview the text at a resource URI |
 | `/mcp prompts SERVER` | List advertised prompts and their arguments. Required arguments have a `*` |
 | `/mcp prompt SERVER NAME 'KEY=VALUE'` | Render and preview a prompt with the supplied arguments |
+| `/mcp enable SERVER` | Save the enabled flag and connect before publishing the tool catalog |
+| `/mcp disable SERVER` | Save the disabled flag, withdraw its tools and disconnect |
 
 Resource and prompt previews are local terminal reports. Between Lite turns,
 `/mcp reconnect SERVER` opens a fresh connection
 with that server's loaded settings and fetches its tool catalog. A successful
 reconnect replaces the old connection and updates the available tools. A
 failed reconnect preserves the current source.
+
+Enable and disable apply to a server declared in the active profile. Settle
+any pending recorded turn first. Wairu saves the flag for subsequent launches
+and reports if the running session could not apply it. If that happens, the
+current tools stay in place until a successful `/config reload` or a fresh
+launch. Unrelated edits on disk require their own reload.
 
 If a call loses its reply after dispatch, Lite stops the turn with an
 unknown outcome. A recorded turn keeps the admitted call pending for review.
@@ -9390,6 +9398,8 @@ wairu mcp list                                   # configured servers + status
 wairu mcp add semantiscan semantiscan-mcp --allow search    # stdio subprocess
 wairu mcp add files uvx -- mcp-server-filesystem /data      # stdio, dashed args
 wairu mcp add remote --transport sse --url https://host/sse --allow search
+wairu mcp disable semantiscan                     # edit the active profile without connecting
+wairu mcp enable semantiscan
 wairu mcp test semantiscan                        # connect, list tools, disconnect
 wairu mcp resources semantiscan                   # list resources (--read <uri> to read)
 wairu mcp templates semantiscan                   # list parameterized resource URIs

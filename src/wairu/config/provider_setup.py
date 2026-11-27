@@ -4,18 +4,16 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import os
 import re
 import sqlite3
-import stat
 import tomllib
 from collections.abc import Mapping, MutableMapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 from wairu.config import get_user_config_path
+from wairu.config.profile_write import update_profile
 from wairu.credentials import CredentialError, _origin
 from wairu.repl.model_catalog import MODEL_ID
 
@@ -221,18 +219,6 @@ def parse_provider_edit(parts) -> tuple[str, dict[str, str | int | None], bool]:
     return _provider_name(options.name), changes, options.apply
 
 
-def _read(filename):
-    try:
-        descriptor = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(descriptor, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise ValueError("Choose a regular TOML config file.")
-            return stream.read(), stat.S_IMODE(info.st_mode)
-    except FileNotFoundError:
-        return b"", 0o600
-
-
 def _update_table(original, name, changes, *, edit=False):
     import tomlkit
     from tomlkit.items import InlineTable
@@ -291,37 +277,12 @@ def _provider_tables(logical, original):
 
 
 def _write_profile(config_path, transform):
-    import fcntl
-
     logical = Path(config_path) if config_path is not None else get_user_config_path()
     if logical.suffix.lower() != ".toml":
         raise ValueError("Choose a .toml config profile to configure a provider.")
-    filename = logical.resolve()
-    filename.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    directory = os.open(filename.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        fcntl.flock(directory, fcntl.LOCK_EX)
-        original, mode = _read(filename)
-        updated = transform(logical, original)
-        temporary = None
-        try:
-            with NamedTemporaryFile(dir=filename.parent, prefix=".wairu-config-", delete=False) as stream:
-                temporary = Path(stream.name)
-                os.fchmod(stream.fileno(), mode)
-                stream.write(updated)
-                stream.flush()
-                os.fsync(stream.fileno())
-            if logical.resolve() != filename or _read(filename) != (original, mode):
-                raise ValueError("The config profile changed during provider setup. Run the command again.")
-            os.replace(temporary, filename)
-            os.fsync(directory)
-        finally:
-            if temporary is not None:
-                with suppress(FileNotFoundError):
-                    temporary.unlink()
-    finally:
-        os.close(directory)
-    return filename
+    return update_profile(
+        logical, transform, changed_message="The config profile changed during provider setup. Run the command again.",
+    )
 
 
 def _write_provider(config_path, setup, occupied):

@@ -6,6 +6,7 @@ Manage MCP (Model Context Protocol) servers:
 - list:    Show configured servers and their status
 - add:     Add a server to the user config (~/.config/wairu/config.toml)
 - remove:  Remove a server from the user config
+- enable/disable: Set a declared server's enabled flag in the active profile
 - test:    Connect to a server, list its tools, and disconnect
 
 Usage:
@@ -13,6 +14,7 @@ Usage:
     wairu mcp add <name> <command> [args...] [--env K=V] [--allow tool]
     wairu mcp add <name> --transport sse|http --url <url> [--header K=V]
     wairu mcp remove <name>
+    wairu mcp enable|disable <name>
     wairu mcp test <name>
     wairu mcp resources <name> [--read <uri>]
     wairu mcp prompts <name>
@@ -66,7 +68,7 @@ def mcp_command(
     """Manage MCP servers.
 
     Args:
-        action: Action to perform (list, add, remove, test, resources,
+        action: Action to perform (list, add, remove, enable, disable, test, resources,
             templates, prompts, serve).
         name: Server name (for add/remove/test/resources/prompts).
         command_args: Launch command followed by its arguments (stdio add).
@@ -121,6 +123,16 @@ def mcp_command(
             console.print("[dim]Usage: wairu mcp remove <name>[/dim]")
             raise typer.Exit(1)
         _remove_server(name)
+    elif action in {"enable", "disable"}:
+        from wairu.config.mcp_write import set_mcp_profile_enabled
+
+        if not name or command_args:
+            raise typer.BadParameter(f"Use wairu mcp {action} SERVER.")
+        try:
+            profile = set_mcp_profile_enabled(config, name, action == "enable")
+        except (OSError, ValueError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        console.print(Text(f"{action.capitalize()}d MCP server {name} in {profile}."))
     elif action == "test":
         if not name:
             console.print("[red]Error: server name required for 'test'[/red]")
@@ -146,7 +158,7 @@ def mcp_command(
     else:
         console.print(f"[red]Unknown action: {action}[/red]")
         console.print(
-            "[dim]Available actions: list, add, remove, test, resources, "
+            "[dim]Available actions: list, add, remove, enable, disable, test, resources, "
             "templates, prompts, serve[/dim]"
         )
         raise typer.Exit(1)

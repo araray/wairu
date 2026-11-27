@@ -66,6 +66,26 @@ class TestConfigEditingHelpers:
         assert server["enabled"] is True
         assert server["allow"] == ["echo", "search"]
 
+    def test_toggle_changes_only_selected_profile_flag(self, user_config, tmp_path):
+        original = (
+            '# Keep this comment.\n[wairu.mcp.servers."demo server"]\n'
+            'enabled = true # Keep this one.\ncommand = "unavailable-fixture"\n'
+            '[wairu.mcp.servers.other]\ncommand = "other-fixture"\n'
+        )
+        profile = tmp_path / "explicit.toml"
+        profile.write_text(original)
+        profile.chmod(0o640)
+        user_config.write_text(original)
+        args = ["--config", str(profile), "mcp"]
+        result = runner.invoke(app, [*args, "disable", "demo server"])
+        assert result.exit_code == 0, result.output
+        assert profile.read_text() == original.replace("enabled = true", "enabled = false")
+        assert profile.stat().st_mode & 0o777 == 0o640
+        assert user_config.read_text() == original
+        assert runner.invoke(app, [*args, "enable", "unknown"]).exit_code != 0
+        assert runner.invoke(app, [*args, "enable", "demo server"]).exit_code == 0
+        assert profile.read_text() == original
+
     def test_remove_block_preserves_everything_else(self):
         text = (
             "# my precious comment\n"

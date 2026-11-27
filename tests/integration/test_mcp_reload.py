@@ -4,11 +4,58 @@ import asyncio
 import json
 import os
 import sys
+import tomllib
 from pathlib import Path
 from threading import Lock
 from types import SimpleNamespace
 
 import pytest
+
+
+@pytest.mark.asyncio
+async def test_mcp_toggle_refuses_to_edit_profile_with_pending_turn(tmp_path):
+    from wairu.repl.mcp_commands import is_mcp_update, mcp_report
+
+    async def pending_turn():
+        return "pending"
+
+    config = tmp_path / "wairu.toml"
+    original = b'[wairu.mcp.servers.demo]\ncommand = "fixture"\n'
+    config.write_bytes(original)
+    session = SimpleNamespace(active_engine="lite", config_path=config, _tool_dispatcher=object(),
+                              _pending_recorded_turn=pending_turn, _config_reload_lock=asyncio.Lock())
+    assert is_mcp_update("/mcp\t'DISABLE' demo")
+    with pytest.raises(ValueError, match="pending recorded turn"):
+        await mcp_report(session, "'DISABLE' demo")
+    assert config.read_bytes() == original
+
+
+@pytest.mark.asyncio
+async def test_mcp_toggle_does_not_publish_other_profile_edits(tmp_path, monkeypatch):
+    from wairu.plugins.mcp_bridge import MCPServerConfig
+    from wairu.repl import config_reload
+
+    async def no_pending_turn():
+        return None
+
+    config = tmp_path / "wairu.toml"
+    config.write_text('[wairu.mcp.servers.demo]\ncommand="fixture"\n[wairu.mcp.servers.other]\ncommand="new"\n')
+    current = [MCPServerConfig("demo", command="fixture"), MCPServerConfig("other", command="old")]
+    session = SimpleNamespace(active_engine="lite", config_path=config, _config={}, _tool_dispatcher=object(),
+                              _pending_recorded_turn=no_pending_turn, _mcp_server_configs=current)
+
+    async def candidate(_):
+        return None, [MCPServerConfig("demo", command="fixture", enabled=False), MCPServerConfig("other", command="new")]
+
+    async def unexpected_publish(*args, **kwargs):
+        pytest.fail("A toggle must not apply another server's change")
+
+    monkeypatch.setattr(config_reload, "_mcp_reload_candidate", candidate)
+    monkeypatch.setattr(config_reload, "_replace_mcp_sources", unexpected_publish)
+    result = await config_reload.set_mcp_enabled(session, "demo", False)
+    assert "Other MCP settings changed on disk" in result
+    assert session._mcp_server_configs is current
+    assert tomllib.loads(config.read_text())["wairu"]["mcp"]["servers"]["demo"]["enabled"] is False
 
 
 @pytest.mark.asyncio
@@ -105,6 +152,9 @@ def test_live_reload_keeps_old_tools_on_failure_and_revokes_the_old_grant(tmp_pa
                 text += '\n[wairu.mcp.servers.bad]\ncommand = "no-such-wairu-test-program"\n'
             profile.write_text(text)
 
+        def definition():
+            return tomllib.loads(profile.read_text())["wairu"]["mcp"]["servers"]["demo"]
+
         write_profile(old_calls, allow=True)
         entry = Path(sys.executable).with_name("wairu")
         launch = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--tui-backend", "avui",
@@ -174,6 +224,24 @@ def test_live_reload_keeps_old_tools_on_failure_and_revokes_the_old_grant(tmp_pa
             peer.terminal(b"wairu.mcp.servers.demo.allow = []")
             peer.send(b"\x1b")
             peer.terminal(b"turn 3")
+
+            live_pid = int(new_calls.with_suffix(".pid").read_text())
+            peer.send(b"/mcp 'disable' demo\r")
+            peer.terminal(b"Disabled MCP server demo")
+            assert definition()["enabled"] is False
+            with pytest.raises(ProcessLookupError):
+                os.kill(live_pid, 0)
+            peer.send(b"/mcp\r")
+            peer.terminal(b"disabled in profile")
+            peer.send(f"/tools explain {remote}\r".encode())
+            peer.terminal(b"No known tool named")
+            peer.send(b"/mcp enable demo\r")
+            peer.terminal(b"Enabled MCP server demo")
+            assert definition()["enabled"] is True
+            live_pid = int(new_calls.with_suffix(".pid").read_text())
+            os.kill(live_pid, 0)
+            peer.send(f"/tools explain {remote}\r".encode())
+            peer.terminal("Approval policy · ask".encode())
 
             profile.write_text(base)
             peer.send(b"/config reload\r")

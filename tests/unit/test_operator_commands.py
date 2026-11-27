@@ -289,6 +289,7 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
         config_path=None,
         _llmcore=client, _completion_providers={"other": {"type": "deepseek"}, "lab": {"type": "vllm"}},
         _mcp_sources=[SimpleNamespace(server=SimpleNamespace(name="catalog"))],
+        _mcp_server_configs=[SimpleNamespace(name="catalog", enabled=True), SimpleNamespace(name="doc server", enabled=False)],
         _model_catalogs={"openrouter": ModelCatalog(provider_config_scope(client, "openrouter"), {route: ("none", "high")})},
         get_session_info=lambda: {"provider": "openrouter", "model": route},
     )
@@ -311,6 +312,8 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
         "/provider check openrouter --chat --profile",
     ]
     assert complete("/mcp reconnect ca") == [("/mcp reconnect catalog", "Reconnect an enabled server")]
+    assert complete("/mcp enable doc") == [("/mcp enable 'doc server'", "Enable a configured server")]
+    assert complete("/mcp disable ca") == [("/mcp disable catalog", "Disable a configured server")]
     add = "/provider add lab https://gateway.example/v1 team/model --no-key"
     assert [text for text, _ in complete(add + " --pro")] == [add + " --protocol"]
     assert complete(add + " --protocol openai-r") == [(add + " --protocol openai-responses", "OpenAI Responses")]

@@ -1,4 +1,4 @@
-"""Inspect MCP capabilities through a conversation's existing connections."""
+"""Manage and inspect the MCP capabilities of a conversation."""
 
 import asyncio
 import json
@@ -6,16 +6,27 @@ import shlex
 
 from wairu.host.job_access import plain_output
 
-MCP_OPTIONS = ("list", "tools", "resources", "templates", "read", "prompts", "prompt", "reconnect")
+_UPDATE_ACTIONS = {"enable", "disable", "reconnect"}
+MCP_OPTIONS = ("list", "tools", "resources", "templates", "read", "prompts", "prompt", "reconnect", "enable", "disable")
 MCP_HELP = (
     "Inspect the MCP servers enabled in this conversation.\n"
-    "/mcp [list] · Show connection status without connecting.\n"
+    "/mcp [list] · Show configured servers and connection status without connecting.\n"
     "/mcp {tools|resources|templates|prompts} SERVER · Discover the selected inventory.\n"
     "/mcp tools SERVER TOOL · Show the input schema for a tool.\n"
     "/mcp read SERVER URI · Preview a text resource.\n"
     "/mcp prompt SERVER NAME [KEY=VALUE ...] · Preview a rendered prompt.\n"
-    "/mcp reconnect SERVER · Replace a connection between turns."
+    "/mcp reconnect SERVER · Replace a connection between turns.\n"
+    "/mcp {enable|disable} SERVER · Save the change to the active profile and apply it between Lite turns."
 )
+
+
+def is_mcp_update(command):
+    parts = command.split(maxsplit=1)
+    try:
+        fields = shlex.split(parts[1]) if len(parts) == 2 else []
+    except ValueError:
+        return False
+    return bool(fields) and fields[0].casefold() in _UPDATE_ACTIONS
 
 
 async def mcp_report(session, args):
@@ -28,6 +39,11 @@ async def mcp_report(session, args):
         return _server_status(session)
     if action == "reconnect" and len(fields) == 1:
         return await session.reconnect_mcp_server(fields[0])
+    if action in {"enable", "disable"} and len(fields) == 1:
+        from wairu.repl.config_reload import set_mcp_enabled
+
+        async with session._config_reload_lock:
+            return await set_mcp_enabled(session, fields[0], action == "enable")
     if not _valid_selection(action, fields):
         raise ValueError("Use /help mcp for command syntax.")
     server, *selection = fields
@@ -50,8 +66,9 @@ def _valid_selection(action, fields):
 
 def _server_status(session):
     sources = getattr(session, "_mcp_sources", ())
-    if not sources:
-        return "No enabled MCP servers."
+    configs = getattr(session, "_mcp_server_configs", None) or ()
+    if not sources and not configs:
+        return "No MCP servers configured."
     lines = ["MCP servers"]
     for source in sources:
         health = source.health()
@@ -61,6 +78,11 @@ def _server_status(session):
         if health["retry_in_seconds"] > 0:
             line += f" · retry in {health['retry_in_seconds']:.1f}s"
         lines.append(line)
+    active = {source.server.name for source in sources}
+    for config in configs:
+        if config.name not in active:
+            state = "not loaded" if config.enabled else "disabled in profile"
+            lines.append(f"{config.name} · {config.transport} · {state}")
     return "\n".join(lines)
 
 

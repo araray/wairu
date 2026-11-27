@@ -46,6 +46,7 @@ from wairu.repl.command_input import (
     is_credential_command,
     split_path_argument,
 )
+from wairu.repl.mcp_commands import is_mcp_update
 from wairu.repl.prompt_prediction import DEBOUNCE_SECONDS, VISIBLE_SECONDS, PromptPrediction
 from wairu.repl.provider_attempt import current_attempt_row
 from wairu.repl.skill_actions import RecipeError, parse_skill_request, prepare_recipe, select_skill, skill_text
@@ -637,7 +638,7 @@ class WairuAvui:
                 return
             parts = command.split(maxsplit=1)
             self.inspection = asyncio.create_task(self._open_settings(parts[1] if len(parts) == 2 else ""))
-        elif token == "mcp" and command.casefold().split()[1:2] != ["reconnect"]:
+        elif token == "mcp" and not is_mcp_update(command):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return

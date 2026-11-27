@@ -1380,7 +1380,7 @@ def mcp(
     ctx: typer.Context,
     action: str = typer.Argument(
         "list",
-        help="Action: list, add, remove, test, resources, templates, prompts, serve",
+        help="Action: list, add, remove, enable, disable, test, resources, templates, prompts, serve",
     ),
     name: Optional[str] = typer.Argument(
         None,
@@ -1447,6 +1447,8 @@ def mcp(
         list       Show configured servers and their status
         add        Add a server to ~/.config/wairu/config.toml
         remove     Remove a server from the user config
+        enable     Enable a declared server in the active profile
+        disable    Disable a declared server in the active profile
         test       Connect to a server, list its tools, disconnect
         resources  List a server's MCP resources (--read <uri> to read one)
         templates  List a server's parameterized resource URIs
