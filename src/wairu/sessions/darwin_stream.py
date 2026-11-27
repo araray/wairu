@@ -40,10 +40,10 @@ import asyncio
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
-from contextlib import aclosing
+from contextlib import aclosing, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import copy, deepcopy
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Optional
 
 from wairu.sessions.tool_outcomes import (
@@ -53,6 +53,7 @@ from wairu.sessions.tool_outcomes import (
     tool_error_summary,
     tool_outcome_ok,
 )
+from wairu.sessions.usage import UsageRoute, UsageTally, nonnegative_usd
 
 if TYPE_CHECKING:
     from wairu.sessions.mutation_preview import MutationPreview
@@ -62,6 +63,7 @@ logger = logging.getLogger(__name__)
 # The installed ToolManager preserves tool content but drops the error flag.
 # Bind the host's outcome to its invocation, even when turns run concurrently.
 _host_tool_outcome: ContextVar[tuple[str, bool] | None] = ContextVar("darwin_host_tool_outcome", default=None)
+_usage_observer: ContextVar["DarwinUsage | None"] = ContextVar("darwin_usage_observer", default=None)
 
 #: W4 — the approval strategy contract of :func:`build_darwin_tool_handler`.
 #: Invoked ONLY for ``requires_approval`` tools, with the exact call about
@@ -129,6 +131,39 @@ class _DarwinEffortRoute:
         return await self._manager.chat_completion_with_retry(provider, model=model, **{**kwargs, **self._options})
 
 
+class _MeteredDarwinProvider:
+    def __init__(self, provider: Any, usage: DarwinUsage):
+        self._provider = provider
+        self._usage = usage
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._provider, name)
+
+    async def chat_completion(self, *, model: str, **kwargs: Any) -> Any:
+        response = None
+        try:
+            response = await self._provider.chat_completion(model=model, **kwargs)
+            return response
+        finally:
+            try:
+                self._usage.observe(self._provider.get_name(), model, response)
+            except Exception as exc:
+                logger.debug("Darwin attempt accounting failed (%s)", type(exc).__name__)
+
+
+class _MeteredDarwinProviderManager:
+    def __init__(self, provider_manager: Any):
+        self._manager = provider_manager
+
+    def get_provider(self, name: str | None = None) -> Any:
+        return self._manager.get_provider(name)
+
+    async def chat_completion_with_retry(self, provider: Any, **kwargs: Any) -> Any:
+        if (usage := _usage_observer.get()) is not None:
+            provider = _MeteredDarwinProvider(provider, usage)
+        return await self._manager.chat_completion_with_retry(provider, **kwargs)
+
+
 def keep_wairu_tool_catalog(manager: Any) -> None:
     """Use Wairu's tool catalog and carry host outcomes into llmcore's ACT phase."""
     from llmcore.agents.tools import ToolManager
@@ -160,6 +195,10 @@ def keep_wairu_tool_catalog(manager: Any) -> None:
 
     registry.load_default_tools = retain_host_tools
     registry.execute_tool = execute_host_tool
+    cycle = cognitive_cycle_of(manager)
+    provider_manager = getattr(cycle, "provider_manager", None)
+    if callable(getattr(type(provider_manager), "chat_completion_with_retry", None)):
+        cycle.provider_manager = _MeteredDarwinProviderManager(provider_manager)
 
 
 # ---------------------------------------------------------------------------
@@ -288,6 +327,67 @@ _USAGE_PHASE_OUTPUTS: tuple[str, ...] = (
 )
 
 
+class DarwinUsage:
+    """Settled provider attempts from one turn or streaming segment."""
+
+    def __init__(self, tally: UsageTally | None = None) -> None:
+        self.records: list[dict[str, Any]] = []
+        self._tally = tally
+
+    @contextmanager
+    def track(self):
+        token = _usage_observer.set(self)
+        try:
+            yield
+        finally:
+            _usage_observer.reset(token)
+
+    def observe(self, provider: str, model: str, response: Any) -> None:
+        # An exhausted retry or a cancelled request can lack usage evidence.
+        record = {"provider": provider, "model": model, "timestamp": datetime.now(timezone.utc).isoformat()}
+        try:
+            from llmcore.agents.cognitive.phases.usage import extract_usage
+
+            if usage := extract_usage(response, provider, model):
+                record.update(usage.model_dump())
+        except Exception as exc:
+            logger.debug("Could not read Darwin provider usage (%s)", type(exc).__name__)
+        self.add(record)
+
+    def add(self, record: dict[str, Any]) -> None:
+        self.records.append(record)
+        if self._tally is None:
+            return
+        route = UsageRoute.observed(record["provider"], record["model"])
+        if "prompt_tokens" not in record or "completion_tokens" not in record:
+            self._tally.record_unmetered(route=route)
+            return
+        self._tally.record_call(
+            record["prompt_tokens"], record["completion_tokens"],
+            route=route, cost_usd=nonnegative_usd(record["cost"]),
+        )
+        self._tally.record_token_details(record, route=route)
+
+    def summary(self, start: int = 0) -> dict[str, int | float | None]:
+        records = self.records[start:]
+        costs = [cost for row in records if (cost := nonnegative_usd(row.get("cost"))) is not None]
+        return {
+            "model_attempts": len(records),
+            "unmetered_attempts": sum(
+                not (row.get("total_tokens") or row.get("prompt_tokens") or row.get("completion_tokens"))
+                for row in records
+            ),
+            "input_tokens": sum(row.get("prompt_tokens", 0) for row in records),
+            "output_tokens": sum(row.get("completion_tokens", 0) for row in records),
+            "total_tokens": sum(
+                row.get("total_tokens") or (row.get("prompt_tokens", 0) + row.get("completion_tokens", 0))
+                for row in records
+            ),
+            "priced_attempts": len(costs),
+            "estimated_cost_usd": sum(costs) if costs else None,
+        }
+
+
 def usage_records_from_iterations(iterations: Any) -> list[dict[str, Any]]:
     """Build ``record_agent_usage`` records from cycle iterations.
 
@@ -343,9 +443,9 @@ def usage_records_from_iterations(iterations: Any) -> list[dict[str, Any]]:
 
 
 async def record_darwin_usage(
-    llmcore: Any, session_id: str, iterations: Any
+    llmcore: Any, session_id: str, iterations: Any, *, observed: DarwinUsage | None = None, after_iteration: int = 0,
 ) -> int:
-    """Best-effort flush of Darwin iteration usage into the llmcore session.
+    """Persist provider attempts or fall back to usage on completed phases.
 
     Never raises — usage telemetry must not break a turn.  Older llmcore
     builds without ``record_agent_usage`` are silently skipped.
@@ -356,16 +456,25 @@ async def record_darwin_usage(
         session_id: llmcore session id the run wrote its episodes under.
         iterations: ``EnhancedAgentState.iterations`` (or a new-since-cursor
             slice for segmented streams).
+        observed: Attempt collector scoped to this turn or streaming segment.
+        after_iteration: Earlier phase records already belong to other runs.
 
     Returns:
         Number of records flushed (0 on no usage, missing API, or failure).
     """
     try:
+        if observed is not None and observed.records:
+            records = observed.records
+        else:
+            records = usage_records_from_iterations(
+                iteration for iteration in iterations or ()
+                if getattr(iteration, "iteration_number", after_iteration + 1) > after_iteration
+            )
+            if observed is not None:
+                for record in records:
+                    observed.add(record)
         recorder = getattr(llmcore, "record_agent_usage", None)
-        if recorder is None:
-            return 0
-        records = usage_records_from_iterations(iterations)
-        if not records:
+        if recorder is None or not records:
             return 0
         await recorder(session_id, records)
         return len(records)
@@ -442,6 +551,7 @@ async def stream_cognitive_updates(
     skip_validation: bool = True,
     effort: str | None = None,
     listed_effort: bool = False,
+    usage: DarwinUsage | None = None,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
 
@@ -467,6 +577,7 @@ async def stream_cognitive_updates(
             handler remains the real gate.
         effort: Validated reasoning effort for the direct provider and model.
         listed_effort: Use the effort parameter from the provider's live catalog.
+        usage: Optional collector for provider attempts made in this stream.
 
     Yields:
         One :func:`normalize_streaming_update` dict per Darwin iteration.
@@ -511,7 +622,12 @@ async def stream_cognitive_updates(
     iterations = getattr(agent_state, "iterations", ())
     last_iteration = iterations[-1] if iterations else None
     async with aclosing(cycle.run_streaming(**kwargs)) as updates:
-        async for update in updates:
+        while True:
+            with usage.track() if usage is not None else nullcontext():
+                try:
+                    update = await anext(updates)
+                except StopAsyncIteration:
+                    return
             normalized = normalize_streaming_update(update)
             iterations = getattr(agent_state, "iterations", ())
             if iterations and (iteration := iterations[-1]) is not last_iteration:

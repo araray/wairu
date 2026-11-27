@@ -162,7 +162,7 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
             rows.extend(fallback or [("Saved conversation", "No persisted call usage available")])
         darwin_calls = _darwin_calls(darwin)
         if darwin_calls:
-            rows.extend(_saved_usage_rows("Saved Darwin phases", darwin_calls, client))
+            rows.extend(_saved_usage_rows("Saved Darwin attempts", darwin_calls, client))
         rows.extend(coding)
         rows.extend(swarm)
         rows.extend(provider_tools)
@@ -885,8 +885,17 @@ def _darwin_calls(saved) -> list[_Call]:
     interactions = _metadata(saved).get("interactions")
     if not isinstance(interactions, list):
         return []
-    return [_Call.from_record(row, row.get("timestamp"), source="Darwin phase")
-            for row in interactions if isinstance(row, Mapping) and row.get("source") == "darwin"]
+    calls = []
+    for row in interactions:
+        if not isinstance(row, Mapping) or row.get("source") != "darwin":
+            continue
+        if row.get("total_tokens") == 0 and not (row.get("prompt_tokens") or row.get("completion_tokens")):
+            # llmcore stores missing attempt usage as zero-filled interaction fields.
+            route = {key: row.get(key) for key in ("provider", "model")}
+            calls.append(_Call.from_record(route, row.get("timestamp"), source="unavailable"))
+        else:
+            calls.append(_Call.from_record(row, row.get("timestamp"), source="Darwin phase"))
+    return calls
 
 
 @dataclass
@@ -1545,7 +1554,8 @@ def _run_tally(session, main: UsageTally | None) -> tuple[UsageTally | None, Usa
 
 def usage_turn_number(session) -> int:
     tally = _tally(session)
-    return tally.turns if tally is not None else 0
+    darwin = getattr(session, "_darwin_usage_tally", None)
+    return (tally.turns if tally is not None else 0) + (darwin.turns if isinstance(darwin, UsageTally) else 0)
 
 
 def _calls(counted: int, unmetered: int) -> str:
@@ -1597,8 +1607,24 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
         if run.provider_tools:
             rows.append(("This run · provider tools", _provider_tool_counts(run.provider_tools)))
         rows.extend(_live_route_rows("This run", run.routes, calls, run.partial_calls))
+    darwin = getattr(session, "_darwin_usage_tally", None)
+    darwin_turn = isinstance(darwin, UsageTally) and getattr(session, "_darwin_usage_turn", None) == getattr(
+        session, "_turn_count", None,
+    ) and darwin.turns > 0
+    if scope != "last" and isinstance(darwin, UsageTally) and (calls := darwin.calls + darwin.unmetered_calls):
+        rows.extend([
+            ("This run · Darwin attempts", _calls(darwin.calls, darwin.unmetered_calls)),
+            ("This run · Darwin input / output", f"{darwin.input_tokens:,} / {darwin.output_tokens:,} tokens"),
+            ("This run · Darwin estimate", _live_cost(darwin.cost_usd, darwin.priced_calls, calls)),
+        ])
+        rows.extend(_live_token_detail_rows("This run · Darwin", darwin.token_details, calls))
     if scope != "run":
-        if current_turn_meter is not False and tally is not None and (tally.turn_calls or tally.turn_unmetered_calls):
+        if current_turn_meter is not False and darwin_turn:
+            name = "Current turn" if current_turn_meter is not None else "Last turn"
+            counts = f"in {darwin.turn_input_tokens:,} / out {darwin.turn_output_tokens:,}"
+            calls = _calls(darwin.turn_calls, darwin.turn_unmetered_calls)
+            rows.append((f"{name} · Darwin", f"{counts} · {calls} attempts"))
+        elif current_turn_meter is not False and tally is not None and (tally.turn_calls or tally.turn_unmetered_calls):
             name = "Current turn" if current_turn_meter else "Last turn"
             calls = tally.turn_calls + tally.turn_unmetered_calls
             counts = f"in {tally.turn_input_tokens:,} / out {tally.turn_output_tokens:,}"
@@ -1616,7 +1642,8 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
                 name, tally.turn_routes, calls, tally.turn_partial_calls,
             ))
         elif current_turn_meter is not None:
-            rows.append(("Current turn · Lite", "No settled Lite usage observed yet"))
+            engine = "Darwin" if getattr(session, "active_engine", None) == "darwin" else "Lite"
+            rows.append((f"Current turn · {engine}", f"No settled {engine} usage observed yet"))
         if current_turn_meter is not False:
             rows.extend(_attribution(session))
     if not rows and scope:

@@ -464,6 +464,7 @@ def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path
 
 def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, monkeypatch, darwin_provider):
     from llmcore.api import LLMCore
+    from llmcore.exceptions import ProviderError
     from llmcore.providers.manager import ProviderManager
 
     from wairu.cli.main import app
@@ -471,6 +472,7 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
     provider, config = darwin_provider
     config.write_text(
         config.read_text().replace("skip_validation=true", "skip_validation=false")
+        .replace('[llmcore]', '[llmcore]\nprovider_retry_base_delay_seconds=0.0')
         + '\n[providers.fixture]\ntype="openai"\n'
     )
     provider.get_supported_parameters.return_value = {"effort": {"enum": ["high"]}}
@@ -480,35 +482,46 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
     retry = ProviderManager.chat_completion_with_retry
     phases = []
     failures = []
+    saved = []
+    record_usage = LLMCore.record_agent_usage
 
     async def observed_retry(manager, instance, *, operation, **kwargs):
         phases.append(operation)
-        assert instance is provider
         try:
             return await retry(manager, instance, operation=operation, **kwargs)
         except Exception as exc:
             failures.append(str(exc))
             raise
 
+    async def save_usage(client, session_id, records):
+        await record_usage(client, session_id, records)
+        saved.append(await client.get_session_token_stats(session_id))
+
     monkeypatch.setattr(ProviderManager, "chat_completion_with_retry", observed_retry)
+    monkeypatch.setattr(LLMCore, "record_agent_usage", save_usage)
     (tmp_path / "target.txt").write_text("check result\n")
 
     async def respond(*, model, effort, **kwargs):
         assert model == "team/reasoner" and effort == "high"
         assert "temperature" not in kwargs
         phase = phases[-1]
+        usage = {"prompt_tokens": 10, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 3}}
         if phase == "cognitive.think":
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "type": "function", "id": "read-once",
                 "function": {"name": "read_file", "arguments": '{"path":"target.txt"}'},
-            }]}}
+            }]}, "usage": usage}
+        if phase == "cognitive.finalize":
+            if provider.chat_completion.await_count == 5:
+                raise ProviderError("fixture", "Retry this request", status_code=503)
+            usage = {"prompt_tokens": 100, "completion_tokens": 9}
         content = {
             "cognitive.plan": "1. Read target.txt.\n2. Report the result.",
             "cognitive.validate": "APPROVED: yes\nCONFIDENCE: high",
             "cognitive.reflect": "STEP_COMPLETED: no\nPROGRESS: 0.3",
             "cognitive.finalize": "The check result was present.",
         }[phase]
-        return {"message": {"role": "assistant", "content": content}}
+        return {"message": {"role": "assistant", "content": content}, "usage": usage}
 
     provider.chat_completion.side_effect = respond
     result = CliRunner().invoke(app, [
@@ -520,6 +533,14 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
     assert output["engine"] == "darwin" and output["terminal_mode"] == "forced"
     assert output["response"] == "The check result was present."
     assert output["tool_calls"] == [{"name": "read_file", "approved": True, "ok": True}]
+    assert output["tokens_used"] == 165
+    assert output["usage"] == {
+        "model_attempts": 6, "unmetered_attempts": 1, "input_tokens": 140, "output_tokens": 25,
+        "total_tokens": 165, "priced_attempts": 0, "estimated_cost_usd": None,
+    }
+    [stats] = saved
+    assert stats.total_tokens == 165 and stats.interaction_count == 6
+    assert stats.total_cached_tokens == 12
     assert phases == [
         "cognitive.plan", "cognitive.think", "cognitive.validate", "cognitive.reflect", "cognitive.finalize",
     ]
@@ -539,7 +560,10 @@ def darwin_without_tools(darwin_provider, monkeypatch):
 
     async def respond(*, tools=None, **kwargs):
         sent.append([tool.name for tool in tools or ()])
-        return {"message": {"role": "assistant", "content": "Final Answer: Finished without tools."}}
+        return {
+            "message": {"role": "assistant", "content": "Final Answer: Finished without tools."},
+            "usage": {"prompt_tokens": 8, "completion_tokens": 2},
+        }
 
     provider.chat_completion.side_effect = respond
     yield config
@@ -577,3 +601,5 @@ async def test_bounded_fly_darwin_preserves_the_empty_host_catalog(darwin_withou
         result = await session._run_darwin_iteration()
     assert result["engine"] == "darwin" and result["response"] == "Finished without tools.", result
     assert result["goal_complete"] is True and result["tools_executed"] == []
+    assert result["usage"]["model_attempts"] > 0
+    assert result["tokens_used"] == result["usage"]["model_attempts"] * 10

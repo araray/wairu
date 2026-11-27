@@ -1098,6 +1098,7 @@ async def _run_headless_darwin(
 
     response = clean_assistant_text(result.response)
     if output_format in ("json", "jsonl"):
+        usage = getattr(result, "usage", None)
         payload = {
             "response": response,
             "session_id": session_id,
@@ -1108,7 +1109,8 @@ async def _run_headless_darwin(
             # llmcore's raw stop signal (finish_tool / forced_finalize /
             # max_iterations / ...) behind the terminal_mode mapping.
             "termination_reason": getattr(result, "termination_reason", None),
-            "tokens_used": await _tokens_used(llmcore, session_id),
+            "tokens_used": usage["total_tokens"] if usage else await _tokens_used(llmcore, session_id),
+            **({"usage": usage} if usage else {}),
             "tool_calls": result.tool_calls,
         }
         if not response:

@@ -379,11 +379,6 @@ class AutonomousSession:
         self._darwin_observability: Optional[Any] = None
         self._darwin_observability_sink: Optional[Any] = None
         self._darwin_observability_cursor = 0
-        # 2.7 usage accounting: iterations already flushed to llmcore's
-        # session interactions via record_agent_usage (cursor keyed to the
-        # agent-state object so a fresh state restarts the count).
-        self._darwin_usage_state_key: Optional[int] = None
-        self._darwin_usage_recorded = 0
         # W0: shared Grimoire control plane — the runtime owns the layered
         # instance; _grimoire aliases runtime.grimoire (the facade handed to
         # LLMCore.create and every grimoire consumer in this session).
@@ -2130,6 +2125,9 @@ class AutonomousSession:
         if self._darwin_manager is None:
             return self._darwin_unavailable_result()
 
+        from wairu.sessions.darwin_stream import DarwinUsage, record_darwin_usage
+
+        usage = DarwinUsage()
         try:
             self._darwin_pending_tool_approval = []
             self._reset_darwin_tool_results()
@@ -2155,10 +2153,17 @@ class AutonomousSession:
             run_kwargs["agent_state"] = self._agent_state
             previous_iteration = self._agent_state.iteration_count
 
-            result = await self._darwin_manager.run(**run_kwargs)
-            result_agent_state = self._result_value(result, "agent_state", None)
-            if result_agent_state is not None:
-                self._agent_state = result_agent_state
+            try:
+                with usage.track():
+                    result = await self._darwin_manager.run(**run_kwargs)
+                result_agent_state = self._result_value(result, "agent_state", None)
+                if result_agent_state is not None:
+                    self._agent_state = result_agent_state
+            finally:
+                await record_darwin_usage(
+                    self._llmcore, run_kwargs["session_id"], getattr(self._agent_state, "iterations", None),
+                    observed=usage, after_iteration=previous_iteration,
+                )
 
             response_text = self._result_value(result, "final_answer", "")
             error = self._result_value(result, "error", None)
@@ -2217,10 +2222,11 @@ class AutonomousSession:
                 result_dict["pending_tool_approval"] = pending_approval
             if observability_events:
                 result_dict["darwin_observability_events"] = observability_events
+            self._apply_darwin_usage(result_dict, usage.summary())
             return result_dict
         except Exception as e:
             logger.exception("Darwin iteration failed")
-            return {
+            failure = {
                 "iteration": self._iteration,
                 "phase": "error",
                 "response": "",
@@ -2237,6 +2243,18 @@ class AutonomousSession:
                 "model": self.model,
                 "darwin_iterations": 0,
             }
+            self._apply_darwin_usage(failure, usage.summary())
+            return failure
+
+    def _apply_darwin_usage(self, result: dict, usage: dict) -> None:
+        if not usage["model_attempts"]:
+            return
+        result["usage"] = usage
+        result["tokens"] = result["tokens_used"] = usage["total_tokens"]
+        cost = usage["estimated_cost_usd"]
+        result["pricing_available"] = cost is not None
+        result["cost"] = cost or 0.0
+        self._total_cost += result["cost"]
 
     def _darwin_unavailable_result(self) -> dict:
         """Build a standard iteration result for unavailable Darwin execution."""
@@ -2328,11 +2346,14 @@ class AutonomousSession:
             return
 
         from wairu.sessions.darwin_state import bind_darwin_state
-        from wairu.sessions.darwin_stream import stream_cognitive_updates
+        from wairu.sessions.darwin_stream import DarwinUsage, record_darwin_usage, stream_cognitive_updates
 
         self._agent_state = bind_darwin_state(
             self._agent_state, goal=self.goal, session_id=f"fly-{self.session_id}",
         )
+        previous_iteration = self._agent_state.iteration_count
+        usage = DarwinUsage()
+        accounted = 0
 
         self._darwin_pending_tool_approval = []
         self._reset_darwin_tool_results()
@@ -2359,6 +2380,7 @@ class AutonomousSession:
             # profile maps to an llmcore builtin (None = default persona).
             persona=self._persona_llmcore_id(),
             skip_validation=skip_validation,
+            usage=usage,
         )
         self._deferred_tool_approvals.begin_attempt()
         try:
@@ -2383,6 +2405,8 @@ class AutonomousSession:
                     result["correlation_id"] = correlation_id
                     result["streaming"] = True
                     result["is_final"] = True
+                    self._apply_darwin_usage(result, usage.summary(accounted))
+                    accounted = len(usage.records)
                     with correlation_scope(correlation_id):
                         await self._post_iteration(result)
                     yield result
@@ -2390,6 +2414,8 @@ class AutonomousSession:
 
                 self._iteration += 1
                 result = self._darwin_streaming_result(update)
+                self._apply_darwin_usage(result, usage.summary(accounted))
+                accounted = len(usage.records)
                 result["correlation_id"] = correlation_id
                 if resource_warning:
                     result["resource_warning"] = resource_warning
@@ -2400,44 +2426,14 @@ class AutonomousSession:
                     return
         finally:
             self._deferred_tool_approvals.end_attempt()
-            await stream.aclose()
-            # 2.7: flush THIS segment's per-phase token/cost usage into the
-            # llmcore session (best-effort) so token stats cover Darwin runs.
-            await self._flush_darwin_usage()
-
-    async def _flush_darwin_usage(self) -> None:
-        """Flush new Darwin iteration usage into the llmcore session (2.7).
-
-        Called at every streaming-segment end.  The enhanced agent state
-        accumulates ``CycleIteration`` records across segments, so a cursor
-        (reset when the state object changes) ensures each iteration's
-        per-phase ``PhaseUsage`` is recorded exactly once via
-        ``LLMCore.record_agent_usage`` — best-effort, log-on-failure.
-        """
-        state = self._agent_state
-        if state is None or self._llmcore is None:
-            return
-        state_key = id(state)
-        if self._darwin_usage_state_key != state_key:
-            self._darwin_usage_state_key = state_key
-            self._darwin_usage_recorded = 0
-        iterations = list(getattr(state, "iterations", None) or [])
-        new_iterations = iterations[self._darwin_usage_recorded :]
-        if not new_iterations:
-            return
-        self._darwin_usage_recorded = len(iterations)
-
-        from wairu.sessions.darwin_stream import record_darwin_usage
-
-        flushed = await record_darwin_usage(
-            self._llmcore, f"fly-{self.session_id}", new_iterations
-        )
-        if flushed:
-            logger.debug(
-                "Recorded %d Darwin usage record(s) for session fly-%s",
-                flushed,
-                self.session_id,
-            )
+            try:
+                await stream.aclose()
+            finally:
+                await record_darwin_usage(
+                    self._llmcore, f"fly-{self.session_id}", getattr(self._agent_state, "iterations", None),
+                    observed=usage, after_iteration=previous_iteration,
+                )
+                self._total_cost += usage.summary(accounted)["estimated_cost_usd"] or 0.0
 
     def _darwin_streaming_result(self, update: dict[str, Any]) -> dict[str, Any]:
         """Map one normalized streaming update onto the iteration-result shape.

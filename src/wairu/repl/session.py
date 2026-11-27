@@ -423,6 +423,8 @@ class REPLSession:
         self._turn_count = 0
         self._turn_sequence = 0
         self._tokens_used = 0
+        self._darwin_usage_tally = UsageTally()
+        self._darwin_usage_turn: int | None = None
         # S-3: correlation id of each turn this run (turn number → id);
         # read back by /cost for per-turn attribution.
         self._turn_correlation_ids: dict[int, str] = {}
@@ -3181,6 +3183,7 @@ class REPLSession:
         """
         from wairu.sessions.darwin_stream import (
             DARWIN_INTERRUPTED_MESSAGE,
+            DarwinUsage,
             record_darwin_usage,
             stream_cognitive_updates,
         )
@@ -3211,6 +3214,9 @@ class REPLSession:
         else:
             console.print(f"[dim]{note} → darwin engine[/dim]")
         final_reason: Optional[str] = None
+        self._darwin_usage_turn = self._turn_count
+        self._darwin_usage_tally.begin_turn()
+        usage = DarwinUsage(self._darwin_usage_tally)
         updates = stream_cognitive_updates(
             manager,
             agent_state=state,
@@ -3222,6 +3228,7 @@ class REPLSession:
             skip_validation=skip_validation,
             effort=self.reasoning_effort if route is None else None,
             listed_effort=listed_effort,
+            usage=usage,
         )
         # The legacy cycle can act before its first update. Only pre-cycle
         # setup can establish that switching to Lite is safe.
@@ -3241,7 +3248,7 @@ class REPLSession:
             return _UnavailableReply(DARWIN_INTERRUPTED_MESSAGE)
         finally:
             await record_darwin_usage(
-                self._llmcore, darwin_session_id, getattr(state, "iterations", None)
+                self._llmcore, darwin_session_id, getattr(state, "iterations", None), observed=usage
             )
 
         # The cycle's synthesized answer lives on EnhancedAgentState.final_answer
@@ -3347,7 +3354,7 @@ class REPLSession:
         try:
             from wairu.sessions.usage import format_usage_footer
 
-            tally = self._usage_tally()
+            tally = self._darwin_usage_tally if self._darwin_usage_turn == self._turn_count else self._usage_tally()
             if tally is None:
                 return
             self._tokens_used += tally.turn_total_tokens

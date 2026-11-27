@@ -77,6 +77,7 @@ class DarwinHeadlessResult:
     termination_reason: Optional[str] = None
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     error: Optional[str] = None
+    usage: dict[str, int | float | None] = field(default_factory=dict)
 
 
 async def run_headless_darwin_turn(
@@ -134,6 +135,7 @@ async def run_headless_darwin_turn(
         DarwinUnavailable: When setup fails before cycle entry.
     """
     from wairu.sessions.darwin_stream import (
+        DarwinUsage,
         build_darwin_tool_handler,
         keep_wairu_tool_catalog,
         record_darwin_usage,
@@ -212,6 +214,7 @@ async def run_headless_darwin_turn(
     final_error: Optional[str] = None
     final_reason: Optional[str] = None
     stream_failed = False
+    usage = DarwinUsage()
     updates = stream_cognitive_updates(
         manager,
         agent_state=state,
@@ -223,6 +226,7 @@ async def run_headless_darwin_turn(
         skip_validation=skip_validation,
         effort=effort,
         listed_effort=listed_effort,
+        usage=usage,
     )
     try:
         async with aclosing(updates):
@@ -236,7 +240,7 @@ async def run_headless_darwin_turn(
         final_error = str(e)
         logger.warning("Headless Darwin stream interrupted (%s)", type(e).__name__)
     finally:
-        await record_darwin_usage(llmcore, session_id, getattr(state, "iterations", None))
+        await record_darwin_usage(llmcore, session_id, getattr(state, "iterations", None), observed=usage)
 
     reason = getattr(state, "termination_reason", None) or final_reason
     answer = "" if stream_failed else (getattr(state, "final_answer", None) or "").strip()
@@ -252,6 +256,7 @@ async def run_headless_darwin_turn(
         termination_reason=_reason_text(reason),
         tool_calls=executed,
         error=final_error,
+        usage=usage.summary(),
     )
 
 

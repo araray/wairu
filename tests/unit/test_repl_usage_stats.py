@@ -1207,6 +1207,16 @@ async def test_repl_darwin_turn_persists_phase_usage_for_session_view(monkeypatc
     assert reply == (darwin_stream.DARWIN_INTERRUPTED_MESSAGE if interrupted else "settled")
     assert client.recorded[0]["timestamp"] == "2026-08-01T00:00:00+00:00"
     rows = dict(await usage_rows(session(client), "session"))
-    assert rows["Saved Darwin phases"] == "1 record · 1 Darwin phase"
+    assert rows["Saved Darwin attempts"] == "1 record · 1 Darwin phase"
     assert rows["Recorded cache read"] == "20 tokens · 1/1 records · 50.0% of input where known"
     assert rows["Recorded cache write"] == "8 tokens · 1/1 records"
+    last = dict(await usage_rows(instance, "last"))
+    assert "in 40 / out 5" in last["Last turn · Darwin"]
+    assert "Last turn · Lite" not in last
+    client.sessions["repl-darwin-owner"].metadata["interactions"].append(
+        {"source": "darwin", "provider": "alpha", "model": "a",
+         "prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+    )
+    retry = dict(await usage_rows(instance, "session"))
+    assert retry["Saved Darwin attempts"] == "2 records · 1 Darwin phase, 1 incomplete"
+    assert retry["Recorded input / output"] == rows["Recorded input / output"]
