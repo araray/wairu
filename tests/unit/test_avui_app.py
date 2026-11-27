@@ -1965,7 +1965,7 @@ asyncio.run(WairuAvui(ReviewSession()).run())
     )
 
 
-@pytest.mark.parametrize("action", ["timeline", "lineage", "watch", "history"])
+@pytest.mark.parametrize("action", ["timeline", "lineage", "watch", "history", "find"])
 def test_real_terminal_reads_swarm_timeline_during_pending_approval(tmp_path, action):
     import os
     import sys
@@ -1979,6 +1979,12 @@ def test_real_terminal_reads_swarm_timeline_during_pending_approval(tmp_path, ac
                    expected_tail=0, command="open", kind="batch.opened",
                    body={"version": 1, "items": ["private task"], "session_id": "original-session",
                          "description": "Recorded review"})
+    if action == "find":
+        journal.append(stream=batch, workspace=str(tmp_path), parent="original-session", category="swarm",
+                       expected_tail=1, command="result", kind="member.result",
+                       body={"ordinal": 1, "generation": 1, "result": {
+                           "ok": True, "summary": ("Before the matched page.\n" * 75) + "Retry finding.",
+                       }})
     if action == "history":
         from wairu.sessions.swarm_view import SWARM_BATCH_PAGE_SIZE
 
@@ -1993,7 +1999,9 @@ from wairu.tui.avui_app import WairuAvui
 
 asyncio.run(WairuAvui(ReviewSession()).run())
 """
-    selector = batch if action == "watch" else f"{batch}/1" if action == "lineage" else f"{batch} --member 1"
+    selector = {
+        "watch": batch, "lineage": f"{batch}/1", "find": f'"retry finding" --batch {batch}',
+    }.get(action, f"{batch} --member 1")
     command = "/swarm watch" if action == "history" else f"/swarm {action} {selector}"
     heading = b"Original assignment" if action == "lineage" else b"Roster admitted"
     actions = [
@@ -2008,6 +2016,13 @@ asyncio.run(WairuAvui(ReviewSession()).run())
             ((b"Swarm history", b"Enter opens roster"), b"\x1b[B\r"),
             (b"Newer review", b"\x1b"),
         ])
+    elif action == "find":
+        actions.extend([
+            ((b"Swarm findings", b"Retry finding.", b"Enter reads result"), b"\r"),
+            ((b"page 2/2", b"Retry finding."), b"\x1b"),
+            ((b"Read-only roster", b"Esc history"), b"\x1b"),
+            ((b"Swarm findings", b"Enter reads result"), b"\x1b"),
+        ])
     elif action == "watch":
         actions.append((b"Read-only roster", b"\x1b"))
     else:
@@ -2020,7 +2035,7 @@ asyncio.run(WairuAvui(ReviewSession()).run())
         [sys.executable, "-c", program], {**os.environ, "TERM": "xterm-256color", "HOME": str(home)},
         actions, cwd=tmp_path, dimensions=(24, 80), line_input=False,
     )
-    assert len(journal.events(str(tmp_path), "swarm", batch)) == 1
+    assert len(journal.events(str(tmp_path), "swarm", batch)) == (2 if action == "find" else 1)
 
 
 def test_real_terminal_compares_reports_and_returns_to_the_roster(tmp_path):

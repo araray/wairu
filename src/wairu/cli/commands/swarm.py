@@ -456,6 +456,27 @@ def result(
     typer.echo(report)
 
 
+@app.command("find")
+def find(
+    query: str = typer.Argument(..., help="Literal phrase to find in completed worker reports."),
+    batch: str | None = typer.Option(None, "--batch", help="Search one saved batch."),
+    before: int | None = typer.Option(None, "--before", min=1, help="Resume at the supplied older-results cursor."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Find saved reports and get the exact result receipt and page for each hit."""
+    from wairu.sessions.swarm_finding_search import format_swarm_findings, search_swarm_findings
+
+    try:
+        result = search_swarm_findings(default_journal(), str(Path.cwd().resolve()), query, batch=batch, before=before)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if json_output:
+        hits = [{**hit.ref.coordinates(), "page": hit.page, "excerpt": hit.excerpt} for hit in result.hits]
+        typer.echo(json.dumps({"hits": hits, "next_before": result.next_before}, ensure_ascii=False))
+    else:
+        typer.echo(format_swarm_findings(result, prefix="wairu swarm"))
+
+
 @app.command("assignment")
 def assignment(
     batch_id: str,

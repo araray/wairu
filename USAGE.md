@@ -1414,6 +1414,14 @@ result. Use Left and Right to turn pages and `[` and `]` to move between saved
 generations. The foreground conversation and worker histories
 are separate. A completed job posts a link to its batch in AVUI.
 
+Use `/swarm find "retry behavior"` to search completed findings in this
+workspace, including earlier worker generations. Add `--batch BATCH_ID`
+to search one roster. Search matches a literal phrase without regard to case.
+In AVUI, press Enter on a match to open the page containing it. Esc returns
+through the roster to the search results. In a shell, use
+`wairu swarm find "retry behavior" [--json]` for the same search and exact
+generation, receipt, and page. Follow the older-matches cursor to continue.
+
 Select an active guarded worker in the AVUI `/tasks` swarm roster or in
 `wairu swarm attach` and press `L` to watch its current response. This also
 works on a read-only local shared host.

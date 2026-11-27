@@ -763,7 +763,7 @@ class WairuAvui:
             parts = command.split(maxsplit=2)
             self.inspection = asyncio.create_task(self._open_swarm_roster(parts[2] if len(parts) == 3 else ""))
         elif token == "swarm" and command.lower().split()[1:2] in (
-            ["assignment"], ["commit"], ["compare"], ["diff"], ["launch"], ["follow"], ["retry"], ["status"], ["result"],
+            ["assignment"], ["commit"], ["compare"], ["diff"], ["find"], ["launch"], ["follow"], ["retry"], ["status"], ["result"],
         ):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -2680,7 +2680,7 @@ class WairuAvui:
         read_scope = getattr(getattr(self.session, "_swarm", None), "active_batch_scope", None)
         return read_scope() if callable(read_scope) else None
 
-    async def _open_swarm_roster(self, args="", *, scope=None, history=None):
+    async def _open_swarm_roster(self, args="", *, scope=None, history=None, finding=None):
         from wairu.repl.commands import _escape_terminal_controls
         from wairu.tui.swarm_inspector import SwarmInspector
 
@@ -2712,6 +2712,8 @@ class WairuAvui:
             watch = self.swarm_roster_watch = asyncio.create_task(view.follow_in_owner())
             self.member_actions.add(watch)
             watch.add_done_callback(self.member_actions.discard)
+            if finding is not None:
+                view._request_result(finding.ref, finding.page)
         except (OSError, ValueError, sqlite3.Error) as exc:
             message = _escape_terminal_controls(str(exc))
             if history is not None and self.swarm_history is history:
@@ -2719,21 +2721,33 @@ class WairuAvui:
             elif history is None:
                 self._show_report(message, TranscriptStatus.FAILED)
 
-    async def _open_swarm_history(self, active):
+    async def _open_swarm_history(self, active, *, find=None):
         from wairu.sessions.swarm_view import read_swarm_batch_page
         from wairu.tui.swarm_history import SwarmHistory
 
         journal, workspace = active[:2] if active else (default_journal(), str(Path.cwd().resolve()))
-        page = await asyncio.to_thread(read_swarm_batch_page, journal, workspace)
+        before = None
+        if find is None:
+            page = await asyncio.to_thread(read_swarm_batch_page, journal, workspace)
+        else:
+            from wairu.sessions.swarm_finding_search import parse_swarm_find, search_swarm_findings
+
+            query, options = parse_swarm_find(find)
+            before = options.get("before")
+            page = await asyncio.to_thread(search_swarm_findings, journal, workspace, query, **options)
         if not self._closing:
-            view = SwarmHistory(journal, workspace, page, self._select_swarm_history, self._close_swarm_history)
+            view = SwarmHistory(journal, workspace, page, self._select_swarm_history, self._close_swarm_history, before=before)
             self._mount_view(view, view.selection)
             self.swarm_history = view
 
-    def _select_swarm_history(self, view, batch):
+    def _select_swarm_history(self, view, item):
+        from wairu.sessions.swarm_finding_search import SwarmFinding
+
         if self.swarm_history is view and (self.inspection is None or self.inspection.done()):
+            finding = item if isinstance(item, SwarmFinding) else None
+            batch = finding.ref.batch if finding else item
             scope = view.journal, view.workspace, batch
-            self.inspection = asyncio.create_task(self._open_swarm_roster(scope=scope, history=view))
+            self.inspection = asyncio.create_task(self._open_swarm_roster(scope=scope, history=view, finding=finding))
 
     def _close_swarm_history(self, view):
         asyncio.get_running_loop().call_soon(self._finish_swarm_history, view)
@@ -2779,6 +2793,9 @@ class WairuAvui:
                 return
             elif action == "compare":
                 await self._open_swarm_comparison(args)
+                return
+            elif action == "find":
+                await self._open_swarm_history(None, find=args)
                 return
             elif action == "launch":
                 launch = OperatorSwarmLaunch.for_session(self.session, args)

@@ -323,15 +323,22 @@ def worker_result_ref(batch: str, ordinal: int, attempt: dict) -> WorkerResultRe
     return None
 
 
-def worker_result_page(ref: WorkerResultRef, attempt: dict, page: int) -> WorkerResultPage:
-    if (ref.generation, ref.receipt) != (attempt.get("generation", 1), attempt.get("result_sequence")):
-        raise ValueError("The worker result receipt changed. Inspect the requested generation again.")
-    result = attempt["result"]
+def worker_result_text(result: dict) -> str:
     sections = [result["summary"]] if result.get("summary") else []
     if result.get("error"):
         sections.append(f"Error\n{result['error']}")
-    output = _CONTROL.sub("", "\n\n".join(sections).replace("\r\n", "\n"))
-    count = max(1, (len(output) + _RESULT_PAGE_CHARS - 1) // _RESULT_PAGE_CHARS)
+    return _CONTROL.sub("", "\n\n".join(sections).replace("\r\n", "\n"))
+
+
+def worker_result_page_number(offset: int) -> int:
+    return offset // _RESULT_PAGE_CHARS + 1
+
+
+def worker_result_page(ref: WorkerResultRef, attempt: dict, page: int) -> WorkerResultPage:
+    if (ref.generation, ref.receipt) != (attempt.get("generation", 1), attempt.get("result_sequence")):
+        raise ValueError("The worker result receipt changed. Inspect the requested generation again.")
+    output = worker_result_text(attempt["result"])
+    count = worker_result_page_number(max(0, len(output) - 1))
     if not 1 <= page <= count:
         raise ValueError(f"Use a result page from 1 through {count}.")
     offset = (page - 1) * _RESULT_PAGE_CHARS
@@ -481,6 +488,11 @@ def swarm_batch_report(action: str, arguments: str) -> str:
         fields, pages = parse_swarm_comparison(arguments)
         results = read_worker_comparison(default_journal(), str(Path.cwd().resolve()), *fields, **pages)
         return format_swarm_comparison(results)
+    if action == "find":
+        from wairu.sessions.swarm_finding_search import format_swarm_findings, parse_swarm_find, search_swarm_findings
+
+        query, options = parse_swarm_find(arguments)
+        return format_swarm_findings(search_swarm_findings(default_journal(), str(Path.cwd().resolve()), query, **options))
     fields = arguments.split()
     if action == "status" and len(fields) != 1:
         raise ValueError("Use /swarm status [BATCH].")
