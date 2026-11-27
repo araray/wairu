@@ -53,6 +53,7 @@ from wairu.sessions.coding_receipts import (
     RECORDED_PROJECT_BINDING,
     WORKSPACE_EDIT_PERMISSION,
     CodingReceipts,
+    SavedAnswerNeedsReview,
     UnsettledTurn,
     archived_binding,
     pending_interactive,
@@ -507,6 +508,10 @@ class REPLSession:
         await self._follow_archive_binding(
             fallback=not has_saved_session, validate=True,
         )
+        if self._resume_coding_turn is None and self._record_coding_turns and self._requested_session:
+            from wairu.repl.recovery import pending_terminal_answer
+
+            self._resume_coding_turn = await pending_terminal_answer(self)
         if self._resume_coding_turn and not self._resume_coding_turn.archive_request:
             opening = self._resume_coding_turn.opened
             await self._rebuild_transcript_from_llmcore(
@@ -1744,6 +1749,8 @@ class REPLSession:
             receipts, lambda: self._execute_recorded_turn(receipts, recorder, spending=spending, swarm_retry=swarm_retry),
         )
         if request is not None:
+            if receipts.saved_answer_only:
+                raise SavedAnswerNeedsReview
             await self._finish_recorded_cancel(receipts, request)
         elif receipts.closed:
             await self._record_tool_text(receipts)
@@ -1934,7 +1941,9 @@ class REPLSession:
                         **({"output_truncated": True} if turn.output_truncated else {}),
                         before_insert=close_turn if receipts.steering_enabled or incomplete else None,
                     )
-                except SteeringAdvanced:
+                except SteeringAdvanced as exc:
+                    if receipts.saved_answer_only:
+                        raise SavedAnswerNeedsReview from exc
                     if receipts.exit_after_reply:
                         return ""
                     continue
@@ -1995,7 +2004,8 @@ class REPLSession:
     async def _resume_recorded_turn(self, receipts: CodingReceipts, *, swarm_retry=None) -> bool:
         previous_attempt = self._provider_attempts.latest
         try:
-            self._recorded_notice(f"Reopening recorded turn {receipts.id}")
+            action = "Recovering saved answer for" if receipts.saved_answer_only else "Reopening recorded turn"
+            self._recorded_notice(f"{action} {receipts.id}")
             async with AsyncExitStack() as capture, receipts.coordinate_interactive():
                 if callback := getattr(self._ui, "recorded_turn_preparing", None):
                     callback(receipts)
@@ -2054,6 +2064,8 @@ class REPLSession:
                     display_assistant_message(response)
             self._show_usage_footer()
             return not isinstance(response, _UnavailableReply)
+        except SavedAnswerNeedsReview:
+            self._recorded_notice("Turn is pending. Use /recovery to review what's needed next.")
         except UnsettledTurn as exc:
             self._recorded_error(exc, attempt=self._provider_attempts.since(previous_attempt))
         except ValueError as exc:

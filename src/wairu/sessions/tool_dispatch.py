@@ -77,6 +77,7 @@ from wairu.sessions.coding_receipts import (
     WORKER_SEARCH_TOOLS,
     CodingReceipts,
     RecordedOutputReader,
+    SavedAnswerNeedsReview,
     UnsettledTurn,
     editor_handoff_result,
     history_receipt,
@@ -2405,9 +2406,15 @@ class ToolDispatcher:
                 raise UnsettledTurn("instructions_unavailable", "Recorded instructions require compatible llmcore preparation")
             guidance = instructions["text"] or None
 
+        saved_answer_only = bool(receipts and receipts.saved_answer_only)
+        if saved_answer_only and (self._moderation is not None
+                                  or (receipts.opened.get("compaction") and receipts.context_pressure is None)):
+            raise SavedAnswerNeedsReview
         recovered = await self._lookup_saved_completion(receipts) if receipts else None
         if receipts:
             if recovered is None and receipts.inflight is not None:
+                if saved_answer_only:
+                    raise SavedAnswerNeedsReview
                 await receipts.recover_unsent_provider_attempt()
             receipts.check_pending(allow_saved_completion=recovered is not None)
 
@@ -3072,6 +3079,8 @@ class ToolDispatcher:
                          "tool_round_rejected": rejected_round, "tool_rejection": tool_rejection}
             empty_limit = limit_reached if repair_empty else None
             redraft = final_redraft_prompt(candidate, output_redraft=output_redraft, empty_limit=empty_limit)
+            if saved_answer_only and (tool_calls or rejected_round or tool_rejection or redraft):
+                raise SavedAnswerNeedsReview
             tool_route = None
             if tool_calls:
                 if cached and "tool_route" in cached:
@@ -3415,6 +3424,8 @@ class ToolDispatcher:
         tool_inventory: list[dict] | None = None, review_jobs=None, mcp_reader=None, output_redraft=False,
     ) -> Any:
         """Admit an exact request, using a smaller projection after a proved no-send."""
+        if receipts.saved_answer_only:
+            raise SavedAnswerNeedsReview
         from wairu.sessions.recorded_provider import record_provider_outcomes
         from wairu.sessions.recorded_throttle import ThrottleProbe, wait_for_throttle_retry
 

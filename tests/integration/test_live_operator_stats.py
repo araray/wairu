@@ -1,6 +1,7 @@
 """Inspect a live budgeted turn through its installed AVUI terminal."""
 
 import json
+import signal
 import sys
 import time
 from pathlib import Path
@@ -195,6 +196,80 @@ main()
             assert peer.process.wait(timeout=10) == 0
         turn.load()
         assert turn.closed["response"] == "Wairu route verified."
+    assert len(model.requests) == 1 and not model.failures
+
+
+@pytest.mark.parametrize("cut", ["saved-reply", "settled-reply", "tool-request"])
+def test_reopening_a_session_recovers_only_a_saved_terminal_answer(tmp_path, monkeypatch, cut):
+    pytest.importorskip("avui")
+    from llmcore.api import LLMCore
+
+    if not hasattr(LLMCore, "get_saved_chat_completion"):
+        pytest.skip("Requires llmcore saved completions")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    host = """
+import os
+import signal
+import sys
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+write = CodingReceipts.add
+boundary = sys.argv.pop(1)
+marker = Path(sys.argv.pop(1))
+
+async def cut_before_write(self, kind, key, **body):
+    if kind == boundary:
+        marker.write_text(self.id)
+        os.kill(os.getpid(), signal.SIGKILL)
+    return await write(self, kind, key, **body)
+
+CodingReceipts.add = cut_before_write
+main()
+"""
+    marker = tmp_path / "cut-turn"
+    (tmp_path / "source.txt").write_text("A saved tool request must remain pending.\n")
+    model = Script(use_tool=cut == "tool-request")
+    with fixture.serve(model) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
+        flags = ["--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite", "--provider", "deepseek",
+                 "--model", fixture.MODEL, "--session", "owner", "--record-turns", "--tui-backend", "avui"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        boundary = "turn.closed" if cut == "settled-reply" else "attempt.settled"
+        with Peer([sys.executable, "-B", "-c", host, boundary, str(marker), *flags],
+                  env, tmp_path, 45, tmp_path / "interrupted.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Reply with the fixture answer.\r")
+            assert peer.process.wait(timeout=30) == -signal.SIGKILL
+        turn = CodingReceipts(journal, str(tmp_path), marker.read_text(), parent="owner")
+        turn.load()
+        assert len(model.requests) == 1 and turn.closed is None
+        assert bool(turn.steps) is (cut == "settled-reply")
+        entry = str(Path(sys.executable).with_name("wairu"))
+        with Peer([entry, *flags], env, tmp_path, 45, tmp_path / "reopened.log") as peer:
+            peer.terminal(b"Enter sends")
+            if cut == "tool-request":
+                peer.send(b"/recovery\r")
+                peer.terminal(b"A saved reply matches the pending request.")
+            else:
+                peer.terminal(b"Recovering saved answer for")
+                peer.terminal(b"Wairu route verified.")
+            peer.send(b"/quit --after-turn\r")
+            assert peer.process.wait(timeout=10) == 0
+        turn.load()
+        if cut == "tool-request":
+            assert turn.closed is None and turn.inflight == 0 and not turn.effects and not turn.results
+        else:
+            assert turn.closed["response"] == "Wairu route verified."
+            assert bool(turn.reconciled_attempts) is (cut == "saved-reply")
     assert len(model.requests) == 1 and not model.failures
 
 

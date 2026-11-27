@@ -404,6 +404,10 @@ def matches_editor_handoff_result(result, tool, request, offer):
 PROVIDER_NO_SEND_SOURCES = ("capacity_queue", "spend_ledger")
 
 
+class SavedAnswerNeedsReview(RuntimeError):
+    """Reopening the conversation would require more than settling a terminal reply."""
+
+
 class CodingReceipts(JournalWriter):
     """Project the last model step and ordered tool receipts while holding a writer lease."""
 
@@ -426,6 +430,7 @@ class CodingReceipts(JournalWriter):
         self._on_receipt = on_receipt
         self.sealing_reply = False
         self.exit_after_reply = False
+        self.saved_answer_only = False
         self._reset_projection()
 
     def _reset_projection(self) -> None:
@@ -1952,7 +1957,7 @@ class CodingReceipts(JournalWriter):
                 yield
             except UnsettledTurn as exc:
                 diagnostic = {"state": exc.state, "detail": str(exc)}
-                if self.opened and self.blocked != diagnostic:
+                if self.opened and not self.saved_answer_only and self.blocked != diagnostic:
                     await self.add("recovery.blocked", str(self.tail), **diagnostic)
                 raise
 

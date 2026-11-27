@@ -12,7 +12,12 @@ from functools import partial
 from pathlib import Path
 from uuid import UUID
 
-from wairu.sessions.coding_archive import archive_turn, describe_archive, inspect_archive
+from wairu.sessions.coding_archive import (
+    archive_turn,
+    describe_archive,
+    inspect_archive,
+    read_bound_saved_completion,
+)
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.session_history import SessionSelection
@@ -46,6 +51,29 @@ def _pending(workspace: str, parent: str) -> CodingReceipts | None:
     except (FileNotFoundError, UninitializedJournal):
         pass
     return None
+
+
+async def pending_terminal_answer(session):
+    """Find a saved terminal reply when reopening a conversation on its existing route."""
+    client = session._llmcore
+    if client is None:
+        return None
+    try:
+        turn = await asyncio.to_thread(_pending, str(Path.cwd().resolve()), session.session_id)
+        if (turn is None or turn.opened["llmcore_session_id"] != session.llmcore_session_id
+                or turn.cancelled or turn.archive_request or turn.context_retry_stop
+                or turn.session_hook == "session_hook.started" or await asyncio.to_thread(turn.claimed)):
+            return None
+        if attempt := turn.recoverable_provider_attempt:
+            reply = await read_bound_saved_completion(client, attempt["completion"], session.llmcore_session_id)
+            if reply is None or reply.assistant.tool_calls:
+                return None
+        elif turn.inflight is not None or not turn.steps or turn.steps[max(turn.steps)]["calls"]:
+            return None
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    turn.saved_answer_only = True
+    return turn
 
 
 def _checked_review(review: RecoveryReview | None, args: str, command: str, review_command: str) -> RecoveryReview:
