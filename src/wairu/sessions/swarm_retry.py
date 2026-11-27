@@ -41,6 +41,8 @@ def parse_retry_options(tokens: list[str]) -> dict:
 
 
 def needs_replay_authority(member):
+    if (member.get("result") or {}).get("timed_out") is True:
+        return True
     if (member["state"] == "started" and member.get("dispatch_state") not in {"before_first_request", SAVED_TOOL_REQUEST}
             or member.get("sent_messages")):
         return True

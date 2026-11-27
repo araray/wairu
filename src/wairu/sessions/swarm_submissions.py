@@ -19,6 +19,7 @@ from wairu.sessions.swarm_continuations import (
     member_ref,
 )
 from wairu.sessions.swarm_index import parse_review_index
+from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_routes import (
     OPERATOR_REPLAY_SCOPE,
     MemberRoute,
@@ -32,7 +33,7 @@ from wairu.sessions.swarm_worktrees import ASSIGNMENT_ID, member_worktrees
 _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids",
     "model", "member_models", "role", "member_roles",
-    "preset", "worker", "member_workers", "member_worktrees", "code_index",
+    "preset", "worker", "member_workers", "member_worktrees", "code_index", "member_timeout_seconds",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
@@ -64,8 +65,10 @@ def read_manifest(path: Path, label: str):
         raise ValueError(f"Use a UTF-8 JSON {label} manifest") from exc
 
 
-def read_submission(path: Path, *, preset: str | None = None, code_index: str | None = None) -> dict:
-    return validate_submission(read_manifest(path, "swarm"), preset=preset, code_index=code_index)
+def read_submission(path: Path, *, preset: str | None = None, code_index: str | None = None,
+                    member_timeout: int | None = None) -> dict:
+    return validate_submission(read_manifest(path, "swarm"), preset=preset, code_index=code_index,
+                               member_timeout=member_timeout)
 
 
 def _manifest_route(value: str) -> str:
@@ -76,11 +79,18 @@ def _manifest_route(value: str) -> str:
     return canonical
 
 
-def validate_submission(args, *, preset: str | None = None, code_index: str | None = None) -> dict:
+def validate_submission(args, *, preset: str | None = None, code_index: str | None = None,
+                        member_timeout: int | None = None) -> dict:
     from wairu.plugins.swarm import _review_inputs
 
     if not isinstance(args, dict) or args.keys() - _FIELDS:
         raise ValueError("Use a JSON object with supported swarm manifest fields: " + ", ".join(sorted(_FIELDS)))
+    if member_timeout is not None:
+        if args.get("member_timeout_seconds", member_timeout) != member_timeout:
+            raise ValueError("The manifest member_timeout_seconds differs from --member-timeout")
+        args["member_timeout_seconds"] = member_timeout
+    if "member_timeout_seconds" in args:
+        check_member_timeout(args["member_timeout_seconds"])
     if "preset" in args and (not isinstance(args["preset"], str) or not args["preset"].strip()):
         raise ValueError("preset must be a nonempty swarm preset selector")
     if preset is not None:

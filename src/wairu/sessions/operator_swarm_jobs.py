@@ -97,7 +97,7 @@ def queue_swarm_follow(jobs, worker, instruction, request, *, config_path, expec
 
 def queue_operator_swarm(
     jobs, args, request, submission, *, config_path, budget, path=None, preset=None, code_index=None, preflight=None,
-    route_scopes=None, large_inline=False,
+    route_scopes=None, large_inline=False, member_timeout=None,
 ):
     from wairu.plugins.swarm import GENERATION_SECONDS
 
@@ -120,6 +120,8 @@ def queue_operator_swarm(
         argv.append(f"--preset={preset}")
     if path is not None and code_index is not None:
         argv.append(f"--code-index={code_index}")
+    if path is not None and member_timeout is not None:
+        argv.append(f"--member-timeout={member_timeout}")
     if budget is not None:
         argv.append(f"--budget={budget}")
     job = jobs.start(

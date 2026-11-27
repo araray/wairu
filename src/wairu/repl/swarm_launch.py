@@ -103,6 +103,8 @@ def _conversation_route(session) -> str | None:
 def _inline_submission(flags, default_route, tasks, continued, *, member_models=None, member_roles=None,
                        reviewed_preset=None, member_workers=None, member_worktrees=None):
     args = {"description": "Operator review", "prompt_template": "{{item}}", "items": list(tasks)}
+    if flags.member_timeout is not None:
+        args["member_timeout_seconds"] = flags.member_timeout
     if flags.code_index is not None:
         args["code_index"] = flags.code_index
     if continued:
@@ -205,6 +207,7 @@ LAUNCH_OPTIONS = {
     "--change-path": (1, True, "Include a literal path or directory in a Git change review"),
     "--review": (1, False, "Set the review focus for a Git change review"),
     "--budget": (1, False, "Use a workspace spending budget"),
+    "--member-timeout": (1, False, "Limit the running time of each reviewer in seconds"),
     "--code-index": (1, False, "Grant a keyword index as COLLECTION[@GENERATION]"),
     "--preset": (1, False, "Choose a configured swarm preset"),
     "--request-id": (1, False, "Use an explicit request ID"),
@@ -248,6 +251,13 @@ def _launch_flags(arguments):
         raise ValueError("Choose a swarm preset or explicit model and role fields")
     if flags.code_index is not None:
         parse_review_index(flags.code_index)
+    if flags.member_timeout is not None:
+        from wairu.sessions.swarm_member_limits import check_member_timeout
+
+        if not flags.member_timeout.isascii() or not flags.member_timeout.isdecimal() or len(flags.member_timeout) > 4:
+            raise ValueError("--member-timeout requires seconds from 1 to 7200")
+        flags.member_timeout = int(flags.member_timeout)
+        check_member_timeout(flags.member_timeout)
     return flags
 
 
@@ -446,7 +456,8 @@ class OperatorSwarmLaunch:
             path = (self.workspace / Path(self.flags.manifest).expanduser()).resolve(strict=True)
             if not path.is_file():
                 raise ValueError("Choose a regular file for the swarm manifest.")
-            args = read_submission(path, preset=self.flags.preset, code_index=self.flags.code_index)
+            args = read_submission(path, preset=self.flags.preset, code_index=self.flags.code_index,
+                                   member_timeout=self.flags.member_timeout)
         else:
             tasks = assignments if self.guided else self.flags.task or ()
             if self.flags.changes is not None:
@@ -499,6 +510,7 @@ class OperatorSwarmLaunch:
         receipt = queue_operator_swarm(
             jobs, args, self.request, submission, config_path=self.config_path, budget=budget,
             path=path, preset=self.flags.preset, code_index=self.flags.code_index, preflight=preflight, route_scopes=route_scopes,
+            **({"member_timeout": self.flags.member_timeout} if path is not None and self.flags.member_timeout is not None else {}),
             **({"large_inline": True} if self.change_assignments else {}),
         )
         return SwarmLaunchReceipt(receipt["batch_id"], receipt.get("job_id"), budget)

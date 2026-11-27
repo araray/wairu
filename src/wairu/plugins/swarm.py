@@ -1022,6 +1022,7 @@ class LocalSwarm:
         member_worktrees: object = _OMITTED,
         worker: object = _OMITTED,
         member_workers: object = _OMITTED,
+        member_timeout_seconds: int | None = None,
         *,
         _wake_request: str | None = None,
         _parent_effect: dict | None = None,
@@ -1036,6 +1037,12 @@ class LocalSwarm:
     ) -> dict[str, Any]:
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
+        if member_timeout_seconds is not None:
+            from wairu.sessions.swarm_member_limits import check_member_timeout
+
+            check_member_timeout(member_timeout_seconds)
+            if _operator_submission is None:
+                raise ValueError("Reviewer time limits must be set by the operator")
         workflow_review = (_parent_effect or {}).get("review")
         goal_round = (_parent_effect or {}).get("goal")
         if not goal_round and (_goal_handoff is not None or _goal_deadline is not None):
@@ -1397,6 +1404,7 @@ class LocalSwarm:
                         ),
                         **({"pool_binding": contract_digest({"member_routes": route_records})} if pooled else {}),
                         "generation_deadline": deadline,
+                        **({"member_timeout_seconds": member_timeout_seconds} if member_timeout_seconds is not None else {}),
                         **({"goal_deadline": _goal_deadline} if _goal_deadline is not None else {}),
                         **({"steering": 1} if steering else {}),
                         **({"peer_messages": peers} if peers else {}),
@@ -1443,6 +1451,7 @@ class LocalSwarm:
                                     _delegated_system or role_manifest.get("default_system")),
                     routes=routes,
                     deadline=deadline,
+                    member_timeout_seconds=member_timeout_seconds,
                     controls=controls,
                     inboxes=inboxes,
                     schedule=schedule,
@@ -1765,6 +1774,8 @@ class LocalSwarm:
                             "ordinals": ordinals,
                             "retry_unknown": retry_unknown,
                             "generation_deadline": deadline,
+                            **({"member_timeout_seconds": manifest["member_timeout_seconds"]}
+                               if "member_timeout_seconds" in manifest else {}),
                             **({"steering": 1} if steering else {}),
                             **({"peer_messages": peers} if peers else {}),
                             **({"peer_group": group} if group else {}),
@@ -1805,6 +1816,7 @@ class LocalSwarm:
                     remaining_members=[m["ordinal"] for m in pending],
                     prior_stops=prior_stops,
                     deadline=deadline,
+                    member_timeout_seconds=manifest.get("member_timeout_seconds"),
                     controls=controls,
                     inboxes=inboxes,
                     history=manifest.get("fork"),
@@ -2111,6 +2123,7 @@ class LocalSwarm:
         *,
         deadline: float,
         controls: bool,
+        member_timeout_seconds: int | None = None,
         inboxes: list[WorkerInbox] | None = None,
         prior_stops: bool = False,
         prior_continuations: list[int] | None = None,
@@ -2152,6 +2165,13 @@ class LocalSwarm:
     ) -> dict[str, Any]:
         state = "failed"
         parent_result = None
+        member_deadlines = {}
+        if member_timeout_seconds is not None and recover_existing:
+            roster = await asyncio.to_thread(read_swarm, self.journal, receipt.workspace, receipt.id)
+            member_deadlines = {
+                row["ordinal"]: row["deadline"] for row in roster["members"]
+                if "deadline" in row and row.get("generation", 1) == receipt.generation
+            }
         self._active_batch = (receipt, budget_id)
         self._active_peers = bool(
             (nested_peers and not nested_parent) or (inboxes and inboxes[0].peers and inboxes[0].peers.grant)
@@ -2162,6 +2182,9 @@ class LocalSwarm:
 
         async def member_event(position, result):
             ordinal = ordinals[position - 1]
+            stop_at = None
+            if result is None and member_timeout_seconds is not None:
+                stop_at = member_deadlines.setdefault(ordinal, min(deadline, time.time() + member_timeout_seconds))
             if (
                 result
                 and not result.cancelled
@@ -2180,6 +2203,7 @@ class LocalSwarm:
                     logging.getLogger(__name__).debug("No settled writer checkout: %s", exc)
             await receipt.member_event(
                 ordinal, result, **({"stream_origin": stream_origins[ordinal]} if stream_origins else {}),
+                **({"deadline": stop_at} if stop_at is not None else {}),
             )
             if tower_plan and result and result.ok and not result.cancelled and not result.recovery_state:
                 mission = tower_plan["missions"][ordinal - 1]
@@ -2191,6 +2215,7 @@ class LocalSwarm:
                         await publish_automatically(Tower(checkouts[ordinal].worktrees), receipt.id, ordinal)
                 if tower_completed is not None and mission.get("auto_review"):
                     tower_completed(receipt.id, ordinal)
+            return stop_at
 
         async def requested_stops() -> set[int]:
             requests = await asyncio.to_thread(

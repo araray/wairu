@@ -40,6 +40,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import time
 import uuid
 from collections.abc import Awaitable, Iterable
 from contextlib import AsyncExitStack, nullcontext
@@ -158,6 +159,7 @@ class SubagentResult:
     worktree_checkpoint: dict[str, Any] | None = None
     cancelled: bool = False
     recovery_state: str | None = None
+    timed_out: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Render as the JSON-friendly tool-result payload."""
@@ -175,6 +177,8 @@ class SubagentResult:
             payload["last_service"] = self.last_service
         if self.cancelled:
             payload["cancelled"] = True
+        if self.timed_out:
+            payload["timed_out"] = True
         if self.error:
             payload["error"] = self.error
         if self.recovery_state:
@@ -187,7 +191,7 @@ class SubagentResult:
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
         }
-        if self.cancelled:
+        if self.cancelled or self.timed_out:
             usage["partial"] = True
         if self.unmetered_calls:
             usage.update(metered_calls=self.metered_calls, unmetered_calls=self.unmetered_calls)
@@ -433,7 +437,7 @@ class SubagentRunner:
         self._system_prompt = system_prompt if system_prompt is not None else subagent_system_prompt()
         self._continuation = continuation if continuation is not None else subagent_continuation()
 
-    async def run(self, description: str) -> SubagentResult:
+    async def run(self, description: str, *, timeout_seconds: float | None = None) -> SubagentResult:
         """Drive the worker to completion and return its structured result.
 
         Never raises: any unrecoverable failure is captured into the returned
@@ -442,9 +446,21 @@ class SubagentRunner:
         parent_cid = current_correlation_id() or self._parent_session_id
         child_cid = f"{parent_cid}-sub{self._child_index}"
         result = SubagentResult(correlation_id=child_cid)
+        limit = asyncio.timeout(timeout_seconds)
         with correlation_scope(child_cid):
             try:
-                await self._drive(description, result)
+                async with limit:
+                    if timeout_seconds is not None and timeout_seconds <= 0:
+                        result.timed_out = True
+                        result.error = "Reviewer reached its wall-clock time limit."
+                        return result
+                    await self._drive(description, result)
+            except TimeoutError:
+                result.ok = False
+                result.timed_out = limit.expired()
+                result.error = ("Reviewer reached its wall-clock time limit." if result.timed_out else
+                                "Subagent operation timed out.")
+                return result
             except asyncio.CancelledError as exc:
                 if exc.args != (MEMBER_STOP,):
                     raise
@@ -859,7 +875,7 @@ class SubagentRunner:
 
 
 MemberStops = Callable[[], Awaitable[set[int]]]
-MemberObserver = Callable[[int, SubagentResult | None], Awaitable[None]]
+MemberObserver = Callable[[int, SubagentResult | None], Awaitable[float | None]]
 
 
 async def run_subagents_parallel(
@@ -899,13 +915,14 @@ async def run_subagents_parallel(
         async with AsyncExitStack() as slot:
             try:
                 await slot.enter_async_context(routed.slot(ordinal) if routed else semaphore)
-                if observe_member:
-                    await observe_member(ordinal, None)
+                deadline = await observe_member(ordinal, None) if observe_member else None
                 # Fence launch after committing the started event. A stop that was
                 # already accepted for a queued child must precede its first send.
                 if requested_stops and ordinal in await requested_stops():
                     raise asyncio.CancelledError(MEMBER_STOP)
-                result = await runner.run(description)
+                result = await runner.run(
+                    description, **({"timeout_seconds": deadline - time.time()} if deadline is not None else {}),
+                )
             except asyncio.CancelledError as exc:
                 if exc.args != (MEMBER_STOP,):
                     raise

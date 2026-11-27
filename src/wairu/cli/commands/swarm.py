@@ -213,6 +213,8 @@ def run_swarm(
     change_path: list[str] = typer.Option([], "--change-path", help="Restrict Git changes to a literal workspace path."),
     review: str | None = typer.Option(None, "--review", help="Set the review focus for Git changes."),
     model: str | None = typer.Option(None, "--model", help="Set one common worker model for Git changes."),
+    member_timeout: int | None = typer.Option(None, "--member-timeout", metavar="SECONDS",
+                                              help="Maximum running time for each reviewer."),
     expected_submission: str | None = typer.Option(None, "--expected-submission", hidden=True),
     expected_route_scopes: str | None = typer.Option(None, "--expected-route-scopes", hidden=True),
     local_job: str | None = typer.Option(None, "--local-job", hidden=True),
@@ -237,6 +239,7 @@ def run_swarm(
                 raise ValueError("Invalid saved provider configuration for the inline swarm launch")
         if local_job is not None or local_owner is not None:
             if (manifest is not None or preset is not None or code_index is not None or changes is not None
+                    or member_timeout is not None
                     or not all((local_job, local_owner, request_id, expected_submission))):
                 raise ValueError("Invalid inline swarm launch")
             batch = OperatorSubmission.bind(workspace, request_id, {}, budget).batch
@@ -252,7 +255,7 @@ def run_swarm(
         elif manifest is not None:
             if changes is not None:
                 raise ValueError("Choose --manifest or --changes.")
-            args = read_submission(manifest, preset=preset, code_index=code_index)
+            args = read_submission(manifest, preset=preset, code_index=code_index, member_timeout=member_timeout)
         elif changes is not None:
             from wairu.sessions.swarm_changes import capture_git_assignments
 
@@ -260,7 +263,7 @@ def run_swarm(
             args = validate_submission({
                 "description": "Git change review", "prompt_template": "{{item}}", "items": list(assignments.values()),
                 **({"model": model} if model is not None else {}),
-            }, preset=preset, code_index=code_index)
+            }, preset=preset, code_index=code_index, member_timeout=member_timeout)
         else:
             raise ValueError("Supply --manifest PATH or --changes BASE[..HEAD].")
         report = _submit_operator(ctx, journal, workspace, args, budget, request_id,

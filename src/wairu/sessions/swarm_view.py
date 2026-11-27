@@ -141,6 +141,10 @@ def read_swarm_roster(journal, workspace, batch, *, include_result_sequences=Fal
 def _summary(record: dict, *, include_output=True) -> str:
     result = record.get("result") or {}
     lines = []
+    if result.get("timed_out") is True:
+        lines.append("Reviewer timed out")
+    elif record.get("state") == "started" and (deadline := record.get("deadline")):
+        lines.append(f"Reviewer deadline {datetime.fromtimestamp(deadline, timezone.utc).isoformat(timespec='seconds')}")
     if profile := record.get("worker_profile"):
         lines.append(f"Worker profile {profile}")
     if role := record.get("role"):
@@ -603,6 +607,8 @@ def _batch_detail(batch, roster, requests):
             lines.append(f"Wake grant {grant['id']} · {state} · {grant['activations']}/{grant['activation_limit']} activations")
     if deadline := roster.get("generation_deadline"):
         lines.append(f"Deadline {datetime.fromtimestamp(deadline, timezone.utc).isoformat(timespec='seconds')}")
+    if timeout := roster.get("member_timeout_seconds"):
+        lines.append(f"Reviewer time limit {timeout:,} seconds after start")
     if balance := roster.get("budget_detail"):
         lines.append(balance)
     for request in requests:

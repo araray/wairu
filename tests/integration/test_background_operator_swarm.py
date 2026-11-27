@@ -79,7 +79,8 @@ def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_pa
         with Peer(command, env, tmp_path, 35, tmp_path / "watch.log") as peer:
             try:
                 peer.terminal(b"Enter sends")
-                peer.send(b'/swarm launch --watch --task "Check parser boundaries." --task "Check formatter boundaries."\r')
+                peer.send(b'/swarm launch --watch --member-timeout 60 --task "Check parser boundaries." '
+                          b'--task "Check formatter boundaries."\r')
                 peer.terminal(b"Background swarm")
                 assert held.wait(12)
                 peer.terminal(b"o result")
@@ -87,7 +88,9 @@ def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_pa
                 peer.terminal(b"Result #")
                 peer.terminal(finding.encode())
                 [job] = jobs.list()
-                [first, second] = read_swarm(journal, str(tmp_path), job["swarm_batch"])["members"]
+                roster = read_swarm(journal, str(tmp_path), job["swarm_batch"])
+                assert roster["member_timeout_seconds"] == 60
+                [first, second] = roster["members"]
                 assert first["state"] == "completed" and second["state"] == "started"
                 peer.send(b"x")
                 peer.terminal(b"recorded assignment")
@@ -1538,7 +1541,7 @@ def test_launch_carries_the_effective_budget_and_pins_a_namespaced_model(tmp_pat
     manifest.write_text(json.dumps(spec))
     effective = override or "conversation-budget"
     request = uuid4().hex
-    args = f"--manifest review.json --request-id {request}"
+    args = f"--manifest review.json --request-id {request} --member-timeout 30"
     if override:
         args += f" --budget {override}"
     calls = []
@@ -1553,7 +1556,8 @@ def test_launch_carries_the_effective_budget_and_pins_a_namespaced_model(tmp_pat
     assert calls[0] == calls[1]
     owner, argv, options = calls[0]
     assert owner == "conversation" and f"--budget={effective}" in argv
-    canonical = read_submission(manifest)
+    assert "--member-timeout=30" in argv
+    canonical = read_submission(manifest, member_timeout=30)
     assert canonical["member_models"] == ["openrouter/thinkingmachines/inkling-2-mini", "deepseek/deepseek-chat"]
     submission = OperatorSubmission.bind(str(tmp_path.resolve()), request, canonical, effective)
     assert f"--expected-submission={submission.sha256}" in argv

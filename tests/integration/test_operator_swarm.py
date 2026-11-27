@@ -72,6 +72,73 @@ class DirectReviews:
         return f"Verified {name}. GOAL_COMPLETE"
 
 
+def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
+    pytest.importorskip("openai")
+    from benchmarks import replacement
+
+    class Reviews(DirectReviews):
+        def answer(self, body):
+            review = next(row["content"] for row in body["messages"] if row["role"] == "user")
+            if "slow reviewer" not in review:
+                return "Fast reviewer finished. GOAL_COMPLETE"
+            if not self.held.is_set():
+                def hold():
+                    self.held.set()
+                    self.release.wait(30)
+                    return "Late reply. GOAL_COMPLETE"
+                return hold
+            return "Selected reviewer finished. GOAL_COMPLETE"
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    manifest = workspace / "reviews.json"
+    manifest.write_text(json.dumps({
+        "description": "Separate reviewer deadlines", "prompt_template": "Review {{item}}",
+        "items": ["slow reviewer", "fast reviewer"], "model": f"deepseek:{replacement.MODEL}",
+    }))
+    script = Reviews(False)
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        entry = Path(sys.executable).with_name("wairu")
+
+        def invoke(*args):
+            code, expired, output, stderr = replacement.invoke(
+                entry, ["--config", str(tmp_path / "wairu.toml"), "swarm", *args],
+                env, workspace, 45,
+            )
+            assert not expired
+            return code, output, stderr
+
+        try:
+            code, output, stderr = invoke("run", "--manifest", str(manifest), "--member-timeout", "2")
+            assert code == 0, stderr
+            report = json.loads(output)
+            assert script.held.is_set() and report["state"] == "partial"
+            assert report["member_timeout_seconds"] == 2
+            slow, fast = report["members"]
+            assert slow["state"] == "failed" and slow["result"]["timed_out"] is True
+            assert slow["result"]["usage"]["partial"] is True
+            assert fast["state"] == "completed"
+            assert all(member["deadline"] <= report["generation_deadline"] for member in (slow, fast))
+            resume = ("resume", report["batch_id"], "--generation", "1", "--member", "1")
+            code, _, stderr = invoke(*resume)
+            assert code != 0 and b"Ineligible swarm members" in stderr
+            assert len(script.requests) == 2
+            code, output, stderr = invoke(*resume, "--retry-unknown", "--restart")
+            assert code == 0, stderr
+            resumed = json.loads(output)
+            assert resumed["member_timeout_seconds"] == 2
+            assert resumed["generation"] == 2
+            retried, preserved = resumed["members"]
+            assert retried["state"] == "completed" and retried["deadline"] > slow["deadline"]
+            assert retried["history"][0]["result"]["timed_out"] is True
+            assert retried["history"][0]["deadline"] == slow["deadline"]
+            assert preserved == fast
+            assert len(script.requests) == 3 and not script.failures
+        finally:
+            script.release.set()
+
+
 @pytest.mark.parametrize("committed", [False, True])
 def test_cli_git_review_gives_each_worker_its_own_exact_patch(tmp_path, committed):
     pytest.importorskip("openai")

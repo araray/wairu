@@ -20,6 +20,7 @@ from wairu.sessions.swarm_nested import (
     nested_parent_start,
     require_nested_message_target,
 )
+from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_parent import require_parent_effect
 from wairu.sessions.swarm_peer_groups import (
     PEER_BROADCAST_VERSION,
@@ -75,6 +76,8 @@ class SwarmReceipts(JournalWriter):
         claim = None
         worktrees = []
         if kind == "batch.opened":
+            if "member_timeout_seconds" in body:
+                check_member_timeout(body["member_timeout_seconds"])
             reviewed_index(body)
             packets = manifest_roles(body)
             worktrees = member_worktrees(body)
@@ -164,6 +167,15 @@ class SwarmReceipts(JournalWriter):
                       AND kind='batch.opened' AND json_extract(body,'$.worker_checkpoint.version') IS NOT NULL
                       AND json_extract(body,'$.worker_checkpoint.version') IS NOT json_extract(NEW.body,'$.worker_checkpoint'))
                     BEGIN SELECT RAISE(ABORT,'This batch requires the recorded buffered worker checkpoint'); END""")
+            if kind == "batch.opened" and "member_timeout_seconds" in body:
+                db.execute("""CREATE TRIGGER IF NOT EXISTS require_swarm_member_timeout BEFORE INSERT ON events
+                    WHEN NEW.kind IN ('batch.resumed','member.started') AND EXISTS(
+                      SELECT 1 FROM events WHERE stream=NEW.stream AND kind='batch.opened'
+                      AND json_extract(body,'$.member_timeout_seconds') IS NOT NULL AND
+                      (CASE NEW.kind WHEN 'batch.resumed' THEN
+                        json_extract(body,'$.member_timeout_seconds') IS NOT json_extract(NEW.body,'$.member_timeout_seconds')
+                       ELSE coalesce(json_type(NEW.body,'$.deadline'),'') NOT IN ('real','integer') END))
+                    BEGIN SELECT RAISE(ABORT,'This batch requires recorded reviewer deadlines'); END""")
             if kind == "batch.opened" and "code_index_grant" in body:
                 db.execute("""CREATE TRIGGER IF NOT EXISTS require_swarm_code_index BEFORE INSERT ON events
                     WHEN NEW.kind='batch.resumed' AND EXISTS(SELECT 1 FROM events WHERE stream=NEW.stream
@@ -270,11 +282,13 @@ class SwarmReceipts(JournalWriter):
             ) else None,
         )
 
-    async def member_event(self, ordinal: int, result: SubagentResult | None, *, stream_origin=None) -> None:
+    async def member_event(self, ordinal: int, result: SubagentResult | None, *, stream_origin=None, deadline=None) -> None:
         if result is None:
             body = {"ordinal": ordinal}
             if stream_origin is not None:
                 body["stream_origin"] = stream_origin
+            if deadline is not None:
+                body["deadline"] = deadline
             await self.record(f"start-{ordinal}", "member.started", body)
         else:
             await self.record(
@@ -486,6 +500,9 @@ def read_swarm(
     if not events or events[0]["kind"] != "batch.opened":
         raise ValueError("Missing swarm admission record")
     opened = events[0]["body"]
+    member_timeout = opened.get("member_timeout_seconds")
+    if "member_timeout_seconds" in opened:
+        check_member_timeout(member_timeout)
     transport = opened.get("worker_transport")
     index = reviewed_index(opened)
     operator = operator_admission(opened, workspace)
@@ -563,6 +580,7 @@ def read_swarm(
                 or body.get("worker_compaction_binding") != opened.get("worker_compaction_binding")
                 or body.get("nested_binding") != nesting
                 or body.get("task_board") != board
+                or body.get("member_timeout_seconds") != member_timeout
             ):
                 raise ValueError("The resumed batch changed its worker protocol")
             state = "open"
@@ -579,6 +597,8 @@ def read_swarm(
                     prior["result"] = member.pop("result")
                 if include_result_sequences and "result_sequence" in member:
                     prior["result_sequence"] = member.pop("result_sequence")
+                if "deadline" in member:
+                    prior["deadline"] = member.pop("deadline")
                 member.setdefault("history", []).append(prior)
                 member.update(state="queued", generation=generation)
         elif kind == "batch.closed":
@@ -588,6 +608,11 @@ def read_swarm(
             member = members[body["ordinal"] - 1]
             if kind == "member.started":
                 member["state"] = "started"
+                if member_timeout is not None:
+                    stop_at = body.get("deadline")
+                    if type(stop_at) not in (int, float) or not 0 < stop_at <= deadline:
+                        raise ValueError("Invalid recorded reviewer deadline")
+                    member["deadline"] = stop_at
                 if transport or checkpoint:
                     origin = body.get("stream_origin")
                     if type(origin) is not int or not 1 <= origin <= generation:
@@ -727,6 +752,7 @@ def read_swarm(
         "state": state,
         "generation": generation,
         **({"generation_deadline": deadline} if deadline is not None else {}),
+        **({"member_timeout_seconds": member_timeout} if member_timeout is not None else {}),
         "through_seq": events[-1]["seq"],
         "members": members,
     }
