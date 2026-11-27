@@ -110,6 +110,9 @@ class LastProviderAttempt:
                     return options
             except (TypeError, ValueError):
                 return options
+        return {**options, "attempt_observer": self.observer(trace)}
+
+    def observer(self, trace=None):
         resolved = None
         call = self._call.get()
         if call is not None:
@@ -143,7 +146,7 @@ class LastProviderAttempt:
                         )
             return trace(event) if trace is not None else None
 
-        return {**options, "attempt_observer": observe}
+        return observe
 
     def since(self, previous: ProviderAttempt | None) -> ProviderAttempt | None:
         return self.latest if self.latest is not previous else None

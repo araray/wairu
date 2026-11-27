@@ -365,7 +365,8 @@ def format_trace_report(report: dict) -> str:
         lines.append(f"{counts[HTTP_KIND]} HTTP boundary observations · bytes withheld")
     for kind, label in (
         ("approval.denied", "denied approvals"), ("effect.succeeded", "completed tool effects"),
-        ("effect.failed", "failed tool effects"), ("effect.reconciled", "reconciled effects"),
+        ("effect.failed", "failed tool effects"), ("effect.detached", "detached jobs"),
+        ("effect.unconfirmed", "unconfirmed tool effects"), ("effect.reconciled", "reconciled effects"),
     ):
         if counts[kind]:
             lines.append(f"{counts[kind]} {label}")

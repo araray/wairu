@@ -73,6 +73,7 @@ _ATTEMPT_SCHEMAS = (_PROVIDER_SCHEMA, _HTTP_SCHEMA)
 _RECORD_LIMIT = 8192
 _WRITE_BATCH = 32
 _PROVIDER_KINDS = frozenset({"provider.observation", "provider.unavailable"})
+_DARWIN_PHASES = frozenset({"plan", "think", "think.activity", "validate", "reflect", "finalize"})
 _COUNCIL_KINDS = frozenset(
     {
         "council.opened",
@@ -131,6 +132,8 @@ _KINDS = frozenset(
         "effect.started",
         "effect.succeeded",
         "effect.failed",
+        "effect.detached",
+        "effect.unconfirmed",
     }
 )
 
@@ -181,6 +184,7 @@ class TraceRecorder:
         trace_http: bool = False,
         trace_http_bodies: int | None = None,
         body_workspace: Path | str | None = None,
+        agent_turn: bool = False,
     ):
         turn = uuid.UUID(turn_id).hex if turn_id is not None else None
         if turn and council_id is not None:
@@ -231,7 +235,7 @@ class TraceRecorder:
         self._http_bodies = None
         header = self._record(
             "run.started",
-            boundary="model_council" if self.council_id else "lite_dispatcher",
+            boundary="model_council" if self.council_id else "agent_turn" if agent_turn else "lite_dispatcher",
             fidelity="semantic",
             unix_time_ns=unix_time_ns,
             **({"writer_liveness": WRITER_LOCK} if hold_writer_lock(self._file) else {}),
@@ -373,12 +377,13 @@ class TraceRecorder:
         return record_ancestry(receipts, key) if self._turn is not None and key is not None else None
 
     @contextmanager
-    def attempt(self, schemas: int, feedback: int, staged: int):
+    def attempt(self, schemas: int, feedback: int, staged: int, *, darwin_phase: str | None = None):
         self._attempt += 1
         attempt = self._attempt
         self._event(
             "attempt.started", attempt=attempt, schemas=schemas, feedback=feedback, staged=staged,
             **(self._context_bindings if self._turn else {}),
+            **({"darwin_phase": darwin_phase} if darwin_phase in _DARWIN_PHASES else {}),
         )
         sample: list[int] = []
         token = self._stream_text_sample.set(sample)
@@ -405,6 +410,20 @@ class TraceRecorder:
             prompt_tokens=prompt if type(prompt) is int else None,
             completion_tokens=completion if type(completion) is int else None,
         )
+
+    def semantic_provider_observer(self):
+        if self._schema not in _ATTEMPT_SCHEMAS:
+            return None
+        attempt = self._attempt
+
+        def observe(observation):
+            try:
+                fields = provider_fields(observation)
+            except ValueError:
+                return False
+            return self._event("provider.observation", attempt=attempt, **fields)
+
+        return observe
 
     @property
     def captures_council_inputs(self) -> bool:
@@ -683,6 +702,7 @@ class TraceProjection:
         self.history_bindings: dict[int, dict] = {}
         self.effect_links: dict[int, dict] = {}
         self.tool_calls: dict[int, ToolTraceCall] = {}
+        self.darwin_phases: dict[int, str] = {}
         self.schema = _SCHEMA
         self.has_writer_lock = False
 
@@ -767,6 +787,12 @@ class TraceProjection:
             kind in _RECEIPT_KINDS or (self.council_id and "journal_seq" in row)
         ) and (type(row.get("journal_seq")) is not int or row["journal_seq"] < 1):
             raise ValueError("invalid trace journal cursor")
+        if "darwin_phase" in row:
+            phase, attempt = row["darwin_phase"], row.get("attempt")
+            if (kind != "attempt.started" or not isinstance(phase, str) or phase not in _DARWIN_PHASES
+                    or type(attempt) is not int or attempt < 1 or attempt in self.darwin_phases):
+                raise ValueError("Invalid Darwin model phase")
+            self.darwin_phases[attempt] = phase
         start_link = model_start_link(row, turn_bound=self.turn_id is not None)
         proposal_link(row, turn_bound=self.turn_id is not None)
         if {"worker_input_basis", "worker_history_positions"} & row.keys():
@@ -893,6 +919,9 @@ class TraceProjection:
 
     def snapshot(self) -> dict:
         attempt_report = self.provider_projection.result() if self.schema in _ATTEMPT_SCHEMAS else {}
+        for attempt in attempt_report.get("provider_attempts", ()):
+            if phase := self.darwin_phases.get(attempt["attempt"]):
+                attempt["darwin_phase"] = phase
         orphans = self.transport_projection.attach(attempt_report["provider_attempts"]) if self.schema == _HTTP_SCHEMA else []
         return {
             "schema": self.schema,
@@ -985,6 +1014,8 @@ def format_trace(summary: dict) -> str:
             host = f"Round {attempt['round']} · {role}{position} · attempt {attempt['attempt']}"
         else:
             host = f"Model call {attempt['attempt']}"
+            if phase := attempt.get("darwin_phase"):
+                host += f" · Darwin {phase}"
         if summary.get("context_comparison") or "http" in attempt:
             host = f"Attempt {number} · {host}"
         instance = attempt["configured_instance"] or attempt["provider"] or "unknown provider"

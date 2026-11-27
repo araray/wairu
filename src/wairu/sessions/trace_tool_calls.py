@@ -17,6 +17,8 @@ TOOL_CALL_LABELS = {
     "effect.started": "Invocation start observed",
     "effect.succeeded": "Effect succeeded",
     "effect.failed": "Effect failed",
+    "effect.detached": "Detached job started",
+    "effect.unconfirmed": "Effect outcome unconfirmed",
 }
 RECENT_TOOL_CALLS = 128
 
@@ -68,7 +70,9 @@ class ToolTraceCall:
     def intervals(self):
         return {
             "approval_wait_ns": self._interval("approval.requested", ("approval.granted", "approval.denied")),
-            "invocation_ns": self._interval("effect.started", ("effect.succeeded", "effect.failed")),
+            "invocation_ns": self._interval(
+                "effect.started", ("effect.succeeded", "effect.failed", "effect.detached", "effect.unconfirmed"),
+            ),
         }
 
     def timings(self):

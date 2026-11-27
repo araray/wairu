@@ -425,6 +425,7 @@ def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path
     from llmcore.agents.cognitive.phases import cycle
 
     from wairu.cli.main import app
+    from wairu.sessions.trace import inspect_trace
 
     provider, config = darwin_provider
     writes = []
@@ -446,9 +447,11 @@ def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path
     provider.chat_completion.side_effect = respond
     target = tmp_path / "target.txt"
     target.write_text("original\n")
+    capture = tmp_path / "write.jsonl"
     result = CliRunner().invoke(app, [
         "--config", str(config), "-p", "Update the file with the write_file tool.",
         "--engine", "darwin", "--permission-mode", "approve-all", "--output-format", "json",
+        "--trace-file", str(capture),
     ])
 
     output = json.loads(result.stdout)
@@ -460,6 +463,12 @@ def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path
     assert observe.await_count == 1
     observed = observe.await_args.kwargs["observe_input"].action_result
     assert observed.is_error is (not valid)
+    trace = inspect_trace(capture)
+    [call] = trace["tool_calls"]
+    assert call["tool"] == "write_file"
+    assert call["last_observation"] == ("effect.succeeded" if valid else "call.blocked")
+    assert (call["invocation_ns"] is not None) is valid
+    assert "private fixture value" not in capture.read_text()
 
 
 def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, monkeypatch, darwin_provider):
@@ -468,6 +477,7 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
     from llmcore.providers.manager import ProviderManager
 
     from wairu.cli.main import app
+    from wairu.sessions.trace import inspect_trace
 
     provider, config = darwin_provider
     config.write_text(
@@ -524,8 +534,10 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
         return {"message": {"role": "assistant", "content": content}, "usage": usage}
 
     provider.chat_completion.side_effect = respond
+    capture = tmp_path / "attempts.jsonl"
+    private_prompt = "Inspect target.txt, then summarize the result in a short answer."
     result = CliRunner().invoke(app, [
-        "--config", str(config), "-p", "Inspect target.txt, then summarize the result in a short answer.",
+        "--config", str(config), "-p", private_prompt, "--trace-file", str(capture),
         "--engine", "darwin", "--model", "fixture:team/reasoner", "--effort", "high", "--output-format", "json",
     ])
     assert result.exit_code == 0, (result.output, phases, failures)
@@ -544,6 +556,47 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
     assert phases == [
         "cognitive.plan", "cognitive.think", "cognitive.validate", "cognitive.reflect", "cognitive.finalize",
     ]
+    trace = inspect_trace(capture)
+    assert trace["closed"] is True and trace["missing_events"] == 0
+    attempts = trace["provider_attempts"]
+    assert [attempt["darwin_phase"] for attempt in attempts] == [
+        "plan", "think", "validate", "reflect", "finalize", "finalize",
+    ]
+    failed, retried = attempts[-2:]
+    assert failed["outcome"] == "failed" and failed["status_code"] == 503
+    assert failed["provider_request"] == retried["provider_request"]
+    assert retried["route_ordinal"] == 2 and retried["prompt_tokens"] == 100
+    evidence = capture.read_text()
+    assert private_prompt not in evidence and "Retry this request" not in evidence
+    assert "check result\n" not in evidence
+    shown = CliRunner().invoke(app, ["trace", "show", str(capture), "--tree"])
+    assert shown.exit_code == 0, shown.output
+    assert "Darwin finalize" in shown.stdout and "HTTP 503" in shown.stdout
+
+
+def test_headless_darwin_exposes_typed_auth_failure_without_provider_body(tmp_path, darwin_provider):
+    from llmcore.exceptions import ProviderError
+
+    from wairu.cli.main import app
+    from wairu.sessions.trace import inspect_trace
+
+    provider, config = darwin_provider
+    provider.chat_completion.side_effect = ProviderError("fixture", "private provider detail", status_code=401)
+    capture = tmp_path / "failed.jsonl"
+    result = CliRunner().invoke(app, [
+        "--config", str(config), "-p", "Check a file with Darwin.", "--engine", "darwin",
+        "--trace-file", str(capture), "--output-format", "json",
+    ])
+    assert result.exit_code == 1
+    output = json.loads(result.stdout)
+    assert output["terminal_mode"] == "interrupted"
+    assert output["provider_failure"] == {"kind": "authentication", "status_code": 401}
+    trace = inspect_trace(capture)
+    assert trace["exit_code"] == 1
+    assert trace["provider_attempts"]
+    assert all(row["outcome"] == "failed" and row["status_code"] == 401
+               for row in trace["provider_attempts"])
+    assert "private provider detail" not in result.stdout + capture.read_text()
 
 
 @pytest.fixture

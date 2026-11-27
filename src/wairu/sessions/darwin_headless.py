@@ -44,7 +44,10 @@ import asyncio
 import logging
 from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
+
+if TYPE_CHECKING:
+    from wairu.sessions.trace import TraceRecorder
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +81,7 @@ class DarwinHeadlessResult:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     error: Optional[str] = None
     usage: dict[str, int | float | None] = field(default_factory=dict)
+    provider_failure: dict[str, Any] | None = None
 
 
 async def run_headless_darwin_turn(
@@ -98,6 +102,7 @@ async def run_headless_darwin_turn(
     on_tool_outcome: Callable[[dict[str, Any]], None] | None = None,
     effort: str | None = None,
     listed_effort: bool = False,
+    trace: TraceRecorder | None = None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -127,6 +132,7 @@ async def run_headless_darwin_turn(
         on_tool_outcome: Optional observer for completed public tool records.
         effort: Optional validated reasoning effort for the selected route.
         listed_effort: Use the provider's catalog-specific effort parameter.
+        trace: Optional semantic recorder for provider and tool observations.
 
     Returns:
         A :class:`DarwinHeadlessResult`.
@@ -214,7 +220,7 @@ async def run_headless_darwin_turn(
     final_error: Optional[str] = None
     final_reason: Optional[str] = None
     stream_failed = False
-    usage = DarwinUsage()
+    usage = DarwinUsage(trace=trace)
     updates = stream_cognitive_updates(
         manager,
         agent_state=state,
@@ -257,6 +263,7 @@ async def run_headless_darwin_turn(
         tool_calls=executed,
         error=final_error,
         usage=usage.summary(),
+        provider_failure=usage.failure if not answer else None,
     )
 
 

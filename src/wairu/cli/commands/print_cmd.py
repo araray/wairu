@@ -382,8 +382,8 @@ def print_command(
     if response_schema_path is not None and effective_engine != "lite":
         print("Error: --response-schema requires the lite engine", file=sys.stderr)
         return EXIT_FATAL
-    if trace_file and effective_engine != "lite":
-        print("Error: --trace-file currently requires the lite engine.", file=sys.stderr)
+    if effective_engine != "lite" and (trace_context or trace_http or trace_http_bodies is not None):
+        print("Error: Context and HTTP trace capture require --engine lite.", file=sys.stderr)
         return EXIT_FATAL
     if trace_context and trace_file is None:
         print("Error: --trace-context requires --trace-file.", file=sys.stderr)
@@ -423,6 +423,7 @@ def print_command(
             recorder = TraceRecorder(
                 trace_file, turn_id=receipts.id if receipts else None, provider_attempts=True,
                 trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
+                agent_turn=effective_engine != "lite",
             )
         with receipts.coordinate() if receipts else nullcontext():
             if receipts and resume_turn is not None:
@@ -775,6 +776,7 @@ async def _run_headless(
                 stream=stream,
                 effort=route_options.get("effort"),
                 listed_effort=route_options.get("listed_effort", False),
+                recorder=recorder,
             )
             if handled:
                 return exit_code
@@ -1034,6 +1036,7 @@ async def _run_headless_darwin(
     stream: HeadlessJsonl | None = None,
     effort: str | None = None,
     listed_effort: bool = False,
+    recorder: TraceRecorder | None = None,
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
 
@@ -1091,12 +1094,14 @@ async def _run_headless_darwin(
             persona_tool_allow=persona_tool_allow,
             **({"effort": effort, "listed_effort": listed_effort} if effort is not None else {}),
             **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
+            **({"trace": recorder} if recorder is not None else {}),
         )
     except DarwinUnavailable as e:
         logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)
         return False, EXIT_OK
 
     response = clean_assistant_text(result.response)
+    failure = getattr(result, "provider_failure", None)
     if output_format in ("json", "jsonl"):
         usage = getattr(result, "usage", None)
         payload = {
@@ -1115,9 +1120,15 @@ async def _run_headless_darwin(
         }
         if not response:
             payload["error"] = DARWIN_INTERRUPTED_MESSAGE
+            if failure:
+                payload["provider_failure"] = failure
         _emit_headless(payload, output_format, stream)
     elif not response:
         print(DARWIN_INTERRUPTED_MESSAGE, file=sys.stderr)
+        if failure:
+            from wairu.sessions.provider_failure import format_provider_failure
+
+            print(format_provider_failure(failure), file=sys.stderr)
     else:
         print(response)
     return True, EXIT_OK if response else EXIT_FATAL

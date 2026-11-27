@@ -43,6 +43,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequen
 from contextlib import aclosing, contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import copy, deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -57,13 +58,30 @@ from wairu.sessions.usage import UsageRoute, UsageTally, nonnegative_usd
 
 if TYPE_CHECKING:
     from wairu.sessions.mutation_preview import MutationPreview
+    from wairu.sessions.trace import TraceRecorder
 
 logger = logging.getLogger(__name__)
 
-# The installed ToolManager preserves tool content but drops the error flag.
-# Bind the host's outcome to its invocation, even when turns run concurrently.
-_host_tool_outcome: ContextVar[tuple[str, bool] | None] = ContextVar("darwin_host_tool_outcome", default=None)
 _usage_observer: ContextVar["DarwinUsage | None"] = ContextVar("darwin_usage_observer", default=None)
+
+
+@dataclass
+class _HostToolCall:
+    name: str
+    trace: TraceRecorder | None
+    succeeded: bool = False
+    effect_started: bool = False
+    settled: bool = False
+    ref: int | None = None
+
+    def event(self, kind: str) -> None:
+        if self.trace is not None and self.ref is not None:
+            self.trace.tool_event(kind, self.ref)
+
+
+# The installed ToolManager stringifies results. Carry the host outcome
+# beside its transport result for the duration of this invocation.
+_host_tool_outcome: ContextVar[_HostToolCall | None] = ContextVar("darwin_host_tool_outcome", default=None)
 
 #: W4 — the approval strategy contract of :func:`build_darwin_tool_handler`.
 #: Invoked ONLY for ``requires_approval`` tools, with the exact call about
@@ -132,21 +150,51 @@ class _DarwinEffortRoute:
 
 
 class _MeteredDarwinProvider:
-    def __init__(self, provider: Any, usage: DarwinUsage):
+    def __init__(self, provider: Any, usage: DarwinUsage, instance: str | None, request: Any):
         self._provider = provider
         self._usage = usage
+        self._instance = instance
+        self._request = request
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._provider, name)
 
     async def chat_completion(self, *, model: str, **kwargs: Any) -> Any:
+        attempt = None
+        if self._request is not None:
+            try:
+                from llmcore.providers.base import adapter_name
+
+                attempt = self._request.begin(
+                    adapter_name(self._provider), self._instance, model, streaming=False,
+                )
+                attempt.enter_adapter(kwargs.get("context"), kwargs.get("tools"))
+            except Exception as exc:
+                logger.debug("Darwin attempt observation could not start (%s)", type(exc).__name__)
         response = None
+        failure = None
         try:
             response = await self._provider.chat_completion(model=model, **kwargs)
             return response
+        except BaseException as exc:
+            failure = exc
+            raise
         finally:
             try:
                 self._usage.observe(self._provider.get_name(), model, response)
+                if isinstance(failure, Exception):
+                    from wairu.sessions.provider_failure import provider_failure_metadata
+
+                    self._usage.failure = provider_failure_metadata(failure, observed_failure=True)
+                else:
+                    self._usage.failure = None
+                if attempt is not None:
+                    if failure is None:
+                        attempt.received(response)
+                    outcome = "returned" if failure is None else "failed"
+                    if isinstance(failure, asyncio.CancelledError):
+                        outcome = "cancelled"
+                    attempt.finish(outcome, failure)
             except Exception as exc:
                 logger.debug("Darwin attempt accounting failed (%s)", type(exc).__name__)
 
@@ -159,9 +207,24 @@ class _MeteredDarwinProviderManager:
         return self._manager.get_provider(name)
 
     async def chat_completion_with_retry(self, provider: Any, **kwargs: Any) -> Any:
-        if (usage := _usage_observer.get()) is not None:
-            provider = _MeteredDarwinProvider(provider, usage)
-        return await self._manager.chat_completion_with_retry(provider, **kwargs)
+        usage = _usage_observer.get()
+        if usage is None:
+            return await self._manager.chat_completion_with_retry(provider, **kwargs)
+        trace = usage.trace
+        phase = kwargs.get("operation", "").removeprefix("cognitive.")
+        with trace.attempt(len(kwargs.get("tools") or ()), 0, 0, darwin_phase=phase) if trace else nullcontext():
+            observer = trace.semantic_provider_observer() if trace else None
+            if usage.observer_factory is not None:
+                observer = usage.observer_factory(observer)
+            request = instance = None
+            if observer is not None:
+                from llmcore.routing.observations import ObservationRequest
+
+                request = ObservationRequest(observer, None)
+                if callable(configured_name := getattr(self._manager, "configured_name", None)):
+                    instance = configured_name(provider)
+            wrapped = _MeteredDarwinProvider(provider, usage, instance, request)
+            return await self._manager.chat_completion_with_retry(wrapped, **kwargs)
 
 
 def keep_wairu_tool_catalog(manager: Any) -> None:
@@ -182,16 +245,23 @@ def keep_wairu_tool_catalog(manager: Any) -> None:
     execute_tool = registry.execute_tool
 
     async def execute_host_tool(tool_call: Any, session_id: str | None = None) -> Any:
-        token = _host_tool_outcome.set((tool_call.name, False))
+        usage = _usage_observer.get()
+        call = _HostToolCall(tool_call.name, usage.trace if usage is not None else None)
+        if call.trace is not None:
+            call.ref = call.trace.propose(call.name)
+        registered = registry.get_implementation_key(call.name) is not None
+        token = _host_tool_outcome.set(call)
         try:
             result = await execute_tool(tool_call=tool_call, session_id=session_id)
             # Absent a host outcome, the call failed before a guarded handler
             # completed (for example, a tool name missing from the catalog).
-            if _host_tool_outcome.get() != (tool_call.name, True) and not result.is_error:
+            if not call.succeeded and not result.is_error:
                 return result.model_copy(update={"is_error": True})
             return result
         finally:
             _host_tool_outcome.reset(token)
+            if not call.settled and not call.effect_started:
+                call.event("call.blocked" if registered else "call.unknown")
 
     registry.load_default_tools = retain_host_tools
     registry.execute_tool = execute_host_tool
@@ -330,9 +400,15 @@ _USAGE_PHASE_OUTPUTS: tuple[str, ...] = (
 class DarwinUsage:
     """Settled provider attempts from one turn or streaming segment."""
 
-    def __init__(self, tally: UsageTally | None = None) -> None:
+    def __init__(
+        self, tally: UsageTally | None = None, *, trace: TraceRecorder | None = None,
+        observer_factory: Callable[..., Any] | None = None,
+    ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
+        self.trace = trace
+        self.observer_factory = observer_factory
+        self.failure: dict[str, Any] | None = None
 
     @contextmanager
     def track(self):
@@ -650,12 +726,26 @@ def _emit_outcome(
     approved: bool,
     ok: bool,
     execution: Optional[dict[str, Any]] = None,
+    *,
+    denied: bool = False,
 ) -> None:
     """Publish one outcome per invocation without tool arguments or output."""
     active = _host_tool_outcome.get()
-    if active is not None and active[0] == name:
+    if active is not None and active.name == name:
         detached = execution is not None and shell_detached(name, execution)
-        _host_tool_outcome.set((name, ok or detached))
+        active.succeeded = ok or detached
+        active.settled = True
+        if not approved:
+            active.event("call.denied" if denied else "call.blocked")
+        elif detached:
+            active.event("effect.detached")
+        elif execution is not None and (
+            shell_result_summary(name, execution).get("state") == "unconfirmed"
+            or execution.get("error_code") == "outcome_unknown"
+        ):
+            active.event("effect.unconfirmed")
+        else:
+            active.event("effect.succeeded" if ok else "effect.failed")
     if on_outcome is None:
         return
 
@@ -815,7 +905,12 @@ def build_darwin_tool_handler(
 
         # 4. Approval — the final gate on the EXACT call about to execute.
         execution_arguments = arguments
+        active = _host_tool_outcome.get()
+        if active is not None and active.name != name:
+            active = None
         if metadata["requires_approval"]:
+            if active is not None:
+                active.event("approval.requested")
             try:
                 if approval is None:
                     raise PermissionError(f"Tool '{name}' requires a host approval strategy")
@@ -826,10 +921,17 @@ def build_darwin_tool_handler(
                 if preview is not None:
                     execution_arguments = await _bind_reviewed_edit(tool_def, arguments, preview)
             except PermissionError:
-                _emit_outcome(on_outcome, name, False, False)
+                if active is not None:
+                    active.event("approval.denied")
+                _emit_outcome(on_outcome, name, False, False, denied=True)
                 raise
+            if active is not None:
+                active.event("approval.granted")
 
         require_authority()
+        if active is not None:
+            active.effect_started = True
+            active.event("effect.started")
         result = await execute_tool(tool_def, execution_arguments)
         returned = bool(result.get("success"))
         ok = tool_outcome_ok(name, result)

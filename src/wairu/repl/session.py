@@ -3216,7 +3216,7 @@ class REPLSession:
         final_reason: Optional[str] = None
         self._darwin_usage_turn = self._turn_count
         self._darwin_usage_tally.begin_turn()
-        usage = DarwinUsage(self._darwin_usage_tally)
+        usage = DarwinUsage(self._darwin_usage_tally, observer_factory=self._provider_attempts.observer)
         updates = stream_cognitive_updates(
             manager,
             agent_state=state,
@@ -3233,16 +3233,17 @@ class REPLSession:
         # The legacy cycle can act before its first update. Only pre-cycle
         # setup can establish that switching to Lite is safe.
         try:
-            async with aclosing(updates):
-                async for update in updates:
-                    line = format_darwin_stream_line(update)
-                    if line:
-                        if self._ui is not None:
-                            self._ui.system(line)
-                        else:
-                            console.print(line)
-                    if update.get("is_final"):
-                        final_reason = update.get("termination_reason") or final_reason
+            with self._provider_attempts.tracking():
+                async with aclosing(updates):
+                    async for update in updates:
+                        line = format_darwin_stream_line(update)
+                        if line:
+                            if self._ui is not None:
+                                self._ui.system(line)
+                            else:
+                                console.print(line)
+                        if update.get("is_final"):
+                            final_reason = update.get("termination_reason") or final_reason
         except Exception as e:
             logger.warning("Darwin stream interrupted (%s)", type(e).__name__)
             return _UnavailableReply(DARWIN_INTERRUPTED_MESSAGE)
@@ -3263,6 +3264,10 @@ class REPLSession:
 
         reason = getattr(state, "termination_reason", None) or final_reason
         logger.info("Darwin turn interrupted (termination_reason=%s)", reason)
+        if usage.failure:
+            from wairu.sessions.provider_failure import format_provider_failure
+
+            return _UnavailableReply(f"{DARWIN_INTERRUPTED_MESSAGE}\n{format_provider_failure(usage.failure)}")
         return _UnavailableReply(DARWIN_INTERRUPTED_MESSAGE)
 
     def _make_repl_darwin_tool_handler(self, tool_def: Any) -> Any:
