@@ -115,7 +115,7 @@ def test_installed_status_reports_one_provider_offline(tmp_path):
 async def test_provider_check_can_probe_an_edited_gateway_before_reloading(tmp_path, monkeypatch, capsys):
     from tests.integration.test_repl_route_picker import setup_workspace
 
-    received = []
+    received, listings = [], []
     old_model, new_model = "team/original", "team/edited"
     old_key, new_key = "fixture-old-gateway-key", "fixture-new-gateway-key"
     monkeypatch.setenv("OLD_GATEWAY_KEY", old_key)
@@ -123,9 +123,17 @@ async def test_provider_check_can_probe_an_edited_gateway_before_reloading(tmp_p
     class Handler(replacement.BaseHTTPRequestHandler):
         def parse_request(self):
             parsed = super().parse_request()
-            if parsed and self.command == "POST":
+            if not parsed:
+                return False
+            if self.command == "POST":
                 received.append((self.path, self.headers.get("Authorization")))
-            return parsed
+            if self.command == "GET":
+                listings.append((self.path, self.headers.get("Authorization")))
+                self.send(200, "application/json", json.dumps({
+                    "object": "list", "data": [{"id": old_model, "object": "model", "owned_by": "fixture"}],
+                }))
+                return False
+            return True
 
     monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
     with replacement.serve(script := Script()) as base:
@@ -141,6 +149,12 @@ async def test_provider_check_can_probe_an_edited_gateway_before_reloading(tmp_p
             adapter = client.get_provider("lab")
             await session.process_input(f"/provider edit lab --url {base}/new/v1 --key-env NEW_GATEWAY_KEY --model {new_model}")
             capsys.readouterr()
+            monkeypatch.delenv("NEW_GATEWAY_KEY", raising=False)
+            await session.process_input("/provider list")
+            assert "lab · environment" in capsys.readouterr().out
+            await session.process_input("/provider refresh lab")
+            assert "1 listed by provider" in capsys.readouterr().out
+            assert listings == [("/old/v1/models", f"Bearer {old_key}")]
             await session.process_input("/provider check --chat")
             active = capsys.readouterr().out
             assert "Settings tested · loaded configuration" in active and f"Model · {old_model}" in active

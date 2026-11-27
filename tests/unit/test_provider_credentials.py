@@ -13,6 +13,7 @@ class FakeKeyring:
     def __init__(self):
         self.keys = {}
         self.reads = []
+        self.checked = []
         self.unavailable = False
 
     def persistent_collection(self):
@@ -21,6 +22,7 @@ class FakeKeyring:
         return "/org/freedesktop/secrets/collection/login"
 
     def status(self, binding):
+        self.checked.append(binding.instance)
         return "saved" if binding.fingerprint in self.keys else "missing"
 
     def lookup(self, binding):
@@ -77,6 +79,25 @@ async def test_register_list_remove_without_echoing_or_reading_values(vault, ses
 async def test_missing_key_populates_live_client_after_registration(vault, session):
     assert "select this provider" in await credentials.handle_credentials(session, "add kimi")
     session._ensure_provider_ready.assert_awaited_once_with("kimi")
+
+
+async def test_selecting_an_environment_provider_skips_unrelated_keyring_entries(vault, session, monkeypatch):
+    from wairu.repl.route_picker import ensure_provider_credential
+
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-environment-key")
+    await ensure_provider_credential(session, "openai")
+    assert not vault.checked and not vault.reads
+    session._ui.prompt_provider_secret.assert_not_awaited()
+
+
+async def test_picker_cannot_register_a_key_for_an_endpoint_pending_reload(vault, session):
+    active = {"providers": {"openai": {"type": "openai", "base_url": "https://old.example/v1"}}}
+    saved, message = await credentials.register_provider_credential(
+        session, "openai", allow_session=True, active_config=active,
+    )
+    assert not saved and "Use /reload" in message
+    session._ui.prompt_provider_secret.assert_not_awaited()
+    assert not vault.checked and not vault.keys
 
 
 @pytest.mark.asyncio

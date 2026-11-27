@@ -565,12 +565,14 @@ def _credential_rows(
     return states, keyring_message
 
 
-def credential_states(session: Any) -> dict[str, str]:
-    """Credential source per configured provider instance, without reading any key."""
+def credential_states(session: Any, *, config=None, instances=None) -> dict[str, str]:
+    """Inspect metadata for the requested provider definitions without reading keys."""
     try:
-        providers = _provider_settings(session)
+        providers = _provider_settings(session) if config is None else _provider_settings(session, config=config)
     except CredentialError:
         return {}
+    if instances is not None:
+        providers = {name: providers[name] for name in instances if name in providers}
     rows, _ = _credential_rows(providers, SecretServiceKeyring(), getattr(session, "_session_provider_keys", None))
     return {name: source for name, (source, _) in rows.items()}
 
@@ -839,12 +841,16 @@ async def _register_session_key(session, binding: _Binding, settings) -> tuple[b
 
 
 async def register_provider_credential(
-    session: Any, instance: str, *, allow_session: bool = False, session_only: bool = False,
+    session: Any, instance: str, *, allow_session: bool = False, session_only: bool = False, active_config=None,
 ) -> tuple[bool, str]:
     """Register a key through the host's private reader and return an operator-safe result."""
     try:
         providers = await asyncio.to_thread(_provider_settings, session)
         binding, settings = _require_binding(providers, instance)
+        if active_config is not None:
+            current, _ = _require_binding(_provider_entries(active_config), instance)
+            if current != binding:
+                raise CredentialError("Provider settings changed on disk. Use /reload before setting its key here.")
         if session_only:
             return await _register_session_key(session, binding, settings)
         vault = SecretServiceKeyring()

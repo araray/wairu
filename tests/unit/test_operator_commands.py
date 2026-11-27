@@ -70,7 +70,7 @@ async def test_late_model_list_cannot_replace_newer_state(tmp_path, monkeypatch,
     from wairu.repl import model_catalog
 
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setattr(credentials, "credential_states", lambda _: {"gateway": "environment"})
+    monkeypatch.setattr(credentials, "credential_states", lambda _, **kwargs: {"gateway": "environment"})
     client = SimpleNamespace(config={"providers": {"gateway": {"type": "openai"}}})
     profile = cache_profile(tmp_path / "wairu.toml")
     session = SimpleNamespace(_llmcore=client, _model_catalogs={}, _catalog_cache_profile=profile)
@@ -343,7 +343,10 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert [text for text, _ in complete(council + " --seat reviewer=openrouter:think")] == [
         f"{council} --seat reviewer=openrouter:{route}",
     ]
-    assert not complete(council + f" --facilitator=openrouter:{route}?effort=h")
+    assert [text for text, _ in complete(council + f" --facilitator=openrouter:{route}?effort=h")] == [
+        f"{council} --facilitator=openrouter:{route}?effort=high",
+    ]
+    assert not complete(council + f" --facilitator=openrouter:{route}?effort=m")
     client.get_chat_model_card = lambda instance, model: SimpleNamespace(capabilities=SimpleNamespace(reasoning=True))
     assert [text for text, _ in complete(f"/swarm on --route openrouter:{route}?effort=h")] == [
         f"/swarm on --route openrouter:{route}?effort=high",

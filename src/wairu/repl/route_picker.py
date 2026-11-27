@@ -285,9 +285,12 @@ def model_picker_options(
 
 
 async def provider_choices(session, *, configured=None) -> list[ProviderChoice]:
-    from wairu.credentials import credential_states
+    from wairu.credentials import configured_providers, credential_states
 
-    states = await asyncio.to_thread(credential_states, session)
+    active = getattr(getattr(session, "_llmcore", None), "config", None)
+    if configured is None:
+        configured = await asyncio.to_thread(configured_providers, session, config=active)
+    states = await asyncio.to_thread(credential_states, session, config=active)
     choices = [
         ProviderChoice(name, states.get(name, "configured"))
         for name in route_candidates(session, configured=configured)
@@ -299,7 +302,8 @@ async def local_model_routes(session, *, card_only=False) -> dict[str, LocalMode
     """List exact chat routes and credential states without preparing a provider."""
     from wairu.credentials import configured_providers
 
-    configured = await asyncio.to_thread(configured_providers, session)
+    active = getattr(getattr(session, "_llmcore", None), "config", None)
+    configured = await asyncio.to_thread(configured_providers, session, config=active)
     providers = await provider_choices(session, configured=configured)
 
     def collect():
@@ -335,11 +339,14 @@ async def ensure_provider_credential(session, name: str, *, detached=False) -> N
     """Only enter the hidden credential workflow when the user selects this provider."""
     from wairu.credentials import credential_states, register_provider_credential
 
-    source = (await asyncio.to_thread(credential_states, session)).get(name)
+    active = getattr(getattr(session, "_llmcore", None), "config", None)
+    source = (await asyncio.to_thread(credential_states, session, config=active, instances=(name,))).get(name)
     if detached and source == "session key":
         raise ValueError(f"Save this provider key with /auth save {name} before using it for a detached worker.")
     if source in NEEDS_PROVIDER_KEY:
-        saved, message = await register_provider_credential(session, name, allow_session=not detached)
+        saved, message = await register_provider_credential(
+            session, name, allow_session=not detached, active_config=active,
+        )
         if not saved:
             entry = configured_credential_env(session, name) if message != "Credential setup cancelled." else None
             raise ValueError(message + (f" You can export {entry} and reopen Wairu." if entry else ""))

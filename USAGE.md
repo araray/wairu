@@ -5129,6 +5129,8 @@ matching listing remains available. Listings fetched with a session-only key
 last until you exit Wairu. A credential change clears the previous listing and
 discards any outstanding refresh under that credential. When refreshes overlap,
 the most recent request can update the inventory.
+The picker and refresh use the loaded provider settings. To enter a key for an
+edited destination through the picker, apply the profile with `/reload` first.
 
 For a loaded vLLM gateway, including one being selected in `/model`, refresh
 also gives llmcore the context window reported for each served model. Use

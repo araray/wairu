@@ -377,7 +377,14 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
     if getattr(session, "_llmcore", None) is None:
         session._completion_catalog_scopes = {provider: _catalog_scope(provider, settings)
                                               for provider, settings in config.items()}
-    states = await asyncio.to_thread(credential_states, session)
+    if name is not None and _adapter(name, config[name]) not in _LIVE_ADAPTERS:
+        return (CatalogRefresh(name, problem="Live catalog is unavailable for this adapter. Bundled models are still available."),)
+    candidates = [name] if name is not None else [
+        provider for provider, settings in sorted(config.items())
+        if _adapter(provider, settings) in _LIVE_ADAPTERS
+        and (_adapter(provider, settings) != "vllm" or settings.get("base_url"))
+    ]
+    states = await asyncio.to_thread(credential_states, session, config={"providers": config}, instances=candidates)
     batches = asyncio.Semaphore(_PARALLEL_DISCOVERIES)
     catalogs = session._model_catalogs
     starts = _catalog_refresh_starts(session)
@@ -385,8 +392,6 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
 
     async def refresh(provider):
         settings = config[provider]
-        if _adapter(provider, settings) not in _LIVE_ADAPTERS:
-            return CatalogRefresh(provider, problem="Live catalog is unavailable for this adapter. Bundled models are still available.")
         if states.get(provider) in NEEDS_PROVIDER_KEY:
             return CatalogRefresh(provider, problem=f"Credentials required. Use /auth add {provider} or /auth session {provider}.")
         superseded = CatalogRefresh(provider, problem="A newer refresh or credential change superseded this listing.")
@@ -419,11 +424,9 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
                 return superseded
         return CatalogRefresh(provider, len(models), len(models.keys() - old_models), len(old_models - models.keys()), note=note)
 
-    names = [name] if name is not None else [
-        provider for provider, settings in sorted(config.items())
-        if _adapter(provider, settings) in _LIVE_ADAPTERS
-        and states.get(provider) in {"configured key", "environment", "saved", "session key", "local", "no key required"}
-        and (_adapter(provider, settings) != "vllm" or settings.get("base_url"))
+    names = candidates if name is not None else [
+        provider for provider in candidates
+        if states.get(provider) in {"configured key", "environment", "saved", "session key", "local", "no key required"}
     ]
     if not names:
         raise ValueError("No configured providers with live listing and available credentials. Check /provider list.")

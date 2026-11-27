@@ -1494,7 +1494,7 @@ def picker_session(monkeypatch):
     from wairu import credentials
 
     monkeypatch.setattr(credentials, "configured_providers", lambda session, **kwargs: {"missing": {"type": "openai"}})
-    monkeypatch.setattr(credentials, "credential_states", lambda session: {
+    monkeypatch.setattr(credentials, "credential_states", lambda session, **kwargs: {
         "openrouter": "environment", "missing": "missing",
     })
 
@@ -1616,7 +1616,7 @@ async def test_selecting_a_missing_provider_registers_it_and_uses_its_default(mo
     monkeypatch.setattr(session, "_ensure_provider_ready", initialize)
     registered = await choose_route(session, AsyncMock(return_value="missing"), provider_only=True)
 
-    register.assert_awaited_once_with(session, "missing", allow_session=True)
+    register.assert_awaited_once_with(session, "missing", allow_session=True, active_config=None)
     assert registered.provider == session.provider == "missing"
     assert registered.model == "fixture-default"
 
@@ -1630,9 +1630,15 @@ async def test_bulk_refresh_and_classic_picker_limit_requests_to_eligible_provid
         "openrouter": {"type": "openrouter"}, "missing": {"type": "openai"},
         "incomplete": {"type": "vllm"}, "unsupported": {"type": "anthropic"},
     }}
-    monkeypatch.setattr(credentials, "credential_states", lambda session: {
-        "openrouter": "environment", "missing": "missing", "incomplete": "local", "unsupported": "saved",
-    })
+    checked = []
+
+    def states(_session, *, config, instances=None):
+        values = {"openrouter": "environment", "missing": "missing", "incomplete": "local", "unsupported": "saved"}
+        names = tuple(values if instances is None else instances)
+        checked.append(names)
+        return {name: values[name] for name in names}
+
+    monkeypatch.setattr(credentials, "credential_states", states)
     fetch = AsyncMock(side_effect=[({"team/previous": None}, {}), ({"team/new": None}, {})])
     monkeypatch.setattr(model_catalog, "_fetch", fetch)
     result, = await model_catalog.refresh_catalogs(session)
@@ -1642,6 +1648,7 @@ async def test_bulk_refresh_and_classic_picker_limit_requests_to_eligible_provid
     assert (await model_catalog.refresh_catalogs(session, "missing"))[0].problem.startswith("Credentials required")
     assert (await model_catalog.refresh_catalogs(session, "unsupported"))[0].problem.startswith("Live catalog is unavailable")
     assert fetch.await_count == 1
+    assert checked == [("missing", "openrouter"), ("missing",)]
 
     replies = iter(("openrouter", ":refresh", "team/new"))
     prompts = []
@@ -1881,7 +1888,10 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         body={"description": "Review saved sources", "items": ["Read fixtures", "Review assertions"]},
     )
     session = picker_session(monkeypatch)
-    session._llmcore.config = {"providers": {"openrouter": {"type": "openrouter"}}}
+    session._llmcore.config = {"providers": {
+        "openrouter": {"type": "openrouter"},
+        "missing": {"type": "openai", "default_model": "thinkingmachines/inkling-2-mini"},
+    }}
     _install_capable_model(session, "team/vision-model")
     monkeypatch.setattr(credentials, "configured_providers", lambda session, **kwargs: {
         "missing": {"type": "openai", "default_model": "thinkingmachines/inkling-2-mini"},
@@ -1973,7 +1983,7 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         assert backend.committed_canvas.cell(Point(0, missing_row)).style.attrs & Attr.DIM
         backend.push_event(emitter.emit("input.key.pressed", {"key": "Enter", "repeat": False}))
         await until(lambda: "Credential setup cancelled" in backend.plain_text())
-        register.assert_awaited_once_with(session, "missing", allow_session=True)
+        register.assert_awaited_once_with(session, "missing", allow_session=True, active_config=session._llmcore.config)
         assert session.model == "fixture-override"
         provider_filter.set_value("no-such-provider")
         await until(lambda: "0 matching providers" in backend.plain_text())
