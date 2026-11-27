@@ -16,8 +16,11 @@ Usage:
 import json
 import logging
 import os
+import re
 import subprocess
+import tomllib
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Optional
 
 from rich.console import Console
@@ -43,6 +46,7 @@ console = Console()
 # Known top-level sections and their expected types for basic validation.
 # Maps dotted-key → expected Python type (or tuple of types).
 _EXPECTED_TYPES: dict[str, type | tuple[type, ...]] = {
+    "wairu": dict,
     "wairu.default_provider": str,
     "wairu.default_model": str,
     "wairu.tui_enabled": bool,
@@ -59,6 +63,7 @@ _EXPECTED_TYPES: dict[str, type | tuple[type, ...]] = {
     "wairu.autonomous.confirm_destructive": bool,
     "wairu.autonomous.checkpoint_interval": int,
     "wairu.autonomous.escalation_mode": str,
+    "llmcore": dict,
     "llmcore.default_provider": str,
     "llmcore.default_model": str,
     "llmcore.timeout": int,
@@ -68,34 +73,18 @@ _EXPECTED_TYPES: dict[str, type | tuple[type, ...]] = {
     "llmcore.rag.similarity_threshold": (int, float),
     "llmcore.agents.enabled": bool,
     "llmcore.agents.sandbox_mode": str,
+    "logging": dict,
     "logging.level": str,
+    "logging.components": dict,
     "logging.file.enabled": bool,
     "telemetry.enabled": bool,
 }
 
 # Enum-like constraints for specific keys.
 _ALLOWED_VALUES: dict[str, list[str]] = {
-    "wairu.default_provider": [
-        "anthropic",
-        "openai",
-        "google",
-        "ollama",
-        "mistral",
-        "xai",
-        "deepseek",
-    ],
     "wairu.log_level": ["DEBUG", "INFO", "WARNING", "ERROR"],
     "wairu.interactive.prompt_style": ["simple", "full"],
     "wairu.autonomous.escalation_mode": ["prompt", "auto_skip", "auto_abort"],
-    "llmcore.default_provider": [
-        "anthropic",
-        "openai",
-        "google",
-        "ollama",
-        "mistral",
-        "xai",
-        "deepseek",
-    ],
     "llmcore.storage.session.backend": ["sqlite", "postgresql"],
     "llmcore.storage.vector.backend": ["chromadb", "pgvector"],
     "llmcore.agents.sandbox_mode": ["none", "docker", "vm"],
@@ -114,12 +103,12 @@ def config_command(
     *,
     key: str | None = None,
     scope: ConfigScope = "cli",
-) -> None:
+) -> int:
     """
     Manage configuration.
 
     Args:
-        action: Action to perform (show, edit, validate, path).
+        action: Action to perform (show, explain, edit, validate, path).
         config: Path to configuration file (CLI override).
     """
     action = action.lower()
@@ -135,12 +124,13 @@ def config_command(
     elif action == "edit":
         _edit_config(config)
     elif action == "validate":
-        _validate_config(config)
+        return _validate_config(config)
     elif action == "path":
         _show_paths(config)
     else:
         console.print(f"[red]Unknown action: {action}[/red]")
         console.print("[dim]Valid actions: show, explain, edit, validate, path[/dim]")
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -295,7 +285,7 @@ def _find_editor() -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 
-def _validate_config(cli_config: Optional[Path]) -> None:
+def _validate_config(cli_config: Optional[Path]) -> int:
     """Validate config file syntax and known value constraints."""
     from wairu.config import get_default_config_path, get_user_config_path
 
@@ -306,24 +296,32 @@ def _validate_config(cli_config: Optional[Path]) -> None:
     if default_path.exists():
         paths_to_check.append(("default", default_path))
 
+    llmcore_path = Path.home() / ".config" / "llmcore" / "config.toml"
+    if llmcore_path.exists():
+        paths_to_check.append(("llmcore user", llmcore_path))
+
     # User config
     user_path = get_user_config_path()
     if user_path.exists():
         paths_to_check.append(("user", user_path))
 
     # CLI override
-    if cli_config and cli_config.exists():
+    if cli_config is not None:
+        if not cli_config.is_file():
+            console.print(Text(f"Configuration file unavailable: {cli_config}", style="red"))
+            return 1
         paths_to_check.append(("cli", cli_config))
 
     if not paths_to_check:
         console.print("[yellow]No config files found to validate.[/yellow]")
         console.print("[dim]Run 'wairu init' to create a config file.[/dim]")
-        return
+        return 0
 
     console.print("\n[bold blue]Configuration Validation[/bold blue]\n")
 
     total_errors = 0
     total_warnings = 0
+    readable = True
 
     for label, path in paths_to_check:
         errors: list[str] = []
@@ -334,25 +332,29 @@ def _validate_config(cli_config: Optional[Path]) -> None:
             data = _load_toml(path)
         except ConfigurationError as e:
             console.print(f"  [red]✗ {label}[/red] ({path})")
-            console.print(f"    [red]Syntax error: {e}[/red]\n")
+            console.print(Text(f"    Syntax error: {e}\n", style="red"))
+            readable = False
             total_errors += 1
             continue
 
         # Step 2: Type checks on known keys
-        flat = _flatten(data)
-        for dotted_key, value in flat.items():
+        layer = EffectiveConfig(data, ())
+        for dotted_key in sorted(_EXPECTED_TYPES.keys() | _ALLOWED_VALUES.keys()):
+            present, value = layer.lookup(tuple(dotted_key.split(".")))
+            if not present:
+                continue
             expected = _EXPECTED_TYPES.get(dotted_key)
             if expected is not None and not isinstance(value, expected):
                 errors.append(
                     f"{dotted_key}: expected {_type_name(expected)}, "
-                    f"got {type(value).__name__} ({value!r})"
+                    f"got {type(value).__name__}"
                 )
 
             allowed = _ALLOWED_VALUES.get(dotted_key)
             if allowed is not None and isinstance(value, str) and value:
                 # Case-insensitive check for enum values
                 if value.upper() not in [a.upper() for a in allowed]:
-                    warnings.append(f"{dotted_key}: '{value}' not in recommended values {allowed}")
+                    warnings.append(f"{dotted_key}: choose one of {', '.join(allowed)}")
 
         # Step 3: Report
         status = "[green]✓[/green]" if not errors else "[red]✗[/red]"
@@ -370,6 +372,20 @@ def _validate_config(cli_config: Optional[Path]) -> None:
         total_errors += len(errors)
         total_warnings += len(warnings)
 
+    if readable:
+        from wairu.credentials import configured_providers, provider_instance_name
+
+        snapshot = resolve_config(cli_config)
+        providers = configured_providers(SimpleNamespace(config_path=cli_config))
+        for section in ("wairu", "llmcore"):
+            _, provider = snapshot.lookup((section, "default_provider"))
+            if isinstance(provider, str) and provider and provider_instance_name(provider) not in providers:
+                console.print(Text(
+                    f"    WARN: {section}.default_provider does not name a configured provider instance. "
+                    "Check [providers.INSTANCE] and its adapter type.", style="yellow",
+                ))
+                total_warnings += 1
+
     # Summary
     if total_errors == 0 and total_warnings == 0:
         console.print("[green]✓ All configuration files are valid.[/green]\n")
@@ -377,6 +393,7 @@ def _validate_config(cli_config: Optional[Path]) -> None:
         console.print(f"[yellow]⚠ {total_warnings} warning(s), 0 errors.[/yellow]\n")
     else:
         console.print(f"[red]✗ {total_errors} error(s), {total_warnings} warning(s).[/red]\n")
+    return int(total_errors > 0)
 
 
 # ---------------------------------------------------------------------------
@@ -422,20 +439,12 @@ def _load_toml(path: Optional[Path]) -> dict[str, Any]:
 
     try:
         return read_toml(path)
-    except Exception as e:
-        raise ConfigurationError(f"Failed to parse {path}: {e}") from e
-
-
-def _flatten(data: dict[str, Any], prefix: str = "") -> dict[str, Any]:
-    """Flatten a nested dict into dotted keys."""
-    result: dict[str, Any] = {}
-    for key, value in data.items():
-        full_key = f"{prefix}.{key}" if prefix else key
-        if isinstance(value, dict):
-            result.update(_flatten(value, full_key))
-        else:
-            result[full_key] = value
-    return result
+    except tomllib.TOMLDecodeError as exc:
+        location = re.search(r"\(at (?:line \d+, column \d+|end of document)\)$", str(exc))
+        suffix = f" {location[0]}" if location else ""
+        raise ConfigurationError(f"Failed to parse {path}{suffix}") from None
+    except (OSError, UnicodeError) as exc:
+        raise ConfigurationError(f"Could not read {path} ({type(exc).__name__})") from None
 
 
 def _type_name(t: type | tuple[type, ...]) -> str:

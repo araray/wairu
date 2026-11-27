@@ -141,6 +141,47 @@ def test_installed_status_reports_one_provider_offline(tmp_path):
     assert "deepseek" in result.stdout and "reachability untested" in result.stdout
 
 
+def test_installed_config_validation_uses_the_provider_inventory_and_hides_invalid_values(tmp_path):
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    base = "http://127.0.0.1:1"
+    env, _ = replacement.configure("wairu", tmp_path, base)
+    env["LLMCORE_PROVIDERS__OPENROUTER__API_KEY"] = "fixture-key-from-config-env"
+    profile = tmp_path / "wairu.toml"
+    valid = profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"') + (
+        '\n[wairu]\ndefault_provider="fixture-gateway"\n'
+        f'[providers.fixture-gateway]\ntype="vllm"\nbase_url="{base}/v1"\ndefault_model="group/chat"\n'
+    )
+
+    def validate(content):
+        profile.write_text(content)
+        return subprocess.run([str(entry), "--debug", "--config", str(profile), "config", "validate"],
+                              cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30)
+
+    result = validate(valid)
+    assert result.returncode == 0 and "All configuration files are valid" in result.stdout
+    private_values = (replacement.KEY, env["LLMCORE_PROVIDERS__OPENROUTER__API_KEY"])
+    assert all(value not in result.stdout + result.stderr for value in private_values)
+
+    result = validate(valid.replace('default_provider="fixture-gateway"', 'default_provider="missing-gateway"'))
+    assert result.returncode == 0 and "wairu.default_provider does not name a configured provider instance" in result.stdout
+
+    misplaced_key = "fixture-key-misplaced-in-logging-level"
+    result = validate(valid + f'\n[logging]\nlevel=["{misplaced_key}"]\n')
+    assert result.returncode == 1 and "logging.level: expected str, got list" in result.stdout
+    assert "1 error(s), 0 warning(s)" in result.stdout
+    assert misplaced_key not in result.stdout + result.stderr
+
+    malformed_key = "fixture-key-misplaced-in-table-name"
+    result = validate(valid + f'\n["{malformed_key}"]\n["{malformed_key}"]\n')
+    assert result.returncode == 1 and "Syntax error" in result.stdout
+    assert "at line" in result.stdout
+    logs = (Path(env["HOME"]) / ".local/share/wairu/logs/wairu.log").read_text()
+    assert all(key not in result.stdout + result.stderr + logs
+               for key in (*private_values, misplaced_key, malformed_key))
+
+
 async def test_provider_check_can_probe_an_edited_gateway_before_reloading(tmp_path, monkeypatch, capsys):
     from tests.integration.test_repl_route_picker import setup_workspace
 

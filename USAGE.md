@@ -5193,6 +5193,9 @@ Start the local build with `/av/venvs/wairu/bin/wairu-next` for the AVUI
 pickers. If the startup route is unavailable, use `/model INSTANCE:MODEL`
 to select a route with an exported key, or `/provider` to set up a key.
 `/status providers INSTANCE` shows the local configuration and key source.
+Use `wairu --config PROFILE config validate` to check a profile offline.
+It checks startup provider names against the same inventory as `/provider`.
+Unreadable files, syntax errors and known type mismatches return exit status 1.
 Copy a route such as `openrouter:google/gemini-3.5-flash` from `/status` or
 `/usage` into `/model` to use it again.
 Use `/provider check INSTANCE[:MODEL]` to test reachability and see whether

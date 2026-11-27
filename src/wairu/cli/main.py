@@ -150,6 +150,9 @@ def configure_logging(
     config = effective_config if effective_config is not None else _load_toml_config(config_path)
     wairu_config = config.get("wairu", {})
     logging_config = config.get("logging", {})
+    if not isinstance(logging_config, dict):
+        logging_config = {}
+    level_names = logging.getLevelNamesMapping()
 
     # Determine log level (CLI flags take precedence)
     if debug:
@@ -158,8 +161,12 @@ def configure_logging(
         level = logging.INFO
     else:
         # Read from config
-        level_str = logging_config.get("level") or wairu_config.get("log_level", "WARNING")
-        level = getattr(logging, level_str.upper(), logging.WARNING)
+        level_str = logging_config.get("level")
+        if not level_str and isinstance(wairu_config, dict):
+            level_str = wairu_config.get("log_level")
+        level = logging.WARNING
+        if isinstance(level_str, str):
+            level = level_names.get(level_str.upper(), level)
 
     # ── File handler (always active) ─────────────────────────────
     log_dir = Path.home() / ".local" / "share" / "wairu" / "logs"
@@ -216,7 +223,6 @@ def configure_logging(
         "chromadb",
         "urllib3",
         "confy",
-        "confy.loader",
     ]
 
     min_level = logging.DEBUG if debug else max(level, logging.WARNING)
@@ -225,9 +231,12 @@ def configure_logging(
 
     # Apply component-specific levels from config
     components = logging_config.get("components", {})
-    for component, level_str in components.items():
-        comp_level = getattr(logging, level_str.upper(), logging.WARNING)
-        logging.getLogger(component).setLevel(comp_level)
+    if isinstance(components, dict):
+        for component, level_str in components.items():
+            if isinstance(level_str, str):
+                logging.getLogger(component).setLevel(level_names.get(level_str.upper(), logging.WARNING))
+    # Confy's loader can log raw file and environment values, including secrets.
+    logging.getLogger("confy.loader").disabled = True
 
 
 @app.callback(invoke_without_command=True)
@@ -1336,9 +1345,11 @@ def config(
     if scope not in CONFIG_SCOPES:
         raise typer.BadParameter("Choose cli, runtime, or mcp", param_hint="--scope")
     try:
-        config_command(action=action, config=config_path, key=key, scope=scope)
+        code = config_command(action=action, config=config_path, key=key, scope=scope)
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
+    if code:
+        raise typer.Exit(code)
 
 
 @app.command(name="plugin")

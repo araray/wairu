@@ -7,7 +7,7 @@ Validates:
 - config validate: catches TOML syntax errors, type mismatches, value warnings
 - config path: displays file locations and existence
 - config edit: opens $EDITOR on the config file
-- Helpers: _deep_merge, _flatten, _tag_sources, _load_toml
+- Helpers: config merge, provenance and TOML loading
 """
 
 import os
@@ -17,11 +17,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from confy.loader import deep_merge
 
-from wairu.cli.commands.config import (
-    _flatten,
-    _load_toml,
-    config_command,
-)
+from wairu.cli.commands.config import _load_toml, config_command
 from wairu.config.resolver import parse_key, resolve_config
 from wairu.exceptions import ConfigurationError
 
@@ -69,26 +65,6 @@ class TestDeepMerge:
         override = {"a": {"b": 2}}
         deep_merge(base, override)
         assert base == {"a": {"b": 1}}
-
-
-class TestFlatten:
-    """Test dict flattening with dotted keys."""
-
-    def test_flat_dict(self):
-        data = {"a": 1, "b": "hello"}
-        assert _flatten(data) == {"a": 1, "b": "hello"}
-
-    def test_nested_dict(self):
-        data = {"x": {"y": {"z": 42}}}
-        assert _flatten(data) == {"x.y.z": 42}
-
-    def test_mixed_depth(self):
-        data = {"a": 1, "b": {"c": 2, "d": {"e": 3}}}
-        result = _flatten(data)
-        assert result == {"a": 1, "b.c": 2, "b.d.e": 3}
-
-    def test_empty(self):
-        assert _flatten({}) == {}
 
 
 class TestConfigProvenance:
@@ -225,8 +201,7 @@ class TestConfigValidate:
         assert "tui_enabled" in captured.out
         assert "expected bool" in captured.out
 
-    def test_validate_catches_bad_enum(self, tmp_path, capsys):
-        """Invalid enum value is reported as WARN."""
+    def test_validate_warns_about_an_unknown_default_provider(self, tmp_path, capsys):
         bad_cfg = tmp_path / "warn.toml"
         bad_cfg.write_text('[wairu]\ndefault_provider = "banana"\n')
 
@@ -235,7 +210,7 @@ class TestConfigValidate:
 
         captured = capsys.readouterr()
         assert "WARN" in captured.out
-        assert "banana" in captured.out
+        assert "wairu.default_provider does not name a configured provider instance" in captured.out
 
     def test_validate_catches_syntax_error(self, tmp_path, capsys):
         """TOML syntax error is reported."""
@@ -247,6 +222,14 @@ class TestConfigValidate:
 
         captured = capsys.readouterr()
         assert "Syntax error" in captured.out or "error" in captured.out.lower()
+
+    def test_validate_checks_toml_tables_where_a_scalar_is_required(self, tmp_path, capsys):
+        profile = tmp_path / "profile.toml"
+        profile.write_text('[logging.level]\nvalue="fixture-private-value"\n')
+        assert config_command(action="validate", config=profile) == 1
+        output = capsys.readouterr().out
+        assert "logging.level: expected str, got dict" in output
+        assert "fixture-private-value" not in output
 
     def test_validate_multiple_errors(self, tmp_path, capsys):
         """Multiple issues are all reported."""
