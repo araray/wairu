@@ -383,7 +383,7 @@ async def apply_named_route(session, route: StartupRoute) -> RouteChoice:
                              selection_source="saved route selected in chat")
 
 
-async def prepare_saved_worker_route(session, route: StartupRoute, *, detached=False):
+async def prepare_saved_worker_route(session, route: StartupRoute, *, detached=False, allow_listed_effort=False):
     """Prepare an exact saved route for a worker without selecting it in chat."""
     choice = route.choice
     expected = route.scope
@@ -395,8 +395,14 @@ async def prepare_saved_worker_route(session, route: StartupRoute, *, detached=F
         client = draft if draft is not None else session._llmcore
         if provider_config_scope(client, choice.provider) != expected:
             raise ValueError(changed)
-        detached_route_choice(session, choice.provider, choice.model, effort=choice.effort or "default",
-                              draft_client=client)
+        if route.listed_effort and allow_listed_effort:
+            await validate_launch_route(
+                session, client, choice.provider, choice.model, choice.effort, scope=expected,
+                listed_effort=True, verify_listed_effort=True,
+            )
+        else:
+            detached_route_choice(session, choice.provider, choice.model, effort=choice.effort or "default",
+                                  draft_client=client)
     except (Exception, asyncio.CancelledError):
         await close_provider_draft(session, draft)
         raise

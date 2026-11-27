@@ -287,6 +287,30 @@ async def _fetch(name, settings, *, client=None, session_keys=None):
         return _text_models(details, namespaces, native_openrouter=adapter == "openrouter" and not custom_openrouter)
 
 
+async def native_openrouter_efforts(client, routes: set[tuple[str, str]]) -> dict:
+    """Read admitted instances' shared public listing without touching their chat caches."""
+    if not routes:
+        return {}
+    from llmcore.providers.openrouter_provider import OPENROUTER_BASE_URL, OpenRouterProvider
+
+    official = {}
+    for name in sorted({provider for provider, _ in routes}):
+        instance = client.get_provider(name)
+        if not isinstance(instance, OpenRouterProvider):
+            continue
+        settings = instance.config
+        if (settings.get("base_url") or OPENROUTER_BASE_URL).rstrip("/") == OPENROUTER_BASE_URL.rstrip("/"):
+            official[name] = {**settings, "type": "openrouter"}
+    if not official:
+        return {}
+    name, settings = next(iter(official.items()))
+    try:
+        models, _ = await _fetch(name, settings)
+    except Exception as exc:
+        raise ValueError(f"Could not verify OpenRouter reasoning levels. {_listing_problem(exc)}") from None
+    return {(provider, model): models.get(model) for provider, model in routes if provider in official}
+
+
 def listing_failure(exc):
     """Classify a catalog error without rendering the exception or response body."""
     status = None

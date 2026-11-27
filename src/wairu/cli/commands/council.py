@@ -19,6 +19,7 @@ import typer
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.council import (
     Seat,
+    council_effort_catalogs,
     council_knowledge,
     council_order,
     council_roster,
@@ -621,6 +622,7 @@ async def appoint_workgroup(
             invited, _, preview = council_roster(
                 llm, invited, None, 1, draft["budget"], limit,
                 guarded_stream=draft["guarded_stream"], bind_destinations=limit is not None,
+                live_efforts=await council_effort_catalogs(llm, invited),
             )
             if limit is not None and preview["one_attempt_total_nusd"] is None:
                 raise ValueError("Budgeted workgroup invitations need model pricing in llmcore")
@@ -805,7 +807,7 @@ async def preview_roster(
         llm, seats, moderator, rounds, budget, limit, roles=roles, guarded_stream=guarded_stream,
         bind_destinations=bind_destinations, order=order, knowledge=knowledge,
         evidence_requests=evidence_requests, decision_method=decision_method, decision_prompts_sha256=decision_prompts,
-        quorum=quorum,
+        quorum=quorum, live_efforts=await council_effort_catalogs(llm, seats, moderator),
     )
     if roles:
         preview["ballot_instructions"] = base

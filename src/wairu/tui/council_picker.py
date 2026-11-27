@@ -35,7 +35,7 @@ from wairu.cli.commands.council import (
     swarm_evidence_rows,
 )
 from wairu.host.job_access import plain_output
-from wairu.repl.model_catalog import discovered_models, provider_config_scope, refresh_catalogs
+from wairu.repl.model_catalog import discovered_efforts, discovered_models, provider_config_scope, refresh_catalogs
 from wairu.repl.route_picker import (
     close_provider_draft, prepare_provider_selection, provider_choices, route_candidates,
 )
@@ -238,7 +238,7 @@ class CouncilPicker:
     def custom(self):
         self.selected = None
         choices = [
-            (f"{s.name} · {s.route_spec}", partial(self.edit_seat, i))
+            (f"{s.name} · {s.target}", partial(self.edit_seat, i))
             for i, s in enumerate(self.seats)
         ]
         choices.append(("Add voting seat", partial(self.instances, False)))
@@ -491,7 +491,7 @@ class CouncilPicker:
         choice = saved.choice
         try:
             await self.close_draft()
-            self.draft_client = await prepare_saved_worker_route(self.session, saved)
+            self.draft_client = await prepare_saved_worker_route(self.session, saved, allow_listed_effort=True)
             self.assign_route(worker_grant(choice.provider, choice.model, choice.effort), moderator, index,
                               back, saved=saved)
         except (OSError, ValueError) as exc:
@@ -549,7 +549,9 @@ class CouncilPicker:
 
         models = partial(self.models, instance, moderator, index)
         Seat.from_spec(f"candidate={instance}/{model}")
-        levels = model_effort_choices(self.llm, instance, model)
+        levels = model_effort_choices(
+            self.llm, instance, model, advertised=discovered_efforts(self.session, instance, model, self.llm),
+        )
         if levels == ("default",):
             self.assign_route(f"{instance}/{model}", moderator, index, models)
             return
@@ -600,7 +602,7 @@ class CouncilPicker:
         else:
             name = self.seats[index].name if index is not None else ""
             self.field(
-                f"Name the seat for {spec}",
+                f"Name the seat for {candidate.target}",
                 name,
                 save,
                 back,
@@ -1097,7 +1099,7 @@ class CouncilPicker:
                 price = "unknown" if tariff is None else format_usd(tariff)
                 effort = f" · effort {row['effort']}" if row.get("effort") else ""
                 lines.append(
-                    f"{row['name']} ({row['role']}) · {row['instance']}/{row['model']}{effort}"
+                    f"{row['name']} ({row['role']}) · {row['instance']}:{row['model']}{effort}"
                     f" · adapter {row['adapter']} · {price}/attempt"
                 )
             ceiling = report["one_attempt_total_nusd"]

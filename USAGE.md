@@ -3972,6 +3972,10 @@ offered, and name the seat. The provider list shows which credentials are
 ready. Selecting a provider that needs a key opens hidden entry. Type to
 jump to a provider or model by name. Choose **Refresh from provider** to list
 live model IDs, or **Enter a model ID** for an exact deployment.
+For official OpenRouter routes, **Refresh from provider** also makes newly
+listed reasoning levels selectable. The roster preview records a choice that
+requires the live listing. Starting the vote checks that level again and asks
+for a new selection if the provider has withdrawn it.
 Choose **Saved routes** to use a provider, model, and supported effort saved
 with `/model save NAME` for a voter or facilitator. The saved provider binding
 is checked when you select it and again when you preview the roster.

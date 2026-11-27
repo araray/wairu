@@ -81,10 +81,13 @@ class Seat:
     pool: CodingPool | None = None
     destination_revision: str | None = None
     effort: str | None = None
+    listed_effort: bool = False
 
     def __post_init__(self):
         if self.effort is not None and (self.pool_name or self.effort not in EFFORTS):
             raise ValueError("Reasoning effort requires a direct council route and a supported level")
+        if type(self.listed_effort) is not bool or (self.listed_effort and not (self.effort and self.instance and self.adapter)):
+            raise ValueError("Listed council effort requires a pinned OpenRouter route")
 
     @property
     def target(self) -> str:
@@ -100,7 +103,9 @@ class Seat:
         target, separator, parameters = self.target.partition("?")
         if self.instance:
             target += f"#{self.instance}"
-        options: dict = {"target": target + separator + parameters}
+        options: dict = {"target": target + ("" if self.listed_effort else separator + parameters)}
+        if self.listed_effort:
+            options["reasoning_effort"] = self.effort
         if self.adapter == "deepseek" and self.effort not in (None, "none"):
             options["thinking"] = {"type": "enabled"}
         return options
@@ -114,6 +119,8 @@ class Seat:
             record.pop("destination_revision")
         if self.effort is None:
             record.pop("effort")
+        if not self.listed_effort:
+            record.pop("listed_effort")
         return record
 
     @classmethod
@@ -128,6 +135,7 @@ class Seat:
 
     def pin(
         self, llm, output_limit: int | None, *, guarded_stream: bool = False, bind_destinations: bool | None = False,
+        live_efforts: dict | None = None,
     ) -> Seat:
         from llmcore.exceptions import ConfigError
 
@@ -151,10 +159,16 @@ class Seat:
             raise ValueError(str(exc)) from exc
         if not resolved.instance or not resolved.provider or resolved.model != self.model:
             raise ValueError(f"Cannot pin council route {self.target}")
+        listed_effort = self.listed_effort
         if self.effort is not None:
             from wairu.repl.route_picker import model_effort_choices
 
             choices = model_effort_choices(llm, resolved.instance, self.model)
+            route = resolved.instance, self.model
+            if listed_effort or (self.effort not in choices and route in (live_efforts or {})):
+                advertised = (live_efforts or {}).get(route)
+                choices = model_effort_choices(llm, resolved.instance, self.model, advertised=advertised or ())
+                listed_effort = True
             if self.effort not in choices:
                 raise ValueError(f"Choose an effort supported by {resolved.instance}:{self.model} ({', '.join(choices)}).")
         revision = None
@@ -164,7 +178,8 @@ class Seat:
             revision = destination.revision if destination.status == "resolved" else None
         elif bind_destinations:
             revision = checked_destination(llm, resolved.spec())
-        return replace(self, instance=resolved.instance, adapter=resolved.provider, destination_revision=revision)
+        return replace(self, instance=resolved.instance, adapter=resolved.provider, destination_revision=revision,
+                       listed_effort=listed_effort)
 
     def destination_bindings(self) -> dict[str, str]:
         if self.pool:
@@ -208,6 +223,24 @@ class CouncilChargeChanged(ValueError):
 TEXT_COUNCIL_TYPES = frozenset({"chat", "completion", "code", "multimodal"})
 
 
+async def council_effort_catalogs(llm, seats, facilitator=None) -> dict:
+    """Verify exact live-only choices once for a preview or a dispatch admission."""
+    participants = [*seats, facilitator] if facilitator is not None else seats
+    explicit = [seat for seat in participants if seat.effort is not None]
+    if not explicit:
+        return {}
+    from wairu.repl.model_catalog import native_openrouter_efforts
+    from wairu.repl.route_picker import _adapter, model_effort_choices
+
+    available = llm.get_available_providers()
+    routes = {
+        (seat.provider, seat.model) for seat in explicit
+        if seat.provider in available and _adapter(llm.get_provider(seat.provider)) == "openrouter"
+        and (seat.listed_effort or seat.effort not in model_effort_choices(llm, seat.provider, seat.model))
+    }
+    return await native_openrouter_efforts(llm, routes)
+
+
 def council_order(value: str, facilitator: Seat | None, rounds: int) -> str:
     if value not in ("concurrent", "fixed", "facilitator"):
         raise ValueError("Choose concurrent, fixed or facilitator council order")
@@ -229,7 +262,7 @@ def council_roster(
     rounds: int, budget_id: str | None, output_limit: int | None, *, roles: dict | None = None,
     guarded_stream: bool = False, bind_destinations: bool | None = False, order: str = "concurrent",
     knowledge: str = "previous-round", evidence_requests: bool = False, decision_method: str | None = None,
-    decision_prompts_sha256: str | None = None, quorum: dict | None = None,
+    decision_prompts_sha256: str | None = None, quorum: dict | None = None, live_efforts: dict | None = None,
 ) -> tuple[list[Seat], Seat | None, dict]:
     """Preview exact configured routes and local card prices without submitting requests."""
     from llmcore.routing.reservations import SpendError, SpendQuote
@@ -237,7 +270,7 @@ def council_roster(
     ordered = council_order(order, facilitator, rounds) != "concurrent"
     latest = council_knowledge(knowledge, order) == "latest"
     pin = partial(Seat.pin, llm=llm, output_limit=output_limit, guarded_stream=guarded_stream,
-                  bind_destinations=bind_destinations)
+                  bind_destinations=bind_destinations, live_efforts=live_efforts)
     pinned = [pin(seat) for seat in seats]
     moderator = pin(facilitator) if facilitator else None
     if decision_method == "paired" and len({(seat.adapter, seat.model) for seat in pinned}) != 2:
@@ -863,6 +896,7 @@ async def deliberate(
             require_guarded_chat(llm, stream=guarded_stream, scheduled=scheduled)
         if expected_roster is not None or ((guarded_stream or ordered or has_effort or quorum) and previous is None):
             try:
+                live_efforts = await council_effort_catalogs(llm, seats, facilitator)
                 binding_required = bind_decision_destinations or workflow_owned or finding_owned or bool(
                     evidence and evidence.get("reviewer_profile_version") == 2
                 )
@@ -872,7 +906,7 @@ async def deliberate(
                     evidence_requests=evidence_requests, decision_method=decision_method,
                     decision_prompts_sha256=(reviewer_prompts_digest(system, facilitator_system) if decision_method else None),
                     bind_destinations=True if binding_required else (None if expected_roster else False),
-                    expected=expected_roster,
+                    expected=expected_roster, live_efforts=live_efforts,
                 )
             except ValueError as exc:
                 if expected_roster is not None:
@@ -886,14 +920,17 @@ async def deliberate(
                     "or the voting order or knowledge differs."
                 )
         elif preset or owner_review or roles or has_effort:
+            live_efforts = await council_effort_catalogs(
+                llm, [seat for seat in seats if seat.name in review_seats], facilitator if not source_refresh else None,
+            )
             pinned = [
-                seat.pin(llm, output_limit, guarded_stream=guarded_stream,
+                seat.pin(llm, output_limit, guarded_stream=guarded_stream, live_efforts=live_efforts,
                          bind_destinations=bind_decision_destinations or bool(seat.destination_bindings()))
                 if seat.name in review_seats else seat
                 for seat in seats
             ]
             moderator = (
-                facilitator.pin(llm, output_limit, guarded_stream=guarded_stream,
+                facilitator.pin(llm, output_limit, guarded_stream=guarded_stream, live_efforts=live_efforts,
                                 bind_destinations=bool(decision_method or facilitator.destination_bindings()))
                 if facilitator and not source_refresh
                 else facilitator

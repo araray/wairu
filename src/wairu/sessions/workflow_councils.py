@@ -22,7 +22,7 @@ MAX_SEATS = 8
 _SEAT_SECONDS = 90
 
 
-def enroll_council(client, ledger, preset, runtime, budget: str) -> dict:
+def enroll_council(client, ledger, preset, runtime, budget: str, *, live_efforts=None) -> dict:
     if len(preset.seats) > MAX_SEATS:
         raise ValueError(f"Workflow councils support up to {MAX_SEATS} voting seats")
     require_guarded_chat(client, stream=True, scheduled=True)
@@ -49,6 +49,7 @@ def enroll_council(client, ledger, preset, runtime, budget: str) -> dict:
         quorum=preset.quorum,
         guarded_stream=True,
         bind_destinations=True,
+        live_efforts=live_efforts,
     )
     if roster["one_attempt_total_nusd"] is None:
         raise ValueError("Workflow councils require metered routes for all participants")

@@ -399,6 +399,9 @@ def _effort_unavailable(session) -> str | None:
 
 def _adapter(instance) -> str:
     # Named provider instances need the adapter namespace for capability metadata.
+    settings = getattr(instance, "config", None)
+    if isinstance(settings, dict) and settings.get("type") == "openrouter":
+        return "openrouter"
     try:
         from llmcore.providers.base import adapter_name
     except ImportError:

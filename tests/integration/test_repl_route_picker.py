@@ -871,6 +871,102 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
     assert not fake.failures and len(fake.requests) == (7 if record else 6)
 
 
+async def test_council_pins_live_openrouter_effort_and_refuses_a_changed_listing(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from llmcore.providers import openai_provider, openrouter_provider
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+    from wairu.repl.model_catalog import provider_config_scope
+    from wairu.repl.route_picker import RouteChoice
+    from wairu.repl.startup_route import StartupRoute
+    from wairu.tui.council_picker import CouncilPicker
+
+    provider = "gateway"
+    model = "team/model-with-advertised-effort"
+    other = "team/independent-reviewer"
+    levels = ["high", "low"]
+    listings = []
+
+    class Ballots(Script):
+        def answer(self, body):
+            return json.dumps({
+                "choice": "keep", "rationale": "The recorded input supports this choice.",
+                "strongest_objection": "The fixture is small.", "verification": "Run the independent test.",
+            })
+
+    class Catalog(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            if self.command != "GET":
+                return True
+            listings.append(self.path)
+            self.send(200, "application/json", json.dumps({"data": [
+                {"id": model, "context_length": 65536, "reasoning": {"supported_efforts": levels}},
+                {"id": other, "context_length": 65536},
+            ]}))
+            return False
+
+    fake = Ballots()
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Catalog)
+    with replacement.serve(fake) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup=provider, name=provider,
+                                 adapter="openrouter", model=other)
+        official = openrouter_provider.OPENROUTER_BASE_URL
+        config.write_text(config.read_text().replace(f"{base}/v1", official).replace(
+            'thinking="disabled"', 'responses_api="never"',
+        ))
+        monkeypatch.setattr(openrouter_provider, "OPENROUTER_MODELS_URL", f"{base}/v1/models")
+        sdk = openai_provider.AsyncOpenAI
+        monkeypatch.setattr(openai_provider, "AsyncOpenAI", lambda **kw: sdk(**{**kw, "base_url": f"{base}/v1"}))
+        session = REPLSession(config_path=config, provider=provider, model=other, enable_tui=False)
+        await session.initialize()
+        picker = CouncilPicker(session, {}, lambda _: None)
+        try:
+            await picker._open_models(provider, False, None)
+            await picker._refresh_provider(provider, False, None)
+            picker.assign(provider, False, None, model)
+            labels = [picker.list.model.at(i)["label"] for i in range(len(picker.list.actions))]
+            assert "high" in labels and "low" in labels and "max" not in labels
+            scope = provider_config_scope(session._llmcore, provider)
+            saved = StartupRoute(RouteChoice(provider, model, "high"), scope, listed_effort=True)
+            await picker._select_saved_route(saved, False, None, lambda: None)
+            assert f"{provider}:{model}?effort=high" in picker.title.text
+            assert session.model == other
+        finally:
+            await picker.shutdown()
+            await session.cleanup()
+
+        args = ["--config", str(config), "council", "run", "--question", "Keep the change?",
+                "--option", "keep", "--option", "change",
+                "--seat", f"first={provider}:{model}?effort=high", "--seat", f"second={provider}:{other}"]
+
+        async def invoke(*flags):
+            return await asyncio.to_thread(CliRunner().invoke, app, [*args, *flags])
+
+        preview = await invoke("--preview-roster")
+        if preview.exit_code != 0:
+            pytest.fail(preview.output, pytrace=False)
+        roster = json.loads(preview.stdout)["roster_preview"]
+        assert roster["seats"][0]["listed_effort"] is True and roster["seats"][0]["effort"] == "high"
+        assert not fake.requests
+        before = len(listings)
+        levels[:] = ["low"]
+        rejected = await invoke("--expect-roster", roster["sha256"], "--record")
+        assert rejected.exit_code != 0 and "(default, low)" in rejected.output
+        assert len(listings) > before and not fake.requests
+        levels.append("high")
+        settled = await invoke("--expect-roster", roster["sha256"], "--record")
+        assert settled.exit_code == 0, (settled.output, settled.exception)
+        report = json.loads(settled.stdout)
+        assert report["votes"]["keep"] == 2 and report["recommendation"] == "keep"
+        assert report["roster_preview"]["sha256"] == roster["sha256"]
+        assert len(fake.requests) == 2
+        [wire] = [row["body"] for row in fake.requests if row["body"]["model"] == model]
+        assert wire["reasoning_effort"] == "high" and not fake.failures
+
+
 @pytest.mark.parametrize(("launcher", "provider", "env_name", "separator", "model"), [
     ("wairu", "openai", "OPENAI_API_KEY", "/", "gpt-6-luna"),
     ("wairu-next", "openai", "OPENAI_API_KEY", "/", "gpt-6-luna"),

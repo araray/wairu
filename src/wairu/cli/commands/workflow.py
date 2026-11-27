@@ -193,6 +193,7 @@ async def _prepare(
                 scheduled=jobs > 1,
             )
     if council_preset:
+        from wairu.sessions.council import council_effort_catalogs
         from wairu.sessions.council_presets import council_presets_for_profile, resolve_preset
         from wairu.sessions.workflow_councils import enroll_council
 
@@ -200,9 +201,9 @@ async def _prepare(
         selected = resolve_preset(presets, council_preset)
         first = selected.seats[0]
         async with _model_client(config_path, first.provider, first.model) as client:
-            council = await asyncio.to_thread(
-                enroll_council, client, ledger, selected, runtime, budget
-            )
+            live_efforts = await council_effort_catalogs(client, selected.seats, selected.facilitator)
+            council = await asyncio.to_thread(enroll_council, client, ledger, selected, runtime, budget,
+                                              live_efforts=live_efforts)
     plan = compile_workflow(
         ritual_spec,
         values,
