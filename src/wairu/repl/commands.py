@@ -2008,9 +2008,11 @@ class REPLCommandHandler:
             console.print(str(exc), markup=False, highlight=False)
         return True
 
-    @command("search", options=("--collection", "--generation", "--strategy", "--top"),
-             help=("Search verified workspace code. /search QUERY [--strategy STRATEGY] [--collection NAME] "
-                   "[--generation ID] [--top N]\nOpen /search in AVUI to browse keyword indexes with F2."))
+    @command("search", options=("--collection", "--generation", "--path", "--strategy", "--top"),
+             help=("Search verified workspace code. /search QUERY [--path PATH] [--strategy STRATEGY] "
+                   "[--collection NAME] [--generation ID] [--top N]\n"
+                   "A path narrows live text search. Use --strategy regex for a regular expression.\n"
+                   "Open /search in AVUI to browse keyword indexes with F2."))
     async def _cmd_search(self, args: str) -> bool:
         from wairu.repl.code_search import format_workspace_search, search_workspace
 

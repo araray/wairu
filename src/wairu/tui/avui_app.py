@@ -572,10 +572,7 @@ class WairuAvui:
                 done(False, "Finish the current inspection before searching code")
                 return
             parts = command.split(maxsplit=1)
-            if len(parts) == 1:
-                asyncio.get_running_loop().call_soon(self._open_code_search)
-            else:
-                self.inspection = asyncio.create_task(self._search_workspace(parts[1]))
+            asyncio.get_running_loop().call_soon(self._open_code_search, parts[1] if len(parts) == 2 else "")
         elif token == "lsp":
             if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
                 done(False, "Finish the current inspection before navigating code")
@@ -1661,7 +1658,7 @@ class WairuAvui:
             done(True, "")
             self.notices.announce(f"Context preset {prepared.name} added to draft · Enter sends")
 
-    def _open_code_search(self):
+    def _open_code_search(self, args=""):
         from wairu.repl.code_search import search_workspace, workspace_keyword_indexes
         from wairu.tui.code_search import CodeSearchView
 
@@ -1671,7 +1668,7 @@ class WairuAvui:
             self.notices.waiting("Finish the current inspection before searching code")
             return
         try:
-            view = CodeSearchView(None, self._draft_files(), self._close_code_search,
+            view = CodeSearchView(self._draft_files(), self._close_code_search,
                                   search=partial(search_workspace, self.session), add_quote=self._append_code_search_quote,
                                   indexes=partial(workspace_keyword_indexes, self.session),
                                   open_source=self.composer.open_source)
@@ -1680,23 +1677,10 @@ class WairuAvui:
             self.notices.waiting(str(exc))
         else:
             self.code_search = view
-
-    async def _search_workspace(self, args):
-        from wairu.repl.code_search import search_summary, search_workspace
-        from wairu.tui.code_search import CodeSearchView
-
-        try:
-            report = await search_workspace(self.session, args)
-            if not report.get("results"):
-                self._show_report(search_summary(report))
-                return
-            view = CodeSearchView(report, self._draft_files(), self._close_code_search,
-                                  open_source=self.composer.open_source)
-            self._mount_view(view, view.selection)
-        except (OSError, ValueError, sqlite3.Error) as exc:
-            self._show_report(str(exc), TranscriptStatus.FAILED)
-        else:
-            self.code_search = view
+            if args:
+                view.query.set_value(args)
+                view.query.move_end()
+                view.query.submit()
 
     async def _inspect_compactions(self, args):
         from wairu.repl.compaction_commands import compaction_command
@@ -1742,12 +1726,10 @@ class WairuAvui:
         self.lsp_results = None
         self._unmount_view(view)
 
-    def _close_code_search(self, view, quote):
+    def _close_code_search(self, view):
         if self._closing or self.code_search is not view or self.surface.tree is None:
             return
-        if quote is not None and not self._append_code_search_quote(view, quote):
-            return
-        if quote is not None or view.added:
+        if view.added:
             self.notices.announce("Search excerpt added to draft · Enter sends")
         self.code_search = None
         self._unmount_view(view)

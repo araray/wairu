@@ -178,6 +178,13 @@ async def test_auto_search_preserves_index_scope_and_hybrid_ranking(repositories
     assert (hit["start_line"], hit["content"]) == (1, f"# {phrase}")
     assert hit["next_read"]["expected_revision"] == byte_revision(existing.read_bytes())
 
+    scoped = await plugin.search_code(phrase, collection="review", path="selected/new.py")
+    assert [row["file_path"] for row in scoped["results"]] == ["selected/new.py"]
+    ignored = await plugin.search_code(phrase, collection="review", path="selected/ignored.py")
+    assert ignored["status"] == "success" and not ignored["results"]
+    outside = await plugin.search_code(phrase, collection="review", path="in_other_directory.py")
+    assert outside["status"] == "error" and "outside the collection" in outside["error"]
+
 
 async def test_live_keywords_rank_current_files_inside_grants_without_a_backend(repositories, monkeypatch):
     from wairu.plugins.builtin import FilesPlugin, SemantiscanPlugin
@@ -219,6 +226,8 @@ async def test_live_keywords_rank_current_files_inside_grants_without_a_backend(
     assert "error" in await files.read_file_lines(**result["next_read"])
     fresh = await plugin.search_code("retry budget", strategy="live-keyword", top_k=1)
     assert fresh["results"][0]["content"] == "async def retry_budget(): return 2"
+    denied = await plugin.search_code("retryBudget", path="private.py")
+    assert denied["status"] == "error" and "outside the permitted directories" in denied["error"]
     provider.assert_not_awaited()
 
 

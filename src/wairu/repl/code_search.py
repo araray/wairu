@@ -11,8 +11,8 @@ from wairu.plugins.code_index import LOCAL_STALE_OVERLAY
 from wairu.sessions.code_index_job import run_index_list, run_index_search, run_keyword_index_list
 from wairu.sessions.tool_routes import provider_tool_scope
 
-SEARCH_STRATEGIES = ("lexical", "live-keyword", "dependency", "sparse", "dense", "hybrid", "local", "auto")
-SEARCH_USAGE = "/search QUERY [--strategy STRATEGY] [--collection NAME] [--generation ID] [--top N]"
+SEARCH_STRATEGIES = ("lexical", "regex", "live-keyword", "dependency", "sparse", "dense", "hybrid", "local", "auto")
+SEARCH_USAGE = "/search QUERY [--path PATH] [--strategy STRATEGY] [--collection NAME] [--generation ID] [--top N]"
 
 
 async def list_workspace_indexes(session, args):
@@ -61,26 +61,29 @@ async def search_workspace(session, args, *, keyword_scope=None):
     parser.add_argument("--strategy", choices=SEARCH_STRATEGIES)
     parser.add_argument("--collection", default="")
     parser.add_argument("--generation")
+    parser.add_argument("--path", default="")
     parser.add_argument("--top", type=int, default=12, dest="top_k")
     try:
         flags, unknown = parser.parse_known_intermixed_args(shlex.split(args))
     except (argparse.ArgumentError, ValueError) as exc:
         raise ValueError(f"Use {SEARCH_USAGE}") from exc
-    query = " ".join(flags.query).strip()
+    strategy = flags.strategy or ("local" if flags.generation is None and not flags.path else "")
+    query = " ".join(flags.query)
+    if strategy != "regex":
+        query = query.strip()
     if unknown or not query or not 1 <= flags.top_k <= 50:
         raise ValueError(f"Use {SEARCH_USAGE} with 1 to 50 results")
-    strategy = flags.strategy
-    if strategy is None and flags.generation is None:
-        strategy = "local"
-    return await _search_workspace(session, query, flags.collection, flags.generation, strategy or "", flags.top_k)
+    return await _search_workspace(
+        session, query, flags.collection, flags.generation, strategy, flags.top_k, path=flags.path,
+    )
 
 
-async def _search_workspace(session, query, collection, generation, strategy, top_k):
+async def _search_workspace(session, query, collection, generation, strategy, top_k, *, path=""):
     budgeted = bool(getattr(session, "_recorded_budget", None))
     with provider_tool_scope(None, guarded=True) if budgeted else nullcontext():
         return await run_index_search(
             getattr(session, "config_path", None), query, collection=collection, strategy=strategy,
-            top_k=top_k, generation=generation,
+            top_k=top_k, generation=generation, path=path,
         )
 
 
@@ -101,6 +104,8 @@ def search_summary(report):
     count = len(report.get("results", ()))
     strategy = report.get("strategy_selected") or report.get("strategy_requested", "search")
     lines = [f"Code search · {count} {'match' if count == 1 else 'matches'} · {strategy}"]
+    if search_path := report.get("search_path"):
+        lines.append(f"Search path {json.dumps(search_path, ensure_ascii=False)}")
     if generation := report.get("generation"):
         lines.append(f"Index generation {generation}")
     if strategy == LOCAL_STALE_OVERLAY:

@@ -7719,7 +7719,7 @@ message to the agent.
 | `/editor [COMMAND\|auto]` | | Show or choose the external editor for this AVUI terminal |
 | `/attach PATH [PATH ...]` | | Stage image files and add workspace references to an AVUI draft |
 | `/quote PATH FIRST [LAST]` | | Stage a numbered file excerpt in the owning AVUI terminal |
-| `/search QUERY [--strategy STRATEGY] [--collection NAME] [--top N]` | | Search verified workspace code and stage excerpts in AVUI |
+| `/search QUERY [--path PATH] [--strategy STRATEGY] [--collection NAME] [--generation ID] [--top N]` | | Search verified workspace code and stage excerpts in AVUI |
 | `/steer TEXT` | | Guide the next model step of an active recorded Lite turn |
 | `/undo` | | Revert the most recent file mutation |
 | `/cost` | | Token usage and estimated cost for the session |
@@ -7819,8 +7819,10 @@ A preset can hold up to 12 excerpts and stage up to 24 KiB of quoted text.
 
 Press **Ctrl+F** in the AVUI composer to search without losing your draft.
 Enter runs the query. In the results, Space verifies and appends the selected
-excerpt. Use Ctrl+F again to refine the query or Esc to return to the prompt.
-You can also open the search panel with `/search` on its own.
+excerpt and leaves the panel open. Ctrl+O opens the source at the verified line
+in your editor. Use Ctrl+F again to refine the query or Esc to return to the
+prompt. `/search` opens the same panel and `/search QUERY` runs an initial search
+you can refine there.
 
 Press **F2** inside the panel to browse published keyword indexes across
 collections in this checkout. Select an active or retained generation to pin
@@ -7834,6 +7836,14 @@ Use `/search parse_request` to find a live identifier in the current workspace.
 Use `/search --strategy lexical 'retry after (timeout)'` to find that exact text
 in current files, including unindexed edits. Quote phrases to preserve spacing
 and punctuation.
+
+Add `--path src/wairu` or `--path src/wairu/cli/main.py` to search a
+checkout-relative directory or file. A path defaults to lexical search.
+Use `/search '^async def .*search' --strategy regex --path src/wairu` to match
+a regular expression one line at a time. Both options work with
+`wairu index search`. Live search respects the collection's source directory,
+file grants, and project ignore rules.
+
 Configured language servers can contribute exact declarations. Questions such as
 `/search what imports acme.store?` use the live dependency graph. Other phrases
 use the published keyword index when it has verified matches. For searches

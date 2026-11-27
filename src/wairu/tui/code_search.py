@@ -26,7 +26,7 @@ class _SearchQuery(TextInput):
 
 
 class CodeSearchView(Stack):
-    def __init__(self, report, source, close, *, search=None, add_quote=None, indexes=None, open_source=None):
+    def __init__(self, source, close, *, search, add_quote, indexes, open_source):
         self.source, self.close = source, close
         self.open_source = open_source
         self.search, self.add_quote = search, add_quote
@@ -37,22 +37,15 @@ class CodeSearchView(Stack):
         self.pending = self.key_handler = self.router = None
         self.title = Label("Search workspace code")
         self.query = _SearchQuery(self._submit_search)
-        self.query.set_visibility(Visibility.VISIBLE if search else Visibility.HIDDEN)
         self.selection = TraceEntryList(self._activate, self._stage, identifier="code-search-results")
         self.detail = TextView(WidgetConfig("code-search-detail", focusable=True, tab_index=2), TextBuffer())
         self.detail.set_wrap(TextWrap.WORD)
         self.detail.set_selectable(True)
         self.coverage = ""
-        self.instructions = "Enter inspect · Space add to draft · Tab read excerpt · Esc close"
-        if search:
-            self.instructions = "Enter inspect · Space add · Ctrl+F refine · Esc draft"
-        if indexes:
-            self.instructions = "Enter inspect · Space add · Ctrl+F refine · F2 index · Esc draft"
-        if open_source is not None:
-            self.instructions = self.instructions.replace(" · Esc", " · Ctrl+O editor · Esc")
+        self.instructions = "Enter inspect · Space add · Ctrl+F refine · F2 index · Ctrl+O editor · Esc draft"
         self.status = Label(self.instructions)
         super().__init__(self.title, self.query, self.selection, self.status, self.detail, id="code-search")
-        self._show(report)
+        self._show(None)
 
     def _show(self, report):
         self.report = report
@@ -68,14 +61,14 @@ class CodeSearchView(Stack):
         self.selection.model.replace_all([
             {"id": index, "label": plain_output(search_hit_label(hit))} for index, hit in enumerate(self.hits)
         ])
-        self.set_tracks([Length.cells(1), Length.cells(int(self.search is not None)),
+        self.set_tracks([Length.cells(1), Length.cells(1),
                          Length.cells(min(8, len(self.hits))), Length.cells(1), Length.fill()])
         if self.hits:
             self.selection.move_cursor_edge(False)
             self.status.set_text(self.instructions)
             self._inspect(0)
         else:
-            self.status.set_text("Enter searches · F2 index · Esc draft" if self.indexes else "Enter searches · Esc draft")
+            self.status.set_text("Enter searches · F2 index · Esc draft")
             self.detail.set_text(self.coverage)
             self.detail.scroll_to_line(0)
 
@@ -98,10 +91,10 @@ class CodeSearchView(Stack):
             if self.index_choices is not None:
                 self._return_to_query()
             else:
-                asyncio.get_running_loop().call_soon(self.close, self, None)
-        elif key == "Ctrl+F" and self.search is not None and self.index_choices is None:
+                asyncio.get_running_loop().call_soon(self.close, self)
+        elif key == "Ctrl+F" and self.index_choices is None:
             self.tree.focus_manager.request_focus(self.query, "code-search-query")
-        elif (key == "Ctrl+O" and self.open_source is not None and self.pending is None and self.index_choices is None
+        elif (key == "Ctrl+O" and self.pending is None and self.index_choices is None
               and self.tree.focused_widget in {self.selection, self.detail} and (index := self.selection.cursor_key) is not None):
             self.pending = asyncio.create_task(self._open_hit(self.hits[index]))
         else:
@@ -120,7 +113,7 @@ class CodeSearchView(Stack):
             self.pending = None
 
     def choose_index(self):
-        if self.mounted and self.indexes is not None and self.index_choices is None and self.pending is None:
+        if self.mounted and self.index_choices is None and self.pending is None:
             self._open_indexes()
 
     def _open_indexes(self, before=None):
@@ -235,9 +228,7 @@ class CodeSearchView(Stack):
         except (OSError, ValueError) as exc:
             self.status.set_text(plain_output(str(exc)))
         else:
-            if self.add_quote is None:
-                asyncio.get_running_loop().call_soon(self.close, self, quote)
-            elif quote in self.added:
+            if quote in self.added:
                 self.status.set_text("Excerpt already added")
             elif self.add_quote(self, quote):
                 self.added.add(quote)

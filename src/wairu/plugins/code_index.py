@@ -796,16 +796,34 @@ class WorkspaceCodeIndex:
                 grants.append(root)
         return grants
 
-    async def _live_scope(self, collection: str, target_path: str) -> tuple[Path, list[Path], list[Path]]:
-        source = await asyncio.to_thread(self._live_source_root, collection, target_path)
+    async def _live_scope(self, collection: str, target_path: str, path: str = "") -> tuple[Path, list[Path], list[Path]]:
+        return await asyncio.to_thread(self._resolve_live_scope, collection, target_path, path)
+
+    def _resolve_live_scope(self, collection: str, target_path: str, path: str) -> tuple[Path, list[Path], list[Path]]:
+        source = self._live_source_root(collection, target_path)
+        selected = source
+        if path:
+            relative = Path(path)
+            if relative.is_absolute() or any(
+                part == ".." or part.lower() in {".git", ".hg", ".svn"} for part in relative.parts
+            ):
+                raise ValueError("Choose a checkout-relative search path")
+            selected = self.root / relative
+            if not selected.is_relative_to(source):
+                raise ValueError("The search path is outside the collection's source directory")
         grants = self._live_file_grants()
-        if any(source.is_relative_to(root) for root in grants):
-            roots = [source]
+        if any(selected.is_relative_to(root) for root in grants):
+            roots = [selected]
         else:
-            roots = [root for root in grants if root.is_relative_to(source)]
+            roots = [root for root in grants if root.is_relative_to(selected)]
         if not roots:
-            raise ValueError("The search directory is outside the permitted directories")
-        return source, roots, grants
+            raise ValueError("The search path is outside the permitted directories")
+        if not path:
+            return source, roots, grants
+        directory = selected.is_dir()
+        if selected.resolve() != selected or not (directory or selected.is_file()):
+            raise ValueError("Choose an existing file or directory without symlinks")
+        return selected if directory else selected.parent, roots, grants
 
     async def search_dependencies(
         self, query: str, collection: str, *, top_k: int, target_path: str, files_config: dict,
@@ -954,19 +972,23 @@ class WorkspaceCodeIndex:
 
     async def search_live(
         self, query: str, collection: str, *, top_k: int, target_path: str, files_config: dict,
-        navigator: WorkspaceNavigator | None = None,
+        navigator: WorkspaceNavigator | None = None, path: str = "", regex: bool = False,
     ) -> dict:
         from wairu.plugins.builtin.files import FilesPlugin
 
-        report = _search_report(query, collection, "lexical")
-        name = query.strip()
-        if not 1 <= len(name) <= 256 or len(name.splitlines()) != 1:
-            return {**report, "status": "error", "error": "Lexical search takes 1 to 256 characters on one line"}
-        identifier = is_code_identifier(name)
-        pattern = re.escape(name)
+        strategy = "regex" if regex else "lexical"
+        report = _search_report(query, collection, strategy)
+        name = query if regex else query.strip()
+        if not 1 <= len(name) <= 256 or name.splitlines() != [name]:
+            return {
+                **report, "status": "error",
+                "error": f"{strategy.capitalize()} search takes 1 to 256 characters on one line",
+            }
+        identifier = not regex and is_code_identifier(name)
+        pattern = name if regex else re.escape(name)
         if identifier:
             pattern = rf"(?<![\p{{XID_Continue}}$]){pattern}(?![\p{{XID_Continue}}$])"
-        source, roots, grants = await self._live_scope(collection, target_path)
+        source, roots, grants = await self._live_scope(collection, target_path, path)
         files = FilesPlugin({
             **files_config, "allowed_dirs": [str(root) for root in grants], "_canonical_search": True,
         })
@@ -1006,6 +1028,10 @@ class WorkspaceCodeIndex:
         budget = _MAX_EXCERPT_BYTES
         results = []
         for hit in (*definitions, *(_live_evidence(self.root, row) for row in text["matches"])):
+            if regex:
+                hit["strategy"] = "regex"
+                if hit["end_column"] > hit["content_offset"] + len(hit["content"]):
+                    hit["excerpt_truncated"] = True
             locator = hit["file_path"], hit["start_line"], hit["file_revision"]
             if locator in seen:
                 continue
@@ -1022,6 +1048,7 @@ class WorkspaceCodeIndex:
         return {
             **report,
             "source_root": source.relative_to(self.root).as_posix(),
+            **({"search_path": Path(path).as_posix()} if path else {}),
             "count": len(results),
             "results": results,
             "strategies_observed": list(dict.fromkeys(row["strategy"] for row in results)),

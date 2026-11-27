@@ -50,6 +50,61 @@ async def test_classic_search_reads_live_code_without_opening_a_provider(tmp_pat
     assert "0 matches · live-keyword" in text and "embedding budget unavailable" in text
 
 
+async def test_classic_search_scopes_literal_and_regex_search_to_current_files(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "main.py").write_text("reconcile_id = 7\nreconcile_name = 8\n")
+    (tmp_path / "other.py").write_text("reconcile_id = 99\n")
+    (tmp_path / "alias").symlink_to("src", target_is_directory=True)
+    command = REPLCommandHandler(SimpleNamespace(config_path=None))
+
+    assert await command.handle("/search reconcile_id --path src")
+    text = capsys.readouterr().out
+    assert "1 match · lexical" in text and "src/main.py:1" in text and "other.py" not in text
+    assert await command.handle(r"/search '^reconcile_\w+ = \d$' --path src/main.py --strategy regex")
+    text = capsys.readouterr().out
+    assert "2 matches · regex" in text and "Search path" in text
+    assert "src/main.py:1" in text and "src/main.py:2" in text
+
+    for args, message in [
+        ("id --path alias", "without symlinks"),
+        ("id --path ../src", "checkout-relative search path"),
+        ("id --path src --strategy sparse", "Choose lexical or regex"),
+        ("id --path src --generation retained", "requires current files"),
+        ("'[' --strategy regex --path src", "Invalid regex"),
+    ]:
+        assert await command.handle(f"/search {args}")
+        assert message in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("pattern", "preview_truncated"), [("(?=reconcile_id)", False), (r"\w+ = .*", True)])
+def test_cli_saves_and_verifies_a_scoped_regex_receipt(tmp_path, monkeypatch, pattern, preview_truncated):
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "main.py").write_text("reconcile_id = " + "7" * 600 + "\n")
+    receipt = tmp_path / "receipt.json"
+    runner = CliRunner()
+    searched = runner.invoke(app, [
+        "index", "search", pattern, "--strategy", "regex",
+        "--path", "src/main.py", "--receipt", str(receipt),
+    ])
+    assert searched.exit_code == 0, searched.output
+    report = json.loads(searched.output)
+    assert report["search_path"] == "src/main.py" and report["source_root"] == "src"
+    [hit] = report["results"]
+    assert hit.get("excerpt_truncated", False) is preview_truncated
+    assert (hit["column"] < hit["end_column"]) is preview_truncated
+    verified = runner.invoke(app, ["index", "verify", str(receipt), "--checkout", str(tmp_path)])
+    assert verified.exit_code == 0, verified.output
+    assert json.loads(verified.output)["source_verified"]
+
+
 async def test_default_search_finds_live_imports_and_rechecks_the_dependency_target(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     from wairu.repl.code_search import search_workspace
@@ -135,7 +190,7 @@ def test_avui_search_revalidates_the_excerpt_and_stages_it_without_sending(tmp_p
         assert not submitted.exists()
         return b" "
 
-    command = b"/search reconcile_receipt\r"
+    command = b"/search --path native.py --strategy regex '^reconcile_.*'\r"
     env = {**os.environ, "HOME": str(tmp_path), "TERM": "xterm-256color", "VISUAL": str(editor)}
     run_terminal_case([sys.executable, "-B", "-c", _SEARCH_TERMINAL], env, [
         (b"Enter sends", command),
@@ -144,6 +199,7 @@ def test_avui_search_revalidates_the_excerpt_and_stages_it_without_sending(tmp_p
         (b"Enter sends", command),
         (b"UPDATED-SEARCH-EVIDENCE", b"\x0f"),
         (b"Opened native.py at line 1", verify_launch),
+        (b"Added to draft (1)", b"\x1b"),
         (b"Search excerpt added to draft", send_staged_draft),
         (b"Fixture accepted the staged prompt", b"/quit\r"),
     ], cwd=tmp_path, dimensions=(30, 116), line_input=False)

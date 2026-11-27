@@ -111,7 +111,7 @@ def _hit(row: dict, rank: int, *, indexed: bool, source: str) -> dict:
     for key in ("candidate_rank", "excerpt_truncated"):
         if key in row:
             result[key] = row[key]
-    if "column" in row:
+    if "column" in row and not (row["strategy"] == "regex" and row.get("excerpt_truncated")):
         result["match_columns"] = [row["column"], row["end_column"]]
     if "symbol" in row:
         symbol = row["symbol"]
@@ -163,7 +163,8 @@ def _validate_hit(hit, rank: int, source: PurePosixPath, *, indexed: bool, mixed
     if "match_columns" in hit:
         match = hit["match_columns"]
         _check(span["start_line"] == span["end_line"] and isinstance(match, list) and len(match) == 2
-               and _integer(match[0], span["start_column"]) and _integer(match[1], match[0] + 1)
+               and _integer(match[0], span["start_column"])
+               and _integer(match[1], match[0] + (hit["strategy"] != "regex"))
                and match[1] <= span["end_column"], "Invalid receipt match columns")
     if "symbol" in hit:
         symbol = hit["symbol"]

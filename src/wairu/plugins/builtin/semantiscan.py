@@ -59,7 +59,9 @@ _DEFAULT_TOP_K: int = 10
 _DEFAULT_MAX_CONTEXT_TOKENS: int = 8000
 _DEFAULT_COLLECTION: str = "default"
 _AUTOMATIC_SEARCH_STRATEGIES = frozenset({"auto", "local"})
-_LOCAL_SEARCH_STRATEGIES = frozenset({"lexical", "dependency", "sparse", "live-keyword"})
+_TEXT_SEARCH_STRATEGIES = frozenset({"lexical", "regex"})
+_LIVE_SEARCH_STRATEGIES = _TEXT_SEARCH_STRATEGIES | {"dependency", "live-keyword"}
+_LOCAL_SEARCH_STRATEGIES = _LIVE_SEARCH_STRATEGIES | {"sparse"}
 _EVIDENCE_HEADER = "Verified source excerpts (JSON Lines):\n"
 _code_tool: ContextVar[str | None] = ContextVar("wairu_code_tool", default=None)
 # semantiscan's validated RetrievalConfig.strategy only accepts these
@@ -252,7 +254,7 @@ class SemantiscanPlugin(WairuPlugin):
         # model only accepts its own literals, so translate — and skip
         # config injection entirely for untranslatable values (they are
         # still passed explicitly to retrieve()).
-        configured = self.strategy if self.strategy not in {"auto", "local", "lexical", "dependency", "live-keyword"} else "hybrid"
+        configured = "hybrid" if self.strategy in _AUTOMATIC_SEARCH_STRATEGIES | _LIVE_SEARCH_STRATEGIES else self.strategy
         config_strategy = _to_config_strategy(configured)
         if config_strategy is not None:
             retrieval = dict(base.get("retrieval") or {})
@@ -412,6 +414,7 @@ class SemantiscanPlugin(WairuPlugin):
             "Search code with verified paths and line numbers. Ask who imports a Python module or "
             "JavaScript/TypeScript file to trace static dependencies. "
             "Use strategy='lexical' to find an exact identifier or literal phrase in current files. "
+            "Use strategy='regex' to match a regular expression, and path to narrow either text search. "
             "Use strategy='sparse' for keyword search without embeddings, "
             "or 'hybrid' to combine keyword and semantic ranking."
         ),
@@ -424,6 +427,7 @@ class SemantiscanPlugin(WairuPlugin):
         top_k: int = 0,
         collection: str = "",
         strategy: str = "",
+        path: str = "",
     ) -> dict[str, Any]:
         """Search live or indexed code for relevant excerpts.
 
@@ -434,6 +438,8 @@ class SemantiscanPlugin(WairuPlugin):
             top_k: Number of results to return (0 = use default).
             collection: Collection name (default: configured collection).
             strategy: Ranking strategy (default: configured strategy).
+            path: Checkout-relative file or directory for lexical or regex search.
+                If a path is given without a strategy, use lexical search.
 
         Returns:
             Dict with ``status``, ``query``, ``results`` list, and
@@ -442,7 +448,7 @@ class SemantiscanPlugin(WairuPlugin):
             hits also carry ``next_read`` arguments for the exact revision.
         """
         with _code_tool_scope("search_code"):
-            return await self._search_code(query, top_k, collection, strategy)
+            return await self._search_code(query, top_k, collection, strategy, path=path)
 
     async def search_retained(self, query: str, generation: str, *, top_k: int, collection: str,
                               strategy: str) -> dict[str, Any]:
@@ -454,9 +460,11 @@ class SemantiscanPlugin(WairuPlugin):
             return await self._search_code(query, top_k, collection, strategy or "sparse", generation=generation)
 
     async def _search_code(self, query: str, top_k: int, collection: str, strategy: str, *,
-                           generation: str | None = None) -> dict[str, Any]:
+                           generation: str | None = None, path: str = "") -> dict[str, Any]:
         target = collection or self.collection
-        requested = strategy or self.strategy
+        requested = strategy or ("lexical" if path else self.strategy)
+        if path and requested not in _TEXT_SEARCH_STRATEGIES:
+            return {"status": "error", "query": query, "error": "Choose lexical or regex search when supplying a path"}
         strategy = self.search_strategy(query, requested)
         automatic = requested in _AUTOMATIC_SEARCH_STRATEGIES
         limit = top_k if top_k > 0 else self.top_k
@@ -479,9 +487,9 @@ class SemantiscanPlugin(WairuPlugin):
                     if automatic and graph["status"] == "unavailable":
                         strategy = "sparse" if budgeted or requested == "local" else "hybrid"
                         use_keyword_index = budgeted
-                if strategy == "lexical":
+                if strategy in _TEXT_SEARCH_STRATEGIES:
                     report = await self._workspace_index.search_live(
-                        query, target, **live_options,
+                        query, target, **live_options, path=path, regex=strategy == "regex",
                         navigator=self._navigator() if automatic and self._navigator else None,
                     )
                 elif strategy == "live-keyword":
@@ -530,7 +538,7 @@ class SemantiscanPlugin(WairuPlugin):
                                                      "lsp+lexical" if "language_servers" in report else strategy),
                     )
                 return report
-            if requested == "local" or strategy in {"lexical", "dependency", "live-keyword"}:
+            if requested == "local" or strategy in _LIVE_SEARCH_STRATEGIES:
                 return {"status": "error", "error": "Live code search requires a workspace", "query": query}
             batch = await self._get_api().retrieve(
                 query,
