@@ -158,11 +158,11 @@ def prepare(
 @app.command()
 def land(
     assignment: str,
-    review: Annotated[int, typer.Argument(min=1, help="Sequence of the prepared review.")],
+    review: Annotated[int, typer.Argument(min=1, help="Sequence of the latest approved review.")],
     apply_digest: Annotated[str | None, typer.Option("--apply", help="Apply the exact integration preview.")] = None,
     abort_digest: Annotated[str | None, typer.Option("--abort", help="Abort an interrupted integration.")] = None,
 ) -> None:
-    """Preview, apply or abort a fast-forward from a prepared worktree review."""
+    """Preview, apply or abort a fast-forward from an approved worktree review."""
     _run("land", assignment, review, *_confirmation(apply_digest, abort_digest))
 
 

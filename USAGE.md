@@ -6876,12 +6876,11 @@ Inspect the exact diff, run the relevant tests and record the verdict. Read
 git diff "$base" "$head"
 wairu worktree review "$assignment" --base "$base" --head "$head" \
   --reviewer maintainer --decision approve --check 'parser regression tests passed'
-wairu worktree prepare "$assignment" --review "$review_seq"
 ```
 
-Use the `seq` returned by `review`. `prepare` publishes a named local branch
-and returns the exact base and head in its receipt. From the target checkout,
-use `wairu worktree land "$assignment" "$review_seq"` to preview integration.
+Use the `seq` returned by `review`. From the target checkout, use
+`wairu worktree land "$assignment" "$review_seq"` to preview integration.
+Use `prepare` when you also want a named local branch at that reviewed commit.
 Repeat it with `--apply DIGEST` from the preview to fast-forward the reviewed
 paths and branch. If the target has advanced, preview `wairu worktree rebase
 "$assignment"` and use `--apply DIGEST` to replay its committed changes.
@@ -6900,7 +6899,6 @@ return to chat. Add `--path PATH` to narrow a large diff.
 ```text
 /worktree verify ID BASE HEAD -- python -m pytest -q
 /worktree review ID BASE HEAD approve --verification CHECK_SEQUENCE
-/worktree prepare ID REVIEW_SEQUENCE
 ```
 
 Use `/worktree verify-profile ID BASE HEAD` if the assignment has pinned
@@ -6919,6 +6917,9 @@ Once the council closes, add `--council COUNCIL_ID` to `/worktree review` with
 the same check receipts to cite its advice.
 
 Finish from the checked-out target branch with `/worktree land ID REVIEW_SEQUENCE`.
+In AVUI, you can also open `/worktree diff ID` for the approved candidate and
+press **l** to preview integration, then **a** to apply it. The preview covers
+the entire reviewed commit, including when the diff view filters by path.
 The preview shows the exact target, commit, and affected files. Use the displayed
 `--apply DIGEST` command to integrate. Wairu preserves unrelated local changes
 and refuses to overwrite a staged, unstaged, or untracked change in the affected

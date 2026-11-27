@@ -92,8 +92,6 @@ def worktree_report(arguments, *, stop=None):
 
 
 def _land(manager, terms, *, stop):
-    from wairu.sessions.tower_landing import integration_command
-
     syntax = "Use /worktree land ID REVIEW_SEQUENCE [--apply DIGEST | --abort DIGEST]."
     if len(terms) not in (2, 4) or not terms[1].isascii() or not terms[1].isdecimal():
         raise ValueError(syntax)
@@ -102,9 +100,15 @@ def _land(manager, terms, *, stop):
         raise ValueError(syntax)
     result = manager.land(assignment, int(sequence), action[1] if action else None,
                           abort=action[:1] == ["--abort"], stop=stop)
+    return format_worktree_landing(result)
+
+
+def format_worktree_landing(result):
+    from wairu.sessions.tower_landing import integration_command
+
     if result["state"] == "preview":
         return "\n".join((f"Worktree integration · {result['target']}", f"Checkout {result['checkout']}",
-                          f"Base {result['base']}", f"Reviewed commit {result['head']}",
+                          f"Base {result['base']}", f"Reviewed commit {result['head']} · review #{result['review']}",
                           f"Changes {', '.join(result['paths'])}", "",
                           integration_command(result, result["digest"])))
     if result["state"] == "aborted":
@@ -112,7 +116,21 @@ def _land(manager, terms, *, stop):
             return f"Integration released. Inspect the current target checkout.\n{reason}"
         return "Worktree integration aborted."
     return (f"Integrated {result['head']} into {result['target']}\n"
-            f"Review #{result['review']} · worktree {assignment}")
+            f"Review #{result['review']} · worktree {result['assignment']}")
+
+
+def land_worktree_diff(workspace, assignment, candidate, *, preview=None):
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.worktrees import Worktrees
+
+    manager = Worktrees(default_journal(), workspace)
+    if preview is not None:
+        return manager.land(assignment, preview["review"], preview["digest"])
+    reviews = manager.show(assignment)["reviews"]
+    latest = reviews[-1] if reviews else None
+    if latest is None or latest["decision"] != "approve" or (latest["base"], latest["head"]) != candidate:
+        raise ValueError("Approve the displayed commit pair with /worktree review before integrating it.")
+    return manager.land(assignment, latest["seq"])
 
 
 def _review(manager, terms):

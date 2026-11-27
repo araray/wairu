@@ -1159,35 +1159,40 @@ class Worktrees:
             )
             return {"seq": seq, **result}
 
-    def prepared_landing(self, assignment: str, review_seq: int) -> dict[str, Any]:
-        """Read a published review and revalidate its exact candidate, policy and Git pins."""
+    def prepared_landing(self, assignment: str, review_seq: int, *, publication: bool | None = True) -> dict[str, Any]:
+        """Verify the candidate and pins. None prefers a publication, False uses only the review."""
         events = self._events(assignment)
         manifest = events[0]["body"]
         reviews = [event for event in events if event["kind"] == "worktree.reviewed"]
         if not reviews or reviews[-1]["seq"] != review_seq or reviews[-1]["body"]["decision"] != "approve":
             raise ValueError("Select the latest approved worktree review")
-        publication = next((event["body"] for event in events if event["kind"] == "worktree.prepared"
-                            and event["body"]["review_seq"] == review_seq), None)
-        if publication is None:
+        published = next((event["body"] for event in events if event["kind"] == "worktree.prepared"
+                          and event["body"]["review_seq"] == review_seq), None) if publication is not False else None
+        if publication is True and published is None:
             raise ValueError(f"Prepare the approved review with wairu worktree prepare {assignment} --review {review_seq}")
         reviewed = reviews[-1]["body"]
         base, head = reviewed["base"], reviewed["head"]
-        if (publication["target"], publication["base"], publication["head"]) != (manifest["target"], base, head):
+        if published is not None and (published["target"], published["base"], published["head"]) != (manifest["target"], base, head):
             raise ValueError("The publication differs from the latest review")
         self._check_revisions(manifest, base, head)
         self._check_ancestry(manifest, base, head)
         paths, _ = self._changed_paths(manifest, base, head)
         _check_verifiers(events, base, head, reviewed.get("verifications", ()),
                          required=bool(manifest.get("require_verification")))
-        pins = [manifest["branch"], publication["branch"], f"refs/wairu/worktrees/{assignment}/reviews/{head}",
-                f"refs/wairu/worktrees/{assignment}/prepared/{review_seq}"]
+        review_ref = f"refs/wairu/worktrees/{assignment}/reviews/{head}"
+        if published is not None:
+            pins = [manifest["branch"], published["branch"], review_ref,
+                    f"refs/wairu/worktrees/{assignment}/prepared/{review_seq}"]
+        else:
+            pins = [manifest["branch"], review_ref]
         if any(self._ref(ref) != head for ref in pins):
             raise ValueError("A Git reference for the reviewed candidate changed")
         return {"assignment": assignment, "review": review_seq, "target": manifest["target"],
-                "base": base, "head": head, "pins": pins, "paths": paths}
+                "base": base, "head": head, "pins": pins, "paths": paths,
+                **({"review_only": True} if published is None else {})}
 
     def land(self, assignment, review, digest=None, abort=False, *, stop=None):
-        """Preview, apply or abort integration of one ordinary prepared review."""
+        """Preview, apply or abort integration of one approved worktree review."""
         from wairu.sessions.tower import Tower
         from wairu.sessions.tower_landing import apply_landing, preview_landing
 

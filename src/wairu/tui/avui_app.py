@@ -4010,9 +4010,12 @@ class WairuAvui:
         try:
             fields = args.split(maxsplit=1)
             if worktree:
+                from wairu.repl.worktree_commands import land_worktree_diff
+
                 report, read = await worktree_diff_command(args)
                 formatter = format_workspace_diff
-                view_options = {"title": "Worktree candidate", "review": self._council_from_worktree_diff}
+                land = partial(land_worktree_diff, workspace, report["assignment"], report["candidate"])
+                view_options = {"title": "Worktree candidate", "review": self._council_from_worktree_diff, "land": land}
             elif fields and fields[0].casefold() == "workspace":
                 report, read = await workspace_diff_command(fields[1] if len(fields) > 1 else "")
                 formatter = format_workspace_diff

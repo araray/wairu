@@ -70,7 +70,7 @@ def interrupt_landing(tower, assignment, review, digest, cut, *, standalone=Fals
         time.sleep(0.02)
 
 
-def prepared(tower, path, contents, *, new_file=False, standalone=False):
+def prepared(tower, path, contents, *, new_file=False, standalone=False, publish=True):
     owned = ["left.txt", "new.txt"]
     assignment = tower.worktrees.create(path, None, owned) if standalone else tower.assign(path, owned)
     (path / "left.txt").write_text(contents)
@@ -82,16 +82,17 @@ def prepared(tower, path, contents, *, new_file=False, standalone=False):
     head = git(path, "rev-parse", "HEAD")
     review = tower.worktrees.review(assignment["assignment"], assignment["base"], head,
                                     "reviewer", "approve", [])
-    tower.worktrees.prepare(assignment["assignment"], review["seq"])
+    if publish:
+        tower.worktrees.prepare(assignment["assignment"], review["seq"])
     return assignment["assignment"], review["seq"], head
 
 
 @pytest.mark.skipif(os.name != "posix", reason="kill the coordinating process while Git keeps its command pipe")
 @pytest.mark.parametrize(("standalone", "recovery"), [
     (False, "resume-checkout"), (False, "abort-checkout"), (False, "resume-published"), (False, "abandon-edited"),
-    (True, "resume-checkout"), (True, "abort-checkout"), (True, "resume-published"),
+    (True, "resume-checkout"), (True, "abort-checkout"), (True, "resume-published"), (True, "resume-direct"),
 ], ids=["tower-resume", "tower-abort", "tower-published", "tower-owner-edited",
-        "worktree-resume", "worktree-abort", "worktree-published"])
+        "worktree-resume", "worktree-abort", "worktree-published", "worktree-direct"])
 def test_tower_landing_preserves_local_edits_and_recovers_the_reviewed_update(tmp_path, standalone, recovery):
     origin = repo(tmp_path / "source")
     (origin / ".gitignore").write_text("new.txt\n")
@@ -109,7 +110,9 @@ def test_tower_landing_preserves_local_edits_and_recovers_the_reviewed_update(tm
     apply = partial(apply_landing, standalone=standalone)
     base = tower.set_mode(True)["head"]
     mission = tmp_path / "mission"
-    assignment, review, head = prepared(tower, mission, "reviewed change\n", new_file=True, standalone=standalone)
+    direct = recovery == "resume-direct"
+    assignment, review, head = prepared(tower, mission, "reviewed change\n", new_file=True, standalone=standalone,
+                                        publish=not direct)
     sibling, sibling_review, _ = prepared(tower, tmp_path / "sibling", "conflicting milestone\n")
     right = origin / "right.txt"
     right.write_text("owner staged content\n")
@@ -145,6 +148,9 @@ def test_tower_landing_preserves_local_edits_and_recovers_the_reviewed_update(tm
             tower.worktrees.retirement_candidate(assignment)
 
     restarted = Tower(Worktrees(journal, origin))
+    if direct:
+        assert plan["review_only"] and not restarted.worktrees.show(assignment)["prepared"]
+        restarted.worktrees.prepare(assignment, review)
     if standalone:
         assert preview(restarted, assignment, review) == (plan, digest)
         with pytest.raises(ValueError, match="different assignment or review"):
@@ -318,11 +324,12 @@ def test_tower_rebase_recovers_the_exact_staged_checkout(tmp_path, monkeypatch, 
             assert result["head"] == recorded_head and git(mission, "rev-parse", "HEAD") != recorded_head
 
 
-@pytest.mark.parametrize("standalone", [False, True], ids=["tower", "worktree"])
-def test_installed_avui_lands_the_prepared_commit_without_a_model_call(tmp_path, monkeypatch, standalone):
+@pytest.mark.parametrize(("standalone", "direct"), [(False, False), (True, False), (True, True)],
+                         ids=["tower", "worktree", "worktree-diff"])
+def test_installed_avui_lands_the_prepared_commit_without_a_model_call(tmp_path, monkeypatch, standalone, direct):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
-    entry = Path(sys.executable).with_name("wairu")
+    entry = Path(sys.executable).with_name("wairu-next" if direct else "wairu")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -345,7 +352,8 @@ def test_installed_avui_lands_the_prepared_commit_without_a_model_call(tmp_path,
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu/journal")
         tower = Tower(Worktrees(journal, origin))
         base = git(origin, "rev-parse", "HEAD") if standalone else tower.set_mode(True)["head"]
-        assignment, review, head = prepared(tower, tmp_path / "candidate", "landed through AVUI\n", standalone=standalone)
+        assignment, review, head = prepared(tower, tmp_path / "candidate", "landed through AVUI\n",
+                                            standalone=standalone, publish=not direct)
         namespace = "worktree" if standalone else "tower"
         if standalone:
             completed = subprocess.run([str(entry), "worktree", "land", assignment, str(review)],
@@ -361,15 +369,37 @@ def test_installed_avui_lands_the_prepared_commit_without_a_model_call(tmp_path,
                    "--provider", "deepseek", "--model", fixture.MODEL, "--tui-backend", "avui"]
         with Peer(command, env, origin, 55, tmp_path / "land.log") as peer:
             peer.terminal(b"Enter sends")
-            peer.send(f"/{namespace} land {assignment} {review}\r".encode())
-            peer.terminal(digest.encode())
-            assert git(origin, "rev-parse", "HEAD") == base
-            peer.send(f"/{namespace} land {assignment} {review} --apply {digest}\r".encode())
+            if direct:
+                assert candidate["review_only"] and not tower.worktrees.show(assignment)["prepared"]
+                peer.send(f"/worktree diff {assignment}\r".encode())
+                peer.terminal(b"l integrate")
+                peer.send(b"l")
+                peer.terminal(b"a integrates the reviewed changes")
+                assert git(origin, "rev-parse", "HEAD") == base
+                (origin / "left.txt").write_text("local owner edit\n")
+                peer.send(b"a")
+                peer.terminal(b"Target checkout differs in a reviewed path")
+                assert git(origin, "rev-parse", "HEAD") == base
+                assert (origin / "left.txt").read_text() == "local owner edit\n"
+                (origin / "left.txt").write_text("base\n")
+                peer.send(b"a")
+            else:
+                peer.send(f"/{namespace} land {assignment} {review}\r".encode())
+                peer.terminal(digest.encode())
+                assert git(origin, "rev-parse", "HEAD") == base
+                peer.send(f"/{namespace} land {assignment} {review} --apply {digest}\r".encode())
             peer.terminal(f"Integrated {head}".encode())
+            if direct:
+                peer.send(b"\x1b")
+                peer.terminal(b"l integrate")
+                peer.send(b"\x1b")
+                peer.terminal(b"Enter sends")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
     assert not model.requests and not model.failures
     if standalone:
         assert not tower.status()["enabled"] and not tower.status()["assignments"]
+    if direct:
+        assert not tower.worktrees.show(assignment)["prepared"]
     assert git(origin, "rev-parse", "HEAD") == head
     assert (origin / "left.txt").read_text() == "landed through AVUI\n"

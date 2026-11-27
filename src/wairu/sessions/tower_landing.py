@@ -149,13 +149,13 @@ def _write_phase(checkout, plan, before, after):
         raise ValueError("Git did not stage the intended checkout state")
 
 
-def _plan(tower, assignment, review, *, standalone):
+def _plan(tower, assignment, review, *, standalone, review_only=False):
     state, members = tower._snapshot()
     artifact = None
     if standalone:
         if assignment in members:
             raise ValueError("Use /tower land for an enrolled worktree assignment")
-        candidate = tower.worktrees.prepared_landing(assignment, review)
+        candidate = tower.worktrees.prepared_landing(assignment, review, publication=False if review_only else None)
     else:
         if assignment not in members:
             raise ValueError("Select an enrolled Tower worktree assignment")
@@ -383,7 +383,7 @@ def apply_landing(tower, assignment, review, digest, *, abort=False, stop=None, 
                 return result
             if current != base:
                 raise ValueError("The target advanced while integration was pending. Release it with --abort and the same digest.")
-            if _plan(tower, assignment, review, standalone=standalone) != plan:
+            if _plan(tower, assignment, review, standalone=standalone, review_only=plan.get("review_only", False)) != plan:
                 raise ValueError("The reviewed worktree changed before integration")
             with _prepared_refs(checkout, target, base, head, plan["pins"], marker):
                 if stop is not None and stop.is_set():
