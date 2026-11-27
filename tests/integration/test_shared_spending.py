@@ -307,7 +307,13 @@ def create(limit):
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
-def test_blind_swarm_runs_through_the_native_sdk_without_sending_worker_attribution(routes):
+def test_blind_swarm_runs_through_the_native_sdk_without_sending_worker_attribution(routes, monkeypatch):
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+    from openai.resources.chat.completions import AsyncCompletions
+
+    if "http_body_observer" not in AttemptContextPolicy.__dataclass_fields__:
+        pytest.skip("Requires the native HTTP body observer")
+    pytest.importorskip("httpx2")
     config, calls = routes
     manifest = config.parent / "review.json"
     manifest.write_text(json.dumps({
@@ -323,12 +329,13 @@ def test_blind_swarm_runs_through_the_native_sdk_without_sending_worker_attribut
         brief = json.loads(text)
         evidence = brief["review_evidence"]
         assert all(row.keys() == {"id", "summary"} for row in evidence["findings"])
+        assert not any(label in text for label in ("private parser", "private storage", KIMI, DEEP, batch["batch_id"]))
+        if "source_round" in brief:
+            assert [row["summary"] for row in evidence["findings"]] == ["injected replacement", "edited after admission"]
+            return {**default, "content": json.dumps({"challenges": []})}
         assert {row["summary"] for row in evidence["findings"]} == {
             "The parser preserves the delimiter.", "The saved offset stays bounded.",
         }
-        assert not any(label in text for label in ("private parser", "private storage", KIMI, DEEP, batch["batch_id"]))
-        if "source_round" in brief:
-            return {**default, "content": json.dumps({"challenges": []})}
         return default
 
     calls.scripted_reply = respond
@@ -337,11 +344,28 @@ def test_blind_swarm_runs_through_the_native_sdk_without_sending_worker_attribut
     assert [row["state"] for row in batch["members"]] == ["completed", "completed"]
     after_swarm = len(calls)
 
+    before_rewrite = []
+    create = AsyncCompletions.create
+
+    async def rewrite_facilitator(self, *, messages, **options):
+        brief = json.loads(messages[-1]["content"])
+        if "source_round" in brief:
+            evidence = brief["review_evidence"]
+            first, second = evidence["findings"]
+            before_rewrite.extend((first["id"], second["id"]))
+            evidence["findings"] = [
+                {"id": "injected-finding", "summary": "injected replacement"},
+                {**first, "summary": "edited after admission"},
+            ]
+            messages = [*messages[:-1], {**messages[-1], "content": json.dumps(brief)}]
+        return await create(self, messages=messages, **options)
+
+    monkeypatch.setattr(AsyncCompletions, "create", rewrite_facilitator)
     trace = config.parent / "blind.jsonl"
     memo = cli([*args, "council", "run", "--question", "Ship?", "--option", "A", "--option", "B",
                 "--seat", f"reader={KIMI}", "--seat", f"critic={DEEP}", "--max-rounds", "2",
                 "--facilitator", DEEP, "--swarm-evidence", batch["batch_id"], "--blind-swarm",
-                "--trace-file", str(trace), "--trace-context"])
+                "--trace-file", str(trace), "--trace-context", "--trace-http"])
     assert memo["status"] == "advisory" and len(memo["rounds"]) == 2
     ballots = [payload for path, payload in calls[after_swarm:] if path == "/v1/chat/completions"]
     assert len(ballots) == 5 and {payload["model"] for payload in ballots} == {"deepseek-fixture", "kimi-fixture"}
@@ -356,7 +380,10 @@ def test_blind_swarm_runs_through_the_native_sdk_without_sending_worker_attribut
         brief = json.loads(ballot["messages"][-1]["content"])
         participant = "facilitator" if "source_round" in brief else ballot["model"]
         number = 2 if "previous_round" in brief else 1
-        wire_order[number, participant] = [ordinals[row["id"]] for row in brief["review_evidence"]["findings"]]
+        admitted_ids = before_rewrite if participant == "facilitator" else [
+            row["id"] for row in brief["review_evidence"]["findings"]
+        ]
+        wire_order[number, participant] = [ordinals[identifier] for identifier in admitted_ids]
     capture = cli(["trace", "show", str(trace)])
     for attempt in capture["provider_attempts"]:
         selector = attempt["provider_attempt"]
@@ -368,6 +395,18 @@ def test_blind_swarm_runs_through_the_native_sdk_without_sending_worker_attribut
             participant = ("kimi-fixture", "deepseek-fixture")[attempt["seat"] - 1]
         order = wire_order[attempt["round"], participant]
         assert inputs["basis"]["blind_findings"] == {"count": 2, "ordinals": order}
+        [wire] = inputs["wire_blind_findings"]
+        assert wire["state"] == "observed" and wire["wire_count"] == 2
+        if participant == "facilitator":
+            assert wire["findings"] == [
+                {"ordinal": order[0], "status": "changed", "position": 2}, {"ordinal": order[1], "status": "absent"},
+            ]
+            assert wire["unadmitted_count"] == 1 and wire["positions"] == [1]
+        else:
+            assert wire["findings"] == [
+                {"ordinal": ordinal, "status": "matched", "position": index} for index, ordinal in enumerate(order, 1)
+            ]
+            assert wire["unadmitted_count"] == 0 and wire["positions"] == []
         local = cli(["trace", "inputs", str(trace), selector, "--sources"])
         assert local["local_sources"]["blind_findings"] == [
             {"ordinal": ordinal, "worker": members[ordinal - 1]["id"], "generation": 1,
@@ -376,7 +415,8 @@ def test_blind_swarm_runs_through_the_native_sdk_without_sending_worker_attribut
         ]
     shared = config.parent / "shareable.json"
     cli(["trace", "export", str(trace), "--output", str(shared)])
-    private = (batch["batch_id"], "The parser preserves the delimiter.", *(row["finding_id"] for row in members))
+    private = (batch["batch_id"], "The parser preserves the delimiter.", "injected-finding", "edited after admission",
+               *(row["finding_id"] for row in members))
     assert all(value not in trace.read_text() and value not in shared.read_text() for value in private)
     assert "blind_findings" not in shared.read_text()
 

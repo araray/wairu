@@ -39,7 +39,7 @@ from wairu.sessions.trace_context import (
     format_preparation_changes,
     manifest_fields,
 )
-from wairu.sessions.trace_council_wire import MAX_WIRE_REQUEST, WIRE_GRANT_SCOPE, WIRE_PASSAGES, make_wire_probe
+from wairu.sessions.trace_council_wire import MAX_WIRE_REQUEST, WIRE_FIELDS, WIRE_FINDINGS, WIRE_PASSAGES, make_wire_probe
 from wairu.sessions.trace_http import (
     HTTP_KIND,
     HttpProjection,
@@ -442,6 +442,7 @@ class TraceRecorder:
 
     def _observation_options(self, context, council_inputs, *, context_supported):
         wire_probe = None
+        finding_count = None
         wire_requests = {}
 
         def observe_body(observation):
@@ -463,16 +464,16 @@ class TraceRecorder:
                 candidate = wire_requests.pop((fields["provider_attempt"], fields["exchange"]), None)
                 endpoint = fields.get("endpoint")
                 if candidate is None or candidate[0] != fields.get("byte_count"):
-                    fields[WIRE_PASSAGES] = {"state": "incomplete_body"}
+                    unavailable = "incomplete_body"
                 elif candidate[1] == endpoint or (candidate[1] is None and endpoint == "chat_completions"):
-                    passage_matches, grant_scope = candidate[2]
-                    # Earlier readers require at least one row in an observed passage sample.
-                    if grant_scope is None or passage_matches["passages"]:
-                        fields[WIRE_PASSAGES] = passage_matches
-                    if grant_scope is not None:
-                        fields[WIRE_GRANT_SCOPE] = grant_scope
+                    fields.update(candidate[2])
+                    unavailable = None
                 else:
-                    fields[WIRE_PASSAGES] = {"state": "unsupported_request"}
+                    unavailable = "unsupported_request"
+                if unavailable:
+                    fields[WIRE_PASSAGES] = {"state": unavailable}
+                    if finding_count is not None:
+                        fields[WIRE_FINDINGS] = {"state": unavailable}
             return self._event(HTTP_KIND, **context, **fields)
 
         policy = probe = None
@@ -492,7 +493,9 @@ class TraceRecorder:
                         if council_inputs is not None and self._context_key is not None:
                             basis, _, brief = council_inputs
                             try:
-                                wire_probe = make_wire_probe(self._context_key, brief, basis["passage_count"])
+                                finding_count = basis.get("blind_findings", {}).get("count")
+                                wire_probe = make_wire_probe(self._context_key, brief, basis["passage_count"],
+                                                             finding_count=finding_count)
                             except (KeyError, TypeError, ValueError, RecursionError):
                                 pass  # Older or unsupported request layouts keep semantic evidence.
                         if wire_probe is not None:
@@ -845,8 +848,8 @@ class TraceProjection:
         elif kind == HTTP_KIND:
             if ("participant" in row) != bool(self.council_id):
                 raise ValueError("Invalid HTTP observation host")
-            if {WIRE_PASSAGES, WIRE_GRANT_SCOPE} & row.keys() and not (self.context_comparison and self.council_id):
-                raise ValueError("Council HTTP passages require an opted-in council context trace")
+            if WIRE_FIELDS & row.keys() and not (self.context_comparison and self.council_id):
+                raise ValueError("Council HTTP evidence requires an opted-in council context trace")
             self.transport_projection.accept(row, validate_scope(row))
         if self.council_id and kind in {
             "seat.started",

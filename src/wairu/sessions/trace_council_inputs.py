@@ -185,7 +185,7 @@ def validate_council_input_matches(matches, message_count):
 
 
 def inspect_council_inputs(trace, selector: str) -> dict:
-    from wairu.sessions.trace_council_wire import WIRE_GRANT_SCOPE, WIRE_PASSAGES
+    from wairu.sessions.trace_council_wire import WIRE_FINDINGS, WIRE_GRANT_SCOPE, WIRE_PASSAGES
 
     number, attempt = _select_attempt(trace.get("provider_attempts", ()), selector)
     participant = attempt.get("participant")
@@ -204,8 +204,27 @@ def inspect_council_inputs(trace, selector: str) -> dict:
     else:
         status = "producer_match_unavailable"
     wire = []
+    wire_findings = []
+    admitted_findings = basis.get("blind_findings") if basis else None
     for exchange in attempt.get("http", {}).get("exchanges", ()):
         request = exchange["request"]
+        if findings := request.get(WIRE_FINDINGS):
+            if findings["state"] == "observed":
+                if admitted_findings is None:
+                    findings = {"state": "admission_unavailable"}
+                else:
+                    order = admitted_findings["ordinals"]
+                    rows = findings["findings"]
+                    if len(rows) != len(order):
+                        raise ValueError("HTTP finding observations differ from the recorded blind admission")
+                    if (len(rows) == admitted_findings["count"] and all(row["status"] != "ambiguous" for row in rows)
+                            and sum("position" in row for row in rows) + findings["unadmitted_count"]
+                            != findings["wire_count"]):
+                        raise ValueError("HTTP blind finding coverage leaves unaccounted wire findings")
+                    findings = {**findings, "findings": [
+                        {"ordinal": ordinal, **row} for ordinal, row in zip(order, rows, strict=True)
+                    ]}
+            wire_findings.append({"exchange": exchange["exchange"], **findings})
         evidence, grant_scope = request.get(WIRE_PASSAGES), request.get(WIRE_GRANT_SCOPE)
         if evidence is None and grant_scope is None:
             continue
@@ -233,6 +252,7 @@ def inspect_council_inputs(trace, selector: str) -> dict:
         **({"participant": "facilitator"} if participant == "facilitator" else {"seat": attempt["seat"]}),
         "status": status, "basis": basis, "adapter_slots": matches,
         **({"wire_exchanges": wire} if wire else {}),
+        **({"wire_blind_findings": wire_findings} if wire_findings else {}),
     }
 
 
@@ -391,4 +411,18 @@ def format_council_inputs(report: dict) -> str:
                     shown = ", ".join(str(pos) for pos in positions)
                     more = f" · {count - len(positions)} more" if count > len(positions) else ""
                     lines.append(f"    Wire positions {shown}{more}")
+    for exchange in report.get("wire_blind_findings", ()):
+        state = exchange["state"].replace("_", " ")
+        lines.append(f"HTTP request {exchange['exchange']} · blind findings · {state}")
+        if exchange["state"] != "observed":
+            continue
+        for row in exchange["findings"]:
+            position = f" · wire position {row['position']}" if "position" in row else ""
+            lines.append(f"  Finding {row['ordinal']} · {row['status']}{position}")
+        lines.append(f"  Findings outside admitted IDs · {exchange['unadmitted_count']}")
+        if positions := exchange["positions"]:
+            shown = ", ".join(str(pos) for pos in positions)
+            omitted = exchange["unadmitted_count"] - len(positions)
+            more = f" · {omitted} more" if omitted else ""
+            lines.append(f"    Wire positions {shown}{more}")
     return "\n".join(lines)

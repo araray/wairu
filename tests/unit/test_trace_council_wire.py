@@ -5,7 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from wairu.sessions.trace_council_wire import make_wire_probe, validate_wire_grant_scope, validate_wire_passages
+from wairu.sessions.trace_council_wire import (
+    WIRE_FINDINGS, WIRE_GRANT_SCOPE, WIRE_PASSAGES, make_wire_probe,
+    validate_wire_findings, validate_wire_grant_scope, validate_wire_passages,
+)
 
 
 def test_wire_passages_refuse_ambiguous_slots_and_distinguish_missing_grants():
@@ -16,14 +19,16 @@ def test_wire_passages_refuse_ambiguous_slots_and_distinguish_missing_grants():
     def request(query):
         return json.dumps({"messages": [{"role": "user", "content": query}]}).encode()
 
-    assert probe(request(json.dumps({**brief, "question": "Different decision?"}))) == ({"state": "unrecognized_brief"}, None)
-    assert probe(request('{"question":"Proceed?","question":"Proceed?","options":["yes","no"]}')) == (
-        {"state": "unsupported_request"}, None,
-    )
-    matches, scope = probe(request(json.dumps({**brief, "source_passages": [passage, {**passage, "text": "duplicate"}]})))
-    assert matches == {"state": "observed", "wire_count": 2, "passages": [{"status": "ambiguous"}]}
-    assert scope == {"wire_count": 2, "unadmitted_count": 0, "positions": []}
-    assert probe(request(json.dumps({"question": brief["question"], "options": brief["options"]})))[0] == {
+    assert probe(request(json.dumps({**brief, "question": "Different decision?"}))) == {
+        WIRE_PASSAGES: {"state": "unrecognized_brief"},
+    }
+    assert probe(request('{"question":"Proceed?","question":"Proceed?","options":["yes","no"]}')) == {
+        WIRE_PASSAGES: {"state": "unsupported_request"},
+    }
+    observed = probe(request(json.dumps({**brief, "source_passages": [passage, {**passage, "text": "duplicate"}]})))
+    assert observed[WIRE_PASSAGES] == {"state": "observed", "wire_count": 2, "passages": [{"status": "ambiguous"}]}
+    assert observed[WIRE_GRANT_SCOPE] == {"wire_count": 2, "unadmitted_count": 0, "positions": []}
+    assert probe(request(json.dumps({"question": brief["question"], "options": brief["options"]})))[WIRE_PASSAGES] == {
         "state": "observed", "wire_count": 0, "passages": [{"status": "absent"}],
     }
     with pytest.raises(ValueError, match="position"):
@@ -48,7 +53,7 @@ def test_wire_probes_match_one_endpoint_specific_user_text_slot(endpoint, field,
     user = {"role": "user", "content": [block]}
 
     def observe(request):
-        return probe(json.dumps(request).encode(), endpoint=endpoint)[0]
+        return probe(json.dumps(request).encode(), endpoint=endpoint)[WIRE_PASSAGES]
 
     assert observe({field: [user]}) == {
         "state": "observed", "wire_count": 2, "passages": [
@@ -72,7 +77,8 @@ def test_grant_scope_checks_unsampled_grants_and_bounds_wire_positions():
     probe = make_wire_probe(b"fixture-context-key", json.dumps(brief), 25)
     actual = [admitted[-1], *admitted[:24], *({"entry_id": f"outside-{i}"} for i in range(28))]
     payload = {"messages": [{"role": "user", "content": json.dumps({**brief, "source_passages": actual})}]}
-    matches, scope = probe(json.dumps(payload).encode())
+    observed = probe(json.dumps(payload).encode())
+    matches, scope = observed[WIRE_PASSAGES], observed[WIRE_GRANT_SCOPE]
     assert matches["passages"] == [{"status": "matched", "position": n} for n in range(2, 26)]
     assert scope == {"wire_count": 53, "unadmitted_count": 28, "positions": list(range(26, 50))}
     assert validate_wire_grant_scope(scope, matches) == scope
@@ -89,10 +95,34 @@ def test_grant_scope_checks_briefs_with_no_admitted_passages():
     probe = make_wire_probe(b"fixture-context-key", json.dumps(brief), 0)
     for actual in ([], [{"entry_id": "not-granted"}]):
         payload = {"input": json.dumps({**brief, "source_passages": actual})}
-        matches, scope = probe(json.dumps(payload).encode(), endpoint="responses")
-        assert matches == {"state": "observed", "wire_count": len(actual), "passages": []}
-        assert scope == {"wire_count": len(actual), "unadmitted_count": len(actual),
-                         "positions": list(range(1, len(actual) + 1))}
+        observed = probe(json.dumps(payload).encode(), endpoint="responses")
+        assert WIRE_PASSAGES not in observed
+        assert observed[WIRE_GRANT_SCOPE] == {"wire_count": len(actual), "unadmitted_count": len(actual),
+                                             "positions": list(range(1, len(actual) + 1))}
+
+
+def test_wire_findings_handle_duplicate_identity_and_independent_passage_failures():
+    first, second = ({"id": f"finding-{i}", "summary": "private"} for i in (1, 2))
+    brief = {"question": "Proceed?", "options": ["yes", "no"], "review_evidence": {"findings": [first, second]}}
+    probe = make_wire_probe(b"fixture-context-key", json.dumps(brief), 0, finding_count=2)
+
+    def observe(value):
+        return probe(json.dumps({"input": json.dumps(value)}).encode(), endpoint="responses")
+
+    observed = observe({**brief, "source_passages": None, "review_evidence": {
+        "findings": [second, {"id": "outside", "summary": "new"}, second],
+    }})
+    assert observed[WIRE_PASSAGES] == {"state": "unsupported_request"}
+    findings = observed[WIRE_FINDINGS]
+    assert validate_wire_findings(findings) == {
+        "state": "observed", "wire_count": 3, "findings": [{"status": "absent"}, {"status": "ambiguous"}],
+        "unadmitted_count": 1, "positions": [2],
+    }
+    with pytest.raises(ValueError, match="HTTP"):
+        validate_wire_findings({**findings, "wire_count": 2})
+    assert observe({**brief, "review_evidence": None})[WIRE_FINDINGS] == {"state": "unsupported_request"}
+    del brief["review_evidence"]
+    assert observe(brief)[WIRE_FINDINGS]["findings"] == [{"status": "absent"}, {"status": "absent"}]
 
 
 def test_a_parseable_request_prefix_does_not_prove_a_passage_match(tmp_path):
@@ -109,12 +139,13 @@ def test_a_parseable_request_prefix_does_not_prove_a_passage_match(tmp_path):
     brief = json.dumps({
         "question": "Proceed?", "options": ["yes", "no"],
         "source_passages": [{"entry_id": "first", "text": "fixture grant"}],
+        "review_evidence": {"findings": [{"id": "finding-secret", "summary": "private finding"}]},
     })
     data = json.dumps({"messages": [{"role": "user", "content": brief}]}).encode()
     recorder = TraceRecorder(path, council_id="a" * 32, provider_attempts=True, trace_context=True, trace_http=True)
     try:
         options = recorder.provider_options(
-            chat, council_inputs=({"passage_count": 1}, "Review independently.", brief),
+            chat, council_inputs=({"passage_count": 1, "blind_findings": {"count": 1}}, "Review independently.", brief),
             participant="seat", round=1, brief_revision=1, seat=1, attempt=1,
         )
         policy = options["attempt_context"]
@@ -148,4 +179,13 @@ def test_a_parseable_request_prefix_does_not_prove_a_passage_match(tmp_path):
     scope = ["council_wire_grant_scope" in record for line in saved.splitlines()
              if (record := json.loads(line))["kind"] == "provider.transport"]
     assert scope == [False, True, True, False, False, True]
+    findings = [record[WIRE_FINDINGS] for line in saved.splitlines()
+                if (record := json.loads(line))["kind"] == "provider.transport"]
+    matched = {"state": "observed", "wire_count": 1, "findings": [{"status": "matched", "position": 1}],
+               "unadmitted_count": 0, "positions": []}
+    assert findings == [
+        {"state": "incomplete_body"},
+        matched, matched, {"state": "unsupported_request"}, {"state": "unsupported_request"}, matched,
+    ]
     assert "fixture grant" not in saved
+    assert "private finding" not in saved and "finding-secret" not in saved

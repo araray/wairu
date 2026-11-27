@@ -7,9 +7,12 @@ import re
 from wairu.sessions.trace_context import _select_attempt
 from wairu.sessions.trace_council_wire import (
     MAX_WIRE_REQUEST,
+    WIRE_FIELDS,
+    WIRE_FINDINGS,
     WIRE_GRANT_SCOPE,
     WIRE_PASSAGES,
     validate_wire_grant_scope,
+    validate_wire_findings,
     validate_wire_passages,
 )
 
@@ -119,10 +122,10 @@ class HttpProjection:
         attempt.update(sequence=sequence, elapsed_ns=elapsed, dropped=dropped,
                        missing_observations=attempt["missing_observations"] + gap)
         number, phase = event["exchange"], event["http_phase"]
-        if {WIRE_PASSAGES, WIRE_GRANT_SCOPE} & row.keys() and (
+        if WIRE_FIELDS & row.keys() and (
             phase != "request" or scope.get("participant") not in ("seat", "facilitator")
         ):
-            raise ValueError("Invalid council HTTP passage boundary")
+            raise ValueError("Invalid council HTTP evidence boundary")
         if attempt["exchange_limit"] or (attempt["exchanges"] and number < max(attempt["exchanges"])):
             raise ValueError("Inconsistent HTTP exchange ordering")
         if phase == "exchange_limit":
@@ -147,6 +150,12 @@ class HttpProjection:
             grant_scope = validate_wire_grant_scope(row[WIRE_GRANT_SCOPE], evidence)
             if self.include_context:
                 fields[WIRE_GRANT_SCOPE] = grant_scope
+        if WIRE_FINDINGS in row:
+            findings = validate_wire_findings(row[WIRE_FINDINGS])
+            if findings["state"] == "observed" and not 0 < event.get("byte_count", 0) <= MAX_WIRE_REQUEST:
+                raise ValueError("Blind finding matches require a buffered HTTP request")
+            if self.include_context:
+                fields[WIRE_FINDINGS] = findings
         fields["elapsed_ns"] = elapsed
         samples = exchange["response_samples"]
         if phase in ("progress", "end") and samples:
