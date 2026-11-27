@@ -8690,7 +8690,9 @@ For example, add this entry to Zed's `agent_servers` settings and select
 
 The ACP v1 profile accepts text, inline images and resource context in recorded
 Lite. It streams visible text, presents tool status and asks for one-time
-permission with the native proposal. For targeted file edits, Wairu compares the editor's current text
+permission with the native proposal. MCP calls that report progress update the
+running tool entry with the current count and optional total. For targeted file
+edits, Wairu compares the editor's current text
 with the approved disk revision before starting the effect. Save or
 reconcile an unsaved conflicting buffer before retrying. This check requires
 the editor's `fs.readTextFile` capability. Wairu uses its local revision-checked

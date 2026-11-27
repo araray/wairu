@@ -217,6 +217,7 @@ class EditorTurn:
         self.trace = None
         self.cancel_id = None
         self.tools = {}
+        self.progress_titles = set()
         self.stream = []
         self.steering = []
         self.stream_id = None
@@ -352,6 +353,27 @@ class EditorTurn:
             await self.send_text(visible, message_id=message_id)
 
     async def tool_activity(self, tool_name, arguments, status):
+        if status == "progress":
+            receipts = self.receipts
+            if receipts is None:
+                return
+            step, call_id = arguments["step"], arguments["call_id"]
+            key = receipts.call_key(step, call_id)
+            identifier = _tool_id(receipts.id, step, call_id)
+            effect_at = receipts.effect_sequences.get(key)
+            if (effect_at is None or effect_at != arguments.get("effect_at") or key in receipts.results
+                    or self.tools.get(identifier) != "in_progress"):
+                return
+            progress, total = arguments["progress"], arguments["total"]
+            amount = f"{progress:.6g}/{total:.6g}" if total is not None else f"{progress:.6g}"
+            self.progress_titles.add(identifier)
+            await self.connection.session_update(self.session_id, ToolCallProgress(
+                tool_call_id=identifier,
+                status="in_progress",
+                title=f"{tool_name} · MCP progress {amount}",
+                field_meta={"wairu.dev/mcpProgress": {"progress": progress, "total": total}},
+            ))
+            return
         if status == "start":
             self.stream.clear()
         await self.sync_tools()
@@ -415,6 +437,9 @@ class EditorTurn:
             update = ToolCallStart(tool_call_id=identifier, title=name, name=name, kind=_tool_kind(name), status=status)
         else:
             update = ToolCallProgress(tool_call_id=identifier, status=status)
+            if identifier in self.progress_titles:
+                self.progress_titles.remove(identifier)
+                update.title = name
         if detail:
             update.content = _text_content(detail[:4096])
         if meta:

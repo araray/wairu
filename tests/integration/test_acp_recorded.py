@@ -1379,6 +1379,80 @@ async def test_acp_streams_live_text_before_committing_the_final_response(worksp
     assert _messages(client, "agent_message_chunk") == expected
 
 
+async def test_acp_delivers_mcp_progress_on_the_running_call(tmp_path):
+    from inspect import signature
+
+    from benchmarks import replacement
+    from tests.integration.test_repl_route_picker import Script
+
+    ClientSession = pytest.importorskip("mcp.client.session").ClientSession
+    if "progress_callback" not in signature(ClientSession.call_tool).parameters:
+        pytest.skip("Requires the MCP SDK progress callback")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu launcher")
+    server = Path(__file__).parents[1] / "fixtures" / "mcp_catalog_server.py"
+    calls = tmp_path / "progress.jsonl"
+
+    class ProgressScript(Script):
+        def answer(self, body):
+            if any(message["role"] == "tool" for message in body["messages"]):
+                return "The remote tool completed."
+            return "progress-call", "dynamic__progress", {}
+
+    class ProgressClient(EditorClient):
+        def __init__(self):
+            super().__init__(tmp_path)
+            self.progress = asyncio.Event()
+
+        async def session_update(self, session_id, update, **kwargs):
+            await super().session_update(session_id, update, **kwargs)
+            if "wairu.dev/mcpProgress" in (getattr(update, "field_meta", None) or {}):
+                self.progress.set()
+
+    client = ProgressClient()
+    with replacement.serve(ProgressScript()) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        config = tmp_path / "wairu.toml"
+        with config.open("a") as profile:
+            profile.write(
+                '\n[wairu.mcp.servers.dynamic]\n'
+                f'command={json.dumps(sys.executable)}\n'
+                f'args={json.dumps([str(server), str(calls), "progress"])}\n'
+                'allow=["progress"]\n'
+            )
+        launch = [str(entry), "--config", str(config), "acp"]
+        async with acp.spawn_agent_process(client, *launch, cwd=tmp_path, env=env) as (connection, _):
+            session_id = await _new(connection, tmp_path)
+            work = asyncio.create_task(_prompt(connection, session_id, "Track the remote tool."))
+            try:
+                await asyncio.wait_for(client.progress.wait(), timeout=15)
+                assert not work.done()
+                updates = [update for scope, update in client.updates if scope == session_id]
+                [start] = [update for update in updates if update.session_update == "tool_call"]
+                [progress] = [update for update in updates if (getattr(update, "field_meta", None) or {}).get(
+                    "wairu.dev/mcpProgress")]
+                assert start.title == "dynamic__progress" and progress.tool_call_id == start.tool_call_id
+                assert progress.status == "in_progress"
+                assert progress.title == "dynamic__progress · MCP progress 2/5"
+                assert progress.field_meta == {"wairu.dev/mcpProgress": {"progress": 2.0, "total": 5.0}}
+            finally:
+                calls.with_suffix(".release").touch()
+                result = await work
+            assert result.stop_reason == "end_turn"
+            assert _messages(client, "agent_message_chunk") == "The remote tool completed."
+        [settled] = [update for _, update in client.updates
+                     if getattr(update, "tool_call_id", None) == start.tool_call_id and update.status == "completed"]
+        assert settled.title == start.title
+        assert "private server notice" not in repr(client.updates)
+        restored = ProgressClient()
+        async with acp.spawn_agent_process(restored, *launch, cwd=tmp_path, env=env) as (connection, _):
+            await _initialize(connection)
+            await connection.load_session(session_id=session_id, cwd=str(tmp_path), mcp_servers=[])
+        assert not restored.progress.is_set()
+    assert calls.read_text().splitlines() == ['["progress", {}]']
+
+
 @pytest.mark.parametrize("grouped", [False, True], ids=["single", "grouped"])
 async def test_acp_recovers_the_original_elicitation_after_a_process_kill(workspace, grouped):
     _question_profile(workspace)
