@@ -412,11 +412,31 @@ class MemoFormat(str, Enum):
     json = "json"
 
 
-def _memo_text(journal, workspace, council_id, output_format, shareable):
+def _memo_output(journal, workspace, council_id, output_format, shareable, retain_artifacts=False):
     report = read_council_memo(journal, workspace, council_id, shareable=shareable)
-    if output_format == MemoFormat.json:
-        return json.dumps(report, ensure_ascii=True, indent=2)
-    return format_council_memo(report)
+    if not retain_artifacts:
+        text = (json.dumps(report, ensure_ascii=True, indent=2) if output_format == MemoFormat.json
+                else format_council_memo(report))
+        return text, None
+
+    from wairu.sessions.produced_artifacts import ProducedArtifact, publish_artifact_batch
+
+    label = "Shareable council memo" if shareable else "Council memo"
+    label += f" · {report['sha256'][:8]}"
+    markdown = format_council_memo(report)
+    structured = json.dumps(report, ensure_ascii=True, indent=2)
+    catalog, _ = publish_artifact_batch(
+        journal, workspace, uuid.UUID(council_id).hex, kind="decision",
+        outputs=(
+            ProducedArtifact(label, "text/markdown", (markdown + "\n").encode()),
+            ProducedArtifact(f"{label} (JSON)", "application/json", (structured + "\n").encode()),
+        ),
+    )
+    return (structured if output_format == MemoFormat.json else markdown), catalog
+
+
+def _memo_catalog_message(catalog):
+    return f"Retained council memo in Markdown and JSON · /artifacts decision {catalog}"
 
 
 @app.command("memo")
@@ -424,10 +444,15 @@ def export_memo(
     council_id: str,
     output_format: MemoFormat = typer.Option(MemoFormat.markdown, "--format"),
     shareable: bool = typer.Option(False, "--shareable", help="Use numbered seats, choices and evidence references."),
+    retain_artifacts: bool = typer.Option(False, "--retain-artifacts", help="Keep both formats in the workspace catalog."),
 ) -> None:
     """Export a closed council decision as Markdown or JSON."""
     try:
-        typer.echo(_memo_text(default_journal(), str(Path.cwd().resolve()), council_id, output_format, shareable))
+        text, catalog = _memo_output(default_journal(), str(Path.cwd().resolve()), council_id, output_format,
+                                     shareable, retain_artifacts)
+        if catalog is not None:
+            typer.echo(_memo_catalog_message(catalog), err=True)
+        typer.echo(text)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -2215,7 +2240,12 @@ def _council_context(tokens):
 async def council_memo_command(args, journal, workspace):
     _, context = _council_context(["memo", *shlex.split(args)])
     with context:
-        return await asyncio.to_thread(_memo_text, journal, workspace, **context.params)
+        return await _memo_in_terminal(journal, workspace, context.params)
+
+
+async def _memo_in_terminal(journal, workspace, parameters):
+    text, catalog = await asyncio.to_thread(_memo_output, journal, workspace, **parameters)
+    return _memo_catalog_message(catalog) if catalog is not None else text
 
 
 async def council_discussion_command(args, journal, workspace, conversation):
@@ -2299,7 +2329,7 @@ async def council_command(
             "Use --method single, self-critique, paired or facilitated to select a fixed decision method. "
             "Use --min-votes N and --require-seat NAME to set quorum for an explicit roster. "
             "Use /council usage ID to inspect spend and token usage for one council. "
-            "Use /council memo ID [--shareable] to export a closed decision. "
+            "Use /council memo ID [--shareable] [--retain-artifacts] to export a closed decision. "
             "Use /council rank ID to compare first-round ballots before revealing their authors. "
             "Use /council discuss [ID|latest] [--focus TEXT] to draft a follow-up in chat. "
             "Use /council plan ID or /council plan latest to preview a sealed decision as a reviewable session plan. "
@@ -2333,7 +2363,7 @@ async def council_command(
     verb, context = _council_context(tokens)
     with context:
         if verb == "memo":
-            return await asyncio.to_thread(_memo_text, default_journal(), str(Path.cwd().resolve()), **context.params)
+            return await _memo_in_terminal(default_journal(), str(Path.cwd().resolve()), context.params)
         if verb == "discuss":
             text = await asyncio.to_thread(_discussion_text, default_journal(), str(Path.cwd().resolve()),
                                            **context.params, owning_session=session.session_id)

@@ -16,6 +16,7 @@ artifact_app = typer.Typer(help="Find, inspect, and export verified workspace ar
 
 
 class ArtifactKind(str, Enum):
+    decision = "decision"
     media = "media"
     research = "research"
     turn = "turn"
@@ -49,13 +50,13 @@ def list_artifacts(
     kind: ArtifactKind, stream: str, socket_path: ArtifactSocket = None, tui: ArtifactTui = False,
     after: ArtifactAfter = None, through: ArtifactThrough = None,
 ) -> None:
-    """List the settled artifacts in a media or research run, recorded turn or workflow."""
+    """List the settled artifacts in a saved decision, media or research run, turn or workflow."""
     show_artifact_catalog(kind.value, stream, socket_path, tui, after, through)
 
 
 @artifact_app.command("recent")
 def recent_artifacts(kind: str, limit: Annotated[int, typer.Option(min=1, max=100)] = 20) -> None:
-    """Find recent media or research catalogs in the current workspace."""
+    """Find recent decision, media or research catalogs in the current workspace."""
     from wairu.sessions.journal import default_journal
     from wairu.sessions.produced_artifacts import recent_artifact_batches
 

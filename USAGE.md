@@ -4050,6 +4050,13 @@ links. The report checksum covers the exported data and lets you compare
 copies of the same projection. The CLI writes either format to standard
 output.
 
+Add `--retain-artifacts` to save that projection as Markdown and JSON in
+the workspace catalog for 24 hours, subject to the artifact quota. The CLI
+prints the catalog ID to stderr. The slash command returns the reopen command.
+Use `/artifacts decision` to find retained memos in AVUI, or open a known
+catalog with `wairu artifact list decision CATALOG_ID --tui`. Both files can
+also be read or exported by a read-only companion host for the workspace.
+
 ### Bring a council decision into chat
 
 Use `/council discuss` to draft a question about the latest sealed decision in
@@ -5516,7 +5523,7 @@ wairu artifact export research CATALOG_ID ARTIFACT_ID --expected SHA256 --output
 `artifact open` returns a verified byte range as base64 in JSON. Use
 `next_offset` to request the following range. `artifact export` verifies and
 recovers the whole retained byte stream to a new owner-only file. It accepts
-media, research, workflow, and recorded turn artifacts. Give `--expected` the
+decision, media, research, workflow, and recorded turn artifacts. Give `--expected` the
 digest from your reviewed catalog row to pin that revision. The list, open,
 and export commands accept `--socket PATH` for a companion host in the same
 workspace. Whole-file export requires a host that supports artifact transfers.

@@ -343,6 +343,51 @@ async def test_avui_opens_a_verified_preview_on_a_companion_socket(tmp_path, kin
             )
 
 
+@pytest.mark.parametrize("shareable", [False, True], ids=["private", "shareable"])
+async def test_retained_council_memo_reopens_with_exact_bytes_on_a_companion_socket(tmp_path, shareable):
+    from tests.unit.test_council_memo import decision
+    from wairu.sessions.council_memo import format_council_memo
+    from wairu.sessions.journal import JournalWriter
+
+    workspace, home = tmp_path / "workspace", tmp_path / "home"
+    workspace.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    writer = JournalWriter(journal, str(workspace), "owner", "council")
+    sealed = decision("Private deployment question", 1)
+    await writer.record("open", "council.opened", {})
+    await writer.record("seal", "round.sealed", {"round": 1, "decision": sealed})
+    await writer.record("memo", "council.closed", {**sealed, "council_id": writer.id, "rounds": [sealed]})
+    args = [*CLI, "council", "memo", writer.id, "--format", "json"]
+    if shareable:
+        args.append("--shareable")
+    env = {**os.environ, "HOME": str(home)}
+
+    plain = await asyncio.to_thread(subprocess.run, args, cwd=workspace, env=env, capture_output=True, check=True)
+    retained = await asyncio.to_thread(
+        subprocess.run, [*args, "--retain-artifacts"], cwd=workspace, env=env, capture_output=True, check=True,
+    )
+    assert plain.stdout == retained.stdout
+    assert b"/artifacts decision" in retained.stderr
+    catalog = retained.stderr.decode().split()[-1]
+    report = json.loads(retained.stdout)
+    assert report["profile"] == ("shareable" if shareable else "private")
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint, "--read-only") as process:
+            async with ready_socket(process, endpoint, workspace):
+                pass
+            access = ArtifactAccess(str(workspace), "decision", catalog, socket_path=endpoint)
+            saved = await access.catalog()
+            assert [item["media_type"] for item in saved["artifacts"]] == ["text/markdown", "application/json"]
+            for record, expected in zip(saved["artifacts"], (
+                (format_council_memo(report) + "\n").encode(), retained.stdout,
+            ), strict=True):
+                _, payload = await access.read_full(record["artifact_id"], expected=record["sha256"], max_bytes=65536)
+                assert payload == expected and record["sha256"] == sha256(payload).hexdigest()
+                assert (writer.id.encode() in payload) is not shareable
+                assert (b"Private deployment question" in payload) is not shareable
+
+
 @pytest.mark.parametrize("record", [False, True])
 async def test_approved_media_tools_publish_exact_inline_bytes(tmp_path, monkeypatch, record):
     image = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a0yYAAAAASUVORK5CYII=")

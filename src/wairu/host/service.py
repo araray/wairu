@@ -933,7 +933,7 @@ class HostService:
             tail, records = produced_artifact_receipts(self.journal, self.workspace, kind, stream)
             directory = artifact_directory(self.journal.path, stream)
         else:
-            raise HostError("invalid_params", "Choose a media, research, workflow, or recorded turn artifact")
+            raise HostError("invalid_params", "Choose a decision, media, research, workflow, or recorded turn artifact")
         if listing:
             return artifact_catalog(kind, stream, directory, tail, records, after=after, through=through, limit=limit)
         if transfer:

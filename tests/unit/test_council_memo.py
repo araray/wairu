@@ -72,7 +72,9 @@ async def test_sealed_council_history_pages_by_completion_within_its_scope(tmp_p
 
 
 async def test_private_and_shareable_memos_use_the_same_closed_roster(tmp_path):
-    from wairu.cli.commands.council import council_discussion_command
+    from wairu.cli.commands.council import council_discussion_command, council_memo_command
+    from wairu.repl.artifact_commands import parse_artifact_command
+    from wairu.sessions.produced_artifacts import produced_catalog_page
 
     journal, workspace = SessionJournal(tmp_path), "/fixture"
     writer = JournalWriter(journal, workspace, "owner", "council")
@@ -117,6 +119,13 @@ async def test_private_and_shareable_memos_use_the_same_closed_roster(tmp_path):
     encoded = json.dumps(portable) + format_council_memo(portable)
     assert "private" not in encoded and writer.id not in encoded and "a" * 64 not in encoded
     assert portable["sha256"] == contract_digest({k: v for k, v in portable.items() if k != "sha256"})
+    assert await council_memo_command(writer.id, journal, workspace) == markdown
+    assert not produced_catalog_page(journal, workspace)["catalogs"]
+    notice = await council_memo_command(f"{writer.id} --shareable --retain-artifacts", journal, workspace)
+    kind, _, catalog, _, _ = parse_artifact_command(notice.split("/artifacts ", 1)[1])
+    [retained] = produced_catalog_page(journal, workspace, kind=kind)["catalogs"]
+    assert retained["catalog_id"] == catalog and retained["count"] == 2
+    assert portable["sha256"][:8] in retained["label"] and writer.id not in retained["label"]
     assert (await asyncio.to_thread(journal.events, workspace, "council", writer.id))[-1]["seq"] == 4
 
 

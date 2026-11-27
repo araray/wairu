@@ -2588,10 +2588,10 @@ class REPLCommandHandler:
 
     @command(
         "artifacts",
-        options=("--before", "media", "media --before", "research", "research --before"),
+        options=("--before", "decision", "decision --before", "media", "media --before", "research", "research --before"),
         help=(
-            "Browse retained media and research in this workspace\n"
-            "/artifacts [media|research] [--before CURSOR]    List recent catalogs\n"
+            "Browse retained decisions, media, and research in this workspace\n"
+            "/artifacts [decision|media|research] [--before CURSOR]    List recent catalogs\n"
             "/artifacts KIND CATALOG [ARTIFACT [OFFSET]]    Open a catalog or read verified bytes"
         ),
     )

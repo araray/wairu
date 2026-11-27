@@ -1,4 +1,4 @@
-"""Read workspace media and research artifacts from the terminal."""
+"""Read retained workspace artifacts from the terminal."""
 
 import asyncio
 from pathlib import Path
@@ -8,7 +8,7 @@ from wairu.host.artifact_access import ArtifactAccess, format_artifact_page, vis
 from wairu.sessions.journal import default_journal
 from wairu.sessions.produced_artifacts import PRODUCED_KINDS, produced_catalog_page
 
-_USAGE = ("Use /artifacts [media|research] [--before CURSOR] or "
+_USAGE = (f"Use /artifacts [{'|'.join(PRODUCED_KINDS)}] [--before CURSOR] or "
           "/artifacts KIND CATALOG [ARTIFACT [OFFSET]].")
 
 

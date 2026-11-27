@@ -29,7 +29,9 @@ MODEL_SPILL_MINIMUM = 4 * 1024
 RETENTION_SECONDS = 24 * 60 * 60
 _PREVIEW_BYTES = 256
 _TURN_DIRECTORY = re.compile(r"[a-f0-9]{32}")
-OUTPUT_CATEGORIES = ("coding", "workflow", "research", "media")
+PRODUCED_KINDS = ("decision", "media", "research")
+OUTPUT_CATEGORIES = ("coding", "workflow", *PRODUCED_KINDS)
+_OUTPUT_CATEGORY_PARAMETERS = ", ".join("?" for _ in OUTPUT_CATEGORIES)
 
 
 def _sync_directory(path: Path) -> None:
@@ -159,7 +161,7 @@ class WorkspaceOutputQuota:
             scoped = db.execute(
                 "SELECT s.category, a.base_bytes, a.reserved_bytes FROM streams AS s "
                 "LEFT JOIN tool_output_allocations AS a ON a.turn=s.id "
-                "WHERE s.id=? AND s.workspace=? AND s.category IN (?, ?, ?, ?)",
+                f"WHERE s.id=? AND s.workspace=? AND s.category IN ({_OUTPUT_CATEGORY_PARAMETERS})",
                 (directory.name, self.workspace, *OUTPUT_CATEGORIES),
             ).fetchone()
             if scoped is None:
