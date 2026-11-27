@@ -981,11 +981,12 @@ the turn advances and Esc to leave a review without authorizing anything.
 Opening the panel or authorizing a resend makes no provider request.
 
 In AVUI, **Archive and choose another model** appears in the archive review
-for an interrupted text prompt whose first model step never settled and whose
-tools have not run. It archives the old turn and restores the original prompt
-as an editable draft before opening the model picker. Press Enter in chat to
-send it as a new turn. `/recovery draft TURN_ID` retrieves that draft again
-from the archived turn in the same conversation, including after a restart.
+for an interrupted prompt whose first model step never settled and whose tools
+have not run. It archives the old turn and restores the original text and any
+locally staged images saved with the prompt. Image drafts open the vision model
+picker. Press Enter in chat to send the draft as a new turn.
+`/recovery draft TURN_ID` retrieves the draft again from the archived turn in
+the same conversation, including after a restart.
 
 On supported Lite transports, the journal also keeps the latest eight
 observed routes for each recorded model request. `/recovery` shows the

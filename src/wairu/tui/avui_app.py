@@ -3332,30 +3332,35 @@ class WairuAvui:
         view = self.recovery_view
         if self.composer.value or self._staged_images():
             raise ValueError("Clear the current draft or save it before restoring the original prompt.")
-        detail, prompt = await self.session.turn_recovery.archive_for_draft(review)
+        detail, draft = await self.session.turn_recovery.archive_for_draft(review)
         if self._closing or self.recovery_view is not view:
             return
         self._finish_recovery(view)
         self._show_report(f"{detail}\nRestore the original draft again with /recovery draft {review.turn_id}.")
-        if self.composer.value or not self.composer.paste(prompt):
+        if self.composer.value or self._staged_images() or not self.composer.paste(draft.prompt):
             self.notices.waiting("The original draft is still available in the archived turn.")
             return
-        self._open_route_picker()
+        if draft.images:
+            self.session.append_prepared_draft_images(draft.images)
+        self._open_route_picker(vision_required=bool(draft.images))
 
     async def _stage_archived_prompt(self, submitted, turn_id, done):
         try:
-            prompt = await self.session.turn_recovery.archived_prompt(turn_id)
+            draft = await self.session.turn_recovery.archived_draft(turn_id)
             if self._closing or self.composer.value != submitted or not self.composer.submission_pending or self._staged_images():
                 raise ValueError("Clear staged images or finish the current draft before restoring this prompt.")
             self.composer.select_all()
-            if not self.composer.paste(prompt):
+            if not self.composer.paste(draft.prompt):
                 self.composer.clear_selection()
                 raise ValueError("The archived prompt exceeds the draft limits.")
+            if draft.images:
+                self.session.append_prepared_draft_images(draft.images)
         except (OSError, ValueError, sqlite3.Error) as exc:
             done(False, str(exc))
         else:
             done(True, "")
-            self.notices.announce("Original prompt restored · Enter sends")
+            label = f" with {len(draft.images)} image(s)" if draft.images else ""
+            self.notices.announce(f"Original prompt restored{label} · Enter sends")
 
     def _close_recovery(self):
         asyncio.get_running_loop().call_soon(self._finish_recovery, self.recovery_view)

@@ -4,6 +4,7 @@ import asyncio
 import json
 import subprocess
 import sys
+from base64 import b64decode
 from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
@@ -164,7 +165,8 @@ def test_installed_avui_replaces_a_rejected_session_key_and_resends_the_recorded
     assert all(key.encode() not in log.read_bytes() for key in (rejected, replacement_key))
 
 
-def test_installed_avui_archives_a_refused_route_and_restores_the_draft(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_image", [False, True], ids=["text", "image"])
+def test_installed_avui_archives_a_refused_route_and_restores_the_draft(tmp_path, monkeypatch, with_image):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -176,10 +178,20 @@ def test_installed_avui_archives_a_refused_route_and_restores_the_draft(tmp_path
 
     new_model = "gpt-4.1-mini"
     prompt = "Explain the validation boundary in this workspace."
+    if with_image:
+        from tests.integration.test_interactive_coding import QUEUED_IMAGE
+
+        screenshot = tmp_path / "draft.png"
+        screenshot.write_bytes(b64decode(QUEUED_IMAGE))
 
     class Refused(Script):
         def answer(self, body):
             assert body["messages"][-1]["content"] == prompt
+            if with_image:
+                content = body["messages"][-2]["content"]
+                assert [part["image_url"]["url"] for part in content if part["type"] == "image_url"] == [
+                    f"data:image/png;base64,{QUEUED_IMAGE}",
+                ]
             if body["model"] != new_model:
                 return replacement.HttpFailure(401, {"message": "Fixture rejects the first route", "code": "invalid_api_key"})
             return "The draft reached the selected route."
@@ -189,30 +201,43 @@ def test_installed_avui_archives_a_refused_route_and_restores_the_draft(tmp_path
         env.update(TERM="xterm-256color", OPENAI_API_KEY="fixture-alternative-route-key",
                    TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
         profile = tmp_path / "wairu.toml"
-        with profile.open("a") as config:
-            config.write(f'\n[providers.openai]\nbase_url="{base}/v1"\ndefault_model="{new_model}"\n')
+        config = profile.read_text()
+        initial_model = "gpt-4o-mini" if with_image else new_model
+        if with_image:
+            config = config.replace('default_provider="deepseek"', 'default_provider="openai"')
+        profile.write_text(config + f'\n[providers.openai]\nbase_url="{base}/v1"\ndefault_model="{initial_model}"\n')
         command = [str(entry), "--config", str(profile), "run", "--session", "owner"]
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         with Peer(command, env, tmp_path, 60, tmp_path / "restore-route.log") as peer:
             peer.terminal(b"Enter sends")
+            if with_image:
+                peer.send(b"/image draft.png\r")
+                peer.terminal(b"Image staged")
             peer.send(prompt.encode() + b"\r")
-            peer.terminal(b"HTTP 401")
+            assert peer.terminal(b"HTTP 401", b"HTTP 400") == b"HTTP 401", (
+                script.failures, [(req["path"], tuple(req["body"])) for req in script.requests],
+            )
+            if with_image:
+                screenshot.unlink()
             peer.send(b"/recovery pick\r")
             peer.terminal(b"Resume saved turn")
             peer.send(b"\x1b[F\x1b[A\x1b[A\r")
             peer.terminal(b"and choose another model")
             peer.send(b"\x1b[F\r")
-            peer.terminal(b"Choose a provider")
+            peer.terminal(b"Choose a vision model for the draft" if with_image else b"Choose a provider")
             assert len(script.requests) == 1
             [stream] = journal.streams(str(tmp_path), "coding")
             original = CodingReceipts(journal, str(tmp_path), stream["id"], parent="owner")
             original.load()
             assert original.archived and not original.effects and not original.steps
 
-            peer.send(b"openai")
-            peer.terminal(b"1 matching provider")
-            peer.send(b"\r")
-            peer.terminal(b"Choose a model on openai")
+            if with_image:
+                peer.send(b"\x1b[F openai:" + new_model.encode())
+            else:
+                peer.send(b"openai")
+                peer.terminal(b"1 matching provider")
+                peer.send(b"\r")
+                peer.terminal(b"Choose a model on openai")
             peer.send(b"\r")
             peer.terminal(b"Choose effort")
             peer.send(b"\r")
@@ -228,13 +253,13 @@ def test_installed_avui_archives_a_refused_route_and_restores_the_draft(tmp_path
         with monkeypatch.context() as local:
             local.chdir(tmp_path)
             local.setenv("HOME", env["HOME"])
-            with pytest.raises(ValueError, match="No restorable text draft"):
-                asyncio.run(TurnRecovery(SimpleNamespace(session_id="another")).archived_prompt(original.id))
+            with pytest.raises(ValueError, match="No restorable draft"):
+                asyncio.run(TurnRecovery(SimpleNamespace(session_id="another")).archived_draft(original.id))
 
         with Peer(command, env, tmp_path, 45, tmp_path / "recover-archived-text.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(f"/recovery draft {original.id}\r".encode())
-            peer.terminal(b"Original prompt restored")
+            peer.terminal(b"Original prompt restored with 1 image" if with_image else b"Original prompt restored")
             assert len(script.requests) == 2
             peer.send(b"\r")
             peer.terminal(b"The draft reached the selected route.")

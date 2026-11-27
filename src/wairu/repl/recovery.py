@@ -7,7 +7,7 @@ import re
 import shlex
 import sqlite3
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 from uuid import UUID
@@ -19,6 +19,7 @@ from wairu.sessions.coding_archive import (
     read_bound_saved_completion,
 )
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
+from wairu.sessions.handoff_images import validate_draft_images
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.session_history import SessionSelection
 from wairu.sessions.turn_recovery import (
@@ -39,6 +40,12 @@ class RecoveryReview:
     cursor: int
 
 
+@dataclass(frozen=True)
+class ArchivedDraft:
+    prompt: str
+    images: tuple[dict[str, str], ...] = field(repr=False)
+
+
 def _pending(workspace: str, parent: str) -> CodingReceipts | None:
     journal = default_journal()
     try:
@@ -53,7 +60,7 @@ def _pending(workspace: str, parent: str) -> CodingReceipts | None:
     return None
 
 
-def _archive_draft_text(turn: CodingReceipts) -> str | None:
+def _archive_draft(turn: CodingReceipts) -> ArchivedDraft | None:
     """Return an owner prompt that can be submitted afresh without repeating tool work."""
     opened = turn.opened
     options = opened.get("options", {})
@@ -61,10 +68,19 @@ def _archive_draft_text(turn: CodingReceipts) -> str | None:
     if (not turn.interactive or opened.get("parent_session") != turn.parent
             or turn.closed or turn.cancelled or turn.steps or turn.effects or turn.results
             or turn.session_hook or any(turn.steering_steps.values()) or opened.get("submission_id")
-            or opened.get("plan_policy") or options.get("attachments") or options.get("require_attachments")
+            or opened.get("plan_policy") or options.get("attachment_references")
             or not isinstance(prompt, str) or not prompt.strip() or prompt.lstrip().startswith("/")):
         return None
-    return prompt
+    images = options.get("attachments", [])
+    if not isinstance(images, list) or bool(images) != bool(options.get("require_attachments")):
+        return None
+    if any(not isinstance(image, dict) or set(image) != {"data", "media_type"} for image in images):
+        return None
+    try:
+        validate_draft_images(images)
+    except ValueError:
+        return None
+    return ArchivedDraft(prompt, tuple(images))
 
 
 async def pending_terminal_answer(session):
@@ -186,15 +202,15 @@ class TurnRecovery:
             return detail + "\nAnother coordinator owns this turn.", None
         return detail, RecoveryReview(turn.workspace, turn.id, review["reviewed_at"])
 
-    async def archive_prompt(self, review: RecoveryReview) -> str | None:
+    async def archive_draft(self, review: RecoveryReview) -> ArchivedDraft | None:
         turn = self._turn(review)
         await asyncio.to_thread(turn.load)
         archive = inspect_archive(turn)
         if archive is None or archive["reviewed_at"] != review.cursor:
             raise ValueError("Turn changed. Refresh the archive review.")
-        return _archive_draft_text(turn)
+        return await asyncio.to_thread(_archive_draft, turn)
 
-    async def archived_prompt(self, turn_id: str) -> str:
+    async def archived_draft(self, turn_id: str) -> ArchivedDraft:
         try:
             target = UUID(turn_id).hex
         except ValueError:
@@ -203,10 +219,16 @@ class TurnRecovery:
         try:
             await asyncio.to_thread(turn.load)
         except (FileNotFoundError, UninitializedJournal, ValueError):
-            raise ValueError("No restorable text draft for that archived turn in this conversation.") from None
-        if turn.archived is None or (prompt := _archive_draft_text(turn)) is None:
-            raise ValueError("No restorable text draft for that archived turn in this conversation.")
-        return prompt
+            raise ValueError("No restorable draft for that archived turn in this conversation.") from None
+        if turn.archived is None or (draft := await asyncio.to_thread(_archive_draft, turn)) is None:
+            raise ValueError("No restorable draft for that archived turn in this conversation.")
+        return draft
+
+    async def archived_prompt(self, turn_id: str) -> str:
+        draft = await self.archived_draft(turn_id)
+        if draft.images:
+            raise ValueError("Open this conversation in AVUI to restore the prompt and its images.")
+        return draft.prompt
 
     def _turn(self, review):
         if review.workspace != str(Path.cwd().resolve()):
@@ -272,11 +294,11 @@ class TurnRecovery:
             return report + "\nReopen the conversation with the original profile to attach the saved prefix."
         return report
 
-    async def archive_for_draft(self, review: RecoveryReview) -> tuple[str, str]:
-        if (prompt := await self.archive_prompt(review)) is None:
-            raise ValueError("This turn has no restorable text draft.")
+    async def archive_for_draft(self, review: RecoveryReview) -> tuple[str, ArchivedDraft]:
+        if (draft := await self.archive_draft(review)) is None:
+            raise ValueError("This turn has no restorable draft.")
         report = await self.archive(review)
-        return report, prompt
+        return report, draft
 
     async def resume(self, observed: RecoveryReview | None = None, *, draft: str = "") -> str | None:
         turn = await self._pending(observed)

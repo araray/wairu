@@ -196,9 +196,10 @@ class RecoveryView(Stack):
         choices = [("Back to recovery", self.show_summary)]
         if archive is not None:
             choices.append(("Archive and continue from saved prefix", partial(self._start, self._archive, archive, change=True)))
-            if self.restore_draft and await self.recovery.archive_prompt(archive) is not None:
+            if self.restore_draft and (draft := await self.recovery.archive_draft(archive)) is not None:
                 choices.append(("Archive and choose another model", partial(self._start, self.restore_draft, archive, change=True)))
-                details += "\n\nThis option puts the original text back in your draft. Enter sends it after you choose a route."
+                contents = f"prompt and {len(draft.images)} image(s)" if draft.images else "text"
+                details += f"\n\nThis option restores the original {contents}. Enter sends the draft after you choose a route."
         self._show("Review archive", details, choices, confirming=True)
 
     async def _archive(self, review):
