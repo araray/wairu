@@ -511,8 +511,7 @@ def format_council_plan(result):
     command = ["/council", "plan", source["id"], "--at", str(source["memo_seq"])]
     if source["option"] != source["recommendation"]:
         command.extend(("--option", source["option"]))
-    if result["plan_at"]:
-        command.extend(("--plan-at", str(result["plan_at"])))
+    command.extend(("--plan-at", str(result["plan_at"])))
     if all(arg.isprintable() for arg in command):
         return result["markdown"] + "\nStage for plan review · " + shlex.join(command)
     return result["markdown"] + "\nPlan review arguments (JSON) · " + json.dumps(command, ensure_ascii=True)

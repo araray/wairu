@@ -1,4 +1,4 @@
-"""Browse sealed council decisions and stage the selected memo in chat."""
+"""Browse sealed council decisions and bring them into chat or plan review."""
 
 import asyncio
 import sqlite3
@@ -11,19 +11,25 @@ from avui.widgets import Label, Stack, TextBuffer, TextView, TextWrap
 from wairu.host.job_access import plain_output
 from wairu.sessions.council_comparison import MAX_COMPARED_COUNCILS, format_council_comparison
 from wairu.sessions.council_memo import format_council_memo
+from wairu.sessions.session_plans import format_plan
 from wairu.tui.trace_browser import TraceEntryList
 
 
 class CouncilHistory(Stack):
-    def __init__(self, page, *, scope, read_page, read_memo, compare, add_to_draft, close):
+    def __init__(self, page, *, scope, read_page, read_memo, compare, add_to_draft, close,
+                 preview_plan=None, stage_plan=None, accept_plan=None):
         self.read_page, self.read_memo = read_page, read_memo
         self.add_to_draft, self.close = add_to_draft, close
         self.scope = scope
         self.compare = compare
+        self.preview_plan, self.stage_plan, self.accept_plan = preview_plan, stage_plan, accept_plan
         self.marked = {}
         self.comparing = False
         self.cursors = [None]
         self.loading = self.memo = self.selected = None
+        self.memo_text = ""
+        self.plan = None
+        self.choosing_option = False
         self.title = Label("")
         self.selection = TraceEntryList(self.activate, self._toggle_comparison_mark, identifier="council-history-entries")
         self.details = TextView(WidgetConfig("council-history-memo", focusable=True, tab_index=2), TextBuffer())
@@ -51,7 +57,9 @@ class CouncilHistory(Stack):
         key = event.payload.get("text" if event.type == "input.text" else "key")
         if key in ("Esc", "Escape"):
             loop = asyncio.get_running_loop()
-            if self.memo is None and not self.comparing:
+            if self.loading is not None and self.memo is not None:
+                self.hint.set_text("Wait for the current plan action")
+            elif self.memo is None and not self.comparing:
                 loop.call_soon(self.close, self)
             else:
                 loop.call_soon(self.back)
@@ -75,6 +83,8 @@ class CouncilHistory(Stack):
     def show_page(self, page, *, selected=None):
         self.page, self.memo = page, None
         self.comparing = False
+        self.plan = None
+        self.choosing_option = False
         self.title.set_text(f"Council history · {self.scope}")
         self.details.set_visibility(Visibility.HIDDEN)
         self.set_tracks([Length.cells(1), Length.fill(), Length.cells(0), Length.cells(1)])
@@ -103,7 +113,10 @@ class CouncilHistory(Stack):
         self._focus_selection()
 
     def back(self):
-        self.show_page(self.page, selected=self.selected)
+        if self.plan is not None or self.choosing_option:
+            self._show_memo(self.memo, self.selected)
+        else:
+            self.show_page(self.page, selected=self.selected)
 
     def _toggle_comparison_mark(self, key):
         if self.loading is not None or self.memo is not None or self.comparing:
@@ -148,6 +161,22 @@ class CouncilHistory(Stack):
             self.back()
         elif key == "attach":
             self.add_to_draft(self, self.memo)
+        elif key == "preview-plan":
+            number = self.memo.get("recommendation")
+            recommended = next((option["label"] for option in self.memo["options"] if option["number"] == number), None)
+            if recommended is None:
+                self._show_plan_choices()
+            else:
+                self.loading = asyncio.create_task(self._open_plan(recommended))
+        elif key == "choose-plan-option":
+            self._show_plan_choices()
+        elif self.choosing_option and isinstance(key, int):
+            option = next(row["label"] for row in self.memo["options"] if row["number"] == key)
+            self.loading = asyncio.create_task(self._open_plan(option))
+        elif key == "stage-plan":
+            self.loading = asyncio.create_task(self._update_plan(self.stage_plan))
+        elif key == "accept-plan":
+            self.loading = asyncio.create_task(self._update_plan(self.accept_plan))
         elif key == "older":
             self.loading = asyncio.create_task(self._load_page([*self.cursors, self.page["next_before"]]))
         elif key == "newer":
@@ -168,22 +197,80 @@ class CouncilHistory(Stack):
     async def _open_memo(self, identifier):
         try:
             memo = await self.read_memo(identifier)
-            text = await asyncio.to_thread(format_council_memo, memo)
+            self.memo_text = await asyncio.to_thread(format_council_memo, memo)
+            self._show_memo(memo, identifier)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.hint.set_text(plain_output(str(exc)))
-        else:
-            self.memo, self.selected = memo, identifier
-            self.title.set_text("Council decision memo")
-            self.details.set_text(plain_output(text))
-            self.details.scroll_to_line(0)
-            self.details.set_visibility(Visibility.VISIBLE)
-            self.selection.model.replace_all([
-                {"id": "attach", "label": "Add decision to draft"},
-                {"id": "back", "label": "Back to decisions"},
-            ])
-            self.selection.move_cursor_edge(False)
-            self.set_tracks([Length.cells(1), Length.cells(2), Length.fill(), Length.cells(1)])
-            self.hint.set_text("Tab to scroll memo · Esc goes back")
-            self._focus_selection()
         finally:
             self.loading = None
+
+    def _show_memo(self, memo, identifier):
+        self.memo, self.selected = memo, identifier
+        self.plan = None
+        self.choosing_option = False
+        rows = [{"id": "attach", "label": "Add decision to draft"}]
+        if self.preview_plan is not None and memo["status"] in {"advisory", "unresolved"}:
+            rows.append({"id": "preview-plan", "label": "Preview as session plan"})
+        rows.append({"id": "back", "label": "Back to decisions"})
+        self._show_details("Council decision memo", self.memo_text, rows, "Tab to scroll memo · Esc goes back")
+
+    def _show_plan_choices(self):
+        self.choosing_option = True
+        rows = [
+            {"id": option["number"], "label": (
+                ("Recommended · " if option["number"] == self.memo.get("recommendation") else "")
+                + " ".join(plain_output(option["label"]).split())[:100]
+            )}
+            for option in self.memo["options"]
+        ]
+        rows.append({"id": "back", "label": "Back to memo"})
+        self._show_details("Choose a council option", self.memo_text, rows, "Enter previews · Esc memo")
+
+    async def _open_plan(self, option):
+        try:
+            self._show_plan(await self.preview_plan(self, self.memo["source"], option))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.hint.set_text(plain_output(str(exc)))
+        finally:
+            self.loading = None
+
+    async def _update_plan(self, operation):
+        try:
+            self._show_plan(await operation(self, self.plan))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.hint.set_text(plain_output(str(exc)))
+        finally:
+            self.loading = None
+
+    def _show_plan(self, plan):
+        self.plan, self.choosing_option = plan, False
+        if plan["state"] == "preview":
+            if plan["plan_revision"] is None:
+                destination = f"Session {plan['session']} · {plan['plan_state'].replace('_', ' ')}"
+                stage = "Stage for plan review"
+            else:
+                destination = f"Session {plan['session']} · replace revision {plan['plan_revision']}"
+                stage = "Replace plan for review"
+            rows = [
+                {"id": "stage-plan", "label": stage},
+                {"id": "choose-plan-option", "label": "Choose another option"},
+                {"id": "back", "label": "Back to memo"},
+            ]
+            self._show_details("Council plan preview", f"{destination}\n\n{plan['markdown']}",
+                               rows, "Tab to scroll plan · Esc memo")
+            return
+        rows = [{"id": "close", "label": "Return to chat"}]
+        if plan["state"] == "review":
+            rows.append({"id": "accept-plan", "label": "Accept this plan revision"})
+        self._show_details("Council session plan", format_plan(plan), rows, "Tab to scroll plan · Esc memo")
+
+    def _show_details(self, title, text, rows, hint):
+        self.title.set_text(title)
+        self.details.set_text(plain_output(text))
+        self.details.scroll_to_line(0)
+        self.details.set_visibility(Visibility.VISIBLE)
+        self.selection.model.replace_all(rows)
+        self.selection.move_cursor_edge(False)
+        self.set_tracks([Length.cells(1), Length.cells(min(len(rows), 5)), Length.fill(), Length.cells(1)])
+        self.hint.set_text(hint)
+        self._focus_selection()

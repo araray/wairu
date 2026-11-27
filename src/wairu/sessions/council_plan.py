@@ -90,7 +90,7 @@ def _sealed_memo(db, workspace, council_id):
     return row, seal
 
 
-def council_plan(journal, workspace, session, council_id, *, option=None, at=None, plan_at=None):
+def council_plan(journal, workspace, session, council_id, *, option=None, at=None, plan_at=None, memo_sha256=None):
     """Preview or publish one revision from a verified local memo in the same transaction."""
     latest = council_id == "latest"
     if (not isinstance(council_id, str) or (not latest and not _ID.fullmatch(council_id))
@@ -111,6 +111,9 @@ def council_plan(journal, workspace, session, council_id, *, option=None, at=Non
         if at is not None and at != row["seq"]:
             raise JournalConflict("Council memo changed. Preview the current council plan.")
         memo = json.loads(row["body"])
+        digest = contract_digest(memo)
+        if memo_sha256 is not None and memo_sha256 != digest:
+            raise JournalConflict("Council memo changed. Reopen it before staging the plan.")
         if memo.get("council_id") != council_id or memo.get("status") not in ("advisory", "unresolved"):
             raise ValueError("The closed council memo has no verified decision")
         recommended = memo["recommendation"]
@@ -120,12 +123,15 @@ def council_plan(journal, workspace, session, council_id, *, option=None, at=Non
         if selected not in memo["options"]:
             raise ValueError("Choose an option from the sealed council brief")
         source = {
-            "id": council_id, "memo_seq": row["seq"], "memo_sha256": contract_digest(memo),
+            "id": council_id, "memo_seq": row["seq"], "memo_sha256": digest,
             "seal_seq": seal["seq"], "seal_sha256": contract_digest(json.loads(seal["body"])),
             "option": selected, "recommendation": recommended, "status": memo["status"],
         }
         view = read_plan_in(db, workspace, session)
         markdown = _draft(memo, source)
         if at is None:
-            return {"state": "preview", "session": session, "plan_at": view["at"], "council": source, "markdown": markdown}
+            return {
+                "state": "preview", "session": session, "plan_at": view["at"], "plan_state": view["state"],
+                "plan_revision": view.get("revision"), "council": source, "markdown": markdown,
+            }
         return publish_council_plan_in(journal, db, workspace, session, view, markdown=markdown, source=source, plan_at=plan_at)

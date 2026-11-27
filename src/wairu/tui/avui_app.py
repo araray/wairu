@@ -3725,10 +3725,15 @@ class WairuAvui:
         from wairu.sessions.council_comparison import read_council_comparison
         from wairu.sessions.council_history import read_council_decision_page
         from wairu.sessions.council_memo import read_council_memo
+        from wairu.sessions.council_plan import council_plan
+        from wairu.sessions.session_plans import change_plan
         from wairu.tui.council_history import CouncilHistory
 
         journal, workspace = default_journal(), str(Path.cwd().resolve())
-        parent = None if whole_workspace else self.session.session_id
+        destination = self.session.session_id
+        parent = None if whole_workspace else destination
+        can_plan = (getattr(self.session, "_record_coding_turns", False) is True
+                    and getattr(self.session, "active_engine", None) == "lite")
 
         async def read_page(before):
             return await asyncio.to_thread(read_council_decision_page, journal, workspace, parent=parent, before=before)
@@ -3739,6 +3744,38 @@ class WairuAvui:
         async def compare(selections):
             return await asyncio.to_thread(read_council_comparison, journal, workspace, selections)
 
+        def check_plan_destination(view, *, write=False):
+            if (self._closing or self.council_history is not view or self.session.session_id != destination
+                    or self.session.active_engine != "lite" or self.session._record_coding_turns is not True):
+                raise ValueError("The destination conversation changed. Reopen the council memo.")
+            if write and self.turn is not None and not self.turn.done():
+                raise ValueError("Finish the current turn before changing the session plan.")
+
+        async def preview_plan(view, source, option):
+            check_plan_destination(view)
+            preview = await asyncio.to_thread(
+                council_plan, journal, workspace, destination, source["id"], option=option,
+                memo_sha256=source["memo_sha256"],
+            )
+            if preview["council"]["memo_seq"] != source["memo_seq"]:
+                raise ValueError("Council memo changed. Reopen it before staging the plan.")
+            return preview
+
+        async def stage_plan(view, preview):
+            check_plan_destination(view, write=True)
+            source = preview["council"]
+            return await asyncio.to_thread(
+                council_plan, journal, workspace, destination, source["id"], option=source["option"],
+                at=source["memo_seq"], plan_at=preview["plan_at"], memo_sha256=source["memo_sha256"],
+            )
+
+        async def accept_plan(view, plan):
+            check_plan_destination(view, write=True)
+            return await asyncio.to_thread(
+                change_plan, journal, workspace, destination, "accept",
+                revision=plan["revision"], digest=plan["digest"],
+            )
+
         def close(view, memo=None):
             asyncio.get_running_loop().call_soon(self._close_council_history, view, memo)
 
@@ -3748,6 +3785,8 @@ class WairuAvui:
                 view = CouncilHistory(
                     page, scope="workspace" if whole_workspace else "conversation",
                     read_page=read_page, read_memo=read_memo, compare=compare, add_to_draft=close, close=close,
+                    preview_plan=preview_plan if can_plan else None,
+                    stage_plan=stage_plan if can_plan else None, accept_plan=accept_plan if can_plan else None,
                 )
                 self._mount_view(view, view.selection)
                 self.council_history = view

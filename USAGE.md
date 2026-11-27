@@ -4118,6 +4118,14 @@ To print the same draft from the shell, use
 
 ### Turn a council memo into a session plan
 
+In recorded Lite with AVUI, open a memo from `/council history` and choose
+**Preview as session plan**. Review the recommended option or select another
+from the sealed brief. An unresolved memo opens the option list first.
+**Stage for plan review** publishes the previewed option in the current
+conversation. You can then accept that revision or return to chat to revise
+it. If another terminal changes the plan before you stage it, reopen the
+preview to see the current destination.
+
 In a recorded Lite terminal or an ACP editor, use `/council plan ID` to
 preview a closed council's recommendation, objections and proposed checks as a
 plan. `/council plan latest` selects the most recently closed decision owned

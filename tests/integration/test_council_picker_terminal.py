@@ -715,6 +715,60 @@ def test_terminal_browses_council_memos_and_adds_one_to_an_existing_draft(tmp_pa
     assert council_http.calls == []
 
 
+def test_terminal_turns_a_split_council_memo_into_an_exact_reviewed_plan(tmp_path, council_http):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from tests.unit.test_council_memo import decision
+    from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
+    from wairu.sessions.session_plans import change_plan, read_plan
+
+    workspace = str(tmp_path.resolve())
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    writer = JournalWriter(journal, workspace, "review-session", "council")
+    ballot = {**decision("Should we stage the migration?", 1), "status": "unresolved", "recommendation": None}
+    memo = {**ballot, "council_id": writer.id, "rounds": [ballot]}
+
+    async def seal():
+        await writer.record("open", "council.opened", {"conversation_id": "review-session", "question": ballot["question"]})
+        await writer.record("seal", "round.sealed", {"round": 1, "decision": ballot})
+        await writer.record("close", "council.closed", memo)
+
+    asyncio.run(seal())
+
+    def change_destination_before_staging():
+        assert read_plan(journal, workspace, "owner")["state"] == "inactive"
+        change_plan(journal, workspace, "owner", "on")
+        return b"\r"
+
+    choose_second = b"\x1b[B\r"
+    run_terminal_case(
+        [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite", "--record-turns", "--session", "owner"],
+        council_http.env,
+        [
+            (b"Enter sends", b"/council history --workspace\r"),
+            (b"Should we stage the migration?", b"\r"),
+            (b"Preview as session plan", choose_second),
+            (b"hoose a council option", choose_second),
+            (b"Stage for plan review", change_destination_before_staging),
+            (b"session plan changed", b"\x1b"),
+            (b"Preview as session plan", choose_second),
+            (b"hoose a council option", choose_second),
+            (b"Stage for plan review", b"\r"),
+            (b"Accept this plan revision", choose_second),
+            (b"accepted. Your next prompt", b"\r"),
+            (b"Enter sends", b"\x11"),
+        ],
+        cwd=tmp_path, dimensions=(32, 120), line_input=False,
+    )
+    plan = read_plan(journal, workspace, "owner")
+    assert plan["state"] == "accepted" and plan["at"] == 3
+    assert plan["council"]["option"] == "defer-private"
+    assert plan["council"]["id"] == writer.id and plan["council"]["memo_sha256"] == contract_digest(memo)
+    assert "private objection" in plan["markdown"] and "private verifier" in plan["markdown"]
+    assert read_plan(journal, workspace, "review-session")["state"] == "inactive"
+    assert council_http.calls == []
+
+
 def test_avui_ranks_a_sealed_first_round_before_showing_authors(tmp_path, council_http):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case

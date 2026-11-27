@@ -93,6 +93,8 @@ async def test_council_plan_requires_an_explicit_choice_and_current_replacement_
         council_plan(journal, workspace, session, council)
     with pytest.raises(ValueError, match="sealed council brief"):
         council_plan(journal, workspace, session, council, option="unknown")
+    with pytest.raises(JournalConflict, match="Council memo changed"):
+        council_plan(journal, workspace, session, council, option="proceed", memo_sha256="0" * 64)
     preview = council_plan(journal, workspace, session, council, option="proceed")
     assert "Round 1 · critic · hold · Rollback missing." in preview["markdown"]
     assert "owner · timed_out" in preview["markdown"]
