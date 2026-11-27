@@ -695,7 +695,8 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
     assert (origin / "source.txt").read_text() == "before\n" and not script.failures
 
 
-def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp_path, monkeypatch):
+@pytest.mark.parametrize("stalled", [False, True], ids=["completed", "stalled"])
+def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp_path, monkeypatch, stalled):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -731,6 +732,13 @@ def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp
                 return "Continued reviewer completed. GOAL_COMPLETE"
             feedback = replacement.native_feedback(messages, "old-read")
             assert len(feedback) == 2 and evidence in feedback[1][1]
+            if stalled:
+                read_count = sum(row["role"] == "tool" for row in messages)
+                if read_count < 3:
+                    return f"repeat-{read_count}", "read_file_lines", {"path": "evidence.txt", "offset": 1, "limit": 1}
+                assert read_count == 3 and not body.get("tools")
+                assert prompt.startswith("Three consecutive tool rounds returned the same local evidence")
+                return finding
             return finding + " GOAL_COMPLETE"
 
     script = MixedReview()
@@ -757,7 +765,11 @@ def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp
             peer.send(f"/swarm launch {first}\r".encode())
             peer.terminal(b"Background swarm")
             [original] = jobs.list()
-            source = settled(original)["members"][0]["agent_id"]
+            reviewer = settled(original)["members"][0]
+            assert reviewer["state"] == ("failed" if stalled else "completed")
+            if stalled:
+                assert reviewer["result"]["error"] == "repeated_unchanged_reads"
+            source = reviewer["agent_id"]
             continuation = shlex.join(["--continue-worker", source, follow_prompt])
             unrelated_jobs = [uuid4().hex for _ in range(52)]
             with jobs._db(write=True) as db:
@@ -826,7 +838,7 @@ def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp
             peer.terminal(b"Enter sends")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
-    assert not script.failures and len(script.requests) == 6
+    assert not script.failures and len(script.requests) == 6 + 2 * stalled
 
 
 @pytest.mark.parametrize("mode", ["manifest", "inline", "guided"])

@@ -3054,7 +3054,7 @@ class WairuAvui:
             owner = self.session._swarm if scope == active else None
             follow = None
             hold_dispatch = None
-            if owner is None:
+            if owner is None and getattr(self.session, "session_id", None):
                 store = ConversationTasks.for_session(self.session)
                 with suppress(OSError, sqlite3.Error):
                     if await asyncio.to_thread(store.owns_background_swarm, scope[2]):

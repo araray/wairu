@@ -211,7 +211,9 @@ async def test_compare_continued_worker_reopens_the_admitted_result_and_can_draf
         picker.seats = [Seat.from_spec("reader=p/a"), Seat.from_spec("critic=q/b")]
         picker.start_preview()
         await wait_for(lambda: "Review council" in backend.plain_text())
-        picker.list.actions[2]()
+        edit_command = next(action for index, action in enumerate(picker.list.actions)
+                            if picker.list.model.at(index)["label"] == "Edit run command in chat")
+        edit_command()
         await wait_for(lambda: host.picker is None and "--expect-evidence" in host.composer.value)
         assert all(f"--finding {key}" in host.composer.value for key in expected)
         assert not session._llmcore.calls
