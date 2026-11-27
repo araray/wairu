@@ -2217,7 +2217,9 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
     from wairu.sessions.swarm_lineage import inspect_swarm_lineage
     from wairu.sessions.swarm_peer_groups import create_peer_group, link_peer_workers, revoke_peer_group
     from wairu.sessions.swarm_peers import PeerMessenger
-    from wairu.sessions.swarm_timeline import format_swarm_timeline, inspect_swarm_timeline, read_archived_inbox_text
+    from wairu.sessions.swarm_timeline import (
+        format_swarm_timeline, inspect_swarm_timeline, read_archived_inbox_text, read_timeline_inbox_text,
+    )
     from wairu.sessions.trace_capture import WorkerCapture
 
     if not getattr(LLMCore, "supports_saved_stream_tool_results", False):
@@ -2367,8 +2369,16 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
                 "source": {"kind": "peer", "batch_id": ids["sender"], "worker_id": worker, "member": 1, "generation": 1},
             }]}
             without_capture = inspect_swarm_timeline(journal, workspace, ids["recipient"], 1)
-            [bound] = [event["inbox_delivery"] for event in without_capture["worker_events"] if "inbox_delivery" in event]
+            [request_event] = [event for event in without_capture["worker_events"] if "inbox_delivery" in event]
+            bound = request_event["inbox_delivery"]
             assert bound == delivery_event["inbox_delivery"] == observed
+            [current_receipt] = bound["entries"]
+            address = (journal, workspace, ids["recipient"])
+            assert read_timeline_inbox_text(*address, request_event, current_receipt) == observation
+            with pytest.raises(ValueError, match="could not be verified"):
+                read_timeline_inbox_text(*address, {**request_event, "sequence": 1}, current_receipt)
+            with pytest.raises(ValueError, match="could not be verified"):
+                read_timeline_inbox_text(*address, request_event, {**current_receipt, "state": "unconfirmed"})
             rendered = format_swarm_timeline(without_capture)
             assert f"Inbox #{sent['sequence']} · Peer member 1 · generation 1 · delivered" in rendered
             assert f"Sender batch {ids['sender']} · Worker {worker}" in rendered

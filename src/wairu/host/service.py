@@ -71,7 +71,7 @@ from wairu.sessions.swarm_peer_groups import revoke_peer_group
 from wairu.sessions.swarm_peer_wakes import revoke_peer_wake
 from wairu.sessions.swarm_peers import revoke_peers
 from wairu.sessions.swarm_retry import read_retry, request_retry
-from wairu.sessions.swarm_timeline import inspect_swarm_timeline, read_archived_inbox
+from wairu.sessions.swarm_timeline import inspect_swarm_timeline, read_timeline_inbox
 from wairu.sessions.swarm_tree import inspect_swarm_tree
 from wairu.sessions.swarm_usage import read_swarm_usage
 from wairu.sessions.swarm_view import (
@@ -546,19 +546,21 @@ class HostService:
                 snapshot = _stream_id(params["snapshot_id"], "snapshot_id")
                 return self._view_page("swarm timeline", snapshot, _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
             case "swarm.timeline.inbox":
-                require_fields(params, ("batch_id", "member", "turn_id", "at", "handoff", "receipt", "expected"))
+                require_fields(params, ("batch_id", "member", "turn_id", "at", "receipt", "expected"), ("handoff",))
                 batch = _stream_id(params["batch_id"], "batch_id")
                 self._scope("swarm", batch)
                 address = dict(
                     member=_number(params["member"], "member", 1, 128),
                     turn_id=_stream_id(params["turn_id"], "turn_id"), at=_number(params["at"], "at", 1),
-                    handoff=_number(params["handoff"], "handoff", 1), receipt=_number(params["receipt"], "receipt", 1),
+                    receipt=_number(params["receipt"], "receipt", 1),
                     expected=_digest(params["expected"], "expected"),
                 )
+                if "handoff" in params:
+                    address["handoff"] = _number(params["handoff"], "handoff", 1)
                 try:
-                    return read_archived_inbox(self.journal, self.workspace, batch, **address)
+                    return read_timeline_inbox(self.journal, self.workspace, batch, **address)
                 except ValueError as exc:
-                    raise HostError("conflict", "Archived inbox receipt could not be verified") from exc
+                    raise HostError("conflict", str(exc)) from exc
             case "swarm.view":
                 require_fields(params, ("batch_id",))
                 batch = _stream_id(params["batch_id"], "batch_id")

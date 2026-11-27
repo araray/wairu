@@ -1153,6 +1153,8 @@ def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, mo
             timeline = inspect_swarm_timeline(journal, str(workspace), recipient["batch_id"])
             [cut] = [row for row in timeline["worker_events"] if "archived_inputs" in row]
             [archived] = cut["archived_inputs"]["entries"]
+            [request] = [row for row in timeline["worker_events"] if "inbox_delivery" in row]
+            [delivered] = request["inbox_delivery"]["entries"]
             assert received["generation"] == 2 and archived["attempt_generation"] == 1
             assert archived["sequence"] == incoming["sequence"]
             assert archived["source"] == {key: incoming["source"][key]
@@ -1178,11 +1180,14 @@ def test_native_cross_branch_observations_stay_in_the_approved_tree(tmp_path, mo
                             assert await client.read_swarm_archived_inbox(batch, handoff, archived) == PEER_NOTE
                             with pytest.raises(HostError, match="could not be verified"):
                                 await client.read_swarm_archived_inbox(batch, handoff, {**archived, "member": 2})
-                            return len(report["batch_events"]) + report["worker_events"].index(handoff)
+                            assert await client.read_swarm_timeline_inbox(batch, request, delivered) == PEER_NOTE
+                            with pytest.raises(HostError, match="could not be verified"):
+                                await client.read_swarm_timeline_inbox(batch, {**request, "member": 2}, delivered)
+                            return len(report["batch_events"]) + report["worker_events"].index(request)
 
                     row = asyncio.run(inspect_companion())
                     remote = cli("swarm", "timeline", batch, "--member", "1", "--socket", str(host_socket))
-                    assert remote["worker_events"][row - len(remote["batch_events"])] == cut
+                    assert remote["worker_events"][row - len(remote["batch_events"])] == request
                     attach = [*command, "swarm", "attach", batch, "--socket", str(host_socket)]
                     viewer_env = {**env, "HOME": str(viewer), "XDG_DATA_HOME": str(viewer)}
                     run_terminal_case(attach, viewer_env, [

@@ -2906,8 +2906,9 @@ worker and generation. The request's last saved checkpoint survives a
 worker interruption, and a later retry has its own receipt.
 With guarded streaming, the request also shows each bound operator or peer inbox
 receipt, including whether it was delivered, denied by the budget, or remains
-unconfirmed. This view works without a trace capture and keeps message text
-in the separate inbox reader.
+unconfirmed. This view works without a trace capture. Select a request in AVUI
+and press `r` to open the exact saved message. Attached AVUI can read it from
+the workspace's shared host.
 
 For richer provider and prepared-input traces, add `--trace-workers` to a
 recorded or resumed lite run with an existing `--trace-dir`. Use `--trace-http`

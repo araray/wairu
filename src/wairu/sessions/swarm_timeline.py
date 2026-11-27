@@ -185,7 +185,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
         needed = set().union(*(timeline_sequences(marks) for _, _, marks in selected))
         rows = journal.replay_in(db, receipt.workspace, "swarm-turn", stream)
         worker_turn = worker.turn(iteration)
-        entries, receipts, tail = _project_worker(rows, starts, ordinal, origin, needed, db, receipt, worker_turn, manifest)
+        entries, receipts, tail = _project_worker(rows, starts, needed, db, receipt, worker_turn, manifest)
         for number, report, marks in selected:
             scope = report["worker"]
             start = starts.get((ordinal, scope["generation"]), {})
@@ -205,8 +205,17 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
     return events, sorted(summaries, key=lambda summary: summary["number"])
 
 
-def _project_worker(rows, starts, ordinal, origin, needed, db, owner, worker_turn, manifest):
+def _request_admission(starts, worker, body):
+    generation = body.get("worker_generation")
+    start = starts.get((worker.member, generation), {}) if type(generation) is int else {}
+    if start.get("origin") != worker.origin:
+        raise ValueError("Worker request is outside its admitted generation")
+    return start
+
+
+def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     turn = worker_turn.id
+    worker = worker_turn.worker
     observed = {}
     children = {}
     archived = {}
@@ -215,21 +224,18 @@ def _project_worker(rows, starts, ordinal, origin, needed, db, owner, worker_tur
     def bound_rows():
         for row in rows:
             if row["kind"] == "attempt.started":
-                generation = row["body"].get("worker_generation")
-                if type(generation) is not int or starts.get((ordinal, generation), {}).get("origin") != origin:
-                    raise ValueError("Worker request is outside its admitted generation")
-                observed[row["seq"]] = starts[ordinal, generation]
+                observed[row["seq"]] = _request_admission(starts, worker, row["body"])
                 if row["body"].get("guarded_input"):
                     try:
                         deliveries[row["seq"]] = worker_turn.trace_input_delivery(db, row["body"], limit=MAX_FEEDBACK)
                     except (AttributeError, KeyError, TypeError, ValueError, sqlite3.Error):
                         deliveries[row["seq"]] = {"status": "unavailable"}
             if row["kind"] == "effect.started" and (effect := (row["body"].get("proof") or {}).get("nested_review")):
-                child = nested_child_in(db, owner, effect, member=ordinal, origin=origin, turn=turn, start=row["seq"])
+                child = nested_child_in(db, owner, effect, member=worker.member, origin=worker.origin, turn=turn, start=row["seq"])
                 if child:
                     children[row["seq"]] = child
             try:
-                evidence = _handoff_evidence(db, worker_turn.worker, manifest, turn, row["kind"], row["body"])
+                evidence = _handoff_evidence(db, worker, manifest, turn, row["kind"], row["body"])
             except (KeyError, TypeError, ValueError, sqlite3.Error):
                 evidence = {"entries": [], "unavailable": True}
             if evidence is not None:
@@ -259,45 +265,61 @@ def _handoff_evidence(db, worker, manifest, turn, kind, body):
     return None
 
 
-def read_archived_inbox_text(journal: SessionJournal, workspace: str, batch: str, event: dict,
-                             archived_receipt: dict) -> str:
-    """Resolve a displayed handoff receipt and its text in the same scoped snapshot."""
+def timeline_inbox_address(event, receipt):
+    address = {"member": event["member"], "turn_id": event["turn_id"], "at": event["sequence"],
+               "receipt": receipt["sequence"], "expected": contract_digest(receipt)}
+    if archived := event.get("archived_inputs"):
+        address["handoff"] = archived["handoff_sequence"]
+    return address
+
+
+def read_timeline_inbox_text(journal: SessionJournal, workspace: str, batch: str, event: dict, receipt: dict) -> str:
+    """Read the text behind a displayed request or handoff receipt."""
     try:
-        return read_archived_inbox(
-            journal, workspace, batch, member=event["member"], turn_id=event["turn_id"], at=event["sequence"],
-            handoff=event["archived_inputs"]["handoff_sequence"], receipt=archived_receipt["sequence"],
-            expected=contract_digest(archived_receipt),
-        )["text"]
+        return read_timeline_inbox(journal, workspace, batch, **timeline_inbox_address(event, receipt))["text"]
     except (KeyError, TypeError) as exc:
-        raise ValueError("Archived inbox receipt could not be verified") from exc
+        raise ValueError("Inbox receipt could not be verified") from exc
 
 
-def read_archived_inbox(journal, workspace, batch, *, member, turn_id, at, handoff, receipt, expected):
-    """Reopen an exact handoff occurrence without trusting client-supplied attribution."""
-    unavailable = "Archived inbox receipt could not be verified"
+def read_timeline_inbox(journal, workspace, batch, *, member, turn_id, at, receipt, expected, handoff=None):
+    """Verify the exact occurrence and read its message in one scoped snapshot."""
+    unavailable = "Archived inbox receipt could not be verified" if handoff is not None else "Inbox receipt could not be verified"
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
             batch_scope = swarm_reader(journal, db, workspace, batch)
             _, manifest, _, starts = swarm_batch_events(db, batch_scope, member)
             [turn_record] = swarm_worker_turns(journal, db, batch_scope, manifest, starts, member, {}, turn_id=turn_id)
-            _, _, _, _, _, worker = turn_record
+            _, _, iteration, _, _, worker = turn_record
             row = db.execute("SELECT kind,body FROM events WHERE stream=? AND seq=?", (turn_id, at)).fetchone()
-            evidence = row and _handoff_evidence(db, worker, manifest, turn_id, row["kind"], json.loads(row["body"]))
-            if not evidence or evidence["handoff_sequence"] != handoff:
+            if row is None:
                 raise ValueError(unavailable)
-            [archived_receipt] = [entry for entry in evidence["entries"] if entry["sequence"] == receipt]
-            if contract_digest(archived_receipt) != expected:
+            kind, body = row["kind"], json.loads(row["body"])
+            if handoff is not None:
+                evidence = _handoff_evidence(db, worker, manifest, turn_id, kind, body)
+                if not evidence or evidence["handoff_sequence"] != handoff:
+                    raise ValueError(unavailable)
+            else:
+                if kind != "attempt.started" or not body.get("guarded_input"):
+                    raise ValueError(unavailable)
+                _request_admission(starts, worker, body)
+                evidence = worker.turn(iteration).trace_input_delivery(db, body, limit=MAX_FEEDBACK)
+            [entry] = [item for item in evidence["entries"] if item["sequence"] == receipt]
+            if contract_digest(entry) != expected:
                 raise ValueError(unavailable)
             message = db.execute(
                 "SELECT text FROM swarm_messages WHERE batch=? AND member=? AND seq=?",
-                (archived_receipt["batch_id"], archived_receipt["member"], archived_receipt["sequence"]),
+                (entry.get("batch_id", batch), entry.get("member", member), receipt),
             ).fetchone()
             if message is None:
                 raise ValueError(unavailable)
-            return {"receipt": archived_receipt, "text": message["text"]}
-    except (FileNotFoundError, KeyError, TypeError, ValueError, sqlite3.Error) as exc:
+            return {"receipt": entry, "text": message["text"]}
+    except (AttributeError, FileNotFoundError, KeyError, TypeError, ValueError, sqlite3.Error) as exc:
         raise ValueError(unavailable) from exc
+
+
+read_archived_inbox = read_timeline_inbox
+read_archived_inbox_text = read_timeline_inbox_text
 
 
 def read_swarm_captures(captures):

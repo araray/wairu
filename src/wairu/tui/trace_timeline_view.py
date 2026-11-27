@@ -46,7 +46,7 @@ class TraceTimelineView(Stack):
         )
         self.tree_load = None
         self.inbox_reader = inbox_reader
-        self.archive = None
+        self.inbox_selection = None
         self.inbox_open = False
         self.inbox_load = None
         schema = report["schema"]
@@ -125,7 +125,7 @@ class TraceTimelineView(Stack):
                 self.open_roster(batch)
             elif shortcut == "r" and self.tree_loader is not None:
                 self.tree_load = asyncio.create_task(self._load_tree(None, batch=batch))
-        elif shortcut in ("r", "R") and self.archive and not self.inbox_open:
+        elif shortcut in ("r", "R") and self.inbox_selection and not self.inbox_open:
             self._open_inbox()
         elif shortcut in ("r", "R") and self.refresh is not None:
             if self.refresh_task is None or self.refresh_task.done():
@@ -171,19 +171,20 @@ class TraceTimelineView(Stack):
             for position in self.report["positions"]:
                 count = 1 + swarm_event_count(position)
                 if index < count:
-                    return format_lineage_row(position, index), self._archive_at(position, index - 1)
+                    return format_lineage_row(position, index), self._inbox_at(position, index - 1)
                 index -= count
             raise IndexError("Lineage row outside the report")
         if self.swarm:
-            return format_swarm_event(self.report, index), self._archive_at(self.report, index)
+            return format_swarm_event(self.report, index), self._inbox_at(self.report, index)
         return format_timeline_entry(self.report["events"][index]), None
 
-    def _archive_at(self, report, index):
+    def _inbox_at(self, report, index):
         index -= len(report["batch_events"]) + len(report.get("tower_events", ()))
         if self.inbox_reader and 0 <= index < len(report["worker_events"]):
             event = report["worker_events"][index]
-            if event.get("archived_inputs", {}).get("entries"):
-                return report["batch_id"], event
+            evidence = event.get("archived_inputs") or event.get("inbox_delivery")
+            if evidence and (receipts := evidence.get("entries")):
+                return report["batch_id"], event, receipts
 
     def _populate(self):
         rows = [{"id": "previous", "label": "Previous entries"}] if self.start else []
@@ -214,7 +215,7 @@ class TraceTimelineView(Stack):
         elif key == "close":
             self.close()
         elif key in ("next", "previous"):
-            self.archive = None
+            self.inbox_selection = None
             self.instructions.set_text(self.timeline_keys)
             self.start += _PAGE_SIZE if key == "next" else -_PAGE_SIZE
             self._populate()
@@ -222,18 +223,17 @@ class TraceTimelineView(Stack):
             before = self.report["wake_page"]["next_before"] if key == "older-wakes" else None
             self.tree_load = asyncio.create_task(self._load_tree(before))
         elif type(key) is int:
-            text, archive = self._entry(key)
-            self.archive = (key, *archive) if archive else None
+            text, inbox = self._entry(key)
+            self.inbox_selection = (key, *inbox) if inbox else None
             self.instructions.set_text(
-                "R Open inbox · ↑↓ Choose · Enter inspect · Esc close" if archive else self.timeline_keys,
+                "R Open inbox · ↑↓ Choose · Enter inspect · Esc close" if inbox else self.timeline_keys,
             )
             self.details.set_text(text)
             self.details.scroll_to_line(0)
 
     def _open_inbox(self):
-        _, _, event = self.archive
-        receipts = event["archived_inputs"]["entries"]
-        rows = [{"id": index, "label": f"Receipt #{receipt['sequence']} · recipient member {receipt['member']}"}
+        _, _, event, receipts = self.inbox_selection
+        rows = [{"id": index, "label": f"Receipt #{receipt['sequence']} · recipient member {receipt.get('member', event['member'])}"}
                 for index, receipt in enumerate(receipts)]
         rows.append({"id": "back", "label": "Return to timeline"})
         self.inbox_open = True
@@ -241,7 +241,7 @@ class TraceTimelineView(Stack):
         self.selection.move_cursor_edge(False)
         self.set_tracks([Length.cells(1), Length.cells(min(6, len(rows))), Length.cells(1), Length.fill()])
         self.instructions.set_text("↑↓ Choose receipt · Enter read · Tab select text · Esc back")
-        self.details.set_text("Choose an archived inbox receipt from this handoff.")
+        self.details.set_text("Choose an inbox receipt to read its saved message.")
         self.details.scroll_to_line(0)
         if len(receipts) == 1:
             self._select_receipt(0)
@@ -250,7 +250,7 @@ class TraceTimelineView(Stack):
         if self.inbox_load is not None:
             self.inbox_load.cancel()
             self.inbox_load = None
-        key, _, _ = self.archive
+        key = self.inbox_selection[0]
         self.inbox_open = False
         self._populate()
         self.selection.move_cursor(key - self.start)
@@ -259,9 +259,9 @@ class TraceTimelineView(Stack):
     def _select_receipt(self, index):
         if self.inbox_load is not None:
             self.inbox_load.cancel()
-        _, batch, event = self.archive
-        receipt = event["archived_inputs"]["entries"][index]
-        self.details.set_text(f"Reading archived inbox receipt #{receipt['sequence']}…")
+        _, batch, event, receipts = self.inbox_selection
+        receipt = receipts[index]
+        self.details.set_text(f"Reading inbox receipt #{receipt['sequence']}…")
         self.inbox_load = asyncio.create_task(self._read_receipt(batch, event, receipt))
 
     async def _read_receipt(self, batch, event, receipt):
@@ -272,7 +272,8 @@ class TraceTimelineView(Stack):
         except (OSError, ValueError) as exc:
             self.details.set_text(str(exc))
         else:
-            self.details.set_text(f"Archived inbox receipt #{receipt['sequence']} · saved message\n\n"
+            label = "Archived inbox receipt" if event.get("archived_inputs") else "Inbox receipt"
+            self.details.set_text(f"{label} #{receipt['sequence']} · saved message\n\n"
                                   + _escape_terminal_controls(text))
         self.details.scroll_to_line(0)
 

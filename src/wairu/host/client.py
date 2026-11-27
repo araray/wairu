@@ -668,17 +668,17 @@ class HostClient:
             raise HostConnectionError("The host returned a different swarm timeline")
         return report
 
-    async def read_swarm_archived_inbox(self, batch_id, event, receipt):
-        from wairu.sessions.journal import contract_digest
+    async def read_swarm_timeline_inbox(self, batch_id, event, receipt):
+        from wairu.sessions.swarm_timeline import timeline_inbox_address
 
         reply = await self.call(
-            "swarm.timeline.inbox", batch_id=batch_id, member=event["member"], turn_id=event["turn_id"],
-            at=event["sequence"], handoff=event["archived_inputs"]["handoff_sequence"],
-            receipt=receipt["sequence"], expected=contract_digest(receipt),
+            "swarm.timeline.inbox", batch_id=batch_id, **timeline_inbox_address(event, receipt),
         )
         if reply.get("receipt") != receipt or not isinstance(reply.get("text"), str):
-            raise HostConnectionError("The host returned a different archived inbox receipt")
+            raise HostConnectionError("The host returned a different inbox receipt")
         return reply["text"]
+
+    read_swarm_archived_inbox = read_swarm_timeline_inbox
 
     async def read_swarm_diff(self, batch_id, member, generation, receipt, *, operation=None, page=1):
         from wairu.sessions.swarm_diff import SWARM_DIFF_PAGE, SWARM_DIFF_READ, decode_swarm_diff

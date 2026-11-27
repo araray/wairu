@@ -3183,7 +3183,7 @@ class WairuAvui:
 
     def _mount_timeline(self, report, *, selected=None, refresh=None) -> None:
         from wairu.sessions.journal import default_journal
-        from wairu.sessions.swarm_timeline import read_archived_inbox_text
+        from wairu.sessions.swarm_timeline import read_timeline_inbox_text
         from wairu.sessions.swarm_tree import SCHEMA, inspect_local_swarm_tree
         from wairu.tui.trace_timeline_view import TraceTimelineView
 
@@ -3192,7 +3192,7 @@ class WairuAvui:
 
         async def read_inbox(batch, event, receipt):
             return await asyncio.to_thread(
-                read_archived_inbox_text, default_journal(), str(Path.cwd().resolve()), batch, event, receipt,
+                read_timeline_inbox_text, default_journal(), str(Path.cwd().resolve()), batch, event, receipt,
             )
 
         view = TraceTimelineView(report, self._close_trace_browser, selected=selected,
