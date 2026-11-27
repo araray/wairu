@@ -44,6 +44,9 @@ class TestCLIBasic:
 
         monkeypatch.setattr("wairu.credentials.configured_providers", lambda session: {"openrouter": {}, "ollama": {}})
         assert parse_launch_model(None, None, "openrouter:team/model") == ("openrouter", "team/model", True)
+        assert parse_launch_model(None, None, "openrouter/team/model") == ("openrouter", "team/model", True)
+        assert parse_launch_model(None, None, "ollama/llama3:8b") == ("ollama", "llama3:8b", True)
+        assert parse_launch_model(None, None, "team/model") == (None, "team/model", False)
         assert parse_launch_model(None, "ollama", "llama3:8b") == ("ollama", "llama3:8b", False)
         assert parse_launch_model(None, "openrouter", "ollama/model") == ("openrouter", "ollama/model", False)
         with pytest.raises(ValueError, match="different provider instances"):

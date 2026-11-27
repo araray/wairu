@@ -1187,10 +1187,10 @@ class REPLCommandHandler:
     @command(
         "provider",
         aliases=("providers",),
-        options=("add", "check", "default", "edit", "list", "refresh"),
+        options=("add", "check", "default", "edit", "list", "pick", "refresh"),
         help=(
             "Choose a provider, with key setup for missing credentials\n"
-            "/provider             Open the provider picker\n"
+            "/provider [pick]      Open the provider picker\n"
             "/provider INSTANCE    Select that provider's preferred or configured model\n"
             "/provider list        List configured providers\n"
             "/provider list INSTANCE [QUERY]    Filter local models by name or a capability such as has:vision\n"
@@ -1213,6 +1213,7 @@ class REPLCommandHandler:
 
         try:
             parts = shlex.split(args)
+            pick = not parts or (len(parts) == 1 and parts[0].casefold() == "pick")
             if parts and parts[0].casefold() == "default":
                 from wairu.repl.startup_route import provider_default_command
 
@@ -1248,13 +1249,13 @@ class REPLCommandHandler:
             elif len(parts) > 1 and parts[0].casefold() == "list":
                 rows = await asyncio.to_thread(model_catalog_rows, self.session, parts[1:])
                 console.print(Text("\n".join(rows)))
-            elif not parts and getattr(self.session, "_ui", None) is None:
+            elif pick and getattr(self.session, "_ui", None) is None:
                 from prompt_toolkit import PromptSession
 
                 route = await choose_route(self.session, PromptSession().prompt_async, provider_only=True)
                 if route is not None:
                     console.print(f"Route selected · {route}", markup=False)
-            elif not parts or parts[0].casefold() == "list":
+            elif pick or parts[0].casefold() == "list":
                 console.print(f"Current route · {current_route(self.session)}", markup=False)
                 providers = await provider_choices(self.session)
                 if providers:

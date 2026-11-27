@@ -934,7 +934,7 @@ class WairuAvui:
                     return
                 open_picker = partial(self._open_route_picker, provider=provider)
             asyncio.get_running_loop().call_soon(open_picker)
-        elif command.casefold().split() in (["/provider"], ["/providers"], ["/provider", "pick"]):
+        elif token in {"provider", "providers"} and command.casefold().split()[1:] in ([], ["pick"]):
             asyncio.get_running_loop().call_soon(self._open_route_picker, True)
         elif command.casefold().split() in (["/provider", "add"], ["/providers", "add"]):
             asyncio.get_running_loop().call_soon(self._open_route_picker, True, False, True)

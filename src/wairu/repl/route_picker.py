@@ -500,16 +500,18 @@ def parse_launch_model(config_path, provider: str | None, model: str | None) -> 
 
     from wairu.credentials import configured_providers, provider_instance_name
 
-    if model is not None and ":" in model:
-        prefix, _, reference = model.partition(":")
-        instance = provider_instance_name(prefix)
-        if instance and instance in configured_providers(SimpleNamespace(config_path=config_path)):
-            if provider is not None and provider_instance_name(provider) != instance:
-                raise ValueError("--provider and --model select different provider instances.")
-            if not MODEL_ID.fullmatch(reference):
-                raise ValueError("Use --model INSTANCE:MODEL with a valid model ID.")
-            return instance, reference, True
-    return provider, model, False
+    if model is None or (":" not in model and (provider is not None or "/" not in model)):
+        return provider, model, False
+    providers = configured_providers(SimpleNamespace(config_path=config_path))
+    instance, delimiter, reference = split_model_reference(model, providers)
+    # An explicit provider makes a slash part of the adapter's model ID.
+    if instance is None or (provider is not None and delimiter == "/"):
+        return provider, model, False
+    if provider is not None and provider_instance_name(provider) != instance:
+        raise ValueError("--provider and --model select different provider instances.")
+    if not MODEL_ID.fullmatch(reference):
+        raise ValueError("Use --model INSTANCE:MODEL with a valid model ID.")
+    return instance, reference, True
 
 
 async def apply_route(session, *, provider: str | None = None, model: str | None = None,

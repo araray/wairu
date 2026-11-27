@@ -1077,14 +1077,15 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
             peer.terminal(b"Keyring")
             peer.send(b"\x1b")
             peer.terminal(b"Credential setup cancelled")
+            peer.send(b"/providers pick\r")
             if backend == "avui":
-                peer.send(b"/provider\r")
                 peer.terminal(b"Filter providers")
                 peer.send(b"openai missing")
                 peer.terminal(b"1 matching provider")
                 peer.send(b"\r")
             else:
-                peer.send(b"/provider openai\r")
+                peer.terminal(b"Choose a provider")
+                peer.send(b"openai\r")
             peer.terminal(b"Keyring")
             if backend == "classic":
                 peer.send(b"\t\r")

@@ -20,7 +20,7 @@ from wairu.sessions.journal import SessionJournal
 @pytest.mark.parametrize("entry_name,provider,pick_with_draft", [
     ("wairu-next", "deepseek", False), ("wairu", "deepseek", False),
     ("wairu-next", "openai", False), ("wairu-next", "openai", True),
-], ids=["next-exact-route", "run-exact-route", "degraded-with-exported-key", "degraded-draft-picker"])
+], ids=["next-exact-route", "run-legacy-route", "degraded-with-exported-key", "degraded-draft-picker"])
 def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(
     tmp_path, monkeypatch, entry_name, provider, pick_with_draft,
 ):
@@ -43,7 +43,8 @@ def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(
         )
         call = [str(entry), "--config", str(profile)]
         run_flags = ["run", "--record-turns", "--tui-backend", "avui"] if entry_name == "wairu" else []
-        launch = [*call, *run_flags, "--model", f"deepseek:{model}", "--effort", "max"]
+        route = f"deepseek/{model}" if entry_name == "wairu" else f"deepseek:{model}"
+        launch = [*call, *run_flags, "--model", route, "--effort", "max"]
         if provider == "openai":
             model = "gpt-6-luna"
             profile = Path(env["XDG_CONFIG_HOME"]) / "wairu/config.toml"
@@ -109,7 +110,8 @@ def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(
     assert replacement.KEY.encode() not in (tmp_path / "next.log").read_bytes()
 
 
-def test_headless_qualified_model_uses_the_named_instance_and_keeps_the_namespace(tmp_path):
+@pytest.mark.parametrize("separator", [":", "/"])
+def test_headless_qualified_model_uses_the_named_instance_and_keeps_the_namespace(tmp_path, separator):
     fixture = Script()
     with replacement.serve(fixture) as base:
         env, _ = replacement.configure("wairu", tmp_path, base)
@@ -117,7 +119,7 @@ def test_headless_qualified_model_uses_the_named_instance_and_keeps_the_namespac
         profile.write_text(profile.read_text().replace('[providers.deepseek]', '[providers.alt]\ntype="deepseek"'))
         command = [sys.executable, "-m", "wairu.cli.main", "--config", str(profile), "-p", "Reply with the fixture answer."]
         result = subprocess.run(
-            [*command, "--model", "alt:example-team/a-model"], cwd=tmp_path, env=env,
+            [*command, "--model", f"alt{separator}example-team/a-model"], cwd=tmp_path, env=env,
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
         )
         assert result.returncode == 0, result.stderr

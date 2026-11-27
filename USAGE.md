@@ -5083,7 +5083,10 @@ wairu run --model openrouter:thinkingmachines/inkling-2-mini
 wairu --record-turn -p 'Review the current changes' --model deepseek:deepseek-v4-flash --effort max
 ```
 
-`--model INSTANCE:MODEL` leaves slashes in the model ID intact. An explicit
+`--model INSTANCE:MODEL` leaves slashes in the model ID intact. Without
+`--provider`, the legacy `--model INSTANCE/MODEL` spelling also works for
+configured instances. Use `--provider INSTANCE --model MODEL` to pass a raw
+slash-containing model ID to that provider. An explicit
 `--effort` applies to a new direct Lite conversation or headless turn. For native OpenRouter
 models whose bundled metadata doesn't cover the selected effort, startup
 checks the provider's model listing before accepting the route. If validation
