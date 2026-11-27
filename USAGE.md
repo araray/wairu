@@ -5558,9 +5558,10 @@ literal dot, as in `/settings providers."team.gateway".default_model`.
 After editing a profile, `/settings --disk [KEY]` inspects the files as
 they are now. The default view shows the values captured at startup or
 the last successful `/config reload`. The file overview also shows the
-current session route, including a route selected with `/model`. Sensitive
-settings and credential URLs appear masked. Use `/mcp` for the live MCP
-inventory.
+current session route and what selected its provider, model and effort.
+Launch configuration, saved routes and selections made in chat appear
+alongside the loaded file layers. Sensitive settings and credential URLs
+appear masked. Use `/mcp` for the live MCP inventory.
 
 Use `/reload` between turns to apply profile edits in the current terminal.
 It reopens the same saved conversation and starts a new runtime tally. The

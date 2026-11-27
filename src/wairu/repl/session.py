@@ -265,6 +265,7 @@ class REPLSession:
         scoped_instructions_default: bool = False,
         tool_round_limit: int | None = None,
         required_check: str | Literal[False] | None = None,
+        route_sources: dict[str, str] | None = None,
     ):
         from wairu.repl.recovery import TurnRecovery
 
@@ -280,12 +281,15 @@ class REPLSession:
         self._session_provider_keys = provider_keys if provider_keys is not None else SessionProviderKeys()
         self.provider = provider
         self.model = model
+        self.route_sources = dict(route_sources or ())
         self._provider_attempts = LastProviderAttempt()
         opening = resume_turn.opened if resume_turn is not None else {}
         same_route = (provider in (None, opening.get("provider")) and model in (None, opening.get("model")))
         saved_route = (opening.get("options") or {}) if same_route else {}
         self.manual_route = saved_route.get("manual_route") is True
         self.reasoning_effort: str | None = saved_route.get("effort")
+        if self.reasoning_effort is not None:
+            self.route_sources["effort"] = "recorded turn"
         self.listed_effort_required = saved_route.get("listed_effort") is True
         self._startup_route = startup_route
         self._startup_route_is_explicit = startup_route_is_explicit
@@ -3760,6 +3764,8 @@ class REPLSession:
 
             reason = await apply_startup_route(self, self._startup_route)
             if reason is None:
+                source = "named launch route" if self._startup_route_is_explicit else "saved startup route"
+                self.route_sources.update(dict.fromkeys(("provider", "model", "effort"), source))
                 return
             if self._startup_route_is_explicit:
                 self.startup_route_notice = f"Could not use the requested launch route. {reason}"
@@ -3818,7 +3824,11 @@ class REPLSession:
         if problem:
             route = saved.selected.choice
             self.provider, self.model = route.provider, route.model
+            self.route_sources.update(provider="saved conversation route (unavailable)",
+                                      model="saved conversation route (unavailable)")
             self.startup_route_notice = f"Could not restore the conversation route. {problem} Choose a route with /model."
+        else:
+            self.route_sources.update(dict.fromkeys(("provider", "model", "effort"), "saved conversation route"))
         return True
 
     async def remember_route(self, choice=None, *, automatic: bool | None = None, previous=None) -> None:
@@ -3981,8 +3991,10 @@ class REPLSession:
         if not self.recorded_pool_name:
             if not self.provider and data.get("provider"):
                 self.provider = data["provider"]
+                self.route_sources["provider"] = "saved session"
             if not self.model and data.get("model"):
                 self.model = data["model"]
+                self.route_sources["model"] = "saved session"
 
         # New-format files record the llmcore session id; attach to it.
         # Old-format files fall back to the wairu id (identical to before).

@@ -48,6 +48,15 @@ def _load_config_early(config_path: Optional[Path]) -> dict[str, Any]:
     return resolve_config(config_path).values
 
 
+def _launch_setting(config, key, explicit, source):
+    if explicit:
+        return explicit, source
+    for section in ("wairu", "llmcore"):
+        if value := config.get(section, {}).get(key):
+            return value, f"launch configuration · {section}.{key}"
+    return "default", "built-in default"
+
+
 def _textual_available() -> bool:
     """Whether the optional ``textual`` package can be imported (F2 "Full").
 
@@ -405,6 +414,8 @@ async def _run_interactive(
             engine, record_turns = "lite", True
 
     explicit_launch_route = any(value is not None for value in (provider, model, launch_effort, named_launch_route))
+    route_source = "previous chat" if fresh is not None else "launch option"
+    provider_source = model_source = route_source
     receipts = None
     if resume_turn:
         from wairu.sessions.coding_receipts import CodingReceipts
@@ -422,6 +433,10 @@ async def _run_interactive(
         pool = receipts.pool_name
         if pool and (provider is not None or model is not None):
             raise ConfigurationError("Resume this turn with its recorded pool and omit --provider and --model.")
+        if provider is None:
+            provider_source = "recorded turn"
+        if model is None:
+            model_source = "recorded turn"
         provider = provider if provider is not None else receipts.opened["provider"]
         model = model if model is not None else receipts.opened["model"]
         persona = persona if persona is not None else receipts.opened["persona"]
@@ -475,24 +490,19 @@ async def _run_interactive(
         except (OSError, sqlite3.Error, TypeError, KeyError, ValueError):
             startup_notice = "Could not read the saved startup route. Using configuration."
 
-    # Determine provider and model from config (CLI args take precedence)
-    wairu_config = early_config.get("wairu", {})
-    llmcore_config = early_config.get("llmcore", {})
-
     if named_launch_route is not None:
         provider, model = named_launch_route.choice.provider, named_launch_route.choice.model
-    effective_provider = (
-        provider
-        or wairu_config.get("default_provider")
-        or llmcore_config.get("default_provider")
-        or "default"
-    )
-    effective_model = (
-        model
-        or wairu_config.get("default_model")
-        or llmcore_config.get("default_model")
-        or "default"
-    )
+        provider_source = model_source = "named launch route"
+    effective_provider, provider_source = _launch_setting(early_config, "default_provider", provider, provider_source)
+    effective_model, model_source = _launch_setting(early_config, "default_model", model, model_source)
+    provider_default_model = launch_effort is not None and provider is not None and model is None
+    route_sources = {"provider": provider_source, "model": model_source}
+    if pool:
+        route_sources = {"pool": "recorded turn" if receipts is not None else route_source}
+    elif provider_default_model:
+        route_sources["model"] = "provider default selection"
+    if launch_effort is not None:
+        route_sources["effort"] = route_source
     restore_session_route = bool(
         session_id is not None and fresh is None and not explicit_launch_route and budget is None and not pool
         and (receipts is None or (conversation_resume and receipts.closed is not None and receipts.budget_id is None))
@@ -513,7 +523,6 @@ async def _run_interactive(
     # Initialize REPL session.
     # Pass the effective (resolved) provider/model so the session always has
     # the correct values even when no CLI overrides were given.
-    provider_default_model = launch_effort is not None and provider is not None and model is None
     repl_session = REPLSession(
         config_path=config,
         provider=None if pool else (effective_provider if effective_provider != "default" else provider),
@@ -525,6 +534,7 @@ async def _run_interactive(
         persona=persona,
         engine=engine,
         provider_keys=provider_keys,
+        route_sources=route_sources,
         **({"launch_effort": launch_effort} if launch_effort is not None else {}),
         **({"restore_session_route": True} if restore_session_route else {}),
         **({"startup_route": startup_route} if startup_route else {}),

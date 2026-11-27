@@ -514,13 +514,15 @@ def parse_launch_model(config_path, provider: str | None, model: str | None) -> 
 
 async def apply_route(session, *, provider: str | None = None, model: str | None = None,
                       effort: str | None = None, default_model: bool = False, draft_client=None,
-                      saved_scope: str | None = None, saved_listed_effort: bool = False) -> RouteChoice:
+                      saved_scope: str | None = None, saved_listed_effort: bool = False,
+                      selection_source: str = "chat selection") -> RouteChoice:
     """Validate all selection fields before mutating the session."""
     from wairu.credentials import compatible_provider_needs_key
 
     if getattr(session, "recorded_pool_name", None):
         raise ValueError("Start a new run to change the route of a guarded model pool.")
     previous = current_route(session)
+    selected_provider, selected_model = provider is not None, model is not None
     if provider is None and previous.provider == "default":
         raise ValueError("Select a provider first with /provider or /model pick.")
     provider = previous.provider if provider is None else provider
@@ -590,6 +592,17 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
     )
     session.provider, session.model, session.reasoning_effort = choice.provider, choice.model, choice.effort
     session.manual_route = True
+    if isinstance(sources := getattr(session, "route_sources", None), dict):
+        if selected_provider:
+            sources["provider"] = selection_source
+        if selected_model:
+            sources["model"] = selection_source
+        elif default_model or choice.model != previous.model or choice.provider != previous.provider:
+            sources["model"] = "provider default selection"
+        if effort is not None:
+            sources["effort"] = selection_source
+        elif (choice.provider, choice.model) != (previous.provider, previous.model):
+            sources.pop("effort", None)
     router = getattr(session, "_router", None)
     if router is not None:
         router.enabled = False

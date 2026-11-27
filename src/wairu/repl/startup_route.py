@@ -379,7 +379,8 @@ async def provider_default_command(session, tokens) -> str:
 async def apply_named_route(session, route: StartupRoute) -> RouteChoice:
     choice = route.choice
     return await apply_route(session, provider=choice.provider, model=choice.model, effort=choice.effort or "default",
-                             saved_scope=route.scope, saved_listed_effort=route.listed_effort)
+                             saved_scope=route.scope, saved_listed_effort=route.listed_effort,
+                             selection_source="saved route selected in chat")
 
 
 async def prepare_saved_worker_route(session, route: StartupRoute, *, detached=False):

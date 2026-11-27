@@ -38,6 +38,8 @@ def test_settings_inspector_distinguishes_loaded_and_edited_values(tmp_path, mon
         peer.send(b"/settings\r")
         peer.terminal(b"Loaded file settings")
         peer.terminal(f"deepseek:{fixture.MODEL}".encode())
+        peer.terminal(b"Provider source  launch option")
+        peer.terminal(b"Model source  launch option")
         peer.terminal("workspace · loaded".encode())
         peer.terminal(b"Rejected workspace settings")
         peer.send(b"\x1b[B\r")
@@ -69,13 +71,20 @@ def test_settings_inspector_distinguishes_loaded_and_edited_values(tmp_path, mon
 
     classic = subprocess.run(
         [*launch, "--no-tui"],
-        input='/settings "fixture.settings".headers\n/settings wairu.project.max_chars\n/settings providers.deepseek\n/quit\n',
+        input=(
+            '/settings "fixture.settings".headers\n/settings wairu.project.max_chars\n/settings providers.deepseek\n'
+            '/model alternate-model\n/effort default\n/settings\n/quit\n'
+        ),
         cwd=workspace, env=env, capture_output=True, text=True, timeout=25,
     )
     assert classic.returncode == 0, classic.stderr
     assert '"fixture.settings".headers = "<redacted>"' in classic.stdout
     assert "wairu.project.max_chars = 654" in classic.stdout and "workspace = 654" in classic.stdout
     assert '"api_key": "<redacted>"' in classic.stdout
+    assert "deepseek:alternate-model" in classic.stdout
+    assert "Provider source  launch option" in classic.stdout
+    assert "Model source  chat selection" in classic.stdout
+    assert "Effort source  chat selection" in classic.stdout
     assert fixture.KEY not in classic.stdout and opaque not in classic.stdout
 
 

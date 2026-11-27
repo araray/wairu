@@ -51,6 +51,7 @@ class SettingsInspection:
     files: EffectiveConfig
     title: str
     route: str
+    route_details: tuple[str, ...]
 
     def entries(self):
         for path in _setting_paths(self.files.values):
@@ -62,7 +63,7 @@ class SettingsInspection:
         return ", ".join(_key_name((key,)) for key in sorted(self.files.values))
 
     def overview(self):
-        lines = [f"Session route  {self.route}", "", "File layers (lowest to highest priority)"]
+        lines = [f"Session route  {self.route}", *self.route_details, "", "File layers (lowest to highest priority)"]
         for layer in self.files.layers:
             lines.append(f"{layer.source} · {layer.state} · {_value_text(str(layer.path))}")
         if self.files.workspace_rejections:
@@ -103,4 +104,17 @@ async def inspect_settings(session, args):
     title = "File settings on disk" if disk else "Loaded file settings"
     route = str(current_route(session))
     route = "".join(char if char.isprintable() else " " for char in route)
-    return SettingsInspection(snapshot, title, route), key
+    sources = session.route_sources
+    if session.recorded_pool_name:
+        details = [f"Pool source  {sources.get('pool', 'session launch')}"]
+    else:
+        details = [f"{label} source  {sources.get(field, fallback)}" for label, field, fallback in (
+            ("Provider", "provider", "session default"),
+            ("Model", "model", "session default"),
+            ("Effort", "effort", "adapter default"),
+        )]
+        if session._router is not None and session._router.enabled:
+            details.append("Automatic tier routing is enabled")
+    if session._llmcore is None:
+        details.append("Language model client unavailable")
+    return SettingsInspection(snapshot, title, route, tuple(details)), key
