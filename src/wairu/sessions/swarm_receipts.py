@@ -741,6 +741,7 @@ def read_swarm(
         "batch_id": batch,
         "session_id": opened["session_id"],
         "description": opened["description"],
+        **({"model_comparison": True} if opened.get("model_comparison") else {}),
         **({"member_control": controls} if controls else {}),
         **({"budget_id": opened["budget_id"]} if "budget_id" in opened else {}),
         **({"fork": opened["fork"]} if "fork" in opened else {}),

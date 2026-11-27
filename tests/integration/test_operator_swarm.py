@@ -139,8 +139,11 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
             script.release.set()
 
 
-@pytest.mark.parametrize(("committed", "paths"), [(False, ("alpha", "beta")), (True, ("alpha", "beta")), (False, ("alpha",))])
-def test_cli_git_review_gives_each_worker_its_own_exact_patch(tmp_path, committed, paths):
+@pytest.mark.parametrize(("committed", "paths", "compare"), [
+    (False, ("alpha", "beta"), False), (True, ("alpha", "beta"), False),
+    (False, ("alpha",), False), (True, ("alpha",), True),
+])
+def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths, compare):
     pytest.importorskip("openai")
     from benchmarks import replacement
 
@@ -177,11 +180,11 @@ def test_cli_git_review_gives_each_worker_its_own_exact_patch(tmp_path, committe
             assert "diff --git" in prompt and "Patch SHA-256" in prompt and "later working copy" not in prompt
             other = "beta" if path == "alpha" else "alpha"
             assert f"{other}.txt" not in prompt and "excluded change" not in prompt and "untracked content" not in prompt
-            if committed and path == "beta":
+            if (committed and path == "beta") or (compare and body["model"] == "deepseek-v4-pro"):
                 assert body["model"] == "deepseek-v4-pro" and body["reasoning_effort"] == "high"
             else:
                 assert body["model"] == replacement.MODEL
-            observed.add(path)
+            observed.add((path, body["model"]))
             return f"Verified {path}. GOAL_COMPLETE"
 
     with replacement.serve(script := PatchReviews(False)) as endpoint:
@@ -190,6 +193,8 @@ def test_cli_git_review_gives_each_worker_its_own_exact_patch(tmp_path, committe
         model_arguments = ["--model", f"deepseek:{replacement.MODEL}"]
         if committed:
             model_arguments.extend(["--model", "deepseek:deepseek-v4-pro?effort=high"])
+        if compare:
+            model_arguments.append("--compare-models")
         status, expired, output, error = replacement.invoke(
             Path(sys.executable).with_name("wairu"),
             ["--config", str(tmp_path / "wairu.toml"), "swarm", "run", "--changes", comparison,
@@ -198,11 +203,18 @@ def test_cli_git_review_gives_each_worker_its_own_exact_patch(tmp_path, committe
         )
         assert not expired and status == 0, error.decode(errors="replace")
         report = json.loads(output)
-        assert report["state"] == "completed" and len(report["members"]) == len(paths)
-        assert observed == set(paths) and not script.failures
+        assert report["state"] == "completed" and len(report["members"]) == (2 if compare else len(paths))
+        assert report.get("model_comparison", False) is compare
+        if compare:
+            assert observed == {("alpha", replacement.MODEL), ("alpha", "deepseek-v4-pro")}
+            assert report["members"][0]["item"] == report["members"][1]["item"]
+        else:
+            assert {path for path, _ in observed} == set(paths)
+        assert not script.failures
 
 
-def test_cli_single_task_binds_the_requested_route_role_and_receipt(tmp_path):
+@pytest.mark.parametrize("compare", [False, True])
+def test_cli_task_binds_requested_routes_role_and_receipt(tmp_path, compare):
     pytest.importorskip("openai")
     from benchmarks import replacement
 
@@ -214,16 +226,46 @@ def test_cli_single_task_binds_the_requested_route_role_and_receipt(tmp_path):
         env, _ = replacement.configure("wairu", tmp_path, endpoint)
         arguments = ["--config", str(tmp_path / "wairu.toml"), "swarm", "run", "--request-id", REQUEST_ID,
                      "--task", "Inspect alpha.txt for review.", "--model", f"deepseek:{replacement.MODEL}", "--role", ROLE]
+        models = [replacement.MODEL]
+        if compare:
+            arguments.extend(["--compare-models", "--model", "deepseek:deepseek-v4-pro?effort=high"])
+            models.append("deepseek-v4-pro")
         code, expired, output, error = replacement.invoke(entry, arguments, env, workspace, 45)
         assert code == 0 and not expired, error.decode(errors="replace")
         report = json.loads(output)
         assert report["state"] == "completed"
-        [member] = report["members"]
-        assert member["result"]["summary"].startswith("Verified alpha.txt.")
+        assert report.get("model_comparison", False) is compare
+        grants = [f"deepseek/{replacement.MODEL}"]
+        if compare:
+            grants.append("deepseek/deepseek-v4-pro?effort=high")
+        assert [member["requested_route"]["grant"] for member in report["members"]] == grants
+        assert all(member["result"]["summary"].startswith("Verified alpha.txt.") for member in report["members"])
         code, expired, output, error = replacement.invoke(entry, arguments, env, workspace, 30)
         assert code == 0 and not expired, error.decode(errors="replace")
         assert json.loads(output) == {**report, "submission_reused": True}
-    assert len(script.requests) == 2 and not script.failures
+    for model in models:
+        requests = [request["body"] for request in script.requests if request["body"]["model"] == model]
+        opening, feedback = requests
+        assert opening["messages"][-1]["content"] == "Task: Inspect alpha.txt for review."
+        if model == "deepseek-v4-pro":
+            assert opening["reasoning_effort"] == feedback["reasoning_effort"] == "high"
+    assert len(script.requests) == 2 * len(models) and not script.failures
+
+
+@pytest.mark.parametrize(("changes", "reason"), [
+    ({"member_models": ["deepseek:example", "deepseek/example"]}, "distinct"),
+    ({"member_models": ["deepseek:example", "pool:review"]}, "exact INSTANCE:MODEL"),
+    ({"items": ["one", "two"]}, "one fresh read-only"),
+    ({"member_roles": ["role/a", "role/b"]}, "one fresh read-only"),
+    ({"items": ["x" * (512 * 1024)]}, "exceeds 1 MiB"),
+])
+def test_comparison_submission_rejects_ambiguous_or_excessive_assignments(changes, reason):
+    from wairu.sessions.swarm_submissions import validate_submission
+
+    request = {"description": "Compare reviews", "prompt_template": "Review {{item}}", "items": ["a"],
+               "compare_models": True, "member_models": ["deepseek:example", "deepseek:alternative"], **changes}
+    with pytest.raises(ValueError, match=reason):
+        validate_submission(request)
 
 
 def test_operator_swarm_keeps_its_keyword_index_for_a_cold_mixed_followup(tmp_path):

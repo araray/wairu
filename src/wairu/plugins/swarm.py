@@ -91,7 +91,7 @@ from wairu.sessions.swarm_streams import (
     GUARDED_WORKER_TRANSPORT,
     RecordedWorker,
 )
-from wairu.sessions.swarm_submissions import OperatorSubmission, operator_manifest
+from wairu.sessions.swarm_submissions import OperatorSubmission, comparison_routes, operator_manifest, require_comparison_size
 from wairu.sessions.swarm_wake import block_wake, list_wakes, read_wake, request_wake, wake_ancestry, wake_compaction
 from wairu.sessions.swarm_worktrees import (
     ASSIGNMENT_ID,
@@ -1059,6 +1059,7 @@ class LocalSwarm:
         if not goal_round and (_goal_handoff is not None or _goal_deadline is not None):
             raise ValueError("Fresh worktree handoffs require a recorded goal round")
         tower_launch = _operator_submission is not None and _operator_submission.tower_plan is not None
+        compare_models = _operator_submission is not None and _operator_submission.compare_models
         nested_parent = _parent_effect if _delegating_worker else None
         wake_scope = None
         if _wake_request:
@@ -1086,6 +1087,15 @@ class LocalSwarm:
             )
             if goal_round and items:
                 prompts = [prompt_template.replace(ITEM, item, 1) for item in items]
+            if compare_models:
+                if (len(items) != 1 or requests or fork or self.worker_preset or _parent_effect is not None
+                        or tower_launch or _operator_submission.readers is not None or model is not _OMITTED
+                        or member_roles is not _OMITTED or member_worktrees is not _OMITTED):
+                    raise ValueError("A model comparison requires one fresh read-only assignment and direct model routes.")
+                member_models = comparison_routes(member_models)
+                require_comparison_size(prompts[0], len(member_models))
+                items = items * len(member_models)
+                prompts = prompts * len(member_models)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         worker_names = []
@@ -1430,6 +1440,7 @@ class LocalSwarm:
                         **({"wake_ancestry": wake_scope} if wake_scope else {}),
                         **({"parent_effect": _parent_effect} if _parent_effect else {}),
                         **({"operator_submission": _operator_submission.record()} if _operator_submission else {}),
+                        **({"model_comparison": True} if compare_models else {}),
                         **({"worker_replay_scope": OPERATOR_REPLAY_SCOPE} if scoped_replay else {}),
                         **preset_admission,
                         **({"worker_checkpoint": worker_checkpoint} if worker_checkpoint else {}),

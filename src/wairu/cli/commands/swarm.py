@@ -164,6 +164,7 @@ def _submit_operator(
         reused = True
     else:
         selector = args.pop("preset", None)
+        args.pop("compare_models", None)
         code_index = follow_review_index(journal, workspace, submission, args.pop("code_index", None))
         routes, roles = [], []
         if selector is None:
@@ -205,6 +206,8 @@ def run_swarm(
     manifest: Path | None = typer.Option(None, "--manifest", exists=True, dir_okay=False),
     task: list[str] = typer.Option([], "--task", metavar="ASSIGNMENT",
                                    help="Give one reviewer a literal assignment. Repeat for more reviewers."),
+    compare_models: bool = typer.Option(False, "--compare-models",
+                                        help="Give several explicit model routes the same read-only assignment."),
     budget: str | None = typer.Option(None, "--budget", help="Use this workspace budget with native guarded streaming."),
     request_id: str | None = typer.Option(None, "--request-id", help="Reuse this UUID to read the same batch."),
     preset: str | None = typer.Option(None, "--preset", help="Use a configured worker preset, optionally pinned as NAME@SHA256."),
@@ -231,8 +234,8 @@ def run_swarm(
             raise ValueError("Choose --task, --manifest or --changes.")
         if changes is None and (change_path or review is not None):
             raise ValueError("--change-path and --review require --changes.")
-        if not (changes is not None or task) and (model or role is not None):
-            raise ValueError("Use --model and --role with --task or --changes.")
+        if not (changes is not None or task) and (model or role is not None or compare_models):
+            raise ValueError("Use --model, --role and --compare-models with --task or --changes.")
         submission = None
         route_scopes = None
         if expected_route_scopes is not None:
@@ -270,8 +273,11 @@ def run_swarm(
                 assignments = asyncio.run(capture_git_assignments(Path(workspace), changes, paths=change_path, focus=review))
                 task = list(assignments.values())
                 description = "Git change review"
-            args = {"description": description, "prompt_template": "{{item}}", "items": task}
-            if len(model) > 1:
+            args = {"description": "Model comparison" if compare_models else description,
+                    "prompt_template": "{{item}}", "items": task}
+            if compare_models:
+                args.update(compare_models=True, member_models=model)
+            elif len(model) > 1:
                 args["member_models"] = model
             elif model:
                 args["model"] = model[0]

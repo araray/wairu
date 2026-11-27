@@ -34,6 +34,7 @@ _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids",
     "model", "member_models", "role", "member_roles",
     "preset", "worker", "member_workers", "member_worktrees", "code_index", "member_timeout_seconds",
+    "compare_models",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
@@ -79,6 +80,25 @@ def _manifest_route(value: str) -> str:
     return canonical
 
 
+def comparison_routes(routes, *, minimum=2) -> list[str]:
+    """Normalize the explicitly selected destinations before comparing them."""
+    from wairu.plugins.swarm import MAX_MEMBERS
+
+    if not isinstance(routes, list) or not minimum <= len(routes) <= MAX_MEMBERS:
+        raise ValueError(f"Choose {minimum} to {MAX_MEMBERS} model routes for the comparison.")
+    if any(not isinstance(route, str) or pool_grant(route) is not None for route in routes):
+        raise ValueError("Choose exact INSTANCE:MODEL routes for the comparison.")
+    normalized = [_manifest_route(route) for route in routes]
+    if len(normalized) != len(set(normalized)):
+        raise ValueError("Choose distinct model routes for the comparison.")
+    return normalized
+
+
+def require_comparison_size(prompt: str, count: int) -> None:
+    if len(prompt.encode("utf-8")) * count > _MAX_MANIFEST:
+        raise ValueError("The repeated comparison assignment exceeds 1 MiB. Shorten it or choose fewer models.")
+
+
 def validate_submission(args, *, preset: str | None = None, code_index: str | None = None,
                         member_timeout: int | None = None, minimum_fresh: int = 1) -> dict:
     from wairu.plugins.swarm import _review_inputs
@@ -108,10 +128,16 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
             raise ValueError("Choose a swarm preset or explicit model and role fields")
     elif args.keys() & {"worker", "member_workers"}:
         raise ValueError("Named workers require a swarm preset")
-    items, _, instructions = _review_inputs(
+    items, prompts, instructions = _review_inputs(
         args.get("description"), args.get("prompt_template"), args.get("items", []), args.get("resume_agent_ids", {}),
         minimum=minimum_fresh,
     )
+    compare = "compare_models" in args
+    if compare:
+        if (args["compare_models"] is not True or len(items) != 1 or minimum_fresh > 1
+                or args.keys() & {"model", "preset", "resume_agent_ids", "member_roles", "member_worktrees"}):
+            raise ValueError("A model comparison requires one fresh read-only assignment and direct model routes.")
+        args["member_models"] = comparison_routes(args.get("member_models"))
     if "resume_agent_ids" in args:
         args["resume_agent_ids"] = instructions
     if "member_worktrees" in args:
@@ -130,6 +156,8 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         elif "code_index" in args:
             raise ValueError("Code index grants require an independent read-only swarm")
     for common, per_member in (("model", "member_models"), ("role", "member_roles"), ("worker", "member_workers")):
+        if compare and per_member == "member_models":
+            continue
         if not args.keys() & {common, per_member}:
             continue
         if not items or (common in args and per_member in args):
@@ -143,10 +171,12 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
             raise ValueError(f"Supply one {common} per fresh item in {per_member}")
     if "model" in args:
         args["model"] = _manifest_route(args["model"])
-    if "member_models" in args:
+    if "member_models" in args and not compare:
         args["member_models"] = [_manifest_route(route) for route in args["member_models"]]
     try:
         # Refuse escaped lone surrogates before interacting with any model or journal.
+        if compare:
+            require_comparison_size(prompts[0], len(args["member_models"]))
         json.dumps(args, ensure_ascii=False).encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ValueError("A swarm manifest must contain valid Unicode text") from exc
@@ -166,6 +196,7 @@ class OperatorSubmission:
     destinations: dict | None = None
     source_pins: list | None = None
     worktrees: tuple[str, ...] = ()
+    compare_models: bool = False
 
     @classmethod
     def bind(cls, workspace, request_id, args, budget, *, readers=None, destinations=None, source_pins=None,
@@ -186,7 +217,7 @@ class OperatorSubmission:
                 raise ValueError("Use distinct managed assignments and explicit routes for a writable swarm")
             request["worktrees"] = worktrees
         return cls(batch, contract_digest(request), readers=readers, destinations=destinations, source_pins=source_pins,
-                   worktrees=worktrees)
+                   worktrees=worktrees, compare_models=args.get("compare_models") is True)
 
     def record(self):
         if self.tower_plan is not None:
@@ -215,11 +246,15 @@ def operator_admission(body, workspace):
     ):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
+        if "model_comparison" in body:
+            raise ValueError("A model comparison requires an operator swarm admission")
         return None
     marker = body["operator_submission"]
     if isinstance(marker, dict) and marker.get("version") == 2:
         from wairu.sessions.tower_missions import validate_launch
 
+        if "model_comparison" in body:
+            raise ValueError("Invalid saved model comparison")
         validate_launch(body, workspace, marker)
         return marker
     extra = {1: set(), 3: {"readers", "destinations"}, 4: {"worktrees"}}
@@ -249,6 +284,17 @@ def operator_admission(body, workspace):
     if marker["version"] == 3 or "source_pins" in marker:
         if marker.get("source_pins", []) != continued_source_pins(continuation_records(body)):
             raise ValueError("The background swarm differs from its approved continuation sources")
+    if "model_comparison" in body:
+        items = body["items"]
+        routes = manifest_routes(body)
+        if (marker["version"] != 1 or body["model_comparison"] is not True or "continuations" in body
+                or not isinstance(items, list) or not items or not isinstance(items[0], str) or not items[0].strip()
+                or any(item != items[0] for item in items) or len(routes) != len(items)
+                or not all(isinstance(route, MemberRoute) for route in routes)
+                or not isinstance(body.get("prompt_template"), str) or "{{item}}" not in body["prompt_template"]):
+            raise ValueError("Invalid saved model comparison")
+        comparison_routes([route.grant for route in routes])
+        require_comparison_size(body["prompt_template"].replace("{{item}}", items[0]), len(items))
     return marker
 
 
