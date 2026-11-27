@@ -67,6 +67,7 @@ class HeadlessJsonl:
         self.attempt = None
         self.visible = VisibleResponse()
         self._legacy_steps = {}
+        self._request_starts = {}
 
     def emit(self, kind, **fields):
         if self.broken:
@@ -152,10 +153,18 @@ class HeadlessJsonl:
         elif kind == "response.repair_requested":
             self.emit(kind, step=body["step"], reason=body["reason"], **origin)
         elif kind == "attempt.started":
+            self._request_starts[body["step"]] = at
             if not replayed:
                 self.attempt = at
                 self.visible = VisibleResponse()
             self.emit("model.started", step=body["step"], **origin)
+        elif kind == "attempt.not_sent":
+            self.emit("model.preflight_refused", **origin, **self._request_link(body), **{
+                key: body[key] for key in ("step", "required_input_tokens", "available_input_tokens", "context_source")
+                if key in body
+            })
+        elif kind == "feedback.compacted":
+            self.emit("context.feedback_compacted", step=body["step"], projected_results=len(body["feedback"]), **origin)
         elif kind == "attempt.throttled_retry":
             self.emit("model.retry_scheduled", step=body["step"], status_code=429,
                       retry_at_ms=body["retry_at_ms"], previous_attempt=body["attempt_sequence"], **origin)
@@ -171,9 +180,14 @@ class HeadlessJsonl:
                       request_not_sent=body["not_sent"], **origin)
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             step = body["step"]
-            ending = body.get("stream_finish_reason")
-            self.emit("model.settled", step=step, recovered=kind == "attempt.reconciled", **origin,
-                      **({"finish_reason": ending} if ending else {}))
+            observations = {
+                output: body[receipt] for output, receipt in (
+                    ("finish_reason", "stream_finish_reason"), ("usage", "model_usage"),
+                    ("context", "headless_context_observation"),
+                ) if receipt in body
+            }
+            self.emit("model.settled", step=step, recovered=kind == "attempt.reconciled",
+                      **origin, **self._request_link(body), **observations)
             if rejected := body.get("tool_rejection"):
                 self.emit("tools.rejected", step=step, **rejected, **origin)
             for call in body["calls"]:
@@ -198,3 +212,7 @@ class HeadlessJsonl:
 
     def _step(self, body, call_id):
         return body.get("step", self._legacy_steps.get(call_id))
+
+    def _request_link(self, body):
+        request = body.get("attempt_sequence") or self._request_starts.get(body["step"])
+        return {"attempt_at": request} if request is not None else {}

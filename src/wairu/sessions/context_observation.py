@@ -1,4 +1,4 @@
-"""Aggregate context measurements from settled interactive provider attempts."""
+"""Aggregate context measurements from settled recorded provider attempts."""
 
 from __future__ import annotations
 

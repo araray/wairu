@@ -107,6 +107,51 @@ def test_real_llmcore_preserves_tool_evidence_and_metering(tmp_path, monkeypatch
     assert (tmp_path / "input.txt").read_text() == "updated\n"
 
 
+def test_installed_recorded_jsonl_reports_per_request_usage_and_context(tmp_path):
+    from benchmarks import replacement as fixture
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "workspace"
+    executions = tmp_path / "verifier-count"
+    fixture.seed(workspace, verifier_counter=executions)
+    script = fixture.CodingScript("wairu", workspace)
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        flags[flags.index("--output-format") + 1] = "jsonl"
+
+        def invoke(arguments):
+            code, timed_out, stdout, stderr = fixture.invoke(entry, arguments, env, workspace, 45)
+            assert code == 0 and not timed_out, (stdout, stderr)
+            assert fixture.KEY.encode() not in stdout
+            return [json.loads(line) for line in stdout.splitlines()]
+
+        frames = invoke(flags)
+        launched = {row["step"]: row["at"] for row in frames if row["type"] == "model.started"}
+        settled = [row for row in frames if row["type"] == "model.settled"]
+        assert len(settled) == len(launched) == len(script.requests) == 4
+        for row in settled:
+            assert row["attempt_at"] == launched[row["step"]] and row["replayed"] is False
+            observed = row["usage"]
+            assert observed["source"] == "provider-reported"
+            assert observed["fields"]["prompt_tokens"] == 20 and observed["fields"]["completion_tokens"] == 5
+            assert observed["fields"]["model"] == fixture.MODEL
+            context = row["context"]
+            assert context["provider"] == "deepseek" and context["model"] == fixture.MODEL
+            assert 0 < context["final_token_count"] < context["max_context_length"]
+            assert context["tool_schema_tokens"] > 0
+        assert frames[-1]["result"]["response"] == fixture.FINAL
+        replay = invoke([*flags[:2], "--resume-turn", frames[-1]["turn_id"], "--output-format", "jsonl"])
+        assert replay[-1]["replayed"] is True
+        assert [{key: value for key, value in row.items() if key not in ("seq", "replayed")} for row in settled] == [
+            {key: value for key, value in row.items() if key not in ("seq", "replayed")}
+            for row in replay if row["type"] == "model.settled" and row["replayed"]
+        ]
+    assert len(script.requests) == 4 and not script.failures
+    assert executions.read_text().splitlines() == ["verified"]
+
+
 @pytest.mark.parametrize(("backend", "transport"), [
     ("classic", "unrecorded"), ("avui", "unrecorded"), ("avui", "default-stream"),
     ("avui", "buffered-profile"), ("avui", "buffered-adapter"), ("avui", "profile-stream"),

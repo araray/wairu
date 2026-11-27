@@ -8511,6 +8511,20 @@ original workspace with the original approval flags and configuration.
 Unrecorded Lite exposes live text where supported and reports local
 tool activity. Darwin returns its final structured result.
 
+Join a `model.settled` frame to `model.started` by `(turn_id, attempt_at)`,
+using `at` on the start frame. A settled frame includes `usage` when its
+receipt recorded usage, with available route details and token counts. Use `usage.source` to
+distinguish provider-reported values from local estimates. `context` includes
+observed input occupancy, tool schema size, response reserve, safety margin,
+and whether llmcore shortened the context. A recovered reply can carry usage
+without a context measurement. Older turns can lack either field.
+
+`model.preflight_refused` reports the required and available input tokens
+when a request failed local context preflight before reaching the provider.
+`context.feedback_compacted` records how many tool results were projected for
+a subsequent request. These frames expose counts. Use a private trace for
+prepared prompts or other message contents.
+
 When an MCP tool reports progress, both Lite modes emit `tool.progress` with
 its `step`, `call_id`, `name`, reported `progress`, and `total` (null when
 unknown). Recorded calls include `effect_at` pointing to the `tool.started`

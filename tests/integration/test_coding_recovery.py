@@ -2178,10 +2178,13 @@ async def check_companion_shell_output(workspace, turn_id, artifact):
 
 @pytest.mark.parametrize("cut", [None, "attempt.not_sent", "feedback.compacted", "reject"])
 def test_spilled_feedback_reduces_once_and_reuses_settled_command(workspace, cut):
+    from io import StringIO
+
     from llmcore.api import LLMCore
 
     if "required_tool_result_ids" not in inspect.signature(LLMCore.chat).parameters:
         pytest.skip("requires llmcore required feedback preflight")
+    from wairu.cli.headless_jsonl import HeadlessJsonl
     from wairu.sessions.trace import inspect_trace
     from wairu.sessions.trace_export import export_shareable_trace
 
@@ -2208,6 +2211,19 @@ def test_spilled_feedback_reduces_once_and_reuses_settled_command(workspace, cut
     turn = CodingReceipts(SessionJournal(workspace / ".local/share/wairu/journal"), str(workspace), completed["turn_id"])
     turn.load()
     assert turn.rejections == {3: 2 if cut == "reject" else 1}
+    output = StringIO()
+    stream = HeadlessJsonl(output)
+    for event in turn.journal.replay(turn.workspace, turn.category, turn.id):
+        stream.receipt(turn.id, event["kind"], event["body"], event["seq"], replayed=True)
+    frames = [json.loads(row) for row in output.getvalue().splitlines()]
+    launches = {row["at"] for row in frames if row["type"] == "model.started" and row["step"] == 3}
+    refusals = [row for row in frames if row["type"] == "model.preflight_refused"]
+    assert len(refusals) == turn.rejections[3]
+    for row in refusals:
+        assert row["step"] == 3 and row["attempt_at"] in launches
+        assert row["available_input_tokens"] < row["required_input_tokens"]
+    [compacted] = [row for row in frames if row["type"] == "context.feedback_compacted"]
+    assert compacted["step"] == 3 and compacted["projected_results"] == 1
     source = turn.results[turn.call_key(2, "run_command")]["result"]
     assert len(source["result"]["stdout"]) > 50000
     assert len(turn.compact_feedback[3]["run_command"]) < 1000

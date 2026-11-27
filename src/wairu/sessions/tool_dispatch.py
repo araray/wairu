@@ -2991,7 +2991,7 @@ class ToolDispatcher:
                         **({"request_guidance": guidance} if guidance is not None else {}),
                     }
                     if receipts:
-                        measure_context = receipts.interactive and receipts.step_scoped
+                        measure_context = receipts.stream_category == "coding" and receipts.step_scoped
                         previous_context = (
                             await read_live_context(self._llmcore, self._session_id) if measure_context else None
                         )
@@ -3153,7 +3153,8 @@ class ToolDispatcher:
                 if packet := (receipts.provider_attempt or {}).get("review_notices"):
                     binding["review_notice_cursor"] = notice_tip(packet)
                 if observation is not None:
-                    binding["context_observation"] = observation
+                    field = "context_observation" if receipts.interactive else "headless_context_observation"
+                    binding[field] = observation
                 history = None
                 saved_session = None
                 usage_fields = {}

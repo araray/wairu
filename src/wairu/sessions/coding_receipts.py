@@ -1271,6 +1271,12 @@ class CodingReceipts(JournalWriter):
                 or not valid_context_observation(body["context_observation"])
             ):
                 raise ValueError("Invalid settled context observation")
+            # Older readers ignore this optional headless measurement.
+            if "headless_context_observation" in body and (
+                kind != "attempt.settled" or self.interactive or self.stream_category != "coding" or not self.step_scoped
+                or not valid_context_observation(body["headless_context_observation"])
+            ):
+                raise ValueError("Invalid settled headless context observation")
             if "tool_route" in body and (
                 not body["calls"] or (body["tool_route"] is not None and ToolRoute.from_receipt(body["tool_route"]) is None)
             ):
