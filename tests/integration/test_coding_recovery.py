@@ -1896,7 +1896,8 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
 @pytest.mark.parametrize(
     ("mode", "returncode", "response"),
     [("success", 0, "Verified the edit."), ("nonzero", 7, "Verifier exited with code 7."),
-     ("timeout", -1, "Verifier timed out."), ("pre-hook", 0, "Verified the edit.")],
+     ("timeout", -1, "Verifier timed out."), ("pre-hook", 0, "Verified the edit."),
+     ("post-hook", 0, "Verified the edit.")],
 )
 def test_shell_exit_is_committed_before_the_handler_returns(workspace, monkeypatch, mode, returncode, response):
     script = workspace / "verify.py"
@@ -1918,7 +1919,8 @@ def test_shell_exit_is_committed_before_the_handler_returns(workspace, monkeypat
         script.write_text(script.read_text() + 'print("x " * 30000 + "tail")\n')
     else:
         with (workspace / "fixture.toml").open("a") as config:
-            config.write('\n[wairu.hooks]\npre_tool="echo hook >> hooks.log"\n')
+            key = "post_tool" if mode == "post-hook" else "pre_tool"
+            config.write(f'\n[wairu.hooks]\n{key}="echo hook >> hooks.log"\n')
     turn = interrupted(workspace, "run_command")
     call = next(call for call in turn.status()["calls"] if call["name"] == "run_command")
     key = turn.call_key(call["step"], call["id"])
@@ -1974,6 +1976,8 @@ def test_shell_exit_is_committed_before_the_handler_returns(workspace, monkeypat
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
     if mode == "pre-hook":
         assert (workspace / "hooks.log").read_text().splitlines() == ["hook"] * 3
+    elif mode == "post-hook":
+        assert (workspace / "hooks.log").read_text().splitlines() == ["hook"] * 2
     events = list(turn.journal.replay(turn.workspace, turn.category, turn.id))
     assert sum(event["kind"] == "tool.result" and "shell_completion" in event["body"] for event in events) == 1
     assert any(
@@ -2661,7 +2665,7 @@ def test_unknown_effects_do_not_repeat(workspace, crash, state):
     if crash == "hooked-shell":
         with (workspace / "fixture.toml").open("a") as config:
             config.write('\n[wairu.hooks]\npost_tool="echo hook >> hooks.log"\n')
-        crash = "run_command"
+        crash = "shell-before-receipt"
     turn = interrupted(workspace, crash)
     if crash == "patch_file":
         (workspace / "answer.py").write_text("operator edit\n")

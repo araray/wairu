@@ -4586,9 +4586,7 @@ class ToolDispatcher:
                 raise UnsettledTurn("outcome_unknown", "Terminal input or signal may already have been delivered")
             elif job_id := proof.get("foreground_job"):
                 foreground = self._foreground_binding(definition, receipts, step, call, recover=True)
-                if foreground is None or foreground.job_id != job_id or (
-                    self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
-                ):
+                if foreground is None or foreground.job_id != job_id:
                     raise UnsettledTurn("outcome_unknown", "Current policy blocks foreground job reconciliation")
                 from wairu.sessions.turn_cancellation import require_no_cancel
 
@@ -4599,9 +4597,12 @@ class ToolDispatcher:
                 await asyncio.to_thread(check_cancel)
                 command = call["arguments"]["command"]
                 shell = definition.handler.__self__
+                has_tool_hooks = self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
                 try:
                     await foreground.recover(
-                        command, allow_launch=shell.managed_foreground and not any(
+                        # An admitted job carries its earlier guard verdict. Starting a
+                        # queued supervisor again is disabled under tool-hook policy.
+                        command, allow_launch=not has_tool_hooks and shell.managed_foreground and not any(
                             pattern in command for pattern in shell.blocked_commands
                         ),
                     )
@@ -5316,7 +5317,7 @@ class ToolDispatcher:
                     proof = {"swarm_message": steering_operation(receipts.id, step, call["id"])}
                 if managed_review is not None and not has_tool_hooks:
                     proof = {"managed_job": contract_digest(managed_review)}
-                if foreground and not has_tool_hooks:
+                if foreground:
                     proof = {"foreground_job": foreground.job_id}
                 if (
                     foreground is None and tool_source is None and not has_tool_hooks and _is_builtin_shell(tool_def)
@@ -5451,8 +5452,7 @@ class ToolDispatcher:
                 exec_result = await self._execute_foreground(tool_def, execution_arguments, foreground, step, call["id"])
             elif tool_source is None and receipts and call["name"] == "run_command":
                 exec_result = await self._execute_recorded_shell(
-                    tool_def, execution_arguments, receipts, tool_retry,
-                    step=step, call_id=call["id"], checkpoint=not (self._hooks and self._hooks.has_post_tool),
+                    tool_def, execution_arguments, receipts, tool_retry, step=step, call_id=call["id"],
                 )
             elif job_wait_until is not None and receipts.steering_enabled:
                 from wairu.plugins.builtin.jobs import job_wait_steering
@@ -5633,7 +5633,7 @@ class ToolDispatcher:
 
     async def _execute_recorded_shell(
         self, tool, arguments, receipts: CodingReceipts, retry_policy: RetryPolicy | None,
-        *, step: int, call_id: str, checkpoint: bool,
+        *, step: int, call_id: str,
     ) -> dict[str, Any]:
         from wairu.plugins.builtin.shell import shell_exit_receipt, shell_output_excerpt, shell_output_sink
 
@@ -5653,7 +5653,7 @@ class ToolDispatcher:
             )
 
         eligible = (
-            checkpoint and receipts.step_scoped and getattr(tool, "execution_target", None) != "remote"
+            receipts.step_scoped and getattr(tool, "execution_target", None) != "remote"
             and receipts.approvals.get(key, {}).get("approved") is True
         )
         minimum = MODEL_SPILL_MINIMUM if receipts.output_reader_enabled else None

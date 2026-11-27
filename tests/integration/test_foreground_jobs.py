@@ -25,14 +25,20 @@ PROFILE = "\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\n"
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
-@pytest.mark.parametrize("action", ["pass", "detach", "recover", "recover_detach", "cancel", "deadline", "recover_deadline"])
+@pytest.mark.parametrize("action", [
+    "pass", "detach", "recover", "recover_detach", "recover_hooks", "cancel", "deadline", "recover_deadline",
+])
 async def test_native_foreground_shell_survives_detach_or_recovers_original_result(plan_host, action, request):
     workspace, connect, model, transport, command, _ = plan_host
     request.addfinalizer((workspace / "finish").touch)
     profile = Path(command[-1])
     original = await asyncio.to_thread(profile.read_text)
     automatic = action in ("deadline", "recover_deadline")
-    foreground_profile = original + PROFILE
+    hooks = (
+        'pre_tool="echo guard >> before-tool"\nrequire_pre_tool=true\npost_tool="touch after-tool"\n'
+        if action == "recover_hooks" else ""
+    )
+    foreground_profile = original + hooks + PROFILE
     if automatic or action == "cancel":
         foreground_profile += "detach_after_seconds=3\n"
     await asyncio.to_thread(profile.write_text, foreground_profile)
@@ -126,7 +132,7 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
             await asyncio.gather(work, return_exceptions=True)
 
     try:
-        if action in ("recover", "recover_detach", "recover_deadline"):
+        if action in ("recover", "recover_detach", "recover_hooks", "recover_deadline"):
             if action == "recover_detach":
                 detached = await asyncio.to_thread(host.call, "job.detach", {"turn_id": turn, "job_id": job})
                 assert detached["job"]["attachment"] == "detached"
@@ -139,12 +145,12 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
                 await _initialize(connection)
                 await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
                 work = asyncio.create_task(_prompt(connection, session, "resume"))
-                if action == "recover":
+                if action in ("recover", "recover_hooks"):
                     await asyncio.to_thread((workspace / "finish").touch)
                 assert (await work).stop_reason == "end_turn"
             assert not resumed.permissions
             [reply] = feedback
-            if action == "recover":
+            if action in ("recover", "recover_hooks"):
                 assert f"Job ID: {job}" in reply and "Exit code: 6" in reply and "after release" in reply
             else:
                 assert json.loads(reply)["job_id"] == job and json.loads(reply)["returncode"] is None
@@ -161,11 +167,14 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
     await asyncio.to_thread(receipts.load)
     [original_effect] = receipts.effects.values()
     assert original_effect["proof"] == {"foreground_job": job}
-    if action in ("pass", "recover"):
+    if action in ("pass", "recover", "recover_hooks"):
         check = receipts.closed["required_check"]
         [saved] = receipts.results.values()
         assert check["status"] == ("passed" if action == "pass" else "failed")
         assert check["exit_code"] == exit_code and check["result_sequence"] == saved["sequence"]
+        if action == "recover_hooks":
+            assert (workspace / "before-tool").read_text() == "guard\n"
+            assert not (workspace / "after-tool").exists()
     if action in ("detach", "recover_detach", "deadline", "recover_deadline"):
         [result] = receipts.results.values()
         payload = result["result"]["result"]

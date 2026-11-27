@@ -844,7 +844,12 @@ For an approved local built-in shell call, `turn show` can show a
 `shell_completion` on the settled call. The shell capture committed the exit
 status and output before returning to the coding loop. Resume reuses that
 receipt, including a nonzero exit or a timeout, and continues with the saved
-result. A command with a configured post-tool hook settles after the hook.
+result. A configured post-tool hook runs after the exit is saved. Resuming
+from that receipt skips the hook and uses the original result.
+For supervised foreground jobs, recovery can also reattach to the original
+job under a pre-tool or post-tool hook policy. The successor reads the
+supervisor's state and output. With tool hooks configured, a queued job
+without a live supervisor requires manual recovery.
 An interrupted command without a committed result enters `outcome_unknown`.
 For an approved local shell call offered by `/recovery pick`, choose **Supply
 result** and open a JSON file containing the outcome you observed. For example,
