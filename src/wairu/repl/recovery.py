@@ -224,12 +224,6 @@ class TurnRecovery:
             raise ValueError("No restorable draft for that archived turn in this conversation.")
         return draft
 
-    async def archived_prompt(self, turn_id: str) -> str:
-        draft = await self.archived_draft(turn_id)
-        if draft.images:
-            raise ValueError("Open this conversation in AVUI to restore the prompt and its images.")
-        return draft.prompt
-
     def _turn(self, review):
         if review.workspace != str(Path.cwd().resolve()):
             raise ValueError("The recovery review belongs to another workspace.")
@@ -363,14 +357,55 @@ class TurnRecovery:
         preview, archive = await self.inspect_archive(review)
         if archive is None:
             return preview
-        answer = await prompt(f"{preview}\n\nType archive to continue from the verified prefix > ")
-        return await self.archive(archive) if answer.strip().casefold() == "archive" else "Archive cancelled."
+        can_restore = (self._terminal_can_restore() and not self._session.recorded_pool_name
+                       and await self.archive_draft(archive) is not None)
+        choices = "Type archive to continue from the verified prefix"
+        if can_restore:
+            choices += "\nType draft to archive and choose another model for the saved draft"
+        answer = (await prompt(f"{preview}\n\n{choices} > ")).strip().casefold()
+        if answer == "archive":
+            return await self.archive(archive)
+        if answer != "draft" or not can_restore:
+            return "Archive cancelled."
+
+        self._check_staged_images()
+        report, draft = await self.archive_for_draft(archive)
+        restored = self._restore_classic_draft(draft)
+        from wairu.repl.route_picker import choose_route
+
+        next_action = "Use /model to choose a route for the restored draft."
+        try:
+            if await choose_route(self._session, prompt, vision_required=bool(draft.images)) is not None:
+                next_action = "Press Enter to send."
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            report += f"\n{exc}"
+        return f"{report}\n{restored} {next_action}\nRestore it again with /recovery draft {archive.turn_id}."
+
+    def _terminal_can_restore(self):
+        return getattr(self._session, "can_edit_terminal_draft", False) is True
+
+    def _check_staged_images(self):
+        if self._session.staged_images:
+            raise ValueError("Use /image clear before restoring an archived draft.")
+
+    def _restore_classic_draft(self, draft: ArchivedDraft) -> str:
+        self._check_staged_images()
+        self._session.stage_next_prompt(draft.prompt)
+        self._session.append_prepared_draft_images(draft.images)
+        count = len(draft.images)
+        details = f" with {count} {'image' if count == 1 else 'images'}" if count else ""
+        return f"Original prompt restored{details}."
 
     async def command(self, name: str, args: str) -> str | None:
         if name == "recovery" and (fields := args.split())[:1] == ["draft"]:
             if len(fields) != 2:
                 raise ValueError("Use /recovery draft TURN_ID.")
-            return await self.archived_prompt(fields[1])
+            draft = await self.archived_draft(fields[1])
+            if self._terminal_can_restore():
+                return self._restore_classic_draft(draft) + " Press Enter to send."
+            if draft.images:
+                raise ValueError("Open this conversation in an interactive terminal to restore the prompt and its images.")
+            return draft.prompt
         if name == "recovery" and args.strip().casefold() == "pick":
             if not (sys.stdin.isatty() and sys.stdout.isatty()):
                 return "Use /recovery for the text report. The picker requires an interactive terminal."

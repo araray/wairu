@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import subprocess
 import sys
 from base64 import b64decode
@@ -165,9 +166,11 @@ def test_installed_avui_replaces_a_rejected_session_key_and_resends_the_recorded
     assert all(key.encode() not in log.read_bytes() for key in (rejected, replacement_key))
 
 
-@pytest.mark.parametrize("with_image", [False, True], ids=["text", "image"])
-def test_installed_avui_archives_a_refused_route_and_restores_the_draft(tmp_path, monkeypatch, with_image):
-    pytest.importorskip("avui")
+@pytest.mark.parametrize(("with_image", "classic"), [(False, False), (True, False), (True, True)],
+                         ids=["text", "image", "classic-image"])
+def test_installed_terminal_archives_a_refused_route_and_restores_the_draft(tmp_path, monkeypatch, with_image, classic):
+    if not classic:
+        pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu NEXT entry point")
@@ -207,23 +210,37 @@ def test_installed_avui_archives_a_refused_route_and_restores_the_draft(tmp_path
             config = config.replace('default_provider="deepseek"', 'default_provider="openai"')
         profile.write_text(config + f'\n[providers.openai]\nbase_url="{base}/v1"\ndefault_model="{initial_model}"\n')
         command = [str(entry), "--config", str(profile), "run", "--session", "owner"]
+        if classic:
+            command.append("--no-tui")
+        ready = b"wairu [owner]>" if classic else b"Enter sends"
+        quit_command = b"/quit\r" if classic else b"/quit --after-turn\r"
+        first = [*command, "--provider", "openai", "--model", initial_model] if classic else command
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
-        with Peer(command, env, tmp_path, 60, tmp_path / "restore-route.log") as peer:
-            peer.terminal(b"Enter sends")
+        with Peer(first, env, tmp_path, 60, tmp_path / "restore-route.log") as peer:
+            peer.terminal(ready)
             if with_image:
                 peer.send(b"/image draft.png\r")
-                peer.terminal(b"Image staged")
+                peer.terminal(b"Attached draft.png" if classic else b"Image staged")
             peer.send(prompt.encode() + b"\r")
-            assert peer.terminal(b"HTTP 401", b"HTTP 400") == b"HTTP 401", (
+            rejected = b"provider rejected authentication" if classic else b"HTTP 401"
+            assert peer.terminal(rejected, b"HTTP 400") == rejected, (
                 script.failures, [(req["path"], tuple(req["body"])) for req in script.requests],
             )
             if with_image:
                 screenshot.unlink()
             peer.send(b"/recovery pick\r")
-            peer.terminal(b"Resume saved turn")
-            peer.send(b"\x1b[F\x1b[A\x1b[A\r")
-            peer.terminal(b"and choose another model")
-            peer.send(b"\x1b[F\r")
+            if classic:
+                peer.terminal(b"Choose an action, blank cancels")
+                action = re.search(rb"([1-9][0-9]*)\. Review archive", peer.log.read_bytes())
+                assert action is not None
+                peer.send(action[1] + b"\r")
+                peer.terminal(b"Type draft to archive and choose another model")
+                peer.send(b"draft\r")
+            else:
+                peer.terminal(b"Resume saved turn")
+                peer.send(b"\x1b[F\x1b[A\x1b[A\r")
+                peer.terminal(b"and choose another model")
+                peer.send(b"\x1b[F\r")
             peer.terminal(b"Choose a vision model for the draft" if with_image else b"Choose a provider")
             assert len(script.requests) == 1
             [stream] = journal.streams(str(tmp_path), "coding")
@@ -231,21 +248,28 @@ def test_installed_avui_archives_a_refused_route_and_restores_the_draft(tmp_path
             original.load()
             assert original.archived and not original.effects and not original.steps
 
-            if with_image:
+            if classic:
+                peer.send(f"openai:{new_model}\r".encode())
+                peer.terminal(b"Choose reasoning effort")
+                peer.send(b"default\r")
+                peer.terminal(b"Original prompt restored with 1 image")
+                peer.terminal(prompt.encode())
+            elif with_image:
                 peer.send(b"\x1b[F openai:" + new_model.encode())
             else:
                 peer.send(b"openai")
                 peer.terminal(b"1 matching provider")
                 peer.send(b"\r")
                 peer.terminal(b"Choose a model on openai")
-            peer.send(b"\r")
-            peer.terminal(b"Choose effort")
-            peer.send(b"\r")
-            peer.terminal(b"Route selected")
+            if not classic:
+                peer.send(b"\r")
+                peer.terminal(b"Choose effort")
+                peer.send(b"\r")
+                peer.terminal(b"Route selected")
             assert len(script.requests) == 1
             peer.send(b"\r")
             peer.terminal(b"The draft reached the selected route.")
-            peer.send(b"/quit --after-turn\r")
+            peer.send(quit_command)
             assert peer.process.wait(timeout=10) == 0
 
         from wairu.repl.recovery import TurnRecovery
@@ -257,13 +281,13 @@ def test_installed_avui_archives_a_refused_route_and_restores_the_draft(tmp_path
                 asyncio.run(TurnRecovery(SimpleNamespace(session_id="another")).archived_draft(original.id))
 
         with Peer(command, env, tmp_path, 45, tmp_path / "recover-archived-text.log") as peer:
-            peer.terminal(b"Enter sends")
+            peer.terminal(ready)
             peer.send(f"/recovery draft {original.id}\r".encode())
             peer.terminal(b"Original prompt restored with 1 image" if with_image else b"Original prompt restored")
             assert len(script.requests) == 2
             peer.send(b"\r")
             peer.terminal(b"The draft reached the selected route.")
-            peer.send(b"/quit --after-turn\r")
+            peer.send(quit_command)
             assert peer.process.wait(timeout=10) == 0
     assert len(script.requests) == 3 and not script.failures
 

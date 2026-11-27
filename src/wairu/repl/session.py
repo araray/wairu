@@ -663,8 +663,12 @@ class REPLSession:
                 display_error(f"Error: {e}")
                 logger.exception("Error in REPL loop")
 
+    @property
+    def can_edit_terminal_draft(self) -> bool:
+        return self._running and self._ui is None and sys.stdin.isatty() and sys.stdout.isatty()
+
     def stage_next_prompt(self, draft: str) -> str:
-        if not self._running or self._ui is not None or not sys.stdin.isatty() or not sys.stdout.isatty():
+        if not self.can_edit_terminal_draft:
             return draft
         self._next_prompt_draft = draft
         return "Council discussion added to the draft. Press Enter to send."
@@ -846,7 +850,7 @@ class REPLSession:
             self.check_draft_image_route(message)
         except ValueError as exc:
             self._recorded_notice(str(exc))
-            if self._running and self._ui is None and sys.stdin.isatty() and sys.stdout.isatty():
+            if self.can_edit_terminal_draft:
                 self._next_prompt_draft = message
                 if (self.active_engine == "lite" and self._recorded_budget is None
                         and (self.needs_model_selection or isinstance(exc, VisionRouteUnavailable))):

@@ -987,8 +987,10 @@ for an interrupted prompt whose first model step never settled and whose tools
 have not run. It archives the old turn and restores the original text and any
 locally staged images saved with the prompt. Image drafts open the vision model
 picker. Press Enter in chat to send the draft as a new turn.
+In the classic REPL, choose **Review archive** in `/recovery pick` and type
+`draft` to restore the prompt and open the numbered model picker.
 `/recovery draft TURN_ID` retrieves the draft again from the archived turn in
-the same conversation, including after a restart.
+the same conversation in either terminal, including after a restart.
 
 On supported Lite transports, the journal also keeps the latest eight
 observed routes for each recorded model request. `/recovery` shows the
