@@ -13,6 +13,7 @@ from collections import deque
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from time import monotonic_ns
 from uuid import UUID
 
 from wairu.sessions.conversation_index import conversation_positions, conversation_turn
@@ -46,10 +47,11 @@ class RecordedProviderAttempt:
 class ProviderObservation:
     """Collect bounded observations for one dispatched model request."""
 
-    def __init__(self, checkpoint):
+    def __init__(self, checkpoint, *, first_text=None):
         self.resolved = None
         self._current = None
         self._checkpoint = checkpoint
+        self.first_text = first_text
         self.routes = deque(maxlen=_LIMIT)
         self.count = 0
         self._wire = HttpProjection()
@@ -187,7 +189,8 @@ def observe_provider_options(method, options, observation: ProviderObservation):
 @asynccontextmanager
 async def record_provider_outcomes(writer, step, sequence, *, start_kind="attempt.started"):
     """Persist the latest boundary without making the provider callback wait for disk."""
-    pending = task = None
+    pending = task = text_task = None
+    started_ns = monotonic_ns()
 
     async def flush():
         nonlocal pending
@@ -204,7 +207,15 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
         if task is None or task.done():
             task = asyncio.create_task(flush())
 
-    observation = ProviderObservation(checkpoint)
+    def first_text():
+        nonlocal text_task
+        elapsed = monotonic_ns() - started_ns
+        text_task = asyncio.create_task(asyncio.to_thread(
+            _record_first_stream_text, writer.journal, writer.workspace, writer.id, sequence, elapsed,
+            category=writer.category,
+        ))
+
+    observation = ProviderObservation(checkpoint, first_text=first_text if start_kind == "attempt.started" else None)
     token = _active.set(observation)
     try:
         yield observation
@@ -214,6 +225,51 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
             checkpoint(summary, final=True)
         if task is not None:
             await asyncio.shield(task)
+        if text_task is not None:
+            await asyncio.shield(text_task)
+
+
+def record_first_stream_text():
+    """Observe the first nonblank assistant delta on the owning host request."""
+    observation = _active.get()
+    if observation is not None and (callback := observation.first_text) is not None:
+        observation.first_text = None
+        callback()
+
+
+def _record_first_stream_text(journal, workspace, turn_id, sequence, elapsed, *, category):
+    try:
+        with journal.transaction(write=True, timeout=0.25) as db:
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS provider_first_stream_text (
+                    stream TEXT NOT NULL, attempt_seq INTEGER NOT NULL, elapsed_ns INTEGER NOT NULL,
+                    PRIMARY KEY (stream, attempt_seq),
+                    FOREIGN KEY (stream, attempt_seq) REFERENCES events(stream, seq) ON DELETE CASCADE
+                ) WITHOUT ROWID
+            """)
+            db.execute("""
+                INSERT INTO provider_first_stream_text (stream, attempt_seq, elapsed_ns)
+                SELECT s.id, a.seq, ? FROM streams s JOIN events a ON a.stream=s.id
+                WHERE s.id=? AND s.workspace=? AND s.category=? AND a.seq=? AND a.kind='attempt.started'
+                ON CONFLICT(stream, attempt_seq) DO NOTHING
+            """, (elapsed, turn_id, workspace, category, sequence))
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        logger.debug("First streamed text timing unavailable (%s)", type(exc).__name__)
+
+
+def _add_first_text_timing(db, turn_id, page):
+    timings = {}
+    if page and db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_first_stream_text'"
+    ).fetchone():
+        sequences = [row["request_sequence"] for row in page]
+        placeholders = ",".join("?" for _ in sequences)
+        timings = dict(db.execute(f"""
+            SELECT attempt_seq, elapsed_ns FROM provider_first_stream_text
+            WHERE stream=? AND attempt_seq IN ({placeholders}) AND typeof(elapsed_ns)='integer' AND elapsed_ns>=0
+        """, (turn_id, *sequences)))
+    for request in page:
+        request["first_stream_text_ns"] = timings.get(request["request_sequence"])
 
 
 def _record(journal, workspace, turn_id, sequence, result, *, category="coding", start_kind="attempt.started"):
@@ -390,6 +446,7 @@ def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, be
             page, more = page[:limit], len(page) > limit
             if include_usage:
                 add_request_usage(db, turn, page)
+                _add_first_text_timing(db, turn.id, page)
             for row in page:
                 if outcome := provider_outcomes_in(db, turn.id, attempt_sequence=row["request_sequence"], step=row["step"]):
                     row["provider_outcome"] = outcome
@@ -454,6 +511,10 @@ def turn_attempt_rows(report):
             rows.extend(("Provider route", format_route_outcome(route, transport=True)) for route in outcome["routes"])
         else:
             rows.append(("Provider route", "No saved transport observation"))
+        if "first_stream_text_ns" in request:
+            first_text = request["first_stream_text_ns"]
+            rows.append(("First streamed text",
+                         f"{format_elapsed_us(first_text // 1_000)} from dispatch" if first_text is not None else "Unavailable"))
         if "usage" in request:
             usage = request["usage"]
             if usage is None:

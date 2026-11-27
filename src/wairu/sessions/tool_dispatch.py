@@ -6349,13 +6349,19 @@ class ToolDispatcher:
 
     async def _consume_stream(self, chunks: Any) -> str:
         """Drain a streamed response, emitting each delta to ``on_token``."""
+        from wairu.sessions.recorded_provider import record_first_stream_text
+
         parts: list[str] = []
+        visible = False
         async for chunk in chunks:
             text = str(chunk) if chunk is not None else ""
             if not text:
                 continue
             parts.append(text)
             if not self._suppress_model_text:
+                if not visible and text.strip():
+                    record_first_stream_text()
+                    visible = True
                 record_live_text(text)
                 if self._on_stream_preview is not None:
                     self._on_stream_preview(text)

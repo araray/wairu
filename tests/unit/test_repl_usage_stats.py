@@ -668,6 +668,7 @@ async def test_recorded_conversation_usage_survives_missing_store_and_route_swit
     from wairu.cli.commands.turn import app as turn_app
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.recorded_provider import record_first_stream_text, record_provider_outcomes
 
     journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
     monkeypatch.chdir(tmp_path)
@@ -728,6 +729,12 @@ async def test_recorded_conversation_usage_survives_missing_store_and_route_swit
 
     routes = [{"instance": "gateway", "model": "org/model", "outcome": "returned", "status_code": 200}]
     _record(journal, workspace, retried, 4, {"step": 0, "attempt_sequence": 4, "observed_routes": 1, "routes": routes})
+    ticks = iter((1_000_000_000, 1_600_000_000))
+    monkeypatch.setattr("wairu.sessions.recorded_provider.monotonic_ns", lambda: next(ticks))
+    writer = CodingReceipts(journal, workspace, retried, parent="owner")
+    async with record_provider_outcomes(writer, 0, 4):
+        record_first_stream_text()
+        record_first_stream_text()
     cli = CliRunner().invoke(turn_app, ["attempts", retried, "--json", "--limit", "1"])
     assert cli.exit_code == 0, cli.output
     page = json.loads(cli.output)
@@ -741,6 +748,7 @@ async def test_recorded_conversation_usage_survives_missing_store_and_route_swit
     assert rows["Provider route"] == "No saved transport observation"
     command = f"turn {retried} --attempts"
     details = await usage_rows(session(client=None), f"{command} --limit 1")
+    assert ("First streamed text", "600.0 ms from dispatch") in details
     assert ("Model usage", "20 in / 4 out · provider-reported · gateway:org/model") in details
     assert ("Cache read", "8 tokens") in details
     assert ("Reasoning", "0 tokens") in details
@@ -749,6 +757,7 @@ async def test_recorded_conversation_usage_survives_missing_store_and_route_swit
     previous = dict(await usage_rows(session(client=None), f"{command} --before 4"))
     assert previous["Step 1 · request #2"].startswith("not sent")
     assert previous["Model usage"] == "Unavailable" and "Reported fee" not in previous
+    assert previous["First streamed text"] == "Unavailable"
     last = dict(await usage_rows(session(client=None), "last --attempts"))
     assert last["Model usage"] == "Unavailable"
     assert last["Recorded turn"].split()[0] != retried
@@ -756,6 +765,7 @@ async def test_recorded_conversation_usage_survives_missing_store_and_route_swit
     assert cli.exit_code == 0, cli.output
     newest, oldest = json.loads(cli.output)["requests"]
     assert newest["usage"] == measured and newest["provider_outcome"]["routes"] == routes
+    assert newest["first_stream_text_ns"] == 600_000_000 and oldest["first_stream_text_ns"] is None
     assert oldest["usage"] is None
     assert "usage" not in latest
     with pytest.raises(ValueError, match="Unknown recorded turn in this conversation"):

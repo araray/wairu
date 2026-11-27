@@ -168,6 +168,9 @@ def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatc
             peer.terminal(b"Provider Latency")
             peer.terminal(b"1/1 returned")
             peer.terminal(b"1/1 returns timed")
+            peer.send(b"/usage last --attempts\r")
+            peer.terminal(b"First streamed text")
+            peer.terminal(b"from dispatch")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
     assert len(model.requests) == 1 and not model.failures

@@ -5128,7 +5128,10 @@ Use `/usage last --attempts`, `/usage turn TURN_ID --attempts`, or
 `wairu turn usage TURN_ID --attempts [--json]` for a request-by-request view.
 It shows the receipt and observed provider routes for each request, the saved
 token counts and their source, any provider-reported fee, and the verified
-workspace budget settlement. Requests without a matching usage receipt show
+workspace budget settlement. For streamed answers it also shows the elapsed
+time from host dispatch to the first nonblank assistant text. Buffered replies,
+suppressed text, and older requests without a measurement show this timing
+as unavailable. Requests without a matching usage receipt show
 usage as unavailable. This also applies to an older request superseded by a
 resend. Use `--limit N` to set the page size (1–50, default 12) and
 `--before RECEIPT` to read older requests. Use the displayed turn ID when
