@@ -2283,6 +2283,8 @@ async def council_command(
 ) -> str:
     """Use the same run options as the CLI without nesting an event loop or closing the session."""
 
+    if args.casefold().split(maxsplit=1)[:1] == ["ask"]:
+        return "Use /council ask in AVUI to open the picker, or /council run to supply the complete roster here."
     tokens = shlex.split(args)
     if not tokens or tokens in (["help"], ["--help"], ["run", "--help"]):
         return (

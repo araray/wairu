@@ -121,6 +121,9 @@ async def test_registry_drives_help_and_alias_completion(capsys):
     assert [entry.text for entry in completer.get_completions(Document("/council po"), None)] == [
         "/council poll", "/council polls",
     ]
+    assert [entry.text for entry in completer.get_completions(Document("/council ask --question-f"), None)] == [
+        "/council ask --question-file",
+    ]
     assert not list(completer.get_completions(Document("/usage l", 4), None))
     assert [entry.text for entry in completer.get_completions(Document("/model default sa"), None)] == [
         "/model default save",
@@ -134,6 +137,26 @@ async def test_registry_drives_help_and_alias_completion(capsys):
     assert "INSTANCE:MODEL" in output and "/models" in output
     assert await handler.handle("/mode")
     assert "Matches /model" in capsys.readouterr().out
+
+
+def test_council_draft_keeps_plain_questions_and_checks_structured_options(tmp_path, monkeypatch):
+    from wairu.repl.council_draft import CouncilDraft, parse_council_draft
+
+    assert parse_council_draft("What's the safest rollout?") == CouncilDraft("What's the safest rollout?")
+    assert parse_council_draft('--question "Choose a path" --option "Keep it" --option "Remove it" --budget local') == (
+        CouncilDraft("Choose a path", ("Keep it", "Remove it"), budget="local")
+    )
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "decision brief.md").write_bytes(b"Ship now?\r\n\r\nHold the migration until Friday.\r\n")
+    assert parse_council_draft('--question-file "decision brief.md" --preset pair') == (
+        CouncilDraft("Ship now?\n\nHold the migration until Friday.", preset="pair")
+    )
+    with pytest.raises(ValueError, match="distinct nonempty"):
+        parse_council_draft('--question Q --option A --option " A "')
+    with pytest.raises(ValueError, match="Use /council ask"):
+        parse_council_draft('--question Q --question-file "decision brief.md"')
+    with pytest.raises(ValueError, match="plain text"):
+        parse_council_draft("What follows an escape?\x1b[1A")
 
 
 async def test_verify_command_keeps_shell_quoting_and_saves_only_the_current_checkout(tmp_path, monkeypatch, capsys):

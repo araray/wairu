@@ -613,7 +613,10 @@ class CouncilPicker:
         return self.finding_budget if self.findings else None
 
     def brief(self):
-        choices = [("Question · " + (self.question or "enter question"), self.edit_question)]
+        headline = self.question.partition("\n")[0]
+        if len(headline) > 100 or headline != self.question:
+            headline = headline[:100] + "…"
+        choices = [("Question · " + (headline or "enter question"), self.edit_question)]
         choices.extend(
             (f"Option {i + 1} · {v}", partial(self.edit_option, i))
             for i, v in enumerate(self.options)

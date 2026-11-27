@@ -882,9 +882,11 @@ class WairuAvui:
             parts = command.split(maxsplit=1)
             query = parts[1].strip() if len(parts) > 1 else None
             self.inspection = asyncio.create_task(self._open_session_browser(query))
-        elif command == "/council" or command.split()[:2] == ["/council", "pick"]:
-            read_args = command.split(maxsplit=2)[2:]
-            self.turn = asyncio.create_task(self._open_picker(read_args=read_args[0] if read_args else ""))
+        elif token == "council" and command.casefold().split()[1:2] in ([], ["pick"], ["ask"]):
+            _, *parts = command.split(maxsplit=2)
+            arguments = parts[1] if len(parts) == 2 else ""
+            picker_options = {"draft_args": arguments} if parts and parts[0].casefold() == "ask" else {"read_args": arguments}
+            self.turn = asyncio.create_task(self._open_picker(**picker_options))
         elif token in {"model", "models"} and command.casefold().split()[1:] in (["saved"], ["recent"]):
             asyncio.get_running_loop().call_soon(partial(self._open_route_picker, route_group=command.casefold().split()[1]))
         elif token in {"model", "models"} and (
@@ -2316,7 +2318,7 @@ class WairuAvui:
             self.composer.set_text(shlex.join(["/council", *arguments]))
 
     async def _open_picker(
-        self, prior=None, reason=None, *, read_args="", findings=None, finding_budget=None,
+        self, prior=None, reason=None, *, read_args="", draft_args=None, findings=None, finding_budget=None,
         from_tasks=None, from_comparison=None, from_edit=None, from_result=None, from_batch=(), from_roster=None,
     ) -> None:
         from wairu.cli.main import _load_toml_config
@@ -2389,6 +2391,14 @@ class WairuAvui:
             )
             if prior is not None:
                 picker.restore(prior, reason)
+            elif draft_args is not None:
+                from wairu.repl.council_draft import parse_council_draft
+
+                initial = await asyncio.to_thread(parse_council_draft, draft_args)
+                picker.question, picker.options = initial.question, list(initial.options)
+                picker.budget = initial.budget
+                if initial.preset is not None:
+                    picker.use_preset(initial.preset)
             origin = None
             if from_tasks is not None:
                 if self._closing or self.task_browser is not from_tasks or from_tasks.batch != batch:

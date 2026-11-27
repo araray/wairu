@@ -166,11 +166,15 @@ def multi_agent_completions(session, command, suffix):
         options = _preset_options(session, command) if not completed or (command == "council" and completed == ["--forget"]) else []
     elif command == "swarm" and action in _SWARM_BATCH_ACTIONS:
         options = _saved_swarm_options(action, completed, fragment)
-    elif (command, action) in {("swarm", "launch"), ("council", "run")}:
+    elif (command, action) in {("swarm", "launch"), ("council", "run"), ("council", "ask")}:
         if command == "swarm":
             from wairu.repl.swarm_launch import LAUNCH_OPTIONS
 
             fields = LAUNCH_OPTIONS
+        elif action == "ask":
+            from wairu.repl.council_draft import DRAFT_OPTIONS
+
+            fields = DRAFT_OPTIONS
         else:
             fields = _council_run_options()
         parsed = _scan_options(completed, fields)

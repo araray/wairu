@@ -628,6 +628,48 @@ def test_terminal_previews_a_changed_json_value_before_drafting_approval(tmp_pat
     assert council_http.cli("council", "show", identifier)["boundary"] == first["boundary"]
 
 
+def test_avui_asks_a_saved_council_using_a_frozen_file_brief(tmp_path, council_http):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    with (tmp_path / "wairu.toml").open("a") as profile:
+        profile.write('\n[wairu.council.presets.pair]\nrevision=1\n'
+                      'seats=["reader=aa-kimi/moonshot-v1-8k","critic=ab-deep/deepseek-chat"]\n')
+    source = tmp_path / "decision brief.md"
+    question = "Should we stage the rollout?\n\nRetain the existing fallback for one release."
+    source.write_text(question + "\n")
+    down, enter = b"\x1b[B", b"\r"
+
+    def preview():
+        assert not council_http.calls
+        source.write_text("Changed after opening the draft.\n")
+        return down * 5 + enter
+
+    def vote():
+        assert not council_http.calls and council_http.cli("council", "list") == []
+        return down + enter
+
+    run_terminal_case(
+        [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite",
+         "--provider", "aa-kimi", "--model", "moonshot-v1-8k"],
+        council_http.env,
+        [
+            (b"Enter sends", b'/council ask --question-file "decision brief.md" --option A --option B --preset pair\r'),
+            ((b"Council brief", b"Should we stage the rollout?", b"Preview council"), preview),
+            ((b"Start recorded vote", b"Retain the existing fallback for one release."), vote),
+            (b"Recommendation", b"/quit\r"),
+        ],
+        cwd=tmp_path, dimensions=(32, 120), line_input=False,
+    )
+    assert len(council_http.calls) == 2
+    for _, wire in council_http.calls:
+        brief = json.loads(wire["messages"][-1]["content"])
+        assert brief["question"] == question and brief["options"] == ["A", "B"]
+    [row] = council_http.cli("council", "list")
+    memo = council_http.cli("council", "show", row["id"])
+    assert memo["preset"]["name"] == "pair" and memo["votes"] == {"A": 1, "B": 1}
+
+
 def test_terminal_browses_council_memos_and_adds_one_to_an_existing_draft(tmp_path, council_http):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case

@@ -1889,11 +1889,14 @@ class REPLCommandHandler:
 
     @command(
         "council",
-        options=("compare", "diff", "discuss", "history", "history --workspace", "index-search", "index-search-revoke", "inspect",
+        options=("ask", "compare", "diff", "discuss", "history", "history --workspace", "index-search", "index-search-revoke", "inspect",
                  "list", "memo", "pause", "plan", "poll", "polls", "presets", "rank",
                  "reads", "requests", "resume", "review", "roles", "run", "show", "sources", "timeline", "usage",
                  "workgroup", "workgroups"),
         help=("Consult selected models and inspect recorded decisions. Use /council for options.\n"
+              "/council ask QUESTION    Start a draft in AVUI\n"
+              "/council ask --question TEXT [--option TEXT ...] [--preset NAME] [--budget ID]\n"
+              "Use --question-file PATH to read a written brief.\n"
               "/council history [--workspace]    Browse sealed decisions\n"
               "/council compare ID[@ROUND] ID[@ROUND] [MORE...]    Compare recorded decisions\n"
               "/council rank ID    Review and rank independent first-round ballots"),
