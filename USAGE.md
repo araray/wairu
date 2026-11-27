@@ -5467,6 +5467,10 @@ Tab completes configured instances, model IDs and supported effort levels
 from the local catalog. In a draft such as `/model openrouter:thinking`, Tab
 uses the model name within that provider. `/provider`, `/provider refresh`,
 `/login`, `/logout` and the instance field of `/auth` also accept Tab completion.
+Tab works at the end of an earlier argument too. For example, place the caret
+after a partial model ID to complete it and keep the `--effort` that follows.
+With `/provider check --chat` or `--tools`, Tab after `--effort` lists the
+levels Wairu knows for the loaded route.
 In AVUI, typing `/` opens the command list with descriptions from the same
 registry as `/help`. Keep typing to filter. After moving the selection with
 the arrows or Page Up and Page Down, Enter inserts that choice. Press Enter

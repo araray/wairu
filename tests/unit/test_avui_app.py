@@ -565,6 +565,49 @@ async def test_file_picker_and_quote_preserve_caret_and_foreground_approval(tmp_
         await run
 
 
+async def test_slash_completion_preserves_model_arguments_after_the_caret():
+    from dataclasses import replace
+
+    from avui.runtime import EventEmitter, VirtualClock
+
+    from wairu.repl.commands import REPLCommandHandler
+
+    model = "thinkingmachines/inkling-2-mini"
+    session = ReviewSession()
+    session.get_session_info = lambda: {"provider": "openrouter", "model": model}
+    session._completion_providers = {"openrouter": {"type": "openrouter", "default_model": model}}
+    session._command_handler = REPLCommandHandler(session)
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+    emitter = EventEmitter(lambda: 1, VirtualClock(), "slash-completion-test")
+
+    def key(chord):
+        backend.push_event(emitter.emit("input.key.pressed", {"key": chord, "repeat": False}))
+
+    try:
+        await wait_for(lambda: host.composer.mounted)
+        prefix, suffix = "/model openrouter:thinkingmachines/inkling-2-mi", " --effort high"
+        host.composer.set_text(prefix + suffix)
+        host.composer.set_cursor(replace(host.composer.cursor, grapheme=len(prefix)))
+        key("Tab")
+        complete = f"/model openrouter:{model}"
+        await wait_for(lambda: host.composer.value == complete + suffix)
+        assert host.composer.cursor.grapheme == len(complete)
+        assert not host.composer.submission_pending
+
+        host.composer.undo()
+        assert host.composer.value == prefix + suffix
+
+        host.composer.set_text("/provider che")
+        host.composer.move_document_edge(True)
+        key("Tab")
+        await wait_for(lambda: host.composer.value == "/provider check ")
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_file_drop_does_not_stage_a_partial_selection(tmp_path, monkeypatch):
     from avui.runtime import EventEmitter, VirtualClock
 

@@ -124,6 +124,39 @@ def _provider_edit_options(session, context, providers, configured):
     return [(flag, hint) for flag, hint in available.items() if flag not in used]
 
 
+def _provider_check_options(session, context, fragment, providers, configured):
+    from wairu.repl.provider_check import parse_provider_check, probe_effort_choices
+
+    pending_effort = context[-1] == "--effort"
+    try:
+        reference, flags = parse_provider_check(context[1:-1] if pending_effort else context[1:])
+    except ValueError:
+        return []
+    chat, tools, profile, effort = (flags[key] for key in ("chat", "tools", "profile", "effort"))
+    if chat and tools:
+        return []
+    if pending_effort:
+        if effort is not None or not (chat or tools):
+            return []
+        return [(level, "Reasoning effort for this probe")
+                for level in probe_effort_choices(session, configured, reference, profile=profile)]
+
+    options = []
+    if reference is None:
+        options = (list(_model_options(session, fragment, providers, configured, main=False)) if ":" in fragment
+                   else [(name, "Configured provider") for name in providers])
+    if not (chat or tools):
+        options.extend((
+            ("--chat", "Send a short, metered chat probe"),
+            ("--tools", "Test a native tool call and result with bounded requests"),
+        ))
+    elif effort is None:
+        options.append(("--effort", "Set the probe's reasoning effort"))
+    if not profile:
+        options.append(("--profile", "Probe settings from the on-disk profile"))
+    return options
+
+
 def _inventory(session):
     client = getattr(session, "_llmcore", None)
     configured = {
@@ -190,21 +223,7 @@ def route_argument_completions(session, command, suffix):
         else:
             options = [("--apply", "Reopen this conversation with the updated profile")] if len(context) == 2 else []
     elif command == "provider" and context and context[0].casefold() == "check":
-        check_flags = {
-            "--chat": "Send a short, metered chat probe",
-            "--tools": "Test a native tool call and result with bounded requests",
-            "--profile": "Probe settings from the on-disk profile",
-        }
-        if "--chat" in context or "--tools" in context:
-            check_flags = {"--profile": check_flags["--profile"], "--effort": "Set the probe's reasoning effort"}
-        arguments = [word for word in context[1:] if word not in {"--chat", "--tools", "--profile"}]
-        options = []
-        if not arguments:
-            options = [(name, "Configured provider") for name in providers]
-            if ":" in fragment:
-                options = list(_model_options(session, fragment, providers, configured, main=False))
-        if len(arguments) <= 1 and all(not word.startswith("--") for word in arguments):
-            options.extend((flag, hint) for flag, hint in check_flags.items() if flag not in context)
+        options = _provider_check_options(session, context, fragment, providers, configured)
     elif ((command in {"provider", "login", "logout"} and not context)
             or (command == "provider" and len(context) == 1
                 and context[0].casefold() in {"changes", "credentials", "default", "list", "refresh"})

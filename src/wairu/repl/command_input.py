@@ -73,13 +73,22 @@ class OperatorHistory(FileHistory):
                 if command_token(line) not in PRIVATE_HISTORY_COMMANDS and not is_credential_command(line))
 
 
+def slash_completion_prefix(draft: str, cursor: int) -> str | None:
+    """Complete at a token boundary while leaving later arguments in place."""
+    before = draft[:cursor]
+    if (not before.lstrip().startswith("/") or "\n" in draft or "\r" in draft
+            or (cursor < len(draft) and not draft[cursor].isspace())):
+        return None
+    return before
+
+
 class SlashCompleter(Completer):
     def __init__(self, registry):
         self.registry = registry
 
     def get_completions(self, document, complete_event):
-        if document.text_after_cursor:
+        prefix = slash_completion_prefix(document.text, document.cursor_position)
+        if prefix is None:
             return
-        prefix = document.text_before_cursor
         for text, summary in self.registry.complete(prefix):
             yield Completion(text, start_position=-len(prefix), display=text.rstrip(), display_meta=summary)

@@ -15,7 +15,9 @@ from wairu.credentials import (
 from wairu.repl.model_catalog import (
     EFFORTS, MODEL_ID, _LIVE_ADAPTERS, _fetch, listing_failure, native_openrouter_catalog_settings,
 )
-from wairu.repl.route_picker import instance_effort_choices, provider_effort_options, split_model_reference
+from wairu.repl.route_picker import (
+    instance_effort_choices, provider_effort_options, split_model_reference, worker_effort_choices,
+)
 
 _USAGE = "Use /provider check [INSTANCE[:MODEL]] [--chat | --tools] [--effort LEVEL] [--profile]."
 _CHAT_TIMEOUT = 20
@@ -287,7 +289,18 @@ async def check_provider(session, reference=None, *, chat=False, tools=False, pr
             "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
 
-async def check_provider_command(session, fields):
+def probe_effort_choices(session, configured, reference, *, profile):
+    """Suggest only effort supported by the loaded route or its adapter default."""
+    try:
+        name, model = _target(session, configured, reference, use_profile_default=profile)
+    except ValueError:
+        return ()
+    if profile or not model:
+        return ("default",)
+    return tuple(level for level in worker_effort_choices(session, name, model) if level in _PROBE_EFFORTS)
+
+
+def parse_provider_check(fields):
     flags = {"--chat", "--tools", "--profile"}
     if any(fields.count(flag) > 1 for flag in (*flags, "--effort")):
         raise ValueError(_USAGE)
@@ -302,8 +315,14 @@ async def check_provider_command(session, fields):
     route = [field for field in options if field not in flags]
     if len(route) > 1 or any(field.startswith("--") for field in route):
         raise ValueError(_USAGE)
-    return await check_provider(session, route[0] if route else None, chat="--chat" in fields,
-                                tools="--tools" in fields, profile="--profile" in fields, effort=effort)
+    return route[0] if route else None, {
+        "chat": "--chat" in fields, "tools": "--tools" in fields, "profile": "--profile" in fields, "effort": effort,
+    }
+
+
+async def check_provider_command(session, fields):
+    route, options = parse_provider_check(fields)
+    return await check_provider(session, route, **options)
 
 
 def format_provider_check(report):

@@ -22,7 +22,7 @@ from uuid import UUID, uuid4
 from avui import Application, LifecycleError
 from avui.core import Visibility
 from avui.layout import Length
-from avui.text import grapheme_count
+from avui.text import graphemes
 from avui.widget import WidgetConfig
 from avui.widgets import (
     DEFAULT_COMPOSER_PASTE_BYTES,
@@ -44,6 +44,7 @@ from wairu.repl.command_input import (
     command_token,
     credential_command_has_extra_input,
     is_credential_command,
+    slash_completion_prefix,
     split_path_argument,
 )
 from wairu.repl.mcp_commands import is_mcp_update
@@ -2388,9 +2389,11 @@ class WairuAvui:
     def _background_enabled(self):
         return getattr(self.session, "accepts_background_replies", False) is True
 
-    def _slash_candidates(self):
-        handler = getattr(self.session, "_command_handler", None)
-        return handler.registry.complete(self.composer.value) if handler is not None else []
+    def _slash_prefix(self, draft):
+        if self.composer.has_selection or not draft.lstrip().startswith("/") or "\n" in draft or "\r" in draft:
+            return None
+        cursor = len("".join(graphemes(draft)[:self.composer.cursor.grapheme]))
+        return slash_completion_prefix(draft, cursor)
 
     def _composer_changed(self, _change):
         if self.composer.value or self._prediction_hint is not None:
@@ -2398,11 +2401,18 @@ class WairuAvui:
         tree = self.composer.tree
         if tree is None or tree.focused_widget is not self.composer:
             return
-        self._show_slash_menu()
+        # The buffer notifies before AVUI moves the caret after an edit.
+        asyncio.get_running_loop().call_soon(self._show_slash_menu)
 
     def _show_slash_menu(self, *, reopen=False):
+        tree = self.composer.tree
+        if tree is None or tree.focused_widget is not self.composer or self.composer.editor_active:
+            return
         rows = self.slash_menu.rows
-        self.slash_menu.update(self.composer.value, self._slash_candidates(), reopen=reopen)
+        handler = getattr(self.session, "_command_handler", None)
+        prefix = self._slash_prefix(self.composer.value)
+        choices = handler.registry.complete(prefix) if handler is not None and prefix is not None else []
+        self.slash_menu.update(prefix, choices, reopen=reopen)
         if rows != self.slash_menu.rows:
             self._layout_chat()
 
@@ -2419,14 +2429,17 @@ class WairuAvui:
             self._hide_slash_menu(dismiss=True)
             return True
         if key not in {"Tab", "Enter", "Up", "Down", "PageUp", "PageDown"}:
+            if key in {"Left", "Right", "Home", "End", "Ctrl+Left", "Ctrl+Right", "Ctrl+A", "Ctrl+E"}:
+                if self.composer.value.lstrip().startswith("/"):
+                    asyncio.get_running_loop().call_soon(self._show_slash_menu)
             return False
         draft = self.composer.value
-        if ("\n" in draft or "\r" in draft or self.composer.has_selection
-                or self.composer.cursor.grapheme != grapheme_count(draft)):
+        prefix = self._slash_prefix(draft)
+        if prefix is None:
             return False
         if key == "Tab":
             self._show_slash_menu(reopen=True)
-        if not self.slash_menu.rows or self.slash_menu.draft != draft:
+        if not self.slash_menu.rows or self.slash_menu.draft != prefix:
             return False
         if key in {"Up", "Down", "PageUp", "PageDown"}:
             self.slash_menu.move(key)
@@ -2434,13 +2447,17 @@ class WairuAvui:
         if key == "Enter" and not self.slash_menu.selected:
             return False
         text = self.slash_menu.completion()
-        if text == draft or len(text) < len(draft):
+        if prefix != draft:
+            text = text.rstrip(" ")
+        if text == prefix or len(text) < len(prefix):
             if key == "Enter":
                 self._hide_slash_menu(dismiss=True)
                 return True
             return False
-        self.composer.set_text(text)
-        self.composer.set_cursor(replace(self.composer.cursor, grapheme=grapheme_count(text)))
+        cursor = self.composer.cursor
+        self.composer.set_cursor(replace(cursor, grapheme=0), extend_selection=True)
+        if not self.composer.insert(text):
+            self.composer.set_cursor(cursor)
         return True
 
     def _start_prediction(self):

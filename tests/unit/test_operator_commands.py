@@ -131,6 +131,9 @@ async def test_registry_drives_help_and_alias_completion(capsys):
         "/council ask --swarm-evidence",
     ]
     assert not list(completer.get_completions(Document("/usage l", 4), None))
+    prefix = "/model default sa"
+    [completion] = completer.get_completions(Document(prefix + " openrouter:vendor/model", len(prefix)), None)
+    assert completion.text == "/model default save" and completion.start_position == -len(prefix)
     assert [entry.text for entry in completer.get_completions(Document("/model default sa"), None)] == [
         "/model default save",
     ]
@@ -317,6 +320,11 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert [text for text, _ in complete("/provider check openrouter --chat --pr")] == [
         "/provider check openrouter --chat --profile",
     ]
+    probe = f"/provider check openrouter:{route} --tools"
+    assert complete(probe + " --effort h") == [(probe + " --effort high", "Reasoning effort for this probe")]
+    assert [text for text, _ in complete(probe + " --effort high --pr")] == [probe + " --effort high --profile"]
+    assert not complete(probe + " --profile --effort h")
+    assert not complete(probe + " --effort high --effort h")
     assert complete("/mcp reconnect ca") == [("/mcp reconnect catalog", "Reconnect an enabled server")]
     assert complete("/mcp enable doc") == [("/mcp enable 'doc server'", "Enable a configured server")]
     assert complete("/mcp disable ca") == [("/mcp disable catalog", "Disable a configured server")]
