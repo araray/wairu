@@ -65,19 +65,25 @@ def read_tool_usage(body) -> tuple[str, list[dict]]:
     return tool, usage["calls"]
 
 
+def tool_usage_observations(results) -> list[tuple[str, dict]]:
+    observations = []
+    for result in results:
+        if "provider_tool_usage" in result:
+            tool, calls = read_tool_usage(result)
+            observations.extend((tool, call) for call in calls)
+    return observations
+
+
 def read_conversation_tool_usage(journal, workspace: str, parent: str) -> list[tuple[str, dict]]:
     """Read the observations owned by an interactive parent at one snapshot."""
-    observations = []
     try:
         with journal.transaction() as db:
-            for row in db.execute(f"""
+            results = db.execute(f"""
                 SELECT e.body FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
                 JOIN events e ON e.stream=s.id AND e.kind='tool.result'
                 WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
                   AND json_type(e.body,'$.provider_tool_usage') IS NOT NULL
-            """, (workspace, parent)):
-                tool, calls = read_tool_usage(json.loads(row["body"]))
-                observations.extend((tool, call) for call in calls)
+            """, (workspace, parent))
+            return tool_usage_observations(json.loads(row["body"]) for row in results)
     except (FileNotFoundError, UninitializedJournal):
         return []
-    return observations

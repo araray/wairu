@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -161,10 +162,20 @@ async def test_workspace_usage_counts_each_local_workload_with_its_own_date_and_
         fields = {"provider": "openrouter", "model": "team/chat-model", "prompt_tokens": tokens, "completion_tokens": 1}
         if not parent:
             fields["reported_cost_usd"] = 0.0
+        tool = "read_image" if parent else "generate_image"
+        call = {"id": "fixture-tool", "name": tool, "arguments": {"query": "Private fixture tool input"}}
+        usage = {"provider": "openrouter", "configured_instance": "media", "model": "team/vision-model",
+                 "prompt_tokens": tokens, "completion_tokens": 3, "reported_cost_usd": 0.01} if parent else {
+            "provider": "media", "model": "picture", "reported_cost_usd": 0.02,
+        }
         await turn.add("attempt.started", "0", step=0)
-        await turn.add("attempt.settled", "0", step=0, text="Private fixture answer", calls=[], model_usage={
+        await turn.add("attempt.settled", "0", step=0, text="Private fixture answer", calls=[call], model_usage={
             "version": 1, "source": "provider-reported", "fields": fields,
         })
+        await turn.add_call("effect.started", 0, call["id"], call_id=call["id"], proof=None)
+        await turn.add_call("tool.result", 0, call["id"], executed=True, result={
+            "tool_name": tool, "call_id": call["id"], "success": True, "result": "Private fixture tool output",
+        }, provider_tool_usage={"version": 1, "calls": [usage]})
         await turn.add("turn.closed", "", response="Private fixture answer")
         set_opening_day(turn.id, day)
 
@@ -220,6 +231,13 @@ async def test_workspace_usage_counts_each_local_workload_with_its_own_date_and_
     assert result["model_steps"]["reported_fees_usd"] == 0.0
     assert result["model_steps"]["fee_coverage"] == 1
     assert result["routes"][0]["model"] == "team/chat-model"
+    tools = result["provider_tools"]
+    assert (tools["calls"], tools["complete_calls"], tools["input_tokens"], tools["output_tokens"]) == (2, 1, 100, 3)
+    assert (tools["input_coverage"], tools["output_coverage"], tools["fee_coverage"]) == (1, 1, 2)
+    assert tools["reported_fees_usd"] == 0.03
+    [image, vision] = tools["routes"]
+    assert (image["tool"], image["output_tokens"], image["output_coverage"]) == ("generate_image", None, 0)
+    assert (vision["tool"], vision["instance"], vision["input_tokens"]) == ("read_image", "media", 100)
     swarms, councils, darwin_usage = (result["workloads"][key] for key in ("swarms", "councils", "darwin"))
     assert (swarms["inspected"], swarms["matching"], swarms["input_tokens"]) == (2, 3, 16)
     assert swarms["assignments"] == {"completed": 2}
@@ -237,12 +255,19 @@ async def test_workspace_usage_counts_each_local_workload_with_its_own_date_and_
     assert "16 in / 4 out" in rows["Workspace swarms"]
     assert "settled" in rows["Workspace councils spending · USD"]
     assert "1/2 priced" in rows["Workspace Darwin estimate"]
+    assert rows["Workspace provider tool tokens"] == "100 in / 3 out · 1/2 complete"
+    assert rows["Workspace provider tool fees"] == "$0.030000 USD · 2/2 reported"
+    session = SimpleNamespace(get_session_info=lambda: {"session_id": "neighbor"})
+    recorded = dict(await usage_rows(session, "recorded"))
+    assert recorded["Journaled provider tools"] == "read_image 1"
+    assert recorded["Journaled provider tool tokens"] == "100 in / 3 out · 1/1 complete"
     with pytest.raises(ValueError, match="must precede"):
         await usage_rows(None, "workspace --since 2026-11-27 --before 2026-11-26")
 
 
 async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_path, monkeypatch):
     from wairu.host.protocol import TURN_PROVIDER_PHASES, TURN_RECEIPT_TIMING
+    from wairu.repl.usage_stats import format_attached_conversation_usage
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.recorded_provider import _record
 
@@ -255,7 +280,7 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
         {"phase": "finished", "elapsed_ns": 42_000_000},
     ]
 
-    async def close_turn(parent, input_tokens, *, directory=workspace, retry=False):
+    async def close_turn(parent, input_tokens, *, directory=workspace, retry=False, provider_tool=False):
         turn = CodingReceipts(journal, str(directory), parent=parent)
         await turn.open_interactive(llmcore_session_id=parent, display_prompt="Private fixture prompt")
         await turn.add("attempt.started", "0", step=0)
@@ -263,6 +288,8 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
             await turn.add("attempt.not_sent", "0", step=0, required_input_tokens=100, available_input_tokens=80)
             await turn.add("attempt.started", "0/1", step=0)
         calls = [{"id": "fixture-read", "name": "read_file_lines", "arguments": {"path": "Private fixture path"}}] if retry else []
+        if provider_tool:
+            calls.append({"id": "fixture-search", "name": "web_search", "arguments": {"query": "Private fixture query"}})
         await turn.add("attempt.settled", "0", step=0, text="Private fixture answer", calls=calls, model_usage={
             "version": 1, "source": "provider-reported", "fields": {
                 "provider": "openrouter", "configured_instance": "research", "model": "team/chat-model",
@@ -283,11 +310,20 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
                      "duration_ns": 42_000_000, "phases": phases},
                 ],
             })
+        if provider_tool:
+            await turn.add_call("effect.started", 0, "fixture-search", call_id="fixture-search", proof=None)
+            await turn.add_call("tool.result", 0, "fixture-search", executed=True, result={
+                "tool_name": "web_search", "call_id": "fixture-search", "success": True,
+                "result": "Private fixture search result",
+            }, provider_tool_usage={"version": 1, "calls": [{
+                "provider": "openrouter", "configured_instance": "search", "model": "team/search-model",
+                "prompt_tokens": input_tokens, "reported_cost_usd": 0.0,
+            }]})
         await turn.add("turn.closed", "", response="Private fixture answer")
         return turn.id
 
     anchor = await close_turn("owner", 12, retry=True)
-    neighbor = await close_turn("neighbor", 10000)
+    neighbor = await close_turn("neighbor", 10000, provider_tool=True)
     outside = await close_turn("owner", 10000, directory=tmp_path)
     with journal.transaction(write=True) as db:
         db.executemany("UPDATE events SET at=? WHERE stream=? AND seq=?", [
@@ -307,16 +343,26 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
             async with ready_socket(process, endpoint, workspace) as client:
                 first = await client.read_conversation_usage(anchor)
                 assert first["model_steps"]["input_tokens"] == 12
+                assert "provider_tools" not in first
                 with pytest.raises(HostError, match="Unknown recorded interactive turn"):
                     await client.read_conversation_usage(outside)
                 with pytest.raises(HostError, match="unexpected parameter"):
                     await client.call("conversation.usage", anchor_turn_id=anchor, parent="neighbor")
-                await close_turn("owner", 8)
+                await close_turn("owner", 8, provider_tool=True)
                 current = await client.read_conversation_usage(anchor)
                 assert current["turns"] == 2
                 assert current["model_steps"]["input_tokens"] == 20
                 assert current["model_steps"]["reported_fees_usd"] == 0.0
                 assert current["routes"][0]["model"] == "team/chat-model"
+                tools = current["provider_tools"]
+                assert tools["calls"] == tools["input_coverage"] == tools["fee_coverage"] == 1
+                assert tools["input_tokens"] == 8 and tools["output_tokens"] is None
+                assert tools["output_coverage"] == 0 and tools["reported_fees_usd"] == 0.0
+                assert tools["routes"][0]["tool"] == "web_search" and tools["routes"][0]["instance"] == "search"
+                attached = format_attached_conversation_usage(current)
+                assert "Provider tools · Calls 1 · Complete token samples 0" in attached
+                assert "Output tokens · Unavailable · 0/1 observed" in attached
+                assert "web_search · search/team/search-model · 8 in / Unavailable out" in attached
                 assert "Private fixture" not in json.dumps(current)
                 local, remote = await asyncio.gather(
                     asyncio.to_thread(read_cli, "session", "usage", "owner", user_home=home),

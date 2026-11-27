@@ -2906,8 +2906,8 @@ class REPLCommandHandler:
         help=(
             "Show token, caching, context and cost coverage\n"
             "/usage [session|run|last]    Saved conversation, process, or latest turn\n"
-            "/usage recorded           Read this conversation's journaled model steps\n"
-            "/usage workspace [--since YYYY-MM-DD] [--before YYYY-MM-DD] [--limit N]   Read checkout-wide model usage\n"
+            "/usage recorded           Read journaled model steps and provider tools for this conversation\n"
+            "/usage workspace [--since YYYY-MM-DD] [--before YYYY-MM-DD] [--limit N]   Read checkout-wide usage\n"
             "/usage turn TURN_ID        Inspect a recorded turn in this conversation\n"
             "/usage history [--limit N] [--before TURN_ID]   Browse elapsed time, tokens and fees by turn\n"
             "/usage compare [LEFT RIGHT]   Compare two turns in this conversation, newest two by default\n"

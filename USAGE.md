@@ -5549,7 +5549,8 @@ appear as unmetered. `/usage` and `/status` list the provider tools involved.
 Saved conversation usage follows the saved chat messages.
 
 Use `/usage recorded` to count settled model steps and request outcomes from
-the current workspace conversation's journal. The report still works when
+the current workspace conversation's journal. It also shows provider calls
+made by tools, with separate token and fee coverage. The report still works when
 the provider or llmcore session store is unavailable, and `/usage session`
 uses it when saved model usage is unavailable. Local estimates, provider
 measurements and provider-reported fees have separate coverage. Older steps
@@ -5558,11 +5559,14 @@ returns the same journaled model totals and serving-route breakdown as JSON.
 From another terminal in the same workspace, use `wairu session usage
 ANCHOR_TURN_ID --socket PATH`. In `wairu turn attach --conversation`, enter
 `/usage` to inspect the latest journal snapshot while the owner keeps working.
+The attached terminal and `wairu session usage` JSON include the same provider
+tool coverage when available.
 
 Use `/usage workspace` or `wairu session usage --workspace` to inspect journaled
 model requests, tokens and cost coverage in the current checkout. The report
-shows coding turns, swarm batches, councils and interactive Darwin attempts
-separately. `--since YYYY-MM-DD` (inclusive) and `--before YYYY-MM-DD`
+shows coding turns, provider tools, swarm batches, councils and interactive
+Darwin attempts separately. Tool usage follows the same date filter and turn
+limit as coding. `--since YYYY-MM-DD` (inclusive) and `--before YYYY-MM-DD`
 (exclusive) use UTC opening dates. For Darwin, the date is the first saved
 attempt in the turn. The report shows the newest 50 matching records per
 workload and the total number that matched. Use `--limit N` to change the cap

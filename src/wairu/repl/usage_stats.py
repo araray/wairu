@@ -134,7 +134,7 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
     if scope == "recorded":
         client = getattr(session, "_llmcore", None)
         parent = _text(session.get_session_info().get("session_id"))
-        return await _recorded_conversation_rows(str(Path.cwd().resolve()), parent, client) or [
+        return await _recorded_conversation_rows(str(Path.cwd().resolve()), parent, client, include_tools=True) or [
             ("Journaled conversation", "No recorded coding turns in this workspace conversation"),
         ]
 
@@ -1174,9 +1174,7 @@ async def _saved_provider_tool_rows(workspace: str, parent: str | None, client) 
     return _provider_tool_rows(observations, client)
 
 
-def _provider_tool_rows(observations, client) -> Rows:
-    if not observations:
-        return []
+def _rollup_provider_tools(observations, client):
     total = _SavedUsage()
     by_tool: dict[str, dict[UsageRoute | None, _SavedUsage]] = {}
     for tool, fields in observations:
@@ -1184,21 +1182,28 @@ def _provider_tool_rows(observations, client) -> Rows:
         price = _estimate(client, call)
         total.add(call, price)
         by_tool.setdefault(tool, {}).setdefault(call.route, _SavedUsage()).add(call, price)
+    return total, by_tool
+
+
+def _provider_tool_rows(observations, client, *, scope="Saved") -> Rows:
+    if not observations:
+        return []
+    total, by_tool = _rollup_provider_tools(observations, client)
 
     def summary(usage: _SavedUsage) -> str:
         counted = sum(usage.sources.values())
         return f"{usage.token_summary()} · {counted:,}/{usage.calls:,} complete"
 
     rows = [
-        ("Saved provider tools", _provider_tool_counts(Counter(tool for tool, _ in observations))),
-        ("Saved provider tool tokens", summary(total)),
-        ("Saved provider tool estimate", _cost(total.prices, total.calls)),
+        (f"{scope} provider tools", _provider_tool_counts(Counter(tool for tool, _ in observations))),
+        (f"{scope} provider tool tokens", summary(total)),
+        (f"{scope} provider tool estimate", _cost(total.prices, total.calls)),
     ]
     if fees := total.fee_summary():
-        rows.append(("Saved provider tool fees", fees))
+        rows.append((f"{scope} provider tool fees", fees))
     for tool, routes in sorted(by_tool.items()):
         for name, usage in _named_routes(routes):
-            rows.append((f"Saved provider tools · {tool} · {name}",
+            rows.append((f"{scope} provider tools · {tool} · {name}",
                          f"{summary(usage)} · {usage.route_cost_summary()}"))
     return rows
 
@@ -1443,7 +1448,7 @@ def _recorded_model_calls(report):
             for step in report["steps"]]
 
 
-async def _recorded_conversation_rows(workspace, parent, client) -> Rows:
+async def _recorded_conversation_rows(workspace, parent, client, *, include_tools=False) -> Rows:
     from wairu.sessions.journal import default_journal
     from wairu.sessions.turn_usage import read_recorded_conversation_usage
 
@@ -1454,7 +1459,10 @@ async def _recorded_conversation_rows(workspace, parent, client) -> Rows:
     except (OSError, ValueError, sqlite3.Error) as exc:
         logger.debug("Recorded conversation usage unavailable (%s)", type(exc).__name__)
         return [("Journaled conversation", "Recorded conversation usage could not be verified")]
-    return recorded_conversation_usage_rows(report, client=client) if report["turns"] else []
+    rows = recorded_conversation_usage_rows(report, client=client) if report["turns"] else []
+    if include_tools:
+        rows.extend(_provider_tool_rows(report["tools"], client, scope="Journaled"))
+    return rows
 
 
 def recorded_conversation_usage_rows(report, *, client=None) -> Rows:
@@ -1479,6 +1487,7 @@ def _recorded_workspace_usage_rows(report, *, client=None) -> Rows:
         ("Turn coverage", f"{count:,} newest of {matching:,} matching · "
          f"{kinds['interactive']:,} verified interactive · {kinds['headless']:,} verified headless"),
         *_recorded_usage_rows(report, client),
+        *_provider_tool_rows(report["tools"], client, scope="Workspace"),
     ]
     for workload, group in report["workloads"].items():
         label = f"Workspace {workload if workload != 'darwin' else 'Darwin'}"
@@ -1538,19 +1547,7 @@ def recorded_conversation_usage_json(report):
             "usage_sources": usage.sources,
             "provider_reported_tokens": usage.reported_tokens if "provider-reported" in usage.sources else None,
             "incomplete_steps": usage.calls - sum(usage.sources.values()),
-            "input_tokens": usage.prompt if usage.prompt_coverage else None,
-            "input_coverage": usage.prompt_coverage,
-            "output_tokens": usage.completion if usage.completion_coverage else None,
-            "output_coverage": usage.completion_coverage,
-            "cache_read_tokens": usage.cache_read if usage.cache_read_coverage else None,
-            "cache_read_coverage": usage.cache_read_coverage,
-            "cache_read_known_input_tokens": usage.cache_read_prompt if usage.cache_read_coverage else None,
-            "cache_write_tokens": usage.cache_write if usage.cache_write_coverage else None,
-            "cache_write_coverage": usage.cache_write_coverage,
-            "reasoning_tokens": usage.reasoning if usage.reasoning_coverage else None,
-            "reasoning_coverage": usage.reasoning_coverage,
-            "reported_fees_usd": math.fsum(usage.reported_fees) if usage.reported_fees else None,
-            "fee_coverage": len(usage.reported_fees),
+            **_usage_metrics_json(usage),
         }
 
     return {
@@ -1561,6 +1558,42 @@ def recorded_conversation_usage_json(report):
             {"route": label, "provider": route.provider if route else None,
              "model": route.model if route else None, "instance": route.instance if route else None, **counts(routes[route])}
             for label, route in _route_labels(routes)
+        ],
+        **({"provider_tools": _provider_tool_usage_json(tools)} if (tools := report.get("tools")) else {}),
+    }
+
+
+def _usage_metrics_json(usage: _SavedUsage) -> dict:
+    return {
+        "input_tokens": usage.prompt if usage.prompt_coverage else None,
+        "input_coverage": usage.prompt_coverage,
+        "output_tokens": usage.completion if usage.completion_coverage else None,
+        "output_coverage": usage.completion_coverage,
+        "cache_read_tokens": usage.cache_read if usage.cache_read_coverage else None,
+        "cache_read_coverage": usage.cache_read_coverage,
+        "cache_read_known_input_tokens": usage.cache_read_prompt if usage.cache_read_coverage else None,
+        "cache_write_tokens": usage.cache_write if usage.cache_write_coverage else None,
+        "cache_write_coverage": usage.cache_write_coverage,
+        "reasoning_tokens": usage.reasoning if usage.reasoning_coverage else None,
+        "reasoning_coverage": usage.reasoning_coverage,
+        "reported_fees_usd": math.fsum(usage.reported_fees) if usage.reported_fees else None,
+        "fee_coverage": len(usage.reported_fees),
+    }
+
+
+def _provider_tool_usage_json(observations) -> dict:
+    total, by_tool = _rollup_provider_tools(observations, None)
+
+    def counts(usage):
+        return {"calls": usage.calls, "complete_calls": sum(usage.sources.values()), **_usage_metrics_json(usage)}
+
+    return {
+        **counts(total),
+        "routes": [
+            {"tool": tool, "route": label, "provider": route.provider if route else None,
+             "model": route.model if route else None, "instance": route.instance if route else None,
+             **counts(routes[route])}
+            for tool, routes in sorted(by_tool.items()) for label, route in _route_labels(routes)
         ],
     }
 
@@ -1591,6 +1624,22 @@ def format_attached_conversation_usage(report) -> str:
                      f"{_tokens(route['output_tokens'])} out · {route['steps']:,} steps")
     if len(routes) > 12:
         lines.append(f"{len(routes) - 12:,} more routes · use wairu session usage with --socket for JSON")
+    if tools := report.get("provider_tools"):
+        calls = tools["calls"]
+        lines.append(f"Provider tools · Calls {calls:,} · Complete token samples {tools['complete_calls']:,}")
+        for direction, label in (("input", "Input"), ("output", "Output")):
+            lines.append(f"  {label} tokens · {_tokens(tools[f'{direction}_tokens'])} · "
+                         f"{tools[f'{direction}_coverage']:,}/{calls:,} observed")
+        if fees := format_reported_fees(tools["reported_fees_usd"], tools["fee_coverage"], calls):
+            lines.append(f"  Provider-reported fees · {fees}")
+        for route in tools["routes"][:12]:
+            label = f"{_display(route['tool'])} · {_display(route['route'])[:96]}"
+            detail = f"{_tokens(route['input_tokens'])} in / {_tokens(route['output_tokens'])} out"
+            if fees := format_reported_fees(route["reported_fees_usd"], route["fee_coverage"], route["calls"]):
+                detail += f" · Provider fees {fees}"
+            lines.append(f"  {label} · {detail}")
+        if len(tools["routes"]) > 12:
+            lines.append(f"  {len(tools['routes']) - 12:,} more tool routes · use wairu session usage with --socket for JSON")
     return "\n".join(lines)
 
 

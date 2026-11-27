@@ -12,8 +12,8 @@ from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_tur
 from wairu.sessions.journal import UninitializedJournal, journal_elapsed_us, summarize_intervals
 from wairu.sessions.provider_tool_usage import (
     provider_tool_usage_fields,
-    read_tool_usage,
     saved_provider_usage,
+    tool_usage_observations,
     valid_recorded_usage_fields,
 )
 from wairu.sessions.turn_timing import covered_turn_timing
@@ -187,7 +187,7 @@ def read_turn_usage(journal, workspace, turn_id):
 
 
 def read_recorded_conversation_usage(journal, workspace, parent):
-    """Collect verified model step receipts without opening the provider's session store."""
+    """Collect verified model and provider-tool receipts from the conversation journal."""
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
@@ -199,7 +199,8 @@ def read_recorded_conversation_usage(journal, workspace, parent):
             report, _ = _recorded_turn_set(db, journal, workspace, ids)
             return report
     except (FileNotFoundError, UninitializedJournal):
-        return {"turns": 0, "unavailable_turns": 0, "steps": [], "model_requests": Counter()}
+        report, _ = _recorded_turn_set(None, journal, workspace, ())
+        return report
 
 
 def read_recorded_workspace_usage(journal, workspace, *, since=None, before=None, limit=WORKSPACE_USAGE_LIMIT):
@@ -243,7 +244,7 @@ def _recorded_turn_set(db, journal, workspace, ids):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.turn_recovery import turn_recovery_in
 
-    steps, requests = [], Counter()
+    steps, tools, requests = [], [], Counter()
     kinds = {"interactive": 0, "headless": 0}
     turns = unavailable = 0
     for row in ids:
@@ -255,13 +256,16 @@ def _recorded_turn_set(db, journal, workspace, ids):
             snapshot = turn_recovery_in(db, turn, live=active, include_spending=False)
             settled = list(_model_steps(db, turn))
             measured_requests = model_request_counts(db, turn, snapshot)
+            tool_usage = tool_usage_observations(turn.results.values())
         except (ValueError, KeyError, TypeError, OSError):
             unavailable += 1
             continue
         steps.extend(settled)
+        tools.extend(tool_usage)
         requests.update(measured_requests)
         kinds["interactive" if turn.interactive else "headless"] += 1
-    return {"turns": turns, "unavailable_turns": unavailable, "steps": steps, "model_requests": requests}, kinds
+    return {"turns": turns, "unavailable_turns": unavailable, "steps": steps, "tools": tools,
+            "model_requests": requests}, kinds
 
 
 def _first_text_stats(db, turn, requests):
@@ -315,11 +319,7 @@ def turn_usage_in(db, journal, workspace, parent, turn_id):
         "approval_wait": tool_windows["approval_wait_us"],
         "effect_to_result": tool_windows["effect_to_result_us"],
     })
-    tools = []
-    for result in turn.results.values():
-        if "provider_tool_usage" in result:
-            tool, calls = read_tool_usage(result)
-            tools.extend((tool, call) for call in calls)
+    tools = tool_usage_observations(turn.results.values())
     check = snapshot.get("required_check")
     closing = turn.closed or {}
     return {
