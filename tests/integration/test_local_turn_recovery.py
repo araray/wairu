@@ -144,19 +144,13 @@ def test_terminal_recovers_the_recorded_provider_and_keeps_the_draft(tmp_path, m
                 peer.terminal(draft)
                 peer.send(b"\x15/recovery pick\r")
                 peer.terminal(f"review through #{cursor}".encode())
-                peer.terminal(b"2. Authorize one provider resend")
+                peer.terminal(b"4. Authorize resend and resume")
                 peer.terminal(b"Choose an action")
-                peer.send(b"2\r")
-            peer.terminal(b"Resend authorized")
-            assert len(script.requests) == 1
+                peer.send(b"4\r")
             if backend == "avui":
+                peer.terminal(b"Resend authorized")
+                assert len(script.requests) == 1
                 peer.send(b"\r")
-            else:
-                peer.terminal(draft)
-                peer.send(b"\x15/recovery pick\r")
-                peer.terminal(b"1. Resume saved turn")
-                peer.terminal(b"Choose an action")
-                peer.send(b"1\r")
             peer.terminal(b"The recorded request completed.")
             if backend == "classic":
                 peer.terminal(b"Draft restored.")
@@ -195,6 +189,7 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
     stalled_prompt = "This exact fixture request is interrupted."
     later_prompt = "Check the next reviewer now."
     success = "Fixture response delivered."
+    later_success = "Next reviewer response delivered."
 
     class UnansweredRequest(Script):
         def answer(self, body):
@@ -206,6 +201,8 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
                     return None
 
                 return hold
+            if prompt.endswith(later_prompt):
+                return later_success
             return success
 
     script = UnansweredRequest()
@@ -289,7 +286,7 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
 
                 asyncio.run(turn.add("recovery.blocked", "fixture-review", state="provider_outcome_unknown",
                                      detail="The fixture owner recorded a new inspection."))
-                peer.send(down + enter if picker else f"/retry-provider {original_cursor}\r".encode())
+                peer.send(down + enter if picker else f"/retry-provider {original_cursor} --resume\r".encode())
                 peer.terminal(b"Turn changed.")
                 assert len(script.requests) == 2
 
@@ -301,14 +298,14 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
                     peer.send(enter)
                     peer.terminal(b"Authorize one resend")
                     peer.send(down + enter)
+                    peer.terminal(b"Resend authorized")
+                    turn.load()
+                    assert turn.pending_provider_retry and len(script.requests) == 2
+                    peer.send(enter)
                 else:
                     peer.send(b"/recovery\r")
                     peer.terminal(f"/retry-provider {turn.tail} authorizes one resend".encode())
-                    peer.send(f"/retry-provider {turn.tail}\r".encode())
-                peer.terminal(b"Resend authorized")
-                turn.load()
-                assert turn.pending_provider_retry and len(script.requests) == 2
-                peer.send(enter if picker else b"/resume-turn\r")
+                    peer.send(f"/retry-provider {turn.tail} --resume\r".encode())
                 peer.terminal(b"Reopening recorded turn")
                 peer.terminal(success.encode())
                 deadline = time.monotonic() + 15
@@ -323,7 +320,7 @@ def test_owner_terminal_recovers_a_killed_native_request(tmp_path, monkeypatch, 
                 peer.send(b"/usage last\r")
                 peer.terminal("Model requests · 2 recorded · 1 settled · 1 unconfirmed".encode())
                 peer.send((later_prompt + "\r").encode())
-                peer.terminal(success.encode())
+                peer.terminal(later_success.encode())
                 message = script.requests[-1]["body"]["messages"][-1]["content"]
                 assert f"Job {job}, member 2, generation 1: completed" in message
                 assert "member 1, generation 1" not in message

@@ -427,6 +427,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         else:
             command = f"/retry-provider {at}"
         lines.append(f"{command} authorizes one resend. The earlier request may have incurred charges.")
+        if surface == "owner":
+            lines.append("Add --resume to reopen the turn after authorization.")
     if live:
         lines.append("Another coordinator owns this turn." if surface == "owner" else "A coordinator owns this turn.")
     if surface == "picker" or phase in {"closed", "archived"}:

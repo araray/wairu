@@ -3815,13 +3815,14 @@ class WairuAvui:
                 and (self.pending_question is None or self.pending_question[1].done())
                 and not self._queue_busy())
 
-    async def _resume_from_recovery(self, review):
+    async def _resume_from_recovery(self, review, *, authorize_resend=False):
         if self._staged_images():
             raise ValueError("Clear staged images with /image clear before reopening this turn.")
         draft = self.composer.value
         skill_prompt = draft.casefold().split(maxsplit=2)[:2] == ["/skills", "use"]
         keep_draft = skill_prompt or not draft.lstrip().startswith("/")
-        message = await self.session.turn_recovery.resume(review, draft=draft if keep_draft else "")
+        message = await self.session.turn_recovery.resume(review, draft=draft if keep_draft else "",
+                                                          authorize_resend=authorize_resend)
         if message is None:
             self.app.stop(reason="reopen saved turn")
         return message

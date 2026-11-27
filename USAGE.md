@@ -981,8 +981,10 @@ In either terminal, `/recovery pick` opens the report with actions for the
 current turn. The classic terminal uses a numbered menu. Pressing Enter on a
 blank line closes it and keeps your chat draft.
 **Review provider resend** opens the authorization for the displayed request.
-In the classic menu, choose **Authorize one provider resend** after reading
-the displayed request.
+Choose **Authorize resend and resume** in either terminal to save one
+authorization and reopen the reviewed turn immediately. To save the
+authorization for later, choose **Authorize one resend** in AVUI or
+**Authorize one provider resend** in Classic.
 **Resume saved turn** reopens the turn and checks for a saved reply first.
 If the recorded provider needs a key, **Set key for PROVIDER** opens the
 hidden input and refreshes the recovery panel. Smart-routed turns show the
@@ -998,7 +1000,7 @@ for you to review separately.
 **Review archive** shows how much history will be kept and which effects remain
 unresolved before you decide whether to keep that prefix. Use **Refresh recovery** after
 the turn advances and Esc to leave a review without authorizing anything.
-Opening the panel or authorizing a resend makes no provider request.
+Opening the panel or choosing the authorization-only action makes no provider request.
 
 In AVUI, **Archive and choose another model** appears in the archive review
 for an interrupted prompt whose first model step never settled and whose tools
@@ -1047,8 +1049,9 @@ own receipts.
 
 Use `/resume-turn` to reopen the saved turn. If a resend is eligible,
 `/retry-provider CURSOR` authorizes one resend at the reviewed cursor. The
-next `/resume-turn` checks for a saved reply first. The earlier request may
-already have incurred charges.
+next `/resume-turn` checks for a saved reply first. Use
+`/retry-provider CURSOR --resume` to authorize and reopen in one command.
+The earlier request may already have incurred charges.
 
 To continue from the verified pre-turn conversation, use `/archive-review`
 and then `/archive CURSOR`. The review lists unconfirmed model work and tool
@@ -7954,7 +7957,7 @@ message to the agent.
 | `/sessions [SEARCH]` | | Browse or search recorded workspace conversations |
 | `/resume [ID]` | | Browse or reopen a recorded conversation. The unrecorded classic REPL also accepts legacy session indexes. |
 | `/recovery` | `[pick]` | Inspect unfinished work, recovery receipts, and spending holds, or open recovery actions in AVUI |
-| `/retry-provider CURSOR` | | Authorize one resend from the current recovery review |
+| `/retry-provider CURSOR [--resume]` | | Authorize one resend from the current recovery review and optionally reopen the turn |
 | `/resume-turn` | | Reopen the pending recorded turn in the same terminal |
 | `/archive-review` | | Inspect the pre-turn prefix and any unconfirmed effects |
 | `/archive CURSOR` | | Continue from the reviewed pre-turn prefix |

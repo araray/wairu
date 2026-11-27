@@ -3017,15 +3017,18 @@ def test_avui_recovery_shows_the_committed_edit_and_failed_verifier(workspace, m
         peer.terminal(b"Authorize one resend")
         peer.send(b"\x1b")
         peer.terminal(b"Review provider resend")
-        peer.send(b"\x1b")
-        peer.terminal(b"Enter sends")
-        peer.send(b"/quit\r")
+        turn.load()
+        assert turn.tail == cursor and (workspace / "requests").read_text().splitlines() == ["request"] * 4
+        peer.send(b"\r")
+        peer.terminal(b"Authorize resend and resume")
+        peer.send(b"\x1b[B\x1b[B\r")
+        peer.terminal(b"Reopening recorded turn")
+        peer.terminal(b"Verifier exited with code 7.")
+        peer.send(b"/quit --after-turn\r")
         assert peer.process.wait(timeout=10) == 0
     turn.load()
-    assert turn.tail == cursor and (workspace / "requests").read_text().splitlines() == ["request"] * 4
-
-    _command(["turn", "retry-provider", turn.id, "--at", str(cursor)])
-    assert "Verifier exited with code 7." in _complete(workspace, ["run", "--no-tui", "--resume-turn", turn.id])
+    assert turn.closed["response"] == "Verifier exited with code 7." and list(turn.provider_retries) == [cursor]
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 5
     assert (workspace / "answer.py").read_text() == "value = 2\n"
     assert (workspace / "checks").read_text().splitlines() == ["file checked"]
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]

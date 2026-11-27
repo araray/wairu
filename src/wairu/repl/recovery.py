@@ -252,15 +252,20 @@ class TurnRecovery:
             raise ValueError("The recovery review belongs to another workspace.")
         return CodingReceipts(default_journal(), review.workspace, review.turn_id, parent=self._session.session_id)
 
-    async def authorize(self, review: RecoveryReview) -> str:
+    async def _authorize_resend(self, review: RecoveryReview) -> tuple[int, bool]:
         turn = self._turn(review)
         snapshot, current = await self.inspect()
         if current == review and snapshot.get("saved_reply"):
             raise ValueError("A saved reply matches this request. Use /resume-turn.")
         receipt = await asyncio.to_thread(turn.authorize_provider_retry, review.cursor)
-        if (turn.pending_provider_retry or {}).get("sequence") == receipt["sequence"]:
-            return f"Resend authorized · journal #{receipt['sequence']}. Use /resume-turn to continue."
-        return f"Authorization #{receipt['sequence']} is already recorded. Use /recovery for the current step."
+        sequence = receipt["sequence"]
+        return sequence, (turn.pending_provider_retry or {}).get("sequence") == sequence
+
+    async def authorize(self, review: RecoveryReview) -> str:
+        sequence, pending = await self._authorize_resend(review)
+        if pending:
+            return f"Resend authorized · journal #{sequence}. Use /resume-turn to continue."
+        return f"Authorization #{sequence} is already recorded. Use /recovery for the current step."
 
     async def resolve_observation(self, kind, args: str) -> str:
         read, _ = _observation_handlers(kind)
@@ -329,15 +334,29 @@ class TurnRecovery:
         report = await self.archive(review)
         return report, draft
 
-    async def resume(self, observed: RecoveryReview | None = None, *, draft: str = "") -> str | None:
-        turn = await self._pending(observed)
-        if turn is None:
-            return "No pending recorded turn in this conversation."
-        if await asyncio.to_thread(turn.claimed):
-            raise ValueError("Another coordinator owns this turn.")
-        if turn.archive_request and not turn.cancelled:
-            raise ValueError("Archive reserved. Use /archive-review to finish it.")
-        self._session.select_conversation(SessionSelection(self._session.session_id, turn.id, draft))
+    async def resume(self, observed: RecoveryReview | None = None, *, draft: str = "", authorize_resend=False) -> str | None:
+        if authorize_resend:
+            if getattr(self._session, "staged_images", ()):
+                raise ValueError("Clear staged images with /image clear before reopening this turn.")
+            if observed is None:
+                raise ValueError("Inspect the exact request in /recovery before authorizing a resend.")
+            sequence, pending = await self._authorize_resend(observed)
+            if not pending:
+                return f"Authorization #{sequence} is already recorded. Use /recovery for the current step."
+            observed = RecoveryReview(observed.workspace, observed.turn_id, sequence)
+        try:
+            turn = await self._pending(observed)
+            if turn is None:
+                return "No pending recorded turn in this conversation."
+            if await asyncio.to_thread(turn.claimed):
+                raise ValueError("Another coordinator owns this turn.")
+            if turn.archive_request and not turn.cancelled:
+                raise ValueError("Archive reserved. Use /archive-review to finish it.")
+            self._session.select_conversation(SessionSelection(self._session.session_id, turn.id, draft))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if authorize_resend:
+                raise ValueError(f"Resend authorized at journal #{sequence}. {exc}") from exc
+            raise
         return None
 
     async def pick(self, prompt) -> str | None:
@@ -356,7 +375,8 @@ class TurnRecovery:
             choices.append((f"{verb} key for {provider}", partial(self.configure_provider, review)))
         if label := recovery_resume_label(snapshot):
             choices.append((label, partial(self.resume, review)))
-        if resend_cursor(snapshot):
+        can_resend = resend_cursor(snapshot) is not None
+        if can_resend:
             choices.append(("Authorize one provider resend (may incur charges)", partial(self.authorize, review)))
         for effect in snapshot["effects"]:
             if snapshot["phase"] == "effects" and (kind := observation_kind(effect)):
@@ -370,6 +390,8 @@ class TurnRecovery:
                                     partial(self.record_observation, kind, review, sequence,
                                             {"unknown": UNVERIFIED_SHELL_REASON})))
         choices.append(("Review archive", partial(self._pick_archive, review, prompt)))
+        if can_resend:
+            choices.append(("Authorize resend and resume (may incur charges)", partial(self.resume, review, authorize_resend=True)))
         menu = "\n".join(f"  {number}. {label}" for number, (label, _) in enumerate(choices, 1))
         answer = (await prompt(f"{details}\n\n{menu}\nChoose an action, blank cancels > ")).strip()
         if not answer:
@@ -476,7 +498,10 @@ class TurnRecovery:
                 return (detail + f"\n/archive {self._archive.cursor} continues from the verified prefix."
                         if self._archive else detail)
             case "retry-provider":
-                return await self.authorize(_checked_review(self._resend, args, "retry-provider", "recovery"))
+                fields = args.split()
+                resume = len(fields) == 2 and fields[1] == "--resume"
+                review = _checked_review(self._resend, fields[0] if resume else args, "retry-provider", "recovery")
+                return await self.resume(review, authorize_resend=True) if resume else await self.authorize(review)
             case "resolve-mcp":
                 return await self.resolve_observation("MCP", args)
             case "resolve-shell":

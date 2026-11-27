@@ -143,6 +143,7 @@ class RecoveryView(Stack):
         self._show("Review provider resend", details, [
             ("Back to recovery", self.show_summary),
             ("Authorize one resend", partial(self._start, self._authorize, review, change=True)),
+            ("Authorize resend and resume", partial(self._start, self._resume, review, True, change=True)),
         ], confirming=True)
 
     async def _authorize(self, review):
@@ -150,8 +151,8 @@ class RecoveryView(Stack):
         await self._refresh()
         self.hint.set_text(plain_output(message))
 
-    async def _resume(self, review):
-        if message := await self.resume(review):
+    async def _resume(self, review, authorize_resend=False):
+        if message := await self.resume(review, authorize_resend=authorize_resend):
             self.hint.set_text(plain_output(message))
 
     async def _configure_provider(self, review):
