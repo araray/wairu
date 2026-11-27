@@ -3217,12 +3217,14 @@ class REPLSession:
             The final answer, a displayable failure after cycle entry,
             or ``None`` when the cycle cannot be set up.
         """
+        from wairu.sessions.darwin_attempts import DARWIN_ATTEMPTS
         from wairu.sessions.darwin_stream import (
             DARWIN_INTERRUPTED_MESSAGE,
             DarwinUsage,
             record_darwin_usage,
             stream_cognitive_updates,
         )
+        from wairu.sessions.journal import JournalWriter
 
         section = self._wairu_config_section("darwin")
         # [wairu.darwin] skip_validation (default True): bypass llmcore's
@@ -3254,7 +3256,9 @@ class REPLSession:
         self._darwin_usage_tally.begin_turn()
         self._darwin_attempts = []
         trace = await self._open_darwin_trace()
-        usage = DarwinUsage(self._darwin_usage_tally, trace=trace, observer_factory=self._provider_attempts.observer)
+        attempts = JournalWriter(default_journal(), str(Path.cwd().resolve()), self.session_id, DARWIN_ATTEMPTS)
+        usage = DarwinUsage(self._darwin_usage_tally, trace=trace, observer_factory=self._provider_attempts.observer,
+                            attempt_writer=attempts)
         self._darwin_attempts = usage.records
         trace_exit = 1
         updates = stream_cognitive_updates(

@@ -59,6 +59,7 @@ from wairu.sessions.usage import UsageRoute, UsageTally, nonnegative_usd
 
 if TYPE_CHECKING:
     from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+    from wairu.sessions.journal import JournalWriter
     from wairu.sessions.mutation_preview import MutationPreview
     from wairu.sessions.trace import TraceRecorder
 
@@ -194,6 +195,7 @@ class _MeteredDarwinProvider:
             try:
                 self._usage.observe(self._provider.get_name(), model, response, instance=self._instance,
                                     phase=self._phase, elapsed_ns=monotonic_ns() - started, failure=failure)
+                await self._usage.save_attempts()
             except Exception as exc:
                 logger.debug("Darwin attempt accounting failed (%s)", type(exc).__name__)
 
@@ -417,6 +419,7 @@ class DarwinUsage:
         observer_factory: Callable[..., Any] | None = None,
         admission: Callable[[], float | None] | None = None,
         effects: DarwinEffectCheckpoint | None = None,
+        attempt_writer: JournalWriter | None = None,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -425,6 +428,7 @@ class DarwinUsage:
         self.failure: dict[str, Any] | None = None
         self._admission = admission
         self.effects = effects
+        self.attempt_writer = attempt_writer
 
     def admit(self) -> float | None:
         if self.effects is not None:
@@ -459,6 +463,18 @@ class DarwinUsage:
         except Exception as exc:
             logger.debug("Could not read Darwin provider usage (%s)", type(exc).__name__)
         self.add(record)
+
+    async def save_attempts(self) -> None:
+        writer = self.attempt_writer
+        if writer is None:
+            return
+        from wairu.sessions.darwin_attempts import save_darwin_attempt
+
+        try:
+            for number, record in enumerate(self.records[writer.tail:], writer.tail + 1):
+                await save_darwin_attempt(writer, number, record)
+        except Exception as exc:
+            logger.debug("Could not save Darwin attempts (%s)", type(exc).__name__)
 
     def add(self, record: dict[str, Any]) -> None:
         self.records.append(record)
@@ -579,6 +595,8 @@ async def record_darwin_usage(
             if observed is not None:
                 for record in records:
                     observed.add(record)
+        if observed is not None:
+            await observed.save_attempts()
         recorder = getattr(llmcore, "record_agent_usage", None)
         if recorder is None or not records:
             return 0

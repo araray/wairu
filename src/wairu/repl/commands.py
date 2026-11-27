@@ -2806,7 +2806,7 @@ class REPLCommandHandler:
 
     @command(
         "usage",
-        options=("session", "recorded", "workspace", "run", "last", "turn", "history", "compare", "budget", "budget list", "account"),
+        options=("session", "recorded", "workspace", "run", "last", "turn", "history", "compare", "darwin", "budget", "budget list", "account"),
         help=(
             "Show token, caching, context and cost coverage\n"
             "/usage [session|run|last]    Saved conversation, process, or latest turn\n"
@@ -2816,6 +2816,7 @@ class REPLCommandHandler:
             "/usage history [--limit N] [--before TURN_ID]   Browse elapsed time, tokens and fees by turn\n"
             "/usage compare [LEFT RIGHT]   Compare two turns in this conversation, newest two by default\n"
             "/usage {last|turn TURN_ID} --attempts [--before RECEIPT] [--limit N]   Usage by model request\n"
+            "/usage darwin [TURN_ID] [--before ATTEMPT] [--limit N]   Saved Darwin provider attempts\n"
             "/usage budget [BUDGET_ID|list]   Inspect workspace spending by workload and provider route\n"
             "/usage account [INSTANCE]  Query the provider for an account balance"
         ),

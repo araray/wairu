@@ -1177,7 +1177,7 @@ async def test_saved_context_is_bound_to_the_current_conversation_and_its_histor
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interrupted", [False, True])
-async def test_repl_darwin_turn_persists_phase_usage_for_session_view(monkeypatch, interrupted):
+async def test_repl_darwin_turn_persists_phase_usage_for_session_view(tmp_path, monkeypatch, interrupted):
     from wairu.repl.session import REPLSession
     from wairu.sessions import darwin_stream
 
@@ -1201,6 +1201,8 @@ async def test_repl_darwin_turn_persists_phase_usage_for_session_view(monkeypatc
 
     monkeypatch.setattr(darwin_stream, "stream_cognitive_updates", drive)
     monkeypatch.setattr("wairu.repl.session.format_darwin_stream_line", lambda update: "")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     instance = REPLSession(session_id="owner", engine="darwin", enable_tui=False)
     client = instance._llmcore = Agents()
     reply = await instance._run_darwin_turn("work", object())
@@ -1225,7 +1227,7 @@ async def test_repl_darwin_turn_persists_phase_usage_for_session_view(monkeypatc
     assert retry["Recorded input / output"] == rows["Recorded input / output"]
 
 
-async def test_darwin_attempt_usage_pages_failures_and_keeps_serving_instance(monkeypatch):
+async def test_darwin_attempt_usage_pages_failures_and_keeps_serving_instance(tmp_path, monkeypatch):
     from wairu.repl.session import REPLSession
     from wairu.sessions import darwin_stream
 
@@ -1239,6 +1241,8 @@ async def test_darwin_attempt_usage_pages_failures_and_keeps_serving_instance(mo
 
     monkeypatch.setattr(darwin_stream, "stream_cognitive_updates", drive)
     monkeypatch.setattr("wairu.repl.session.format_darwin_stream_line", lambda update: "")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
     instance = REPLSession(session_id="owner", engine="darwin", enable_tui=False)
     assert await instance._run_darwin_turn("work", object()) == "settled"
     first = dict(await usage_rows(instance, "last --attempts --limit 1"))
@@ -1252,3 +1256,15 @@ async def test_darwin_attempt_usage_pages_failures_and_keeps_serving_instance(mo
     run = dict(await usage_rows(instance, "run"))
     assert "1 (+1 unmetered)" in run["This run · Darwin attempts"]
     assert "11 in / 3 out" in run["This run · Darwin · desk/deepseek-v4-flash"]
+    reopened = REPLSession(session_id="owner", engine="darwin", enable_tui=False)
+    saved = dict(await usage_rows(reopened, "last --attempts --limit 1"))
+    assert saved["#2"] == first["#2"]
+    turn_id = saved["Darwin · saved turn"].split()[0]
+    older = dict(await usage_rows(reopened, saved["Older attempts"].removeprefix("/usage ")))
+    assert older["#1"] == second["#1"]
+
+    foreign = tmp_path / "different-workspace"
+    foreign.mkdir()
+    monkeypatch.chdir(foreign)
+    with pytest.raises(ValueError, match="Unknown saved Darwin turn"):
+        await usage_rows(reopened, f"darwin {turn_id}")

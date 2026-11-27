@@ -5577,9 +5577,11 @@ paging a completed turn while other turns are running.
 
 After a Darwin turn, `/usage last --attempts` shows each observed provider
 attempt, including retries, the phase, elapsed time, and available tokens and
-cost. Its `--before` value is the attempt number shown in that panel. The
-attempt details live in the current process. `/usage session` reads saved
-Darwin token and cost totals after a restart.
+cost. Each observed result is saved in the private workspace journal. Reopen
+it with `/usage darwin` or pass the displayed turn ID and `--before ATTEMPT`
+to page through that turn. A request interrupted before Wairu observes its
+result can remain absent from this view. `/usage session` reads saved Darwin
+token and cost totals.
 
 Recorded turn usage also counts local tool outcomes by tool name and shows
 the turn's journal span. Request, approval, and effect timings show coverage,

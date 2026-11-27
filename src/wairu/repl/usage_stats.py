@@ -118,12 +118,17 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
     if len(fields) >= 2 and fields[0].lower() == "last" and fields[1] == "--attempts":
         if (not activity or activity.current_turn_meter is not False) and _latest_darwin_tally(session) is not None:
             return _darwin_attempt_usage_rows(session, fields[2:])
+        if (getattr(session, "active_engine", None) == "darwin" and usage_turn_number(session) == 0
+                and (not activity or activity.current_turn_meter is None)):
+            return await _saved_darwin_attempt_rows(session, fields[2:])
         if activity and activity.current_turn_meter is not None and not activity.recorded_turn_id:
             return [("Model requests", "No journaled request is available for the active turn")]
         return await _turn_attempt_usage_rows(session, activity.recorded_turn_id if activity else None, fields[2:])
+    if fields and fields[0].casefold() == "darwin":
+        return await _saved_darwin_attempt_rows(session, fields[1:])
     scope = args.strip().lower()
     if scope not in {"", "session", "run", "last", "recorded"}:
-        raise ValueError("Use /usage [session|run|last|recorded|history|workspace], /usage {last|turn TURN_ID} [--attempts], "
+        raise ValueError("Use /usage [session|run|last|recorded|history|workspace|darwin], /usage {last|turn TURN_ID} [--attempts], "
                          "/usage compare [LEFT RIGHT], /usage budget [BUDGET_ID|list], or /usage account [INSTANCE].")
 
     if scope == "recorded":
@@ -1149,8 +1154,6 @@ async def _turn_attempt_usage_rows(session, turn_id, terms) -> Rows:
 
 
 def _darwin_attempt_usage_rows(session, terms) -> Rows:
-    from wairu.sessions.journal import format_elapsed_us
-    from wairu.sessions.provider_failure import format_provider_failure
     from wairu.sessions.recorded_provider import parse_turn_attempt_options
 
     options = parse_turn_attempt_options(terms, usage_command=True)
@@ -1159,9 +1162,51 @@ def _darwin_attempt_usage_rows(session, terms) -> Rows:
     if before > len(records) + 1:
         raise ValueError("The attempt number is ahead of the latest Darwin turn.")
     limit = options.get("limit", 12)
+    end = max(0, before - 1 - limit)
     rows = [("Darwin · latest turn", f"{len(records):,} observations · this process")]
-    for number in range(before - 1, max(0, before - 1 - limit), -1):
-        record = records[number - 1]
+    rows.extend(_format_darwin_attempt_rows((number, records[number - 1]) for number in range(before - 1, end, -1)))
+    if end:
+        rows.append(("Older attempts", f"/usage last --attempts --before {end + 1} --limit {limit}"))
+    return rows
+
+
+async def _saved_darwin_attempt_rows(session, terms) -> Rows:
+    from wairu.sessions.darwin_attempts import read_darwin_attempt_page
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.recorded_provider import parse_turn_attempt_options
+
+    turn_id = None
+    try:
+        if terms and not terms[0].startswith("--"):
+            turn_id, terms = UUID(terms[0]).hex, terms[1:]
+        options = parse_turn_attempt_options(terms, default_turn=turn_id, usage_command=True)
+    except ValueError:
+        raise ValueError("Use /usage darwin [TURN_ID] [--before ATTEMPT] [--limit N] with N between 1 and 50.") from None
+    parent = _text(session.get_session_info().get("session_id"))
+    try:
+        page = await asyncio.to_thread(
+            read_darwin_attempt_page, default_journal(), str(Path.cwd().resolve()), parent, **options,
+        ) if parent else None
+    except (OSError, TypeError, sqlite3.Error) as exc:
+        logger.debug("Saved Darwin attempt usage unavailable (%s)", type(exc).__name__)
+        raise ValueError("Could not read saved Darwin attempts for this conversation.") from None
+    if page is None:
+        if turn_id is not None:
+            raise ValueError("Unknown saved Darwin turn in this workspace conversation.")
+        return [("Darwin · saved", "No saved Darwin attempts for this conversation")]
+    saved_id, total, records, before = page
+    rows = [("Darwin · saved turn", f"{saved_id} · {total:,} observations"), *_format_darwin_attempt_rows(records)]
+    if before is not None:
+        rows.append(("Older attempts", f"/usage darwin {saved_id} --before {before} --limit {options.get('limit', 12)}"))
+    return rows
+
+
+def _format_darwin_attempt_rows(records) -> Rows:
+    from wairu.sessions.journal import format_elapsed_us
+    from wairu.sessions.provider_failure import format_provider_failure
+
+    rows = []
+    for number, record in records:
         parts = [_route(record.get("configured_instance") or record.get("provider"), record.get("model"))]
         if phase := _text(record.get("phase")):
             parts.append(_display(phase.upper()))
@@ -1177,11 +1222,7 @@ def _darwin_attempt_usage_rows(session, terms) -> Rows:
         if failure := record.get("failure"):
             parts.append(format_provider_failure(failure))
         rows.append((f"#{number:,}", " · ".join(parts)))
-    if before - 1 > limit:
-        rows.append(("Older attempts", f"/usage last --attempts --before {before - limit} --limit {limit}"))
-    elif len(rows) == 1:
-        rows.append(("Model requests", "No settled Darwin attempts on this page"))
-    return rows
+    return rows or [("Model requests", "No settled Darwin attempts on this page")]
 
 
 async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, title="Recorded turn") -> Rows:

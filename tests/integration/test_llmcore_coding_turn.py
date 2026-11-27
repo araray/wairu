@@ -641,8 +641,9 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
         if mode == "avui":
             profile.write_text(profile.read_text().replace('default_provider="openai"', 'default_provider="desk"')
                                .replace('[providers.openai]', '[providers.desk]\ntype="openai"'))
-            with Peer([str(entry), *command, "run", "--tui-backend", "avui", "--no-record-turns",
-                       "--trace-dir", str(traces), *capture_flags],
+            interactive = [str(entry), *command, "run", "--tui-backend", "avui", "--no-record-turns",
+                           "--session", "fixture-darwin"]
+            with Peer([*interactive, "--trace-dir", str(traces), *capture_flags],
                       env, workspace, 60, tmp_path / "darwin.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(prompt.encode() + b"\r")
@@ -654,6 +655,14 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
                 peer.terminal(b"HTTP exchanges", b"HTTP 200")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
+            count = len(script.requests)
+            with Peer([*interactive, "--engine", "darwin"], env, workspace, 40, tmp_path / "reopened.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/usage last --attempts\r")
+                peer.terminal(b"saved turn", b"desk/gpt-4.1-mini", b"completed")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            assert len(script.requests) == count
             [capture] = traces.glob("darwin-*.jsonl")
         else:
             capture = traces / "headless.jsonl"
