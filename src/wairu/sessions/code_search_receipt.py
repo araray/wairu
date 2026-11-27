@@ -279,10 +279,10 @@ def _unique_fields(pairs) -> dict:
     return fields
 
 
-def _source_checks(root: Path, hits: list[dict], source: str) -> list[dict]:
+def _source_checks(root: Path, hits: list[dict], source: str, *, max_bytes=MAX_SEARCH_SOURCE_BYTES, stop=None) -> list[dict]:
     root = root.expanduser().resolve(strict=True)
     _check(root.is_dir(), "Choose a receipt source directory")
-    stop = Event()
+    stop = stop or Event()
 
     @lru_cache(maxsize=8)
     def snapshot(relative: str):
@@ -290,7 +290,7 @@ def _source_checks(root: Path, hits: list[dict], source: str) -> list[dict]:
         try:
             if path.resolve(strict=True) != path:
                 return "unverifiable", None, None
-            data = snapshot_text(path, MAX_SEARCH_SOURCE_BYTES, stop)
+            data = snapshot_text(path, max_bytes, stop)
         except FileNotFoundError:
             return "missing", None, None
         except (OSError, RuntimeError, SearchSkip):
@@ -346,3 +346,50 @@ def verify_code_search_receipt(path: Path, *, expect: str = "", source_root: Pat
         "receipt_verified": True, "expected_digest_matched": True if expect else None,
         "source_verified": verified, "source_checks": checks,
     }
+
+
+def read_receipt_source_span(receipt, rank, checkout, *, directory=None, max_bytes=MAX_SEARCH_SOURCE_BYTES, stop=None):
+    """Return exact source bytes for a portable hit whose current revision still matches."""
+    hits = receipt["hits"]
+    if not 1 <= rank <= len(hits):
+        raise ValueError("Choose an existing hit rank from the code search receipt.")
+    hit = hits[rank - 1]
+    paths = [hit["path"], *(edge["imported"] for edge in hit.get("relationships", ()))]
+    if directory is not None and any(not (checkout / path).is_relative_to(directory) for path in paths):
+        raise ValueError("Choose search evidence within the current council workspace.")
+    if stop is not None and stop.is_set():
+        raise InterruptedError("Search receipt verification cancelled")
+    max_bytes = min(max_bytes, MAX_SEARCH_SOURCE_BYTES)
+    [check] = _source_checks(checkout, [hit], receipt["scope"]["source_root"], max_bytes=max_bytes, stop=stop)
+    if check["status"] != "current" or any(row["status"] != "current" for row in check.get("imported_sources", ())):
+        raise ValueError(f"Search receipt hit #{rank} or its dependency no longer matches the checkout.")
+    try:
+        data = snapshot_text(checkout / hit["path"], max_bytes, stop or Event())
+    except SearchSkip as exc:
+        raise ValueError(f"Could not verify search receipt hit #{rank} in the checkout.") from exc
+    span = hit["locator"]
+    if (byte_revision(data) != hit["file_revision"] or search_source_excerpt(data, span) != hit["excerpt"]):
+        raise ValueError(f"Search receipt hit #{rank} changed during verification.")
+
+    # The portable locator uses code points and normalized line separators.
+    # A council passage binds the original UTF-8 bytes, including CRLFs.
+    text = data.decode("utf-8")
+    breaks = (
+        r"\r\n|[\n\r]" if span["normalization"] == "indexed-lines-v1"
+        else r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]"
+    )
+    ending = iter(re.finditer(breaks, text))
+    row_start = first = last = 0
+    for line in range(1, span["end_line"] + 1):
+        boundary = next(ending, None)
+        if line == span["start_line"]:
+            first = row_start + span["start_column"]
+        if line == span["end_line"]:
+            last = row_start + span["end_column"]
+        if boundary is not None:
+            row_start = boundary.end()
+    if first >= last:
+        raise ValueError("Choose a search hit with a nonempty source span.")
+    start = len(text[:first].encode("utf-8"))
+    selected = text[first:last]
+    return hit, start, start + len(selected.encode("utf-8")), selected

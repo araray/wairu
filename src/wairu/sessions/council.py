@@ -980,6 +980,7 @@ async def deliberate(
                 origins = {}
                 for packet_key, record_key in (
                     ("worker_reads", "source_basis_reads"), ("search_hits", "source_basis_searches"),
+                    ("code_receipts", "source_basis_code"),
                 ):
                     by_entry = source_packet.get(packet_key, {}).get(row["seat"], {})
                     mapped = {key: by_entry[key] for key in mapped_basis if key in by_entry}
@@ -987,7 +988,7 @@ async def deliberate(
                         origins[record_key] = mapped
                 carried[row["seat"]] = {
                     **{k: v for k, v in row.items()
-                       if k not in {"source_basis_reads", "source_basis_searches", "provider_diagnostics"}},
+                       if k not in {"source_basis_reads", "source_basis_searches", "source_basis_code", "provider_diagnostics"}},
                     **origins,
                     "usage": None,
                     "carried_from": {"round": seal["round"], "seal_seq": intent["seal_seq"]},
@@ -1377,7 +1378,7 @@ async def deliberate(
                     record["source_delivery"].update(
                         granted_references(source_packet, admitted.values())
                     )
-                    for key in ("worker_reads", "search_hits"):
+                    for key in ("worker_reads", "search_hits", "code_receipts"):
                         if origins := source_packet.get(key, {}).get(seat.name):
                             record["source_delivery"][key] = origins
             if owner_review:

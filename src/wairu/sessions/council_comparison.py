@@ -46,6 +46,7 @@ def _source_grants(packet):
         "schema": packet["schema"], "commit": packet["commit"], "index": packet.get("index"),
         "entries": packet["entries"], "grants": sorted(distinct) if len(distinct) <= 1 else grants,
         "worker_reads": packet.get("worker_reads"), "search_hits": packet.get("search_hits"),
+        **({"code_receipts": receipts} if (receipts := packet.get("code_receipts")) else {}),
     })
 
 

@@ -284,6 +284,8 @@ class CouncilEvidence:
         for hit in row.get("search_hits", []):
             details.append(f"Search rank {hit['rank']} · {hit['search_id']}")
             details.append(f"Search index {hit['index']['id']}")
+        for hit in row.get("code_receipts", []):
+            details.append(f"Code receipt {hit['sha256']} · hit #{hit['rank']}")
         if original := row.get("original"):
             if original.get("chunk_id") is not None:
                 details.append(f"Index chunk {original['chunk_id']}")

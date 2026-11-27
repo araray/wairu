@@ -66,7 +66,7 @@ def require_poll_voters(plan: dict, seats) -> None:
 def prepare_poll(
     journal, workspace, parent, name, question, options, voters, *, reuse_evidence=False, budget=None,
     answer_request=None, cite=None, cite_read=None, cite_index=None, cite_search=None, source_ref=None,
-    source_workspace=False, config_path=None, stop=None, workgroup=None, cite_json=None,
+    source_workspace=False, config_path=None, stop=None, workgroup=None, cite_json=None, cite_receipt=None,
 ):
     from wairu.sessions.council import Seat
 
@@ -103,12 +103,12 @@ def prepare_poll(
         budget = budget or opened.get("budget_id")
         guarded = bool(opened.get("transport")) or any(seat.pool_name for seat in seats)
     request = select_request(parent, events, answer_request) if answer_request is not None else None
-    new_evidence = bool(cite or cite_read or cite_index or cite_search or cite_json)
+    new_evidence = bool(cite or cite_read or cite_index or cite_search or cite_json or cite_receipt)
     if reuse_evidence and new_evidence:
         raise ValueError("Choose the parent's packet or fresh citations for this poll")
-    if (source_ref is not None or source_workspace) and not (cite or cite_read or cite_json):
+    if (source_ref is not None or source_workspace) and not (cite or cite_read or cite_json or cite_receipt):
         raise ValueError("Select file passages with --cite, --cite-read or --cite-json to set a source revision")
-    if source_ref is not None and source_workspace:
+    if source_ref is not None and (source_workspace or cite_receipt):
         raise ValueError("Choose either --source-ref or --source-workspace")
     if request and (not new_evidence or request["seat"] not in names):
         raise ValueError("An evidence follow-up needs fresh citations and the original requesting voter")
@@ -116,7 +116,8 @@ def prepare_poll(
     if new_evidence:
         packet = freeze_evidence(
             cite, cite_read, cite_index, [seat.name for seat in seats], source_ref or "HEAD",
-            cite_search=cite_search, cite_json=cite_json, workspace=source_workspace, config_path=config_path, stop=stop,
+            cite_search=cite_search, cite_json=cite_json, cite_receipt=cite_receipt, workspace=source_workspace,
+            config_path=config_path, stop=stop,
         )
     elif reuse_evidence:
         previous = packet_at(events, seal["seq"])

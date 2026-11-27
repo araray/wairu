@@ -640,6 +640,46 @@ def test_terminal_council_pins_saved_generations_after_another_retry(tmp_path, c
         assert {row["id"] for row in findings} == {row["finding_id"] for row in blind["members"]}
 
 
+def test_code_search_receipt_pins_the_exact_council_passage_and_its_seat(tmp_path, council_http):
+    pytest.importorskip("semantiscan.indexing.passage_stream")
+    from wairu.sessions.code_search_receipt import verify_code_search_receipt
+
+    source = tmp_path / "source.py"
+    original = ("PRIVATE PREFIX " + "é" * 750 + " reviewedSymbol = 9\r\n").encode()
+    source.write_bytes(original)
+    receipt = tmp_path / "search receipt.json"
+    result = council_http.cli("index", "search", "reviewedSymbol", "--strategy", "lexical", "--receipt", str(receipt))
+    digest = result["receipt"]["sha256"]
+    [hit] = verify_code_search_receipt(receipt, expect=digest)["hits"]
+    assert hit["locator"]["start_column"] > 0 and "PRIVATE PREFIX" not in hit["excerpt"]
+    args = (
+        "council", "run", "--question", "Should the change ship?", "--option", "A", "--option", "B",
+        "--seat", "reader=aa-kimi/moonshot-v1-8k", "--seat", "critic=ab-deep/deepseek-chat",
+        "--cite-receipt", f"reader={receipt}#1",
+    )
+    preview = council_http.cli(*args, "--preview-roster")["evidence_preview"]
+    [entry] = preview["sources"]["seats"]["reader"]
+    assert preview["sources"]["code_receipts"] == {"reader": {entry: [{"sha256": digest, "rank": 1}]}}
+    assert not council_http.calls
+    source.write_bytes(original + b"# changed since preview\n")
+    council_http.cli(*args, "--expect-evidence", preview["sha256"], error="Search receipt hit #1")
+    assert not council_http.calls
+    source.write_bytes(original)
+    memo = council_http.cli(*args, "--expect-evidence", preview["sha256"])
+    assert len(council_http.calls) == 2
+    reader = next(wire for path, wire in council_http.calls if path.startswith("/east/"))
+    critic = next(wire for path, wire in council_http.calls if path.startswith("/west/"))
+    [passage] = json.loads(reader["messages"][-1]["content"])["source_passages"]
+    assert passage["text"] == hit["excerpt"] and "PRIVATE PREFIX" not in json.dumps(reader)
+    assert "reviewedSymbol" not in json.dumps(critic) and digest not in json.dumps(reader)
+    receipt.unlink()
+    archived = council_http.cli("council", "inspect", memo["council_id"], "--sealed-sources", "--json")
+    rows = [row for row in archived["rows"] if row.get("code_receipts")]
+    assert rows and all(row["seat"] == "reader" and row["code_receipts"] == [{"sha256": digest, "rank": 1}]
+                        for row in rows)
+    assert len(council_http.calls) == 2
+
+
 def test_terminal_previews_a_changed_json_value_before_drafting_approval(tmp_path, council_http):
     pytest.importorskip("avui")
     pytest.importorskip("semantiscan.indexing.passage_stream")

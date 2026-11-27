@@ -721,7 +721,7 @@ async def poll_options(
     *, parent, name, question, question_file, option, voter, reuse_evidence=False, budget=None,
     answer_request=None, cite=None, cite_read=None, cite_index=None, cite_search=None, source_ref=None,
     source_workspace=False, workgroup=None, preview_only=False, expected_plan=None, trace_file=None,
-    config=None, grimoire=None, session=None, cite_json=None,
+    config=None, grimoire=None, session=None, cite_json=None, cite_receipt=None,
 ):
     if (question_file is None) == (question is None):
         raise ValueError("Supply one of --question or --question-file")
@@ -733,7 +733,7 @@ async def poll_options(
         prepare_poll, journal, workspace, parent, name, question, options, voter,
         reuse_evidence=reuse_evidence, budget=budget, answer_request=answer_request,
         cite=cite, cite_read=cite_read, cite_index=cite_index, cite_search=cite_search,
-        cite_json=cite_json,
+        cite_json=cite_json, cite_receipt=cite_receipt,
         source_ref=source_ref, source_workspace=source_workspace, workgroup=workgroup,
         config_path=config if config is not None else getattr(session, "config_path", None),
     )
@@ -776,6 +776,7 @@ def poll(
     cite_read: list[str] = typer.Option([], "--cite-read", help="Grant SEAT=BATCH/READ_ID from a verified worker read."),
     cite_index: list[str] = typer.Option([], "--cite-index", help="Grant SEAT=INDEX_ID/CHUNK_ID from a registered index."),
     cite_search: list[str] = typer.Option([], "--cite-search", help="Grant SEAT=SEARCH_ID/RANK from a ranked search."),
+    cite_receipt: list[str] = typer.Option([], "--cite-receipt", help="Grant SEAT=PATH#RANK from a verified code search receipt."),
     source_ref: str | None = typer.Option(None, "--source-ref", help="Git revision for fresh file passages. Defaults to HEAD."),
     source_workspace: bool = typer.Option(False, "--source-workspace", help="Cite exact bytes from the working copy."),
     budget: str | None = typer.Option(None, "--budget", help="Use this budget. Defaults to the parent's shared budget."),
@@ -934,6 +935,7 @@ async def consult_options(
     cite_read: list[str] | None = None,
     cite_index: list[str] | None = None,
     cite_search: list[str] | None = None,
+    cite_receipt: list[str] | None = None,
     source_ref: str | None = None,
     source_workspace: bool = False,
     preview_only: bool = False,
@@ -990,7 +992,7 @@ async def consult_options(
             if any((question_file, question is not None, seat, option, preset, seat_role, rounds is not None,
                     order is not None, knowledge is not None, custom_quorum,
                     facilitator, budget, expected_roster, review_between_rounds, cite, cite_read, cite_index,
-                    cite_search, cite_json, source_ref, source_workspace, seat_seconds != 120, evidence_requests)):
+                    cite_search, cite_json, cite_receipt, source_ref, source_workspace, seat_seconds != 120, evidence_requests)):
                 raise ValueError("The pinned reviewer profile supplies the roster, brief, sources and budget")
             budget, expected_roster = policy["budget"], policy["roster_sha256"]
             guarded_stream = True
@@ -1051,9 +1053,11 @@ async def consult_options(
     pooled = any(s.pool_name for s in seats) or bool(moderator and moderator.pool_name)
     if review_between_rounds and rounds < 2:
         raise ValueError("Review between rounds requires two or three rounds")
+    if cite_receipt and source_ref is not None:
+        raise ValueError("Search receipts select verified working-tree bytes. Omit --source-ref.")
     if source_ref is not None and not (cite or cite_read or cite_json):
         raise ValueError("--source-ref requires --cite, --cite-read or --cite-json")
-    if source_workspace and (source_ref is not None or not (cite or cite_read or cite_json)):
+    if source_workspace and (source_ref is not None or not (cite or cite_read or cite_json or cite_receipt)):
         raise ValueError("Use --source-workspace with --cite, --cite-read or --cite-json and without --source-ref")
     anonymous_sources = worktree_evidence = None
     evidence, source_budget = None, None
@@ -1087,9 +1091,10 @@ async def consult_options(
             freeze_evidence, cite, cite_read, cite_index, [s.name for s in seats], source_ref or "HEAD",
             cite_search=cite_search,
             cite_json=cite_json,
+            cite_receipt=cite_receipt,
             workspace=source_workspace,
             config_path=config if config is not None else getattr(session, "config_path", None),
-        ) if cite or cite_read or cite_index or cite_search or cite_json else None
+        ) if cite or cite_read or cite_index or cite_search or cite_json or cite_receipt else None
     )
     if decision_method is not None:
         validate_method_inputs(decision_method, source_packet, seats, moderator)
@@ -1856,6 +1861,7 @@ def run(
     cite_search: list[str] = typer.Option(
         [], "--cite-search", help="Send SEAT=SEARCH_ID/RANK from an active ranked search receipt."
     ),
+    cite_receipt: list[str] = typer.Option([], "--cite-receipt", help="Send SEAT=PATH#RANK from a verified code search receipt."),
     source_ref: str | None = typer.Option(
         None, "--source-ref", help="Git revision for all selected passages. Defaults to HEAD."
     ),
@@ -2230,6 +2236,10 @@ def format_memo(report: dict) -> str:
                     lines.append(
                         f"  Search rank {hit['rank']} · {hit['search_id']} · passage {entry}"
                     )
+            receipts = row.get("source_basis_code", (delivery or {}).get("code_receipts", {}))
+            for entry, ranks in receipts.items():
+                for hit in ranks:
+                    lines.append(f"  Code receipt {hit['sha256']} · hit #{hit['rank']} · passage {entry}")
             for claim in row.get("source_citations", []):
                 lines.append(
                     f"  Cited {claim['field']} · {claim['entry_id']} · bytes [{claim['start']}, {claim['end']})"
@@ -2413,6 +2423,7 @@ async def council_command(
             "Use /council usage ID to inspect spend and token usage for one council. "
             "Use /council memo ID [--shareable] [--retain-artifacts] to export a closed decision. "
             "Use /council ballots ID [SEAT] [--round N] to inspect a sealed round. "
+            "Use --cite-receipt SEAT=PATH#RANK on a council run or poll to grant a verified code search hit. "
             "Use /council rank ID to compare first-round ballots before revealing their authors. "
             "Use /council discuss [ID|latest] [--focus TEXT] to draft a follow-up in chat. "
             "Use /council plan ID or /council plan latest to preview a sealed decision as a reviewable session plan. "

@@ -517,14 +517,19 @@ def freeze_index_sources(specs: list[str], seats: list[str], search_specs=None) 
 
 def freeze_evidence(
     cite, cite_read, cite_index, seats, source_ref, cite_search=None, *, config_path=None, stop=None, workspace=False,
-    cite_json=None,
+    cite_json=None, cite_receipt=None,
 ):
     """Resolve both sources before any provider or council admission."""
+    if cite_receipt and (cite or cite_read or cite_json) and not workspace:
+        raise ValueError("Use --source-workspace to combine search receipts with other file passages.")
     files = (
         freeze_sources(cite or [], seats, source_ref, cite_read, config_path=config_path, stop=stop,
                        workspace=workspace, json_specs=cite_json)
         if cite or cite_read or cite_json else None
     )
+    if cite_receipt:
+        max_mib = _source_max_mib(config_path, workspace=True)
+        files = _freeze_search_receipts(cite_receipt, seats, files, stop, max_mib)
     indexed = freeze_index_sources(cite_index or [], seats, cite_search) if cite_index or cite_search else None
     if files is None:
         return indexed
@@ -536,11 +541,61 @@ def freeze_evidence(
                for packet in (files, indexed) for k, v in packet["entries"].items()}
     seat_entries = {seat: [*files["seats"][seat], *indexed["seats"][seat]] for seat in seats}
     return _packet(files["commit"], [*files["order"], *indexed["order"]], entries, seat_entries,
-                   files.get("worker_reads"), index=indexed["index"], schema=WORKSPACE_SCHEMA if workspace else MIXED_SCHEMA,
-                   search_hits=indexed.get("search_hits"))
+                   files.get("worker_reads"), index=indexed["index"], schema=files["schema"] if files["commit"] is None else MIXED_SCHEMA,
+                   search_hits=indexed.get("search_hits"), code_receipts=files.get("code_receipts"))
 
 
-def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=None, search_hits=None):
+def _freeze_search_receipts(specs, seats, files, stop, max_mib):
+    from wairu.sessions.code_search_receipt import (
+        read_receipt_source_span,
+        verify_code_search_receipt,
+    )
+    from wairu.workspace_instructions import instruction_scope
+
+    base = files or {}
+    span_type = passage_type()
+    directory = Path.cwd().resolve()
+    checkout, _ = instruction_scope(directory)
+    selections, receipts = set(), {}
+    entries, order = dict(base.get("entries", {})), list(base.get("order", ()))
+    grants = {seat: list(base.get("seats", {}).get(seat, ())) for seat in seats}
+    origins = {}
+    for spec in specs:
+        seat, sep, address = spec.partition("=")
+        path, marker, number = address.rpartition("#")
+        if not sep or not marker or not path or not path.isprintable() or not re.fullmatch(r"[1-9][0-9]?", number):
+            raise ValueError("Use --cite-receipt SEAT=PATH#RANK")
+        if seat not in grants:
+            raise ValueError(f"Unknown citation recipient {seat}")
+        if path not in receipts:
+            try:
+                receipts[path] = verify_code_search_receipt(Path(path))
+            except RuntimeError as exc:
+                raise ValueError("Could not resolve the code search receipt path.") from exc
+        receipt = receipts[path]
+        rank, digest = int(number), receipt["sha256"]
+        key = seat, digest, rank
+        if key in selections:
+            raise ValueError("Duplicate code search receipt hit for the same seat")
+        selections.add(key)
+        hit, start, end, text = read_receipt_source_span(
+            receipt, rank, checkout, directory=directory, max_bytes=max_mib * _MIB, stop=stop,
+        )
+        absolute = checkout / hit["path"]
+        source = absolute.relative_to(directory).as_posix()
+        _relative_source(source)
+        fields = _file_entry(span_type(source, hit["file_revision"], start, end, text))
+        entry = fields["entry_id"]
+        if entry not in entries:
+            entries[entry] = {**fields, "origin": "workspace"}
+            order.append(entry)
+        if entry not in grants[seat]:
+            grants[seat].append(entry)
+        origins.setdefault(seat, {}).setdefault(entry, []).append({"sha256": digest, "rank": rank})
+    return _packet(None, order, entries, grants, base.get("worker_reads"), schema=WORKSPACE_SCHEMA, code_receipts=origins)
+
+
+def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=None, search_hits=None, code_receipts=None):
     body = {
         "schema": schema or (INDEX_SCHEMA if index else GIT_SCHEMA),
         "commit": commit,
@@ -550,6 +605,7 @@ def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=N
         **({"worker_reads": origins} if origins else {}),
         **({"index": index} if index else {}),
         **({"search_hits": search_hits} if search_hits else {}),
+        **({"code_receipts": code_receipts} if code_receipts else {}),
     }
     if len(json.dumps(body, ensure_ascii=False).encode()) > 65_536:
         raise ValueError("Selected source packet exceeds 64 KiB")
@@ -601,9 +657,10 @@ def select_packet_voters(packet: dict, voters: list[str]) -> dict:
     ordered = [key for key in packet["order"] if key in retained]
     origins = {name: packet["worker_reads"][name] for name in voters if name in packet.get("worker_reads", {})}
     searches = {name: packet["search_hits"][name] for name in voters if name in packet.get("search_hits", {})}
+    code = {name: packet["code_receipts"][name] for name in voters if name in packet.get("code_receipts", {})}
     return _packet(
         packet["commit"], ordered, {key: packet["entries"][key] for key in ordered}, seats, origins,
-        schema=packet["schema"], index=packet.get("index"), search_hits=searches,
+        schema=packet["schema"], index=packet.get("index"), search_hits=searches, code_receipts=code,
     )
 
 
@@ -865,6 +922,9 @@ def _evidence_row(seat, record, role, entry, passages):
         hits = record.get("source_basis_searches", delivery.get("search_hits", {}))
         if key in hits:
             row["search_hits"] = hits[key]
+        code = record.get("source_basis_code", delivery.get("code_receipts", {}))
+        if key in code:
+            row["code_receipts"] = code[key]
     return row
 
 
@@ -1224,9 +1284,14 @@ def prepare_comparison(
     }
     origins = _carried_origins(packet.get("worker_reads", {}), comparisons, mapping)
     hits = _carried_origins(packet.get("search_hits", {}), comparisons, mapping)
+    code = {
+        seat: {key: receipts for key, receipts in rows.items() if mapping.get(key) == key}
+        for seat, rows in packet.get("code_receipts", {}).items()
+    }
     return report, {
         "packet": _packet(commit, order, successor_entries, seat_entries, origins,
-                          index=current_index or packet.get("index"), schema=packet["schema"], search_hits=hits),
+                          index=current_index or packet.get("index"), schema=packet["schema"], search_hits=hits,
+                          code_receipts={seat: rows for seat, rows in code.items() if rows}),
         "mapping": mapping,
         "removed": removed,
         "review_seats": report["review_seats"],
