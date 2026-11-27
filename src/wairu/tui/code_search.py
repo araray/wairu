@@ -1,7 +1,11 @@
 """Inspect verified search results and stage selected source excerpts."""
 
 import asyncio
+import shlex
 import sqlite3
+import time
+from datetime import UTC, datetime
+from pathlib import Path
 
 from avui.core import Visibility
 from avui.layout import Length
@@ -11,7 +15,10 @@ from avui.widgets import Label, Stack, TextBuffer, TextInput, TextView, TextWrap
 from wairu.exceptions import ConfigurationError
 from wairu.host.job_access import plain_output
 from wairu.repl.code_search import search_hit_label, search_hit_relationships, search_summary
+from wairu.sessions.code_search_receipt import save_code_search_receipt
 from wairu.tui.trace_browser import TraceEntryList
+
+_QUERY_PLACEHOLDER = "Search an identifier or code phrase"
 
 
 class _SearchQuery(TextInput):
@@ -19,7 +26,7 @@ class _SearchQuery(TextInput):
         super().__init__(WidgetConfig("code-search-query", tab_index=3))
         self.search = search
         self.set_max_length(4096)
-        self.set_placeholder("Search an identifier or code phrase")
+        self.set_placeholder(_QUERY_PLACEHOLDER)
 
     def submit(self):
         return self.search(self.value.strip())
@@ -33,6 +40,8 @@ class CodeSearchView(Stack):
         self.indexes = indexes
         self.keyword_scope = None
         self.index_choices = None
+        self.observation = None
+        self.receipt_query = None
         self.hits, self.added = (), set()
         self.pending = self.key_handler = self.router = None
         self.title = Label("Search workspace code")
@@ -42,13 +51,15 @@ class CodeSearchView(Stack):
         self.detail.set_wrap(TextWrap.WORD)
         self.detail.set_selectable(True)
         self.coverage = ""
-        self.instructions = "Enter inspect · Space add · Ctrl+F refine · F2 index · Ctrl+O editor · Esc draft"
+        self.instructions = "Enter inspect · Space add · Ctrl+F refine · F2 index · F3 receipt · Ctrl+O editor · Esc draft"
         self.status = Label(self.instructions)
         super().__init__(self.title, self.query, self.selection, self.status, self.detail, id="code-search")
         self._show(None)
 
     def _show(self, report):
         self.report = report
+        if not report or report.get("status") != "success":
+            self.observation = None
         self.hits = report.get("results", ()) if report else ()
         summary = search_summary(report) if report else "Search workspace code"
         title, _, coverage = summary.partition("\n")
@@ -68,7 +79,8 @@ class CodeSearchView(Stack):
             self.status.set_text(self.instructions)
             self._inspect(0)
         else:
-            self.status.set_text("Enter searches · F2 index · Esc draft")
+            receipt = " · F3 receipt" if self.observation is not None else ""
+            self.status.set_text(f"Enter searches · F2 index{receipt} · Esc draft")
             self.detail.set_text(self.coverage)
             self.detail.scroll_to_line(0)
 
@@ -88,13 +100,19 @@ class CodeSearchView(Stack):
     def _key(self, context):
         key = context.event.payload.get("key")
         if key in {"Esc", "Escape"}:
-            if self.index_choices is not None:
+            if self.receipt_query is not None:
+                if self.pending is None:
+                    self._leave_receipt()
+            elif self.index_choices is not None:
                 self._return_to_query()
             else:
                 asyncio.get_running_loop().call_soon(self.close, self)
+        elif (key == "F3" and self.observation is not None and self.pending is None
+              and self.index_choices is None and self.receipt_query is None):
+            self._begin_receipt()
         elif key == "Ctrl+F" and self.index_choices is None:
             self.tree.focus_manager.request_focus(self.query, "code-search-query")
-        elif (key == "Ctrl+O" and self.pending is None and self.index_choices is None
+        elif (key == "Ctrl+O" and self.pending is None and self.index_choices is None and self.receipt_query is None
               and self.tree.focused_widget in {self.selection, self.detail} and (index := self.selection.cursor_key) is not None):
             self.pending = asyncio.create_task(self._open_hit(self.hits[index]))
         else:
@@ -113,7 +131,7 @@ class CodeSearchView(Stack):
             self.pending = None
 
     def choose_index(self):
-        if self.mounted and self.index_choices is None and self.pending is None:
+        if self.mounted and self.index_choices is None and self.pending is None and self.receipt_query is None:
             self._open_indexes()
 
     def _open_indexes(self, before=None):
@@ -170,7 +188,9 @@ class CodeSearchView(Stack):
         self.tree.focus_manager.request_focus(self.query, "code-search-query")
 
     def _activate(self, index):
-        if self.index_choices is None:
+        if self.receipt_query is not None:
+            self.tree.focus_manager.request_focus(self.query, "code-search-receipt")
+        elif self.index_choices is None:
             self._inspect(index)
         elif self.pending is None:
             _, choice = self.index_choices[index]
@@ -185,6 +205,8 @@ class CodeSearchView(Stack):
                 self._return_to_query()
 
     def _submit_search(self, query):
+        if self.receipt_query is not None:
+            return self._submit_receipt(query)
         if not query or self.pending is not None:
             return False
         self._show(None)
@@ -193,17 +215,67 @@ class CodeSearchView(Stack):
         return True
 
     async def _run_search(self, query):
+        started = time.monotonic()
         try:
             report = await self.search(query, keyword_scope=self.keyword_scope)
         except (ConfigurationError, OSError, ValueError, sqlite3.Error) as exc:
             self.status.set_text(plain_output(str(exc)))
         else:
             if self.query.value.strip() == query:
+                if report.get("status") == "success":
+                    self.observation = (round((time.monotonic() - started) * 1000), datetime.now(UTC))
                 self._show(report)
                 if self.hits:
                     self.tree.focus_manager.request_focus(self.selection, "code-search-results")
             else:
                 self.status.set_text("Query changed · Enter searches")
+        finally:
+            self.pending = None
+
+    def _begin_receipt(self):
+        self.receipt_query = self.query.value
+        self.query.set_value("")
+        self.query.set_placeholder("Path for the new private JSON receipt")
+        self.status.set_text("Enter saves receipt · Esc returns to search")
+        self.tree.focus_manager.request_focus(self.query, "code-search-receipt")
+
+    def _leave_receipt(self):
+        self.query.set_value(self.receipt_query)
+        self.query.move_end()
+        self.query.set_placeholder(_QUERY_PLACEHOLDER)
+        self.receipt_query = None
+        self.status.set_text(self.instructions if self.hits else "Enter searches · F2 index · F3 receipt · Esc draft")
+        focus = self.selection if self.hits else self.query
+        self.tree.focus_manager.request_focus(focus, "code-search-results")
+
+    def _submit_receipt(self, destination):
+        if self.pending is not None:
+            return False
+        if not destination or not destination.isprintable():
+            self.status.set_text("Enter a path for a new receipt file")
+            return False
+        self.status.set_text("Saving search receipt…")
+        self.pending = asyncio.create_task(self._save_receipt(destination, self.report, self.observation))
+        return True
+
+    async def _save_receipt(self, destination, report, observation):
+        elapsed_ms, observed_at = observation
+        try:
+            entered_path = await asyncio.to_thread(Path(destination).expanduser)
+            path = self.source.directory / entered_path
+            receipt = await asyncio.to_thread(save_code_search_receipt, path, self.source.workspace, report,
+                                              elapsed_ms=elapsed_ms, observed_at=observed_at)
+        except FileExistsError:
+            self.status.set_text("Receipt path already exists · enter a new path")
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.status.set_text(plain_output(str(exc)))
+        else:
+            self._leave_receipt()
+            digest = receipt["sha256"]
+            self.status.set_text(f"Saved search receipt · {receipt['count']} hits")
+            self.detail.set_text(plain_output(f"{path}\n{digest}\n\n"
+                                             f"wairu index verify {shlex.quote(str(path))} --expect {digest}"))
+            self.detail.scroll_to_line(0)
         finally:
             self.pending = None
 
@@ -218,7 +290,7 @@ class CodeSearchView(Stack):
         self.detail.scroll_to_line(0)
 
     def _stage(self, index):
-        if index is not None and self.pending is None and self.index_choices is None:
+        if index is not None and self.pending is None and self.index_choices is None and self.receipt_query is None:
             self.status.set_text("Checking source revision…")
             self.pending = asyncio.create_task(self._stage_excerpt(self.hits[index]))
 

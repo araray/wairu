@@ -3,13 +3,14 @@
 import hashlib
 import json
 import os
+import stat
 import sys
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
 
 from wairu.repl.commands import REPLCommandHandler
-
 
 _SEARCH_TERMINAL = """import asyncio
 from pathlib import Path
@@ -164,10 +165,12 @@ def test_quote_checks_the_exact_live_or_indexed_span(tmp_path, indexed):
 def test_avui_search_revalidates_the_excerpt_and_stages_it_without_sending(tmp_path):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
+    from wairu.sessions.code_search_receipt import verify_code_search_receipt
 
     source = tmp_path / "native.py"
     source.write_text("reconcile_receipt = 'ORIGINAL-SEARCH-EVIDENCE'\n")
     submitted = tmp_path / "submitted.txt"
+    saved = tmp_path / "search receipt.json"
     opened = tmp_path / "opened.json"
     editor = tmp_path / "code"
     editor.write_text(
@@ -176,8 +179,11 @@ def test_avui_search_revalidates_the_excerpt_and_stages_it_without_sending(tmp_p
         "Path('opened.json').write_text(json.dumps(sys.argv[1:]))\n"
     )
     editor.chmod(0o700)
+    changed_at = None
 
     def change_and_select():
+        nonlocal changed_at
+        changed_at = datetime.now(UTC)
         source.write_text("reconcile_receipt = 'UPDATED-SEARCH-EVIDENCE'\n")
         return b"\x0f"
 
@@ -195,7 +201,12 @@ def test_avui_search_revalidates_the_excerpt_and_stages_it_without_sending(tmp_p
     run_terminal_case([sys.executable, "-B", "-c", _SEARCH_TERMINAL], env, [
         (b"Enter sends", command),
         (b"ORIGINAL-SEARCH-EVIDENCE", change_and_select),
-        (b"Source changed since the search", b"\x1b"),
+        (b"Source changed since the search", b"\x1bOR"),
+        (b"Enter saves receipt", b"search receipt.json\r"),
+        ((b"Saved search receipt", b"wairu index verify"), b"\x1bOR"),
+        (b"Enter saves receipt", b"search receipt.json\r"),
+        (b"Receipt path already exists", b"\x1b"),
+        (b"Enter inspect", b"\x1b"),
         (b"Enter sends", command),
         (b"UPDATED-SEARCH-EVIDENCE", b"\x0f"),
         (b"Opened native.py at line 1", verify_launch),
@@ -208,6 +219,11 @@ def test_avui_search_revalidates_the_excerpt_and_stages_it_without_sending(tmp_p
     assert f'Search excerpt from "native.py" lines 1-1 (sha256:{digest})' in prompt
     assert "reconcile_receipt = 'UPDATED-SEARCH-EVIDENCE'" in prompt
     assert "ORIGINAL-SEARCH-EVIDENCE" not in prompt
+    receipt = verify_code_search_receipt(saved, source_root=tmp_path)
+    assert stat.S_IMODE(saved.stat().st_mode) == 0o600 and receipt["receipt_verified"]
+    assert receipt["source_checks"] == [{"rank": 1, "path": "native.py", "status": "stale"}]
+    assert receipt["hits"][0]["excerpt"] == "reconcile_receipt = 'ORIGINAL-SEARCH-EVIDENCE'"
+    assert datetime.fromisoformat(receipt["search"]["observed_at"]) <= changed_at
 
 
 def test_avui_search_panel_keeps_the_prompt_and_adds_multiple_verified_excerpts(tmp_path):
@@ -261,6 +277,7 @@ async def test_avui_search_pins_a_retained_keyword_generation_until_scope_change
 
     from tests.unit.test_avui_app import ReviewSession, wait_for
     from wairu.sessions.code_index_job import prepare_index_request, run_index_build
+    from wairu.sessions.code_search_receipt import verify_code_search_receipt
     from wairu.tui.avui_app import WairuAvui
 
     monkeypatch.chdir(tmp_path)
@@ -302,6 +319,14 @@ async def test_avui_search_pins_a_retained_keyword_generation_until_scope_change
             await wait_for(lambda: view.report and view.report["query"] == query)
             assert view.report["generation"] == older["generation"]
             assert [hit["file_path"] for hit in view.hits] == ["old.py"]
+        key("F3")
+        await wait_for(lambda: view.receipt_query is not None)
+        view.query.set_value("retained.json")
+        key("Enter")
+        await wait_for(lambda: view.receipt_query is None and view.pending is None)
+        receipt = verify_code_search_receipt(tmp_path / "retained.json", source_root=tmp_path)
+        assert receipt["scope"]["generation"] == older["generation"] and receipt["source_verified"]
+        assert view.query.value == "revision evidence"
         backend.push_event(emitter.emit("input.text", {"text": " "}))
         await wait_for(lambda: len(view.added) == 1)
         key("F2")

@@ -238,7 +238,10 @@ def _has_relative_resolution(hits):
     return any("resolution" in edge for hit in hits for edge in hit.get("relationships", ()))
 
 
-def save_code_search_receipt(path: Path, workspace: Path, report: dict, *, elapsed_ms: int) -> dict:
+def save_code_search_receipt(
+    path: Path, workspace: Path, report: dict, *, elapsed_ms: int, observed_at: datetime | None = None,
+) -> dict:
+    """Write verified evidence, retaining the observation time when exported later."""
     _check(report["status"] == "success" and len(report["results"]) == report["count"],
            "A receipt requires a successful workspace search")
     scope = {
@@ -250,7 +253,7 @@ def save_code_search_receipt(path: Path, workspace: Path, report: dict, *, elaps
         "strategy_selected": report.get("strategy_selected", report["strategy_requested"]),
         "query_sha256": byte_revision(report["query"].encode()),
         "withheld": dict(Counter(row["status"] for row in report["withheld"])),
-        "observed_at": datetime.now(UTC).isoformat(timespec="milliseconds"),
+        "observed_at": (observed_at or datetime.now(UTC)).isoformat(timespec="milliseconds"),
         "elapsed_ms": elapsed_ms,
     }
     schema = MIXED_SCHEMA if search["strategy_selected"] == LOCAL_STALE_OVERLAY else SCHEMA

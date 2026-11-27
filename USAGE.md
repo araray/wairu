@@ -8084,6 +8084,12 @@ in your editor. Use Ctrl+F again to refine the query or Esc to return to the
 prompt. `/search` opens the same panel and `/search QUERY` runs an initial search
 you can refine there.
 
+Press **F3** after a successful search to save the displayed results as a
+private JSON receipt. Enter a new file path. Wairu saves the original excerpts,
+search time, and generation without rerunning retrieval. The panel shows the
+receipt digest and a `wairu index verify` command. Add `--checkout DIRECTORY`
+when verifying to check whether the saved excerpts still match the files.
+
 Press **F2** inside the panel to browse published keyword indexes across
 collections in this checkout. Select an active or retained generation to pin
 subsequent queries to that snapshot. These queries use local keyword ranking

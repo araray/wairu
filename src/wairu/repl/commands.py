@@ -2063,7 +2063,7 @@ class REPLCommandHandler:
              help=("Search verified workspace code. /search QUERY [--path PATH] [--strategy STRATEGY] "
                    "[--collection NAME] [--generation ID] [--top N]\n"
                    "A path narrows live text search. Use --strategy regex for a regular expression.\n"
-                   "Open /search in AVUI to browse keyword indexes with F2."))
+                   "In AVUI, F2 browses keyword indexes and F3 saves the displayed search receipt."))
     async def _cmd_search(self, args: str) -> bool:
         from wairu.repl.code_search import format_workspace_search, search_workspace
 
