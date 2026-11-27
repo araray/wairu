@@ -2268,7 +2268,7 @@ class REPLCommandHandler:
             "/swarm status [BATCH]\n"
             "/swarm list [--before BATCH]    List saved batches in this workspace\n"
             "/swarm watch [BATCH|history]    Open the active roster, a saved roster or workspace history in AVUI.\n"
-            "F2 opens the active roster. Press m to message or c to stop.\n"
+            "F2 opens the active roster. Press m to message, c to stop, or r to retry in an owned saved roster.\n"
             "/swarm usage BATCH [--member N] [--generation G] [--attempts]\n"
             "/swarm timeline BATCH [--member N] [--capture FILE ...]\n"
             "/swarm lineage WORKER [--capture FILE ...] | tree BATCH [--before SEQUENCE]\n"
@@ -2282,8 +2282,8 @@ class REPLCommandHandler:
             "/swarm steer-worker WORKER TARGET GENERATION TEXT | wake-worker WORKER TARGET GENERATION TEXT\n"
             "/swarm revoke-peers GENERATION | revoke-peer-group ID | revoke-peer-wake GROUP GRANT\n"
             "/swarm accept REQUEST | activate REQUEST\n"
-            "/swarm resume BATCH [--member N] [--generation G] [--retry-unknown]\n"
-            "/swarm recover BATCH --generation G [--member N] [--retry-unknown] [--restart]\n"
+            "/swarm resume BATCH [--member N] [--generation G] [--at CURSOR] [--retry-unknown]\n"
+            "/swarm recover BATCH --generation G [--member N] [--at CURSOR] [--retry-unknown] [--restart]\n"
             "/swarm assignment BATCH MEMBER [--page N] [--sha256 DIGEST]\n"
             "/swarm brief BATCH [--member N[@GENERATION]] [--focus QUESTION]    Prepare a synthesis draft\n"
             "/swarm find QUERY [--batch BATCH] [--before CURSOR]    Search saved worker findings\n"
@@ -2474,12 +2474,13 @@ class REPLCommandHandler:
             recovering = tokens[0].lower() == "recover"
             if len(tokens) < 2:
                 generation = "--generation G" if recovering else "[--generation G]"
-                console.print(f"Usage: /swarm {tokens[0]} BATCH_ID {generation} [--member N] [--retry-unknown] [--restart]", markup=False)
+                console.print(f"Usage: /swarm {tokens[0]} BATCH_ID {generation} [--member N] "
+                              "[--at CURSOR] [--retry-unknown] [--restart]", markup=False)
             elif self.session.active_engine != "lite":
                 console.print("Local review workers require /engine lite.")
             else:
                 try:
-                    options = parse_retry_options(tokens[2:])
+                    options = parse_retry_options(tokens[2:], allow_cursor=True)
                     if recovering:
                         if "generation" not in options:
                             raise ValueError("/swarm recover requires the inspected --generation G")

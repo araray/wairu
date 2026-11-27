@@ -16,28 +16,51 @@ from wairu.sessions.journal import (
 SAVED_TOOL_REQUEST = "saved_tool_request"
 
 
-def parse_retry_options(tokens: list[str]) -> dict:
+def parse_retry_options(tokens: list[str], *, allow_cursor: bool = False) -> dict:
     options = {}
     members = []
+    numbers = {"--generation": "generation"}
+    if allow_cursor:
+        numbers["--at"] = "reviewed_at"
     it = iter(tokens)
     for flag in it:
         if flag == "--retry-unknown" and "retry_unknown" not in options:
             options["retry_unknown"] = True
         elif flag == "--restart" and "restart" not in options:
             options["restart"] = True
-        elif flag == "--member" or (flag == "--generation" and "generation" not in options):
+        elif flag == "--member" or (flag in numbers and numbers[flag] not in options):
             value = next(it, "")
-            if not value.isascii() or not value.isdecimal() or int(value) < 1:
+            if not value.isascii() or not value.isdecimal() or len(value) > 19 or int(value) < 1:
                 raise ValueError(f"{flag} requires a positive integer")
             if flag == "--member":
                 members.append(int(value))
             else:
-                options["generation"] = int(value)
+                options[numbers[flag]] = int(value)
         else:
             raise ValueError(f"Unexpected swarm resume option {flag}")
     if members:
         options["members"] = members
+    if "reviewed_at" in options and not (members and "generation" in options):
+        raise ValueError("Use --at with the reviewed --generation and at least one --member.")
     return options
+
+
+def foreground_retry_mode(journal, workspace, batch, parent):
+    """Find the original local recovery entry point for an owned root batch."""
+    with journal.transaction() as db:
+        opening = db.execute("""
+            SELECT e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+            WHERE s.workspace=? AND s.category='swarm' AND s.id=? AND s.parent=? AND e.kind='batch.opened'
+        """, (workspace, batch, parent)).fetchone()
+    if opening is None:
+        return None
+    manifest = json.loads(opening["body"])
+    effect = manifest.get("parent_effect") or {}
+    if manifest.get("session_id") != parent or manifest.get("operator_submission"):
+        return None
+    if any(key in effect for key in ("root_batch", "workflow", "goal")):
+        return None
+    return "recover" if "turn" in effect else "resume"
 
 
 def needs_replay_authority(member):

@@ -374,7 +374,24 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 peer.terminal(b"Ineligible swarm members")
                 assert len(script.requests) == requests_at_death
                 assert cli("swarm", "status", batch)["generation"] == retry_generation
-                peer.send(f"/swarm recover {batch} --generation {retry_generation} --member 2 --member 3 --retry-unknown\r".encode())
+                if cut == "partial-inline":
+                    peer.send(f"/swarm recover {batch} --generation {retry_generation} --at 1 "
+                              "--member 2 --member 3 --retry-unknown\r".encode())
+                    peer.terminal(b"The reviewed roster has changed")
+                    assert len(script.requests) == requests_at_death
+                    assert cli("swarm", "status", batch)["generation"] == retry_generation
+                    peer.send(f"/swarm watch {batch}\r".encode())
+                    peer.terminal(b"r Retry workers")
+                    peer.send(b"\x1b[B\x1b[B \x1b[B ")
+                    peer.read("the marked worker selection")
+                    peer.send(b"r")
+                    assert peer.terminal(b"Enter may incur another charge", b"Select or mark workers eligible",
+                                         b"Save or clear the chat draft", b"Finish the active turn",
+                                         b"Worker retry staged") == b"Enter may incur another charge"
+                    assert len(script.requests) == requests_at_death
+                    peer.send(b"\r")
+                else:
+                    peer.send(f"/swarm recover {batch} --generation {retry_generation} --member 2 --member 3 --retry-unknown\r".encode())
                 if cut == "partial-changed":
                     peer.terminal(b"Member 3: worker_source_changed")
                     refused = cli("swarm", "status", batch)

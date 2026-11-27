@@ -3060,6 +3060,7 @@ class WairuAvui:
 
     async def _open_swarm_roster(self, args="", *, scope=None, history=None, finding=None):
         from wairu.repl.commands import _escape_terminal_controls
+        from wairu.sessions.swarm_retry import foreground_retry_mode
         from wairu.sessions.tasks import ConversationTasks
         from wairu.tui.swarm_inspector import SwarmInspector
 
@@ -3082,6 +3083,7 @@ class WairuAvui:
             follow = None
             hold_dispatch = None
             background_tasks = None
+            stage_retry = None
             if owner is None and getattr(self.session, "session_id", None):
                 store = ConversationTasks.for_session(self.session)
                 with suppress(OSError, sqlite3.Error):
@@ -3089,6 +3091,13 @@ class WairuAvui:
                         follow = partial(self._follow_roster_result, store)
                         hold_dispatch = partial(self._hold_background_swarm_dispatch, store, scope[2])
                         background_tasks = store
+            swarm = getattr(self.session, "_swarm", None)
+            parent = getattr(self.session, "llmcore_session_id", None)
+            if (owner is None and background_tasks is None and swarm is not None
+                    and parent and self.session.active_engine == "lite"):
+                operation = await asyncio.to_thread(foreground_retry_mode, *scope, parent)
+                if operation == "recover" or (operation == "resume" and swarm.enabled):
+                    stage_retry = partial(self._stage_owned_swarm_retry, operation)
             view = SwarmInspector(*scope, close=self._close_swarm_roster, owner=owner,
                                   close_label="Esc history" if history is not None else "Esc chat",
                                   stage_comparison=self._stage_roster_comparison,
@@ -3096,7 +3105,8 @@ class WairuAvui:
                                   stage_result=self._stage_roster_result, review_result=self._review_roster_result,
                                   stage_brief=self._request_roster_brief, review_findings=self._review_roster_findings,
                                   follow_result=follow, hold_background_dispatch=hold_dispatch,
-                                  reuse_roster=self._request_swarm_reuse, background_tasks=background_tasks)
+                                  reuse_roster=self._request_swarm_reuse, background_tasks=background_tasks,
+                                  stage_retry=stage_retry)
             await view._update()
             if self._closing or (history is not None and self.swarm_history is not history):
                 return
@@ -3339,6 +3349,24 @@ class WairuAvui:
         self._close_swarm_roster(roster)
         if self.swarm_history is not None:
             self._finish_swarm_history(self.swarm_history)
+
+    def _stage_owned_swarm_retry(self, operation, roster, generation, cursor, members, unconfirmed):
+        if self._closing or self.swarm_roster is not roster:
+            return
+        if self.turn is not None and not self.turn.done():
+            roster.status.set_text("Finish the active turn before retrying these workers.")
+            return
+        if self.composer.value or self.composer.submission_pending or self._staged_images():
+            roster.status.set_text("Save or clear the chat draft before staging a worker retry.")
+            return
+        selection = " ".join(f"--member {ordinal}" for ordinal in members)
+        command = f"/swarm {operation} {roster.batch} --generation {generation} --at {cursor} {selection}"
+        if unconfirmed:
+            command += " --retry-unknown"
+        self._leave_roster_for_chat(roster)
+        self.composer.set_text(command)
+        self.status.set_text("Worker outcome unconfirmed · Enter may incur another charge" if unconfirmed else
+                             "Worker retry staged · Enter authorizes retry")
 
     def _launch_from_tasks(self, browser):
         from wairu.repl.swarm_launch import OperatorSwarmLaunch

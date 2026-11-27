@@ -1364,6 +1364,14 @@ from `wairu swarm status BATCH_ID`, then run the following in the parent session
 /swarm resume BATCH_ID --generation 2 --member 4 --member 7
 ```
 
+In the owning AVUI conversation, `/swarm watch BATCH_ID` opens the saved
+roster. Highlight a worker or mark several with Space, then press `r`.
+Wairu stages recovery in the chat composer with the inspected generation,
+journal cursor, and selected ordinals. Press Enter to authorize it. An
+unconfirmed attempt can incur another charge. If the roster changes before
+you send, reopen it and review the new selection. For an unrecorded parent,
+enable `/swarm on` first.
+
 Wairu checks every selection before starting the next generation. A stale generation,
 completed member or ineligible entry rejects the whole request. Previous summaries
 and unselected work keep their original positions. Add `--retry-unknown` only when you
