@@ -222,6 +222,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     rows.extend(await _background_swarm_budget_rows(session, budget))
     capacity, recovery, turn_phase, observed_route = None, None, None, None
     if recorded:
+        if _text(getattr(session, "required_check", None)):
+            rows.append(("Verifier for new turns", "Required · /verify"))
         plan, pending = await asyncio.gather(
             _read(session, "_session_plan"), _read(session, "_pending_recorded_turn"),
         )
@@ -470,6 +472,8 @@ def _read_recorded_provider_state(journal, workspace, parent, turn_id):
         turn.load_in(db)
         snapshot = turn_recovery_in(db, turn, live=live)
         rows = _turn_spending_rows(turn.budget_id, snapshot.get("spending"))
+        if check := snapshot.get("required_check"):
+            rows.append(("Required shell check", required_check_summary(check)))
         if route := snapshot.get("recorded_route"):
             rows.insert(0, recorded_route_row(route))
         counts = model_request_counts(db, turn, snapshot)

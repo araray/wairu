@@ -972,6 +972,31 @@ class REPLCommandHandler:
         return True
 
     @command(
+        "verify", options=("default", "off", "save"),
+        help=(
+            "Choose the required shell check for new coding turns\n"
+            "/verify           Show the current verifier\n"
+            "/verify COMMAND   Use the exact shell command, with normal tool approval\n"
+            "/verify off       Turn verification off for new turns\n"
+            "/verify save      Save the current selection as this checkout's default\n"
+            "/verify default   Load this checkout's saved default"
+        ),
+    )
+    async def _cmd_verify(self, args: str) -> bool:
+        try:
+            check = await self.session.select_required_check(args)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(_escape_terminal_controls(str(exc)), style="red"), soft_wrap=True)
+        else:
+            if args.casefold() == "save":
+                console.print("Workspace verifier saved." if check else "Workspace verifier cleared.")
+            if check is None:
+                console.print("Required shell check off for new turns.")
+            else:
+                console.print(Text(f"Required shell check for new turns\n{_escape_terminal_controls(check)}"), soft_wrap=True)
+        return True
+
+    @command(
         "model",
         aliases=("models",),
         options=("auto", "back", "default", "default show", "default save", "default clear", "find", "forget", "pick",

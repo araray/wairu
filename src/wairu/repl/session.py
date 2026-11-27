@@ -23,12 +23,12 @@ import sqlite3
 import sys
 import uuid
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext, suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from itertools import product
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
@@ -62,7 +62,13 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.deferred_tools import tool_schema_budget_from_config
 from wairu.sessions.journal import contract_digest, default_journal
-from wairu.sessions.required_check import required_check_failed, required_check_report
+from wairu.sessions.required_check import (
+    read_workspace_check,
+    required_check_failed,
+    required_check_report,
+    valid_check_command,
+    write_workspace_check,
+)
 from wairu.sessions.response_schema import ResponseSchema, response_failure_text
 from wairu.sessions.session_plans import format_plan, plan_command, plan_document, plan_pin, planning_instruction, read_plan
 from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule, require_guarded_chat
@@ -121,6 +127,7 @@ class FreshConversation:
     target_session: str | None = None
     reloading: bool = False
     tool_round_limit: int | None = None
+    required_check_override: str | Literal[False] | None = field(default=None, repr=False)
 
 
 class _UnavailableReply(str):
@@ -254,14 +261,15 @@ class REPLSession:
         response_schema: ResponseSchema | None = None,
         scoped_instructions_default: bool = False,
         tool_round_limit: int | None = None,
-        required_check: str | None = None,
+        required_check: str | Literal[False] | None = None,
     ):
         from wairu.repl.recovery import TurnRecovery
 
         self.config_path = config_path
         self.turn_recovery = TurnRecovery(self)
         self.response_schema = response_schema
-        self.required_check = required_check
+        self._required_check_override = required_check
+        self.required_check = required_check or None
         self._tool_round_limit = (
             max_tool_rounds_from_config({"max_tool_rounds": tool_round_limit}) if tool_round_limit is not None else None
         )
@@ -456,6 +464,8 @@ class REPLSession:
         # status line report a concrete value.  Runtime /engine still overrides.
         if self._engine_override is None:
             self._engine_override = self._config_default_engine()
+        if self._record_coding_turns and self.active_engine == "lite" and self._required_check_override is None:
+            self.required_check = await asyncio.to_thread(read_workspace_check, default_journal(), str(Path.cwd().resolve()))
 
         # F3: load the project context (WAIRU.md) once for this session.
         self._project_context_block = self._build_project_context_block()
@@ -966,7 +976,7 @@ class REPLSession:
     def select_conversation(self, selection: "SessionSelection") -> None:
         """Reopen a workspace conversation through the terminal launcher."""
         self.check_conversation_switch()
-        self.session_selection = selection
+        self.session_selection = replace(selection, required_check_override=self._required_check_override)
 
     async def check_profile_reload(self) -> None:
         from wairu.repl.config_reload import check_conversation_reload
@@ -1004,8 +1014,31 @@ class REPLSession:
             target_session=target_session,
             reloading=reloading,
             tool_round_limit=self._tool_round_limit,
+            required_check_override=self._required_check_override,
         )
         return pending
+
+    async def select_required_check(self, value: str) -> str | None:
+        """Set the exact verifier for subsequent turns or manage the checkout default."""
+        if not value:
+            return self.required_check
+        if not self._record_coding_turns or self.active_engine != "lite":
+            raise ValueError("Required shell checks use recorded Lite. Start Wairu with --record-turns.")
+        action = value.casefold()
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        if action == "save":
+            await asyncio.to_thread(write_workspace_check, journal, workspace, self.required_check)
+        elif action == "default":
+            self.required_check = await asyncio.to_thread(read_workspace_check, journal, workspace)
+            self._required_check_override = None
+        elif action == "off":
+            self.required_check = None
+            self._required_check_override = False
+        elif valid_check_command(value):
+            self.required_check = self._required_check_override = value
+        else:
+            raise ValueError("Enter a nonempty shell command of at most 8192 characters.")
+        return self.required_check
 
     async def _session_plan(self, *, execution=False):
         return await asyncio.to_thread(

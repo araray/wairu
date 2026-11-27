@@ -83,6 +83,7 @@ from wairu.sessions.journal import JournalConflict, contract_digest, default_jou
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.managed_jobs import START_MANAGED_JOB
 from wairu.sessions.process_jobs import START_TERMINAL, TERMINAL_CONTROL_TOOLS, ProcessJobs
+from wairu.sessions.required_check import required_check_summary
 from wairu.sessions.session_plans import format_plan, plan_address, plan_command, read_plan
 from wairu.sessions.swarm_parent import coding_swarm_effects
 from wairu.sessions.tool_outcomes import tool_effect_ok
@@ -334,6 +335,9 @@ class EditorTurn:
 
     async def send_steering(self, turn, command_id, text):
         await self.send_text(f"Steer · {text}", user=True, message_id=f"{turn}/steering/{command_id}")
+
+    async def send_verification(self, turn, check):
+        await self.send_text(f"Required shell check {required_check_summary(check)}.", message_id=f"{turn}/verification")
 
     async def token(self, delta):
         await self.sync_tools()
@@ -865,6 +869,8 @@ class WairuAcp:
                         text = background_answer_text(text)
                     address = f"attempt/{row['attempt_seq']}" if kind == TOOL_TEXT_KIND else kind
                     await bridge.send_text(text, user=kind == "turn.opened", message_id=f"{turn}/{address}")
+                    if check := row.get("required_check"):
+                        await bridge.send_verification(turn, check)
                 elif kind in ("approval.requested", "tool.result") and "step" in row and "call_id" in row:
                     identifier = _tool_id(turn, row["step"], row["call_id"])
                     status = ("pending" if kind == "approval.requested" else
@@ -1687,6 +1693,9 @@ class WairuAcp:
                 await bridge.send_text(response[len(streamed):], message_id=bridge.stream_id)
             else:
                 await bridge.send_text(response, message_id=f"{receipts.id}/turn.closed")
+        if check := receipts.closed.get("required_check"):
+            meta["wairu.dev/requiredCheck"] = check
+            await bridge.send_verification(receipts.id, check)
         for row in bridge.steering:
             await bridge.send_steering(row["turn_id"], row["command_id"], row["content"])
         if receipts.background_questions and (

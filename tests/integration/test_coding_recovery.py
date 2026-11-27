@@ -1582,6 +1582,7 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
 
     from wairu.host.transcript import read_conversation
     from wairu.repl.transcript import recorded_turn_rows
+    from wairu.sessions.required_check import read_workspace_check, write_workspace_check
     from wairu.sessions.session_history import recorded_transcript_ranges
 
     workspace = tmp_path / "checkout"
@@ -1606,11 +1607,22 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
         config.write_text('[wairu]\ndefault_provider="offline-startup"\n' + profile.replace(f'api_key="{fixture.KEY}"\n', ""))
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         command = [str(entry), *flags[:2], "run"]
+        next_verifier = f"{verifier} --next"
+        if exit_code:
+            write_workspace_check(journal, str(workspace), next_verifier)
+        launch_check = ["--require-check", verifier] if exit_code else []
 
-        with Peer([*command, "--require-check", verifier, "--session", "owner"], env, workspace, 55,
+        with Peer([*command, *launch_check, "--session", "owner"], env, workspace, 65,
                   tmp_path / "required-check.log") as peer:
             peer.terminal(b"No active model. Use /model")
             peer.terminal(b"Enter sends")
+            if not exit_code:
+                peer.send(f"/verify {verifier}\r".encode())
+                peer.terminal(b"Required shell check for new turns")
+                peer.send(b"/verify save\r")
+                peer.terminal(b"Workspace verifier saved.")
+                assert read_workspace_check(journal, str(workspace)) == verifier
+                assert not script.requests and not counter.exists()
             peer.send(f"/model deepseek:{fixture.MODEL}\r".encode())
             peer.terminal(b"Route selected")
             peer.send(fixture.PROMPT.encode() + b"\r")
@@ -1636,6 +1648,7 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
                 assert peer.process.wait(timeout=10) == 0
 
         if not exit_code:
+            write_workspace_check(journal, str(workspace), next_verifier)
             with Peer([*command, "--resume-turn", turn_id], env, workspace, 45,
                       tmp_path / "resumed-check.log") as peer:
                 peer.terminal(b"/allow 1")
@@ -1647,6 +1660,9 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
                 peer.send(b"/usage last\r")
                 peer.terminal(b"Required shell check")
                 peer.terminal(line)
+                peer.send(b"/verify\r")
+                peer.terminal(b"Required shell check for new turns")
+                peer.terminal(next_verifier.encode())
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
 

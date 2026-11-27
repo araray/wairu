@@ -4791,6 +4791,15 @@ read-only catalog. Use `wairu-next run --resume-turn ID` to reopen an interrupte
 turn with its saved verifier and approval. A recorded shell exit is reused on
 recovery. The command is sent to the model and stored in the private journal.
 
+In a recorded Lite terminal, `/verify` shows the current command and
+`/verify python -m pytest -q` changes it for new turns. Use `/verify save`
+to save the default for recorded Lite sessions in this working directory,
+including ACP. `--require-check` overrides that default for the terminal.
+Use `/verify default` to reload it, or `/verify off` to disable the check for
+this terminal. Saving while it is off clears the default.
+`/status` shows whether verification is enabled and whether the current turn
+has a pending check. `/usage last` shows the latest recorded outcome.
+
 #### Generate workspace instructions
 
 Run `/init` after selecting a model. Wairu inspects the project and proposes

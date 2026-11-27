@@ -21,7 +21,7 @@ import logging
 import sqlite3
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
 
 from rich.console import Console
 from rich.markup import escape
@@ -320,7 +320,8 @@ async def _run_conversations(**options) -> None:
             options.pop("fresh", None)
             options.update(session_id=selection.session_id, resume_turn=selection.turn_id, record_turns=True,
                            engine="lite", provider=None, model=None, persona=None, budget=None, pool=None,
-                           launch_effort=None, conversation_resume=True)
+                           launch_effort=None, conversation_resume=True,
+                           required_check=selection.required_check_override)
             options.pop("named_launch_route", None)
             if selection.draft:
                 options["resume_draft"] = selection.draft
@@ -360,7 +361,7 @@ async def _run_interactive(
     response_schema: "ResponseSchema | None" = None,
     scoped_instructions_default: bool = False,
     tool_round_limit: int | None = None,
-    required_check: str | None = None,
+    required_check: str | Literal[False] | None = None,
 ) -> SessionSelection | FreshConversation | None:
     """
     Run the interactive session.
@@ -378,6 +379,7 @@ async def _run_interactive(
         provider, model, persona, engine = fresh.provider, fresh.model, fresh.persona, fresh.engine
         record_turns, budget, pool = fresh.record_turns, fresh.budget, fresh.pool
         tool_round_limit = fresh.tool_round_limit
+        required_check = fresh.required_check_override
         launch_effort = None
         named_launch_route = None
         if fresh.reloading and budget is None:

@@ -136,6 +136,38 @@ async def test_registry_drives_help_and_alias_completion(capsys):
     assert "Matches /model" in capsys.readouterr().out
 
 
+async def test_verify_command_keeps_shell_quoting_and_saves_only_the_current_checkout(tmp_path, monkeypatch, capsys):
+    from wairu.repl.session import REPLSession
+    from wairu.sessions.required_check import read_workspace_check
+    from wairu.sessions.session_history import SessionSelection
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    session = REPLSession(engine="lite", record_turns=True)
+    handler = REPLCommandHandler(session)
+    journal = default_journal()
+    assert await handler.handle("/verify")
+    assert "off for new turns" in capsys.readouterr().out and not journal.path.exists()
+    command = "python -m pytest -k 'smoke and not slow'"
+    assert await handler.handle(f"/verify {command}")
+    assert command in capsys.readouterr().out and not journal.path.exists()
+    assert await handler.handle("/verify save")
+    assert "Workspace verifier saved." in capsys.readouterr().out
+    assert read_workspace_check(journal, str(tmp_path)) == command
+    assert read_workspace_check(journal, str(tmp_path / "other")) is None
+    assert await handler.handle("/verify off")
+    assert "off for new turns" in capsys.readouterr().out
+    session.select_conversation(SessionSelection("different", None))
+    assert session.session_selection.required_check_override is False
+    assert await handler.handle("/verify default")
+    assert session.required_check == command
+    assert await handler.handle("/verify " + "x" * 8193)
+    assert "8192" in capsys.readouterr().out and session.required_check == command
+    assert await handler.handle("/verify off") and await handler.handle("/verify save")
+    assert "Workspace verifier cleared." in capsys.readouterr().out
+    assert read_workspace_check(journal, str(tmp_path)) is None
+
+
 async def test_malformed_credential_command_never_reaches_the_auth_handler(capsys, monkeypatch):
     from wairu import credentials
 

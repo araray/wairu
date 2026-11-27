@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import shlex
 import sqlite3
 import stat
 import sys
@@ -472,7 +473,16 @@ def _read_followup(workspace, origin, turn_id):
     return followup
 
 
-async def test_acp_applies_one_approved_edit_and_replays_after_restart(workspace):
+@pytest.mark.parametrize("verification", [None, "passed", "missing"])
+async def test_acp_applies_one_approved_edit_and_replays_after_restart(workspace, verification):
+    from wairu.sessions.required_check import write_workspace_check
+
+    if verification:
+        command = shlex.join([sys.executable, "verify.py"])
+        if verification == "missing":
+            command += " --exact"
+        journal = SessionJournal(workspace / ".local/share/wairu/journal")
+        write_workspace_check(journal, str(workspace), command)
     client = EditorClient(workspace)
     async with _connection(workspace, client) as (connection, _):
         session_id = await _new(connection, workspace)
@@ -484,6 +494,9 @@ async def test_acp_applies_one_approved_edit_and_replays_after_restart(workspace
         assert "wairu.dev/trace" not in result.field_meta
     turn = _turn(workspace, session_id)
     assert turn.opened["editor_buffer_guard"] is True and turn.closed["response"] == "Verified the edit."
+    check = result.field_meta.get("wairu.dev/requiredCheck")
+    assert check == turn.closed.get("required_check")
+    assert (check["status"] if check else None) == verification
     assert client.buffer_reads == [str(workspace / "answer.py")]
 
     def assistant_rows(editor):
@@ -493,7 +506,13 @@ async def test_acp_applies_one_approved_edit_and_replays_after_restart(workspace
                 rows[update.message_id] = rows.get(update.message_id, "") + update.content.text
         return list(rows.items())
 
-    *prefaces, (_, final) = assistant_rows(client)
+    live_rows = assistant_rows(client)
+    verification_rows = []
+    if verification:
+        label = "passed (exit 0)" if verification == "passed" else "missing"
+        verification_rows.append((f"{turn.id}/verification", f"Required shell check {label}."))
+        assert live_rows.pop() == verification_rows[0]
+    *prefaces, (_, final) = live_rows
     assert final == "Verified the edit."
     assert len(prefaces) == 3 and all(text == "Preparing a tool call. " for _, text in prefaces)
     assert all(identity.startswith(f"{turn.id}/attempt/") for identity, _ in prefaces)
@@ -508,11 +527,11 @@ async def test_acp_applies_one_approved_edit_and_replays_after_restart(workspace
         await _initialize(connection)
         await connection.load_session(session_id=session_id, cwd=str(workspace), mcp_servers=[])
     assert _messages(replay, "user_message_chunk") == PROMPT
-    assert assistant_rows(replay) == [*prefaces, (f"{turn.id}/turn.closed", "Verified the edit.")]
+    assert assistant_rows(replay) == [*prefaces, (f"{turn.id}/turn.closed", "Verified the edit."), *verification_rows]
     order = [update.session_update for _, update in replay.updates if update.session_update in {
         "agent_message_chunk", "tool_call",
     }]
-    assert order == ["agent_message_chunk", "tool_call"] * 3 + ["agent_message_chunk"]
+    assert order == ["agent_message_chunk", "tool_call"] * 3 + ["agent_message_chunk"] * (1 + len(verification_rows))
     assert not replay.permissions and (workspace / "requests").read_text().splitlines() == ["request"] * 4
 
 

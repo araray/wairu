@@ -8,6 +8,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import date
+from typing import Literal
 from uuid import uuid4
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
@@ -198,6 +199,7 @@ class SessionSelection:
     session_id: str
     turn_id: str | None
     draft: str = field(default="", repr=False)
+    required_check_override: str | Literal[False] | None = field(default=None, repr=False, compare=False)
 
 
 class UnknownRecordedSession(ValueError):

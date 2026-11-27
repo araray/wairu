@@ -1,14 +1,62 @@
 """Derive a verification outcome from the recorded local shell exit."""
 
-from wairu.sessions.journal import contract_digest
+import json
+from uuid import NAMESPACE_URL, uuid5
+
+from wairu.sessions.journal import UninitializedJournal, contract_digest
 
 EXIT_REQUIRED_CHECK_FAILED = 9
 REQUIRED_CHECK_TURN_VERSION = 27
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 28
+_WORKSPACE_CHECK = "workspace-required-check"
 
 
 def valid_check_command(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip()) and "\0" not in value and len(value) <= 8192
+
+
+def _workspace_check_row(db, workspace, stream):
+    return db.execute("""
+        SELECT e.seq,e.body FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
+        WHERE s.id=? AND s.workspace=? AND s.category=? AND s.parent=''
+    """, (stream, workspace, _WORKSPACE_CHECK)).fetchone()
+
+
+def _read_workspace_check(row):
+    if row is None:
+        return None
+    body = json.loads(row["body"])
+    if (not isinstance(body, dict) or body.keys() != {"command"}
+            or (body["command"] is not None and not valid_check_command(body["command"]))):
+        raise ValueError("Invalid saved workspace shell check")
+    return body["command"]
+
+
+def read_workspace_check(journal, workspace: str) -> str | None:
+    """Read the owner-selected verifier for this checkout without creating state."""
+    stream = uuid5(NAMESPACE_URL, f"wairu:{_WORKSPACE_CHECK}:{workspace}").hex
+    try:
+        with journal.transaction() as db:
+            return _read_workspace_check(_workspace_check_row(db, workspace, stream))
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+
+
+def write_workspace_check(journal, workspace: str, command: str | None) -> None:
+    if command is not None and not valid_check_command(command):
+        raise ValueError("Enter a nonempty shell command of at most 8192 characters.")
+    if command is None and not journal.path.is_file():
+        return
+    stream = uuid5(NAMESPACE_URL, f"wairu:{_WORKSPACE_CHECK}:{workspace}").hex
+    with journal.transaction(write=True) as db:
+        row = _workspace_check_row(db, workspace, stream)
+        if _read_workspace_check(row) == command:
+            return
+        tail = row["seq"] if row is not None else 0
+        journal.append_in_transaction(
+            db, stream=stream, workspace=workspace, parent="", category=_WORKSPACE_CHECK,
+            expected_tail=tail, command=f"check/{tail + 1}", kind="check.selected", body={"command": command},
+        )
 
 
 def required_check_failed(report: dict | None) -> bool:
