@@ -3609,6 +3609,7 @@ def run_cli_with_fixture_provider():
 
     backend = AsyncMock(spec=BaseProvider)
     backend.get_name.return_value = "fixture"
+    backend.chat_destination_revision.return_value = None
     backend.default_model = "model"
     backend.get_max_context_length.return_value = 32000
     backend.get_supported_parameters.return_value = {"max_tokens": {}}
