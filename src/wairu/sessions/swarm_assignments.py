@@ -74,6 +74,24 @@ def display_assignment_text(text):
     return "".join(char if char.isprintable() or char in "\n\t" else ascii(char)[1:-1] for char in text)
 
 
+def recorded_worker_prompt(opened, item, ordinal):
+    """Use the same admitted prompt when inspecting or resuming a worker."""
+    if opened.get("continuations"):
+        prompts = opened.get("member_prompts")
+        if not isinstance(prompts, list) or len(prompts) < ordinal or not isinstance(prompts[ordinal - 1], str):
+            raise ValueError("The swarm admission has no saved prompt for this worker.")
+        return prompts[ordinal - 1]
+    template = opened.get("prompt_template")
+    if template is None:
+        return item
+    from wairu.plugins.swarm import ITEM
+
+    if not isinstance(template, str) or ITEM not in template:
+        raise ValueError("The swarm admission has an invalid worker template.")
+    goal = (opened.get("parent_effect") or {}).get("goal")
+    return template.replace(ITEM, item, 1 if goal else -1)
+
+
 @dataclass(frozen=True)
 class WorkerAssignment:
     batch: str
@@ -117,13 +135,19 @@ def read_worker_assignment(journal, workspace, batch, ordinal, *, digest=None):
     events = journal.events(workspace, "swarm", batch, limit=1)
     if not events or events[0]["seq"] != 1 or events[0]["kind"] != "batch.opened":
         raise ValueError("This swarm has no saved admission.")
-    items = events[0]["body"].get("items")
+    opened = events[0]["body"]
+    items = opened.get("items")
     if not isinstance(items, list) or not 1 <= ordinal <= len(items) or not isinstance(items[ordinal - 1], str):
         raise ValueError("Unknown swarm member.")
-    text = items[ordinal - 1]
+    item = items[ordinal - 1]
+    text = recorded_worker_prompt(opened, item, ordinal)
     observed = sha256(text.encode("utf-8")).hexdigest()
     if digest is not None and observed != digest:
-        raise ValueError("The recorded assignment does not match that SHA-256.")
+        # Older readers pinned the item on its own. Keep those explicit links
+        # usable while new inspections open the expanded assignment.
+        if sha256(item.encode("utf-8")).hexdigest() != digest:
+            raise ValueError("The recorded assignment does not match that SHA-256.")
+        return WorkerAssignment(batch, ordinal, digest, _split_pages(item))
     return WorkerAssignment(batch, ordinal, observed, _split_pages(text))
 
 

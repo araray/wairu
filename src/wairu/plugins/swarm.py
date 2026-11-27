@@ -1837,12 +1837,10 @@ class LocalSwarm:
                 if destinations := (manifest.get("operator_submission") or {}).get("destinations"):
                     await asyncio.to_thread(self._require_background_destinations, routes, destinations)
                 await verify_worker_efforts(self.dispatcher._llmcore, routes)
+                from wairu.sessions.swarm_assignments import recorded_worker_prompt
+
                 items = [m["item"] for m in selected]
-                prompts = (
-                    [manifest["member_prompts"][n - 1] for n in ordinals]
-                    if sources
-                    else [manifest["prompt_template"].replace(ITEM, item, 1 if goal_round else -1) for item in items]
-                )
+                prompts = [recorded_worker_prompt(manifest, item, n) for item, n in zip(items, ordinals, strict=True)]
                 receipt.tail = roster["through_seq"]
                 receipt.generation = generation if attached else roster["generation"] + 1
                 duration = workflow_review["timeout_seconds"] if workflow_review else GENERATION_SECONDS

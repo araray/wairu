@@ -7,9 +7,29 @@ from typer.testing import CliRunner
 
 from wairu.cli.commands.swarm import app
 from wairu.sessions.journal import default_journal
+from wairu.sessions.swarm_assignments import read_worker_assignment
 from wairu.sessions.swarm_changes import capture_git_assignments
 from wairu.sessions.swarm_receipts import SwarmReceipts
 from wairu.sessions.swarm_view import swarm_batch_report
+
+
+async def test_template_assignment_reopens_expanded_text_and_preserves_old_item_links(tmp_path):
+    from wairu.sessions.journal import SessionJournal
+
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    batch = SwarmReceipts(journal, workspace, "owner")
+    item = "src/parser.py {{item}}"
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": batch.parent, "description": "Review", "items": [item],
+        "prompt_template": "Inspect {{item}}. Verify {{item}}.",
+    })
+    prompt = f"Inspect {item}. Verify {item}."
+    assignment = read_worker_assignment(journal, workspace, batch.id, 1)
+    assert assignment.record(1)["text"] == prompt
+    assert assignment.digest == hashlib.sha256(prompt.encode()).hexdigest()
+    old_digest = hashlib.sha256(item.encode()).hexdigest()
+    assert read_worker_assignment(journal, workspace, batch.id, 1, digest=old_digest).record(1)["text"] == item
 
 
 async def test_git_review_scopes_keep_index_worktree_and_merge_base_diffs_distinct(tmp_path):
