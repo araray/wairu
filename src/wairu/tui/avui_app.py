@@ -3004,7 +3004,8 @@ class WairuAvui:
                                   review_comparison=self._review_swarm_comparison,
                                   stage_result=self._stage_roster_result, review_result=self._review_roster_result,
                                   stage_brief=self._request_roster_brief, review_findings=self._review_roster_findings,
-                                  follow_result=follow, hold_background_dispatch=hold_dispatch)
+                                  follow_result=follow, hold_background_dispatch=hold_dispatch,
+                                  reuse_roster=self._request_swarm_reuse)
             await view._update()
             if self._closing or (history is not None and self.swarm_history is not history):
                 return
@@ -3257,6 +3258,23 @@ class WairuAvui:
             except ValueError as exc:
                 browser.hint.set_text(plain_output(str(exc)))
 
+    def _request_swarm_reuse(self, roster):
+        if (not self._closing and self.swarm_roster is roster and self.swarm_launch_view is None
+                and (self.inspection is None or self.inspection.done())):
+            self.inspection = asyncio.create_task(self._open_swarm_reuse(roster))
+
+    async def _open_swarm_reuse(self, roster):
+        from wairu.repl.swarm_launch import OperatorSwarmLaunch
+
+        try:
+            launch = OperatorSwarmLaunch.for_session(self.session, f"--reuse {roster.batch}")
+            await launch.capture_reused_assignments()
+            if not self._closing and self.swarm_roster is roster and roster.surface.visibility is Visibility.VISIBLE:
+                self._open_swarm_launch(launch, from_roster=roster)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if self.swarm_roster is roster:
+                roster.status.set_text(plain_output(str(exc)))
+
     def _open_swarm_launch(self, launch, *, from_tasks=None, from_roster=None, reviewer=None):
         from wairu.tui.swarm_launch_view import SwarmLaunchView
 
@@ -3279,9 +3297,13 @@ class WairuAvui:
             self._show_top_view()
             from_roster.surface.set_visibility(Visibility.VISIBLE)
             result_view = from_roster.result_view
-            tree.focus_manager.request_focus(result_view.text, "swarm-follow-up-return")
+            focus = result_view.text if result_view is not None else from_roster.graph.tree_view
+            tree.focus_manager.request_focus(focus, "swarm-launch-return")
             if receipt:
-                result_view.show_hint(f"Follow-up queued · {receipt.batch}")
+                if result_view is not None:
+                    result_view.show_hint(f"Follow-up queued · {receipt.batch}")
+                else:
+                    from_roster.status.set_text(f"Background swarm {receipt.batch} queued")
         elif from_tasks is None:
             self._unmount_view(view)
         else:

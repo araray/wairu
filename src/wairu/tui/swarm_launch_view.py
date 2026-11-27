@@ -47,6 +47,7 @@ class SwarmLaunchView(Stack):
         self.role_overrides = {}
         self.profile_overrides = {}
         self.worktree_overrides = {}
+        self.reused_destinations = {}
         self.assignment_divider = None
         self.choosing_worktree = False
         self._router = self._keys = self._observer = None
@@ -73,6 +74,9 @@ class SwarmLaunchView(Stack):
                 if not launch.flags.model:
                     self.model_overrides.update((task, route) for task, route in zip(reused.prompts, reused.routes, strict=True)
                                                 if route is not None)
+                    self.reused_destinations.update(
+                        (task, bindings) for task, bindings in zip(reused.prompts, reused.destinations, strict=True) if bindings
+                    )
                 if launch.flags.role is None:
                     self.role_overrides.update((task, role) for task, role in zip(reused.prompts, reused.roles, strict=True)
                                                if role is not None)
@@ -116,7 +120,7 @@ class SwarmLaunchView(Stack):
             return "Enter launches · F3 add model · F2 review models · F7 budget · Esc cancels"
         workers = "F2 profiles · F5 reload" if self.launch.reviewed_preset else "F2 workers · F3 shared route"
         budget = "" if self.launch.continued else " · F7 budget"
-        saved = "" if self.launch.change_assignments else " · F4 saved"
+        saved = "" if self.launch.change_assignments or self.launch.reused is not None else " · F4 saved"
         return f"Enter launches · {workers}{saved} · F6 presets{budget} · Esc cancels"
 
     def _update_sources(self):
@@ -565,6 +569,7 @@ class SwarmLaunchView(Stack):
                     self.selection.set_text(self._selection_text())
                 else:
                     self.model_overrides[task] = spec
+                    self.reused_destinations.pop(task, None)
         if index is None:
             self._return_to_editor()
         else:
@@ -730,6 +735,7 @@ class SwarmLaunchView(Stack):
         elif key == "F3" and not self.worker_tasks and self.launch.reviewed_preset is None and self.task is None:
             action = self._open_model_picker
         elif (key == "F4" and not self.worker_tasks and self.task is None and not self.launch.change_assignments
+              and self.launch.reused is None
               and not self.launch.flags.compare_models):
             action = self._open_saved_reviewers
         elif key == "F5" and self.launch.reviewed_preset and not self.worker_tasks and self.task is None:
@@ -776,6 +782,7 @@ class SwarmLaunchView(Stack):
             return
         task = self.worker_tasks[index]
         self.model_overrides.pop(task, None)
+        self.reused_destinations.pop(task, None)
         self.saved_model_routes.pop(task, None)
         self.role_overrides.pop(task, None)
         self.profile_overrides.pop(task, None)
@@ -843,6 +850,14 @@ class SwarmLaunchView(Stack):
                     if not all(models):
                         raise ValueError("Choose a model for each worker with F2.")
                     options["member_models"] = models
+                    expected = {}
+                    for task in tasks:
+                        if bindings := self.reused_destinations.get(task):
+                            route = self.model_overrides[task]
+                            if expected.setdefault(route, bindings) != bindings:
+                                raise ValueError("Workers have different saved destinations. Choose their routes again with F2.")
+                    if expected:
+                        options["expected_destinations"] = expected
                 worktrees = [self.worktree_overrides.get(task) for task in tasks]
                 if any(worktrees):
                     options["reviewed_worktrees"] = worktrees

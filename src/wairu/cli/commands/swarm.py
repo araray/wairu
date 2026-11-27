@@ -167,6 +167,7 @@ def _submit_operator(
     else:
         selector = args.pop("preset", None)
         args.pop("compare_models", None)
+        args.pop("expected_destinations", None)
         code_index = follow_review_index(journal, workspace, submission, args.pop("code_index", None))
         routes, roles = [], []
         if selector is None:

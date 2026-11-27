@@ -35,7 +35,7 @@ _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids",
     "model", "member_models", "role", "member_roles",
     "preset", "worker", "member_workers", "member_worktrees", "code_index", "member_timeout_seconds",
-    "compare_models",
+    "compare_models", "expected_destinations",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
@@ -196,6 +196,19 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         args["model"] = canonical_worker_route(args["model"])
     if "member_models" in args and not compare:
         args["member_models"] = [canonical_worker_route(route) for route in args["member_models"]]
+    if "expected_destinations" in args:
+        expected = args["expected_destinations"]
+        selected = set(args.get("member_models") or [args.get("model")])
+        if (not isinstance(expected, dict) or not expected or expected.keys() - selected
+                or compare or instructions or "preset" in args or any(
+                    not isinstance(bindings, dict) or not bindings or any(
+                        not isinstance(target, str) or len(target) > 512 or not target.isascii()
+                        or not target.isprintable() or "#" not in target
+                        or not isinstance(revision, str) or not re.fullmatch(r"[a-f0-9]{64}", revision)
+                        for target, revision in bindings.items()
+                    ) for bindings in expected.values()
+                )):
+            raise ValueError("Expected destinations must bind explicit fresh swarm routes.")
     try:
         # Refuse escaped lone surrogates before interacting with any model or journal.
         if compare:
@@ -220,6 +233,7 @@ class OperatorSubmission:
     source_pins: list | None = None
     worktrees: tuple[str, ...] = ()
     compare_models: bool = False
+    expected_destinations: dict | None = None
 
     @classmethod
     def bind(cls, workspace, request_id, args, budget, *, readers=None, destinations=None, source_pins=None,
@@ -240,7 +254,8 @@ class OperatorSubmission:
                 raise ValueError("Use distinct managed assignments and explicit routes for a writable swarm")
             request["worktrees"] = worktrees
         return cls(batch, contract_digest(request), readers=readers, destinations=destinations, source_pins=source_pins,
-                   worktrees=worktrees, compare_models=args.get("compare_models") is True)
+                   worktrees=worktrees, compare_models=args.get("compare_models") is True,
+                   expected_destinations=args.get("expected_destinations"))
 
     def record(self):
         if self.tower_plan is not None:

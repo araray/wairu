@@ -122,7 +122,7 @@ def _conversation_route(session) -> str | None:
 
 
 def _inline_submission(flags, default_route, tasks, continued, *, member_models=None, member_roles=None,
-                       reviewed_preset=None, member_workers=None, member_worktrees=None):
+                       reviewed_preset=None, member_workers=None, member_worktrees=None, expected_destinations=None):
     args = {"description": "Operator review", "prompt_template": "{{item}}", "items": list(tasks)}
     if flags.member_timeout is not None:
         args["member_timeout_seconds"] = flags.member_timeout
@@ -164,6 +164,8 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
         args["member_workers"] = member_workers
     if member_worktrees is not None:
         args["member_worktrees"] = member_worktrees
+    if expected_destinations:
+        args["expected_destinations"] = expected_destinations
     return validate_submission(args, preset=flags.preset)
 
 
@@ -512,10 +514,10 @@ class OperatorSwarmLaunch:
         return self.submit(assignments, **options).message()
 
     def submit(self, assignments=None, *, member_models=None, member_roles=None, member_workers=None,
-               reviewed_worktrees=None, route_scopes=None) -> SwarmLaunchReceipt:
+               reviewed_worktrees=None, route_scopes=None, expected_destinations=None) -> SwarmLaunchReceipt:
         if (assignments is not None) != self.guided or (
             not self.guided and any(value is not None for value in (member_models, member_roles, member_workers,
-                                                                  reviewed_worktrees, route_scopes))
+                                                                  reviewed_worktrees, route_scopes, expected_destinations))
         ):
             raise ValueError(_LAUNCH_USAGE)
         path = None
@@ -542,6 +544,7 @@ class OperatorSwarmLaunch:
                 self.flags, self.default_route, tasks, self.continued,
                 member_models=member_models, member_roles=member_roles, member_workers=member_workers,
                 reviewed_preset=self.reviewed_preset, member_worktrees=member_worktrees,
+                expected_destinations=expected_destinations,
             )
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         if args.get("resume_agent_ids"):
@@ -551,6 +554,8 @@ class OperatorSwarmLaunch:
             submission = OperatorSubmission.bind(jobs.workspace, self.request, args, budget)
 
         def preflight():
+            if expected_destinations:
+                self._check_reused_destinations(expected_destinations)
             if route_scopes:
                 from llmcore.api import LLMCore
 
@@ -584,6 +589,32 @@ class OperatorSwarmLaunch:
             **({"large_inline": True} if self.change_assignments else {}),
         )
         return SwarmLaunchReceipt(receipt["batch_id"], receipt.get("job_id"), budget)
+
+    def _check_reused_destinations(self, expected):
+        from llmcore.api import LLMCore
+
+        from wairu.config import llmcore_config_path
+        from wairu.repl.model_catalog import provider_config_scope, require_provider_scopes
+        from wairu.sessions.coding_pool import checked_destination
+
+        client = getattr(self.session, "_llmcore", None)
+        if client is None:
+            return  # The coordinator verifies the resolved routes before admission.
+        scopes = {}
+        message = "A saved worker destination changed. Use /reload or choose the worker's route again with F2."
+        try:
+            targets = {target: revision for bindings in expected.values() for target, revision in bindings.items()}
+            for target, revision in targets.items():
+                if checked_destination(client, target) != revision:
+                    raise ValueError(message)
+                instance = target.rsplit("#", 1)[1]
+                if scope := provider_config_scope(client, instance):
+                    scopes[instance] = scope
+            if scopes:
+                config = LLMCore.load_config(llmcore_config_path(self.config_path))
+                require_provider_scopes(config, scopes)
+        except (LLMCoreError, ValueError):
+            raise ValueError(message) from None
 
 
 def _preset_inputs(path, workspace):
@@ -638,8 +669,8 @@ def launch_operator_swarm(arguments: str, *, owner: str, config_path, inherited_
                           default_route: str | None = None) -> str:
     launch = OperatorSwarmLaunch(arguments, owner=owner, config_path=config_path,
                                  inherited_budget=inherited_budget, default_route=default_route)
-    if launch.flags.draft or launch.flags.watch:
-        raise ValueError("Open Wairu in AVUI to use --draft or --watch.")
+    if launch.flags.draft or launch.flags.watch or launch.flags.reuse is not None:
+        raise ValueError("Open Wairu in AVUI to use --draft, --watch or --reuse.")
     if launch.flags.changes is not None:
         asyncio.run(launch.capture_changes())
         return launch.queue(tuple(launch.change_assignments))

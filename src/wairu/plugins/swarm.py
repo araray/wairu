@@ -1354,6 +1354,10 @@ class LocalSwarm:
                 elif not guarded and routes and len(sources) < len(routes) and not (self.worker_preset or _wake_request):
                     fresh_routes = await asyncio.to_thread(self._pin_direct_worker_destinations, routes[len(sources):])
                     routes = routes[:len(sources)] + fresh_routes
+                if _operator_submission and (expected := _operator_submission.expected_destinations):
+                    observed = {route.grant: route.destination_bindings() for route in routes if route is not None}
+                    if any(observed.get(grant) != bindings for grant, bindings in expected.items()):
+                        raise ValueError("A saved worker destination changed. Choose the worker's route again.")
                 await verify_worker_efforts(self.dispatcher._llmcore, routes)
                 if assignments or writers:
                     target = None

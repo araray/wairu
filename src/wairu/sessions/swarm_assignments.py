@@ -17,13 +17,14 @@ class RecordedSwarmDraft:
     prompts: tuple[str, ...]
     routes: tuple[str | None, ...]
     roles: tuple[str | None, ...]
+    destinations: tuple[dict[str, str], ...]
 
 
 def read_recorded_swarm_draft(journal, workspace, batch) -> RecordedSwarmDraft:
     """Read fresh assignment presets from a settled independent swarm in this workspace."""
     from wairu.plugins.swarm import expand_swarm_prompts
     from wairu.sessions.swarm_roles import manifest_roles
-    from wairu.sessions.swarm_routes import MemberRoute, manifest_routes
+    from wairu.sessions.swarm_routes import manifest_routes
 
     try:
         batch = UUID(batch).hex
@@ -46,12 +47,13 @@ def read_recorded_swarm_draft(journal, workspace, batch) -> RecordedSwarmDraft:
     prompts = tuple(expand_swarm_prompts(data.get("description"), data.get("prompt_template"), data.get("items"), minimum=1))
     if any(not (char.isprintable() or char in "\n\t") for prompt in prompts for char in prompt):
         raise ValueError("This swarm contains assignment text that the terminal draft cannot represent.")
-    routes = []
-    for route in manifest_routes(data) or [None] * len(prompts):
-        routes.append(route.grant if isinstance(route, MemberRoute) else f"pool:{route.name}" if route else None)
+    routes = manifest_routes(data) or [None] * len(prompts)
     packets = manifest_roles(data) or [None] * len(prompts)
-    roles = [f"{packet['id']}@{packet['sha256']}" if packet else None for packet in packets]
-    return RecordedSwarmDraft(batch, prompts, tuple(routes), tuple(roles))
+    return RecordedSwarmDraft(
+        batch, prompts, tuple(route.grant if route else None for route in routes),
+        tuple(f"{packet['id']}@{packet['sha256']}" if packet else None for packet in packets),
+        tuple(route.destination_bindings() if route else {} for route in routes),
+    )
 
 
 def _split_pages(text):

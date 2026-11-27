@@ -1676,11 +1676,12 @@ to return to the draft. Choices follow the exact assignment text when you
 reorder it. If you change an assignment's text, it uses the launch defaults
 until you select new choices. A worker preset supplies its own routes and roles.
 
-Use `/swarm launch --reuse BATCH` to open a fresh AVUI draft from a settled
-read-only swarm in this workspace. The draft brings back the expanded
+Use `/swarm launch --reuse BATCH` or press **R** in a settled read-only swarm's
+roster to open a fresh AVUI draft. The draft brings back the expanded
 assignments, recorded worker routes and pinned Grimoire roles. Divider lines
 preserve blank paragraphs within each assignment. Use **F2** to review or change
-the worker choices. Editing an assignment returns it to the launch defaults.
+the worker choices. If a recorded destination changed, choose the route again
+before launch. Editing an assignment returns it to the launch defaults.
 The new run starts with fresh workers, the current launch budget, and no saved
 worker context or index grants. Use `--budget ID`, `--preset NAME`, or the draft
 pickers to choose settings for this run.

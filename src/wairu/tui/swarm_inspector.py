@@ -185,7 +185,7 @@ class SwarmInspector(AgentTaskActionService):
     def __init__(self, journal: SessionJournal | None, workspace: str, batch: str, *, socket_path=None, backend=None,
                  close=None, owner=None, close_label="Esc chat", stage_comparison=None, review_comparison=None,
                  stage_result=None, review_result=None, stage_brief=None, review_findings=None, follow_result=None,
-                 hold_background_dispatch=None):
+                 hold_background_dispatch=None, reuse_roster=None):
         self.journal = journal
         self.workspace = workspace
         self.batch = batch
@@ -201,6 +201,7 @@ class SwarmInspector(AgentTaskActionService):
         self.follow_result = follow_result
         self.stage_brief = stage_brief
         self.review_findings = review_findings
+        self.reuse_roster = reuse_roster
         self._service = HostService(journal, workspace, read_only=close is not None) if self.connection is None else None
         self.eligible: dict[str, tuple[int, int]] = {}
         self.retryable: dict[str, tuple[int, bool]] = {}
@@ -730,6 +731,9 @@ class SwarmInspector(AgentTaskActionService):
         elif (self.stage_brief is not None and key == "a" and self.tree_view is None
               and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}):
             asyncio.get_running_loop().call_soon(self.stage_brief, self)
+        elif (key == "R" and self._can_reuse(self.last_roster) and self.tree_view is None
+              and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}):
+            asyncio.get_running_loop().call_soon(self.reuse_roster, self)
         elif (self.review_findings is not None and key == "v" and self.tree_view is None
               and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}):
             self._open_council_findings()
@@ -767,6 +771,9 @@ class SwarmInspector(AgentTaskActionService):
         context.mark_handled()
         context.prevent_default()
         context.stop_propagation()
+
+    def _can_reuse(self, view):
+        return self.reuse_roster is not None and view and view["nodes"] and view["nodes"][0]["state"] != "open"
 
     def _open_live(self, node):
         target = self.eligible.get(node.task_id) if node else None
@@ -1438,6 +1445,8 @@ class SwarmInspector(AgentTaskActionService):
             shortcuts.insert(0, f"P {action.capitalize()} dispatch")
         if self.stage_brief is not None:
             shortcuts.append("a Brief to chat")
+        if self._can_reuse(view):
+            shortcuts.insert(0, "R Reuse assignments")
         if view.get("council_receipts"):
             shortcuts.append("v Council")
         if SWARM_LIVE in optional:

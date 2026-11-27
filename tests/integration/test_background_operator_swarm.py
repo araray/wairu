@@ -129,10 +129,11 @@ def test_avui_reuses_a_settled_swarm_with_fresh_workers(tmp_path, monkeypatch):
         profile, manifest = tmp_path / "wairu.toml", tmp_path / "review.json"
         items = ["Check parser boundaries.\n\nInclude an empty input case.", "Check formatter boundaries."]
         routes = [f"deepseek:{replacement.MODEL}"] * len(items)
-        manifest.write_text(json.dumps({
+        arguments = {
             "description": "Reusable parser and formatter review", "prompt_template": "Review {{item}}",
             "items": items, "member_models": routes, "member_roles": [ROLE, None],
-        }))
+        }
+        manifest.write_text(json.dumps(arguments))
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         jobs = ProcessJobs(journal, tmp_path, "owner")
         workspace = str(tmp_path.resolve())
@@ -165,10 +166,35 @@ def test_avui_reuses_a_settled_swarm_with_fresh_workers(tmp_path, monkeypatch):
             assert len(script.requests) == 2
             peer.send(b"\x1b")
             peer.terminal(b"Separate assignments with")
+            configured = profile.read_text()
+            profile.write_text(configured.replace(f"{base}/v1", f"{base}/other/v1"))
+            peer.send(b"\r")
+            peer.terminal(b"A saved worker destination changed")
+            assert [job["id"] for job in jobs.list()] == [original["id"]]
+            from wairu.sessions.swarm_routes import manifest_routes
+
+            expected = {route.grant: route.destination_bindings() for route in manifest_routes(first)}
+            retry = tmp_path / "pinned review.json"
+            retry.write_text(json.dumps({**arguments, "expected_destinations": expected}))
+            rejected = subprocess.run(
+                [str(entry), "--config", str(profile), "swarm", "run", "--manifest", str(retry)],
+                env=env, cwd=tmp_path, capture_output=True, text=True, timeout=20,
+            )
+            assert rejected.returncode and "saved worker destination changed" in rejected.stderr
+            assert len(script.requests) == 2
+            profile.write_text(configured)
+            peer.send(b"\x1b")
+            peer.terminal(b"Enter sends")
+            peer.send(f"/swarm watch {batch}\r".encode())
+            peer.terminal(b"R Reuse assignments")
+            peer.send(b"R")
+            peer.terminal(b"Separate assignments with")
             peer.send(b"\r")
             peer.terminal(b"Background swarm")
             [fresh] = [job for job in jobs.list() if job["id"] != original["id"]]
             second = finished(fresh)
+            peer.send(b"\x1b")
+            peer.terminal(b"Enter sends")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=8) == 0
 
