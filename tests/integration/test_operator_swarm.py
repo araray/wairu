@@ -139,8 +139,8 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
             script.release.set()
 
 
-@pytest.mark.parametrize("committed", [False, True])
-def test_cli_git_review_gives_each_worker_its_own_exact_patch(tmp_path, committed):
+@pytest.mark.parametrize(("committed", "paths"), [(False, ("alpha", "beta")), (True, ("alpha", "beta")), (False, ("alpha",))])
+def test_cli_git_review_gives_each_worker_its_own_exact_patch(tmp_path, committed, paths):
     pytest.importorskip("openai")
     from benchmarks import replacement
 
@@ -177,22 +177,53 @@ def test_cli_git_review_gives_each_worker_its_own_exact_patch(tmp_path, committe
             assert "diff --git" in prompt and "Patch SHA-256" in prompt and "later working copy" not in prompt
             other = "beta" if path == "alpha" else "alpha"
             assert f"{other}.txt" not in prompt and "excluded change" not in prompt and "untracked content" not in prompt
+            if committed and path == "beta":
+                assert body["model"] == "deepseek-v4-pro" and body["reasoning_effort"] == "high"
+            else:
+                assert body["model"] == replacement.MODEL
             observed.add(path)
             return f"Verified {path}. GOAL_COMPLETE"
 
     with replacement.serve(script := PatchReviews(False)) as endpoint:
         env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        path_arguments = [argument for path in paths for argument in ("--change-path", f"{path}.txt")]
+        model_arguments = ["--model", f"deepseek:{replacement.MODEL}"]
+        if committed:
+            model_arguments.extend(["--model", "deepseek:deepseek-v4-pro?effort=high"])
         status, expired, output, error = replacement.invoke(
             Path(sys.executable).with_name("wairu"),
             ["--config", str(tmp_path / "wairu.toml"), "swarm", "run", "--changes", comparison,
-             "--model", f"deepseek:{replacement.MODEL}",
-             "--change-path", "alpha.txt", "--change-path", "beta.txt", "--review", "Check the exceptional inputs"],
+             *model_arguments, *path_arguments, "--review", "Check the exceptional inputs"],
             env, workspace, 45,
         )
         assert not expired and status == 0, error.decode(errors="replace")
         report = json.loads(output)
-        assert report["state"] == "completed" and len(report["members"]) == 2
-        assert observed == {"alpha", "beta"} and not script.failures
+        assert report["state"] == "completed" and len(report["members"]) == len(paths)
+        assert observed == set(paths) and not script.failures
+
+
+def test_cli_single_task_binds_the_requested_route_role_and_receipt(tmp_path):
+    pytest.importorskip("openai")
+    from benchmarks import replacement
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "alpha.txt").write_text("Alpha source\n")
+    entry = Path(sys.executable).with_name("wairu")
+    with replacement.serve(script := DirectReviews(False)) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        arguments = ["--config", str(tmp_path / "wairu.toml"), "swarm", "run", "--request-id", REQUEST_ID,
+                     "--task", "Inspect alpha.txt for review.", "--model", f"deepseek:{replacement.MODEL}", "--role", ROLE]
+        code, expired, output, error = replacement.invoke(entry, arguments, env, workspace, 45)
+        assert code == 0 and not expired, error.decode(errors="replace")
+        report = json.loads(output)
+        assert report["state"] == "completed"
+        [member] = report["members"]
+        assert member["result"]["summary"].startswith("Verified alpha.txt.")
+        code, expired, output, error = replacement.invoke(entry, arguments, env, workspace, 30)
+        assert code == 0 and not expired, error.decode(errors="replace")
+        assert json.loads(output) == {**report, "submission_reused": True}
+    assert len(script.requests) == 2 and not script.failures
 
 
 def test_operator_swarm_keeps_its_keyword_index_for_a_cold_mixed_followup(tmp_path):

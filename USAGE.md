@@ -1401,10 +1401,23 @@ Recover an interrupted child through the original root reviewer with
 `/swarm recover ROOT --generation G --member N`. Inspect an unconfirmed child
 request before authorizing the root retry with `--retry-unknown`.
 
-### Run exact swarm assignments from a file
+<a id="run-exact-swarm-assignments-from-a-file"></a>
+
+### Run exact swarm assignments
 
 Use `wairu swarm run` when you already know what each reviewer should do.
-Save a manifest as `reviews.json` using a configured route and workspace paths.
+Give one reviewer an assignment directly with `--task`, or repeat the flag
+for several independent reviews. Select a common `--model INSTANCE:MODEL`
+or give one `--model` per assignment in order. Use `--role` for a common
+Grimoire role, or `--preset` to use a preset's default worker.
+
+```sh
+wairu swarm run --task 'Check the retry boundary in src/parser.py' \
+  --model deepseek:deepseek-flash --role wairu/subagents/roles/recovery
+```
+
+For a reusable roster, save a manifest as `reviews.json` using configured
+routes and workspace paths. A manifest can contain a single assignment.
 
 ```json
 {
@@ -1549,8 +1562,9 @@ to verify the assignment and `--json` to read its original text.
 
 For a direct shell run, use
 `wairu swarm run --changes main..HEAD --model INSTANCE:MODEL`.
-Git reviews accept 2–128 files, up to 48 KiB of patch per file and 384 KiB
-across the review. Use `--change-path` to narrow larger comparisons.
+Git reviews accept 1–128 files, up to 48 KiB of patch per file and 384 KiB
+across the review. Use `--change-path` to review a single file or narrow a
+larger comparison. Multiple `--model` flags apply in sorted path order.
 
 In AVUI, `/swarm` lists the conversation's recent review batches. Press **F2** to open
 a new review draft, **Enter** to inspect an existing batch, or **Esc** to chat
@@ -1564,8 +1578,8 @@ reviewer and press **o** for its saved finding. If launch stops before admission
 press **s** to read the job's stderr. **Esc** returns to chat while reviews continue.
 You can reopen queued or unsuccessful launches from `/swarm`.
 
-In AVUI, `/swarm launch` with no assignments opens a draft. Type or paste
-two or more distinct assignments separated by a blank line. Use Ctrl+J to
+In AVUI, `/swarm launch` with no assignments opens a draft. Enter one
+assignment or separate distinct assignments with a blank line. Use Ctrl+J to
 insert newlines, Enter to queue the review and Esc to discard the draft.
 The heading shows the configured model or preset and the workspace budget.
 You can open the draft with `--model`, `--role`, `--preset`, `--budget`,

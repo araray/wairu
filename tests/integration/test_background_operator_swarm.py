@@ -113,7 +113,8 @@ def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_pa
     assert len(script.requests) == 3 and not script.failures
 
 
-def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path, monkeypatch):
+@pytest.mark.parametrize("members", [1, 2])
+def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path, monkeypatch, members):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -121,9 +122,9 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
 
-    entered = [threading.Event(), threading.Event()]
+    entered = [threading.Event() for _ in range(members)]
     release = threading.Event()
-    assignments = ("Review the parser boundaries", "Review the formatter boundaries")
+    assignments = ("Review the parser boundaries", "Review the formatter boundaries")[:members]
     instruction = "Compare these findings and suggest the next check."
     expected_quotes = []
 
@@ -132,10 +133,10 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
             prompt = body["messages"][-1]["content"]
             if instruction in prompt:
                 assert prompt.count(instruction) == 1
-                assert len(expected_quotes) == 2
+                assert len(expected_quotes) == members
                 for header, content in expected_quotes:
                     assert prompt.count(header) == 1 and prompt.count(f"> {content}") == 1
-                return "Both saved findings reached the parent."
+                return "The saved findings reached the parent."
             for index, assignment in enumerate(assignments):
                 if prompt == f"Task: {assignment}":
                     def finish():
@@ -200,19 +201,20 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
                 peer.send(b"a")
                 peer.terminal(b"> Dashboard worker 1 checked its assignment.")
                 assert len(script.requests) == request_count
-                peer.send(b"\x1b[18~")
-                peer.terminal(b"Enter opens")
-                peer.send(b"\r")
-                peer.terminal(b"o result")
-                peer.send(b"\x1b[Bd")
-                peer.terminal(b"press d on another saved result")
-                peer.send(b"\x1b[Bd")
-                peer.terminal(b"a draft both")
-                peer.send(b"a")
-                peer.terminal(b"> Dashboard worker 2 checked its assignment.")
+                if members == 2:
+                    peer.send(b"\x1b[18~")
+                    peer.terminal(b"Enter opens")
+                    peer.send(b"\r")
+                    peer.terminal(b"o result")
+                    peer.send(b"\x1b[Bd")
+                    peer.terminal(b"press d on another saved result")
+                    peer.send(b"\x1b[Bd")
+                    peer.terminal(b"a draft both")
+                    peer.send(b"a")
+                    peer.terminal(b"> Dashboard worker 2 checked its assignment.")
                 assert len(script.requests) == request_count
                 peer.send(b"\r")
-                peer.terminal(b"Both saved findings reached the parent.")
+                peer.terminal(b"The saved findings reached the parent.")
             finally:
                 release.set()
 
@@ -224,7 +226,7 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
                 if row["body"]["messages"][-1]["content"] == "Check the foreground route."]
     assert worker_models == {"deepseek-v4-pro"} and worker_efforts == {"high"}
     assert parent == replacement.MODEL and not script.failures
-    assert len(script.requests) == 4
+    assert len(script.requests) == members + 2
 
 
 def _session_only_reviewer(monkeypatch, profile, journal, base, *, instance="deepseek", endpoint="/v1"):
@@ -660,8 +662,8 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
                     guided = f"/swarm launch --request-id {request}\r".encode()
                     peer.send(guided)
                     peer.terminal(b"Launch review swarm")
-                    peer.send(b"Cancelled assignment.\r")
-                    peer.terminal(b"Enter at least two assignments")
+                    peer.send(b"\x1b[200~Repeated assignment.\n\nRepeated assignment.\x1b[201~\r")
+                    peer.terminal(b"expanded worker prompts must be distinct")
                     peer.send(b"\x1b")
                     peer.terminal(b"The parent context is saved.")
                     assert jobs.list() == [] and len(script.requests) == 1

@@ -64,7 +64,7 @@ def _manifest(call, default):
             raise ValueError("Include fresh items, or use follow_swarm_review for a continuation-only batch")
         if not args.keys() & {"model", "member_models"}:
             args["model"] = default
-    args = validate_submission(args)
+    args = validate_submission(args, minimum_fresh=2)
     if sources := args.get("resume_agent_ids"):
         args["resume_agent_ids"] = dict(sorted(sources.items()))
     else:

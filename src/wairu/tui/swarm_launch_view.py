@@ -110,7 +110,7 @@ class SwarmLaunchView(Stack):
             self.guidance.set_text("Captured Git changes · Remove rows to skip files · F2 then F8 to inspect a patch")
             return
         self.guidance.set_text(f"Continuing {count} saved · original budget · Ctrl+J for newlines." if count else
-                               "Separate two or more distinct assignments with a blank line · Ctrl+J for newlines.")
+                               "Separate assignments with a blank line · Ctrl+J for newlines.")
 
     def _selection_text(self):
         if preset := self.launch.reviewed_preset:
@@ -716,8 +716,6 @@ class SwarmLaunchView(Stack):
             self._reject(done, "The terminal truncated the paste. Use a smaller draft or --manifest.")
         elif not tasks and not self.launch.continued:
             self._reject(done, "Enter a fresh assignment.")
-        elif len(tasks) < 2 and not self.launch.continued:
-            self._reject(done, "Enter at least two assignments separated by a blank line.")
         else:
             self.status.set_text("Queueing review swarm…")
             self.task = asyncio.create_task(self._queue(tasks, done))

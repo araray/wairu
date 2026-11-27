@@ -80,7 +80,7 @@ def _manifest_route(value: str) -> str:
 
 
 def validate_submission(args, *, preset: str | None = None, code_index: str | None = None,
-                        member_timeout: int | None = None) -> dict:
+                        member_timeout: int | None = None, minimum_fresh: int = 1) -> dict:
     from wairu.plugins.swarm import _review_inputs
 
     if not isinstance(args, dict) or args.keys() - _FIELDS:
@@ -110,6 +110,7 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         raise ValueError("Named workers require a swarm preset")
     items, _, instructions = _review_inputs(
         args.get("description"), args.get("prompt_template"), args.get("items", []), args.get("resume_agent_ids", {}),
+        minimum=minimum_fresh,
     )
     if "resume_agent_ids" in args:
         args["resume_agent_ids"] = instructions
@@ -286,7 +287,7 @@ def fresh_routes(args, config):
         provider = settings.get("default_provider")
         model = settings.get("default_model")
         if not provider or not model:
-            raise ValueError("Select a configured model as PROVIDER/MODEL in the swarm manifest")
+            raise ValueError("Choose a worker model as INSTANCE:MODEL or select a configured swarm preset")
         args["model"] = f"{provider}/{model}"
     return [args["model"]]
 

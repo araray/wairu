@@ -73,8 +73,8 @@ async def capture_git_assignments(workspace: Path, selector: str, *, paths=(), f
                 repository, *_DIFF, "--name-status", "-z", *commits, "--", *pathspec, limit=256 * 1024,
             )
             changes = _change_paths(names, repository, workspace)
-            if not 2 <= len(changes) <= MAX_MEMBERS:
-                raise ValueError(f"A Git swarm reviews 2 to {MAX_MEMBERS} changed files. Found {len(changes)}.")
+            if not 1 <= len(changes) <= MAX_MEMBERS:
+                raise ValueError(f"A Git swarm reviews 1 to {MAX_MEMBERS} changed files. Found {len(changes)}.")
             assignments, used = {}, 0
             for path, status in sorted(changes.items()):
                 label = json.dumps((repository / path).relative_to(workspace).as_posix(), ensure_ascii=False)

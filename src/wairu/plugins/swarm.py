@@ -1077,9 +1077,12 @@ class LocalSwarm:
         if nested_limit and (_parent_effect is None or workflow_review or nested_parent or goal_round):
             return {"ok": False, "error": "Nested reviewers require a recorded coding parent and approved swarm request"}
         try:
+            solo_allowed = _operator_submission is not None or goal_round or nested_parent or (
+                workflow_review and workflow_review.get("discovery")
+            )
             items, prompts, requests = _review_inputs(
                 description, prompt_template, items, resume_agent_ids,
-                minimum=1 if tower_launch or goal_round or nested_parent or (workflow_review and workflow_review.get("discovery")) else 2,
+                minimum=1 if solo_allowed else 2,
             )
             if goal_round and items:
                 prompts = [prompt_template.replace(ITEM, item, 1) for item in items]

@@ -203,6 +203,8 @@ def _submit_operator(
 def run_swarm(
     ctx: typer.Context,
     manifest: Path | None = typer.Option(None, "--manifest", exists=True, dir_okay=False),
+    task: list[str] = typer.Option([], "--task", metavar="ASSIGNMENT",
+                                   help="Give one reviewer a literal assignment. Repeat for more reviewers."),
     budget: str | None = typer.Option(None, "--budget", help="Use this workspace budget with native guarded streaming."),
     request_id: str | None = typer.Option(None, "--request-id", help="Reuse this UUID to read the same batch."),
     preset: str | None = typer.Option(None, "--preset", help="Use a configured worker preset, optionally pinned as NAME@SHA256."),
@@ -212,7 +214,9 @@ def run_swarm(
                                       help="Create one review assignment per tracked Git change."),
     change_path: list[str] = typer.Option([], "--change-path", help="Restrict Git changes to a literal workspace path."),
     review: str | None = typer.Option(None, "--review", help="Set the review focus for Git changes."),
-    model: str | None = typer.Option(None, "--model", help="Set one common worker model for Git changes."),
+    model: list[str] = typer.Option([], "--model", metavar="INSTANCE:MODEL",
+                                    help="Use a common route, or repeat once per assignment."),
+    role: str | None = typer.Option(None, "--role", help="Use one Grimoire role for workers from --task or --changes."),
     member_timeout: int | None = typer.Option(None, "--member-timeout", metavar="SECONDS",
                                               help="Maximum running time for each reviewer."),
     expected_submission: str | None = typer.Option(None, "--expected-submission", hidden=True),
@@ -220,11 +224,15 @@ def run_swarm(
     local_job: str | None = typer.Option(None, "--local-job", hidden=True),
     local_owner: str | None = typer.Option(None, "--local-owner", hidden=True),
 ) -> None:
-    """Run a JSON manifest or capture tracked Git changes for independent reviewers."""
+    """Review literal assignments, a JSON manifest, or tracked Git changes."""
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
-        if changes is None and (change_path or review is not None or model is not None):
-            raise ValueError("--change-path, --review and --model require --changes.")
+        if sum((manifest is not None, changes is not None, bool(task))) > 1:
+            raise ValueError("Choose --task, --manifest or --changes.")
+        if changes is None and (change_path or review is not None):
+            raise ValueError("--change-path and --review require --changes.")
+        if not (changes is not None or task) and (model or role is not None):
+            raise ValueError("Use --model and --role with --task or --changes.")
         submission = None
         route_scopes = None
         if expected_route_scopes is not None:
@@ -239,7 +247,7 @@ def run_swarm(
                 raise ValueError("Invalid saved provider configuration for the inline swarm launch")
         if local_job is not None or local_owner is not None:
             if (manifest is not None or preset is not None or code_index is not None or changes is not None
-                    or member_timeout is not None
+                    or member_timeout is not None or task
                     or not all((local_job, local_owner, request_id, expected_submission))):
                 raise ValueError("Invalid inline swarm launch")
             batch = OperatorSubmission.bind(workspace, request_id, {}, budget).batch
@@ -253,19 +261,25 @@ def run_swarm(
             if submission.sha256 != expected_submission:
                 raise ValueError("The inline swarm assignments differ from the original launch")
         elif manifest is not None:
-            if changes is not None:
-                raise ValueError("Choose --manifest or --changes.")
             args = read_submission(manifest, preset=preset, code_index=code_index, member_timeout=member_timeout)
-        elif changes is not None:
-            from wairu.sessions.swarm_changes import capture_git_assignments
+        elif task or changes is not None:
+            description = "Operator review"
+            if changes is not None:
+                from wairu.sessions.swarm_changes import capture_git_assignments
 
-            assignments = asyncio.run(capture_git_assignments(Path(workspace), changes, paths=change_path, focus=review))
-            args = validate_submission({
-                "description": "Git change review", "prompt_template": "{{item}}", "items": list(assignments.values()),
-                **({"model": model} if model is not None else {}),
-            }, preset=preset, code_index=code_index, member_timeout=member_timeout)
+                assignments = asyncio.run(capture_git_assignments(Path(workspace), changes, paths=change_path, focus=review))
+                task = list(assignments.values())
+                description = "Git change review"
+            args = {"description": description, "prompt_template": "{{item}}", "items": task}
+            if len(model) > 1:
+                args["member_models"] = model
+            elif model:
+                args["model"] = model[0]
+            if role is not None:
+                args["role"] = role
+            args = validate_submission(args, preset=preset, code_index=code_index, member_timeout=member_timeout)
         else:
-            raise ValueError("Supply --manifest PATH or --changes BASE[..HEAD].")
+            raise ValueError("Supply --task ASSIGNMENT, --manifest PATH or --changes BASE[..HEAD].")
         report = _submit_operator(ctx, journal, workspace, args, budget, request_id,
                                   expected_submission=expected_submission, submission=submission, route_scopes=route_scopes)
     except (ValueError, OSError, sqlite3.Error) as exc:
