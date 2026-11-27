@@ -6798,8 +6798,9 @@ Use the `seq` returned by `review`. `prepare` publishes a named local branch
 and returns the exact base and head in its receipt. From the target checkout,
 use `wairu worktree land "$assignment" "$review_seq"` to preview integration.
 Repeat it with `--apply DIGEST` from the preview to fast-forward the reviewed
-paths and branch. If the target has advanced, rebase in the assignment
-worktree, resolve any conflicts there and review the new base and head.
+paths and branch. If the target has advanced, preview `wairu worktree rebase
+"$assignment"` and use `--apply DIGEST` to replay its committed changes.
+Review the new base and head before retrying integration.
 A `changes-requested` review supersedes the previous verdict. The journal
 retains earlier reviews and publication receipts for inspection.
 
@@ -6839,6 +6840,19 @@ and refuses to overwrite a staged, unstaged, or untracked change in the affected
 paths. `/worktree show ID` shows any pending integration and its resume command.
 Use `--abort DIGEST` to abandon a pending integration. For a Tower assignment,
 use `/tower land`.
+
+#### Refresh a worktree after another writer lands
+
+Commit the assignment and run `/worktree rebase ID`. The preview gives the
+assignment's current commit and the exact target commit to replay onto. Use
+`/worktree rebase ID --apply DIGEST` from the preview. Wairu retains the old
+commit and opens a new candidate for `/worktree diff`, verification, and review.
+If Git reports conflicts, Wairu lists the paths before changing the assignment.
+
+After an interruption, `/worktree rebase ID` reopens the same proposal. Use the
+saved digest to resume or pass `--abort DIGEST` to abandon it. An abort can
+restore the original checkout before publication when its files still match
+the saved operation. Use `/tower rebase` for an enrolled Tower assignment.
 
 #### Require passing verification before handoff
 

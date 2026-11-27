@@ -163,7 +163,22 @@ def land(
     abort_digest: Annotated[str | None, typer.Option("--abort", help="Abort an interrupted integration.")] = None,
 ) -> None:
     """Preview, apply or abort a fast-forward from a prepared worktree review."""
+    _run("land", assignment, review, *_confirmation(apply_digest, abort_digest))
+
+
+@app.command()
+def rebase(
+    assignment: str,
+    apply_digest: Annotated[str | None, typer.Option("--apply", help="Apply the exact rebase preview.")] = None,
+    abort_digest: Annotated[str | None, typer.Option("--abort", help="Abort an interrupted rebase.")] = None,
+) -> None:
+    """Preview or replay committed changes onto the assignment's current target."""
+    result = _run("rebase", assignment, *_confirmation(apply_digest, abort_digest))
+    if result["state"] == "conflict":
+        raise typer.Exit(1)
+
+
+def _confirmation(apply_digest, abort_digest):
     if apply_digest is not None and abort_digest is not None:
         raise typer.BadParameter("Choose --apply or --abort")
-    digest = abort_digest if abort_digest is not None else apply_digest
-    _run("land", assignment, review, digest, abort_digest is not None)
+    return (abort_digest, True) if abort_digest is not None else (apply_digest, False)

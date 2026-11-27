@@ -4,7 +4,7 @@ import argparse
 import shlex
 from pathlib import Path
 
-WORKTREE_OPTIONS = ("diff", "land", "list", "prepare", "review", "show", "verification", "verify", "verify-profile")
+WORKTREE_OPTIONS = ("diff", "land", "list", "prepare", "rebase", "review", "show", "verification", "verify", "verify-profile")
 WORKTREE_HELP = (
     "Review and integrate committed changes in a managed worktree\n"
     "/worktree [list] | show ID\n"
@@ -15,6 +15,7 @@ WORKTREE_HELP = (
     "/worktree review ID BASE HEAD approve|changes-requested [--verification N] [--council ID]\n"
     "  Repeat --verification or --check as needed. Optional --reviewer NAME and --council-seat SEAT.\n"
     "/worktree prepare ID REVIEW_SEQUENCE\n"
+    "/worktree rebase ID [--apply DIGEST | --abort DIGEST]\n"
     "/worktree land ID REVIEW_SEQUENCE [--apply DIGEST | --abort DIGEST]"
 )
 
@@ -45,9 +46,13 @@ def worktree_report(arguments, *, stop=None):
     if action == "show" and len(terms) == 1:
         from wairu.sessions.tower import Tower
         from wairu.sessions.tower_landing import landing_progress
+        from wairu.sessions.tower_rebase import pending_rebases
 
-        row = manager.show(terms[0])
-        return _show(row, landing_progress(Tower(manager), assignment=terms[0]).get(terms[0]))
+        assignment = terms[0]
+        row = manager.show(assignment)
+        tower = Tower(manager)
+        return _show(row, landing_progress(tower, assignment=assignment).get(assignment),
+                     pending_rebases(tower, assignment=assignment).get(assignment))
     if action == "verification" and len(terms) == 2:
         from wairu.sessions.session_redaction import redact_known_secrets
 
@@ -68,6 +73,11 @@ def worktree_report(arguments, *, stop=None):
         return f"{_publication(report)}\nIntegrate · {command} land {assignment} {review}"
     if action == "land":
         return _land(manager, terms, stop=stop)
+    if action == "rebase":
+        from wairu.repl.tower import rebase_report
+        from wairu.sessions.tower import Tower
+
+        return rebase_report(Tower(manager), terms, stop, standalone=True)
     if action == "review":
         return _review(manager, terms)
     if action == "verify":
@@ -147,7 +157,7 @@ def _publication(report):
             f"Target {report['target']}\nBase {report['base']}\nHead {report['head']}")
 
 
-def _show(row, landing):
+def _show(row, landing, rebase):
     assignment, base, head = row["assignment"], row["target_head"], row["head"]
     dirty = " · uncommitted changes" if row["dirty"] else ""
     lines = [f"Worktree {assignment} · {row['state']}{dirty}", f"Checkout {row['path']}",
@@ -177,4 +187,8 @@ def _show(row, landing):
         lines.append(f"Integration · {landing['state']} · {landing['head']}")
         if landing["state"] == "pending":
             lines.append(integration_command(landing, landing["digest"]))
+    if rebase:
+        from wairu.sessions.tower_rebase import rebase_command
+
+        lines.append(f"Rebase pending · {rebase_command(rebase)}")
     return "\n".join(lines)

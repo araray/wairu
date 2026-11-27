@@ -2811,7 +2811,7 @@ class REPLCommandHandler:
             if fields and fields[0].casefold() == "diff":
                 report, _ = await worktree_diff_command(fields[1] if len(fields) == 2 else "")
                 text = format_workspace_diff(report)
-            elif fields and fields[0].casefold() == "land":
+            elif fields and fields[0].casefold() in {"land", "rebase"}:
                 text = await _run_git_operation(worktree_report, args)
             else:
                 text = await asyncio.to_thread(worktree_report, args)

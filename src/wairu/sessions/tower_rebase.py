@@ -1,4 +1,4 @@
-"""Replay a committed Tower assignment on an exact target and retain its provenance."""
+"""Replay a committed assignment on an exact target and retain its provenance."""
 
 import json
 import os
@@ -23,6 +23,7 @@ from wairu.sessions.worktree_retirement import (
     install_rebase_fence,
     require_active_assignment,
     require_idle,
+    worktree_owner,
 )
 from wairu.sessions.worktrees import _check_committed_content, _checkout_content, _exact_oid, _git
 
@@ -75,12 +76,12 @@ def _receipts(tower, assignment, kind):
     return [json.loads(row["body"]) for row in rows]
 
 
-def pending_rebases(tower):
+def pending_rebases(tower, *, assignment=None):
     with suppress(FileNotFoundError, UninitializedJournal), tower.journal.transaction() as db:
         return {row["parent"]: json.loads(row["body"])["proposal"] for row in db.execute("""SELECT s.parent,e.body
             FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
-            WHERE s.workspace=? AND s.category=? AND e.kind IN (?,?,?)""",
-            (tower.workspace, _CATEGORY, _ADMITTED, _STARTED, _STAGED))}
+            WHERE s.workspace=? AND s.category=? AND (? IS NULL OR s.parent=?) AND e.kind IN (?,?,?)""",
+            (tower.workspace, _CATEGORY, assignment, assignment, _ADMITTED, _STARTED, _STAGED))}
     return {}
 
 
@@ -134,7 +135,7 @@ def _idle_writer(db, tower, assignment, owner):
     return {"batch": owner[0], "member": owner[1], "generation": generation} if owner else None
 
 
-def _plan(tower, assignment, manifest, owner, *, automatic=None):
+def _plan(tower, assignment, manifest, owner, *, automatic=None, standalone=False):
     worktrees = tower.worktrees
     if automatic and owner != (automatic["batch"], automatic["member"]):
         raise ValueError("The planned Tower writer changed before rebasing")
@@ -156,15 +157,15 @@ def _plan(tower, assignment, manifest, owner, *, automatic=None):
             raise ValueError("Resolve the requested artifact changes before rebasing")
     bases = _git(worktrees.origin, "merge-base", "--all", head, onto).stdout.splitlines()
     if len(bases) != 1:
-        raise ValueError("Tower rebase requires a unique common base")
+        raise ValueError("Rebase requires a unique common base")
     base = _exact_oid(bases[0])
     worktrees._check_ancestry(manifest, base, head)
     if base == onto or base == head:
         raise ValueError("The committed assignment has no changes to replay onto this target")
     if _git(worktrees.origin, "rev-list", "--merges", f"{base}..{head}").stdout:
-        raise ValueError("Tower rebase requires a linear sequence of assignment commits")
+        raise ValueError("Rebase requires a linear sequence of assignment commits")
     paths, _ = worktrees._changed_paths(manifest, base, head, require_changes=False)
-    source = _source(tower, owner)
+    source = None if standalone else _source(tower, owner)
     if source:
         if source["generation"] != writer["generation"]:
             raise ValueError("The Tower writer changed during the rebase preview")
@@ -179,11 +180,18 @@ def _plan(tower, assignment, manifest, owner, *, automatic=None):
     return {"version": 1, "tower": tower.coordinator.id, "assignment": assignment, "checkout": str(checkout),
             "location": [info.st_dev, info.st_ino], "branch": manifest["branch"], "target": target,
             "base": base, "head": head, "onto": onto, "paths": paths, "source": source, "attempt": attempts + 1,
-            **({"writer": writer} if writer else {}), **({"automatic": automatic} if automatic else {})}
+            **({"writer": writer} if writer else {}), **({"automatic": automatic} if automatic else {}),
+            **({"scope": "worktree"} if standalone else {})}
 
 
-def _assignment(tower, assignment, *, existing=False, automatic=False):
+def _assignment(tower, assignment, *, existing=False, automatic=False, standalone=False):
     state, owners = tower._snapshot()
+    if standalone:
+        if assignment in owners and not existing:
+            raise ValueError("Use /tower rebase for an enrolled worktree assignment")
+        manifest = tower.worktrees._events(assignment)[0]["body"]
+        with tower.journal.transaction() as db:
+            return manifest, worktree_owner(db, assignment)
     if assignment not in owners:
         raise ValueError("Choose an enrolled Tower assignment")
     manifest = tower.worktrees._events(assignment)[0]["body"]
@@ -194,12 +202,19 @@ def _assignment(tower, assignment, *, existing=False, automatic=False):
     return manifest, owners[assignment]
 
 
-def preview_rebase(tower, assignment, *, automatic=None):
+def preview_rebase(tower, assignment, *, automatic=None, standalone=False):
     with tower.coordinator.claim(), tower.worktrees.coordinator.claim():
-        if proposal := pending_rebases(tower).get(assignment):
+        if proposal := pending_rebases(tower, assignment=assignment).get(assignment):
+            if (proposal.get("scope") == "worktree") != standalone:
+                raise ValueError(f"Recover the pending rebase with {rebase_command(proposal)}")
             return proposal, True
-        manifest, owner = _assignment(tower, assignment, automatic=bool(automatic))
-        return _plan(tower, assignment, manifest, owner, automatic=automatic), False
+        manifest, owner = _assignment(tower, assignment, automatic=bool(automatic), standalone=standalone)
+        return _plan(tower, assignment, manifest, owner, automatic=automatic, standalone=standalone), False
+
+
+def rebase_command(proposal):
+    command = "/worktree" if proposal.get("scope") == "worktree" else "/tower"
+    return f"{command} rebase {proposal['assignment']}"
 
 
 def _replay(tower, proposal, manifest):
@@ -233,9 +248,9 @@ def _replay(tower, proposal, manifest):
             "entries": _entries(origin, proposal["head"], head)}
 
 
-def apply_rebase(tower, assignment, digest, *, abort=False, stop=None, automatic=None):
-    if not re.fullmatch(r"[0-9a-f]{64}", digest):
-        raise ValueError("Use the digest from /tower rebase ASSIGNMENT")
+def apply_rebase(tower, assignment, digest, *, abort=False, stop=None, automatic=None, standalone=False):
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Use the digest from the rebase preview")
     worktrees = tower.worktrees
     stream = _stream(tower, digest)
     prefix = f"refs/wairu/worktrees/{assignment}"
@@ -248,11 +263,16 @@ def apply_rebase(tower, assignment, digest, *, abort=False, stop=None, automatic
     with tower.coordinator.claim(), worktrees.coordinator.claim():
         events = _events(tower, assignment, digest)
         tail = len(events)
-        if events and automatic and events[0]["body"]["proposal"].get("automatic") != automatic:
-            raise ValueError("The pending rebase belongs to another operator")
+        if events:
+            saved = events[0]["body"]["proposal"]
+            if (saved.get("scope") == "worktree") != standalone:
+                raise ValueError(f"Recover this rebase with {rebase_command(saved)}")
+            if automatic and saved.get("automatic") != automatic:
+                raise ValueError("The pending rebase belongs to another operator")
         if events and events[-1]["kind"] in {_SETTLED, _CONFLICT, _ABORTED}:
             return events[-1]["body"]
-        manifest, owner = _assignment(tower, assignment, existing=bool(events), automatic=bool(automatic))
+        manifest, owner = _assignment(tower, assignment, existing=bool(events), automatic=bool(automatic),
+                                      standalone=standalone)
         published = worktrees._ref(marker)
 
         def require_writer(db):
@@ -260,8 +280,8 @@ def apply_rebase(tower, assignment, digest, *, abort=False, stop=None, automatic
             expected = proposal.get("writer")
             if expected is None and (source := proposal.get("source")):
                 expected = {key: source[key] for key in ("batch", "member", "generation")}
-            if expected is not None and writer != expected:
-                raise ValueError("The original Tower writer changed after the rebase preview")
+            if (standalone or expected is not None) and writer != expected:
+                raise ValueError("The original writer changed after the rebase preview")
 
         def admit(db):
             require_active_assignment(db, assignment)
@@ -271,13 +291,13 @@ def apply_rebase(tower, assignment, digest, *, abort=False, stop=None, automatic
         if not events:
             if abort:
                 raise ValueError("There is no admitted rebase to abort")
-            if pending_rebases(tower).get(assignment):
-                raise ValueError("Finish or abort the pending Tower rebase for this assignment")
-            proposal = _plan(tower, assignment, manifest, owner, automatic=automatic)
+            if pending := pending_rebases(tower, assignment=assignment).get(assignment):
+                raise ValueError(f"Finish or abort the pending rebase with {rebase_command(pending)}")
+            proposal = _plan(tower, assignment, manifest, owner, automatic=automatic, standalone=standalone)
             if contract_digest(proposal) != digest:
-                raise ValueError("The Tower rebase preview changed. Preview the current assignment again.")
+                raise ValueError("The rebase preview changed. Preview the current assignment again.")
             if stop is not None and stop.is_set():
-                raise ValueError("Tower rebase cancelled before replay")
+                raise ValueError("Rebase cancelled before replay")
             publication = _replay(tower, proposal, manifest)
             if publication.get("state") == "conflict":
                 result = {**publication, "proposal": proposal}
@@ -322,12 +342,12 @@ def apply_rebase(tower, assignment, digest, *, abort=False, stop=None, automatic
                 raise ValueError("The assignment or target advanced. Abort the pending rebase and preview again.")
             _require_idle_target(tower, proposal["target"])
             if stop is not None and stop.is_set():
-                raise ValueError("Tower rebase paused. Reuse the digest to resume.")
+                raise ValueError("Rebase paused. Reuse the digest to resume.")
             refs = ((retained, before), (candidate, head))
             worktrees._transaction(*(f"verify {ref} {oid}" if worktrees._ref(ref) is not None
                                      else f"create {ref} {oid}" for ref, oid in refs))
             with _prepared_refs(checkout, proposal["branch"], before, head, (), marker, delete=((candidate, head),),
-                                expect=((proposal["target"], onto), (retained, before)), reason="rebase Tower assignment"):
+                                expect=((proposal["target"], onto), (retained, before)), reason="rebase assignment"):
                 if _checkout_phase(checkout, publication, started=started) == "base":
                     if not started:
                         tail = record(tail, _STARTED, {"proposal": proposal})
@@ -341,7 +361,7 @@ def apply_rebase(tower, assignment, digest, *, abort=False, stop=None, automatic
                 elif sealed != checkpoint:
                     raise ValueError("The staged replay no longer matches its receipt")
                 if stop is not None and stop.is_set():
-                    raise ValueError("Tower rebase paused before publication. Reuse the digest to resume.")
+                    raise ValueError("Rebase paused before publication. Reuse the digest to resume.")
         if worktrees._ref(marker) != head or worktrees._ref(retained) != before or checkpoint is None:
             raise ValueError("The published rebase is missing its exact checkout or Git receipt")
         result = {"state": "rebased", "proposal": proposal, "source": proposal["source"], "before": before,

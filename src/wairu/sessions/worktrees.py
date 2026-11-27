@@ -1198,3 +1198,15 @@ class Worktrees:
             plan, observed = preview_landing(tower, assignment, review, standalone=True)
             return {**plan, "state": "preview", "digest": observed}
         return apply_landing(tower, assignment, review, digest, abort=abort, stop=stop, standalone=True)
+
+    def rebase(self, assignment, digest=None, abort=False):
+        """Preview or recover a replay of an ordinary committed assignment."""
+        from wairu.sessions.tower import Tower
+        from wairu.sessions.tower_rebase import apply_rebase, preview_rebase
+
+        tower = Tower(self)
+        if digest is None and not abort:
+            proposal, pending = preview_rebase(tower, assignment, standalone=True)
+            return {"state": "pending" if pending else "preview", "proposal": proposal,
+                    "digest": contract_digest(proposal)}
+        return apply_rebase(tower, assignment, digest, abort=abort, standalone=True)

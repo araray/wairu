@@ -570,7 +570,7 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
         jobs = ProcessJobs(journal, origin, "owner")
         command += ["run", "--engine", "lite", "--session", "owner", "--tui-backend", "avui",
                     "--provider", "deepseek", "--model", replacement.MODEL]
-        with Peer(command, env, origin, 75, tmp_path / "worktree-draft.log") as peer:
+        with Peer(command, env, origin, 90, tmp_path / "worktree-draft.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/swarm launch\r")
             peer.terminal(b"Launch review swarm")
@@ -715,6 +715,28 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
                 assert publication["council"]["id"] == worktree_council
                 assert replacement.git(origin, "rev-parse", publication["branch"]) == head
                 assert replacement.git(origin, "rev-parse", "HEAD") == parent
+                (origin / "baseline.txt").write_text("new target content\n")
+                replacement.git(origin, "add", "baseline.txt")
+                replacement.git(origin, "commit", "-qm", "advance target independently")
+                onto = replacement.git(origin, "rev-parse", "HEAD").strip()
+                peer.send(f"/worktree land {assignment} {review['seq']}\r".encode())
+                peer.terminal(b"Target advanced")
+                preview = subprocess.run([str(entry), "worktree", "rebase", assignment], cwd=origin, env=env,
+                                         capture_output=True, check=True, timeout=20)
+                offer = json.loads(preview.stdout)
+                assert offer["state"] == "preview" and offer["proposal"]["onto"] == onto
+                assert offer["proposal"]["writer"] == {"batch": job["swarm_batch"], "member": 1, "generation": 1}
+                digest = offer["digest"]
+                peer.send(f"/worktree rebase {assignment}\r".encode())
+                peer.terminal(digest.encode())
+                peer.send(f"/worktree rebase {assignment} --apply {digest}\r".encode())
+                peer.terminal(b"Rebased assignment to")
+                rebased = replacement.git(checkout, "rev-parse", "HEAD").strip()
+                assert replacement.git(checkout, "rev-parse", "HEAD^").strip() == onto
+                assert (checkout / "baseline.txt").read_text() == "new target content\n"
+                peer.send(f"/worktree review {assignment} {onto} {rebased} approve "
+                          f"--verification {verification['seq']}\r".encode())
+                peer.terminal(b"Verification is stale")
                 assert len(script.requests) == provider_requests + 2
                 (checkout / "source.txt").write_text("later owner edit\n")
             peer.send(b"/quit\r")
