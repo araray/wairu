@@ -202,6 +202,19 @@ class RecoveryView(Stack):
                 details += f"\n\nThis option restores the original {contents}. Enter sends the draft after you choose a route."
         self._show("Review archive", details, choices, confirming=True)
 
+    async def preview_route_change(self):
+        details, archive, draft = await self.recovery.inspect_route_change(self.snapshot, self.review)
+        contents = f"prompt and {len(draft.images)} image(s)" if draft.images else "prompt text"
+        self._show(
+            "Review model change",
+            f"{details}\n\nThe original {contents} will open in the draft. Press Enter in chat when ready to send.",
+            [
+                ("Back to recovery", self.show_summary),
+                ("Archive and choose another model", partial(self._start, self.restore_draft, archive, change=True)),
+            ],
+            confirming=True,
+        )
+
     async def _archive(self, review):
         detail = await self.recovery.archive(review)
         self.snapshot, self.review = await self.recovery.inspect()

@@ -78,7 +78,7 @@ async def test_shell_recovery_records_the_observation_reviewed_in_avui(tmp_path,
     journal = SessionJournal(tmp_path / "journal")
     monkeypatch.setattr("wairu.repl.recovery.default_journal", lambda: journal)
     turn = CodingReceipts(journal, str(tmp_path), parent="owner")
-    await turn.open_interactive(llmcore_session_id="owner")
+    await turn.open_interactive(llmcore_session_id="owner", display_prompt="Run the workspace verifier")
     call = {"id": "verify", "name": "run_command", "arguments": {"command": "python check_fixture.py"}}
     await turn.add("attempt.settled", "0", step=0, calls=[call])
 
@@ -97,6 +97,12 @@ async def test_shell_recovery_records_the_observation_reviewed_in_avui(tmp_path,
     run = asyncio.create_task(host.run())
     try:
         await wait_for(lambda: host.composer.mounted)
+        host.composer.set_text("/recovery route")
+        assert host.composer.submit()
+        await wait_for(lambda: "This turn has no restorable first prompt" in backend.plain_text())
+        assert host.recovery_view is None
+        turn.load()
+        assert turn.archive_request is None
         host.composer.set_text("/recovery pick")
         assert host.composer.submit()
         await wait_for(lambda: host.recovery_view is not None and "Supply result" in backend.plain_text())

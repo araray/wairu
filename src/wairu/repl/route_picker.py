@@ -562,7 +562,10 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
         if reason := _effort_unavailable(session):
             raise ValueError(reason)
     if getattr(session, "_record_coding_turns", False) and await session._pending_recorded_turn():
-        raise ValueError("Settle the pending recorded turn before selecting a new route.")
+        raise ValueError(
+            "Settle the pending recorded turn before selecting a new route. "
+            "Use /recovery route to review a model change for a restorable first prompt."
+        )
     if saved_scope is not None:
         try:
             observed_scope = await asyncio.to_thread(session_provider_scope, session, provider)

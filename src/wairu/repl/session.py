@@ -1352,8 +1352,12 @@ class REPLSession:
     def _provider_recovery_hint(self) -> str:
         picker = (getattr(self._ui, "has_recovery_picker", False) is True
                   or (self._ui is None and sys.stdin.isatty() and sys.stdout.isatty()))
-        command = "/recovery pick" if picker else "/recovery"
-        return f"Use {command} to inspect the saved request."
+        if picker:
+            hint = "Use /recovery pick to inspect the saved request."
+            if not self.recorded_pool_name:
+                hint += " Use /recovery route to review switching models for an interrupted first prompt."
+            return hint
+        return "Use /recovery to inspect the saved request."
 
     async def _report_provider_failure(self, detail: str) -> None:
         logger.warning("%s", detail)

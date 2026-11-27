@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import re
 import subprocess
 import sys
 from base64 import b64decode
@@ -181,6 +180,7 @@ def test_installed_terminal_archives_a_refused_route_and_restores_the_draft(tmp_
 
     new_model = "gpt-4.1-mini"
     prompt = "Explain the validation boundary in this workspace."
+    status = 401 if with_image else 404
     if with_image:
         from tests.integration.test_interactive_coding import QUEUED_IMAGE
 
@@ -196,7 +196,8 @@ def test_installed_terminal_archives_a_refused_route_and_restores_the_draft(tmp_
                     f"data:image/png;base64,{QUEUED_IMAGE}",
                 ]
             if body["model"] != new_model:
-                return replacement.HttpFailure(401, {"message": "Fixture rejects the first route", "code": "invalid_api_key"})
+                code = "invalid_api_key" if with_image else "model_not_found"
+                return replacement.HttpFailure(status, {"message": "Fixture rejects the first route", "code": code})
             return "The draft reached the selected route."
 
     with replacement.serve(script := Refused()) as base:
@@ -222,29 +223,32 @@ def test_installed_terminal_archives_a_refused_route_and_restores_the_draft(tmp_
                 peer.send(b"/image draft.png\r")
                 peer.terminal(b"Attached draft.png" if classic else b"Image staged")
             peer.send(prompt.encode() + b"\r")
-            rejected = b"provider rejected authentication" if classic else b"HTTP 401"
+            rejected = b"provider rejected authentication" if classic else f"HTTP {status}".encode()
             assert peer.terminal(rejected, b"HTTP 400") == rejected, (
                 script.failures, [(req["path"], tuple(req["body"])) for req in script.requests],
             )
             if with_image:
                 screenshot.unlink()
-            peer.send(b"/recovery pick\r")
+            # Keep the original nested action covered in the AVUI image case.
+            shortcut = classic or not with_image
+            peer.send(b"/recovery route\r" if shortcut else b"/recovery pick\r")
             if classic:
-                peer.terminal(b"Choose an action, blank cancels")
-                action = re.search(rb"([1-9][0-9]*)\. Review archive", peer.log.read_bytes())
-                assert action is not None
-                peer.send(action[1] + b"\r")
                 peer.terminal(b"Type draft to archive and choose another model")
-                peer.send(b"draft\r")
             else:
-                peer.terminal(b"Resume saved turn")
-                peer.send(b"\x1b[F\x1b[A\x1b[A\r")
+                if shortcut:
+                    peer.terminal(b"Review model change")
+                else:
+                    peer.terminal(b"Resume saved turn")
+                    peer.send(b"\x1b[F\x1b[A\x1b[A\r")
                 peer.terminal(b"and choose another model")
-                peer.send(b"\x1b[F\r")
-            peer.terminal(b"Choose a vision model for the draft" if with_image else b"Choose a provider")
-            assert len(script.requests) == 1
             [stream] = journal.streams(str(tmp_path), "coding")
             original = CodingReceipts(journal, str(tmp_path), stream["id"], parent="owner")
+            original.load()
+            assert original.archived is None and len(script.requests) == 1
+
+            peer.send(b"draft\r" if classic else b"\x1b[F\r")
+            peer.terminal(b"Choose a vision model for the draft" if with_image else b"Choose a provider")
+            assert len(script.requests) == 1
             original.load()
             assert original.archived and not original.effects and not original.steps
 

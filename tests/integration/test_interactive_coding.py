@@ -3383,9 +3383,15 @@ def test_avui_status_and_recovery_recognize_a_saved_reply(workspace, monkeypatch
     turn = _save_text_reply_for_resume(workspace, streamed)
     session_file = workspace / "sessions/owner.json"
     original = session_file.read_bytes()
+    changed = json.loads(original)
+    changed["messages"][-1]["content"] = "Externally changed."
+    # Let the owner open before the saved reply becomes verifiable. Otherwise
+    # session initialization adopts it and there is no pending turn to inspect.
+    session_file.write_text(json.dumps(changed))
     boundary = turn.tail
     with terminal("saved-usage.log", "--session", "owner", "--record-turns", "--persona", "advice") as peer:
         peer.terminal(b"Enter sends")
+        session_file.write_bytes(original)
         peer.send(b"/usage last\r")
         peer.terminal(b"1 reply saved")
         peer.terminal(b"Saved reply awaiting recovery")
@@ -3393,6 +3399,8 @@ def test_avui_status_and_recovery_recognize_a_saved_reply(workspace, monkeypatch
         peer.send(b"/status\r")
         peer.terminal(b"1 reply saved")
         peer.terminal("Provider recovery · Reply saved · /resume-turn".encode())
+        peer.send(b"/recovery route\r")
+        peer.terminal(b"A saved reply matches this request. Use /resume-turn.")
         peer.send(b"/recovery pick\r")
         peer.terminal(b"Resume with saved reply")
         peer.terminal(b"A saved reply matches the pending request.")
@@ -3400,8 +3408,6 @@ def test_avui_status_and_recovery_recognize_a_saved_reply(workspace, monkeypatch
         peer.terminal(b"Enter sends")
         turn.load()
         assert turn.tail == boundary and not turn.steps and session_file.read_bytes() == original
-        changed = json.loads(original)
-        changed["messages"][-1]["content"] = "Externally changed."
         session_file.write_text(json.dumps(changed))
         try:
             peer.send(b"/usage last\r")

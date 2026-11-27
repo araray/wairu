@@ -989,6 +989,10 @@ locally staged images saved with the prompt. Image drafts open the vision model
 picker. Press Enter in chat to send the draft as a new turn.
 In the classic REPL, choose **Review archive** in `/recovery pick` and type
 `draft` to restore the prompt and open the numbered model picker.
+`/recovery route` opens the model-change review directly in either terminal.
+It shows the failed route and what the archive will retain. Confirm the archive
+to restore the original draft, then choose a model and press Enter in chat when
+ready to send. A turn with a saved reply should be continued with `/resume-turn`.
 `/recovery draft TURN_ID` retrieves the draft again from the archived turn in
 the same conversation in either terminal, including after a restart.
 

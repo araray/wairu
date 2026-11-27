@@ -202,7 +202,7 @@ def provider_failure(error: Exception, attempt: ProviderAttempt | None, provider
     elif status == 403:
         hint = "The provider denied access. Check the credential's account permissions and model access."
     elif status == 404:
-        hint = "The provider could not find the model or endpoint. Check the configured endpoint and exact ID with /model."
+        hint = "The provider could not find the model or endpoint. Check the configured endpoint and exact model ID."
     elif status == 429:
         hint = "The provider rate-limited the request. Check the account quota and rate limits before retrying."
     elif status is not None and status >= 500:

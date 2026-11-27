@@ -1799,8 +1799,9 @@ class REPLCommandHandler:
             return True
         return False
 
-    @command("recovery", options=("pick", "draft"),
+    @command("recovery", options=("pick", "route", "draft"),
              help="Inspect the pending turn and spending holds. /recovery pick opens actions. "
+                  "/recovery route reviews a model change for a restorable first prompt. "
                   "/recovery draft TURN_ID restores the archived prompt and any saved images.")
     async def _cmd_recovery(self, args: str) -> bool:
         return await self._run_recovery_command("recovery", args)

@@ -67,7 +67,8 @@ def _archive_draft(turn: CodingReceipts) -> ArchivedDraft | None:
     prompt = opened.get("display_prompt")
     if (not turn.interactive or opened.get("parent_session") != turn.parent
             or turn.closed or turn.cancelled or turn.steps or turn.effects or turn.results
-            or turn.session_hook or any(turn.steering_steps.values()) or opened.get("submission_id")
+            or turn.session_hook or any(turn.steering_steps.values())
+            or any(opened.get(field) for field in ("submission_id", "background_reply", "goal_round"))
             or opened.get("plan_policy") or options.get("attachment_references")
             or not isinstance(prompt, str) or not prompt.strip() or prompt.lstrip().startswith("/")):
         return None
@@ -81,6 +82,18 @@ def _archive_draft(turn: CodingReceipts) -> ArchivedDraft | None:
     except ValueError:
         return None
     return ArchivedDraft(prompt, tuple(images))
+
+
+def _review_archive(turn: CodingReceipts | None, *, prompt_required=False):
+    draft = _archive_draft(turn) if prompt_required and turn is not None else None
+    if prompt_required and draft is None:
+        raise ValueError("This turn has no restorable first prompt. Use /recovery to inspect its recorded work.")
+    if turn is None or (review := inspect_archive(turn)) is None:
+        return "No pending recorded turn to archive in this conversation.", None, None
+    detail = f"Turn {turn.id} · review through #{review['reviewed_at']}\n{describe_archive(review)}"
+    if turn.claimed():
+        return detail + "\nAnother coordinator owns this turn.", None, None
+    return detail, RecoveryReview(turn.workspace, turn.id, review["reviewed_at"]), draft
 
 
 async def pending_terminal_answer(session):
@@ -194,13 +207,8 @@ class TurnRecovery:
         return format_turn_recovery(snapshot, surface="owner", can_authorize=True)
 
     async def inspect_archive(self, observed=None):
-        turn = await self._pending(observed)
-        if turn is None or (review := await asyncio.to_thread(inspect_archive, turn)) is None:
-            return "No pending recorded turn to archive in this conversation.", None
-        detail = f"Turn {turn.id} · review through #{review['reviewed_at']}\n{describe_archive(review)}"
-        if await asyncio.to_thread(turn.claimed):
-            return detail + "\nAnother coordinator owns this turn.", None
-        return detail, RecoveryReview(turn.workspace, turn.id, review["reviewed_at"])
+        detail, review, _ = await asyncio.to_thread(_review_archive, await self._pending(observed))
+        return detail, review
 
     async def archive_draft(self, review: RecoveryReview) -> ArchivedDraft | None:
         turn = self._turn(review)
@@ -209,6 +217,21 @@ class TurnRecovery:
         if archive is None or archive["reviewed_at"] != review.cursor:
             raise ValueError("Turn changed. Refresh the archive review.")
         return await asyncio.to_thread(_archive_draft, turn)
+
+    async def inspect_route_change(self, snapshot, review):
+        if snapshot is None or review is None:
+            raise ValueError("No pending recorded turn in this conversation.")
+        if snapshot["coordinator_active"]:
+            raise ValueError("Another coordinator owns this turn.")
+        if snapshot.get("saved_reply"):
+            raise ValueError("A saved reply matches this request. Use /resume-turn.")
+        if "pool" in snapshot.get("recorded_route", {}) or getattr(self._session, "recorded_pool_name", None):
+            raise ValueError("This turn uses a recorded provider pool. Use /recovery to inspect it.")
+        turn = await self._pending(review)
+        detail, archive, draft = await asyncio.to_thread(_review_archive, turn, prompt_required=True)
+        if archive is None or draft is None:
+            raise ValueError(detail)
+        return f"{format_turn_recovery(snapshot, surface='picker')}\n\n{detail}", archive, draft
 
     async def archived_draft(self, turn_id: str) -> ArchivedDraft:
         try:
@@ -289,6 +312,9 @@ class TurnRecovery:
         return report
 
     async def archive_for_draft(self, review: RecoveryReview) -> tuple[str, ArchivedDraft]:
+        snapshot, current = await self.inspect()
+        if current == review and snapshot.get("saved_reply"):
+            raise ValueError("A saved reply matches this request now. Use /resume-turn.")
         if (draft := await self.archive_draft(review)) is None:
             raise ValueError("This turn has no restorable draft.")
         report = await self.archive(review)
@@ -367,7 +393,9 @@ class TurnRecovery:
             return await self.archive(archive)
         if answer != "draft" or not can_restore:
             return "Archive cancelled."
+        return await self._choose_model_for_archived_draft(archive, prompt)
 
+    async def _choose_model_for_archived_draft(self, archive, prompt):
         self._check_staged_images()
         report, draft = await self.archive_for_draft(archive)
         restored = self._restore_classic_draft(draft)
@@ -406,12 +434,22 @@ class TurnRecovery:
             if draft.images:
                 raise ValueError("Open this conversation in an interactive terminal to restore the prompt and its images.")
             return draft.prompt
-        if name == "recovery" and args.strip().casefold() == "pick":
+        if name == "recovery" and (action := args.strip().casefold()) in {"pick", "route"}:
             if not (sys.stdin.isatty() and sys.stdout.isatty()):
                 return "Use /recovery for the text report. The picker requires an interactive terminal."
             from prompt_toolkit import PromptSession
 
-            return await self.pick(PromptSession().prompt_async)
+            prompt = PromptSession().prompt_async
+            if action == "pick":
+                return await self.pick(prompt)
+            if not self._terminal_can_restore():
+                raise ValueError("Open the conversation in the terminal to restore its draft.")
+            snapshot, review = await self.inspect()
+            detail, archive, _ = await self.inspect_route_change(snapshot, review)
+            answer = await prompt(f"{detail}\n\nType draft to archive and choose another model for the saved draft > ")
+            if answer.strip().casefold() != "draft":
+                return "Archive cancelled."
+            return await self._choose_model_for_archived_draft(archive, prompt)
         if name in {"recovery", "archive-review", "resume-turn"} and args.strip():
             raise ValueError(f"Use /{name} without arguments.")
         match name:

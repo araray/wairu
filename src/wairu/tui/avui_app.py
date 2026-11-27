@@ -624,8 +624,8 @@ class WairuAvui:
                 return
             parts = command.split(maxsplit=1)
             args = parts[1] if len(parts) == 2 else ""
-            if token == "recovery" and args.casefold() == "pick":
-                self.inspection = asyncio.create_task(self._open_recovery())
+            if token == "recovery" and args.casefold() in {"pick", "route"}:
+                self.inspection = asyncio.create_task(self._open_recovery(route_change=args.casefold() == "route"))
             elif token == "recovery" and (fields := args.split())[:1] == ["draft"]:
                 if len(fields) != 2:
                     done(False, "Use /recovery draft TURN_ID.")
@@ -3376,7 +3376,7 @@ class WairuAvui:
         else:
             self._show_report(report)
 
-    async def _open_recovery(self):
+    async def _open_recovery(self, *, route_change=False):
         from wairu.tui.recovery_view import RecoveryView
 
         try:
@@ -3386,6 +3386,12 @@ class WairuAvui:
                 restore = None if getattr(self.session, "recorded_pool_name", None) else self._archive_and_pick_route
                 view = RecoveryView(recovery, snapshot, review, can_change=self._can_change_recovery,
                                     resume=self._resume_from_recovery, close=self._close_recovery, restore_draft=restore)
+                if route_change:
+                    if not self._can_change_recovery():
+                        raise ValueError("Wait for the active turn before reviewing a model change.")
+                    await view.preview_route_change()
+                if self._closing:
+                    return
                 self._mount_view(view, view.selection)
                 self.recovery_view = view
         except (OSError, ValueError, sqlite3.Error) as exc:
