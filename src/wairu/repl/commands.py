@@ -1127,7 +1127,7 @@ class REPLCommandHandler:
             "/provider list INSTANCE [QUERY]    Filter local models by name or a capability such as has:vision\n"
             "/provider default [INSTANCE [MODEL|--clear]]    Show, save or clear a preferred model\n"
             "/provider check [INSTANCE[:MODEL]]    Test the configured model catalog\n"
-            "/provider check [INSTANCE[:MODEL]] --chat    Send a short, metered chat probe\n"
+            "    --chat sends a short, metered chat probe. --profile tests on-disk settings.\n"
             "/provider refresh [INSTANCE]    Fetch one provider's model list or all ready lists\n"
             "/provider add                  Open guided endpoint setup\n"
             "/provider add NAME BASE_URL MODEL [--protocol openai-chat|openai-responses]\n"

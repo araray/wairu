@@ -4730,6 +4730,9 @@ rejected authentication, rate limits, and endpoint failures when observed.
 It leaves the selected route and saved catalog untouched. A public listing
 can answer even when a key is unusable for chat. Use `/provider refresh`
 when you want to update the picker from the listing.
+The report identifies which settings it used. Add `--profile` to check saved
+edits before reloading. That probe uses the profile's default model unless
+you provide an exact `INSTANCE:MODEL` and keeps the active conversation route.
 When you want to verify actual generation, use
 `/provider check INSTANCE:MODEL --chat` or
 `wairu status --check-provider INSTANCE:MODEL --check-chat --json`.

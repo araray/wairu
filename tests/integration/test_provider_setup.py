@@ -112,6 +112,63 @@ def test_installed_status_reports_one_provider_offline(tmp_path):
     assert "deepseek" in result.stdout and "reachability untested" in result.stdout
 
 
+async def test_provider_check_can_probe_an_edited_gateway_before_reloading(tmp_path, monkeypatch, capsys):
+    from tests.integration.test_repl_route_picker import setup_workspace
+
+    received = []
+    old_model, new_model = "team/original", "team/edited"
+    old_key, new_key = "fixture-old-gateway-key", "fixture-new-gateway-key"
+    monkeypatch.setenv("OLD_GATEWAY_KEY", old_key)
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed and self.command == "POST":
+                received.append((self.path, self.headers.get("Authorization")))
+            return parsed
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    with replacement.serve(script := Script()) as base:
+        profile = setup_workspace(tmp_path, monkeypatch, base, startup="deepseek", name="deepseek",
+                                  adapter="deepseek", model=replacement.MODEL)
+        _write_provider(profile, parse_provider_setup([
+            "lab", f"{base}/old/v1", old_model, "--key-env", "OLD_GATEWAY_KEY",
+        ]), [])
+        session = REPLSession(config_path=profile, provider="lab", model=old_model, enable_tui=False)
+        await session.initialize()
+        try:
+            client = session._llmcore
+            adapter = client.get_provider("lab")
+            await session.process_input(f"/provider edit lab --url {base}/new/v1 --key-env NEW_GATEWAY_KEY --model {new_model}")
+            capsys.readouterr()
+            await session.process_input("/provider check --chat")
+            active = capsys.readouterr().out
+            assert "Settings tested · loaded configuration" in active and f"Model · {old_model}" in active
+            assert "Assistant text received" in active
+
+            monkeypatch.delenv("NEW_GATEWAY_KEY", raising=False)
+            await session.process_input("/provider check --profile --chat")
+            missing = capsys.readouterr().out
+            assert "Settings tested · on-disk profile" in missing and "API key needed" in missing
+            assert len(received) == 1
+
+            monkeypatch.setenv("NEW_GATEWAY_KEY", new_key)
+            await session.process_input("/provider check --profile --chat")
+            pending = capsys.readouterr().out
+            assert "Settings tested · on-disk profile" in pending and f"Model · {new_model}" in pending
+            assert "Assistant text received" in pending and "Profile edits pending reload" in pending
+            assert f"Configured origin · {base}" in pending
+            assert all(value not in active + missing + pending for value in (old_key, new_key, "/old/v1", "/new/v1"))
+            assert session._llmcore is client and client.get_provider("lab") is adapter
+            assert session.get_session_info()["model"] == old_model
+        finally:
+            await session.cleanup()
+    assert received == [("/old/v1/chat/completions", f"Bearer {old_key}"), ("/new/v1/chat/completions", f"Bearer {new_key}")]
+    assert [row["body"]["model"] for row in script.requests] == [old_model, new_model]
+    assert all(row["body"]["messages"] == [{"role": "user", "content": "Reply with OK."}] for row in script.requests)
+    assert not script.failures
+
+
 def test_installed_provider_edit_applies_a_gateway_and_keeps_its_conversation(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")

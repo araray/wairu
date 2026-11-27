@@ -194,6 +194,9 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     ]
     assert [text for text, _ in complete("/provider refresh op")] == ["/provider refresh openrouter"]
     assert [text for text, _ in complete("/provider list op")] == ["/provider list openrouter"]
+    assert [text for text, _ in complete("/provider check openrouter --chat --pr")] == [
+        "/provider check openrouter --chat --profile",
+    ]
     assert complete("/mcp reconnect ca") == [("/mcp reconnect catalog", "Reconnect an enabled server")]
     add = "/provider add lab https://gateway.example/v1 team/model --no-key"
     assert [text for text, _ in complete(add + " --pro")] == [add + " --protocol"]

@@ -164,15 +164,18 @@ def route_argument_completions(session, command, suffix):
     elif command == "provider" and context and context[0].casefold() == "edit":
         options = _provider_edit_options(session, context, providers, configured)
     elif command == "provider" and context and context[0].casefold() == "check":
-        if len(context) == 1:
+        check_flags = {
+            "--chat": "Send a short, metered chat probe",
+            "--profile": "Probe settings from the on-disk profile",
+        }
+        arguments = [word for word in context[1:] if word not in check_flags]
+        options = []
+        if not arguments:
             options = [(name, "Configured provider") for name in providers]
             if ":" in fragment:
                 options = list(_model_options(session, fragment, providers, configured, main=False))
-            options.append(("--chat", "Send a short, metered chat probe"))
-        elif len(context) == 2 and context[1] != "--chat":
-            options = [("--chat", "Send a short, metered chat probe")]
-        else:
-            options = []
+        if len(arguments) <= 1 and all(not word.startswith("--") for word in arguments):
+            options.extend((flag, hint) for flag, hint in check_flags.items() if flag not in context)
     elif ((command in {"provider", "login", "logout"} and not context)
             or (command == "provider" and len(context) == 1 and context[0].casefold() in {"default", "list", "refresh"})
             or (command == "auth" and len(context) == 1 and context[0] in AUTH_PROVIDER_OPERATIONS)):

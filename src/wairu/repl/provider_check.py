@@ -4,11 +4,14 @@ import asyncio
 from datetime import datetime, timezone
 from time import monotonic
 
-from wairu.credentials import NEEDS_PROVIDER_KEY, provider_instance_name, provider_inventory
-from wairu.repl.model_catalog import MODEL_ID, _LIVE_ADAPTERS, _catalog_config, _fetch, listing_failure
+from wairu.credentials import (
+    NEEDS_PROVIDER_KEY, CredentialError, _load_provider_config, _origin, _provider_entries,
+    provider_instance_name, provider_inventory,
+)
+from wairu.repl.model_catalog import MODEL_ID, _LIVE_ADAPTERS, _fetch, listing_failure
 from wairu.repl.route_picker import split_model_reference
 
-_USAGE = "Use /provider check [INSTANCE[:MODEL]] [--chat]."
+_USAGE = "Use /provider check [INSTANCE[:MODEL]] [--chat] [--profile]."
 _CHAT_TIMEOUT = 20
 _CHAT_MAX_TOKENS = 64
 _OUTPUT_CAPS = ("max_tokens", "max_completion_tokens", "max_output_tokens", "num_predict", "max_new_tokens")
@@ -37,7 +40,7 @@ _CHAT_LABELS = {
 }
 
 
-def _target(session, providers, reference):
+def _target(session, providers, reference, *, use_profile_default):
     if reference is None:
         if getattr(getattr(session, "_router", None), "enabled", False):
             raise ValueError("Choose an exact instance with /provider check INSTANCE[:MODEL] when routing is automatic.")
@@ -45,7 +48,7 @@ def _target(session, providers, reference):
         name, model = provider_instance_name(info.get("provider")), info.get("model")
         if name in (None, "pool", "default"):
             raise ValueError(_USAGE)
-        if model == "default":
+        if model == "default" or use_profile_default:
             model = None
     else:
         name, _, model = split_model_reference(reference, providers)
@@ -101,23 +104,32 @@ async def _chat_probe(name, model, settings, session_keys):
     return result
 
 
-async def check_provider(session, reference=None, *, chat=False) -> dict:
+async def check_provider(session, reference=None, *, chat=False, profile=False) -> dict:
     """Probe the effective provider with an isolated adapter and keep the result local."""
-    from wairu.credentials import _provider_entries
-
     if chat and (getattr(session, "_recorded_budget", None) or getattr(session, "recorded_pool_name", None)):
         raise ValueError("This conversation uses a spending budget or model pool. Use its regular chat for a metered test.")
+    client = getattr(session, "_llmcore", None)
+    use_profile = profile or client is None
     try:
-        config = await asyncio.to_thread(_catalog_config, session, getattr(session, "_llmcore", None))
+        config = await asyncio.to_thread(_load_provider_config, session) if use_profile else client.config
     except Exception:
         raise ValueError("Could not read the effective provider configuration.") from None
     providers = _provider_entries(config)
-    name, model = _target(session, providers, reference)
+    name, model = _target(session, providers, reference, use_profile_default=profile)
+    settings = providers[name]
     inventory = await asyncio.to_thread(provider_inventory, session, instance=name, config=config)
     provider = inventory[name]
     report = {"schema": "wairu.provider.check.v1", "instance": name, "adapter": provider["adapter"],
+              "configuration_source": "profile" if use_profile else "loaded",
               "credential_source": provider["credential"], "model": model, "model_listing": "untested",
               "inference": "untested"}
+    if url := settings.get("base_url"):
+        try:
+            report["configured_origin"] = _origin(url)
+        except CredentialError:
+            pass
+    if changes := provider.get("pending_gateway_settings"):
+        report["pending_gateway_settings"] = changes
     if chat:
         report["check"] = "chat"
     if (not chat and provider["adapter"] not in _LIVE_ADAPTERS) or provider["adapter"] is None:
@@ -129,10 +141,10 @@ async def check_provider(session, reference=None, *, chat=False) -> dict:
     try:
         keys = getattr(session, "_session_provider_keys", None)
         if chat:
-            outcome = await _chat_probe(name, model, providers[name], keys)
+            outcome = await _chat_probe(name, model, settings, keys)
         else:
             # A refresh can update an active adapter. A probe uses an isolated instance.
-            models, _ = await _fetch(name, providers[name], session_keys=keys)
+            models, _ = await _fetch(name, settings, session_keys=keys)
             listing = "listed" if model in models else "not_listed" if model is not None else "no_model_selected"
             outcome = {"status": "responded", "model_listing": listing, "listed_text_models": len(models)}
     except Exception as exc:
@@ -145,13 +157,13 @@ async def check_provider(session, reference=None, *, chat=False) -> dict:
 
 
 async def check_provider_command(session, fields):
-    chat = "--chat" in fields
-    if fields.count("--chat") > 1:
+    flags = {"--chat", "--profile"}
+    if any(fields.count(flag) > 1 for flag in flags):
         raise ValueError(_USAGE)
-    fields = [field for field in fields if field != "--chat"]
-    if len(fields) > 1 or any(field.startswith("--") for field in fields):
+    route = [field for field in fields if field not in flags]
+    if len(route) > 1 or any(field.startswith("--") for field in route):
         raise ValueError(_USAGE)
-    return await check_provider(session, fields[0] if fields else None, chat=chat)
+    return await check_provider(session, route[0] if route else None, chat="--chat" in fields, profile="--profile" in fields)
 
 
 def format_provider_check(report):
@@ -163,6 +175,12 @@ def format_provider_check(report):
         status += f" · {report['elapsed_ms']:,} ms"
     lines = [f"Provider check · {report['instance']}", status,
              f"Credential source · {report['credential_source'] or 'unknown'}"]
+    source = "on-disk profile" if report["configuration_source"] == "profile" else "loaded configuration"
+    lines.append(f"Settings tested · {source}")
+    if origin := report.get("configured_origin"):
+        lines.append(f"Configured origin · {origin}")
+    if changes := report.get("pending_gateway_settings"):
+        lines.append("Profile edits pending reload · " + ", ".join(changes))
     if model := report["model"]:
         classification = "" if chat else " · " + report["model_listing"].replace("_", " ")
         lines.append(f"Model · {model}{classification}")
