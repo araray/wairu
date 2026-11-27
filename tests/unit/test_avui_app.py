@@ -1144,6 +1144,20 @@ async def test_tasks_reads_the_original_report_after_retry(tmp_path, monkeypatch
         compared = CliRunner().invoke(swarm_cli, ["compare", *compare_args])
         assert compared.exit_code == 0 and second.text in compared.output and "Replacement finding." in compared.output
         assert compared.output.strip() == swarm_batch_report("compare", " ".join(compare_args))
+
+        host._finish_tasks(view)
+        host.composer.set_text("/swarm find replacement finding")
+        assert host.composer.submit()
+        await wait_for(lambda: host.swarm_history is not None and host.inspection.done())
+        assert host.swarm_history.selection.activate_cursor()
+        await wait_for(lambda: host.swarm_roster is not None and host.swarm_roster.result_view is not None)
+        report = host.swarm_roster.result_view.page
+        assert report.ref.generation == 2 and report.text == "Replacement finding."
+        send("a", "text")
+        await wait_for(lambda: host.swarm_roster is None and host.swarm_history is None)
+        assert report.quote() in host.composer.value
+        assert "First verifier stopped" not in host.composer.value
+        assert host.turn is None
     finally:
         host.app.stop(reason="test complete")
         await run

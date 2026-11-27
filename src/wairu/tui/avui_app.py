@@ -184,7 +184,7 @@ class WairuAvui:
             quit_terminal=lambda: self.app.stop(reason="quit confirmed"),
         ))
         self.picker = None
-        self._council_task_source = None
+        self._council_origin = None
         self.file_picker = None
         self.code_search = None
         self.skill_picker = None
@@ -1416,11 +1416,14 @@ class WairuAvui:
         self._cancel_prediction()
         tree = self.surface.tree
         tree.mount(self.surface, view)
-        self.surface.set_tracks([Length.cells(0)] * (4 if covered is not None else 3) + [Length.fill()])
+        self._show_top_view()
         tree.focus_manager.request_focus(focus, "open-view")
         if covered is not None:
             covered.set_visibility(Visibility.HIDDEN)
         self.root.set_visibility(Visibility.HIDDEN)
+
+    def _show_top_view(self):
+        self.surface.set_tracks([Length.cells(0)] * (len(self.surface.children) - 1) + [Length.fill()])
 
     def _unmount_view(self, view):
         tree = self.surface.tree
@@ -1825,6 +1828,16 @@ class WairuAvui:
                 read_args=result.ref.batch, from_tasks=browser, from_result=result,
             ))
 
+    def _roster_result_is_open(self, roster, result):
+        return (self.swarm_roster is roster and roster.result_view is not None and roster.result_view.page is result
+                and roster.diff_view is None and roster.comparison_view is None)
+
+    def _review_roster_result(self, roster, result):
+        if self._roster_result_is_open(roster, result) and self._can_open_swarm_council(roster.result_view.hint):
+            self.turn = asyncio.create_task(self._open_picker(
+                read_args=result.ref.batch, from_roster=roster, from_result=result,
+            ))
+
     def _tasks_batch_council(self, browser, refs):
         if self.task_browser is browser and self._can_open_swarm_council(browser.hint):
             self.turn = asyncio.create_task(self._open_picker(
@@ -2066,7 +2079,7 @@ class WairuAvui:
                 return
         elif key in ("Tab", "Esc", "Escape"):
             self._cancel_prediction()
-        if key in ("Esc", "Escape") and self._council_task_source is not None:
+        if key in ("Esc", "Escape") and self._council_origin is not None:
             self._close_picker(None)
             context.mark_handled()
             context.prevent_default()
@@ -2381,21 +2394,28 @@ class WairuAvui:
                             or from_tasks.comparison is not None or from_tasks.swarm_tree_view is not None
                             or from_tasks.message_target is not None or from_tasks.inbox_position is not None):
                         return
-                    origin = from_tasks
+                    focus = from_tasks.detail if from_result is not None else from_tasks.selection
+                    origin = from_tasks, focus, partial(self._finish_tasks, from_tasks)
                 else:
                     self._finish_tasks(from_tasks)
+            elif from_result is not None and from_roster is not None:
+                if not self._roster_result_is_open(from_roster, from_result):
+                    return
+                origin = from_roster.surface, from_roster.result_view.text, partial(self._leave_roster_for_chat, from_roster)
             elif from_comparison is not None:
                 if from_roster is not None:
                     self._leave_roster_for_chat(from_roster)
                 else:
                     self._close_swarm_comparison(from_comparison)
-            self._mount_view(picker.root, picker.list, covered=origin)
+            self._mount_view(picker.root, picker.list, covered=origin[0] if origin is not None else None)
             self.picker = picker
-            self._council_task_source = origin
+            self._council_origin = origin
         except Exception as exc:
             message = f"Could not open council picker. {exc}"
             if from_comparison is not None and self._comparison_is_open(from_comparison, from_tasks, from_roster):
                 from_comparison.hint.set_text(plain_output(message))
+            elif from_result is not None and from_roster is not None and self._roster_result_is_open(from_roster, from_result):
+                from_roster.result_view.show_hint(plain_output(message))
             elif from_edit is not None and self.task_browser is from_tasks and from_tasks.worker_diff is from_edit:
                 from_edit.hint.set_text(plain_output(message))
             elif from_tasks is not None and self.task_browser is from_tasks:
@@ -2416,18 +2436,18 @@ class WairuAvui:
         cleanup = asyncio.create_task(picker.shutdown())
         self.member_actions.add(cleanup)
         cleanup.add_done_callback(self.member_actions.discard)
-        origin, self._council_task_source = self._council_task_source, None
+        origin, self._council_origin = self._council_origin, None
         if origin is None:
             self._unmount_view(picker.root)
         else:
+            covered, focus, finish = origin
             tree = self.surface.tree
             tree.unmount(picker.root.identifier)
             if command:
-                self._finish_tasks(origin)
+                finish()
             else:
-                self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.cells(0), Length.fill()])
-                origin.set_visibility(Visibility.VISIBLE)
-                focus = origin.detail if origin.result_page is not None else origin.selection
+                self._show_top_view()
+                covered.set_visibility(Visibility.VISIBLE)
                 tree.focus_manager.request_focus(focus, "council-return")
         if draft:
             self.composer.set_text(command)
@@ -2703,7 +2723,8 @@ class WairuAvui:
             view = SwarmInspector(*scope, close=self._close_swarm_roster, owner=owner,
                                   close_label="Esc history" if history is not None else "Esc chat",
                                   stage_comparison=self._stage_roster_comparison,
-                                  review_comparison=self._review_swarm_comparison)
+                                  review_comparison=self._review_swarm_comparison,
+                                  stage_result=self._stage_roster_result, review_result=self._review_roster_result)
             await view._update()
             if self._closing or (history is not None and self.swarm_history is not history):
                 return
@@ -2892,6 +2913,13 @@ class WairuAvui:
         if self._add_swarm_findings(tuple(row.page for row in view.reports), view.hint):
             self._leave_roster_for_chat(roster)
             self.notices.announce("Swarm findings added to draft · Enter sends")
+
+    def _stage_roster_result(self, roster, result):
+        if self._closing or not self._roster_result_is_open(roster, result):
+            return
+        if self._add_swarm_findings((result,), roster.result_view.hint):
+            self._leave_roster_for_chat(roster)
+            self.notices.announce("Swarm finding added to draft · Enter sends")
 
     def _leave_roster_for_chat(self, roster):
         self._close_swarm_roster(roster)

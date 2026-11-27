@@ -130,10 +130,12 @@ class _InspectorSurface(Stack):
 
 
 class _WorkerResultView(Stack):
-    def __init__(self, page, refs, *, edits=False, predecessor=False):
+    def __init__(self, page, refs, *, edits=False, predecessor=False, stage=False, review=False):
         self.refs = refs
         self.edits = edits
         self.predecessor = predecessor
+        self.stage = stage
+        self.review = review
         self.title = Label("")
         self.text = TextView(
             WidgetConfig("swarm-result-text", focusable=True),
@@ -156,15 +158,19 @@ class _WorkerResultView(Stack):
         self.show_hint()
 
     def show_hint(self, prefix=""):
+        completed = self.page.state == "completed"
         hints = [prefix, "←/→ pages" if self.page.count > 1 else "",
                  "[/] generations" if len(self.refs) > 1 else "", "p Edits" if self.edits else "",
+                 "a Draft page" if completed and self.stage else "",
+                 "v Council" if completed and self.review else "",
                  "b Compare predecessor" if self.predecessor else "", "Esc roster"]
         self.hint.set_text(" · ".join(filter(None, hints)))
 
 
 class SwarmInspector(AgentTaskActionService):
     def __init__(self, journal: SessionJournal | None, workspace: str, batch: str, *, socket_path=None, backend=None,
-                 close=None, owner=None, close_label="Esc chat", stage_comparison=None, review_comparison=None):
+                 close=None, owner=None, close_label="Esc chat", stage_comparison=None, review_comparison=None,
+                 stage_result=None, review_result=None):
         self.journal = journal
         self.workspace = workspace
         self.batch = batch
@@ -174,6 +180,8 @@ class SwarmInspector(AgentTaskActionService):
         self.owner = owner
         self.stage_comparison = stage_comparison
         self.review_comparison = review_comparison
+        self.stage_result = stage_result
+        self.review_result = review_result
         self._service = HostService(journal, workspace, read_only=close is not None) if self.connection is None else None
         self.eligible: dict[str, tuple[int, int]] = {}
         self.retryable: dict[str, tuple[int, bool]] = {}
@@ -587,21 +595,25 @@ class SwarmInspector(AgentTaskActionService):
                 return
             asyncio.get_running_loop().call_soon(self._close_usage)
         elif self.result_view is not None:
+            view = self.result_view
             if key in ("Esc", "Escape"):
                 asyncio.get_running_loop().call_soon(self._close_result)
             elif key in ("Left", "Right"):
-                current = self.result_view.page
+                current = view.page
                 page = current.number + (1 if key == "Right" else -1)
                 if 1 <= page <= current.count:
                     self._request_result(current.ref, page, continuing=True)
             elif key in ("[", "]"):
-                view = self.result_view
                 index = view.refs.index(view.page.ref) + (1 if key == "]" else -1)
                 if 0 <= index < len(view.refs):
                     self._request_result(view.refs[index], 1, continuing=True)
-            elif key == "p" and self.result_view.edits:
-                self._request_diff(self.result_view.page.ref)
-            elif key == "b" and self.result_view.predecessor:
+            elif key == "a" and self.stage_result is not None and view.page.state == "completed":
+                asyncio.get_running_loop().call_soon(self.stage_result, self, view.page)
+            elif key == "v" and self.review_result is not None and view.page.state == "completed":
+                asyncio.get_running_loop().call_soon(self.review_result, self, view.page)
+            elif key == "p" and view.edits:
+                self._request_diff(view.page.ref)
+            elif key == "b" and view.predecessor:
                 self._request_comparison()
             else:
                 return
@@ -789,7 +801,8 @@ class SwarmInspector(AgentTaskActionService):
             )
             view = _WorkerResultView(result, sorted(refs, key=lambda item: item.generation),
                                      edits=self._permits(SWARM_DIFF_READ) and self._has_edits(ref),
-                                     predecessor=predecessor)
+                                     predecessor=predecessor, stage=self.stage_result is not None,
+                                     review=self.review_result is not None)
             self.result_return_focus = tree.focused_widget
             tree.mount(self.surface, view)
             self.surface.set_tracks([Length.cells(0), Length.fill()])

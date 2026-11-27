@@ -344,7 +344,7 @@ def test_terminal_stages_one_council_retry_and_fences_a_changed_cursor(tmp_path,
 @pytest.mark.parametrize(("source", "drift"), [
     ("picker", "none"), ("picker", "before-preview"), ("picker", "after-preview"),
     ("tasks", "none"), ("tasks", "before-preview"), ("tasks", "sibling-after-preview"), ("tasks", "budget"),
-    ("batch", "saved-after-preview"),
+    ("batch", "saved-after-preview"), ("search", "saved-after-preview"),
 ])
 def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp_path, council_http, source, drift):
     pytest.importorskip("avui")
@@ -420,6 +420,12 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
             (b"Enter sends", b"/swarm\r"), (b"Enter opens", enter), (b"3 completed findings", b"v"),
             (b"Return to swarm roster", b"\x1b"), (b"3 completed findings", b"v"),
         ]
+    elif source == "search":
+        actions = [
+            (b"Enter sends", b"/swarm find rollback finding\r"), (b"Enter reads result", enter),
+            ((b"Original rollback finding.", b"v Council"), b"v"),
+            (b"Return to saved result", b"\x1b"), (b"Original rollback finding.", b"v"),
+        ]
     else:
         actions = [(b"Enter sends", b"/council\r")]
     actions.extend([
@@ -433,7 +439,7 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
             (b"Worker 1", enter), (b"Original rollback finding.", enter), (b"Remove", down + enter),
             (b"Worker 1", down + enter), (b"Compatibility finding.", enter), (b"Remove", down * 2 + enter),
         ])
-    selected_count = {"tasks": b"1 selected", "picker": b"2 selected", "batch": b"3 selected"}[source]
+    selected_count = {"picker": b"2 selected", "batch": b"3 selected"}.get(source, b"1 selected")
     actions.append((f"Budget · swarm {budget}".encode() if budget else selected_count, preview))
     if drift != "before-preview":
         actions.append((f"Swarm budget {budget}".encode() if budget else b"Start recorded vote", vote))
@@ -469,6 +475,8 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
     elif source == "batch":
         generations.extend((1, 1))
         expected_findings.update(("Compatibility finding.", "Third completed finding."))
+        result_sequences = initial_sequences
+    elif source == "search":
         result_sequences = initial_sequences
     assert memo["blind_swarm"]["through_seq"] == max(result_sequences[i] for i in range(1, len(generations) + 1))
     assert [row["generation"] for row in memo["blind_swarm"]["members"]] == generations
