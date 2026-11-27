@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import os
 import shutil
 from collections import Counter
@@ -12,7 +13,13 @@ from pathlib import Path
 from wairu.plugins.mcp_bridge import load_mcp_config, load_mcp_server_configs
 from wairu.sessions.journal import default_journal
 from wairu.sessions.recorded_provider import provider_outcome_lines
-from wairu.sessions.tool_inventory_receipts import read_tool_inventory, tool_execution_lines
+from wairu.sessions.tool_inventory_receipts import (
+    TOOL_OUTPUT_PAGE,
+    format_tool_receipt,
+    read_tool_inventory,
+    read_tool_receipt,
+    tool_execution_lines,
+)
 
 
 @dataclass(frozen=True)
@@ -216,12 +223,37 @@ def format_saved_tool_inventory(view: dict, *, include_attempts: bool = True) ->
     return "\n".join([*lines, *outcomes])
 
 
+def _receipt_report(session, query):
+    usage = "Use /tools receipt NUMBER [--turn TURN_ID] [--output [--offset N] [--limit N]]."
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    parser.add_argument("number", nargs="?")
+    parser.add_argument("--turn")
+    parser.add_argument("--output", action="store_true")
+    parser.add_argument("--offset", type=int)
+    parser.add_argument("--limit", type=int)
+    try:
+        options, rest = parser.parse_known_args(query.split())
+        sequence = int((options.number or "").removeprefix("#"))
+    except (argparse.ArgumentError, ValueError) as exc:
+        raise ValueError(usage) from exc
+    if rest or (not options.output and (options.offset is not None or options.limit is not None)):
+        raise ValueError(usage)
+    report = read_tool_receipt(
+        default_journal(), str(Path.cwd().resolve()), sequence, parent=session.session_id, turn_id=options.turn,
+        output=options.output, offset=options.offset if options.offset is not None else 0,
+        limit=options.limit if options.limit is not None else TOOL_OUTPUT_PAGE,
+    )
+    return format_tool_receipt(report)
+
+
 def inventory_report(session, arguments: str) -> str:
     parts = arguments.split(maxsplit=1)
     action = parts[0].lower() if parts else "list"
     query = parts[1].strip() if len(parts) > 1 else ""
     if action == "saved":
         return _saved_report(session, query)
+    if action == "receipt":
+        return _receipt_report(session, query)
     if action == "checks":
         from wairu.sessions.turn_checks import checks_report
 

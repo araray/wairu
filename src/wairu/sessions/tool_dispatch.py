@@ -4589,6 +4589,7 @@ class ToolDispatcher:
         if observed_activity:
             (activity, status), = observed_activity
             activity.result_sequence = receipts.result_sequences[key]
+            activity.turn_id = receipts.id
             await self._emit_tool_activity(call["name"], activity, status)
         elif details := shell_exit_details(call["name"], saved_result["result"]):
             status = "success" if tool_outcome_ok(call["name"], saved_result["result"]) else "error"

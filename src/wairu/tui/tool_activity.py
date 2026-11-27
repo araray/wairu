@@ -58,4 +58,6 @@ def tool_activity_label(name: str, arguments: dict | None, status: str, *, width
         labels.append(format_elapsed_us(arguments.elapsed_ns // 1000))
         if arguments.result_sequence is not None:
             labels.append(f"receipt #{arguments.result_sequence}")
+            if arguments.turn_id is not None:
+                labels.append(f"turn {arguments.turn_id[:8]}")
     return " · ".join(labels)

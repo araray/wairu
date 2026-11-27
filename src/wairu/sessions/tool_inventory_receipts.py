@@ -125,10 +125,10 @@ def valid_tool_inventory(inventory) -> bool:
     return inventory["sha256"] == contract_digest({key: value for key, value in inventory.items() if key != "sha256"})
 
 
-def _event_body(event) -> dict:
+def _event_body(event, *, label="model-attempt") -> dict:
     payload = event["body"]
     if hashlib.sha256((event["kind"] + "\0" + payload).encode()).hexdigest() != event["digest"]:
-        raise ValueError("The model-attempt receipt failed verification.")
+        raise ValueError(f"The {label} receipt failed verification.")
     return json.loads(payload)
 
 
@@ -379,3 +379,130 @@ def read_tool_inventory(journal, workspace: str, turn_id: str, attempt: int | No
         if observation := provider_outcomes_in(db, turn, attempt_sequence=selected, step=step):
             view["provider_outcome"] = observation
         return view
+
+
+TOOL_OUTPUT_PAGE = 4_000
+TOOL_OUTPUT_PAGE_MAX = 12_000
+
+
+def _receipt_turn_id(value):
+    if value is None:
+        return None
+    try:
+        if re.fullmatch(r"[0-9a-fA-F]{8,32}", value):
+            return value.lower()
+        return UUID(value).hex
+    except (TypeError, ValueError):
+        raise ValueError("Enter a turn ID or a prefix of at least eight hexadecimal characters.") from None
+
+
+def read_tool_receipt(journal, workspace, sequence, *, turn_id=None, parent=None, output=False,
+                      offset=0, limit=TOOL_OUTPUT_PAGE):
+    """Resolve one committed result to its exact native call under the current scope."""
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.conversation_index import INTERACTIVE_TURN
+    from wairu.sessions.journal import UninitializedJournal
+    from wairu.sessions.session_redaction import redact_known_secrets
+
+    if type(sequence) is not int or not 1 <= sequence < 2**63:
+        raise ValueError("Enter a positive tool result receipt number.")
+    if type(offset) is not int or type(limit) is not int or not 0 <= offset < 2**63 or not 1 <= limit <= TOOL_OUTPUT_PAGE_MAX:
+        raise ValueError(f"Use a nonnegative output offset and a limit between 1 and {TOOL_OUTPUT_PAGE_MAX:,}.")
+    prefix = _receipt_turn_id(turn_id)
+    if prefix is None and parent is None:
+        raise ValueError("Enter a recorded turn ID.")
+    scope = "conversation" if parent is not None else "workspace"
+    selector = prefix + "%" if prefix is not None else None
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            streams = db.execute(f"""
+                SELECT s.id, s.parent FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+                WHERE s.workspace=? AND s.category='coding' AND (? IS NULL OR (s.parent=? AND {INTERACTIVE_TURN}))
+                  AND (? IS NULL OR s.id LIKE ?)
+                ORDER BY opening.rowid DESC LIMIT ?
+            """, (workspace, parent, parent, selector, selector, 2 if prefix else 1)).fetchall()
+            if not streams:
+                raise ValueError(f"No matching recorded turn in this {scope}.")
+            if len(streams) > 1:
+                raise ValueError("The turn prefix matches multiple turns. Use a longer prefix.")
+            stream = streams[0]
+            turn = CodingReceipts(journal, workspace, stream["id"], parent=stream["parent"])
+            selected = db.execute("SELECT kind, body, digest FROM events WHERE stream=? AND seq=? AND kind='tool.result'",
+                                  (turn.id, sequence)).fetchone()
+            if selected is None:
+                raise ValueError(f"Receipt #{sequence} is not a tool result in turn {turn.id}.")
+            _event_body(selected, label="tool result")
+            turn.load_in(db, through=sequence)
+            matched = _tool_result_call(turn, sequence)
+            if matched is None:
+                raise ValueError(f"Receipt #{sequence} is not a tool result in turn {turn.id}.")
+            step, ordinal, call = matched
+            record = _call_record(turn, step, call, live=False, ended=_ended(turn))
+            record["tool"] = redact_known_secrets(record["tool"])
+            linked = {turn.step_sequences[step], *record["receipts"].values()} - {sequence}
+            rows = db.execute("SELECT kind, body, digest FROM events WHERE stream=? AND seq IN (SELECT value FROM json_each(?))",
+                              (turn.id, json.dumps(sorted(linked)))).fetchall()
+            if len(rows) != len(linked):
+                raise ValueError("A linked tool receipt is missing.")
+            for event in rows:
+                _event_body(event, label="linked tool")
+            _add_tool_timings(db, turn.id, [record])
+    except (FileNotFoundError, UninitializedJournal):
+        raise ValueError(f"No matching recorded turn in this {scope}.") from None
+    report = {"schema": "wairu.tool.result.v1", "turn_id": turn.id, "receipt": sequence,
+              "proposal_sequence": turn.step_sequences[step], "tool_call": ordinal, **record}
+    if output:
+        result = turn.results[turn.call_key(step, call["id"])]["result"]
+        report["output"] = _tool_output_page(result, offset, limit)
+    return report
+
+
+def _tool_result_call(turn, sequence):
+    for step, proposal in turn.steps.items():
+        for ordinal, call in enumerate(proposal["calls"], 1):
+            if turn.result_sequences.get(turn.call_key(step, call["id"])) == sequence:
+                return step, ordinal, call
+    return None
+
+
+def _tool_output_page(result, offset, limit):
+    from llmcore.bridge.redact import redact
+
+    from wairu.sessions.session_redaction import redact_known_secrets
+
+    payload = {key: result[key] for key in ("result", "error", "output_artifacts", "recovery") if key in result}
+    text = redact(redact_known_secrets(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)))
+    text = re.sub(r"[\x7f-\x9f]", lambda m: f"\\u{ord(m[0]):04x}", text)
+    if offset > len(text):
+        raise ValueError("The output offset exceeds the saved result display length.")
+    end = min(len(text), offset + limit)
+    return {"text": text[offset:end], "offset": offset, "end": end, "length": len(text), "limit": limit,
+            "next_offset": end if end < len(text) else None}
+
+
+def format_tool_receipt(report, *, command="/tools receipt"):
+    receipt, turn = report["receipt"], report["turn_id"]
+    lines = [f"Tool result receipt #{receipt} · turn {turn}",
+             f"{report['tool']} · {report['state']} · proposal #{report['proposal_sequence']} · call {report['tool_call']}"]
+    for key, label in (("approval_request", "Approval request"), ("approval_decision", "Approval decision"),
+                       ("effect_start", "Effect started")):
+        if key in report["receipts"]:
+            lines.append(f"{label} · #{report['receipts'][key]}")
+    for key, label in (("approval_wait_us", "Approval wait"), ("effect_to_result_us", "Effect to result")):
+        if key in report:
+            lines.append(f"{label} · {format_elapsed_us(report[key])}")
+    if "exit_code" in report:
+        lines.append("Shell · " + shell_exit_label(report))
+    if error := report.get("error_code"):
+        lines.append("Error · " + error.replace("_", " "))
+    open_output = (f"{command} {receipt} --turn {turn[:8]} --output" if command.startswith("/") else
+                   f"{command} {turn} {receipt} --output")
+    if page := report.get("output"):
+        lines.extend([f"Redacted output · [{page['offset']}, {page['end']}) of {page['length']} characters", page["text"]])
+        if page["next_offset"] is not None:
+            page_size = f" --limit {page['limit']}" if page["limit"] != TOOL_OUTPUT_PAGE else ""
+            lines.append(f"Next page · {open_output} --offset {page['next_offset']}{page_size}")
+    else:
+        lines.append(open_output)
+    return "\n".join(lines)

@@ -89,11 +89,18 @@ def test_reference_directory_survives_restart_and_can_be_revoked(tmp_path, monke
             peer.terminal(b"REFERENCE-AVAILABLE")
             wait_for_settled_turns(1)
             peer.terminal(b"turn 1")
+            with journal.transaction() as db:
+                first = db.execute("""SELECT e.stream, e.seq FROM events e JOIN streams s ON s.id=e.stream
+                    WHERE s.workspace=? AND s.parent='owner' AND s.category='coding' AND e.kind='tool.result'""",
+                    (str(workspace),)).fetchone()
             peer.send(b"/add-dir remove ../reference checkout\r")
             peer.terminal(b"No reference directories attached.")
             peer.send(b"Check the same file again.\r")
             peer.terminal(b"REFERENCE-REMOVED")
             wait_for_settled_turns(2)
+            peer.send(f"/tools receipt {first['seq']} --turn {first['stream'][:8]} --output\r".encode())
+            peer.terminal(f"Tool result receipt #{first['seq']}".encode())
+            peer.terminal(b"REFERENCE_DIRECTORY_FIXTURE")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
     assert len(model.requests) == 4 and not model.failures

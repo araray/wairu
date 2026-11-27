@@ -248,6 +248,7 @@ class ObservedToolArguments(dict):
         super().__init__(arguments)
         self.elapsed_ns = elapsed_ns
         self.result_sequence: int | None = None
+        self.turn_id: str | None = None
         self.counts = {
             field: len(result[field]) for field in ("lines", "entries", "matches")
             if isinstance(result, dict) and isinstance(result.get(field), list)

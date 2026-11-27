@@ -605,8 +605,10 @@ async def test_last_turn_counts_local_tools_and_measures_completed_receipt_inter
     from typer.testing import CliRunner
 
     from wairu.cli.commands.turn import app
+    from wairu.repl.tool_inventory import inventory_report
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import default_journal
+    from wairu.sessions.tool_inventory_receipts import read_tool_receipt
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -628,7 +630,8 @@ async def test_last_turn_counts_local_tools_and_measures_completed_receipt_inter
             "tool_name": tools[call], "call_id": call, "success": success, "result": result,
         })
 
-    await finish("read", executed=True, success=True, result={"content": "fixture-source"})
+    token = "sk-fixture_PRIVATEkey1234"
+    await finish("read", executed=True, success=True, result={"content": f"fixture-source {token}"})
     await finish("check", executed=True, success=True, result={"returncode": 2})
     await turn.add("approval.requested", "0/edit", step=0, call_id="edit", tool="patch_file", request_id="fixture", file=None)
     await turn.approval("edit", False, None)
@@ -671,6 +674,31 @@ async def test_last_turn_counts_local_tools_and_measures_completed_receipt_inter
     assert report["tool_activity"]["timings"]["effect_to_result_us"] == {
         "boundaries": 2, "measured": 2, "sum_us": 3_000_000, "longest_us": 2_000_000,
     }
+    read_sequence = turn.result_sequences[turn.call_key(0, "read")]
+    result = inventory_report(SimpleNamespace(session_id="owner"), f"receipt #{read_sequence}")
+    assert f"Tool result receipt #{read_sequence} · turn {turn.id}" in result
+    assert "read_file_lines · succeeded" in result and "Effect to result · 1.00 s" in result
+    assert "fixture-argument" not in result and "fixture-source" not in result
+    shell = read_tool_receipt(journal, str(tmp_path), turn.result_sequences[turn.call_key(0, "check")], turn_id=turn.id)
+    assert shell["state"] == "failed" and shell["exit_code"] == 2
+    cli = await asyncio.to_thread(CliRunner().invoke, app, ["receipt", turn.id[:8], str(read_sequence), "--json"])
+    assert cli.exit_code == 0, cli.output
+    meta = json.loads(cli.output)
+    assert meta["receipt"] == read_sequence and meta["proposal_sequence"] == turn.step_sequences[0]
+    assert meta["tool_call"] == 1 and "output" not in meta and "fixture-argument" not in cli.output
+    first = read_tool_receipt(journal, str(tmp_path), read_sequence, turn_id=turn.id, output=True, limit=40)["output"]
+    second = read_tool_receipt(journal, str(tmp_path), read_sequence, turn_id=turn.id, output=True,
+                               offset=first["next_offset"])["output"]
+    payload = first["text"] + second["text"]
+    assert "fixture-source [REDACTED]" in payload and token not in payload and "fixture-argument" not in payload
+    with pytest.raises(ValueError, match="in this conversation"):
+        inventory_report(SimpleNamespace(session_id="other"), f"receipt {read_sequence} --turn {turn.id[:8]}")
+    with pytest.raises(ValueError, match="not a tool result"):
+        read_tool_receipt(journal, str(tmp_path), turn.step_sequences[0], turn_id=turn.id)
+    with journal.transaction(write=True) as db:
+        db.execute("UPDATE events SET digest=? WHERE stream=? AND seq=?", ("0" * 64, turn.id, read_sequence))
+    with pytest.raises(ValueError, match="verification"):
+        read_tool_receipt(journal, str(tmp_path), read_sequence, turn_id=turn.id)
 
 
 def test_wall_time_counts_shared_windows_once():

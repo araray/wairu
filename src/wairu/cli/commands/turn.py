@@ -197,6 +197,29 @@ def turn_tools(
     typer.echo(json.dumps(result, ensure_ascii=False))
 
 
+@app.command("receipt")
+def turn_tool_receipt(
+    turn_id: str,
+    sequence: int = typer.Argument(..., min=1, help="Tool result receipt printed during the turn."),
+    output: bool = typer.Option(False, "--output", help="Include a redacted page of the saved tool result."),
+    offset: int | None = typer.Option(None, "--offset", min=0, help="Read from this output character offset."),
+    limit: int | None = typer.Option(None, "--limit", min=1, help="Maximum characters of redacted output."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Inspect a recorded tool result by exact receipt sequence and turn ID or prefix."""
+    from wairu.sessions.tool_inventory_receipts import TOOL_OUTPUT_PAGE, format_tool_receipt, read_tool_receipt
+
+    if not output and (offset is not None or limit is not None):
+        raise typer.BadParameter("Use --output with --offset or --limit.")
+    try:
+        report = read_tool_receipt(default_journal(), str(Path.cwd().resolve()), sequence, turn_id=turn_id, output=output,
+                                   offset=offset or 0, limit=limit if limit is not None else TOOL_OUTPUT_PAGE)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(report, ensure_ascii=False) if json_output else
+               format_tool_receipt(report, command="wairu turn receipt"))
+
+
 @app.command("attempts")
 def turn_attempts(
     turn_id: str,

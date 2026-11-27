@@ -2579,7 +2579,7 @@ class REPLCommandHandler:
 
     @command(
         "tools",
-        options=("all", "checks", "explain", "limit", "limit default", "output", "saved", "search", "sources"),
+        options=("all", "checks", "explain", "limit", "limit default", "output", "receipt", "saved", "search", "sources"),
         help=(
             "Inspect the session tool catalog and explain availability\n"
             "/tools all             Include persona-blocked tools\n"
@@ -2587,6 +2587,7 @@ class REPLCommandHandler:
             "/tools explain TOOL    Show origin, exposure, and approval policy\n"
             "/tools limit [N|default]    Set the tool-round limit for new Lite turns. Zero disables tools.\n"
             "/tools output [TURN [ARTIFACT [OFFSET]]]    Browse or read verified retained output\n"
+            "/tools receipt NUMBER [--turn TURN_ID] [--output]    Open one exact result and its timings\n"
             "/tools saved [TURN [ATTEMPT_SEQUENCE]]    Reopen a tool inventory and provider outcomes\n"
             "/tools search TERMS    Search names, sources, and descriptions\n"
             "/tools sources [SOURCE]    Show readiness or one integration's details"
