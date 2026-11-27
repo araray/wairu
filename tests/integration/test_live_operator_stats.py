@@ -462,7 +462,7 @@ def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatc
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
         command = [
             str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite",
-            "--provider", "deepseek", "--model", fixture.MODEL, "--session", "owner",
+            "--provider", "deepseek", "--model", "deepseek-v4-flash", "--effort", "max", "--session", "owner",
             "--record-turns", "--tui-backend", "avui", "--trace-dir", str(captures),
         ]
         with Peer(command, env, tmp_path, 45, tmp_path / "record.log") as peer:
@@ -486,7 +486,7 @@ def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatc
             peer.send(b"/usage last --attempts\r")
             peer.terminal(b"First streamed text")
             peer.terminal(b"from dispatch")
-            peer.send(b"/model deepseek:deepseek-v4-pro\r")
+            peer.send(b"/model deepseek:deepseek-v4-pro --effort high\r")
             peer.terminal("oute selected · deepseek:deepseek-v4-pro".encode())
             peer.send(b"Repeat the fixture answer on the new route.\r")
             peer.terminal(b"Wairu route verified.")
@@ -502,6 +502,10 @@ def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatc
             peer.terminal(b"Turn history")
             peer.terminal(b"input 20 (1/1)")
             peer.terminal(b"/usage history --before")
+            peer.send(b"/usage recorded\r")
+            peer.terminal(b"2/2 records with a pinned setting")
+            peer.terminal(b"requested max")
+            peer.terminal(b"requested high")
             assert len(model.requests) == 2
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
@@ -511,6 +515,7 @@ def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatc
         timing = inspect_trace_timing(capture)["categories"]
         assert 0 < timing["first_stream_text"]["wall_ns"] <= timing["model_request"]["wall_ns"]
     assert len(model.requests) == 2 and not model.failures
+    assert [request["body"]["reasoning_effort"] for request in model.requests] == ["max", "high"]
 
 
 def test_avui_usage_keeps_an_interrupted_spending_hold_after_switching_budgets(tmp_path, monkeypatch):

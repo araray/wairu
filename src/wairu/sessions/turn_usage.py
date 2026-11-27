@@ -89,9 +89,10 @@ def _model_step_receipts(db, turn, step_numbers):
             yield number, {"assistant_id": assistant if isinstance(assistant, str) and assistant else None}, settled
 
 
-def _model_steps(db, turn):
+def _model_steps(db, turn, recorded_route):
+    effort = (recorded_route or {}).get("effort")
     for _, usage, _ in _model_step_receipts(db, turn, turn.steps):
-        yield usage
+        yield {**usage, "requested_effort": effort} if effort else usage
 
 
 def add_request_usage(db, turn, page):
@@ -254,7 +255,7 @@ def _recorded_turn_set(db, journal, workspace, ids):
             turn.load_in(db)
             active = not (turn.closed or turn.archived or turn.cancelled) and turn.claimed()
             snapshot = turn_recovery_in(db, turn, live=active, include_spending=False)
-            settled = list(_model_steps(db, turn))
+            settled = list(_model_steps(db, turn, snapshot.get("recorded_route")))
             measured_requests = model_request_counts(db, turn, snapshot)
             tool_usage = tool_usage_observations(turn.results.values())
         except (ValueError, KeyError, TypeError, OSError):
@@ -328,7 +329,7 @@ def turn_usage_in(db, journal, workspace, parent, turn_id):
         "output_truncated": closing.get("output_truncated", False),
         "recorded_route": snapshot.get("recorded_route"),
         "session_id": turn.opened.get("llmcore_session_id"), "parent_session": row["parent"],
-        "steps": list(_model_steps(db, turn)),
+        "steps": list(_model_steps(db, turn, snapshot.get("recorded_route"))),
         "model_requests": requests,
         "model_request_timing": model_timing, "journal_span_us": journal_span,
         "wall_timing": wall_timing, "first_stream_text_timing": _first_text_stats(db, turn, request_records),

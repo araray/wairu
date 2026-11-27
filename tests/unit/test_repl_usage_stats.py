@@ -946,6 +946,51 @@ async def test_tool_profile_reports_closed_turns_and_links_slowest_receipt(tmp_p
     assert report["tools"][0]["effect_to_result"]["p95_us"] == 1_000_000
 
 
+async def test_recorded_usage_groups_requested_effort_on_the_same_serving_route(tmp_path, monkeypatch):
+    from wairu.repl.usage_stats import format_attached_conversation_usage, recorded_conversation_usage_json
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.turn_usage import read_recorded_conversation_usage
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+
+    turns = {}
+    for effort, output in [("high", 4), ("max", 12), (None, 3)]:
+        turn = CodingReceipts(journal, workspace, parent="owner")
+        turns[effort] = turn.id
+        choice = {"provider": "gateway", "model": "org/model"}
+        options = {**choice, "manual_route": True, "effort": effort} if effort else {}
+        await turn.open_interactive(llmcore_session_id="attached", display_prompt="Review this", **choice, options=options)
+        await turn.add("attempt.started", "0", step=0)
+        await turn.add("attempt.settled", "0", step=0, text="Done", calls=[], model_usage={
+            "version": 1, "source": "provider-reported", "fields": {
+                "provider": "alpha", "configured_instance": "gateway", "model": "org/model", "prompt_tokens": 10,
+                "completion_tokens": output, "reasoning_tokens": output - 1,
+            },
+        })
+        await turn.add("turn.closed", "", response="Done")
+
+    terminal = session(client=None, _record_coding_turns=True)
+    rows = dict(await usage_rows(terminal, "recorded"))
+    assert rows["Requested reasoning effort"] == "2/3 records with a pinned setting"
+    assert rows["gateway:org/model"].startswith("3 records · 30 in / 19 out")
+    assert rows["gateway:org/model · requested high"].startswith("1 record · 10 in / 4 out")
+    assert rows["gateway:org/model · requested max"].startswith("1 record · 10 in / 12 out")
+    assert "11 reasoning tokens (1/1 observed)" in rows["gateway:org/model · requested max"]
+    assert rows["gateway:org/model · effort unrecorded"].startswith("1 record · 10 in / 3 out")
+    assert dict(await usage_rows(terminal, "session"))["Requested reasoning effort"] == rows["Requested reasoning effort"]
+    exact = dict(await usage_rows(terminal, f"turn {turns['max']}"))
+    assert exact["gateway:org/model · requested max"] == rows["gateway:org/model · requested max"]
+
+    report = recorded_conversation_usage_json(read_recorded_conversation_usage(journal, workspace, "owner"))
+    [route] = report["routes"]
+    assert route["output_tokens"] == report["model_steps"]["output_tokens"] == 19
+    assert [(row["requested_effort"], row["output_tokens"], row["reasoning_tokens"])
+            for row in report["requested_effort_routes"]] == [("high", 4, 3), ("max", 12, 11), (None, 3, 2)]
+    assert "gateway:org/model · requested max · 10 in / 12 out" in format_attached_conversation_usage(report)
+
+
 async def test_recorded_conversation_usage_survives_missing_store_and_route_switch(tmp_path, monkeypatch):
     from typer.testing import CliRunner
 

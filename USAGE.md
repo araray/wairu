@@ -5580,6 +5580,11 @@ provider tools that supply those fields. Each count includes its call coverage.
 The cache-read percentage uses input from the calls with known cache reads.
 Reasoning counts appear within output. In the
 saved views, each model route shows its token sources, estimate and reported fee coverage.
+`/usage recorded` also breaks down settled model steps by serving route and
+the reasoning effort pinned when the turn was admitted. It labels steps
+without a pinned effort as unrecorded and shows how many steps have a setting.
+These rows describe the requested setting. Provider-reported reasoning tokens
+are a separate measurement.
 An unknown token count is labeled separately from a recorded zero. `/status` shows
 the selected and last saved routes, engine, workspace, context and session
 state. The last provider attempt shows the instance and model llmcore resolved,

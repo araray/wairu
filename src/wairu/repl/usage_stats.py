@@ -164,6 +164,8 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         if lite_calls := _conversation_calls(lite):
             rows.extend(_saved_usage_rows("Saved conversation", lite_calls, client))
             rows.append(("Saved history scope", "Current conversation, including copied history if present"))
+            if getattr(session, "_record_coding_turns", False) is True:
+                rows.append(("Requested reasoning effort", "See /usage recorded for journaled model steps"))
         else:
             fallback = await _recorded_conversation_rows(workspace, _text(parent), client)
             rows.extend(fallback or [("Saved conversation", "No persisted call usage available")])
@@ -945,6 +947,7 @@ class _Call:
     reported_usd: float | None
     timestamp: datetime | None
     source: str
+    requested_effort: str | None = None
 
     @classmethod
     def from_record(cls, data: Mapping, timestamp, *, source: str, observed: Mapping | None = None) -> _Call:
@@ -1118,15 +1121,25 @@ def _records(count: int) -> str:
 def _rollup_saved_calls(calls, client):
     total = _SavedUsage()
     by_route: dict[UsageRoute | None, _SavedUsage] = {}
+    by_effort: dict[UsageRoute | None, dict[str | None, _SavedUsage]] = {}
+    split_effort = any(call.requested_effort is not None for call in calls)
     for call in calls:
         price = _estimate(client, call)
         total.add(call, price)
         by_route.setdefault(call.route, _SavedUsage()).add(call, price)
-    return total, by_route
+        if split_effort:
+            by_effort.setdefault(call.route, {}).setdefault(call.requested_effort, _SavedUsage()).add(call, price)
+    return total, by_route, by_effort
+
+
+def _effort_groups(by_effort, *, json_v1=False):
+    for label, route in _route_labels(by_effort, json_v1=json_v1):
+        for effort, usage in sorted(by_effort[route].items(), key=lambda pair: (pair[0] is None, pair[0] or "")):
+            yield label, route, effort, usage
 
 
 def _saved_usage_rows(label: str, calls: list[_Call], client) -> Rows:
-    total, by_route = _rollup_saved_calls(calls, client)
+    total, by_route, by_effort = _rollup_saved_calls(calls, client)
     rows = [(label, f"{_records(total.calls)} · {total.source_summary()}")]
     if total.prompt_coverage or total.completion_coverage:
         prompt, completion = total.token_pair()
@@ -1157,7 +1170,20 @@ def _saved_usage_rows(label: str, calls: list[_Call], client) -> Rows:
     for route, usage in _named_routes(by_route):
         rows.append((route, f"{_records(usage.calls)} · {usage.token_summary()} · "
                             f"{usage.source_summary()} · {usage.route_cost_summary()}"))
+    if by_effort:
+        pinned = sum(call.requested_effort is not None for call in calls)
+        rows.append(("Requested reasoning effort", f"{pinned:,}/{total.calls:,} records with a pinned setting"))
+        for route, _, effort, usage in _effort_groups(by_effort):
+            detail = f"{_records(usage.calls)} · {usage.token_summary()}"
+            if usage.reasoning_coverage:
+                detail += f" · {usage.reasoning:,} reasoning tokens ({usage.reasoning_coverage:,}/{usage.calls:,} observed)"
+            rows.append((f"{route} · {_effort_label(effort)}", f"{detail} · {usage.source_summary()} · "
+                         f"{usage.route_cost_summary()}"))
     return rows
+
+
+def _effort_label(effort):
+    return f"requested {_display(effort)}" if effort else "effort unrecorded"
 
 
 async def _saved_provider_tool_rows(workspace: str, parent: str | None, client) -> Rows:
@@ -1343,10 +1369,7 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
                  if getattr(message, "id", None) in legacy_ids}
     calls = []
     for step in report["steps"]:
-        if "fields" in step:
-            calls.append(_model_usage_call(step))
-        else:
-            calls.append(by_id.pop(step["assistant_id"], None) or _Call.from_record({}, None, source="unavailable"))
+        calls.append(_recorded_step_call(step, saved=by_id.pop(step.get("assistant_id"), None)))
     rows = [(title, f"{report['turn_id']} · #{report['through_seq']} · {report['phase']}")]
     if route := report["recorded_route"]:
         rows.append(recorded_route_row(route))
@@ -1443,9 +1466,13 @@ def _model_usage_call(receipt: Mapping) -> _Call:
     return call
 
 
+def _recorded_step_call(step, *, saved=None):
+    call = _model_usage_call(step) if "fields" in step else saved or _Call.from_record({}, None, source="unavailable")
+    return replace(call, requested_effort=effort) if (effort := step.get("requested_effort")) else call
+
+
 def _recorded_model_calls(report):
-    return [_model_usage_call(step) if "fields" in step else _Call.from_record({}, None, source="unavailable")
-            for step in report["steps"]]
+    return [_recorded_step_call(step) for step in report["steps"]]
 
 
 async def _recorded_conversation_rows(workspace, parent, client, *, include_tools=False) -> Rows:
@@ -1539,7 +1566,7 @@ def recorded_workspace_usage_json(report):
 
 
 def recorded_conversation_usage_json(report):
-    total, routes = _rollup_saved_calls(_recorded_model_calls(report), None)
+    total, routes, by_effort = _rollup_saved_calls(_recorded_model_calls(report), None)
 
     def counts(usage: _SavedUsage):
         return {
@@ -1559,6 +1586,12 @@ def recorded_conversation_usage_json(report):
              "model": route.model if route else None, "instance": route.instance if route else None, **counts(routes[route])}
             for label, route in _route_labels(routes, json_v1=True)
         ],
+        **({"requested_effort_routes": [
+            {"route": label, "provider": route.provider if route else None,
+             "model": route.model if route else None, "instance": route.instance if route else None,
+             "requested_effort": effort, **counts(usage)}
+            for label, route, effort, usage in _effort_groups(by_effort, json_v1=True)
+        ]} if by_effort else {}),
         **({"provider_tools": _provider_tool_usage_json(tools)} if (tools := report.get("tools")) else {}),
     }
 
@@ -1625,6 +1658,17 @@ def format_attached_conversation_usage(report) -> str:
                      f"{_tokens(route['output_tokens'])} out · {route['steps']:,} steps")
     if len(routes) > 12:
         lines.append(f"{len(routes) - 12:,} more routes · use wairu session usage with --socket for JSON")
+    if efforts := report.get("requested_effort_routes"):
+        pinned = sum(row["steps"] for row in efforts if row["requested_effort"] is not None)
+        lines.append(f"Requested reasoning effort · {pinned:,}/{steps:,} steps with a pinned setting")
+        for route in efforts[:12]:
+            label = _display(route["route"]).replace("/", ":", 1)
+            detail = f"{_tokens(route['input_tokens'])} in / {_tokens(route['output_tokens'])} out · {route['steps']:,} steps"
+            if coverage := route["reasoning_coverage"]:
+                detail += f" · {route['reasoning_tokens']:,} reasoning tokens ({coverage:,}/{route['steps']:,} observed)"
+            lines.append(f"{label[:96]} · {_effort_label(route['requested_effort'])} · {detail}")
+        if len(efforts) > 12:
+            lines.append(f"{len(efforts) - 12:,} more effort groups · use wairu session usage with --socket for JSON")
     if tools := report.get("provider_tools"):
         calls = tools["calls"]
         lines.append(f"Provider tools · Calls {calls:,} · Complete token samples {tools['complete_calls']:,}")
