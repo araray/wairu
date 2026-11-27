@@ -8485,6 +8485,12 @@ original workspace with the original approval flags and configuration.
 Unrecorded Lite exposes live text where supported and reports local
 tool activity. Darwin returns its final structured result.
 
+When an MCP tool reports progress, both Lite modes emit `tool.progress` with
+its `step`, `call_id`, `name`, reported `progress`, and `total` (null when
+unknown). Recorded calls include `effect_at` pointing to the `tool.started`
+receipt. Live progress carries `replayed: false`. On resume, use the recorded
+`tool.settled` frame for the outcome.
+
 With `stream_tools = true` under `[wairu.protocol]`, a new direct, unbudgeted
 recorded Lite turn can stream through JSONL on routes with native llmcore
 stream receipts. Text arrives as provisional `response.delta` events.

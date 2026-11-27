@@ -5499,10 +5499,12 @@ class ToolDispatcher:
                 finally:
                     file_reference_dirs.reset(token)
             elif tool_source is None or isinstance(tool_source, MCPToolSource):
-                tracking = (
-                    observe_mcp_progress(partial(self._emit_mcp_progress, call["name"]))
-                    if isinstance(tool_source, MCPToolSource) and self._on_tool_activity is not None else nullcontext()
-                )
+                tracking = nullcontext()
+                if isinstance(tool_source, MCPToolSource) and self._on_tool_activity is not None:
+                    effect_at = receipts.effect_sequences.get(receipts.call_key(step, call["id"])) if receipts else None
+                    tracking = observe_mcp_progress(
+                        partial(self._emit_mcp_progress, call["name"], step, call["id"], effect_at)
+                    )
                 with tracking:
                     exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
             elif isinstance(tool_source, PeerMessenger):
@@ -6546,8 +6548,12 @@ class ToolDispatcher:
         except Exception as e:
             logger.debug("on_token callback failed: %s", e)
 
-    async def _emit_mcp_progress(self, tool_name: str, progress: float, total: float | None) -> None:
-        await self._emit_tool_activity(tool_name, {"progress": progress, "total": total}, "progress")
+    async def _emit_mcp_progress(self, tool_name: str, step: int, call_id: str, effect_at: int | None,
+                                 progress: float, total: float | None) -> None:
+        fields = {"step": step, "call_id": call_id, "progress": progress, "total": total}
+        if effect_at is not None:
+            fields["effect_at"] = effect_at
+        await self._emit_tool_activity(tool_name, fields, "progress")
 
     async def _emit_tool_activity(
         self,

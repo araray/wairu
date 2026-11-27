@@ -42,6 +42,7 @@ import sys
 import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
+from functools import partial
 from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
@@ -836,7 +837,7 @@ async def _run_headless(
             stream_tools=bool(stream and receipts and receipts.opened.get("output_limit_redraft")),
             **({"on_stream_preview": stream.token} if stream and receipts and not moderation and not response_schema else {}),
             **({"on_token": stream.token} if stream and not receipts and not moderation and not response_schema else {}),
-            **({"on_tool_activity": stream.tool_activity} if stream and not receipts else {}),
+            **({"on_tool_activity": partial(stream.tool_activity, progress_only=receipts is not None)} if stream else {}),
             recorder=recorder,
             # SF-1: [wairu.moderation] guard (None = disabled, the default).
             moderation=moderation,

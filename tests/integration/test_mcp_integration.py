@@ -948,17 +948,102 @@ main()
         try:
             await asyncio.wait_for(observed.wait(), timeout=10)
             assert not turn.done()
-            assert updates == [("dynamic__progress", {"progress": 2.0, "total": 5.0})]
+            [(name, update)] = updates
+            assert name == "dynamic__progress"
+            assert (update["step"], update["progress"], update["total"]) == (0, 2.0, 5.0)
             calls.with_suffix(".release").touch()
             result = await asyncio.wait_for(turn, timeout=10)
             assert result.response_text == "final answer"
             assert len(result.tools_executed) == 1 and result.tools_executed[0]["success"]
+            assert update["call_id"] == result.tools_executed[0]["call_id"]
             assert calls.read_text().splitlines() == ['["progress", {}]']
             assert "private server notice" not in repr(llm.chat_calls)
         finally:
             turn.cancel()
             await asyncio.gather(turn, return_exceptions=True)
             await source.close()
+
+    @pytest.mark.parametrize("recorded", [False, True], ids=["live", "recorded"])
+    async def test_headless_jsonl_delivers_mcp_progress_before_settlement(self, tmp_path, recorded):
+        from inspect import signature
+
+        from mcp.client.session import ClientSession
+
+        from benchmarks import replacement
+        from tests.integration.test_repl_route_picker import Script
+
+        if "progress_callback" not in signature(ClientSession.call_tool).parameters:
+            pytest.skip("Requires the MCP SDK progress callback")
+        entry = Path(sys.executable).with_name("wairu")
+        if not entry.is_file():
+            pytest.skip("Requires the installed Wairu launcher")
+        calls = tmp_path / "progress.jsonl"
+
+        class ProgressScript(Script):
+            def answer(self, body):
+                if any(message["role"] == "tool" for message in body["messages"]):
+                    return "The remote tool completed."
+                return "progress-call", "dynamic__progress", {}
+
+        script = ProgressScript()
+        with replacement.serve(script) as endpoint:
+            env, _ = replacement.configure("wairu", tmp_path, endpoint)
+            config = tmp_path / "wairu.toml"
+            with config.open("a") as profile:
+                profile.write(
+                    '\n[wairu.mcp.servers.dynamic]\n'
+                    f'command={json.dumps(sys.executable)}\n'
+                    f'args={json.dumps([str(CATALOG_SERVER), str(calls), "progress"])}\n'
+                )
+            flags = ["--config", str(config), "--allowed-tools", "dynamic__progress", "--output-format", "jsonl"]
+            launch = [*flags, *(["--record-turn"] if recorded else []), "-p", "Track the remote tool."]
+            child = await asyncio.create_subprocess_exec(
+                str(entry), *launch, cwd=tmp_path, env=env, stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            prefix = []
+            try:
+                async with asyncio.timeout(25):
+                    while line := await child.stdout.readline():
+                        prefix.append(json.loads(line))
+                        if prefix[-1]["type"] == "tool.progress":
+                            break
+                progress = prefix[-1]
+                assert progress["type"] == "tool.progress" and child.returncode is None
+                assert {key: progress[key] for key in ("step", "call_id", "name", "progress", "total", "replayed")} == {
+                    "step": 0, "call_id": "progress-call", "name": "dynamic__progress",
+                    "progress": 2.0, "total": 5.0, "replayed": False,
+                }
+                if recorded:
+                    [started] = [frame for frame in prefix if frame["type"] == "tool.started"]
+                    assert progress["turn_id"] == started["turn_id"] and progress["effect_at"] == started["at"]
+                    assert all(frame["type"] != "tool.activity" for frame in prefix)
+                else:
+                    assert "effect_at" not in progress and "turn_id" not in progress
+                    assert any(frame["type"] == "tool.activity" and frame["status"] == "start" for frame in prefix)
+                assert all(frame["type"] not in {"tool.settled", "result"} for frame in prefix)
+                calls.with_suffix(".release").touch()
+                stdout, stderr = await asyncio.wait_for(child.communicate(), 20)
+                suffix = [json.loads(line) for line in stdout.splitlines()]
+                assert child.returncode == 0, stderr.decode()
+            finally:
+                if child.returncode is None:
+                    child.kill()
+                    await child.wait()
+            assert suffix[-1]["result"]["response"] == "The remote tool completed."
+            assert "private server notice" not in json.dumps(prefix + suffix)
+            if recorded:
+                code, timed_out, stdout, stderr = await asyncio.to_thread(
+                    replacement.invoke, entry, [*flags, "--resume-turn", progress["turn_id"]], env, tmp_path, 25,
+                )
+                assert not timed_out and code == 0, stderr.decode()
+                replay = [json.loads(line) for line in stdout.splitlines()]
+                assert not any(frame["type"] == "tool.progress" for frame in replay)
+                [settled] = [frame for frame in replay if frame["type"] == "tool.settled"]
+                assert settled["call_id"] == progress["call_id"] and settled["ok"] and settled["replayed"]
+                assert replay[-1]["replayed"] and replay[-1]["result"] == suffix[-1]["result"]
+        assert calls.read_text().splitlines() == ['["progress", {}]']
+        assert len(script.requests) == 2 and not script.failures
 
     async def test_single_round_rejects_mcp_arguments_before_approval_or_server_call(self, monkeypatch):
         source = MCPToolSource(_echo_server_config())

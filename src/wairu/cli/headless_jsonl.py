@@ -124,12 +124,14 @@ class HeadlessJsonl:
             for offset in range(0, len(visible), 4096):
                 self.emit("response.delta", attempt_at=self.attempt, text=visible[offset:offset + 4096])
 
-    def tool_activity(self, name, _arguments, status):
+    def tool_activity(self, name, arguments, status, *, progress_only=False):
         if status == "progress":
-            return
-        if status == "start":
-            self.visible = VisibleResponse()
-        self.emit("tool.activity", name=name, status=status)
+            fields = {key: arguments[key] for key in ("step", "call_id", "progress", "total", "effect_at") if key in arguments}
+            self.emit("tool.progress", name=name, replayed=False, **fields)
+        elif not progress_only:
+            if status == "start":
+                self.visible = VisibleResponse()
+            self.emit("tool.activity", name=name, status=status)
 
     def tool_outcome(self, outcome):
         self.emit("tool.activity", status=tool_outcome_status(outcome), **outcome)
