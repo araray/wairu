@@ -133,6 +133,63 @@ def test_socket_refuses_to_replace_an_unrelated_path(tmp_path):
         assert endpoint.read_text() == "existing file"
 
 
+async def test_workspace_usage_counts_local_coding_turns_and_reports_date_and_limit_coverage(tmp_path, monkeypatch):
+    from wairu.repl.usage_stats import usage_rows
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import default_journal
+
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    journal = default_journal()
+
+    async def record(day, directory, tokens, parent=""):
+        turn = CodingReceipts(journal, str(directory), parent=parent)
+        if parent:
+            await turn.open_interactive(llmcore_session_id=parent, display_prompt="Private fixture prompt")
+        else:
+            await turn.add("turn.opened", "", version=2)
+        fields = {"provider": "openrouter", "model": "team/chat-model", "prompt_tokens": tokens, "completion_tokens": 1}
+        if not parent:
+            fields["reported_cost_usd"] = 0.0
+        await turn.add("attempt.started", "0", step=0)
+        await turn.add("attempt.settled", "0", step=0, text="Private fixture answer", calls=[], model_usage={
+            "version": 1, "source": "provider-reported", "fields": fields,
+        })
+        await turn.add("turn.closed", "", response="Private fixture answer")
+        with journal.transaction(write=True) as db:
+            db.execute("UPDATE events SET at=? WHERE stream=? AND seq=1", (day + "T00:00:00+00:00", turn.id))
+
+    await record("2026-11-24", workspace, 2, parent="owner")
+    await record("2026-11-25", workspace, 100, parent="neighbor")
+    await record("2026-11-26", workspace, 5)
+    await record("2026-11-27", workspace, 1000)
+    await record("2026-11-26", tmp_path, 10000)
+    filters = ["--since", "2026-11-24", "--before", "2026-11-27", "--limit", "2"]
+    result = json.loads(await asyncio.to_thread(
+        subprocess.check_output,
+        [sys.executable, "-c", "from wairu.cli.main import main; main()", "session", "usage", "--workspace", *filters],
+        timeout=25,
+    ))
+    assert result["schema"] == "wairu.workspace.usage.v1"
+    assert result["matching_turns"] == 3
+    assert result["turns"] == 2
+    assert result["verified_turn_kinds"] == {"interactive": 1, "headless": 1}
+    assert result["model_requests"] == {"settled": 2}
+    assert result["model_steps"]["input_tokens"] == 105
+    assert result["model_steps"]["reported_fees_usd"] == 0.0
+    assert result["model_steps"]["fee_coverage"] == 1
+    assert result["routes"][0]["model"] == "team/chat-model"
+    assert "Private fixture" not in json.dumps(result)
+
+    rows = dict(await usage_rows(None, "workspace " + " ".join(filters)))
+    assert "2 newest of 3 matching" in rows["Turn coverage"]
+    assert "exclusive end" in rows["Journaled workspace"]
+    with pytest.raises(ValueError, match="must precede"):
+        await usage_rows(None, "workspace --since 2026-11-27 --before 2026-11-26")
+
+
 async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_path, monkeypatch):
     from wairu.host.protocol import TURN_PROVIDER_PHASES, TURN_RECEIPT_TIMING
     from wairu.sessions.coding_receipts import CodingReceipts

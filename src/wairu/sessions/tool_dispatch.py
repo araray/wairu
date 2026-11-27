@@ -3109,12 +3109,12 @@ class ToolDispatcher:
                 if reply:
                     saved_session = await self._confirmed_completion_session(reply)
                     history = history_receipt(saved_session.messages)["digest"]
-                    if receipts.interactive or worker_turn:
+                    if receipts.stream_category == "coding" or worker_turn:
                         from wairu.sessions.turn_usage import capture_model_usage
 
                         model_usage = capture_model_usage(reply)
                         usage_fields = model_usage["fields"]
-                        if receipts.interactive or model_usage["source"] == "provider-reported":
+                        if receipts.stream_category == "coding" or model_usage["source"] == "provider-reported":
                             binding["model_usage"] = model_usage
                     if finish := getattr(reply, "stream_finish_reason", None):
                         binding["stream_finish_reason"] = finish

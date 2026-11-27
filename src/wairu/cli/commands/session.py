@@ -11,6 +11,7 @@ import typer
 from wairu.sessions.journal import default_journal
 from wairu.sessions.portable import describe_archive, export_archive, export_redacted_archive, import_archive, read_archive
 from wairu.sessions.session_history import browse_sessions, show_session
+from wairu.sessions.turn_usage import WORKSPACE_USAGE_LIMIT, WORKSPACE_USAGE_MAX
 
 app = typer.Typer(help="Find recorded conversations and transfer settled history.")
 
@@ -60,10 +61,35 @@ def show(
 
 @app.command("usage")
 def session_usage(
-    session_id: str = typer.Argument(..., help="Conversation ID, or an anchor turn ID with --socket."),
+    session_id: str | None = typer.Argument(None, help="Conversation ID, or an anchor turn ID with --socket."),
     socket_path: Path | None = typer.Option(None, "--socket", help="Read usage from this shared local Wairu host."),
+    workspace: bool = typer.Option(False, "--workspace", help="Summarize local interactive and headless coding turns."),
+    since: str | None = typer.Option(None, help="Include workspace turns opened on or after this UTC date."),
+    before: str | None = typer.Option(None, help="Include workspace turns opened before this UTC date."),
+    limit: int | None = typer.Option(
+        None, min=1, max=WORKSPACE_USAGE_MAX,
+        help=f"Count up to this many matching workspace turns. Default {WORKSPACE_USAGE_LIMIT}.",
+    ),
 ) -> None:
-    """Summarize journaled coding usage for a conversation in this checkout."""
+    """Summarize journaled coding usage for a conversation or this checkout."""
+    if workspace:
+        if session_id is not None or socket_path is not None:
+            raise typer.BadParameter("--workspace reads the local checkout without a conversation ID or --socket")
+        from wairu.repl.usage_stats import recorded_workspace_usage_json
+        from wairu.sessions.turn_usage import read_recorded_workspace_usage
+
+        def workspace_report(journal, checkout):
+            return recorded_workspace_usage_json(read_recorded_workspace_usage(
+                journal, checkout, since=since, before=before, limit=limit or WORKSPACE_USAGE_LIMIT,
+            ))
+
+        _history(workspace_report)
+        return
+
+    if since is not None or before is not None or limit is not None:
+        raise typer.BadParameter("--since, --before, and --limit require --workspace")
+    if session_id is None:
+        raise typer.BadParameter("Pass a conversation ID or --workspace")
     if socket_path is not None:
         from wairu.host.client import attach_host
 

@@ -156,6 +156,10 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     assert (workspace / "checks").read_text() == "once\n"
     status = _command(["turn", "show", ident])
     assert status["closed"] and len(status["calls"]) == (3 if mode == "history" else 2)
+    usage = _command(["session", "usage", "--workspace"])
+    assert usage["verified_turn_kinds"] == {"interactive": 0, "headless": 1}
+    assert usage["model_steps"]["steps"] == len(status["calls"]) + 1
+    assert usage["model_steps"]["input_coverage"] == usage["model_steps"]["steps"]
     if mode == "history":
         assert any(frame["type"] == "program.admitted" and frame["replayed"] for frame in frames)
         assert before["messages"][-2:] == retry["messages"][-2:]

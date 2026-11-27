@@ -38,6 +38,28 @@ class TerminalActivity:
 async def usage_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
     """Load independent saved-history and live dispatch counters."""
     fields = args.split()
+    if fields and fields[0].casefold() == "workspace":
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.turn_usage import (
+            WORKSPACE_USAGE_LIMIT, WORKSPACE_USAGE_MAX, read_recorded_workspace_usage,
+        )
+
+        keys, values = fields[1::2], fields[2::2]
+        if len(keys) != len(values) or len(set(keys)) != len(keys) or set(keys) - {"--since", "--before", "--limit"}:
+            raise ValueError("Use /usage workspace [--since YYYY-MM-DD] [--before YYYY-MM-DD] [--limit N].")
+        options = dict(zip(keys, values, strict=True))
+        try:
+            limit = int(options.get("--limit", WORKSPACE_USAGE_LIMIT))
+        except ValueError:
+            raise ValueError(f"Workspace usage limit must be between 1 and {WORKSPACE_USAGE_MAX}.") from None
+        try:
+            report = await asyncio.to_thread(
+                read_recorded_workspace_usage, default_journal(), str(Path.cwd().resolve()),
+                since=options.get("--since"), before=options.get("--before"), limit=limit,
+            )
+        except (OSError, sqlite3.Error):
+            raise ValueError("Could not read workspace usage from the local journal.") from None
+        return _recorded_workspace_usage_rows(report, client=getattr(session, "_llmcore", None))
     if fields and fields[0].casefold() == "history":
         from wairu.sessions.journal import default_journal
         from wairu.sessions.turn_comparison import read_turn_usage_history, turn_usage_history_rows
@@ -99,7 +121,7 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         return await _turn_attempt_usage_rows(session, activity.recorded_turn_id if activity else None, fields[2:])
     scope = args.strip().lower()
     if scope not in {"", "session", "run", "last", "recorded"}:
-        raise ValueError("Use /usage [session|run|last|recorded|history], /usage {last|turn TURN_ID} [--attempts], "
+        raise ValueError("Use /usage [session|run|last|recorded|history|workspace], /usage {last|turn TURN_ID} [--attempts], "
                          "/usage compare [LEFT RIGHT], /usage budget [BUDGET_ID|list], or /usage account [INSTANCE].")
 
     if scope == "recorded":
@@ -1179,7 +1201,7 @@ def _model_usage_call(receipt: Mapping) -> _Call:
     return call
 
 
-def _recorded_conversation_calls(report):
+def _recorded_model_calls(report):
     return [_model_usage_call(step) if "fields" in step else _Call.from_record({}, None, source="unavailable")
             for step in report["steps"]]
 
@@ -1202,19 +1224,48 @@ def recorded_conversation_usage_rows(report, *, client=None) -> Rows:
     count = report["turns"]
     unavailable = report["unavailable_turns"]
     scope = f"{count - unavailable:,}/{count:,} recorded coding turns verified in this workspace"
-    rows = [("Journaled conversation", scope)]
-    if unavailable:
+    return [("Journaled conversation", scope), *_recorded_usage_rows(report, client)]
+
+
+def _recorded_workspace_usage_rows(report, *, client=None) -> Rows:
+    since, before = report["since"], report["before"]
+    dates = f" · UTC admission dates {since or 'earliest'} to {before or 'latest'}" if since or before else ""
+    if before:
+        dates += " (exclusive end)"
+    count, matching = report["turns"], report["matching_turns"]
+    verified = count - report["unavailable_turns"]
+    kinds = report["verified_turn_kinds"]
+    return [
+        ("Journaled workspace", f"{verified:,}/{count:,} coding turns verified{dates}"),
+        ("Turn coverage", f"{count:,} newest of {matching:,} matching · "
+         f"{kinds['interactive']:,} verified interactive · {kinds['headless']:,} verified headless"),
+        *_recorded_usage_rows(report, client),
+    ]
+
+
+def _recorded_usage_rows(report, client) -> Rows:
+    rows = []
+    if unavailable := report["unavailable_turns"]:
         rows.append(("Unavailable turns", f"{unavailable:,} could not be verified"))
     rows.extend(_model_request_rows(report["model_requests"]))
-    if calls := _recorded_conversation_calls(report):
+    if calls := _recorded_model_calls(report):
         rows.extend(_saved_usage_rows("Journaled model steps", calls, client))
     else:
         rows.append(("Journaled model steps", "No settled model usage observed yet"))
     return rows
 
 
+def recorded_workspace_usage_json(report):
+    fields = ("matching_turns", "verified_turn_kinds", "since", "before", "limit")
+    return {
+        **recorded_conversation_usage_json(report),
+        **{key: report[key] for key in fields},
+        "schema": "wairu.workspace.usage.v1",
+    }
+
+
 def recorded_conversation_usage_json(report):
-    total, routes = _rollup_saved_calls(_recorded_conversation_calls(report), None)
+    total, routes = _rollup_saved_calls(_recorded_model_calls(report), None)
 
     def counts(usage: _SavedUsage):
         return {

@@ -32,6 +32,8 @@ _REQUEST_BOUNDARIES = {
     "context.retry.stopped": "not sent",
 }
 MODEL_REQUEST_STATES = frozenset({"unconfirmed", "in progress", "waiting to send", *_REQUEST_BOUNDARIES.values()})
+WORKSPACE_USAGE_LIMIT = 50
+WORKSPACE_USAGE_MAX = 200
 
 
 def capture_model_usage(reply):
@@ -186,36 +188,76 @@ def read_turn_usage(journal, workspace, turn_id):
 
 def read_recorded_conversation_usage(journal, workspace, parent):
     """Collect verified model step receipts without opening the provider's session store."""
-    from wairu.sessions.coding_receipts import CodingReceipts
-    from wairu.sessions.turn_recovery import turn_recovery_in
-
-    steps, requests = [], Counter()
-    turns = unavailable = 0
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
             ids = db.execute(f"""
-                SELECT s.id FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+                SELECT s.id, s.parent FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
                 WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
                 ORDER BY opening.rowid
             """, (workspace, parent))
-            for row in ids:
-                turns += 1
-                turn = CodingReceipts(journal, workspace, row["id"], parent=parent)
-                try:
-                    turn.load_in(db)
-                    active = not (turn.closed or turn.archived or turn.cancelled) and turn.claimed()
-                    snapshot = turn_recovery_in(db, turn, live=active, include_spending=False)
-                    settled = list(_model_steps(db, turn))
-                    measured_requests = model_request_counts(db, turn, snapshot)
-                except (ValueError, KeyError, TypeError, OSError):
-                    unavailable += 1
-                    continue
-                steps.extend(settled)
-                requests.update(measured_requests)
+            report, _ = _recorded_turn_set(db, journal, workspace, ids)
+            return report
     except (FileNotFoundError, UninitializedJournal):
-        pass
-    return {"turns": turns, "unavailable_turns": unavailable, "steps": steps, "model_requests": requests}
+        return {"turns": 0, "unavailable_turns": 0, "steps": [], "model_requests": Counter()}
+
+
+def read_recorded_workspace_usage(journal, workspace, *, since=None, before=None, limit=WORKSPACE_USAGE_LIMIT):
+    """Collect interactive and headless coding usage by UTC admission date."""
+    from wairu.sessions.session_history import _day
+
+    if not 1 <= limit <= WORKSPACE_USAGE_MAX:
+        raise ValueError(f"Workspace usage limit must be between 1 and {WORKSPACE_USAGE_MAX}.")
+    start, end = _day(since, ""), _day(before, "~")
+    if start >= end:
+        raise ValueError("The --since date must precede --before.")
+    selection = """
+        FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
+        WHERE s.workspace=? AND s.category='coding' AND opening.kind='turn.opened'
+          AND opening.at>=? AND opening.at<?
+    """
+    parameters = (workspace, start, end)
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            matching = db.execute(f"SELECT COUNT(*) {selection}", parameters).fetchone()[0]
+            ids = db.execute(
+                f"SELECT s.id, s.parent {selection} ORDER BY opening.at DESC, opening.rowid DESC LIMIT ?",
+                (*parameters, limit),
+            )
+            report, kinds = _recorded_turn_set(db, journal, workspace, ids)
+    except (FileNotFoundError, UninitializedJournal):
+        matching = 0
+        report, kinds = _recorded_turn_set(None, journal, workspace, ())
+    return {
+        **report, "matching_turns": matching, "verified_turn_kinds": kinds,
+        "since": since, "before": before, "limit": limit,
+    }
+
+
+def _recorded_turn_set(db, journal, workspace, ids):
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.turn_recovery import turn_recovery_in
+
+    steps, requests = [], Counter()
+    kinds = {"interactive": 0, "headless": 0}
+    turns = unavailable = 0
+    for row in ids:
+        turns += 1
+        turn = CodingReceipts(journal, workspace, row["id"], parent=row["parent"])
+        try:
+            turn.load_in(db)
+            active = not (turn.closed or turn.archived or turn.cancelled) and turn.claimed()
+            snapshot = turn_recovery_in(db, turn, live=active, include_spending=False)
+            settled = list(_model_steps(db, turn))
+            measured_requests = model_request_counts(db, turn, snapshot)
+        except (ValueError, KeyError, TypeError, OSError):
+            unavailable += 1
+            continue
+        steps.extend(settled)
+        requests.update(measured_requests)
+        kinds["interactive" if turn.interactive else "headless"] += 1
+    return {"turns": turns, "unavailable_turns": unavailable, "steps": steps, "model_requests": requests}, kinds
 
 
 def _first_text_stats(db, turn, requests):

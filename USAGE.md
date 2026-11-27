@@ -5241,6 +5241,15 @@ From another terminal in the same workspace, use `wairu session usage
 ANCHOR_TURN_ID --socket PATH`. In `wairu turn attach --conversation`, enter
 `/usage` to inspect the latest journal snapshot while the owner keeps working.
 
+Use `/usage workspace` or `wairu session usage --workspace` to inspect journaled
+model requests, tokens and fee coverage across interactive and headless coding
+turns in the current checkout. Both accept `--since YYYY-MM-DD` (inclusive) and
+`--before YYYY-MM-DD` (exclusive) based on when the turn opened in UTC. The
+report covers the newest 50 matching turns by default. Use `--limit N` to
+change that cap up to 200. The report shows the number of matching turns so you
+can tell when the cap applies. Older headless turns may have incomplete usage.
+For swarm and council spend, use `/usage budget`.
+
 `/usage session` reports recorded provider-tool calls alongside chat and swarm
 usage. Vision and native search show input and output when the adapter supplies
 them. Media calls with provider-specific units count as observations with no
