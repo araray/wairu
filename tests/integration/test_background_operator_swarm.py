@@ -610,7 +610,6 @@ def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp
         workspace = str(tmp_path.resolve())
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         jobs = ProcessJobs(journal, workspace, "owner")
-        request = uuid4().hex
         command = [str(entry), *prefix, "run", "--engine", "lite", "--session", "owner", "--record-turns",
                    "--tui-backend", "avui", "--provider", "deepseek", "--model", replacement.MODEL]
 
@@ -645,22 +644,23 @@ def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp
             peer.terminal(b"Saved reviewers")
             peer.terminal(source.encode())
 
-            peer.send(f"/swarm launch --request-id {request}\r".encode())
-            peer.terminal(b"F4 saved")
-            peer.send(b"\x1bOS")
-            peer.terminal(old_prompt.encode())
-            peer.terminal(b"Delete removes")
-            peer.send(b"\r")
+            peer.send(f"/swarm watch {original['swarm_batch']}\r".encode())
+            peer.terminal(b"o Result")
+            peer.send(b"\x1b[Bo")
             peer.terminal(earlier.encode())
-            peer.terminal(conclusion.encode())
+            peer.terminal(b"f Follow up")
+            peer.send(b"f")
+            peer.terminal(b"Enter adds to batch")
+            peer.send(b"\x1b")
+            peer.terminal(b"f Follow up")
+            peer.send(b"f")
+            peer.terminal(b"Enter adds to batch")
             peer.send(f"{follow_prompt}\r".encode())
-            peer.terminal(b"Selected")
+            peer.terminal(b"Continuing 1 saved")
             with jobs._db(write=True) as db:
                 db.executemany("DELETE FROM local_jobs WHERE id=?", [(job,) for job in unrelated_jobs])
-            peer.send(b"\x1b")
-            peer.terminal(b"Continuing 1 saved")
             peer.send(f"{new_prompt}\r".encode())
-            peer.terminal(b"Background swarm")
+            peer.terminal(b"Follow-up queued")
             job = next(row for row in jobs.list() if row["id"] != original["id"])
             roster = settled(job)
             continued, fresh = roster["members"]
@@ -669,6 +669,15 @@ def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp
             assert "Fresh reviewer completed" in fresh["result"]["summary"]
             [pin] = operator_manifest(journal, workspace, job["swarm_batch"])["operator_submission"]["source_pins"]
             assert pin["source_id"] == source
+            with jobs.journal.transaction() as db:
+                argv = json.loads(db.execute("SELECT argv FROM local_jobs WHERE id=?", (job["id"],)).fetchone()[0])
+            request = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--request-id="))
+            peer.send(b"f")
+            peer.terminal(b"This result is no longer available for follow-up")
+            peer.send(b"\x1b")
+            peer.terminal(b"Esc chat")
+            peer.send(b"\x1b")
+            peer.terminal(b"Enter sends")
             inline = shlex.join(["--task", new_prompt, "--request-id", request])
             peer.send(f"/swarm launch {continuation} {inline}\r".encode())
             peer.terminal(b"is already admitted")
