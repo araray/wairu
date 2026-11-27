@@ -174,6 +174,9 @@ def _worker(db, receipt, effect, *, current, retry_unknown=False):
         or type(origin) is not int or origin < 1 or type(iteration) is not int or iteration < 0
     ):
         raise ValueError("Invalid delegating worker coordinates")
+    roles = manifest.get("member_roles")
+    if roles and manifest.get("role_bindings", {}).get(roles[member - 1], {}).get("reader_tools"):
+        raise ValueError("A worker with a scoped reader role cannot delegate")
     active = _scope(db, receipt.workspace, receipt.parent, parent_batch, require_steering=False) if current else None
     if retry_unknown and (not active or active.get("retry_unknown") is not True):
         raise ValueError("Retry the unknown child request through the original operator-approved root retry")

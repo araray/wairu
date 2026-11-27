@@ -37,7 +37,7 @@ async def test_classic_swarm_picker_grants_the_exact_explorer_role(monkeypatch, 
     from wairu.sessions.swarm_roles import bind_worker, worker_info
 
     def inspect(selector=None):
-        reader = SimpleNamespace(rune_id="wairu/tools/read_file_lines")
+        reader = SimpleNamespace(name="read_file_lines", rune_id="wairu/plugins/files/read_file_lines")
         return worker_info(None, selector, scoped=[(reader, None)])
 
     swarm = SimpleNamespace(runtime=None, inspect_roles=inspect, enabled=False, budget_id=None, allow_fork=False)
@@ -77,6 +77,7 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
 
     names = (["recovery", "regression", "regression"] if guarded else ["regression"] * len(ITEMS))
     assigned = dict(zip(ITEMS, names, strict=True))
+    specialist = EXPLORE if guarded else REGRESSION
 
     class NamedReviews(SwarmScript):
         def answer_parent(self, messages, tools):
@@ -104,10 +105,15 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
             system = next(row["content"] for row in messages if row["role"] == "system")
             route = self.requests[-1]["path"]
             if assigned[path] == "regression":
-                if "Trace the changed behavior" not in system or route != "/regression/v1/chat/completions":
-                    raise ValueError("Regression worker did not use its admitted system and route")
+                instructions = "Trace the assigned behavior" if guarded else "Trace the changed behavior"
+                if instructions not in system or route != "/regression/v1/chat/completions":
+                    raise ValueError("Specialist did not use its admitted system and route")
+                if guarded and advertised != {"glob", "grep", "read_file_lines"}:
+                    raise ValueError(f"Explorer received a different reader catalog: {advertised}")
             elif "Follow one interrupted operation" not in system or route != "/v1/chat/completions":
                 raise ValueError("Recovery worker did not use its admitted system and route")
+            elif "read_file" not in advertised:
+                raise ValueError("The unrestricted recovery role lost an admitted reader")
             return super().answer_worker(path, messages, advertised)
 
     workspace = tmp_path / "workspace"
@@ -125,7 +131,7 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
                 f'\n[providers.review-fast]\ntype="deepseek"\napi_key="{fixture.KEY}"\n'
                 f'base_url="{endpoint}/regression/v1"\ndefault_model="{fixture.MODEL}"\nthinking="disabled"\n'
                 '\n[wairu.swarm.presets.audit]\ndefault="regression"\n'
-                f'[wairu.swarm.presets.audit.workers.regression]\nroute="review-fast/{fixture.MODEL}"\nrole="{REGRESSION}"\n'
+                f'[wairu.swarm.presets.audit.workers.regression]\nroute="review-fast/{fixture.MODEL}"\nrole="{specialist}"\n'
                 f'[wairu.swarm.presets.audit.workers.recovery]\nroute="deepseek/{fixture.MODEL}"\nrole="{RECOVERY}"\n'
             )
         prefix = ["-c", "from wairu.cli.main import main; main()", "--config", str(path)]
@@ -141,7 +147,7 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
             return Peer([sys.executable, *prefix, *args], env, workspace, 60, tmp_path / f"{label}.log")
 
         [preset] = cli("swarm", "presets", "audit")
-        assert preset["workers"][0]["role"].startswith(REGRESSION + "@")
+        assert preset["workers"][0]["role"].startswith(specialist + "@")
         selector = f"audit@{preset['sha256']}"
         options = ""
         if guarded:
@@ -190,7 +196,11 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
         assert roster["state"] == "completed" and roster["worker_preset"] == preset
         assert [member["worker_profile"] for member in roster["members"]] == names
         assert [member["role"]["id"] for member in roster["members"]] == [
-            RECOVERY if name == "recovery" else REGRESSION for name in names
+            RECOVERY if name == "recovery" else specialist for name in names
         ]
+        if guarded:
+            assert "reader_tools" not in roster["members"][0]["role"]
+            for member in roster["members"][1:]:
+                assert set(member["role"]["reader_tools"]) == {"glob", "grep", "read_file_lines"}
         with tty("attached", "swarm", "attach", batch["id"]) as peer:
             peer.terminal(b"Worker preset audit")

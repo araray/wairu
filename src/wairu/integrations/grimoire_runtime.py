@@ -307,7 +307,7 @@ class GrimoireRuntime:
 
     def defers_rune_requirement(self, layer_name: str, diagnostic) -> bool:
         """Resolve review dependencies against the scoped worker tools at admission."""
-        from wairu.sessions.swarm_roles import REVIEW
+        from wairu.sessions.swarm_roles import REVIEW_OUTPUTS
 
         if layer_name != self.user_layer or getattr(diagnostic, "field", None) != "requires_runes":
             return False
@@ -315,7 +315,7 @@ class GrimoireRuntime:
         if self._layer_hint(spell) != layer_name:
             return False
         role = self._grimoire.get_spell(spell).attributes.get("grimoire_role")
-        return isinstance(role, dict) and role.get("schema") == "grimoire.role.v1" and role.get("output") == REVIEW
+        return isinstance(role, dict) and role.get("schema") == "grimoire.role.v1" and role.get("output") in REVIEW_OUTPUTS
 
     def add_reload_hook(self, hook: Callable[["GrimoireRuntime"], None]) -> None:
         """Register a callback replayed after every :meth:`reload`.

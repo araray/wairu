@@ -13,6 +13,7 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import contract_digest
 
 SWARM_POOL_VERSION = 5
+SWARM_SCOPED_ROLES_VERSION = 6
 OPERATOR_REPLAY_SCOPE = 1
 _POOL_NAME = re.compile(r"[\w.-]+")
 
@@ -172,15 +173,19 @@ def pinned_route(route: WorkerRoute | None) -> bool:
 
 def manifest_routes(opened: dict) -> list[WorkerRoute | None]:
     version = opened.get("version")
-    if type(version) is not int or version not in (1, 2, 3, 4, SWARM_POOL_VERSION):
+    pool_versions = (SWARM_POOL_VERSION, SWARM_SCOPED_ROLES_VERSION)
+    role_versions = (4, SWARM_SCOPED_ROLES_VERSION)
+    if type(version) is not int or version not in (1, 2, 3, 4, *pool_versions):
         raise ValueError("Unsupported swarm receipt version")
-    if version != SWARM_POOL_VERSION and "pool_binding" in opened:
+    if version not in pool_versions and "pool_binding" in opened:
         raise ValueError("Swarm pool binding requires a pool-capable roster")
-    if (version == 1 or (version == 4 and "continuations" not in opened)) and "member_routes" not in opened:
+    pooled = version == SWARM_POOL_VERSION or "pool_binding" in opened
+    if (not pooled and (version == 1 or (version in role_versions and "continuations" not in opened))
+            and "member_routes" not in opened):
         return []
     records = opened.get("member_routes")
     if (
-        version not in (2, 3, 4, SWARM_POOL_VERSION)
+        version not in (2, 3, 4, *pool_versions)
         or not isinstance(records, list)
         or not isinstance(opened.get("items"), list)
         or len(records) != len(opened["items"])
@@ -196,12 +201,12 @@ def manifest_routes(opened: dict) -> list[WorkerRoute | None]:
             routes.append(None)
         else:
             route = read_member_route(record)
-            if isinstance(route, CodingPool) and version != SWARM_POOL_VERSION:
-                raise ValueError("Worker pools require a pool-capable roster")
+            if isinstance(route, CodingPool) and not pooled:
+                raise ValueError("Worker pools require a pool binding")
             if pos < continuing and not pinned_route(route):
                 raise ValueError("A continuing worker requires its original configured route")
             routes.append(route)
-    if version == SWARM_POOL_VERSION and (
+    if pooled and (
         "fork" in opened or not any(isinstance(route, CodingPool) for route in routes)
         or not all(pinned_route(route) for route in routes)
         or opened.get("pool_binding") != contract_digest({"member_routes": records})

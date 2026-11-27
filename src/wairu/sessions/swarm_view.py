@@ -203,6 +203,8 @@ def _summary(record: dict, *, include_output=True) -> str:
         lines.append(f"Worker profile {profile}")
     if role := record.get("role"):
         lines.append(f"Role {role['id']} · {role['name']} {role['version']} · {role['layer']}")
+        if readers := role.get("reader_tools"):
+            lines.append("Readers · " + ", ".join(readers))
         lines.append(f"Role SHA256 {role['sha256']}")
         lines.append(f"System SHA256 {role['system_sha256']}")
     if worktree := record.get("worktree"):

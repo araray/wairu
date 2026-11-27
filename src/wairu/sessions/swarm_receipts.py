@@ -89,7 +89,7 @@ class SwarmReceipts(JournalWriter):
                 or not routes or not all(pinned_route(route) for route in routes)
             ):
                 raise ValueError("Invalid scheduled guarded worker manifest")
-            if body.get("version") == SWARM_POOL_VERSION and not body.get("worker_transport"):
+            if (body.get("version") == SWARM_POOL_VERSION or "pool_binding" in body) and not body.get("worker_transport"):
                 raise ValueError("Worker pools require guarded streaming")
             if "guarded_inputs" in body and (
                 body.get("worker_transport") != GUARDED_WORKER_TRANSPORT or body.get("steering") != 1

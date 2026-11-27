@@ -7,6 +7,7 @@ import pytest
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.plugins.base import ToolDefinition
 from wairu.sessions.swarm_roles import (
+    bind_role_readers,
     bind_worker,
     check_readers,
     freeze_readers,
@@ -15,6 +16,33 @@ from wairu.sessions.swarm_roles import (
     reader_catalog,
     role_packet,
 )
+
+
+def test_scoped_role_pins_the_parent_intersection_and_requires_a_new_receipt():
+    from wairu.sessions.swarm_routes import SWARM_SCOPED_ROLES_VERSION, manifest_routes
+
+    role = role_packet(bind_worker(None, "wairu/subagents/roles/explore"), "Host review protocol")
+    scope = freeze_readers([
+        (ToolDefinition(name, "Read", {}, lambda **kw: kw, rune_id=f"wairu/plugins/files/{name}"), None)
+        for name in ("read_file", "read_file_lines", "grep")
+    ])
+    admitted = bind_role_readers(role, scope, 1)
+    assert admitted["reader_tools"] == ["read_file_lines", "grep"]
+    assert bind_role_readers(admitted, scope, 1) == admitted
+    with pytest.raises(ValueError, match="differ from its archived role"):
+        bind_role_readers(admitted, scope[:-1], 1)
+    with pytest.raises(ValueError, match="none of the scoped role's permitted readers"):
+        bind_role_readers(role, scope[:1], 1)
+    manifest = {
+        "version": SWARM_SCOPED_ROLES_VERSION, "items": ["restricted", "ordinary"],
+        **freeze_roles([admitted, None], "base", scope),
+    }
+    assert manifest_roles(manifest) == [admitted, None]
+    assert manifest_routes(manifest) == []
+    with pytest.raises(ValueError, match="version 6"):
+        manifest_roles({**manifest, "version": 4})
+    with pytest.raises(ValueError, match="archived worker reader tools"):
+        manifest_roles({**manifest, "reader_catalog": manifest["reader_catalog"][:-1]})
 
 
 def test_worker_catalog_isolated_and_receipt_rejects_damaged_instructions():

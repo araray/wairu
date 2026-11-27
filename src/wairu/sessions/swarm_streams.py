@@ -27,7 +27,7 @@ from wairu.sessions.swarm_inbox import _cross_peer_fields, _scope, _stopped, mes
 from wairu.sessions.swarm_peers import GuardedPeerInvocation
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads
 from wairu.sessions.swarm_retry import attached_retry_admission
-from wairu.sessions.swarm_routes import WorkerRoute
+from wairu.sessions.swarm_routes import SWARM_SCOPED_ROLES_VERSION, WorkerRoute
 from wairu.sessions.swarm_worktrees import WorkerCheckout
 from wairu.sessions.tool_outcomes import HOST_TOOL_VALIDATION_POLICY, REPEATED_TOOL_FAILURE_POLICY
 from wairu.sessions.worktree_retirement import require_active_assignment
@@ -80,6 +80,7 @@ class RecordedWorker:
     nested_peer_group: str | None = None
     nested_peer_wakes: int | None = None
     scoped_replay: bool = False
+    role_reader_tools: tuple[str, ...] | None = None
 
     @property
     def review_depth(self) -> int:
@@ -87,7 +88,8 @@ class RecordedWorker:
 
     @property
     def can_delegate(self) -> bool:
-        return bool(self.nested_reviewers and self.review_depth < (self.nested_depth or 1))
+        return bool(self.role_reader_tools is None and self.nested_reviewers
+                    and self.review_depth < (self.nested_depth or 1))
 
     @property
     def guarded(self) -> bool:
@@ -157,6 +159,12 @@ class RecordedWorker:
             "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (self.batch,),
         ).fetchone()
         manifest = json.loads(opened["body"])
+        if self.role_reader_tools is not None or manifest.get("version") == SWARM_SCOPED_ROLES_VERSION:
+            keys = manifest.get("member_roles") or [None] * len(manifest["items"])
+            packet = manifest.get("role_bindings", {}).get(keys[self.member - 1], {})
+            readers = list(self.role_reader_tools) if self.role_reader_tools is not None else None
+            if packet.get("reader_tools") != readers:
+                raise ValueError("The worker's reader tools differ from admission")
         tower_plan = manifest.get("operator_submission", {}).get("tower")
         if self.tower_context or tower_plan:
             from wairu.sessions.tower_surveys import worker_context

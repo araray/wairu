@@ -55,11 +55,13 @@ def inspect_swarm_choices(session, args: str) -> tuple[tuple[SwarmChoice, ...], 
         problem = ""
         if not role["available"]:
             problem = ("Required reader runes · " + ", ".join(missing) if missing else
-                       "This session has no permitted workspace readers.")
+                       "This session grants none of this role's workspace readers.")
         label = f"Role · {role['name']} · {role_id}"
         detail = [f"{role_id} · version {role['version']} · {role['layer']}",
                   f"Role revision {role['sha256']}",
                   "Allow the parent to choose this role for fresh read-only assignments."]
+        if "reader_tools" in role:
+            detail.insert(1, "Readers · " + (", ".join(role["reader_tools"]) or "none"))
         if problem:
             detail.append(problem)
         choices.append(SwarmChoice(label, "\n".join(detail), ("--role", f"{role_id}@{role['sha256']}"), problem))

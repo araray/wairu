@@ -598,6 +598,7 @@ class SubagentsPlugin(WairuPlugin):
         member_routes: list[WorkerRoute | None] | None = None,
         member_histories: list[dict | None] | None = None,
         member_systems: list[str | None] | None = None,
+        member_reader_tools: list[tuple[str, ...] | None] | None = None,
         inboxes: list | None = None,
         recorded_workers: list | None = None,
         worktree_scope: tuple[list, list[dict]] | None = None,
@@ -608,18 +609,22 @@ class SubagentsPlugin(WairuPlugin):
 
         if not scoped and not (recorded_workers and all(is_survey(worker) for worker in recorded_workers)):
             return {"ok": False, "error": "No permitted workspace readers for this swarm."}
+        member_scopes = [
+            [(td, source) for td, source in scoped if td.name in names] if names is not None else scoped
+            for names in (member_reader_tools or [None] * len(items))
+        ]
         runners = [
             self._runner_from_scope(
                 self._mount_worktree(worker.checkout, *worktree_scope)
-                if worker and worker.checkout else self._mount_review_file(review_file, scoped) if review_file
-                else [] if is_survey(worker) else scoped,
+                if worker and worker.checkout else self._mount_review_file(review_file, readers) if review_file
+                else [] if is_survey(worker) else readers,
                 self._max_iterations, prefix, guard, schedule,
                 route if isinstance(route, MemberRoute) else None,
                 review=True, inbox=inbox, system_prompt=system, recorded_worker=worker,
                 hooks=self._parent_dispatcher._hooks if review_file else None,
             )
-            for _, guard, schedule, route, prefix, inbox, system, worker, review_file in zip(
-                items,
+            for readers, guard, schedule, route, prefix, inbox, system, worker, review_file in zip(
+                member_scopes,
                 spend_guards if spend_guards is not None else [None] * len(items),
                 request_schedules if request_schedules is not None else [None] * len(items),
                 member_routes if member_routes is not None else [None] * len(items),

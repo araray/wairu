@@ -64,8 +64,8 @@ from wairu.sessions.swarm_retry import (
     select_retry_members,
 )
 from wairu.sessions.swarm_roles import (
+    bind_role_readers,
     bind_worker,
-    check_readers,
     freeze_readers,
     freeze_roles,
     manifest_roles,
@@ -77,6 +77,7 @@ from wairu.sessions.swarm_roles import (
 from wairu.sessions.swarm_routes import (
     OPERATOR_REPLAY_SCOPE,
     SWARM_POOL_VERSION,
+    SWARM_SCOPED_ROLES_VERSION,
     MemberRoute,
     WorkerRoute,
     canonical_worker_route,
@@ -1374,7 +1375,7 @@ class LocalSwarm:
                         if packet:
                             if ordinal in checkout_mounts:
                                 raise ValueError("Read-only review roles cannot be assigned to worktree writers")
-                            check_readers(packet, scoped, ordinal)
+                            packets[ordinal - 1] = bind_role_readers(packet, scoped, ordinal)
                     role_manifest = freeze_roles(packets, base, scoped)
                 worker_checkpoint = None
                 if worker_store:
@@ -1493,11 +1494,15 @@ class LocalSwarm:
                     "member_profiles": [None] * len(sources) + worker_names,
                     "worker_preset_routes": [route.record() for route in self._preset_routes.values()],
                 } if self.worker_preset else {}
+                if any(packet and "reader_tools" in packet for packet in packets):
+                    version = SWARM_SCOPED_ROLES_VERSION
+                else:
+                    version = SWARM_POOL_VERSION if pooled else 4 if role_manifest else 3 if sources else 2 if routes else 1
                 await receipt.record(
                     "open",
                     "batch.opened",
                     {
-                        "version": SWARM_POOL_VERSION if pooled else 4 if role_manifest else 3 if sources else 2 if routes else 1,
+                        "version": version,
                         **role_manifest,
                         **({"code_index_grant": index_reader.grant} if index_reader else {}),
                         **worktree_manifest,
@@ -1697,7 +1702,7 @@ class LocalSwarm:
                         raise ValueError("The buffered worker session store or reader catalog changed")
                 if restart and (not checkpoint or generation is None or not members or retry_request):
                     raise ValueError("A fresh worker restart requires the buffered checkpoint profile, generation and individual members")
-                if manifest["version"] == 4:
+                if "reader_catalog" in manifest:
                     scoped = freeze_readers(scoped)
                     if manifest["reader_catalog"] != reader_catalog(scoped):
                         raise ValueError("Worker reader schemas differ from the admitted catalog")
@@ -1801,7 +1806,7 @@ class LocalSwarm:
                 packets = [archived[n - 1] for n in ordinals] if archived else None
                 for member, packet in zip(ordinals, packets or []):
                     if packet:
-                        check_readers(packet, scoped, member)
+                        bind_role_readers(packet, scoped, member)
                 routes = []
                 sources = continuation_records(manifest)
                 selected_sources = [sources[n - 1] if n <= len(sources) else None for n in ordinals]
@@ -2362,6 +2367,10 @@ class LocalSwarm:
                     for src in sources
                 ]
                 histories.extend([None] * (len(items) - len(histories)))
+            reader_tools = [
+                tuple(packet["reader_tools"]) if packet and "reader_tools" in packet else None
+                for packet in (packets or [None] * len(items))
+            ]
             recorded_workers = [
                 RecordedWorker(
                     self.journal, receipt.workspace, receipt.parent, receipt.id, ordinal,
@@ -2382,10 +2391,11 @@ class LocalSwarm:
                     nested_peer_group=nested_peer_group,
                     nested_peer_wakes=nested_peer_wakes,
                     scoped_replay=scoped_replay,
+                    role_reader_tools=reader_tools[index],
                 )
-                for ordinal, route, prefix in zip(
+                for index, (ordinal, route, prefix) in enumerate(zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,
-                )
+                ))
             ] if stream_origins else None
             schedules = None
             if schedule:
@@ -2427,6 +2437,7 @@ class LocalSwarm:
                     **({"request_schedules": schedules} if schedules else {}),
                     **({"member_routes": routes} if routes else {}),
                     **({"member_systems": systems} if systems else {}),
+                    **({"member_reader_tools": reader_tools} if any(reader_tools) else {}),
                     **({"spend_guards": guards} if guards else {}),
                     **({"member_histories": histories} if histories else {}),
                     **({"history": history} if history else {}),

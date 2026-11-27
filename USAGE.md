@@ -2169,8 +2169,10 @@ The picker pins the selected preset or role revision before applying it.
 
 The bundled **Code explorer** traces entry points and callers.
 The **Implementation planner** reads the current code and proposes an ordered
-change and verification plan. Both use the same scoped readers as the recovery
-and regression reviewers.
+change and verification plan. The explorer gets glob, grep and numbered file
+reads when the parent permits them. The planner gets directory listings and
+numbered file reads. AVUI shows the effective readers when choosing a role
+and in the saved worker detail.
 
 Run `wairu swarm roles` to list the installed review roles. In a lite session use
 `/swarm roles` to see which ones its current readers can support. Inspect a single
@@ -2191,7 +2193,14 @@ command to grant model choices and spending. Each `/swarm on` replaces the
 session’s grants for new workers.
 
 To supply your own role, save a spell in the configured Grimoire user pack.
-The following role needs Wairu's registered built-in line reader.
+Use `wairu.swarm.review.v2` to restrict its tools to the intersection of the
+parent's permitted readers and the role's `requires_runes` and `suggests_runes`
+lists. Required readers must all be available. Suggested readers are optional.
+The host saves each worker's resulting tool list for retries and continuations.
+These specialists handle their own reads. Standard reviewers can still delegate
+when nested reviews are enabled.
+
+This role uses only Wairu's numbered line reader.
 
 ```markdown
 ---
@@ -2202,7 +2211,7 @@ requires_runes: [wairu/plugins/files/read_file_lines]
 attributes:
   grimoire_role:
     schema: grimoire.role.v1
-    output: wairu.swarm.review.v1
+    output: wairu.swarm.review.v2
     effects: [read_fs]
 ---
 
@@ -2212,6 +2221,8 @@ establish which steps can repeat and record where the evidence ends.
 ```
 
 Use `/swarm roles reviews/persistence` in the session after loading the pack.
+Existing `wairu.swarm.review.v1` roles continue to inherit the parent's reader
+catalog and use their rune lists for requirements and suggestions.
 If the role changes after its grant, inspect it and grant the current revision
 again. A failed admission identifies the affected member. No worker has started
 and no call has reserved funds. An already admitted worker retains its original
