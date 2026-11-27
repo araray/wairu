@@ -518,7 +518,7 @@ class WairuAvui:
                 and self.turn is not None and not self.turn.done()):
             self._start_queue_action(self._control_conversation_goal, done, "status")
             return
-        elif token == "compact" and command.casefold().split(maxsplit=2)[1:2] in (["history"], ["show"]):
+        elif token == "compact" and command.casefold().split(maxsplit=2)[1:2] in (["audit"], ["history"], ["show"]):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from collections import Counter
 
 from wairu.sessions.coding_handoff import (
     CATEGORY,
@@ -139,3 +140,161 @@ async def restore_compaction(client, journal, workspace, parent, session_id, seq
     writer.tail = head
     published = await writer.record(f"handoff/{contract_digest(body)}", KIND, body, before_insert=check)
     return f"Restored handoff #{sequence} as #{published}."
+
+
+async def audit_compactions(client, journal, workspace, parent, session_id, *, sequence=None, against=None,
+                            start=1, limit=_PAGE, show_text=False):
+    """Join the exact saved projections to a single verified transcript snapshot."""
+    from llmcore.exceptions import LLMCoreError
+
+    if type(start) is not int or start < 1 or type(limit) is not int or not 1 <= limit <= 50:
+        raise ValueError("Use a positive message position and a page limit from 1 to 50")
+
+    def read():
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            latest = _cuts(db, workspace, parent, session_id)
+            selected = latest if sequence is None else _cuts(db, workspace, parent, session_id, sequence=sequence)
+            baseline = _cuts(db, workspace, parent, session_id, sequence=against) if against is not None else []
+            if not selected or (against is not None and not baseline):
+                raise ValueError("Choose committed handoff revisions from /compact history")
+            return selected[0], baseline[0] if baseline else None, latest[0]["sequence"]
+
+    try:
+        selected, baseline, active = await asyncio.to_thread(read)
+    except (FileNotFoundError, UninitializedJournal):
+        raise ValueError("No committed handoffs in this conversation") from None
+    store = storage_binding(client)
+    if any(cut["body"].get("storage") != store for cut in (selected, baseline) if cut is not None):
+        raise ValueError("The saved handoff belongs to a different llmcore session store")
+    try:
+        session = await client.get_session(session_id)
+    except LLMCoreError as exc:
+        raise ValueError("The original handoff transcript is unavailable") from exc
+    if session.id != session_id:
+        raise ValueError("The saved transcript belongs to a different conversation")
+    return await asyncio.to_thread(_audit_report, session, selected, baseline, active, start, limit, show_text)
+
+
+def _source_coverage(session, cut):
+    from llmcore.context.history_handoff import resolve_history_handoff
+    from llmcore.exceptions import LLMCoreError
+
+    from wairu.sessions.handoff_summary import json_line, summary_entries
+
+    body = cut["body"]
+    try:
+        interval = resolve_history_handoff(session, _handoff(body))
+    except (LLMCoreError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"Handoff #{cut['sequence']} no longer matches its saved source messages") from exc
+    messages = session.messages[interval.start:interval.end]
+    by_id = {message.id: message for message in messages}
+    coverage = {message.id: {"quote": None, "entries": [], "images": []} for message in messages}
+    entries = []
+    # JSON records can carry Unicode line separators inside quoted content.
+    for line in body["text"].split("\n"):
+        if not line.startswith("{"):
+            continue
+        record = json.loads(line)
+        if "source" in record and not isinstance(record["source"], str):
+            raise ValueError(f"Handoff #{cut['sequence']} has an invalid source identifier")
+        if "role" in record and "source" in record:
+            message = by_id.get(record["source"])
+            if message is None or coverage[message.id]["quote"] is not None or not _matches_extract(record, message):
+                raise ValueError(f"Handoff #{cut['sequence']} has an invalid source excerpt")
+            coverage[message.id]["quote"] = record
+        elif "citations" in record:
+            entries.append(record)
+        elif record.keys() == {"ref", "source", "index", "media_type"}:
+            if record["source"] not in coverage:
+                raise ValueError(f"Handoff #{cut['sequence']} has an image outside its source interval")
+            coverage[record["source"]]["images"].append(record)
+
+    saved_summary = body.get("summary") or {}
+    if saved_summary.get("projection") == "model" or entries:
+        if entries != saved_summary.get("entries"):
+            raise ValueError(f"Handoff #{cut['sequence']} has inconsistent summary entries")
+        sources = [{"source": message.id, "text": message.content} for message in messages]
+        for entry in summary_entries(json_line({"entries": entries}), sources):
+            for source in dict.fromkeys(citation["source"] for citation in entry["citations"]):
+                coverage[source]["entries"].append(entry)
+    return {position: coverage[message.id] for position, message in enumerate(messages, interval.start + 1)}
+
+
+def _matches_extract(record, message):
+    if record["role"] != message.role:
+        return False
+    if record.keys() == {"source", "role", "text"}:
+        return record["text"] == message.content
+    if record.keys() != {"source", "role", "head", "tail", "omitted_chars"} or message.role == "user":
+        return False
+    head, tail, omitted = (record[key] for key in ("head", "tail", "omitted_chars"))
+    return (isinstance(head, str) and isinstance(tail, str) and type(omitted) is int and omitted > 0
+            and len(message.content) == len(head) + len(tail) + omitted
+            and message.content.startswith(head) and message.content.endswith(tail))
+
+
+def _coverage_kind(source):
+    if quote := source["quote"]:
+        if "text" in quote:
+            return "Full text" if quote["text"] else "Empty text"
+        return "Excerpt"
+    return "Cited by summary" if source["entries"] else "Omitted text"
+
+
+def _coverage_label(source):
+    if source is None:
+        return "Outside cut"
+    details = [_coverage_kind(source)]
+    if count := len(source["entries"]):
+        details.append(f"{count:,} summary {'entry' if count == 1 else 'entries'}")
+    if count := len(source["images"]):
+        details.append(f"{count:,} image {'reference' if count == 1 else 'references'}")
+    return " · ".join(details)
+
+
+def _audit_report(session, selected, baseline, active, start, limit, show_text):
+    after = _source_coverage(session, selected)
+    counts = Counter(_coverage_kind(source) for source in after.values())
+    first, last = min(after), max(after)
+    lines = ["Compaction source audit", _cut_label(selected, active),
+             f"Messages #{first}–#{last} · {len(session.messages) - last:,} later saved messages outside the cut",
+             " · ".join(f"{label} {count:,}" for label, count in counts.items())]
+    before = _source_coverage(session, baseline) if baseline else {}
+    if baseline:
+        changes = [position for position in sorted(before.keys() | after.keys()) if before.get(position) != after.get(position)]
+        lines.extend((f"Compared with handoff #{baseline['sequence']}",
+                      f"{len(after.keys() - before.keys()):,} newly covered · {len(before.keys() - after.keys()):,} released"
+                      f" · {sum(position in before and position in after for position in changes):,} representations changed"))
+        if selected["body"].get("recovery_footer") != baseline["body"].get("recovery_footer"):
+            lines.append("Recovery footer changed")
+    else:
+        changes = list(after)
+    if footer := selected["body"].get("recovery_footer"):
+        lines.append(f"Recovery footer · {len(footer.get('tasks', ())):,} tasks · {len(footer.get('output', ())):,} output references")
+    page = [position for position in changes if position >= start][:limit + 1]
+    for position in page[:limit]:
+        message = session.messages[position - 1]
+        prior, current = before.get(position), after.get(position)
+        coverage = _coverage_label(current)
+        if baseline:
+            coverage = f"{_coverage_label(prior)} → {coverage}"
+            if prior is not None and current is not None:
+                fields = (("quote", "extract"), ("entries", "citations"), ("images", "image references"))
+                coverage += " · Changed " + ", ".join(label for key, label in fields if prior[key] != current[key])
+        role = getattr(message.role, "value", message.role)
+        calls = message.tool_calls or (message.metadata or {}).get("tool_calls", ())
+        detail = f" · {len(calls):,} original tool {'call' if len(calls) == 1 else 'calls'}" if calls else ""
+        lines.append(f"Message #{position} · {role} · {coverage}{detail}")
+        if show_text:
+            content = message.content
+            excerpt = content if len(content) <= 360 else content[:180] + " … " + content[-180:]
+            escaped = json.dumps(excerpt, ensure_ascii=False)
+            lines.append("  " + "".join(char if char.isprintable() else json.dumps(char)[1:-1] for char in escaped))
+    if not page:
+        lines.append("No source rows in this page.")
+    elif len(page) > limit:
+        prior = f" --against {baseline['sequence']}" if baseline else ""
+        text = " --text" if show_text else ""
+        lines.append(f"Continue · /compact audit {selected['sequence']}{prior} --from {page[-1]} --limit {limit}{text}")
+    return "\n".join(lines)

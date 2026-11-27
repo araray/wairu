@@ -791,7 +791,7 @@ class REPLCommandHandler:
         return False
 
     @command(
-        "compact", options=("cancel", "history", "show", "restore", "--preview", "--keep-recent", "--summarize",
+        "compact", options=("audit", "cancel", "history", "show", "restore", "--preview", "--keep-recent", "--summarize",
                             "--focus", "--offload-images", "--commit"),
         help=(
             "Compact older Lite context and keep the full transcript\n"
@@ -800,6 +800,7 @@ class REPLCommandHandler:
             "/compact --preview [--keep-recent N]\n"
             "/compact --commit PROPOSAL [--keep-recent N]\n"
             "/compact history [--before SEQUENCE] · /compact show [SEQUENCE]\n"
+            "/compact audit [SEQUENCE] [--against SEQUENCE] [--from N] [--limit N] [--text]\n"
             "/compact restore SEQUENCE\n"
             "AVUI can queue it behind a running turn. /compact cancel clears the queue.\n"
             "Use --summarize or provide a focus to request a reviewed model draft for a recorded session.\n"

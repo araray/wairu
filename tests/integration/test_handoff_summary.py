@@ -166,7 +166,7 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
 
     class Prompts:
         def __init__(self, **kwargs):
-            self.prompts = iter(("Continue from the reviewed evidence.", "/quit"))
+            self.prompts = iter(("/compact audit 1", "Continue from the reviewed evidence.", "/quit"))
 
         async def prompt_async(self, label):
             return next(self.prompts)
@@ -182,6 +182,9 @@ def test_model_handoff_keeps_exact_user_text_and_commits_without_the_summarizer(
         "--session", "owner", "--provider", parent_provider, "--model", parent_model,
     ])
     assert continued.exit_code == 0 and "Checked." in continued.output, (continued.output, continued.exception)
+    assert "Message #3 · assistant · Omitted text" in continued.output
+    assert "Message #4 · tool · Cited by summary · 1 summary entry" in continued.output
+    assert "VERIFIED RESULT" not in continued.output
     assert len(calls) == sends + 1
     assert calls[-1][1]["model"] == parent_model
     assert any(msg["content"] == proposal["text"] for msg in calls[-1][1]["messages"])

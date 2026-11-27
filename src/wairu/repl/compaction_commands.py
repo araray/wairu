@@ -1,13 +1,14 @@
 """Terminal commands for committed compaction revisions."""
 
+import argparse
 import asyncio
 import re
 from pathlib import Path
 
-from wairu.sessions.compaction_history import inspect_compactions, restore_compaction
+from wairu.sessions.compaction_history import audit_compactions, inspect_compactions, restore_compaction
 from wairu.sessions.journal import default_journal
 
-COMPACTION_ACTIONS = frozenset({"history", "show", "restore"})
+COMPACTION_ACTIONS = frozenset({"audit", "history", "show", "restore"})
 
 
 def _sequence(text):
@@ -19,6 +20,27 @@ def _sequence(text):
 async def compaction_command(session, args):
     action, *fields = args.split()
     action = action.casefold()
+    parent, session_id = getattr(session, "session_id", None), getattr(session, "llmcore_session_id", None)
+    if not parent or not session_id:
+        raise ValueError("Open a conversation with a saved Lite session")
+    scope = (default_journal(), str(Path.cwd().resolve()), parent, session_id)
+    if action == "audit":
+        parser = argparse.ArgumentParser(prog="/compact audit", add_help=False, allow_abbrev=False, exit_on_error=False)
+        parser.add_argument("sequence", nargs="?", type=_sequence)
+        parser.add_argument("--against", type=_sequence)
+        parser.add_argument("--from", dest="start", type=int, default=1)
+        parser.add_argument("--limit", type=int, default=12)
+        parser.add_argument("--text", dest="show_text", action="store_true")
+        try:
+            options, extra = parser.parse_known_args(fields)
+        except argparse.ArgumentError as exc:
+            raise ValueError(str(exc)) from exc
+        if extra:
+            raise ValueError("Use /compact audit [SEQUENCE] [--against SEQUENCE] [--from N] [--limit 1–50] [--text]")
+        client = getattr(session, "_llmcore", None)
+        if client is None or session.active_engine != "lite":
+            raise ValueError("Auditing a handoff requires the original Lite session store")
+        return await audit_compactions(client, *scope, **vars(options))
     before = sequence = None
     if action == "history" and fields:
         if len(fields) != 2 or fields[0] != "--before":
@@ -32,10 +54,6 @@ async def compaction_command(session, args):
         if len(fields) != 1:
             raise ValueError("Use /compact restore SEQUENCE")
         sequence = _sequence(fields[0])
-    parent, session_id = getattr(session, "session_id", None), getattr(session, "llmcore_session_id", None)
-    if not parent or not session_id:
-        raise ValueError("Open a conversation with a saved Lite session")
-    scope = (default_journal(), str(Path.cwd().resolve()), parent, session_id)
     if action == "restore":
         client = getattr(session, "_llmcore", None)
         if client is None or session.active_engine != "lite":

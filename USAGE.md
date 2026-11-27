@@ -5685,6 +5685,12 @@ messages verbatim.
 - `/compact history` lists committed handoffs for the open conversation.
   `/compact show [SEQUENCE]` opens the exact saved extract and its source
   receipt. Both commands read the journal and work while a turn is running.
+- `/compact audit [SEQUENCE]` verifies the cut against the original saved
+  transcript and shows full text, excerpts, summary citations, and image
+  references by message position. Use `--against SEQUENCE` for changes from
+  another revision, including messages released by a restore. `--text` adds
+  bounded excerpts from the original messages. Use `--from N` and
+  `--limit N` to page through longer cuts.
 - `/compact restore SEQUENCE` verifies an earlier extract against the saved
   conversation and publishes it as the latest revision. Run it with the turn
   idle. Earlier receipts remain available in history, and future model requests

@@ -136,6 +136,19 @@ def test_compact_is_applied_after_reopen_without_rewriting_history(tmp_path, mon
 
         with Peer(command, env, workspace, 50, tmp_path / "reopened.log") as peer:
             peer.terminal(prompt)
+            if recorded:
+                peer.send(b"/compact audit 3 --against 2\r")
+                peer.terminal(b"Compaction source audit")
+                peer.terminal(b"0 newly covered")
+                peer.terminal(b"2 released")
+                peer.terminal(b"Outside cut")
+            else:
+                peer.send(b"/compact audit --from 4 --limit 1 --text\r")
+                peer.terminal(b"Compaction source audit")
+                peer.terminal(b"Message #4")
+                peer.terminal(b"VERIFIED RESULT")
+                peer.terminal(prompt)
+            assert script.requests == [] and saved.read_bytes() == original
             peer.send(b"Check the compacted conversation.\r")
             peer.terminal(b"CURRENT-COMPACT-REPLY")
             peer.terminal(b"turn 3" if recorded else prompt)
@@ -240,6 +253,10 @@ def test_avui_compact_queues_behind_a_native_tool_turn(tmp_path, monkeypatch, re
                 assert entered.wait(20)
                 peer.send(b"/compact history\r")
                 peer.terminal(("Handoff #1 · latest" if automatic else "No committed handoffs").encode())
+                if automatic:
+                    peer.send(b"/compact audit\r")
+                    peer.terminal(b"Compaction source audit")
+                    peer.terminal(b"Message #4")
                 selection = f' --focus "{focus}"' if focused else ""
                 peer.send(f"/compact --keep-recent 3{selection}\r".encode())
                 peer.terminal(b"Compaction queued for the end of this turn.")
@@ -312,9 +329,10 @@ async def test_restore_requires_the_original_source_and_an_idle_conversation(tmp
 
     from wairu.sessions.coding_handoff import handoff_stream
     from wairu.sessions.coding_receipts import CodingReceipts
-    from wairu.sessions.compaction_history import restore_compaction
+    from wairu.sessions.compaction_history import audit_compactions, restore_compaction
 
     original = conversation()
+    original.messages[1].content += " A\u2028B."
     journal = SessionJournal(tmp_path / "journal")
     client = SimpleNamespace(
         chat=LLMCore.chat,
@@ -330,10 +348,20 @@ async def test_restore_requires_the_original_source_and_an_idle_conversation(tmp
     altered = original.model_copy(deep=True)
     altered.messages[1].content = "Changed covered text"
     client.get_session.return_value = altered
+    with pytest.raises(ValueError, match="no longer matches its saved source messages"):
+        await audit_compactions(*scope, sequence=2, against=1)
     with pytest.raises(ValueError, match="source no longer matches"):
         await restore_compaction(*scope, 1)
 
     client.get_session.return_value = original
+    comparison = await audit_compactions(*scope, sequence=2, against=1, limit=1, show_text=True)
+    assert "2 newly covered · 0 released" in comparison
+    assert "Message #5 · assistant · Outside cut → Excerpt" in comparison
+    assert "/compact audit 2 --against 1 --from 6 --limit 1 --text" in comparison
+    assert "larger log payload" not in comparison
+    first = await audit_compactions(*scope, sequence=1, limit=1, show_text=True)
+    assert "Message #2 · user · Full text" in first and r"A\u2028B" in first
+    assert "/compact audit 1 --from 3 --limit 1 --text" in first
     with pytest.raises(ValueError, match="No committed handoff"):
         await restore_compaction(*scope[:3], "other", "owner", 1)
     pending = CodingReceipts(journal, str(tmp_path), parent="owner")

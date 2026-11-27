@@ -1003,6 +1003,9 @@ def test_offload_and_restore_the_exact_saved_image(workspace, monkeypatch, autom
     ]
     assert len({row["ref"] for row in refs}) == 2
     assert all(image["data"] not in prepared["text"] for image in older)
+    audit = " ".join(_complete(workspace, start, prompt="/compact audit").split())
+    assert "2 image references" in audit and not wire_path.exists()
+    assert all(image["data"] not in audit for image in older)
     reference = refs[1]["ref"]
     prompt = f"/image-ref {reference} Recheck the second screenshot."
     marker.unlink()
