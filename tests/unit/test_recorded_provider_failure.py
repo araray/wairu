@@ -9,7 +9,7 @@ from httpx import ConnectError, ReadTimeout
 from llmcore.exceptions import NoTargetAvailableError, ProviderError, StreamCompletionUnconfirmed
 
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.provider_failure import provider_failure_metadata
+from wairu.sessions.provider_failure import format_provider_failure, provider_failure_metadata, valid_provider_failure
 from wairu.sessions.recorded_provider import (
     provider_outcomes_in, record_provider_outcomes, turn_attempt_rows, valid_provider_outcome,
 )
@@ -35,10 +35,28 @@ def test_provider_failure_diagnosis_uses_typed_fields(error, kind, status):
 def test_quota_error_uses_known_code_even_with_http_429():
     sdk_error = RuntimeError(PRIVATE)
     sdk_error.code = "insufficient_quota"
-    error = ProviderError("fixture", PRIVATE, status_code=429, original_exception=sdk_error)
-    assert provider_failure_metadata(error)["kind"] == "quota"
+    error = ProviderError("fixture", PRIVATE, status_code=429, original_exception=sdk_error,
+                          headers={"Retry-After": "30"})
+    assert provider_failure_metadata(error) == {"kind": "quota", "status_code": 429}
     sdk_error.code = PRIVATE
     assert provider_failure_metadata(error)["kind"] == "rate_limit"
+
+
+@pytest.mark.parametrize("interval", [True, -1, float("nan"), float("inf"), 10**9])
+def test_failure_discards_invalid_retry_intervals(interval):
+    error = ProviderError("fixture", PRIVATE, status_code=503, retry_after_seconds=interval)
+    assert provider_failure_metadata(error) == {"kind": "service_error", "status_code": 503}
+
+
+def test_saved_retry_interval_requires_matching_failure_type_and_status():
+    error = ProviderError("fixture", PRIVATE, status_code=503, retry_after_seconds=0.1255)
+    diagnosis = provider_failure_metadata(error)
+    assert diagnosis == {"kind": "service_error", "status_code": 503, "retry_after_ms": 126}
+    assert valid_provider_failure(diagnosis)
+    assert "waiting 126.0 ms" in format_provider_failure(diagnosis)
+    assert not valid_provider_failure({**diagnosis, "status_code": 401})
+    assert not valid_provider_failure({**diagnosis, "retry_after_ms": True})
+    assert valid_provider_failure({"kind": "service_error", "status_code": 503})
 
 
 async def test_failure_before_route_resolution_has_a_standalone_request_diagnosis(tmp_path):
@@ -48,7 +66,9 @@ async def test_failure_before_route_resolution_has_a_standalone_request_diagnosi
         journal.append(workspace=workspace, parent="owner", stream=turn, category="coding", command=str(sequence),
                        expected_tail=sequence - 1, kind=kind, body=body)
     writer = SimpleNamespace(journal=journal, workspace=workspace, id=turn, category="coding")
-    error = NoTargetAvailableError(PRIVATE, candidates=[("endpoint-name", PRIVATE)])
+    error = NoTargetAvailableError(PRIVATE, candidates=[("endpoint-name", PRIVATE)], last_error=ProviderError(
+        "fixture", PRIVATE, status_code=503, headers={"Retry-After": "15"},
+    ))
     with pytest.raises(NoTargetAvailableError) as raised:
         async with record_provider_outcomes(writer, 0, 2):
             raise error
@@ -56,12 +76,13 @@ async def test_failure_before_route_resolution_has_a_standalone_request_diagnosi
     with journal.transaction() as db:
         result = provider_outcomes_in(db, turn, attempt_sequence=2, step=0)
     assert result == {"step": 0, "attempt_sequence": 2, "observed_routes": 0, "routes": [],
-                      "failure": {"kind": "routes_exhausted"}}
+                      "failure": {"kind": "routes_exhausted", "status_code": 503, "retry_after_ms": 15_000}}
     report = {"turn_id": turn, "through_seq": 2, "next_before": None, "requests": [
         {"step": 0, "request_sequence": 2, "state": "unconfirmed", "provider_outcome": result},
     ]}
     rows = dict(turn_attempt_rows(report))
     assert rows["Provider diagnosis"].startswith("No usable route in the pool")
+    assert "Last provider advised waiting 15.00 s" in rows["Provider diagnosis"]
     assert rows["Provider route"] == "No saved transport observation"
     assert rows["Step 1 · request #2"] == "unconfirmed"
     assert PRIVATE not in json.dumps(rows)

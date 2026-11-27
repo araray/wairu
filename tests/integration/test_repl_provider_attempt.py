@@ -65,7 +65,7 @@ async def test_latest_provider_attempt_explains_a_rejected_route(tmp_path, monke
             rows = dict(await status_rows(session))
             attempt = rows["Last provider attempt · this session"]
             assert attempt.startswith(f"refused:{refused_model} · failed · HTTP 401 · ")
-            assert rows["Last saved chat route"] == f"working/{previous_model}"
+            assert rows["Last saved chat route"] == f"working:{previous_model}"
             working = dict(await status_rows(session, "providers working"))
             assert working["Last provider attempt · this session"] == successful
             history = await status_rows(session, "attempts --limit 2")
@@ -475,6 +475,53 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
             assert peer.process.wait(timeout=10) == 0
     assert len(script.requests) == 1 and not script.failures
     assert private.encode() not in log.read_bytes() + reopened.read_bytes()
+
+
+def test_installed_avui_shows_provider_retry_interval_live_and_after_restart(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    class Unavailable(Script):
+        def answer(self, body):
+            return replacement.HttpFailure(
+                503, {"message": "private-service-details", "code": "service_unavailable"},
+                headers={"Retry-After": "15", "x-should-retry": "false"},
+            )
+
+    script = Unavailable()
+    with replacement.serve(script) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite",
+                   "--tui-backend", "avui", "--provider", "deepseek", "--model", replacement.MODEL,
+                   "--record-turns", "--session", "owner"]
+        with Peer(command, env, tmp_path, 15, tmp_path / "first.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Review the model route.\r")
+            peer.terminal(b"HTTP 503")
+            peer.terminal(b"15.00 s")
+            peer.kill()
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(tmp_path), "coding")
+        with Peer(command, env, tmp_path, 15, tmp_path / "reopened.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/status attempts --turn {turn['id']}\r".encode())
+            peer.terminal(b"Provider diagnosis")
+            peer.terminal(b"Provider service error (HTTP 503)")
+            peer.terminal(b"15.00 s")
+            peer.send(b"\x1b")
+            peer.terminal(b"Enter sends")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert len(script.requests) == 1 and not script.failures
+    assert all(b"private-service-details" not in (tmp_path / filename).read_bytes()
+               for filename in ("first.log", "reopened.log"))
 
 
 def test_installed_avui_keeps_http_boundaries_when_the_stream_is_killed(tmp_path, monkeypatch):

@@ -1030,6 +1030,8 @@ When a recorded request raises a recognized provider error, `/recovery` and
 `/status attempts --turn TURN_ID` show its saved diagnosis. This can distinguish
 an account quota or billing limit from throttling, or an unverified stream
 ending from an HTTP failure. The diagnosis uses fixed text and typed metadata.
+When a throttled or unavailable provider supplies a retry interval, Wairu
+shows the original interval live and in the saved diagnosis.
 The attempt's saved reply, billing and resend eligibility come from their
 own receipts.
 

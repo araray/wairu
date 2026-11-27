@@ -1,5 +1,9 @@
 """Classify model request failures using typed evidence and fixed public text."""
 
+from math import ceil
+
+from wairu.sessions.journal import format_elapsed_us
+
 _DETAILS = {
     "authentication": ("Authentication rejected", "Check /auth and update the active credential."),
     "permission": ("Provider denied access", "Check the credential's account permissions and model access."),
@@ -18,10 +22,16 @@ _DETAILS = {
 }
 _HTTP_KINDS = {401: "authentication", 402: "quota", 403: "permission", 404: "missing_endpoint_or_model", 429: "rate_limit"}
 _QUOTA_CODES = frozenset({"insufficient_quota", "billing_hard_limit_reached"})
+_MAX_RETRY_AFTER_SECONDS = 7 * 24 * 60 * 60
 
 
 def _error_status(value):
     return type(value) is int and 400 <= value <= 599
+
+
+def _supports_retry_interval(kind, status):
+    return ((kind in ("rate_limit", "routes_exhausted") and status == 429)
+            or (kind in ("service_error", "routes_exhausted") and status == 503))
 
 
 def provider_failure_metadata(error, *, observed_status=None, observed_failure=False):
@@ -42,11 +52,12 @@ def provider_failure_metadata(error, *, observed_status=None, observed_failure=F
         status = observed_status if _error_status(observed_status) else None
     original = getattr(provider, "original_exception", None)
     code = getattr(original, "code", None)
+    quota = status == 429 and isinstance(code, str) and code in _QUOTA_CODES
     if any(isinstance(exc, NoTargetAvailableError) for exc in chain):
         kind = "routes_exhausted"
     elif any(isinstance(exc, ContextLengthError) for exc in chain):
         kind = "context_limit"
-    elif status == 429 and isinstance(code, str) and code in _QUOTA_CODES:
+    elif quota:
         kind = "quota"
     elif status is not None:
         kind = _HTTP_KINDS.get(status, "service_error" if status >= 500 else "request_rejected")
@@ -62,19 +73,36 @@ def provider_failure_metadata(error, *, observed_status=None, observed_failure=F
         kind = "provider_error"
     else:
         return None
-    return {"kind": kind, **({"status_code": status} if status is not None else {})}
+    record = {"kind": kind}
+    if status is not None:
+        record["status_code"] = status
+    retry_after = getattr(provider, "retry_after_seconds", None)
+    if (not quota and _supports_retry_interval(kind, status) and type(retry_after) in (int, float)
+            and 0 <= retry_after <= _MAX_RETRY_AFTER_SECONDS):
+        record["retry_after_ms"] = ceil(retry_after * 1_000)
+    return record
 
 
 def valid_provider_failure(record):
-    return (
-        isinstance(record, dict) and {"kind"} <= record.keys() <= {"kind", "status_code"}
+    if not (
+        isinstance(record, dict) and {"kind"} <= record.keys() <= {"kind", "status_code", "retry_after_ms"}
         and isinstance(record["kind"], str) and record["kind"] in _DETAILS
         and ("status_code" not in record or _error_status(record["status_code"]))
-    )
+    ):
+        return False
+    if "retry_after_ms" not in record:
+        return True
+    interval = record["retry_after_ms"]
+    return (type(interval) is int and 0 <= interval <= _MAX_RETRY_AFTER_SECONDS * 1_000
+            and _supports_retry_interval(record["kind"], record.get("status_code")))
 
 
 def provider_failure_advice(record):
-    return _DETAILS[record["kind"]][1]
+    advice = _DETAILS[record["kind"]][1]
+    if (interval := record.get("retry_after_ms")) is None:
+        return advice
+    source = "Last provider" if record["kind"] == "routes_exhausted" else "Provider"
+    return f"{source} advised waiting {format_elapsed_us(interval * 1_000)} before retrying. {advice}"
 
 
 def format_provider_failure(record):
