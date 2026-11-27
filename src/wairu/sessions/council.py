@@ -61,7 +61,7 @@ from wairu.sessions.council_usage import CouncilUsageObservation, council_budget
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
 from wairu.sessions.recorded_provider import observe_provider_options, record_provider_outcomes
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
-from wairu.sessions.swarm_routes import pool_grant, split_worker_route, worker_grant
+from wairu.sessions.swarm_routes import canonical_worker_route, pool_grant, split_worker_route, worker_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule, RouteScheduler, SchedulePaused
 from wairu.sessions.trace import TraceRecorder
 from wairu.sessions.workflow_council_binding import (
@@ -180,7 +180,7 @@ class Seat:
             if pool := pool_grant(route):
                 return cls(name, None, None, pool_name=pool)
             try:
-                provider, model, effort = split_worker_route(re.sub(r"^([\w.-]+):", r"\1/", route, count=1))
+                provider, model, effort = split_worker_route(canonical_worker_route(route))
             except ValueError:
                 pass
             else:

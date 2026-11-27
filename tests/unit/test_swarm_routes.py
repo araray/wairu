@@ -10,6 +10,7 @@ from wairu.sessions.swarm_routes import (
     OPERATOR_REPLAY_SCOPE,
     MemberRoute,
     RouteEvidenceError,
+    canonical_worker_route,
     manifest_routes,
     operator_recovery_routes,
     read_member_route,
@@ -60,6 +61,9 @@ def test_historical_swarm_route_receipts():
 
 def test_worker_effort_is_pinned_with_the_configured_target():
     route = MemberRoute("gateway/team/model:tag?effort=high", "deepseek", "gateway")
+    assert canonical_worker_route("gateway:team/model:tag?effort=high") == route.grant
+    assert canonical_worker_route(route.grant) == route.grant
+    assert canonical_worker_route("pool:review") == "pool:review"
     assert read_member_route(route.record()) == route
     assert bootstrap_route([route.grant]) == ("gateway", "team/model:tag")
     assert route.request_options() == {
@@ -69,7 +73,7 @@ def test_worker_effort_is_pinned_with_the_configured_target():
         "thinking": {"type": "enabled"},
     }
     with pytest.raises(ValueError, match="supported .*effort"):
-        MemberRoute("gateway/team/model?effort=high&temperature=1", "deepseek", "gateway")
+        canonical_worker_route("gateway:team/model?effort=high&temperature=1")
     from wairu.sessions.turn_recovery import recorded_route_row, recorded_turn_route
 
     turn = SimpleNamespace(pool_name=None, opened={"budget_route": route.record()})

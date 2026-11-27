@@ -54,6 +54,17 @@ def pool_grant(grant: str) -> str | None:
     return name
 
 
+def canonical_worker_route(reference: str) -> str:
+    """Accept operator route syntax and retain the existing grant spelling."""
+    if not isinstance(reference, str):
+        raise ValueError("Choose a configured INSTANCE:MODEL or pool:NAME for the worker")
+    if pool_grant(reference) is not None:
+        return reference
+    canonical = re.sub(r"^([\w.-]+):", r"\1/", reference, count=1)
+    split_worker_route(canonical)
+    return canonical
+
+
 def guarded_pool_names(client) -> tuple[str, ...]:
     """List public pool names from an already loaded guarded routing client."""
     if getattr(client, "supports_guarded_chat_pools", False) is not True:

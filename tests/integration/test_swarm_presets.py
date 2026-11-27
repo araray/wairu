@@ -23,6 +23,9 @@ def test_swarm_preset_browser_lists_valid_and_unavailable_options():
     valid, invalid = browse_swarm_presets(settings, runtime=None)
     assert valid == ("audit", resolve_swarm_preset(settings, None, "audit"), "")
     assert invalid[:2] == ("offline", None) and "configured" in invalid[2]
+    saved = valid[1]
+    settings["presets"]["audit"]["workers"]["reviewer"]["route"] = "openrouter:thinkingmachines/inkling-2-mini"
+    assert resolve_swarm_preset(settings, None, f"audit@{saved['sha256']}") == saved
 
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["default-buffered", "mixed-guarded"])

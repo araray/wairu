@@ -319,6 +319,11 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert [text for text, _ in complete("/effort n")] == ["/effort none"]
     assert not complete("/model openrouter:fixture-private-key --e")
 
+    assert complete("/swarm on --ro") == [("/swarm on --route", "Grant a configured worker route")]
+    assert [text for text, _ in complete("/swarm on --route openrouter:think")] == [
+        f"/swarm on --route openrouter:{route}",
+    ]
+
     swarm = '/swarm launch --task "Inspect the tests"'
     assert [text for text, _ in complete(swarm + " --mo")] == [swarm + " --model"]
     assert [text for text, _ in complete(swarm + " --wor")] == [swarm + " --worktree"]
@@ -340,6 +345,9 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     ]
     assert not complete(council + f" --facilitator=openrouter:{route}?effort=h")
     client.get_chat_model_card = lambda instance, model: SimpleNamespace(capabilities=SimpleNamespace(reasoning=True))
+    assert [text for text, _ in complete(f"/swarm on --route openrouter:{route}?effort=h")] == [
+        f"/swarm on --route openrouter:{route}?effort=high",
+    ]
     assert [text for text, _ in complete(council + f" --facilitator=openrouter:{route}?effort=h")] == [
         f"{council} --facilitator=openrouter:{route}?effort=high",
     ]

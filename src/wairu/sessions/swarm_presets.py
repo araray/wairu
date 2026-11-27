@@ -6,7 +6,7 @@ import re
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_roles import bind_worker
-from wairu.sessions.swarm_routes import pinned_route, pool_grant, read_member_route, split_worker_route
+from wairu.sessions.swarm_routes import canonical_worker_route, pinned_route, pool_grant, read_member_route, split_worker_route
 
 _NAME = re.compile(r"[\w.-]{1,64}")
 _DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -40,8 +40,7 @@ def resolve_swarm_preset(section, runtime, selector):
     for worker, options in configured.items():
         if not _name(worker) or not isinstance(options, dict) or options.keys() - {"route", "role"}:
             raise ValueError(f"Invalid worker profile {worker!r}")
-        route, role = options.get("route"), options.get("role")
-        _route(route)
+        route, role = canonical_worker_route(options.get("route")), options.get("role")
         if role is not None:
             bound = bind_worker(runtime, role)
             role = f"{bound.descriptor.id}@{bound.sha256}"

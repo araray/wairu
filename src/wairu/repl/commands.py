@@ -2184,7 +2184,7 @@ class REPLCommandHandler:
             "/swarm lineage WORKER [--capture FILE ...] | tree BATCH [--before SEQUENCE]\n"
             "/swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] "
             "[--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--member-timeout SECONDS] "
-            "[--route INSTANCE/MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT] [--code-index COLLECTION[@GENERATION]] | off\n"
+            "[--route INSTANCE:MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT] [--code-index COLLECTION[@GENERATION]] | off\n"
             "/swarm presets [NAME] | roles [ID]\n"
             '/swarm launch [--task "PROMPT"] [--continue-worker WORKER "INSTRUCTION"] [--draft]\n'
             "/swarm stop MEMBER [MEMBER …] | stop all | steer MEMBER TEXT | broadcast TEXT | address WORKER\n"
@@ -2395,6 +2395,7 @@ class REPLCommandHandler:
         else:
             if choice.split()[:1] == ["on"]:
                 from wairu.sessions.swarm_member_limits import parse_member_timeout
+                from wairu.sessions.swarm_routes import canonical_worker_route
 
                 tokens = args.split()[1:]
                 budget_id, allow_fork, allow_peers, accept_retries = None, False, False, False
@@ -2434,7 +2435,7 @@ class REPLCommandHandler:
                         elif option == "--member-timeout" and member_timeout is None and tokens:
                             member_timeout = parse_member_timeout(tokens.pop(0))
                         elif option == "--route" and tokens and not tokens[0].startswith("-"):
-                            routes.append(tokens.pop(0))
+                            routes.append(canonical_worker_route(tokens.pop(0)))
                         elif option == "--role" and tokens and not tokens[0].startswith("-"):
                             roles.append(tokens.pop(0))
                         elif option == "--worktree" and tokens and not tokens[0].startswith("-"):

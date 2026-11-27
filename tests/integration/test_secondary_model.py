@@ -78,7 +78,7 @@ def test_secondary_model_routes_new_workers_and_survives_pending_approval(tmp_pa
             peer.terminal(b"Enter sends")
             select = f"/secondary-model review-fast:{fixture.MODEL} --effort max\r".encode()
             if not recorded:
-                peer.send(f"/swarm on --route deepseek/{fixture.MODEL}\r".encode())
+                peer.send(f"/swarm on --route deepseek:{fixture.MODEL}\r".encode())
                 peer.terminal(b"Local swarm on.")
                 peer.send(select)
                 peer.terminal(b"current swarm grants exclude this route")
@@ -90,6 +90,9 @@ def test_secondary_model_routes_new_workers_and_survives_pending_approval(tmp_pa
                 peer.terminal("Default worker route · inherited routing".encode())
             peer.send(select)
             peer.terminal(f"Default worker route · review-fast:{fixture.MODEL} · effort max".encode())
+            if not recorded:
+                peer.send(f"/swarm on --route review-fast:{fixture.MODEL}?effort=max\r".encode())
+                peer.terminal(b"Local swarm on.")
             peer.send(b"/model show\r")
             peer.terminal(f"Current route · deepseek:{fixture.MODEL}".encode())
             prompt = f"/swarm {PROMPT}" if recorded else PROMPT

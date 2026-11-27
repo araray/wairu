@@ -2024,8 +2024,13 @@ In the lite REPL, grant the routes that this session may use. Replace the exampl
 with configured llmcore provider instances and model IDs. Repeat `--route` for each choice.
 
 ```text
-/swarm on --route kimi/modelA --route deepseek/modelB
+/swarm on --route kimi:modelA --route deepseek:modelB
 ```
+
+The colon separates the configured instance from the entire model ID. For
+example, `openrouter:thinkingmachines/inkling-2-mini` keeps the embedded slash.
+Use Tab after `--route` for models and after `?effort=` for available effort
+levels. The older `INSTANCE/MODEL` spelling still works.
 
 Ask Wairu to review two files, with Kimi reviewing the first and DeepSeek the second.
 On the approval screen, the `agent_swarm` arguments should include
@@ -2042,7 +2047,7 @@ can keep a receipt for a route you no longer grant. Enabling again replaces the 
 ### Reuse named swarm workers
 
 Put frequently used worker models and roles in your Wairu configuration.
-Use configured `INSTANCE/MODEL` routes. Each worker profile can also name a
+Use configured `INSTANCE:MODEL` routes. Each worker profile can also name a
 read-only Grimoire role.
 
 ```toml
@@ -2050,11 +2055,11 @@ read-only Grimoire role.
 default = "regression"
 
 [wairu.swarm.presets.audit.workers.regression]
-route = "deepseek/deepseek-flash"
+route = "deepseek:deepseek-flash"
 role = "wairu/subagents/roles/regression"
 
 [wairu.swarm.presets.audit.workers.recovery]
-route = "review-lane/deepseek-flash"
+route = "review-lane:deepseek-flash"
 role = "wairu/subagents/roles/recovery"
 ```
 

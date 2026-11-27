@@ -101,7 +101,7 @@ def _value_options(session, command, flag, fragment):
         return [(order, "Order of council ballots") for order in ("concurrent", "fixed", "facilitator")]
     if flag == "--knowledge":
         return [(value, "Ballots visible to the seat") for value in ("previous-round", "latest")]
-    if flag not in {"--model", "--facilitator", "--seat"}:
+    if flag not in {"--route", "--model", "--facilitator", "--seat"}:
         return []
     from wairu.repl.route_completion import worker_route_completions
 
@@ -183,6 +183,11 @@ def multi_agent_completions(session, command, suffix):
         options = _preset_options(session, command) if not completed or (command == "council" and completed == ["--forget"]) else []
     elif command == "swarm" and action in _SWARM_BATCH_ACTIONS:
         options = _saved_swarm_options(action, completed, fragment)
+    elif command == "swarm" and action == "on":
+        if completed[-1:] == ["--route"]:
+            options = _value_options(session, command, "--route", fragment)
+        else:
+            options = [("--route", "Grant a configured worker route")]
     elif (command, action) in {("swarm", "launch"), ("council", "run"), ("council", "ask")}:
         if command == "swarm":
             from wairu.repl.swarm_launch import LAUNCH_OPTIONS

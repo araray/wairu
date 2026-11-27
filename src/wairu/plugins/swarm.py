@@ -77,6 +77,7 @@ from wairu.sessions.swarm_routes import (
     SWARM_POOL_VERSION,
     MemberRoute,
     WorkerRoute,
+    canonical_worker_route,
     pinned_route,
     pool_grant,
     read_member_route,
@@ -287,6 +288,8 @@ class LocalSwarm:
         if member_timeout_seconds is not None:
             check_member_timeout(member_timeout_seconds)
         compaction = worker_compaction_policy(self._worker_compaction_config) if enabled else None
+        if routes is not None:
+            routes = [canonical_worker_route(route) for route in routes]
         if enabled and code_index is not None:
             parse_review_index(code_index)
             if not self.dispatcher.coding_loop or worktree_grants or nested_reviewers:
@@ -777,10 +780,9 @@ class LocalSwarm:
         output_cap: int | None = None,
     ) -> list[WorkerRoute]:
         default = self.worker_default
+        choices = [canonical_worker_route(grant) for grant in choices]
         for grant in choices:
-            if not isinstance(grant, str) or (
-                not inherited and grant not in self.route_grants and (default is None or grant != default.grant)
-            ):
+            if not inherited and grant not in self.route_grants and (default is None or grant != default.grant):
                 raise ValueError(f"Swarm route is not granted: {grant!r}")
         limit = None
         if budget_id:
@@ -813,6 +815,7 @@ class LocalSwarm:
                 raise ValueError("The approved background reviewer destination changed")
 
     def _bind_worker_default(self, grant, routes, preset, budget, guarded) -> MemberRoute:
+        grant = canonical_worker_route(grant)
         instance, _, _ = split_worker_route(grant)
         if preset:
             raise ValueError("This swarm uses the default profile from its preset. Set /swarm off to change it.")

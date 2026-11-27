@@ -1298,12 +1298,13 @@ async def test_guarded_swarm_worker_sends_its_selected_effort(pinned_routes, mon
     try:
         swarm = await make_guarded_swarm(config, client, default_journal(), budget, "effort", "deepseek")
         swarm.dispatcher.coding_loop = True
-        swarm.set_enabled(True, budget_id=budget, routes=[grant, DEEP], guarded_streams=streamed)
+        operator_grant = grant.replace("/", ":", 1)
+        swarm.set_enabled(True, budget_id=budget, routes=[operator_grant, DEEP], guarded_streams=streamed)
         result = await swarm.execute(
             "agent_swarm",
             {
                 "description": "inspect", "prompt_template": "Review {{item}}",
-                "items": ["request a file", "default"], "member_models": [grant, DEEP],
+                "items": ["request a file", "default"], "member_models": [operator_grant, DEEP],
             },
         )
         assert result["ok"], [worker.get("error") for worker in result["members"]]

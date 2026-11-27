@@ -23,6 +23,7 @@ from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_routes import (
     OPERATOR_REPLAY_SCOPE,
     MemberRoute,
+    canonical_worker_route,
     manifest_routes,
     pinned_route,
     pool_grant,
@@ -72,14 +73,6 @@ def read_submission(path: Path, *, preset: str | None = None, code_index: str | 
                                member_timeout=member_timeout)
 
 
-def _manifest_route(value: str) -> str:
-    if pool_grant(value) is not None:
-        return value
-    canonical = re.sub(r"^([\w.-]+):", r"\1/", value, count=1)
-    split_worker_route(canonical)
-    return canonical
-
-
 def comparison_routes(routes, *, minimum=2) -> list[str]:
     """Normalize the explicitly selected destinations before comparing them."""
     from wairu.plugins.swarm import MAX_MEMBERS
@@ -88,7 +81,7 @@ def comparison_routes(routes, *, minimum=2) -> list[str]:
         raise ValueError(f"Choose {minimum} to {MAX_MEMBERS} model routes for the comparison.")
     if any(not isinstance(route, str) or pool_grant(route) is not None for route in routes):
         raise ValueError("Choose exact INSTANCE:MODEL routes for the comparison.")
-    normalized = [_manifest_route(route) for route in routes]
+    normalized = [canonical_worker_route(route) for route in routes]
     if len(normalized) != len(set(normalized)):
         raise ValueError("Choose distinct model routes for the comparison.")
     return normalized
@@ -200,9 +193,9 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         if any(worktree and role for worktree, role in zip(assignments, roles, strict=True)):
             raise ValueError("Read-only Grimoire roles apply to reviewers. Use --member-role on read-only positions.")
     if "model" in args:
-        args["model"] = _manifest_route(args["model"])
+        args["model"] = canonical_worker_route(args["model"])
     if "member_models" in args and not compare:
-        args["member_models"] = [_manifest_route(route) for route in args["member_models"]]
+        args["member_models"] = [canonical_worker_route(route) for route in args["member_models"]]
     try:
         # Refuse escaped lone surrogates before interacting with any model or journal.
         if compare:
