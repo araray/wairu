@@ -300,6 +300,7 @@ class REPLSession:
         self._startup_route = startup_route
         self._startup_route_is_explicit = startup_route_is_explicit
         self._unavailable_saved_route: StartupRoute | None = None
+        self._unavailable_launch_route: tuple[str, str | None, str] | None = None
         self._launch_effort = launch_effort
         self._restore_session_route = restore_session_route
         self.startup_route_notice = ""
@@ -4143,6 +4144,8 @@ class REPLSession:
 
             if self.provider:
                 problem = await apply_exact_launch_route(self, self.provider, self.model, self._launch_effort)
+                if problem:
+                    self._unavailable_launch_route = (self.provider, self.model, self._launch_effort)
             else:
                 problem = "Choose a provider with --provider or /model."
             if problem:

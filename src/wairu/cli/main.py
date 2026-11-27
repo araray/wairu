@@ -390,9 +390,7 @@ def main_callback(
     if continue_session and resume_session is not None:
         raise typer.BadParameter("Use either --continue or --resume.")
     if continue_session or resume_session is not None:
-        if any(value is not None for value in (
-            ctx.invoked_subcommand, print_prompt, resume_turn, provider, model, engine, effort, route,
-        )):
+        if any(value is not None for value in (ctx.invoked_subcommand, print_prompt, resume_turn)):
             selector = "--continue" if continue_session else "--resume SESSION_ID"
             raise typer.BadParameter(f"Use wairu {selector} on its own, or wairu run {selector} with run options.")
 

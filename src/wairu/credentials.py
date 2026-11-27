@@ -1103,8 +1103,14 @@ async def handle_credentials(session: Any, args: str) -> str:
             from wairu.repl.route_picker import apply_route
 
             try:
-                selecting_new_provider = getattr(session, "provider", None) != instance
-                route = await apply_route(session, provider=instance, default_model=selecting_new_provider)
+                requested = getattr(session, "_unavailable_launch_route", None)
+                if requested is not None and requested[0] == instance:
+                    _, model, effort = requested
+                    route = await apply_route(session, provider=instance, model=model, effort=effort,
+                                              default_model=model is None)
+                else:
+                    selecting_new_provider = getattr(session, "provider", None) != instance
+                    route = await apply_route(session, provider=instance, default_model=selecting_new_provider)
             except ValueError:
                 return message + " Use /provider to select it when ready."
             return message + f" Using {route}."

@@ -291,19 +291,47 @@ class TestRunCommand:
         (["run", "--continue", "--session", "named"], "--continue conflicts with --session"),
         (["run", "--continue", "--no-record-turns"], "--continue requires recorded Lite"),
         (["run", "--continue", "--engine", "darwin"], "--continue requires recorded Lite"),
-        (["run", "--continue", "--model", "auto"], "Omit route, persona, and budget options"),
-        (["run", "--continue", "--route", "deep"], "Omit route, persona, and budget options"),
+        (["run", "--continue", "--model", "auto"], "Choose a direct model with --continue"),
+        (["run", "--continue", "--persona", "deep"], "Omit persona and budget options"),
         (["--resume", "saved", "--continue"], "Use either --continue or --resume."),
         (["--resume", "saved", "-p", "new task"], "Use wairu --resume SESSION_ID on its own"),
-        (["--resume", "saved", "--route", "deep"], "Use wairu --resume SESSION_ID on its own"),
         (["run", "--resume", "saved", "--session", "other"], "--resume conflicts with --session"),
         (["run", "--resume", "saved", "--no-record-turns"], "--resume requires recorded Lite"),
-        (["run", "--resume", "saved", "--provider", "other"], "Omit route, persona, and budget options"),
     ])
     def test_resume_selectors_reject_overrides_incompatible_with_the_saved_turn(self, flags, message):
         result = runner.invoke(app, flags)
 
         assert result.exit_code != 0 and message in f"{result.output}\n{result.exception}"
+
+    def test_resume_with_route_override_refuses_a_pending_turn(self, tmp_path, monkeypatch):
+        from tests.unit.test_session_history import add_turn
+        from wairu.sessions.journal import default_journal
+
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.chdir(tmp_path)
+        pending = add_turn(default_journal(), "saved", "Admitted request", workspace=str(tmp_path.resolve()))
+        build = AsyncMock()
+        monkeypatch.setattr("wairu.repl.session.REPLSession._build_route_client", build)
+
+        result = runner.invoke(app, ["run", "--resume", "saved", "--model", "deepseek:deepseek-v4-flash"])
+
+        assert result.exit_code != 0 and f"Turn {pending} is pending" in str(result.exception)
+        build.assert_not_awaited()
+
+    def test_resume_with_route_override_preserves_the_budget_guard_of_a_fork(self, tmp_path, monkeypatch):
+        from wairu.sessions.session_history import SessionSelection
+
+        monkeypatch.setenv("HOME", str(tmp_path / "home"))
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr("wairu.sessions.session_history.select_session", lambda *_: SessionSelection("forked", None))
+        monkeypatch.setattr("wairu.sessions.session_forks.read_rewind_guard", lambda *_: {"budget": "limited", "pool": None})
+        build = AsyncMock()
+        monkeypatch.setattr("wairu.repl.session.REPLSession._build_route_client", build)
+
+        result = runner.invoke(app, ["--resume", "forked", "--model", "deepseek:deepseek-v4-flash"])
+
+        assert result.exit_code != 0 and "branch uses its recorded budget" in str(result.exception)
+        build.assert_not_awaited()
 
 
 class TestFlyCommand:

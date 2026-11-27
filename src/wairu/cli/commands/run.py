@@ -166,6 +166,9 @@ def run_command(
         if resume_turn is not None:
             raise ConfigurationError("Omit --require-check with --resume-turn. The pending turn uses its saved verifier.")
         engine, record_turns = "lite", True
+    from wairu.router import is_auto_model
+
+    resume_route_override = False
     if continue_session or resume_session is not None:
         from wairu.sessions.journal import default_journal
         from wairu.sessions.session_history import UnknownRecordedSession, browse_sessions, select_session
@@ -179,10 +182,11 @@ def run_command(
             raise ConfigurationError(
                 f"{selector} requires recorded Lite. Omit --no-record-turns and choose the Lite engine."
             )
-        if any(value is not None for value in (provider, model, persona, budget, pool, effort, route)):
-            raise ConfigurationError(
-                f"{selector} loads the saved conversation. Omit route, persona, and budget options."
-            )
+        if any(value is not None for value in (persona, budget, pool)):
+            raise ConfigurationError(f"{selector} loads the saved conversation. Omit persona and budget options.")
+        resume_route_override = any(value is not None for value in (provider, model, effort, route))
+        if is_auto_model(model):
+            raise ConfigurationError(f"Choose a direct model with {selector}. Use /model auto after reopening to enable routing.")
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         if resume_session is not None:
             try:
@@ -203,13 +207,12 @@ def run_command(
     if record_turns is False and resume_turn is not None:
         raise ConfigurationError("--no-record-turns conflicts with --resume-turn.")
     from wairu.repl.route_picker import EFFORTS, parse_launch_model
-    from wairu.router import is_auto_model
 
     if effort is not None:
         effort = effort.casefold()
         if effort not in ("default", *EFFORTS):
             raise ConfigurationError(f"Choose --effort from default, {', '.join(EFFORTS)}.")
-        if is_auto_model(model) or resume_turn is not None or budget is not None or pool is not None:
+        if is_auto_model(model) or (resume_turn is not None and not resume_route_override) or budget is not None or pool is not None:
             raise ConfigurationError("--effort requires a new direct route. Choose the effort in a saved or budgeted route.")
     named_launch_route = None
     try:
@@ -218,7 +221,8 @@ def run_command(
         else:
             from wairu.repl.startup_route import read_named_launch_route
 
-            if any(value is not None for value in (provider, model, effort, resume_turn, budget, pool)):
+            if (any(value is not None for value in (provider, model, effort, budget, pool))
+                    or (resume_turn is not None and not resume_route_override)):
                 raise ValueError("Use --route without --provider, --model, --effort, --resume-turn, --budget or --pool.")
             named_launch_route = read_named_launch_route(config, route)
             qualified = False
@@ -226,6 +230,7 @@ def run_command(
         raise ConfigurationError(str(exc)) from None
     # A provider-qualified model called 'auto' is still an exact model ID.
     exact_launch = effort is not None or qualified
+    direct_launch = route is None and budget is None and (resume_route_override or (exact_launch and resume_turn is None))
     if named_launch_route is not None:
         if engine is not None and normalize_engine(engine) != "lite":
             raise ConfigurationError("--route requires the Lite engine.")
@@ -285,13 +290,14 @@ def run_command(
                 persona=persona,
                 engine=engine,
                 launch_textual=launch_textual,
-                **({"launch_effort": effort or "default"} if exact_launch and resume_turn is None and budget is None else {}),
+                **({"launch_effort": effort or "default"} if direct_launch else {}),
                 **({"named_launch_route": named_launch_route} if named_launch_route is not None else {}),
                 **({"launch_avui": True} if launch_avui else {}),
                 **({"record_turns": True} if record_turns else {}),
                 **({"scoped_instructions_default": True} if next_profile else {}),
                 **({"resume_turn": resume_turn} if resume_turn else {}),
                 **({"conversation_resume": True} if continue_session or resume_session is not None else {}),
+                **({"resume_route_override": True} if resume_route_override else {}),
                 **({"budget": budget} if budget is not None else {}),
                 **({"pool": pool} if pool is not None else {}),
                 **({"response_schema": response_schema} if response_schema is not None else {}),
@@ -314,11 +320,14 @@ def run_command(
 
 async def _run_conversations(**options) -> None:
     launch_route = {key: options.get(key) for key in ("provider", "model", "persona", "launch_effort")}
+    if options.get("resume_route_override"):
+        launch_route.clear()
     provider_keys = SessionProviderKeys()
     try:
         while True:
             selection = await _run_interactive(**options, provider_keys=provider_keys)
             options.pop("resume_draft", None)
+            options.pop("resume_route_override", None)
             if isinstance(selection, FreshConversation):
                 if selection.reloading:
                     options["early_config"] = await asyncio.to_thread(_load_config_early, options["config"])
@@ -364,6 +373,7 @@ async def _run_interactive(
     fresh: FreshConversation | None = None,
     provider_keys: SessionProviderKeys | None = None,
     conversation_resume: bool = False,
+    resume_route_override: bool = False,
     launch_effort: str | None = None,
     named_launch_route: "StartupRoute | None" = None,
     resume_draft: str = "",
@@ -384,6 +394,15 @@ async def _run_interactive(
     from wairu.repl.session import VALID_ENGINES
     from wairu.router import is_auto_model
 
+    if resume_route_override:
+        from wairu.sessions.coding_receipts import pending_interactive
+        from wairu.sessions.journal import default_journal
+
+        workspace = str(Path.cwd().resolve())
+        pending = await asyncio.to_thread(pending_interactive, default_journal(), workspace, session_id)
+        if pending is not None:
+            raise ConfigurationError(f"Turn {pending} is pending. Reopen it with the saved route and finish or archive it first.")
+
     if fresh is not None:
         provider, model, persona, engine = fresh.provider, fresh.model, fresh.persona, fresh.engine
         record_turns, budget, pool = fresh.record_turns, fresh.budget, fresh.pool
@@ -402,6 +421,8 @@ async def _run_interactive(
 
         guard = await asyncio.to_thread(read_rewind_guard, default_journal(), str(Path.cwd().resolve()), session_id)
         if guard is not None:
+            if resume_route_override:
+                raise ConfigurationError("This branch uses its recorded budget. Reopen it with the saved route.")
             if (budget is not None and budget != guard["budget"]) or (pool is not None and pool != guard["pool"]):
                 raise ConfigurationError("Open this branch under its recorded budget and provider pool.")
             budget, pool = guard["budget"], guard["pool"]
@@ -430,16 +451,43 @@ async def _run_interactive(
         if session_id is not None and session_id != parent:
             raise ConfigurationError("The recorded turn belongs to a different session.")
         receipts.parent = session_id = parent
+        if resume_route_override and receipts.budget_id is not None:
+            raise ConfigurationError("This conversation uses its recorded budget. Reopen it with the saved route.")
+        if resume_route_override and receipts.closed is None and receipts.archived is None:
+            raise ConfigurationError(f"Turn {receipts.id} is pending. Reopen it with the saved route and finish or archive it first.")
         pool = receipts.pool_name
         if pool and (provider is not None or model is not None):
             raise ConfigurationError("Resume this turn with its recorded pool and omit --provider and --model.")
-        if provider is None:
-            provider_source = "recorded turn"
-        if model is None:
-            model_source = "recorded turn"
-        provider = provider if provider is not None else receipts.opened["provider"]
-        model = model if model is not None else receipts.opened["model"]
+        if not resume_route_override:
+            if provider is None:
+                provider, provider_source = receipts.opened["provider"], "recorded turn"
+            if model is None:
+                model, model_source = receipts.opened["model"], "recorded turn"
         persona = persona if persona is not None else receipts.opened["persona"]
+
+    if resume_route_override and provider is None and named_launch_route is None:
+        from types import SimpleNamespace
+
+        from wairu.repl.model_catalog import session_provider_scope
+        from wairu.repl.startup_route import read_session_route
+
+        try:
+            saved = await asyncio.to_thread(read_session_route, config, workspace, session_id)
+            if saved and saved.selected:
+                choice = saved.selected.choice
+                scope = await asyncio.to_thread(session_provider_scope, SimpleNamespace(config_path=config), choice.provider)
+        except (OSError, KeyError, TypeError, ValueError, sqlite3.Error):
+            raise ConfigurationError("Could not read the saved route. Choose a provider with --model INSTANCE:MODEL.") from None
+        if saved and saved.selected:
+            if scope != saved.selected.scope:
+                raise ConfigurationError("The saved provider configuration changed. Choose a provider with --model INSTANCE:MODEL.")
+            provider, provider_source = choice.provider, "saved conversation route"
+            if model is None:
+                model, model_source = choice.model, "saved conversation route"
+        elif receipts is not None:
+            provider, provider_source = receipts.opened["provider"], "recorded turn"
+            if model is None:
+                model, model_source = receipts.opened["model"], "recorded turn"
 
     if fresh is None and receipts is None and provider is not None and model is None and launch_effort is None:
         # A provider-only selection uses the instance default, like /provider.

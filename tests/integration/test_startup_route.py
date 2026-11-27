@@ -771,3 +771,74 @@ def test_installed_conversation_uses_its_latest_explicit_route_after_reopen(tmp_
     assert second["path"] == "/reviewed/v1/chat/completions" and second["body"]["reasoning_effort"] == "max"
     assert "Record the original route." in [row["content"] for row in second["body"]["messages"]]
     assert not model.failures and profile.read_bytes() == original
+
+
+def test_installed_next_reopens_a_settled_conversation_on_a_new_provider(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    opening = "Remember that the checked revision is orchid."
+    followup = "Use the saved revision on the alternate route."
+
+    class Handoff(Script):
+        def answer(self, body):
+            if body["messages"][-1]["content"] == opening:
+                return "The revision was recorded."
+            return "The original revision is orchid."
+
+    script = Handoff()
+    with replacement.serve(script) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", OLD_PROVIDER_KEY="fixture-old-provider-key")
+        key = "fixture-alternate-provider-key"
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().replace(f'api_key="{replacement.KEY}"', 'api_key_env_var="OLD_PROVIDER_KEY"') + (
+            f'\n[providers.openai]\nbase_url="{base}/alternate/v1"\n'
+            'default_model="gpt-5.2"\nresponses_api="never"\n'
+        ))
+        command = [str(entry), "--config", str(profile)]
+        with Peer([*command, "run", "--session", "owner"], env, tmp_path, 40, tmp_path / "original.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(opening.encode() + b"\r")
+            peer.terminal(b"The revision was recorded.")
+            peer.terminal(b"turn 1")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        del env["OLD_PROVIDER_KEY"]
+        switch = ["--resume", "owner", "--model", "openai:gpt-5.2", "--effort", "high"]
+        with Peer([*command, *switch], env, tmp_path, 40, tmp_path / "override.log") as peer:
+            peer.terminal(b"The revision was recorded.")
+            assert len(script.requests) == 1
+            peer.send(b"/auth session openai\r")
+            peer.terminal(b"Enter session-only key for openai")
+            peer.send(key.encode() + b"\r")
+            peer.terminal(b"Using openai:gpt-5.2")
+            peer.send(followup.encode() + b"\r")
+            peer.terminal(b"The original revision is orchid.")
+            peer.terminal(b"turn 2")
+            peer.send(b"/model save alternate\r")
+            peer.terminal(b"Saved route alternate")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        env["OPENAI_API_KEY"] = key
+        with Peer([*command, "--continue", "--route", "alternate"], env, tmp_path, 40, tmp_path / "named-route.log") as peer:
+            peer.terminal(b"The original revision is orchid.")
+            peer.send(b"/model show\r")
+            peer.terminal("openai:gpt-5.2 · effort high".encode())
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert not script.failures
+    first, second = script.requests
+    assert first["path"] == "/v1/chat/completions"
+    assert second["path"] == "/alternate/v1/chat/completions"
+    assert second["body"]["model"] == "gpt-5.2" and second["body"]["reasoning_effort"] == "high"
+    assert key.encode() not in (tmp_path / "override.log").read_bytes()
+    history = [message["content"] for message in second["body"]["messages"] if message["role"] in {"user", "assistant"}]
+    assert history == [opening, "The revision was recorded.", followup]

@@ -247,6 +247,11 @@ in the current workspace, even when another conversation is newer. Use
 `wairu run --resume SESSION_ID` to pass terminal or trace options. The top-level
 `wairu --session SESSION_ID` is an alias.
 
+To reopen a settled conversation on another route for the current launch, use
+`wairu-next --resume SESSION_ID --model INSTANCE:MODEL --effort LEVEL` or
+`wairu-next --continue --route NAME`. A pending turn or a budget-bound
+conversation reopens under its recorded route.
+
 If the provider client is unavailable, Wairu can still display and export the
 settled prompts, replies, and delivered steering recorded for the selected
 workspace conversation and history. Restoring a provider with `/auth` or
