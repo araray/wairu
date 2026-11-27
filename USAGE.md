@@ -5261,6 +5261,9 @@ the model card when available. It also shows context, output and capability
 details from the last provider listing, where llmcore supplied them. In the
 classic picker, type `?MODEL` to see the same details before choosing. Previews
 use local metadata. Search matches every typed word anywhere in the model ID.
+Use `:next` and `:prev` to browse later pages without changing your filter.
+At the classic provider list, type `:add` to configure an OpenAI-compatible
+endpoint. In AVUI, filter for **Add OpenAI-compatible endpoint**.
 Enter `=MODEL` to choose an exact ID that the picker hasn't listed. On an
 eligible OpenRouter route, **Fetch provider efforts** loads the supported
 levels for that ID before you switch. The classic effort prompt offers the

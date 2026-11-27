@@ -806,11 +806,13 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
     async def choose(title: str, choices: Collection[str], *, labels=None, refresh=None, preview=None, notice="",
                      query="", match=matching_model_ids) -> str | None:
         matches = match(choices, query)
+        offset = 0
         while True:
-            visible = matches[:_PAGE]
+            visible = matches[offset:offset + _PAGE]
             lines = [title, *(f"  {n}. {labels[row] if labels else row}" for n, row in enumerate(visible, 1))]
             if len(matches) > _PAGE:
-                lines.append(f"Showing {_PAGE} of {len(matches)}. Type part of a name to filter.")
+                lines.append(f"Showing {offset + 1}–{offset + len(visible)} of {len(matches)}"
+                             " · :next / :prev page · Type part of a name to filter.")
             if refresh:
                 lines.append("Type :refresh to fetch models or =MODEL to enter a custom ID.")
             if preview:
@@ -822,9 +824,17 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
                 return None
             if reply.isascii() and reply.isdecimal() and len(reply) < 10 and 1 <= int(reply) <= len(visible):
                 return visible[int(reply) - 1]
+            if reply == ":next":
+                if offset + _PAGE < len(matches):
+                    offset += _PAGE
+                continue
+            if reply == ":prev":
+                offset = max(0, offset - _PAGE)
+                continue
             if refresh and reply == ":refresh":
                 choices, labels, notice = await refresh()
                 matches = match(choices, query)
+                offset = 0
                 continue
             if refresh and reply.startswith("="):
                 if MODEL_ID.fullmatch(model := reply[1:].strip()):
@@ -841,6 +851,7 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
                 return reply
             query = reply
             matches = match(choices, query)
+            offset = 0
 
     draft_client = None
     try:
@@ -871,11 +882,24 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
             provider, effort_model = rows[reference].provider.name, reference.split(":", 1)[1]
         if provider is None:
             providers = {row.name: str(row) for row in await provider_choices(session)}
+            notice = ""
+            if not worker:
+                providers[":add"] = "Add OpenAI-compatible endpoint (:add)"
+                notice = "Type :add to configure an endpoint."
             if not providers:
                 raise ValueError("No provider instances are configured. Check llmcore configuration and /auth.")
-            provider = await choose("Choose a worker provider" if worker else "Choose a provider", list(providers), labels=providers)
+            provider = await choose("Choose a worker provider" if worker else "Choose a provider", list(providers),
+                                    labels=providers, notice=notice)
             if provider is None:
                 return None
+            if provider == ":add":
+                from wairu.config.provider_setup import add_provider, prompt_provider_setup
+
+                setup = await prompt_provider_setup()
+                if setup is None:
+                    return None
+                await add_provider(session, setup)
+                provider = setup.name
         if provider_only:
             return await apply_route(session, provider=provider, default_model=True, effort="default")
         draft_client = await prepare_provider_selection(session, provider)

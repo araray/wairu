@@ -341,7 +341,9 @@ def test_guided_provider_setup_keeps_the_key_off_disk(tmp_path, monkeypatch, bac
                 peer.terminal(b"1 matching option")
                 peer.send(b"\r")
             else:
-                peer.send(b"/provider add\r")
+                peer.send(b"/provider\r")
+                peer.terminal(b"Choose a provider")
+                peer.send(b":add\r")
             peer.terminal(b"Provider name")
             peer.send(b"discovered\r")
             peer.terminal(b"API protocol")

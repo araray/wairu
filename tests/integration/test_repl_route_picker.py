@@ -1961,6 +1961,28 @@ async def test_classic_model_pick_opens_the_requested_provider(monkeypatch, caps
     assert prompt.await_count == 4
 
 
+async def test_classic_picker_pages_without_losing_its_model_filter(monkeypatch):
+    from wairu.repl import route_picker
+
+    session = picker_session(monkeypatch)
+    models = {
+        "first-vision": ("vision",), "text-only": (), "second-vision": ("vision",),
+        "third-vision": ("vision",), "fourth-vision": ("vision",), "fifth-vision": ("vision",),
+    }
+    monkeypatch.setattr(route_picker, "_PAGE", 2)
+    monkeypatch.setattr(route_picker, "model_picker_options", lambda *args, **kwargs: (models, {k: k for k in models}))
+    replies = AsyncMock(side_effect=["has:vision", ":next", ":next", ":next", ":prev", "2"])
+
+    selected = await choose_route(session, replies, provider="openrouter")
+    initial, filtered, middle, last, last_again, back = (call.args[0] for call in replies.await_args_list)
+    assert "Showing 1–2 of 6" in initial and "2. text-only" in initial
+    assert "Showing 1–2 of 5" in filtered and "2. second-vision" in filtered
+    assert "Showing 3–4 of 5" in middle and "2. fourth-vision" in middle
+    assert "Showing 5–5 of 5" in last and "1. fifth-vision" in last
+    assert last_again == last and back == middle
+    assert selected.model == "fourth-vision"
+
+
 def _install_capable_model(session, model):
     from llmcore.model_cards import ModelCard
     from llmcore.model_cards.schema import ModelCardSummary
