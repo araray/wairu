@@ -89,12 +89,13 @@ class _Menu(ListView):
 class CouncilPicker:
     def __init__(self, session, section, close, *, read_batch=None, source_ref=None, source_workspace=False,
                  findings=None, finding_budget=None, saved_findings=None, worker_edit=None, worktree_evidence=None,
-                 return_to="chat"):
+                 return_to="chat", recent_roster=None):
         self.session = session
         self.draft_client = None
         self.section = section
         self.close = close
         self.return_to = return_to
+        self.recent_roster = recent_roster
         self.selected = None
         self.recorded_roster = None
         self.seats = []
@@ -233,6 +234,11 @@ class CouncilPicker:
             (f"Preset · {name}", partial(self.use_preset, name))
             for name in preset_names(self.section)
         ]
+        if self.recent_roster is not None:
+            choices.insert(0, (
+                f"Reuse last roster · {self.recent_roster.council_id[:8]}",
+                partial(self.use_recorded_roster, self.recent_roster),
+            ))
         self.menu("Choose a council", [*choices, ("Build a custom roster", self.custom)])
 
     def use_preset(self, name):
@@ -247,16 +253,18 @@ class CouncilPicker:
     def use_recorded_roster(self, roster):
         if self.worktree_evidence and roster.method:
             raise ValueError("Choose a voting roster without a decision method for a worktree council.")
+        self.selected = None
         self.recorded_roster = roster
         self.seats = list(roster.seats)
+        self.saved_seat_routes.clear()
         self.moderator = roster.facilitator
         self.roles = dict(roster.roles)
         self.rounds, self.method = roster.rounds, roster.method
         self.order, self.knowledge = roster.order, roster.knowledge
         self.pause_rounds, self.guarded_stream = roster.pause_rounds, roster.guarded_stream
-        if roster.quorum is not None:
-            self.minimum_votes = roster.quorum["minimum_votes"]
-            self.required_seats = set(roster.quorum["required_seats"])
+        quorum = roster.quorum or {}
+        self.minimum_votes = quorum.get("minimum_votes")
+        self.required_seats = set(quorum.get("required_seats", ()))
         self.brief()
 
     def custom(self):

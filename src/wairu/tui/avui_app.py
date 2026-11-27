@@ -159,9 +159,9 @@ class WairuAvui:
         )
         self.composer.set_submission_handler(self.submit)
         self.status = Label(
-            "Enter sends · F6 models · @ Tab files · Ctrl+F search · Ctrl+G edits · F9 skills · F8 questions"
+            "Enter sends · F6 models · F3 council · @ Tab files · Ctrl+F search · Ctrl+G edits · F9 skills · F8 questions"
             if self._background_enabled() else
-            "Enter sends · F6 models · @ Tab files · Ctrl+F search · Ctrl+G edits · F9 skills · Ctrl+C stops"
+            "Enter sends · F6 models · F3 council · @ Tab files · Ctrl+F search · Ctrl+G edits · F9 skills · Ctrl+C stops"
         )
         self.inline_view = TextView(WidgetConfig("inline-details", focusable=True, tab_index=2))
         self.inline_view.set_visibility(Visibility.HIDDEN)
@@ -2590,13 +2590,15 @@ class WairuAvui:
             if not context.event.payload.get("repeat"):
                 asyncio.get_running_loop().call_soon(self._open_model_shortcut)
             return
-        if key in {"F4", "F5"} and self.surface.tree.focused_widget is self.composer:
+        if key in {"F3", "F4", "F5"} and self.surface.tree.focused_widget is self.composer:
             context.mark_handled()
             context.prevent_default()
             context.stop_propagation()
             if not context.event.payload.get("repeat"):
                 if key == "F5":
                     self._open_council_history_from_draft()
+                elif key == "F3":
+                    self._open_council_from_draft()
                 else:
                     self._open_recent_council_draft()
             return
@@ -2784,7 +2786,7 @@ class WairuAvui:
     async def _open_picker(
         self, prior=None, reason=None, *, read_args="", draft_args=None, findings=None, finding_budget=None,
         from_tasks=None, from_comparison=None, from_edit=None, from_result=None, from_batch=(), from_roster=None,
-        from_history=None, from_worktree=None, from_swarm_search=None,
+        from_history=None, from_worktree=None, from_swarm_search=None, chat_draft=None,
     ) -> None:
         from wairu.cli.main import _load_toml_config
         from wairu.sessions.council_presets import council_presets_for_profile
@@ -2879,10 +2881,22 @@ class WairuAvui:
                 if self._closing or (from_comparison is not None and
                                      not self._comparison_is_open(from_comparison, from_tasks, from_roster)):
                     return
+            recent_roster = prior.recent_roster if prior is not None else None
+            if chat_draft is not None:
+                from wairu.sessions.council_history import read_recorded_council_roster
+
+                with suppress(OSError, ValueError, sqlite3.Error):
+                    recent_roster = await asyncio.to_thread(
+                        read_recorded_council_roster, default_journal(), str(Path.cwd().resolve()), "latest",
+                        conversation=self.session.session_id,
+                    )
+                if not self._same_paste_draft(chat_draft) or self._inspection_open():
+                    return
             picker = CouncilPicker(
                 self.session, section, self._close_picker, read_batch=batch, source_ref=source_ref,
                 source_workspace=source_workspace, findings=findings, finding_budget=finding_budget,
                 saved_findings=saved_findings, worker_edit=worker_edit, worktree_evidence=worktree_evidence,
+                recent_roster=recent_roster,
                 return_to=("council memo" if from_history is not None else "saved result" if from_result is not None
                            else "swarm findings" if from_swarm_search is not None else "swarm roster" if from_batch
                            else "worktree diff" if from_worktree else "chat"),
@@ -2984,8 +2998,7 @@ class WairuAvui:
     def _finish_picker(self, picker, command, draft) -> None:
         if self.picker is not picker or self.surface.tree is None:
             return
-        if (draft and self._council_origin is not None and self._council_origin[0] in (self.council_history, self.swarm_history)
-                and self.composer.value):
+        if draft and self.composer.value:
             picker.hint.set_text("Chat has an unsent draft. Start the vote here or return to keep editing it.")
             return
         self.picker = None
@@ -4442,6 +4455,22 @@ class WairuAvui:
             return
         if self.inspection is None or self.inspection.done():
             self.inspection = asyncio.create_task(self._append_recent_council(self._clipboard_draft()))
+
+    def _open_council_from_draft(self):
+        if self._closing or self._inspection_open():
+            return
+        if (self._queue_busy() or self.composer.submission_pending or self.composer.editor_active
+                or (self.turn is not None and not self.turn.done())
+                or (self.inspection is not None and not self.inspection.done())):
+            self.notices.waiting("Wait for the current action before opening a council")
+            return
+        draft = self._clipboard_draft()
+        question = draft[0].strip()
+        if question.startswith("/"):
+            self.notices.waiting("Use a chat draft as the council question.")
+            return
+        args = f"--question={shlex.quote(question)}" if question else None
+        self.inspection = asyncio.create_task(self._open_picker(draft_args=args, chat_draft=draft))
 
     async def _append_recent_council(self, draft):
         from wairu.sessions.council_memo import read_council_memo

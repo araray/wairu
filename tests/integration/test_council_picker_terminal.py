@@ -873,6 +873,60 @@ def test_terminal_reuses_a_recorded_roster_with_a_fresh_brief(tmp_path, council_
     assert (memo["order"], memo["knowledge"]) == ("fixed", "latest")
 
 
+def test_terminal_uses_the_unsent_chat_draft_with_the_last_council_roster(tmp_path, council_http):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    from wairu.sessions.council_history import read_council_decision_page
+    from wairu.sessions.journal import SessionJournal
+
+    opening = (
+        b'/council run --record --question "Earlier decision" --option A --option B '
+        b'--order fixed --knowledge latest --seat critic=ab-deep:deepseek-chat '
+        b'--seat reader=aa-kimi:moonshot-v1-8k\r'
+    )
+    question = b"Should we keep 'fallback'?"
+    f3, down, enter = b"\x1bOR", b"\x1b[B", b"\r"
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+
+    def start_vote():
+        assert len(council_http.calls) == 2
+        return b"\x1b[A" + enter
+
+    def vote_closed():
+        return len(read_council_decision_page(journal, str(tmp_path), parent="owner")["decisions"]) == 2
+
+    run_terminal_case(
+        [*council_http.exe, "run", "--engine", "lite", "--tui-backend", "avui", "--session", "owner"],
+        council_http.env,
+        [
+            (b"Enter sends", opening),
+            (b"Recommendation", question),
+            (question, f3),
+            (b"Reuse last roster", enter),
+            (b"roster from", b"\x1b"),
+            (b"Enter sends", f3),
+            (b"Reuse last roster", enter),
+            (b"roster from", down + enter),
+            (b"Decision option", b"B\r"),
+            (b"roster from", down * 2 + enter),
+            (b"Decision option", b"A\r"),
+            (b"roster from", down * 5 + enter),
+            (b"Start recorded vote", down * 2 + enter),
+            (b"Chat has an unsent draft", start_vote),
+            (vote_closed, b"\x7f" * len(question) + b"/quit\r"),
+        ],
+        cwd=tmp_path, dimensions=(32, 120), line_input=False,
+    )
+    assert len(council_http.calls) == 4
+    assert [path for path, _ in council_http.calls[2:]] == [
+        "/west/v1/chat/completions", "/east/v1/chat/completions",
+    ]
+    for _, wire in council_http.calls[2:]:
+        brief = json.loads(wire["messages"][-1]["content"])
+        assert brief["question"] == question.decode() and brief["options"] == ["B", "A"]
+
+
 def test_terminal_asks_a_recorded_roster_and_discloses_a_changed_destination(tmp_path, council_http):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case

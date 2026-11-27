@@ -1994,6 +1994,7 @@ class REPLCommandHandler:
                  "reads", "requests", "resume", "review", "roles", "run", "show", "sources", "timeline", "usage",
                  "workgroup", "workgroups"),
         help=("Consult selected models and inspect recorded decisions. Use /council for options.\n"
+              "In AVUI, press F3 to use the chat draft as the question.\n"
               "/council ask QUESTION    Start a draft in AVUI\n"
               "/council ask --question TEXT --option TEXT --option TEXT --roster-from ID|latest\n"
               "    Review a fresh vote with a saved roster. latest is scoped to this conversation.\n"

@@ -4218,6 +4218,11 @@ shows the quorum and includes it in the roster digest.
 
 ### Choose a council in AVUI
 
+Press **F3** in the composer to use the current chat draft as a council
+question. If this conversation has a closed council, **Reuse last roster**
+offers its voters and voting settings. Add options and preview the council
+before starting the vote. The draft and its staged attachments stay in chat.
+
 In a custom roster, open **Quorum** to set the vote threshold and mark required
 seats. **Use this roster** applies the rules to the current decision. **Save
 roster as preset** keeps the rules with the named roster.
