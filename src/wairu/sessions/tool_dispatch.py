@@ -106,7 +106,7 @@ from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
 from wairu.sessions.mcp_output import (
     MCP_OUTPUT_VERSION, READ_MCP_OUTPUT, RecordedMCPOutputReader, compact_mcp_feedback, retain_mcp_output,
 )
-from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, contract_digest
 from wairu.sessions.live_response import (
     live_response_supported,
@@ -6157,6 +6157,7 @@ class ToolDispatcher:
         if self._recorded_capacity is not None:
             kwargs["request_schedule"] = self._recorded_capacity
         route = self._member_route
+        verify_direct_destination = route is not None and route.destination_revision is not None and self._spend_guard is None
         if self._coding_pool:
             reactive = kwargs.get("context_recovery") is not None
             try:
@@ -6172,9 +6173,12 @@ class ToolDispatcher:
             if route:
                 kwargs.update(route.request_options())
                 if destinations := route.destination_bindings():
-                    if self._spend_guard is None or not self._supports_chat_field("expected_destinations"):
+                    if verify_direct_destination:
+                        self._require_worker_destination(route)
+                    elif not self._supports_chat_field("expected_destinations"):
                         raise UnsettledTurn("contract_changed", "The worker requires guarded native destination binding")
-                    kwargs["expected_destinations"] = destinations
+                    else:
+                        kwargs["expected_destinations"] = destinations
             if self._request_schedule is not None:
                 kwargs["request_schedule"] = self._request_schedule
             if self._spend_guard is not None:
@@ -6189,6 +6193,8 @@ class ToolDispatcher:
             text, usage = result
             self._record_usage(usage)
             if route:
+                if verify_direct_destination:
+                    self._require_worker_destination(route)
                 service = self.last_service or {}
                 if (
                     (service.get("adapter_provider", service.get("provider")), service.get("model"))
@@ -6245,6 +6251,16 @@ class ToolDispatcher:
             if keyed:
                 raise UnsettledTurn("contract_changed", "The client cannot open the recorded model stream")
         return await self._chat_nonstreaming(kwargs)
+
+    def _require_worker_destination(self, route: MemberRoute) -> None:
+        from llmcore.exceptions import ConfigError
+
+        try:
+            current = checked_destination(self._llmcore, route.target)
+        except (ConfigError, ValueError) as exc:
+            raise UnsettledTurn("contract_changed", "The admitted worker destination is unavailable") from exc
+        if current != route.destination_revision:
+            raise UnsettledTurn("contract_changed", "The admitted worker destination changed")
 
     async def _read_stream_completion(self, kwargs, text):
         from llmcore.exceptions import LLMCoreError, SessionInputChanged

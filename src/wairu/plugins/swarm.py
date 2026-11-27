@@ -52,7 +52,7 @@ from wairu.sessions.swarm_nested import (
 from wairu.sessions.swarm_peer_groups import PEER_BROADCAST_VERSION, read_peer_group, revoke_peer_group
 from wairu.sessions.swarm_peer_wakes import BUFFERED_WAKE_TOOLS, GUARDED_WAKE_TOOLS, next_peer_wake, revoke_peer_wake
 from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
-from wairu.sessions.swarm_presets import preset_grants, worker_profiles
+from wairu.sessions.swarm_presets import preset_grants, preset_route_bindings, worker_profiles
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import (
     attached_retry_admission,
@@ -363,10 +363,17 @@ class LocalSwarm:
         for selector in roles or []:
             bound = bind_worker(self.runtime, selector)
             pins[bound.descriptor.id] = f"{bound.descriptor.id}@{bound.sha256}"
-        preset_pins = {
-            route: self._preview_route(route, output_limit, guarded_streams, pin_destination=guarded_streams)
-            for route in routes or []
-        } if profiles else {}
+        preset_pins = {}
+        if profiles:
+            saved_pins = preset_route_bindings(profiles, worker_preset_routes) if worker_preset_routes is not None else {}
+            for grant in routes or ():
+                saved_route = saved_pins.get(grant)
+                pin_destination = guarded_streams or bool(
+                    isinstance(saved_route, MemberRoute) and saved_route.destination_revision
+                )
+                preset_pins[grant] = self._preview_route(grant, output_limit, guarded_streams, pin_destination=pin_destination)
+            if not saved_pins and not guarded_streams:
+                preset_pins = dict(zip(preset_pins, self._pin_direct_worker_destinations(preset_pins.values()), strict=True))
         if profiles and not all(pinned_route(route) for route in preset_pins.values()):
             raise ValueError("Swarm presets require configured worker route identities")
         if worker_preset_routes is not None and [route.record() for route in preset_pins.values()] != worker_preset_routes:
@@ -829,6 +836,19 @@ class LocalSwarm:
                     or checked_destination(self.dispatcher._llmcore, route.target) != destinations[route.grant]):
                 raise ValueError("The approved background reviewer destination changed")
 
+    def _pin_direct_worker_destinations(self, routes):
+        preview = getattr(self.dispatcher._llmcore, "preview_chat_destination", None)
+        if not callable(preview):
+            return routes
+        pinned = []
+        for route in routes:
+            if isinstance(route, MemberRoute) and route.instance and not route.destination_revision:
+                destination = preview(route.target)
+                if destination.status == "resolved" and destination.revision:
+                    route = replace(route, destination_revision=destination.revision)
+            pinned.append(route)
+        return pinned
+
     def _bind_worker_default(self, grant, routes, preset, budget, guarded) -> MemberRoute:
         grant = canonical_worker_route(grant)
         instance, _, _ = split_worker_route(grant)
@@ -1287,8 +1307,10 @@ class LocalSwarm:
                             ))):
                         raise ValueError("The approved background reviewer routes changed")
                     await asyncio.to_thread(self._require_background_destinations, routes, destinations)
-                    if guarded:
-                        routes = [replace(route, destination_revision=destinations[route.grant]) for route in routes]
+                    routes = [replace(route, destination_revision=destinations[route.grant]) for route in routes]
+                elif not guarded and routes and len(sources) < len(routes) and not (self.worker_preset or _wake_request):
+                    fresh_routes = await asyncio.to_thread(self._pin_direct_worker_destinations, routes[len(sources):])
+                    routes = routes[:len(sources)] + fresh_routes
                 if assignments or writers:
                     target = None
                     if tower_launch:

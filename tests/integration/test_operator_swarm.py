@@ -535,13 +535,13 @@ def test_operator_swarm_reuses_submission_and_recovers_only_the_selected_worker(
             readback = cli("run", "--manifest", str(manifest), "--request-id", REQUEST_ID, *options)
             assert readback["submission_reused"] and readback["worker_preset"] == preset
             assert [row["worker_profile"] for row in readback["members"]] == ["regression", "plain"]
-            if guarded:
-                config.write_text(no_preset.replace("/plain/v1", "/changed/v1"))
-                assert "admitted worker destination changed" in cli(
-                    "resume", batch, "--generation", "1", "--member", "2", "--retry-unknown", ok=False,
-                )
-                assert cli("status", batch)["generation"] == 1
-                config.write_text(no_preset)
+            assert all(row["requested_route"]["destination_revision"] for row in readback["members"])
+            config.write_text(no_preset.replace("/plain/v1", "/changed/v1"))
+            assert "admitted worker destination changed" in cli(
+                "resume", batch, "--generation", "1", "--member", "2", "--retry-unknown", ok=False,
+            )
+            assert cli("status", batch)["generation"] == 1
+            config.write_text(no_preset)
             assert len(script.requests) == before
 
         manifest.write_text(json.dumps({**spec, "items": ["beta.txt", "alpha.txt"]}))

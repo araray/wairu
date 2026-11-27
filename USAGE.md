@@ -2047,6 +2047,9 @@ The roster and attached AVUI detail show the requested route and the last model 
 `reported_model` is the identifier supplied by the provider when available. To resume,
 grant the routes used by the members you plan to retry. A previously completed sibling
 can keep a receipt for a route you no longer grant. Enabling again replaces the grant list.
+Fresh direct workers bind the native destination when their adapter can identify it.
+This also applies without a shared budget. Recovery checks the original destination
+even when the provider instance and model names are the same.
 
 ### Reuse named swarm workers
 

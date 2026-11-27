@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.swarm_routes import (
     OPERATOR_REPLAY_SCOPE,
     MemberRoute,
@@ -152,3 +153,37 @@ async def test_buffered_worker_checks_the_serving_adapter_and_configured_instanc
     else:
         with pytest.raises(RouteEvidenceError, match="pinned route"):
             await dispatcher._send_chat_request({"message": "Review the parser"})
+
+
+@pytest.mark.parametrize("change", [None, "before", "while waiting"])
+async def test_unbudgeted_worker_binds_destination_before_dispatch_and_before_using_reply(change):
+    original = "a" * 64
+    different = "b" * 64
+    revision = different if change == "before" else original
+    usage = SimpleNamespace(provider="review", adapter_provider="deepseek", configured_instance="review", model="m")
+    route = MemberRoute("review/m?effort=high", "deepseek", "review", original)
+    requests = []
+
+    def preview(target):
+        assert target == route.target
+        return SimpleNamespace(status="resolved", revision=revision)
+
+    async def reply(**options):
+        nonlocal revision
+        requests.append(options)
+        if change == "while waiting":
+            revision = different
+        return "review complete", usage
+
+    dispatcher = ToolDispatcher(
+        SimpleNamespace(chat_with_usage=reply, preview_chat_destination=preview), "worker", member_route=route,
+    )
+    if change is None:
+        assert await dispatcher._send_chat_request({"message": "Review the parser"}) == "review complete"
+    else:
+        with pytest.raises(UnsettledTurn, match="admitted worker destination changed") as exc:
+            await dispatcher._send_chat_request({"message": "Review the parser"})
+        assert exc.value.state == "contract_changed"
+    assert len(requests) == (0 if change == "before" else 1)
+    if requests:
+        assert requests[0]["target"] == "review:m#review?effort=high"
