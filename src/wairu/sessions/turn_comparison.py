@@ -1,7 +1,8 @@
 """Inspect and compare coding turns at one local journal snapshot."""
 
+import shlex
 from collections import Counter
-from math import fsum
+from math import ceil, fsum
 from uuid import UUID
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
@@ -33,47 +34,168 @@ _CLOSED_TURNS = f"""
     JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
     WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
 """
+TURN_HISTORY_MAX = 20
+
+
+def _history_anchor(before, limit):
+    if type(limit) is not int or not 1 <= limit <= TURN_HISTORY_MAX:
+        raise ValueError(f"Turn history limit must be between 1 and {TURN_HISTORY_MAX}.")
+    try:
+        return UUID(before).hex if before is not None else None
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError("Enter a complete recorded turn ID after --before.") from None
+
+
+def _closed_page_in(db, workspace, parent, anchor, limit):
+    query = f"SELECT s.id, closing.rowid AS position {_CLOSED_TURNS}"
+    position = None
+    if anchor is not None:
+        row = db.execute(f"{query} AND s.id=?", (workspace, parent, anchor)).fetchone()
+        if row is None:
+            raise ValueError("The history cursor must be a closed turn from this conversation.")
+        position = row["position"]
+    ids = db.execute(
+        f"{query} AND (? IS NULL OR closing.rowid < ?) ORDER BY closing.rowid DESC LIMIT ?",
+        (workspace, parent, position, position, limit + 1),
+    ).fetchall()
+    page = [row["id"] for row in ids[:limit]]
+    return page, page[-1] if len(ids) > limit else None
 
 
 def read_turn_usage_history(journal, workspace, parent, *, limit=8, before=None):
     """Page through closed interactive turns without opening a model session."""
-    if type(limit) is not int or not 1 <= limit <= 20:
-        raise ValueError("Turn history limit must be between 1 and 20.")
-    try:
-        anchor = UUID(before).hex if before is not None else None
-    except ValueError:
-        raise ValueError("Enter a complete recorded turn ID after --before.") from None
-
+    anchor = _history_anchor(before, limit)
     turns = []
     next_before = None
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            query = f"SELECT s.id, closing.rowid AS position {_CLOSED_TURNS}"
-            position = None
-            if anchor is not None:
-                row = db.execute(f"{query} AND s.id=?", (workspace, parent, anchor)).fetchone()
-                if row is None:
-                    raise ValueError("The history cursor must be a closed turn from this conversation.")
-                position = row["position"]
-            ids = db.execute(
-                f"{query} AND (? IS NULL OR closing.rowid < ?) ORDER BY closing.rowid DESC LIMIT ?",
-                (workspace, parent, position, position, limit + 1),
-            ).fetchall()
-            for row in ids[:limit]:
+            ids, next_before = _closed_page_in(db, workspace, parent, anchor, limit)
+            for turn_id in ids:
                 try:
-                    report = turn_usage_in(db, journal, workspace, parent, row["id"])
+                    report = turn_usage_in(db, journal, workspace, parent, turn_id)
                     if report is None or not report["closed"]:
                         raise ValueError("Missing verified closed turn")
                     turns.append(_observation(report))
                 except (ValueError, KeyError, TypeError, OSError):
-                    turns.append({"turn_id": row["id"], "unavailable": True})
-            if len(ids) > limit:
-                next_before = ids[limit - 1]["id"]
+                    turns.append({"turn_id": turn_id, "unavailable": True})
     except (FileNotFoundError, UninitializedJournal):
         if anchor is not None:
             raise ValueError("The history cursor must be a closed turn from this conversation.") from None
     return {"schema": "wairu.turn.usage-history.v1", "turns": turns, "next_before": next_before}
+
+
+def read_tool_profile(journal, workspace, parent, *, tool=None, limit=TURN_HISTORY_MAX, before=None):
+    """Profile recorded local tool activity across one page of closed Lite turns."""
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.session_redaction import redact_known_secrets
+    from wairu.sessions.tool_inventory_receipts import recorded_tool_calls_in
+
+    anchor = _history_anchor(before, limit)
+    if tool is not None and (not isinstance(tool, str) or not 1 <= len(tool) <= 160 or not tool.isprintable()):
+        raise ValueError("Choose a recorded tool name.")
+    ids, unavailable, rejected_groups = [], [], 0
+    groups = {}
+    next_before = None
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            ids, next_before = _closed_page_in(db, workspace, parent, anchor, limit)
+            for turn_id in ids:
+                turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
+                try:
+                    turn.load_in(db)
+                    if turn.closed is None:
+                        raise ValueError("Missing closed turn")
+                    calls = recorded_tool_calls_in(db, turn)
+                except (ValueError, KeyError, TypeError, OSError):
+                    unavailable.append(turn_id)
+                    continue
+                rejected_groups += sum("tool_rejection" in step for step in turn.steps.values())
+                for call in calls:
+                    name = redact_known_secrets(call["tool"])
+                    if tool is None or name == tool:
+                        groups.setdefault(name, []).append((turn_id, call))
+    except (FileNotFoundError, UninitializedJournal):
+        if anchor is not None:
+            raise ValueError("The history cursor must be a closed turn from this conversation.") from None
+    tools = []
+    for name, calls in groups.items():
+        tools.append({
+            "tool": name, "calls": len(calls),
+            "outcomes": dict(Counter(call["state"] for _, call in calls)),
+            "approval_wait": _tool_timing(calls, "approval_wait_us", "approval_request", "approval_decision"),
+            "effect_to_result": _tool_timing(calls, "effect_to_result_us", "effect_start", "result"),
+        })
+    tools.sort(key=lambda row: (-(row["effect_to_result"]["sum_us"] or 0), -row["calls"], row["tool"]))
+    return {
+        "schema": "wairu.session.tool-profile.v1", "conversation": parent,
+        "turns": ids, "unavailable_turns": unavailable, "rejected_groups": rejected_groups,
+        "tools": tools, "next_before": next_before,
+    }
+
+
+def _tool_timing(calls, key, start, end):
+    samples = []
+    paired = open_count = 0
+    for turn_id, call in calls:
+        receipts = call["receipts"]
+        if start not in receipts:
+            continue
+        if end not in receipts:
+            open_count += 1
+            continue
+        paired += 1
+        if key in call:
+            samples.append((call[key], turn_id, receipts[end]))
+    samples.sort()
+    values = [elapsed for elapsed, _, _ in samples]
+    count = len(values)
+    result = {
+        "paired": paired, "open": open_count, "measured": count,
+        "p50_us": values[ceil(count * .50) - 1] if count else None,
+        "p95_us": values[ceil(count * .95) - 1] if count else None,
+        "sum_us": sum(values) if count else None,
+    }
+    if count:
+        elapsed, turn_id, sequence = samples[-1]
+        result["slowest"] = {"elapsed_us": elapsed, "turn_id": turn_id, "receipt": sequence}
+    return result
+
+
+def tool_profile_rows(report, *, tool=None, limit=TURN_HISTORY_MAX):
+    row_count = len(report["turns"])
+    rows = [("Scope", f"{row_count:,} closed Lite {'turn' if row_count == 1 else 'turns'} in this conversation")]
+    if count := len(report["unavailable_turns"]):
+        rows.append(("Unreadable turns", f"{count:,}"))
+    if rejected := report["rejected_groups"]:
+        rows.append(("Rejected tool groups", f"{rejected:,}"))
+    for summary in report["tools"]:
+        counts = " · ".join(f"{count:,} {state}" for state, count in sorted(summary["outcomes"].items()))
+        count = summary["calls"]
+        rows.append((summary["tool"], f"{count:,} {'call' if count == 1 else 'calls'} · {counts}"))
+        for key, label in (("effect_to_result", "Effect to result"), ("approval_wait", "Approval wait")):
+            timing = summary[key]
+            if not (timing["paired"] or timing["open"]):
+                continue
+            details = [f"{timing['measured']:,}/{timing['paired']:,} measured"]
+            if timing["open"]:
+                details.append(f"{timing['open']:,} without an end receipt")
+            if timing["measured"]:
+                details.extend([
+                    f"p50 {format_elapsed_us(timing['p50_us'])}", f"p95 {format_elapsed_us(timing['p95_us'])}",
+                    f"{format_elapsed_us(timing['sum_us'])} summed",
+                ])
+            rows.append((label, " · ".join(details)))
+            if key == "effect_to_result" and (slowest := timing.get("slowest")):
+                rows.append(("Slowest call", f"{format_elapsed_us(slowest['elapsed_us'])} · "
+                             f"/tools receipt {slowest['receipt']} --turn {slowest['turn_id']}"))
+    if not report["tools"]:
+        rows.append(("Tool activity", "No matching calls in the selected turns"))
+    if cursor := report["next_before"]:
+        name = f" {shlex.quote(tool)}" if tool else ""
+        rows.append(("Older turns", f"/status tools{name} --limit {limit} --before {cursor}"))
+    return rows
 
 
 def read_turn_comparison(journal, workspace, turn_ids=(), *, parent=None):

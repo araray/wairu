@@ -243,12 +243,18 @@ def _add_tool_timings(db, turn_id, rows, *, stamps=None):
             row[field] = elapsed
 
 
-def recorded_tool_activity_in(db, turn, *, live, stamps):
-    """Project a loaded turn's native tool calls, without exposing arguments or result bodies."""
+def recorded_tool_calls_in(db, turn, *, live=False, stamps=None):
+    """Read call outcomes and timing from a loaded turn, without its arguments or result bodies."""
     ended = _ended(turn)
     rows = [_call_record(turn, step, call, live=live and not ended, ended=ended)
             for step, proposal in turn.steps.items() for call in proposal["calls"]]
     _add_tool_timings(db, turn.id, rows, stamps=stamps)
+    return rows
+
+
+def recorded_tool_activity_in(db, turn, *, live, stamps):
+    """Project a loaded turn's native tool calls and timing windows."""
+    rows = recorded_tool_calls_in(db, turn, live=live, stamps=stamps)
     by_tool = {}
     for row in rows:
         by_tool.setdefault(row["tool"], Counter())[row["state"]] += 1

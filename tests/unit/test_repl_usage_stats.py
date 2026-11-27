@@ -885,6 +885,67 @@ async def test_turn_comparison_compares_exact_receipts_and_marks_partial_samples
         await usage_rows(session(), "history --limit 1 --limit 2")
 
 
+async def test_tool_profile_reports_closed_turns_and_links_slowest_receipt(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from wairu.cli.commands.session import app
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+    monkeypatch.setattr("wairu.cli.commands.session.default_journal", lambda: journal)
+
+    async def record(seconds, exit_code, parent="owner"):
+        turn = CodingReceipts(journal, workspace, parent=parent)
+        await turn.open_interactive(llmcore_session_id=parent)
+        await turn.add("attempt.started", "0", step=0)
+        await turn.add("attempt.settled", "0", step=0, text="", calls=[
+            {"id": "check", "name": "run_command", "arguments": {"command": "fixture-private"}},
+        ])
+        await turn.add("approval.requested", "0/check", step=0, call_id="check", tool="run_command",
+                       request_id="fixture", file=None)
+        await turn.approval("check", True, None)
+        await turn.add_call("effect.started", 0, "check", call_id="check", proof=None)
+        await turn.add_call("tool.result", 0, "check", executed=True, result={
+            "tool_name": "run_command", "call_id": "check", "success": True,
+            "result": {"returncode": exit_code, "stdout": "fixture-private"},
+        })
+        await turn.add("attempt.started", "1", step=1)
+        await turn.add("attempt.settled", "1", step=1, text="fixture-private", calls=[])
+        await turn.add("turn.closed", "", response="fixture-private")
+        key = turn.call_key(0, "check")
+        result = turn.result_sequences[key]
+        with journal.transaction(write=True) as db:
+            db.executemany("UPDATE events SET at=? WHERE stream=? AND seq=?", [
+                (f"2026-11-26T12:00:{offset:02}+00:00", turn.id, sequence)
+                for offset, sequence in ((0, turn.requests[key]["sequence"]), (2, turn.approval_sequences[key]),
+                                         (4, turn.effect_sequences[key]), (4 + seconds, result))
+            ])
+        return turn.id, result
+
+    fast, _ = await record(1, 0)
+    slow, receipt = await record(8, 2)
+    foreign, _ = await record(20, 0, parent="neighbor")
+    terminal = session()
+    rows = dict(await status_rows(terminal, "tools run_command"))
+    assert rows["run_command"] == "2 calls · 1 failed · 1 succeeded"
+    assert rows["Effect to result"] == "2/2 measured · p50 1.00 s · p95 8.00 s · 9.00 s summed"
+    assert rows["Approval wait"] == "2/2 measured · p50 2.00 s · p95 2.00 s · 4.00 s summed"
+    assert rows["Slowest call"] == f"8.00 s · /tools receipt {receipt} --turn {slow}"
+    page = dict(await status_rows(terminal, "tools run_command --limit 1"))
+    assert page["Older turns"] == f"/status tools run_command --limit 1 --before {slow}"
+    with pytest.raises(ValueError, match="closed turn from this conversation"):
+        await status_rows(terminal, f"tools --before {foreign}")
+
+    cli = await asyncio.to_thread(CliRunner().invoke, app, ["tool-profile", "owner", "--before", slow])
+    assert cli.exit_code == 0, cli.output
+    assert "fixture-private" not in cli.output
+    report = json.loads(cli.output)
+    assert report["turns"] == [fast] and report["next_before"] is None
+    assert report["tools"][0]["effect_to_result"]["p95_us"] == 1_000_000
+
+
 async def test_recorded_conversation_usage_survives_missing_store_and_route_switch(tmp_path, monkeypatch):
     from typer.testing import CliRunner
 

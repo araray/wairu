@@ -5595,6 +5595,14 @@ saved Darwin observations across turns. Use `--darwin` to select those records
 from Lite or Auto. Darwin latency measures the provider call and reports timing
 coverage for completed attempts. Use `/usage darwin TURN_ID` for one turn.
 
+Use `/status tools [TOOL] [--limit N] [--before TURN_ID]` to see which
+local tools ran, how they ended, and where they spent time across up to 20
+closed Lite turns in the current conversation. Choose an exact tool name to
+filter the report. The timings show p50, p95, and totals for recorded approval
+waits and effect-to-result intervals, with sample counts and a command to
+inspect the slowest call. Totals include overlapping intervals. For JSON, use
+`wairu session tool-profile SESSION_ID [--tool TOOL] [--limit N] [--before TURN_ID]`.
+
 `/status routes` shows the current llmcore client's lanes, pools and per-route
 health. Filter by `pool:NAME`, `lane:NAME` or the exact displayed target. The
 view includes cooldown time, completed and failed requests, and smoothed

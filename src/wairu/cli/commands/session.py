@@ -11,6 +11,7 @@ import typer
 from wairu.sessions.journal import default_journal
 from wairu.sessions.portable import describe_archive, export_archive, export_redacted_archive, import_archive, read_archive
 from wairu.sessions.session_history import browse_sessions, show_session
+from wairu.sessions.turn_comparison import TURN_HISTORY_MAX
 from wairu.sessions.turn_usage import WORKSPACE_USAGE_LIMIT, WORKSPACE_USAGE_MAX
 
 app = typer.Typer(help="Find recorded conversations and transfer settled history.")
@@ -119,13 +120,26 @@ def session_usage(
 @app.command("usage-history")
 def session_usage_history(
     session_id: str,
-    limit: int = typer.Option(8, min=1, max=20),
+    limit: int = typer.Option(8, min=1, max=TURN_HISTORY_MAX),
     before: str | None = typer.Option(None, help="Use next_before from the previous page."),
 ) -> None:
     """Page through closed turns with their journaled timing and usage."""
     from wairu.sessions.turn_comparison import read_turn_usage_history
 
     _history(read_turn_usage_history, session_id, limit=limit, before=before)
+
+
+@app.command("tool-profile")
+def session_tool_profile(
+    session_id: str,
+    tool: str | None = typer.Option(None, "--tool", help="Choose an exact tool name."),
+    limit: int = typer.Option(TURN_HISTORY_MAX, min=1, max=TURN_HISTORY_MAX, help="Closed turns to include."),
+    before: str | None = typer.Option(None, help="Use next_before from the previous page."),
+) -> None:
+    """Report recorded local tool outcomes and timing for one conversation."""
+    from wairu.sessions.turn_comparison import read_tool_profile
+
+    _history(read_tool_profile, session_id, tool=tool, limit=limit, before=before)
 
 
 def _run(ctx: typer.Context, operation: Callable[..., Awaitable[dict]], *args) -> dict:

@@ -208,6 +208,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             return workspace_conversation_rows(report)
         if action in {"attempts", "latency"}:
             return await _provider_attempt_history(session, args, summarize=action == "latency")
+        if action == "tools":
+            return await _tool_profile(session, args)
         if action == "routes":
             from wairu.repl.routing_status import route_status_rows
 
@@ -396,11 +398,44 @@ def status_title(args: str) -> str:
         return "Provider Attempt History"
     if fields and fields[0].casefold() == "latency":
         return "Provider Latency"
+    if fields and fields[0].casefold() == "tools":
+        return "Local Tool Profile"
     if fields and fields[0].casefold() == "routes":
         return "Route Health"
     if fields and fields[0].casefold() == "workspace":
         return "Workspace Conversations"
     return "Provider Status" if fields else "Session Status"
+
+
+async def _tool_profile(session, args):
+    import shlex
+
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.turn_comparison import TURN_HISTORY_MAX, read_tool_profile, tool_profile_rows
+
+    syntax = "Use /status tools [TOOL] [--limit N] [--before TURN_ID] in a recorded conversation."
+    try:
+        terms = shlex.split(args)[1:]
+    except ValueError:
+        raise ValueError(syntax) from None
+    tool = terms.pop(0) if terms and not terms[0].startswith("--") else None
+    keys, values = terms[::2], terms[1::2]
+    parent = _text(session.get_session_info().get("session_id"))
+    if not parent or len(keys) != len(values) or len(set(keys)) != len(keys) or set(keys) - {"--limit", "--before"}:
+        raise ValueError(syntax)
+    options = dict(zip(keys, values, strict=True))
+    try:
+        limit = int(options.get("--limit", TURN_HISTORY_MAX))
+    except ValueError:
+        raise ValueError(f"Turn history limit must be between 1 and {TURN_HISTORY_MAX}.") from None
+    try:
+        report = await asyncio.to_thread(
+            read_tool_profile, default_journal(), str(Path.cwd().resolve()), parent,
+            tool=tool, limit=limit, before=options.get("--before"),
+        )
+    except (OSError, sqlite3.Error):
+        raise ValueError("Could not read the local tool profile.") from None
+    return tool_profile_rows(report, tool=tool, limit=limit)
 
 
 async def _provider_attempt_history(session, args: str, *, summarize=False) -> Rows:

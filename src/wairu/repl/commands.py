@@ -594,7 +594,7 @@ class REPLCommandHandler:
             console.print("[yellow]Goal manager not available[/yellow]")
 
     @command(
-        "status", aliases=("s",), options=("attempts", "latency", "providers", "routes", "workspace"),
+        "status", aliases=("s",), options=("attempts", "latency", "providers", "routes", "tools", "workspace"),
         help=(
             "Show session status, provider setup or recent route outcomes\n"
             "/status workspace    Show saved conversations and pending work in this checkout\n"
@@ -602,7 +602,8 @@ class REPLCommandHandler:
             "/status routes [pool:NAME|lane:NAME|TARGET]    Current llmcore router health and configured destinations\n"
             "/status attempts [INSTANCE] [--darwin] [--limit N]\n"
             "/status attempts --turn TURN_ID [--before RECEIPT] [--limit N]\n"
-            "/status latency [INSTANCE] [--darwin] [--limit N]    Timing and outcome counts by provider route"
+            "/status latency [INSTANCE] [--darwin] [--limit N]    Timing and outcome counts by provider route\n"
+            "/status tools [TOOL] [--limit N] [--before TURN_ID]    Outcomes and timing by local tool"
         ),
     )
     async def _cmd_status(self, args: str) -> bool:
