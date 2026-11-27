@@ -31,6 +31,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from wairu.repl.mcp_commands import MCP_HELP, MCP_OPTIONS
 from wairu.repl.skill_actions import (
     SKILL_PACK_ACTIONS,
     RecipeError,
@@ -2665,37 +2666,16 @@ class REPLCommandHandler:
             console.print(Text(str(exc)))
         return True
 
-    @command(
-        "mcp", options=("list", "reconnect"),
-        help="Show live MCP server status. /mcp [list] or /mcp reconnect SERVER",
-    )
+    @command("mcp", options=MCP_OPTIONS, help=MCP_HELP)
     async def _cmd_mcp(self, args: str) -> bool:
-        from rich.markup import escape
+        from wairu.repl.mcp_commands import mcp_report
 
-        parts = args.split()
-        if len(parts) == 2 and parts[0] == "reconnect":
-            try:
-                console.print(Text(await self.session.reconnect_mcp_server(parts[1])))
-            except ValueError as exc:
-                console.print(Text(str(exc), style="yellow"))
-            return True
-        if parts not in ([], ["list"]):
-            console.print("Use /mcp, /mcp list or /mcp reconnect SERVER.")
-            return True
-        sources = getattr(self.session, "_mcp_sources", ())
-        if not sources:
-            console.print("No enabled MCP servers.")
-            return True
-        table = Table(title="MCP servers", box=None)
-        for title in ("Server", "Transport", "State", "Tools", "Detail"):
-            table.add_column(title)
-        for source in sources:
-            health = source.health()
-            detail = (health["reason"] or "").replace("_", " ")
-            if health["retry_in_seconds"] > 0:
-                detail += f" · retry in {health['retry_in_seconds']:.1f}s"
-            table.add_row(escape(health["server"]), health["transport"], health["state"], str(health["tools"]), detail)
-        console.print(table)
+        try:
+            report = await mcp_report(self.session, args)
+        except (LookupError, OSError, ValueError) as exc:
+            console.print(Text(_escape_terminal_controls(str(exc)), style="yellow"))
+        else:
+            console.print(Text(_escape_terminal_controls(report)), soft_wrap=True)
         return True
 
     @command(

@@ -9216,8 +9216,21 @@ next step of that turn and follows the normal approval policy when called.
 If your persona restricts tools, include `find_tools` among its allowed
 tools to use discovery. The server inventory is still fetched at turn start.
 
-Use `/mcp` to see live server status, available tools and the remaining retry
-delay. Between Lite turns, `/mcp reconnect SERVER` opens a fresh connection
+Use `/mcp` to see connection status, the currently known tool count, and the
+remaining retry delay without connecting. In AVUI and the classic terminal,
+you can inspect the running conversation's enabled servers with:
+
+| Command | Result |
+|---|---|
+| `/mcp tools SERVER [TOOL]` | Discover the tool inventory or inspect a tool's input schema |
+| `/mcp resources SERVER` | List advertised resources |
+| `/mcp templates SERVER` | List advertised URI templates |
+| `/mcp read SERVER URI` | Preview the text at a resource URI |
+| `/mcp prompts SERVER` | List advertised prompts and their arguments. Required arguments have a `*` |
+| `/mcp prompt SERVER NAME 'KEY=VALUE'` | Render and preview a prompt with the supplied arguments |
+
+Resource and prompt previews are local terminal reports. Between Lite turns,
+`/mcp reconnect SERVER` opens a fresh connection
 with that server's loaded settings and fetches its tool catalog. A successful
 reconnect replaces the old connection and updates the available tools. A
 failed reconnect preserves the current source.

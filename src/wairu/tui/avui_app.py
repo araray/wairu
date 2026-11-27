@@ -629,6 +629,12 @@ class WairuAvui:
                 return
             parts = command.split(maxsplit=1)
             self.inspection = asyncio.create_task(self._open_settings(parts[1] if len(parts) == 2 else ""))
+        elif token == "mcp" and command.casefold().split()[1:2] != ["reconnect"]:
+            if self.inspection is not None and not self.inspection.done():
+                done(False, "Inspection in progress")
+                return
+            _, *args = command.split(maxsplit=1)
+            self.inspection = asyncio.create_task(self._inspect_mcp(args[0] if args else ""))
         elif token == "context" and command.split()[1:2] == ["--recovery"]:
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
@@ -1691,6 +1697,16 @@ class WairuAvui:
             self._show_report(str(exc), TranscriptStatus.FAILED)
         else:
             self._show_report(report)
+
+    async def _inspect_mcp(self, args):
+        from wairu.repl.mcp_commands import mcp_report
+
+        try:
+            report = await mcp_report(self.session, args)
+        except (LookupError, OSError, ValueError) as exc:
+            self._show_report(plain_output(str(exc)), TranscriptStatus.FAILED)
+        else:
+            self._show_report(plain_output(report))
 
     async def _inspect_lsp(self, args):
         from wairu.repl.lsp_commands import format_navigation, navigate, navigation_entries

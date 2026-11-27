@@ -60,6 +60,7 @@ class SDKRecorder:
         self.pages: dict[str | None, Any] = {}
         self.listed: list[str | None] = []
         self.resource_pages: dict[str | None, Any] = {}
+        self.prompt_pages: dict[str | None, Any] = {}
         self.capabilities = None
         self.message_handler = None
         self.tools: list[Any] = [
@@ -156,7 +157,9 @@ def sdk(monkeypatch: pytest.MonkeyPatch) -> SDKRecorder:
                 return recorder.resource_pages[cursor]
             return SimpleNamespace(resources=list(recorder.resources))
 
-        async def list_prompts(self):
+        async def list_prompts(self, cursor=None):
+            if recorder.prompt_pages:
+                return recorder.prompt_pages[cursor]
             return SimpleNamespace(prompts=list(recorder.prompts))
 
         async def read_resource(self, uri: str):
@@ -974,5 +977,23 @@ class TestExposeResources:
             ]
             value = await source.read_resource("mem://x")
             assert value == {"uri": "mem://x", "text": "body:mem://x"}
+        finally:
+            await source.close()
+
+    @pytest.mark.parametrize("repeat_cursor", [False, True])
+    async def test_prompt_inventory_follows_pages_or_rejects_repeated_cursors(self, sdk, repeat_cursor):
+        sdk.prompt_pages = {
+            None: SimpleNamespace(prompts=[SimpleNamespace(name="first")], nextCursor="second"),
+            "second": SimpleNamespace(
+                prompts=[SimpleNamespace(name="second")], nextCursor="second" if repeat_cursor else None,
+            ),
+        }
+        source = MCPToolSource(_server())
+        try:
+            if repeat_cursor:
+                with pytest.raises(ValueError, match="cursor repeated"):
+                    await source.list_prompts()
+            else:
+                assert [prompt["name"] for prompt in await source.list_prompts()] == ["first", "second"]
         finally:
             await source.close()

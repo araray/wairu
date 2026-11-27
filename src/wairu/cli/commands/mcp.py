@@ -446,7 +446,11 @@ async def _test_server(name: str, config: Optional[Path]) -> None:
         except (LookupError, ValueError) as exc:
             console.print(str(exc), markup=False)
             resources = []
-        prompts = await source.list_prompts()
+        try:
+            prompts = await source.list_prompts()
+        except (LookupError, ValueError) as exc:
+            console.print(str(exc), markup=False)
+            prompts = []
         if resources or prompts:
             console.print(
                 f"[dim]Also offers {len(resources)} resource(s) and "
@@ -526,9 +530,12 @@ async def _show_prompts(name: str, config: Optional[Path]) -> None:
                 a.get("name", "") + ("*" if a.get("required") else "")
                 for a in prompt.get("arguments", [])
             )
-            table.add_row(prompt.get("name", ""), args or "[dim]none[/dim]", prompt.get("description", ""))
+            table.add_row(Text(prompt.get("name", "")), Text(args or "none"), Text(prompt.get("description", "")))
         console.print(table)
         console.print("[dim]Arguments marked * are required.[/dim]")
+    except (LookupError, ValueError) as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
     finally:
         await source.close()
 

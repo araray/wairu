@@ -72,6 +72,7 @@ from urllib.parse import urlsplit
 
 from wairu.plugins.base import ToolDefinition
 from wairu.plugins.mcp_resources import (
+    MAX_RESOURCE_TEXT,
     RESOURCE_LIST_TOOL,
     RESOURCE_TEMPLATE_TOOL,
     RESOURCE_TOOL_NAME,
@@ -515,6 +516,30 @@ def prompt_to_dict(prompt: Any) -> dict[str, Any]:
         "description": getattr(prompt, "description", None) or "",
         "arguments": arguments,
     }
+
+
+def prompt_preview(result: Any) -> dict:
+    """Keep prompt messages separate and omit unsupported content from the preview."""
+    messages = []
+    unsupported = set()
+    remaining = MAX_RESOURCE_TEXT
+    truncated = False
+    for message in getattr(result, "messages", ()):
+        content = message.content
+        if getattr(content, "type", None) != "text":
+            unsupported.add(content.type)
+            continue
+        if remaining < 32:
+            truncated = True
+            break
+        remaining -= 32  # Keep even empty messages within the output budget.
+        raw = content.text[:remaining + 1].encode("utf-8", "replace")
+        messages.append({"role": message.role, "text": raw[:remaining].decode("utf-8", "ignore")})
+        if len(raw) > remaining:
+            truncated = True
+            break
+        remaining -= len(raw)
+    return {"messages": messages, "unsupported_content": sorted(unsupported), "truncated": truncated}
 
 
 # ---------------------------------------------------------------------------
@@ -1124,30 +1149,53 @@ class MCPToolSource:
             self._mark_disconnected()
 
     async def _list_prompts_coro(self) -> list[dict[str, Any]]:
-        """List the server's prompts on the worker loop (guarded)."""
-        session = self._session
-        lister = getattr(session, "list_prompts", None)
-        if session is None or lister is None:
+        if self._capabilities is not None and self._capabilities.prompts is None:
+            return []
+        lister = getattr(self._session, "list_prompts", None)
+        if lister is None:
             return []
         try:
-            listing = await lister()
-        except Exception as e:
-            logger.debug(
-                "MCP server %r list_prompts unsupported/failed: %s",
-                self._server.name,
-                e,
-            )
-            return []
-        return [prompt_to_dict(p) for p in (getattr(listing, "prompts", None) or [])]
+            async with asyncio.timeout(self._connect_timeout):
+                items = await _complete_listing(lister, "prompts")
+        except ValueError:
+            raise
+        except Exception as exc:
+            if getattr(getattr(exc, "error", None), "code", None) == -32601:
+                return []
+            self._record_resource_failure(exc)
+            raise LookupError("MCP prompt inventory is unavailable") from None
+        rows = [prompt_to_dict(item) for item in items]
+        if len({row["name"] for row in rows}) != len(rows):
+            raise ValueError("MCP prompt inventory contains duplicate names")
+        return rows
 
-    async def _read_resource_coro(self, uri: str) -> Any:
+    async def _get_prompt_coro(self, name, arguments):
+        rows = await self._list_prompts_coro()
+        prompt = next((row for row in rows if row["name"] == name), None)
+        if prompt is None:
+            raise ValueError("Choose a prompt advertised by this MCP server")
+        fields = {arg["name"]: arg["required"] for arg in prompt["arguments"]}
+        if arguments.keys() - fields.keys():
+            raise ValueError("Supply only arguments declared by the MCP prompt")
+        if missing := [key for key, required in fields.items() if required and key not in arguments]:
+            raise ValueError("Required prompt arguments · " + ", ".join(missing))
+        try:
+            async with asyncio.timeout(self._server.call_timeout_seconds or self._connect_timeout):
+                result = await self._session.get_prompt(name, arguments=arguments)
+        except Exception as exc:
+            self._record_resource_failure(exc)
+            raise LookupError("Could not render the selected MCP prompt") from None
+        return prompt_preview(result)
+
+    async def _read_resource_coro(self, uri: str, *, timeout=None) -> Any:
         """Read one resource on the worker loop and map its result."""
         session = self._session
         reader = getattr(session, "read_resource", None)
         if session is None or reader is None:
             return {"error": f"MCP server {self._server.name!r} does not support resources"}
         try:
-            result = await reader(uri)
+            async with asyncio.timeout(timeout):
+                result = await reader(uri)
         except Exception as exc:
             self._record_resource_failure(exc)
             raise LookupError("Could not read the selected MCP resource") from None
@@ -1200,6 +1248,13 @@ class MCPToolSource:
         result = await self._run_on_worker(self._list_prompts_coro)
         return result or []
 
+    async def get_prompt(self, name: str, arguments: dict[str, str]) -> dict:
+        """Render an advertised prompt as a bounded, operator-only preview."""
+        result = await self._run_on_worker(lambda: self._get_prompt_coro(name, arguments))
+        if result is None:
+            raise LookupError("MCP server is unavailable")
+        return result
+
     async def read_resource(self, uri: str) -> Any:
         """Read a resource by URI (connecting lazily).
 
@@ -1213,11 +1268,11 @@ class MCPToolSource:
             LookupError: If the server is unavailable.
         """
         uri = validate_resource_uri(uri)
-        result = await self._run_on_worker(lambda: self._read_resource_coro(uri))
+        result = await self._run_on_worker(
+            lambda: self._read_resource_coro(uri, timeout=self._server.call_timeout_seconds or self._connect_timeout),
+        )
         if result is None:
-            raise LookupError(
-                f"MCP server {self._server.name!r} is unavailable (cannot read {uri!r})"
-            )
+            raise LookupError(f"MCP server {self._server.name!r} is unavailable")
         return result
 
     def _close_sync(self) -> None:

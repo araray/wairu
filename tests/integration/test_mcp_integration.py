@@ -21,6 +21,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
@@ -989,6 +990,67 @@ def _resource_server_config(**overrides: Any) -> MCPServerConfig:
 
 class TestMCPResourcesPromptsEndToEnd:
     """Resources/prompts consumption against a real FastMCP server."""
+
+    async def test_classic_mcp_inspects_the_existing_connection_without_calling_a_tool(self, capsys):
+        from wairu.repl.commands import REPLCommandHandler
+
+        source = MCPToolSource(_resource_server_config())
+        session = SimpleNamespace(_mcp_sources=[source], _config_reload_lock=asyncio.Lock())
+        handler = REPLCommandHandler(session)
+        try:
+            assert await handler.handle("/mcp")
+            assert "res · stdio · new" in capsys.readouterr().out
+            assert source.state == "new"
+            for command, expected in [
+                ("/mcp tools res", "res__echo"),
+                ("/mcp tools res echo", '"required"'),
+                ("/mcp resources res", "mem://doc.txt"),
+                ("/mcp templates res", "MCP templates · res · 0"),
+                ("/mcp read res mem://doc.txt", "the resource body"),
+                ("/mcp prompts res", "text*"),
+                ("/mcp prompt res summarize", "Required prompt arguments"),
+                ("/mcp prompt res missing text=hello", "advertised by this MCP server"),
+                ("/mcp prompt res summarize 'text=review this'", "Please summarize: review this"),
+            ]:
+                assert await handler.handle(command)
+                assert expected in capsys.readouterr().out
+            assert source.state == "connected"
+        finally:
+            await source.close()
+
+    def test_avui_mcp_previews_stay_out_of_model_history(self, tmp_path):
+        pytest.importorskip("avui")
+        from tests.unit.test_avui_app import run_terminal_case
+
+        script = f"""
+import asyncio
+import sys
+from tests.unit.test_avui_app import ReviewSession
+from wairu.plugins.mcp_bridge import MCPServerConfig, MCPToolSource
+from wairu.tui.avui_app import WairuAvui
+
+class Session(ReviewSession):
+    async def _chat(self, prompt):
+        raise AssertionError("MCP inspections must not become model prompts")
+
+async def main():
+    session = Session()
+    source = MCPToolSource(MCPServerConfig("res", command=sys.executable, args=[{str(RESOURCE_SERVER)!r}]))
+    session._mcp_sources = [source]
+    session._config_reload_lock = asyncio.Lock()
+    try:
+        await WairuAvui(session).run()
+    finally:
+        await source.close()
+
+asyncio.run(main())
+"""
+        run_terminal_case([sys.executable, "-B", "-c", script], {**os.environ, "TERM": "xterm-256color"}, [
+            (b"Enter sends", b"/mcp prompts res\r"),
+            (b"text*", b"/mcp prompt res summarize text=fixture\r"),
+            (b"Please summarize: fixture", b"/mcp read res mem://doc.txt\r"),
+            (b"the resource body", b"/quit\r"),
+        ], cwd=tmp_path, dimensions=(28, 100), line_input=False)
 
     async def test_paged_resource_only_server_fences_cursors_and_scopes_reads(self):
         config = _resource_server_config(args=[str(PAGED_RESOURCE_SERVER)], expose_resources=True)
