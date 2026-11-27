@@ -3763,6 +3763,10 @@ class WairuAvui:
     async def _inspect_statistics(self, token: str, args: str) -> None:
         # The foreground handler may be streaming, using the shared console
         # capture, or awaiting an approval. Only append the independent read.
+        scope = args.split(maxsplit=1)
+        if token == "usage" and scope and scope[0].casefold() == "swarm":
+            await self._inspect_swarm_usage(scope[1] if len(scope) == 2 else "")
+            return
         title, reader = ("Usage", usage_rows) if token == "usage" else (status_title(args), status_rows)
         try:
             parts = args.split()

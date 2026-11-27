@@ -1248,7 +1248,7 @@ async def test_review_workers_hold_and_recover_their_original_code_index(pinned_
 
 
 @pytest.mark.parametrize(("routes", "guarded"), [("budgeted", True), ("unbudgeted", False)], indirect=["routes"])
-async def test_swarm_usage_shows_rejected_route_and_successful_sibling(pinned_routes, guarded):
+async def test_swarm_usage_shows_rejected_route_and_successful_sibling(pinned_routes, guarded, capsys):
     from wairu.sessions.swarm_submissions import OperatorSubmission, operator_parent
     from wairu.sessions.swarm_usage import read_swarm_usage, valid_swarm_provider_requests
 
@@ -1278,7 +1278,20 @@ async def test_swarm_usage_shows_rejected_route_and_successful_sibling(pinned_ro
     report = cli(argv)
     assert report == read_swarm_usage(journal, str(config.parent), batch, details=True)
     assert report["assignments"] == {"failed": 1, "completed": 1}
-    assert "provider_requests" not in cli(["swarm", "usage", batch])
+    summary = cli(["swarm", "usage", batch])
+    assert "provider_requests" not in summary
+    assert len(summary["routes"]) == 2 and summary["routes"] == report["routes"]
+    served = next(row for row in summary["routes"] if row["model"] == "kimi-fixture")
+    unresolved, = [row for row in summary["routes"] if row is not served]
+    assert served["provider"] == "kimi" and served["usage_entries"] == served["usage_samples"] == 1
+    assert unresolved["usage_entries"] == 1 and unresolved["usage_samples"] == 0
+    if guarded:
+        assert unresolved["provider"] == "deepseek" and unresolved["model"] == "deepseek-fixture"
+        assert unresolved["held"] == unresolved["unconfirmed_hold"] == report["held"] > 0
+        assert unresolved["settled"] == served["held"] == 0 and served["settled"] == report["settled"] > 0
+    else:
+        assert unresolved["provider"] is None and unresolved["model"] is None
+        assert unresolved["held"] is None and served["settled"] is None
     assert valid_swarm_provider_requests(report["provider_requests"], None, None, report["through_seq"])
     assert not valid_swarm_provider_requests(report["provider_requests"], 2, 1, report["through_seq"])
     failed, completed = report["provider_requests"]
@@ -1298,6 +1311,9 @@ async def test_swarm_usage_shows_rejected_route_and_successful_sibling(pinned_ro
     assert "Member 1 · g1" in output.output and "deepseek:deepseek-fixture ·" in output.output
     assert "HTTP 401" in output.output
     assert "Provider phases" in output.output
+    assert await REPLCommandHandler(SimpleNamespace()).handle(f"/usage swarm {batch}")
+    printed = capsys.readouterr().out
+    assert "Route · kimi:kimi-fixture" in printed and "1 unresolved" in printed
     assert "kimi:kimi-fixture" not in output.output
 
     calls.http_failure = None

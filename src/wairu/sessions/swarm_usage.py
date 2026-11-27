@@ -259,7 +259,7 @@ def _totals(rows: list[dict], metered: bool) -> dict:
         **({"reasoning_tokens": sum(reasoning), "reasoning_samples": len(reasoning)} if reasoning else {}),
         **{key: sum(sample[key] for sample in samples) if samples else None
            for key in ("input_tokens", "output_tokens")},
-        **{key: sum(row[key] or 0 for row in rows) if metered else None
+        **{key: sum(row[key] or 0 for row in rows if row["source"] == "ledger") if metered else None
            for key in ("settled", "held", "unconfirmed_hold")},
     }
 
@@ -335,6 +335,11 @@ def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, genera
             {"member": ordinal, "generation": version, **_totals(entries, metered)}
             for (ordinal, version), entries in sorted(groups.items())
         ],
+        "routes": sorted((
+            {"provider": route.provider if route else None, "instance": route.instance if route else None,
+             "model": route.model if route else None, **totals}
+            for route, totals in _swarm_route_totals(selected).items()
+        ), key=_swarm_route_label),
         **({
             "attempts": selected,
             "provider_requests": [row for row in provider_requests if generation is None or row["generation"] == generation],
@@ -458,18 +463,24 @@ def read_conversation_swarm_usage(
     }
 
 
-def summarize_swarm_attempts(rows):
+def _swarm_route_totals(rows):
     by_route = defaultdict(list)
-    ledger = []
     for row in rows:
         route = UsageRoute.observed(row.get("provider"), row.get("model"), row.get("configured_instance"))
         by_route[route].append(row)
-        if row["source"] == "ledger":
-            ledger.append(row)
+    totals = {}
+    for route, attempts in by_route.items():
+        ledger_count = sum(row["source"] == "ledger" for row in attempts)
+        totals[route] = {**_totals(attempts, bool(ledger_count)), "ledger_entries": ledger_count}
+    return totals
+
+
+def summarize_swarm_attempts(rows):
+    ledger = [row for row in rows if row["source"] == "ledger"]
     return {
         **_totals(rows, False),
         "spending": _totals(ledger, True) if ledger else None,
-        "routes": {route: _totals(attempts, False) for route, attempts in by_route.items()},
+        "routes": _swarm_route_totals(rows),
     }
 
 
@@ -520,6 +531,8 @@ def _summary(row: dict) -> str:
         )
     else:
         parts.append("tokens unavailable")
+    if unresolved := sum(row["states"].get(state, 0) for state in (*_UNCONFIRMED, "unconfirmed")):
+        parts.append(f"{unresolved:,} unresolved")
     if row["partial_entries"]:
         parts.append(f"{row['partial_entries']} partial worker results")
     if sources := format_swarm_token_sources(row.get("token_sources", {})):
@@ -531,6 +544,14 @@ def _summary(row: dict) -> str:
     if fees := format_reported_fees(row.get("reported_fees_usd"), row.get("fee_calls", 0), row["usage_entries"]):
         parts.append(f"Provider fees {fees}")
     return " · ".join(parts)
+
+
+def _swarm_route_label(row: dict) -> str:
+    if row["provider"] is None:
+        return "Unavailable"
+    if row["instance"] is not None:
+        return f"{row['instance']}:{row['model']} ({row['provider']})"
+    return f"{row['provider']}:{row['model']}"
 
 
 def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
@@ -545,8 +566,10 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
         lines.append(f"Assignments · {assignments}")
     lines.append(_summary(report) if report["usage_entries"] else "No recorded usage for this selection.")
     members = report["members"]
+    routes = report.get("routes", ())
     attempts = report.get("attempts", ())
     requests = report.get("provider_requests", ())
+    lines.extend(f"Route · {_swarm_route_label(row)} · {_summary(row)}" for row in routes[:row_limit])
     lines.extend(f"Member {row['member']} · g{row['generation']} · {_summary(row)}" for row in members[:row_limit])
     for row in attempts[:row_limit]:
         label = f"  Member {row['member']} · g{row['generation']} · {row['state'].replace('_', ' ')}"
@@ -573,6 +596,6 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
             lines.append(f"  Member {row['member']} · g{row['generation']} · turn {row['turn_id']} "
                          f"· step {row['step'] + 1} · request #{row['attempt_sequence']}")
             lines.extend(f"    {line}" for line in provider_diagnostic_lines(provider_summary(row)))
-    if row_limit is not None and max(len(members), len(attempts), len(requests)) > row_limit:
+    if row_limit is not None and max(len(members), len(routes), len(attempts), len(requests)) > row_limit:
         lines.append(f"Showing up to {row_limit:,} rows per section. Filter by member or generation for more.")
     return "\n".join(lines)

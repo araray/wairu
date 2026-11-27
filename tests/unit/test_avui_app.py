@@ -1813,7 +1813,7 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
         emitter = EventEmitter(lambda: 1, VirtualClock(), "statistics-test")
         backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
         await wait_for(lambda: host._stream_report is None)
-        await inspect("/usage last", "Current turn · served/text")
+        await inspect("/usage last", "Current turn · served:text")
         backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
         await wait_for(lambda: host._stream_report is None)
         await inspect("/usage account", "Available balance · USD · 14.00")
@@ -1830,7 +1830,8 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
         await inspect("/compact cancel", "Queued compaction cancelled.")
         await inspect("/swarm status", "Local swarm unavailable.")
         await inspect(f"/swarm usage {batch.id} --attempts", "tokens from 1/2 entries")
-        await inspect("/usage invalid-scope", "Use /usage [session|run|last|recorded|history|workspace]")
+        await inspect(f"/usage swarm {batch.id}", "Route · Unavailable")
+        await inspect("/usage invalid-scope", "Use /usage [session|run|last|recorded|history|workspace|darwin]")
         assert host.turn is turn and not turn.done()
         assert host.streaming_block == block and host.model.block(block).content == "Alpha "
         settle.set()

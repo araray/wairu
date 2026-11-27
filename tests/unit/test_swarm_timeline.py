@@ -74,6 +74,21 @@ def test_swarm_usage_lists_assignments_without_model_receipts_across_recovery(tm
     assert "Assignments · 1 closed without result" in format_swarm_usage(selected)
 
 
+def test_mixed_swarm_route_totals_keep_ledger_and_token_coverage_separate():
+    from wairu.sessions.swarm_usage import summarize_swarm_attempts
+    from wairu.sessions.usage import UsageRoute
+
+    route = {"provider": "openrouter", "model": "team/model", "configured_instance": "gateway"}
+    ledger = dict(route, source="ledger", state="unknown", usage=None, settled=None, held=40, unconfirmed_hold=40)
+    buffered = dict(route, source="buffered_step", state="observed", usage={"input_tokens": 11, "output_tokens": 3})
+    report = summarize_swarm_attempts([ledger, buffered, {"source": "buffered_step", "state": "unconfirmed", "usage": None}])
+    totals = report["routes"][UsageRoute("openrouter", "team/model", "gateway")]
+    assert (totals["usage_entries"], totals["usage_samples"], totals["ledger_entries"]) == (2, 1, 1)
+    assert (totals["input_tokens"], totals["output_tokens"]) == (11, 3)
+    assert totals["settled"] == 0 and totals["held"] == totals["unconfirmed_hold"] == 40
+    assert report["routes"][None]["held"] is None
+
+
 def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(tmp_path):
     from wairu.sessions.recorded_provider import _record
 

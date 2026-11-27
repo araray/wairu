@@ -2958,7 +2958,7 @@ class REPLCommandHandler:
 
     @command(
         "usage",
-        options=("session", "recorded", "workspace", "run", "last", "turn", "history", "compare", "darwin", "budget", "budget list", "account"),
+        options=("session", "recorded", "workspace", "run", "last", "turn", "history", "compare", "darwin", "budget", "budget list", "account", "swarm"),
         help=(
             "Show token, caching, context and cost coverage\n"
             "/usage [session|run|last]    Saved conversation, process, or latest turn\n"
@@ -2970,12 +2970,16 @@ class REPLCommandHandler:
             "/usage {last|turn TURN_ID} --attempts [--before RECEIPT] [--limit N]   Usage by model request\n"
             "/usage darwin [TURN_ID] [--before ATTEMPT] [--limit N]   Saved Darwin provider attempts\n"
             "/usage budget [BUDGET_ID|list]   Inspect workspace spending by workload and provider route\n"
+            "/usage swarm BATCH [--member N] [--generation G] [--attempts]   Inspect swarm routes and spending\n"
             "/usage account [INSTANCE]  Query the provider for an account balance"
         ),
     )
     async def _cmd_usage(self, args: str) -> bool:
         from wairu.repl.usage_stats import usage_rows
 
+        parts = args.split(maxsplit=1)
+        if parts and parts[0].casefold() == "swarm":
+            return await self._cmd_swarm(" ".join(["usage", *parts[1:]]))
         await self._show_statistics("Usage", usage_rows, args)
         return True
 

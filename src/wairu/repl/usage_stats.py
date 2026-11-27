@@ -129,7 +129,8 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
     scope = args.strip().lower()
     if scope not in {"", "session", "run", "last", "recorded"}:
         raise ValueError("Use /usage [session|run|last|recorded|history|workspace|darwin], /usage {last|turn TURN_ID} [--attempts], "
-                         "/usage compare [LEFT RIGHT], /usage budget [BUDGET_ID|list], or /usage account [INSTANCE].")
+                         "/usage compare [LEFT RIGHT], /usage budget [BUDGET_ID|list], "
+                         "/usage swarm BATCH, or /usage account [INSTANCE].")
 
     if scope == "recorded":
         client = getattr(session, "_llmcore", None)
@@ -1827,6 +1828,9 @@ def _saved_coordination_rows(label: str, scope: str, report: dict, *, details: b
                 summary += f" · {sources}"
             if fees := format_reported_fees(totals.get("reported_fees_usd"), totals.get("fee_calls", 0), totals["usage_entries"]):
                 summary += f" · Provider fees {fees}"
+            if ledger := totals.get("ledger_entries"):
+                summary += (f" · {format_usd(totals['settled'])} settled · {format_usd(totals['held'])} held "
+                            f"({format_usd(totals['unconfirmed_hold'])} unconfirmed) · {ledger:,} ledger records")
             rows.append((f"{label} · {name}", summary))
     return rows
 

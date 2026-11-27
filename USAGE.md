@@ -1337,8 +1337,9 @@ wairu swarm usage BATCH_ID --text
 ```
 
 Use `/swarm usage BATCH_ID` in AVUI, the classic REPL, or the ACP editor
-session that authorized the batch. The report shows recorded tokens,
-settled local charges, and holds by member and generation. Started and
+session that authorized the batch. `/usage swarm BATCH_ID` opens the same
+report in both terminals. The report shows recorded tokens, settled local
+charges, and holds by route, member, and generation. Started and
 unknown charges remain visible in the held amount after recovery. The
 default includes all generations, and `--attempts` shows the receipts that
 support the totals. Unbudgeted swarms show observed tokens where available.
