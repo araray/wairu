@@ -111,7 +111,7 @@ _COMMANDS = {
     "resume": "Resume a pending turn or run a queued answer or prompt",
     "status": "Show offline provider diagnostics (/status providers [INSTANCE])",
     "swarm": "Launch, inspect, stop, steer, or recover recorded swarm workers",
-    "council": "Read /council memo, draft a follow-up with /council discuss, or use /council plan",
+    "council": "Inspect /council memo or /council ballots, draft a follow-up with /council discuss, or use /council plan",
     "recovery": "Inspect an unsettled model request",
     "retry-provider": "Authorize a resend at the reviewed turn and cursor",
     "archive-review": "Inspect the verified-prefix archive and uncertain effects",
@@ -1366,11 +1366,12 @@ class WairuAcp:
                     raise _invalid(str(exc)) from exc
                 await bridge.send_text(format_plan(view))
                 return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/plan": plan_address(view)})
-            if command == "/council" and parts[1:2] == ["memo"]:
-                from wairu.cli.commands.council import council_memo_command
+            if command == "/council" and parts[1:2] in (["memo"], ["ballots"]):
+                from wairu.cli.commands.council import council_ballots_command, council_memo_command
 
                 try:
-                    text = await council_memo_command(parts[2] if len(parts) > 2 else "", self.journal, self.workspace)
+                    read = council_memo_command if parts[1] == "memo" else council_ballots_command
+                    text = await read(parts[2] if len(parts) > 2 else "", self.journal, self.workspace)
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise _invalid(str(exc)) from exc
                 await bridge.send_text(text)

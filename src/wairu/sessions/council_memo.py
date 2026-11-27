@@ -71,6 +71,64 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
     return {**report, "sha256": contract_digest(report)}
 
 
+def select_council_ballots(memo, *, round_number=None, seat=None):
+    """Select ballots from an already verified private memo and keep their seal address."""
+    if memo.get("profile") != "private" or "source" not in memo:
+        raise ValueError("Ballot inspection requires a private council memo.")
+    rounds = memo["rounds"]
+    if not rounds:
+        raise ValueError("This council has no sealed rounds.")
+    number = len(rounds) if round_number is None else round_number
+    if not 1 <= number <= len(rounds):
+        raise ValueError(f"Choose a sealed round from 1 to {len(rounds)}.")
+    record = rounds[number - 1]
+    seats = record["seats"]
+    if seat is not None:
+        match = next((row for row in seats if row["label"] == seat), None)
+        if match is None:
+            match = next((row for row in seats if str(row["seat"]) == str(seat)), None)
+        if match is None:
+            raise ValueError("Choose a named or numbered seat from that sealed round.")
+        seats = [match]
+    return {**record, "seats": seats, "options": memo["options"], "source": memo["source"],
+            "schema": "wairu.council.ballots.v1"}
+
+
+def format_council_ballots(report):
+    options = {option["number"]: option["label"] for option in report["options"]}
+    source = report["source"]
+    lines = [
+        f"Council {source['id']} · memo #{source['memo_seq']}",
+        f"Round {report['round']} · brief {report['brief_revision']} · seal #{report['seal_seq']}",
+        f"Seal SHA-256 {report['seal_sha256']}",
+        report["question"],
+        "Tally · " + " · ".join(f"{options[number]} ({votes})" for number, votes in enumerate(report["votes"], 1)),
+    ]
+    recommendation = options.get(report["recommendation"])
+    lines.append(f"Outcome · {report['status']}" + (f" · Recommendation {recommendation}" if recommendation else ""))
+    for vote in report["seats"]:
+        name = f"Seat {vote['seat']} · {vote['label']}"
+        stance = options.get(vote["choice"], vote["status"].replace("_", " "))
+        lines.extend(("", f"{name} · {stance}" + (" · dissent" if vote["dissent"] else "")))
+        if prior := vote.get("carried_from_round"):
+            lines.append(f"Carried from round {prior}")
+        if route := vote.get("resolved_route"):
+            lines.append(f"Served by · {route}")
+        if usage := vote.get("usage"):
+            lines.append(f"Saved ballot tokens · {usage.get('prompt_tokens', 'unknown')} in / "
+                         f"{usage.get('completion_tokens', 'unknown')} out")
+        if failure := vote.get("provider_failure"):
+            lines.append(format_provider_failure(failure))
+        if ballot := vote.get("ballot"):
+            for key, label in zip(_VOTE_TEXT, ("Rationale", "Objection", "Verification"), strict=True):
+                lines.extend(("", label, ballot[key]))
+        else:
+            lines.append("No ballot recorded for this seat.")
+        for citation in vote["citations"]:
+            lines.append(f"Claim {citation['claim']} → passage {citation['passage']} · {citation['field'].replace('_', ' ')}")
+    return "".join(char for char in "\n".join(lines) if char.isprintable() or char in "\n\t")
+
+
 def _discussion_excerpt(value: str, size: int) -> str:
     text = " ".join("".join(ch if ch.isprintable() else " " for ch in value).split())
     data = text.encode()

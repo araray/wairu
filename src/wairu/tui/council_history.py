@@ -10,7 +10,11 @@ from avui.widgets import Label, Stack, TextBuffer, TextView, TextWrap
 
 from wairu.host.job_access import plain_output
 from wairu.sessions.council_comparison import MAX_COMPARED_COUNCILS, format_council_comparison
-from wairu.sessions.council_memo import format_council_memo
+from wairu.sessions.council_memo import (
+    format_council_ballots,
+    format_council_memo,
+    select_council_ballots,
+)
 from wairu.sessions.session_plans import format_plan
 from wairu.tui.trace_browser import TraceEntryList
 
@@ -31,6 +35,7 @@ class CouncilHistory(Stack):
         self.loading = self.memo = self.selected = None
         self.memo_text = ""
         self.plan = None
+        self.ballot_round = self.ballot_seat = None
         self.choosing_option = False
         self.title = Label("")
         self.selection = TraceEntryList(self.activate, self._toggle_comparison_mark, identifier="council-history-entries")
@@ -72,6 +77,10 @@ class CouncilHistory(Stack):
                     self.loading = asyncio.create_task(self._open_comparison(tuple(self.marked.values())))
                 else:
                     self.hint.set_text("Mark at least two decisions with Space.")
+        elif key in ("[", "]") and self.ballot_round is not None:
+            number = self.ballot_round + (1 if key == "]" else -1)
+            if 1 <= number <= len(self.memo["rounds"]):
+                self._show_ballots(number, self.ballot_seat)
         else:
             return
         context.mark_handled()
@@ -86,6 +95,7 @@ class CouncilHistory(Stack):
         self.page, self.memo = page, None
         self.comparing = False
         self.plan = None
+        self.ballot_round = self.ballot_seat = None
         self.choosing_option = False
         self.title.set_text(f"Council history · {self.scope}")
         self.details.set_visibility(Visibility.HIDDEN)
@@ -115,7 +125,7 @@ class CouncilHistory(Stack):
         self._focus_selection()
 
     def back(self):
-        if self.plan is not None or self.choosing_option:
+        if self.plan is not None or self.choosing_option or self.ballot_round is not None:
             self._show_memo(self.memo, self.selected)
         else:
             self.show_page(self.page, selected=self.selected)
@@ -165,6 +175,10 @@ class CouncilHistory(Stack):
             self.add_to_draft(self, self.memo)
         elif key == "reuse-roster":
             self.reuse_roster(self, self.memo)
+        elif key == "ballots":
+            self._show_ballots(len(self.memo["rounds"]))
+        elif isinstance(key, str) and key.startswith("ballot:") and self.ballot_round is not None:
+            self._show_ballots(self.ballot_round, int(key.partition(":")[2]))
         elif isinstance(key, str) and key.startswith("sources:") and self.memo is not None and self.open_evidence:
             self.open_evidence(self, self.memo, int(key.partition(":")[2]))
         elif key == "preview-plan":
@@ -213,6 +227,7 @@ class CouncilHistory(Stack):
     def _show_memo(self, memo, identifier):
         self.memo, self.selected = memo, identifier
         self.plan = None
+        self.ballot_round = self.ballot_seat = None
         self.choosing_option = False
         rows = [{"id": "attach", "label": "Add decision to draft"}]
         if self.preview_plan is not None and memo["status"] in {"advisory", "unresolved"}:
@@ -224,8 +239,32 @@ class CouncilHistory(Stack):
                 {"id": f"sources:{record['round']}", "label": f"Inspect round {record['round']} sources"}
                 for record in reversed(memo["rounds"]) if any(seat["citations"] for seat in record["seats"])
             )
+        if memo["rounds"]:
+            rows.append({"id": "ballots", "label": "Inspect sealed ballots"})
         rows.append({"id": "back", "label": "Back to decisions"})
         self._show_details("Council decision memo", self.memo_text, rows, "Tab to scroll memo · Esc goes back")
+
+    def _show_ballots(self, number, seat=None):
+        report = select_council_ballots(self.memo, round_number=number)
+        options = {option["number"]: option["label"] for option in report["options"]}
+        seats = report["seats"]
+        position = next((i for i, row in enumerate(seats) if row["seat"] == seat), 0)
+        vote = seats[position] if seats else None
+        self.ballot_round, self.ballot_seat = number, vote["seat"] if vote else None
+        rows = []
+        for row in seats:
+            stance = options.get(row["choice"], row["status"].replace("_", " "))
+            label = f"Seat {row['seat']} · {row['label']} · {stance}" + (" · dissent" if row["dissent"] else "")
+            rows.append({"id": f"ballot:{row['seat']}", "label": " ".join(plain_output(label).split())})
+        if self.open_evidence is not None and any(row["citations"] for row in seats):
+            rows.append({"id": f"sources:{number}", "label": f"Inspect round {number} sources"})
+        rows.append({"id": "back", "label": "Back to memo"})
+        detail = format_council_ballots({**report, "seats": [vote] if vote else []})
+        rounds = len(self.memo["rounds"])
+        shortcut = "[/] rounds · " if rounds > 1 else ""
+        self._show_details(f"Council ballots · round {number}/{rounds}", detail, rows,
+                           f"Enter inspects seat · {shortcut}Tab reads · Esc memo")
+        self.selection.move_cursor(position)
 
     def _show_plan_choices(self):
         self.choosing_option = True

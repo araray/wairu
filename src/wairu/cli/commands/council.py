@@ -494,6 +494,28 @@ def export_memo(
         raise typer.BadParameter(str(exc)) from exc
 
 
+def _ballots_output(journal, workspace, council_id, seat, round_number, json_output):
+    from wairu.sessions.council_memo import format_council_ballots, select_council_ballots
+
+    memo = read_council_memo(journal, workspace, council_id)
+    report = select_council_ballots(memo, round_number=round_number, seat=seat)
+    return json.dumps(report, ensure_ascii=True, indent=2) if json_output else format_council_ballots(report)
+
+
+@app.command("ballots")
+def ballots(
+    council_id: str,
+    seat: str | None = typer.Argument(None, help="Exact seat name or number. Omit to show all seats."),
+    round_number: int | None = typer.Option(None, "--round", min=1, help="Defaults to the latest sealed round."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Inspect the saved ballots and seal for one round of a closed council."""
+    try:
+        typer.echo(_ballots_output(default_journal(), str(Path.cwd().resolve()), council_id, seat, round_number, json_output))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 def _discussion_text(journal, workspace, council_id, session, focus, *, owning_session=None):
     if owning_session is not None and session not in (None, owning_session):
         raise ValueError("Use the current conversation for the latest council decision.")
@@ -2277,7 +2299,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, poll, polls, plan, memo, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show, diff, compare, rank, timeline or usage")
+        raise ValueError("Use /council run, poll, polls, plan, memo, ballots, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show, diff, compare, rank, timeline or usage")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -2290,6 +2312,12 @@ async def council_memo_command(args, journal, workspace):
     _, context = _council_context(["memo", *shlex.split(args)])
     with context:
         return await _memo_in_terminal(journal, workspace, context.params)
+
+
+async def council_ballots_command(args, journal, workspace):
+    _, context = _council_context(["ballots", *shlex.split(args)])
+    with context:
+        return await asyncio.to_thread(_ballots_output, journal, workspace, **context.params)
 
 
 async def _memo_in_terminal(journal, workspace, parameters):
@@ -2384,6 +2412,7 @@ async def council_command(
             "Use --min-votes N and --require-seat NAME to set quorum for an explicit roster. "
             "Use /council usage ID to inspect spend and token usage for one council. "
             "Use /council memo ID [--shareable] [--retain-artifacts] to export a closed decision. "
+            "Use /council ballots ID [SEAT] [--round N] to inspect a sealed round. "
             "Use /council rank ID to compare first-round ballots before revealing their authors. "
             "Use /council discuss [ID|latest] [--focus TEXT] to draft a follow-up in chat. "
             "Use /council plan ID or /council plan latest to preview a sealed decision as a reviewable session plan. "
@@ -2418,6 +2447,8 @@ async def council_command(
     with context:
         if verb == "memo":
             return await _memo_in_terminal(default_journal(), str(Path.cwd().resolve()), context.params)
+        if verb == "ballots":
+            return await asyncio.to_thread(_ballots_output, default_journal(), str(Path.cwd().resolve()), **context.params)
         if verb == "discuss":
             text = await asyncio.to_thread(_discussion_text, default_journal(), str(Path.cwd().resolve()),
                                            **context.params, owning_session=session.session_id)

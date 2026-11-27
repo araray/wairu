@@ -144,6 +144,9 @@ async def test_sealed_council_memo_becomes_a_reviewable_plan_without_new_model_c
         text = _messages(editor, "agent_message_chunk")
         assert "Council decision memo" in text and "dissent" in text
         assert objection not in text and question not in text
+        await _prompt(connection, owner, f"/council ballots {council} skeptic --json")
+        ballots_report = json.loads(_messages(editor, "agent_message_chunk")[len(text):])
+        assert ballots_report["seats"] == [skeptic] and ballots_report["seal_sha256"] == source["seal_sha256"]
         assert "skeptic · hold" in preview["markdown"] and objection in preview["markdown"]
         assert "Verify the rollback returns value 1." in preview["markdown"]
         assert (await asyncio.to_thread(read_plan, journal, str(workspace), owner))["state"] == "inactive"

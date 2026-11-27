@@ -1978,7 +1978,7 @@ class REPLCommandHandler:
 
     @command(
         "council",
-        options=("ask", "compare", "diff", "discuss", "history", "history --workspace", "index-search", "index-search-revoke", "inspect",
+        options=("ask", "ballots", "compare", "diff", "discuss", "history", "history --workspace", "index-search", "index-search-revoke", "inspect",
                  "list", "memo", "pause", "plan", "poll", "polls", "presets", "rank",
                  "reads", "requests", "resume", "review", "roles", "run", "show", "sources", "timeline", "usage",
                  "workgroup", "workgroups"),
@@ -1992,6 +1992,7 @@ class REPLCommandHandler:
               "/council ask --worktree ID [--verification SEQ]     Review the committed diff and verifier results\n"
               "Use --question-file PATH to read a written brief.\n"
               "/council history [--workspace]    Browse sealed decisions\n"
+              "/council ballots ID [SEAT] [--round N]    Inspect a sealed round's ballots\n"
               "/council compare ID[@ROUND] ID[@ROUND] [MORE...]    Compare recorded decisions\n"
               "/council rank ID    Review and rank independent first-round ballots"),
     )

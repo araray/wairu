@@ -4369,6 +4369,18 @@ Use `/artifacts decision` to find retained memos in AVUI, or open a known
 catalog with `wairu artifact list decision CATALOG_ID --tui`. Both files can
 also be read or exported by a read-only companion host for the workspace.
 
+### Inspect individual council ballots
+
+Open a closed decision from `/council history` in AVUI and select **Inspect
+sealed ballots**. Pick a seat to read its rationale, objection, and proposed
+check alongside the round's tally and seal. Use `[` and `]` to move between
+sealed rounds, keeping the chosen seat when present. **Inspect round sources**
+opens the recorded passages when the round has citations. Esc returns to the memo.
+
+Use `/council ballots ID [SEAT] [--round N]` or `wairu council ballots ID`
+to read the same records. The latest sealed round is the default. `SEAT` is a
+name or number. Add `--json` for the seal hash and exact seat fields.
+
 ### Bring a council decision into chat
 
 Use `/council discuss` to draft a question about the latest sealed decision in

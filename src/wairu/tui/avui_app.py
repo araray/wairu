@@ -2717,10 +2717,11 @@ class WairuAvui:
                 if self._closing or self.council_history is not history or history.memo is not memo:
                     return
 
-                def back_to_memo():
+                def back_to_history():
                     asyncio.get_running_loop().call_soon(self._return_from_council_evidence, evidence, history)
 
-                evidence = CouncilEvidence(snapshot, back_to_memo, close_label="Back to decision memo")
+                label = "Back to ballots" if history.ballot_round is not None else "Back to decision memo"
+                evidence = CouncilEvidence(snapshot, back_to_history, close_label=label)
                 self._mount_view(evidence.root, evidence.selection, covered=history)
                 self.evidence = evidence
                 return

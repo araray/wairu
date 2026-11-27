@@ -72,7 +72,7 @@ async def test_sealed_council_history_pages_by_completion_within_its_scope(tmp_p
 
 
 async def test_private_and_shareable_memos_use_the_same_closed_roster(tmp_path):
-    from wairu.cli.commands.council import council_discussion_command, council_memo_command
+    from wairu.cli.commands.council import council_ballots_command, council_discussion_command, council_memo_command
     from wairu.repl.artifact_commands import parse_artifact_command
     from wairu.sessions.produced_artifacts import produced_catalog_page
 
@@ -91,6 +91,14 @@ async def test_private_and_shareable_memos_use_the_same_closed_roster(tmp_path):
     assert private["known_usage"] == {"input_tokens": 9, "output_tokens": 3, "usage_samples": 1}
     assert [entry["seal_seq"] for entry in private["rounds"]] == [2, 3]
     assert private["rounds"][0]["seats"][0]["citations"][0]["entry_id"] == "private-path"
+    latest = json.loads(await council_ballots_command(f"{writer.id} reviewer-private --json", journal, workspace))
+    assert latest["round"] == 2 and latest["seal_seq"] == 3 and latest["votes"] == [2, 1]
+    assert latest["seats"] == [private["rounds"][1]["seats"][0]]
+    text = await council_ballots_command(f"{writer.id} 1 --round 1", journal, workspace)
+    assert "seal #2" in text and "private objection" in text and "Claim 1 → passage 1" in text
+    assert "maintainer-private" not in text and "raw-private-response" not in text
+    with pytest.raises(ValueError, match="Choose a named or numbered seat"):
+        await council_ballots_command(f"{writer.id} absent", journal, workspace)
     markdown = format_council_memo(private)
     assert "Original private question" in markdown and "Revised private question" in markdown
     assert "private objection" in markdown and "private verifier" in markdown
