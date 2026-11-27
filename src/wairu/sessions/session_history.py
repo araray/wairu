@@ -609,6 +609,30 @@ def select_session(journal, workspace: str, parent: str) -> SessionSelection:
     return SessionSelection(row["session_id"], row["resume_turn_id"])
 
 
+def latest_settled_history(journal, workspace: str, parent: str, session_id: str) -> dict | None:
+    """Return the last verified model history prefix for this conversation binding."""
+    try:
+        with journal.transaction() as db:
+            row = db.execute(f"""
+                SELECT json_extract(attempt.body,'$.fork_boundary') AS boundary
+                FROM streams s
+                JOIN events opening ON opening.stream=s.id AND opening.seq=1
+                JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
+                JOIN events attempt ON attempt.stream=s.id AND attempt.seq=(
+                    SELECT e.seq FROM events e WHERE e.stream=s.id AND e.seq<closing.seq
+                        AND e.kind IN ('attempt.settled','attempt.reconciled') ORDER BY e.seq DESC LIMIT 1
+                )
+                WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+                    AND json_extract(opening.body,'$.llmcore_session_id')=?
+                    AND json_extract(closing.body,'$.session_id')=?
+                    AND json_type(attempt.body,'$.fork_boundary')='object'
+                ORDER BY closing.rowid DESC LIMIT 1
+            """, (workspace, parent, session_id, session_id)).fetchone()
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+    return json.loads(row["boundary"]) if row else None
+
+
 def recorded_display_turns(journal, workspace: str, parent: str, session_id: str | None, *,
                            before_turn=None, include_tool_texts=True, limit=-1) -> list[dict]:
     """Read settled operator messages for a parent or one of its native sessions."""

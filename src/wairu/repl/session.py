@@ -62,6 +62,7 @@ from wairu.sessions.coding_receipts import (
     pending_interactive,
     saved_history,
     valid_llmcore_bootstrap,
+    verify_settled_history,
 )
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.deferred_tools import tool_schema_budget_from_config
@@ -1010,6 +1011,14 @@ class REPLSession:
         except UnsettledTurn as e:
             if renderer is not None:
                 renderer.stop()
+            if e.state == "conversation_history_changed" and submission is None:
+                self._turn_count -= 1
+                self._transcript.pop()
+                if selected_skill is None:
+                    if self.can_edit_terminal_draft:
+                        self._next_prompt_draft = message
+                    elif restore := getattr(self._ui, "restore_unsent_draft", None):
+                        restore(message)
             self._recorded_error(e, attempt=self._provider_attempts.since(previous_attempt))
             return False
         except Exception as e:
@@ -1627,6 +1636,8 @@ class REPLSession:
             raise ValueError(f"Resume the pending turn with wairu run --resume-turn {pending}")
         if (archive := await self._find_archive_binding()) and archive["destination_session"] != self.llmcore_session_id:
             raise ValueError("Reopen this session to inspect context on its archived continuation")
+        if self._record_coding_turns and (boundary := await self._settled_history_boundary()):
+            await saved_history(self._llmcore, self.llmcore_session_id, settled_boundary=boundary)
 
         workspace = Path.cwd().resolve()
         pool = balance = None
@@ -1718,9 +1729,16 @@ class REPLSession:
         finally:
             swarm.set_enabled(False)
 
+    async def _settled_history_boundary(self):
+        from wairu.sessions.session_history import latest_settled_history
+
+        return await asyncio.to_thread(
+            latest_settled_history, default_journal(), str(Path.cwd().resolve()), self.session_id, self.llmcore_session_id,
+        )
+
     async def _open_recorded_turn(
-        self, display_prompt, prompt, system_prompt, options, *, submission=None, memory_recall=None, swarm_task=False,
-        staged_images=(),
+        self, display_prompt, prompt, system_prompt, options, *, history, submission=None, memory_recall=None,
+        swarm_task=False, staged_images=(),
     ):
         from wairu.sessions.automatic_compaction import compaction_policy
         from wairu.sessions.coding_receipts import EDITOR_HANDOFF_VERSION
@@ -1803,9 +1821,6 @@ class REPLSession:
                 instruction_options["workspace_instructions"] = await asyncio.to_thread(
                     capture_workspace_instructions, Path.cwd(),
                 )
-            history = await saved_history(
-                self._llmcore, self.llmcore_session_id, allow_empty=True, for_archive=True,
-            )
             questions = {}
             if version := self._interactive_question_version(planning):
                 questions = {"interactive_questions": True, "question_version": version}
@@ -2461,6 +2476,12 @@ class REPLSession:
         # feed-back loop and prompts interactively for approval-required tools.
         if self._tool_dispatcher is not None:
             try:
+                history = None
+                if self._record_coding_turns:
+                    history = await saved_history(
+                        self._llmcore, self.llmcore_session_id, allow_empty=True, for_archive=True,
+                        settled_boundary=await self._settled_history_boundary(),
+                    )
                 # F6: recall long-term memories relevant to this message and
                 # inject them as a delimited context section (empty unless
                 # [wairu.memory] long_term is enabled AND results exist).
@@ -2523,7 +2544,7 @@ class REPLSession:
                 recall = (observation, recalled_block, recall_slot) if isinstance(observation, dict) else None
                 if self._record_coding_turns:
                     return await self._open_recorded_turn(
-                        user_message, message, system_prompt, run_kwargs,
+                        user_message, message, system_prompt, run_kwargs, history=history,
                         **({"submission": submission} if submission is not None else {}),
                         **({"memory_recall": recall} if recall else {}),
                         **({"swarm_task": True} if swarm_task else {}),
@@ -4460,7 +4481,10 @@ class REPLSession:
         chat_session = None
         if self._llmcore is not None:
             try:
-                chat_session = await self._llmcore.get_session(self.llmcore_session_id)
+                native = await self._llmcore.get_session(self.llmcore_session_id)
+                if self._record_coding_turns and (boundary := await self._settled_history_boundary()):
+                    verify_settled_history(self._llmcore, native.messages, boundary)
+                chat_session = native
             except Exception as exc:
                 logger.debug("Native transcript unavailable (%s)", type(exc).__name__)
 

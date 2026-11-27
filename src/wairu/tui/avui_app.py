@@ -4439,6 +4439,10 @@ class WairuAvui:
             self._running_tools.clear()
             self._settle_stream(TranscriptStatus.COMPLETE)
 
+    def restore_unsent_draft(self, draft: str) -> None:
+        if not self._closing and not self.composer.value and self.composer.paste(draft):
+            self.notices.waiting("Draft kept in the composer.")
+
     def _retry_owner(self, grant="accept_attached_retries"):
         swarm = getattr(self.session, "_swarm", None)
         if (

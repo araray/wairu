@@ -251,6 +251,9 @@ If the provider client is unavailable, Wairu can still display and export the
 settled prompts, replies, and delivered steering recorded for the selected
 workspace conversation and history. Restoring a provider with `/auth` or
 `/model` lets later prompts use the saved model history.
+If a recorded reply's model history is missing, has changed, or belongs to
+a different store, Wairu keeps the saved transcript readable and stops before
+sending a new turn. Reopen under the original store to continue that history.
 
 Search matches settled user and assistant text, including delivered steering
 and visible assistant messages from settled tool rounds. Steering becomes

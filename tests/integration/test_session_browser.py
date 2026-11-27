@@ -65,6 +65,20 @@ def test_installed_avui_reopens_recorded_display_while_provider_is_unavailable(t
             assert peer.process.wait(timeout=15) == 0
 
         before = len(script.requests)
+        original_profile = profile.read_bytes()
+        profile.write_bytes(original_profile.replace(str(tmp_path / "sessions").encode(),
+                                                     str(tmp_path / "wrong-store").encode()))
+        with Peer([*command, "--resume", "orchid"], env, workspace, 45, tmp_path / "wrong-store.log") as peer:
+            peer.terminal(answers[0].encode())
+            peer.terminal(answers[1].encode())
+            peer.send(b"Keep this unsent orchid draft.\r")
+            markers = {b"original llmcore session store", b"Draft kept in the composer."}
+            markers.remove(peer.terminal(*markers))
+            peer.terminal(*markers)
+            peer.kill()
+        assert len(script.requests) == before
+        profile.write_bytes(original_profile)
+
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         add_turn(journal, "newer", "An unrelated task", "Unrelated answer", workspace=str(workspace))
         del env["OFFLINE_TRANSCRIPT_FIXTURE_KEY"]

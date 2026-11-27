@@ -202,24 +202,53 @@ class ProgramApprovalRequired(UnsettledTurn):
         super().__init__("program_approval_pending", f"Review the {tool} offer for {step} in workflow {workflow_id}")
 
 
-async def saved_history(client, session_id, *, allow_empty=False, for_archive=False) -> dict:
+async def saved_history(client, session_id, *, allow_empty=False, for_archive=False, settled_boundary=None) -> dict:
     from llmcore.exceptions import SessionNotFoundError
 
     try:
         session = await client.get_session(session_id)
         messages = session.messages
     except SessionNotFoundError as exc:
-        if not allow_empty:
+        if not allow_empty and settled_boundary is None:
             raise UnsettledTurn("history_unavailable", "The saved llmcore session is unavailable") from exc
         messages = []
     except Exception as exc:
         raise UnsettledTurn("history_unavailable", "Recorded turns require readable llmcore session history") from exc
-    if not messages and not allow_empty:
+    if not messages and not allow_empty and settled_boundary is None:
         raise UnsettledTurn("history_unavailable", "The saved llmcore session is empty")
     receipt = history_receipt(messages)
     if for_archive:
         receipt["archive_digest"] = history_receipt(messages, exclude_tokens=True)["digest"]
+    if settled_boundary is not None:
+        verify_settled_history(client, messages, settled_boundary, archive_digest=receipt.get("archive_digest"))
     return receipt
+
+
+def verify_settled_history(client, messages, boundary, *, archive_digest=None):
+    from wairu.sessions.coding_archive import storage_binding
+
+    try:
+        same_store = storage_binding(client) == boundary["storage"]
+    except ValueError:
+        same_store = False
+    if not same_store:
+        raise UnsettledTurn(
+            "conversation_history_changed", "Reopen this conversation with its original llmcore session store.",
+        )
+    expected = boundary["count"]
+    if len(messages) < expected:
+        raise UnsettledTurn(
+            "conversation_history_changed", "The saved model history is missing or shorter than the recorded conversation. "
+            "Restore the model history or use /new to start a fresh conversation.",
+        )
+    digest = archive_digest if len(messages) == expected else None
+    if digest is None:
+        digest = history_receipt(messages[:expected], exclude_tokens=True)["digest"]
+    if digest != boundary["digest"]:
+        raise UnsettledTurn(
+            "conversation_history_changed", "The saved model history differs from the recorded conversation. "
+            "Restore the model history or use /new to start a fresh conversation.",
+        )
 
 
 def history_receipt(messages, *, exclude_tokens=False) -> dict:

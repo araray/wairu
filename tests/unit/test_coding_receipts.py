@@ -19,6 +19,7 @@ from wairu.sessions.coding_receipts import (
     decide_interactive_approval,
     history_receipt,
     reconcile_edit,
+    saved_history,
     valid_single_editor_offer,
     workspace_edit_review,
 )
@@ -26,6 +27,34 @@ from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.mutation_preview import MutationPreview, compute_mutation_preview
 from wairu.sessions.process_jobs import READ_SWARM_RESULT, SWARM_REVIEW_TOOLS
 from wairu.sessions.tool_dispatch import _swarm_review_admitted, tool_outcome_ok
+
+
+async def test_saved_history_requires_the_recorded_prefix_even_when_a_new_turn_allows_empty_history():
+    from llmcore.exceptions import SessionNotFoundError
+    from llmcore.models import Message
+
+    from wairu.sessions.coding_archive import storage_binding
+
+    storage = {"type": "json", "path": "original"}
+    messages = [Message(role="user", content="Original prompt"), Message(role="assistant", content="Saved reply")]
+    reader = AsyncMock(return_value=SimpleNamespace(messages=messages))
+    client = SimpleNamespace(get_runtime_config=lambda _: storage, get_session=reader)
+    boundary = {**history_receipt(messages, exclude_tokens=True), "storage": storage_binding(client)}
+
+    reader.return_value.messages = [*messages, Message(role="user", content="An appended message")]
+    assert (await saved_history(client, "owner", allow_empty=True, settled_boundary=boundary))["count"] == 3
+
+    storage["path"] = "different"
+    with pytest.raises(UnsettledTurn, match="original llmcore session store"):
+        await saved_history(client, "owner", allow_empty=True, settled_boundary=boundary)
+    storage["path"] = "original"
+
+    reader.return_value.messages = [messages[0], Message(role="assistant", content="Replaced reply")]
+    with pytest.raises(UnsettledTurn, match="differs from the recorded conversation"):
+        await saved_history(client, "owner", allow_empty=True, settled_boundary=boundary)
+    reader.side_effect = SessionNotFoundError("owner")
+    with pytest.raises(UnsettledTurn, match="missing or shorter"):
+        await saved_history(client, "owner", allow_empty=True, settled_boundary=boundary)
 
 
 def test_shell_repeat_signature_requires_complete_output_and_keeps_legacy_policy():
