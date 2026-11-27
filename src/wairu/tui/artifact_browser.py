@@ -15,11 +15,12 @@ from avui.widgets import (
     Stack,
     TextBuffer,
     TextBufferConfig,
+    TextInput,
     TextView,
     TextWrap,
 )
 
-from wairu.host.artifact_access import format_artifact_page, visible_artifact_text
+from wairu.host.artifact_access import format_artifact_page, is_text_artifact, visible_artifact_text
 from wairu.repl.artifact_commands import catalog_label
 from wairu.tui.artifact_images import (
     IMAGE_FORMATS,
@@ -34,6 +35,17 @@ def _label(record):
     return visible_artifact_text(record.get("label") or f"Step {record.get('step', '?')} · {record.get('stream', 'output')}")
 
 
+class _ArtifactQuery(TextInput):
+    def __init__(self, search):
+        super().__init__(WidgetConfig("artifact-search", tab_index=3))
+        self.search = search
+        self.set_max_length(256)
+        self.set_placeholder("Find literal text")
+
+    def submit(self):
+        return self.search(self.value)
+
+
 class ArtifactBrowser(Stack):
     def __init__(self, access, first, close):
         self.access = access
@@ -43,6 +55,9 @@ class ArtifactBrowser(Stack):
         self.selected = None
         self.offsets = []
         self.next_offset = None
+        self.search_literal = None
+        self.search_starts = []
+        self.next_match = None
         self.lookup = None
         self.router = self.key_handler = None
         self.title = Label("Retained artifacts")
@@ -55,7 +70,9 @@ class ArtifactBrowser(Stack):
         self.detail.set_selectable(True)
         self.detail.set_wrap(TextWrap.CHAR)
         self.image = CanvasWidget(WidgetConfig("artifact-image"))
-        self.body = Stack(self.detail, self.image)
+        self.query = _ArtifactQuery(self._submit_search)
+        self.query.set_visibility(Visibility.HIDDEN)
+        self.body = Stack(self.query, self.detail, self.image)
         super().__init__(self.title, self.selection, self.status, self.body, id="artifact-browser")
         self._catalog_view()
 
@@ -72,10 +89,37 @@ class ArtifactBrowser(Stack):
         super().on_unmount()
 
     def _key(self, context):
-        payload = context.event.payload
-        if isinstance(payload, dict) and payload.get("key") == "Esc":
-            self.close()
-            context.mark_handled()
+        key = context.event.payload.get("key")
+        if key in {"Esc", "Escape"}:
+            if self.query.visibility is Visibility.VISIBLE:
+                if self.lookup is not None:
+                    pending, self.lookup = self.lookup, None
+                    pending.cancel()
+                self._close_query()
+            else:
+                self.close()
+        elif key == "Ctrl+F" and self.lookup is None and is_text_artifact(self.selected):
+            if self.query.visibility is Visibility.HIDDEN:
+                self.query.set_value(self.search_literal or "")
+                self.query.set_visibility(Visibility.VISIBLE)
+                self.body.set_tracks([Length.cells(1), Length.fill(), Length.cells(0)])
+                self.status.set_text("Enter finds · Esc returns")
+            self.tree.focus_manager.request_focus(self.query, "artifact-search")
+        else:
+            return
+        context.mark_handled()
+        context.prevent_default()
+        context.stop_propagation()
+
+    def _close_query(self):
+        self.query.set_visibility(Visibility.HIDDEN)
+        self.body.set_tracks([Length.cells(0), Length.fill(), Length.cells(0)])
+        self.tree.focus_manager.request_focus(self.selection, "artifact-search-return")
+        self._byte_controls()
+
+    def _byte_controls(self):
+        find = " · Ctrl+F Find" if is_text_artifact(self.selected) else ""
+        self.status.set_text(f"↑↓ Select · Enter Open{find} · Tab Scroll text · Esc Close")
 
     def _rows(self, rows):
         rows.append({"id": "close", "label": "Close artifacts"})
@@ -87,7 +131,7 @@ class ArtifactBrowser(Stack):
         self.image.set_paint_callback(None)
         self.image.set_visibility(Visibility.HIDDEN)
         self.detail.set_visibility(Visibility.VISIBLE)
-        self.body.set_tracks([Length.fill(), Length.cells(0)])
+        self.body.set_tracks([Length.cells(int(self.query.visibility is Visibility.VISIBLE)), Length.fill(), Length.cells(0)])
         self.detail.set_text(text)
         self.detail.scroll_to_line(0)
 
@@ -105,10 +149,11 @@ class ArtifactBrowser(Stack):
         ))
         self.detail.set_visibility(Visibility.HIDDEN)
         self.image.set_visibility(Visibility.VISIBLE)
-        self.body.set_tracks([Length.cells(0), Length.fill()])
+        self.body.set_tracks([Length.cells(0), Length.cells(0), Length.fill()])
 
     def _catalog_view(self):
         self.selected = None
+        self.search_literal = None
         self.title.set_text(f"Retained artifacts · journal #{self.catalog['through_seq']}")
         self.status.set_text("↑↓ Select · Enter Open · Esc Close")
         rows = [
@@ -126,7 +171,7 @@ class ArtifactBrowser(Stack):
     def activate(self, key):
         if key == "close":
             self.close()
-        elif self.lookup is None:
+        elif self.lookup is None and self.query.visibility is Visibility.HIDDEN:
             if key == "catalog":
                 self._catalog_view()
             elif key == "earlier":
@@ -142,6 +187,11 @@ class ArtifactBrowser(Stack):
                 self.lookup = asyncio.create_task(self._load_image(self.selected))
             elif key == "view-bytes":
                 self.lookup = asyncio.create_task(self._load_bytes(self.selected, [0]))
+            elif key == "return-bytes":
+                self.lookup = asyncio.create_task(self._load_bytes(self.selected, self.offsets))
+            elif key in {"next-match", "previous-match"}:
+                starts = self.search_starts[:-1] if key == "previous-match" else [*self.search_starts, self.next_match]
+                self.lookup = asyncio.create_task(self._load_search(self.search_literal, starts))
             else:
                 record = next(item for item in self.catalog["artifacts"] if item["artifact_id"] == key)
                 operation = self._load_image(record) if record.get("media_type") in IMAGE_FORMATS else self._load_bytes(record, [0])
@@ -195,6 +245,7 @@ class ArtifactBrowser(Stack):
             self._text(str(exc))
         else:
             self.selected, self.offsets = record, offsets
+            self.search_literal = None
             self.next_offset = None if display_end == metadata["retained_bytes"] else display_end
             rows = []
             if self.next_offset is not None:
@@ -215,8 +266,48 @@ class ArtifactBrowser(Stack):
                 f"SHA-256 {metadata['sha256']}\n\n{text or '(empty artifact)'}"
             )
         finally:
-            self.status.set_text("↑↓ Select · Enter Open · Tab Scroll text · Esc Close")
+            self._byte_controls()
             self.lookup = None
+
+    def _submit_search(self, literal):
+        if self.lookup is not None or self.query.visibility is Visibility.HIDDEN:
+            return False
+        if not literal:
+            self.status.set_text("Enter text to find")
+            return False
+        self.lookup = asyncio.create_task(self._load_search(literal, [0]))
+        return True
+
+    async def _load_search(self, literal, starts):
+        record, offset = self.selected, starts[-1]
+        try:
+            self.status.set_text("Searching verified bytes…")
+            result, data = await self.access.find(record["artifact_id"], literal, offset=offset, expected=record["sha256"])
+        except (OSError, ValueError) as exc:
+            self.status.set_text(visible_artifact_text(str(exc)))
+        else:
+            if self.query.visibility is Visibility.VISIBLE:
+                self._close_query()
+            self.search_literal, self.search_starts = literal, starts
+            self.next_match = result["next_match_offset"]
+            rows = []
+            if self.next_match is not None:
+                rows.append({"id": "next-match", "label": "Next match"})
+            if len(starts) > 1:
+                rows.append({"id": "previous-match", "label": "Previous match"})
+            rows.append({"id": "return-bytes", "label": "Return to byte view"})
+            self._rows(rows)
+            self._byte_controls()
+            if (match := result["match_start"]) is None:
+                self.title.set_text(f"{_label(record)} · no match")
+                self._text(f"No matching text in retained bytes [{offset}, {record['retained_bytes']}).")
+            else:
+                self.title.set_text(f"{_label(record)} · match bytes [{match}, {result['match_end']})")
+                text, _ = format_artifact_page(result["artifact"], data, result["start"], result["end"])
+                self._text(text)
+        finally:
+            if self.lookup is asyncio.current_task():
+                self.lookup = None
 
 
 class ArtifactLibrary(Stack):

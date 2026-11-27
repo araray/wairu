@@ -13,6 +13,7 @@ from wairu.host.artifacts import CATALOG_LIMIT
 from wairu.host.client import (
     HostConnectionError,
     attach_host,
+    decode_artifact_find,
     decode_artifact_range,
     decode_artifact_transfer_page,
     validate_artifact_catalog,
@@ -26,10 +27,14 @@ def visible_artifact_text(text):
     return "".join(c if c in "\n\t" or unicodedata.category(c)[0] != "C" else repr(c)[1:-1] for c in text)
 
 
+def is_text_artifact(record):
+    media_type = record.get("media_type", "text/plain") if record else ""
+    return media_type.startswith("text/") or media_type == "application/json"
+
+
 def format_artifact_page(record, data, start, end):
     """Render a verified page and keep the next text byte offset on a UTF-8 boundary."""
-    media_type = record.get("media_type", "text/plain")
-    if media_type.startswith("text/") or media_type == "application/json":
+    if is_text_artifact(record):
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         text = decoder.decode(data, final=end == record["retained_bytes"])
         return visible_artifact_text(text), end - len(decoder.getstate()[0])
@@ -77,6 +82,14 @@ class ArtifactAccess:
             params["expected"] = expected
         reply = await self._call("artifact.open", params)
         return decode_artifact_range(reply, self.kind, self.stream_id, identifier, offset, limit, expected)
+
+    async def find(self, artifact_id, literal, *, offset=0, limit=4096, expected=None):
+        identifier = UUID(artifact_id).hex
+        params = {"artifact_id": identifier, "literal": literal, "offset": offset, "limit": limit}
+        if expected is not None:
+            params["expected"] = expected
+        reply = await self._call("artifact.find", params)
+        return decode_artifact_find(reply, self.kind, self.stream_id, identifier, literal, offset, limit, expected)
 
     async def export(self, artifact_id, destination: Path, *, expected=None) -> dict:
         """Publish a fresh file after checking the full retained digest."""

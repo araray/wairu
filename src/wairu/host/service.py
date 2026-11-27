@@ -9,7 +9,7 @@ import sqlite3
 from base64 import b64encode
 from uuid import UUID, uuid4
 
-from wairu.host.artifacts import CATALOG_LIMIT, ArtifactTransfer, artifact_catalog, artifact_range
+from wairu.host.artifacts import CATALOG_LIMIT, ArtifactTransfer, artifact_catalog, artifact_find, artifact_range
 from wairu.host.protocol import (
     MAX_VIEW_BYTES,
     TURN_PROVIDER_PHASES,
@@ -91,7 +91,8 @@ from wairu.sessions.user_questions import question_status, resolve_question
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
          "job.list", "job.read", "job.completions", "job.review-completions",
-         "artifact.list", "artifact.open", "artifact.transfer", "artifact.transfer.page", "workflow.view", "workflow.view.page",
+         "artifact.list", "artifact.open", "artifact.find", "artifact.transfer", "artifact.transfer.page",
+         "workflow.view", "workflow.view.page",
          "workflow.approval.read", "workflow.approval.status", "workflow.timeline",
          "conversation.transcript", "conversation.usage", "conversation.usage.page",
          "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
@@ -734,7 +735,7 @@ class HostService:
                 expected = _digest(params["expected"], "expected")
                 command_id = _stream_id(params["command_id"], "command_id")
                 return apply_peer_authority(self.journal, self.workspace, batch, params["request"], expected, command_id)
-            case "artifact.list" | "artifact.open" | "artifact.transfer":
+            case "artifact.list" | "artifact.open" | "artifact.find" | "artifact.transfer":
                 return self._artifact(method, params)
             case "artifact.transfer.page":
                 return self._artifact_transfer_page(params)
@@ -902,6 +903,7 @@ class HostService:
 
         listing = method == "artifact.list"
         transfer = method == "artifact.transfer"
+        finding = method == "artifact.find"
         if listing:
             require_fields(params, ("kind", "stream_id"), ("after", "through", "limit"))
             after = _number(params.get("after", 0), "after", 0)
@@ -909,7 +911,8 @@ class HostService:
             limit = _number(params.get("limit", CATALOG_LIMIT), "limit", 1, CATALOG_LIMIT)
         else:
             optional = ("expected",) if transfer else ("offset", "limit", "expected")
-            require_fields(params, ("kind", "stream_id", "artifact_id"), optional)
+            required = ("kind", "stream_id", "artifact_id", "literal") if finding else ("kind", "stream_id", "artifact_id")
+            require_fields(params, required, optional)
             artifact = _stream_id(params["artifact_id"], "artifact_id")
             offset = _number(params.get("offset", 0), "offset", 0)
             limit = _number(params.get("limit", 4096), "limit", 1, RANGE_LIMIT)
@@ -939,6 +942,9 @@ class HostService:
             if opened.digests:
                 self._artifact_transfer = opened
             return header
+        if finding:
+            return artifact_find(kind, stream, directory, records, artifact, literal=params["literal"],
+                                 offset=offset, limit=limit, expected=expected)
         return artifact_range(kind, stream, directory, records, artifact, offset=offset, limit=limit, expected=expected)
 
     def _artifact_transfer_page(self, params):

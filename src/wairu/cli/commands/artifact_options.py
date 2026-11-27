@@ -72,11 +72,14 @@ def open_artifact(
     offset: Annotated[int, typer.Option(min=0, help="Zero-based byte offset.")] = 0,
     limit: Annotated[int, typer.Option(min=1, max=RANGE_LIMIT, help="Maximum bytes in this page.")] = 4096,
     expected: ArtifactExpected = None,
+    find: Annotated[str | None, typer.Option("--find", help="Find literal UTF-8 text at or after the offset.")] = None,
 ) -> None:
-    """Read a verified byte range as base64 in a JSON response."""
+    """Read or search verified bytes as base64 in a JSON response."""
     try:
         access = ArtifactAccess(str(Path.cwd().resolve()), kind.value, stream, socket_path=socket_path)
-        response, _ = asyncio.run(access.open(artifact, offset=offset, limit=limit, expected=expected))
+        operation = (access.open(artifact, offset=offset, limit=limit, expected=expected) if find is None else
+                     access.find(artifact, find, offset=offset, limit=limit, expected=expected))
+        response, _ = asyncio.run(operation)
         typer.echo(json.dumps(response, ensure_ascii=False))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -97,10 +100,15 @@ def export_artifact(
         raise typer.BadParameter(str(exc)) from exc
 
 
-def socket_artifact_output(kind, stream, artifact_id, socket_path, offset, limit):
+def socket_artifact_output(kind, stream, artifact_id, socket_path, offset, limit, *, find=None):
     access = ArtifactAccess(str(Path.cwd().resolve()), kind, stream, socket_path=socket_path)
-    reply, _ = asyncio.run(access.open(artifact_id, offset=offset, limit=limit))
+    operation = (access.open(artifact_id, offset=offset, limit=limit) if find is None else
+                 access.find(artifact_id, find, offset=offset, limit=limit))
+    reply, _ = asyncio.run(operation)
+    keys = ("start", "end", "base64")
+    if find is not None:
+        keys += ("match_start", "match_end", "next_match_offset")
     return {
         **{key: value for key, value in reply["artifact"].items() if key != "sequence"},
-        **{key: reply[key] for key in ("start", "end", "base64")},
+        **{key: reply[key] for key in keys},
     }

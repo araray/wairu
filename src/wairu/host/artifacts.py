@@ -12,6 +12,9 @@ from wairu.sessions.produced_artifacts import PRODUCED_KINDS
 from wairu.sessions.tool_artifacts import (
     TRANSFER_CHUNK,
     ArtifactExpired,
+    artifact_search_needle,
+    find_artifact,
+    output_match_fields,
     read_artifact,
     read_artifact_chunk,
     verify_artifact_chunks,
@@ -20,6 +23,7 @@ from wairu.sessions.workflow_artifacts import artifact_state
 
 CATALOG_SCHEMA = "wairu.artifact.catalog.v1"
 RANGE_SCHEMA = "wairu.artifact.range.v1"
+FIND_SCHEMA = "wairu.artifact.find.v1"
 TRANSFER_SCHEMA = "wairu.artifact.transfer.v1"
 TRANSFER_PAGE_SCHEMA = "wairu.artifact.transfer.page.v1"
 CATALOG_LIMIT = 8
@@ -85,11 +89,32 @@ def artifact_range(kind, stream, directory, records, identifier, *, offset, limi
         raise HostError("invalid_params", "Byte offset is outside the retained artifact")
     with _storage_errors():
         payload = read_artifact(directory, record, offset, limit)
+    return _artifact_page(RANGE_SCHEMA, kind, stream, sequence, record, offset, payload)
+
+
+def artifact_find(kind, stream, directory, records, identifier, *, literal, offset, limit, expected):
+    sequence, record = _select_artifact(records, identifier, expected)
+    size = record["retained_bytes"]
+    if not 0 <= offset <= size:
+        raise HostError("invalid_params", "Byte offset is outside the retained artifact")
+    try:
+        artifact_search_needle(literal, limit)
+    except ValueError as exc:
+        raise HostError("invalid_params", str(exc)) from exc
+    with _storage_errors():
+        match, start, payload = find_artifact(directory, record, offset, limit, literal)
+    return {
+        **_artifact_page(FIND_SCHEMA, kind, stream, sequence, record, start, payload),
+        **output_match_fields(match, size),
+    }
+
+
+def _artifact_page(schema, kind, stream, sequence, record, offset, payload):
     end = offset + len(payload)
     return {
-        "schema": RANGE_SCHEMA, "kind": kind, "stream_id": stream,
+        "schema": schema, "kind": kind, "stream_id": stream,
         "artifact": _public(kind, sequence, record), "start": offset, "end": end,
-        "next_offset": end if end < size else None,
+        "next_offset": end if payload and end < record["retained_bytes"] else None,
         "page_sha256": hashlib.sha256(payload).hexdigest(),
         "base64": b64encode(payload).decode("ascii"),
     }

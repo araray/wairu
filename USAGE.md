@@ -1118,8 +1118,12 @@ New recordings also accept `find` in `read_tool_output`. It searches the
 verified retained bytes for the first case-sensitive literal at or after
 `offset` and returns a bounded excerpt and the exact match byte range. Use
 `next_match_offset` to look for another non-overlapping match. A null match
-means the search found nothing in the retained range. Operators can search
-the same bytes locally with `wairu turn output TURN_ID ARTIFACT_ID --find TEXT`.
+means the search found nothing in the retained range. Search the same bytes
+with `wairu turn output TURN_ID ARTIFACT_ID --find TEXT` or
+`wairu artifact open KIND STREAM ARTIFACT --find TEXT`. Both accept
+`--socket PATH` for read-only companion access. In the AVUI artifact browser,
+open a text artifact and press **Ctrl+F**. Use **Next match** and
+**Previous match** to move between verified excerpts.
 New recordings retain streams of at least 4 KiB even when they fit the shell's
 display cap, so a smaller model window can still use a compact result.
 

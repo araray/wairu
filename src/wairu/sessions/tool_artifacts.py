@@ -439,13 +439,7 @@ def read_artifact(directory: Path, record: dict, offset: int, limit: int) -> byt
     return bytes(selected)
 
 
-def find_artifact(
-    directory: Path, record: dict, offset: int, limit: int, literal: str,
-) -> tuple[tuple[int, int] | None, int, bytes]:
-    """Find the first exact UTF-8 match and verify the complete retained stream."""
-    size = record["retained_bytes"]
-    if type(offset) is not int or type(limit) is not int or not 0 <= offset <= size or not 1 <= limit <= RANGE_LIMIT:
-        raise ValueError("Tool output search is outside the retained stream or read limit")
+def artifact_search_needle(literal: str, limit: int) -> bytes:
     if not isinstance(literal, str) or not 1 <= len(literal) <= 256:
         raise ValueError("Find expects 1 to 256 UTF-8 bytes that fit in the page")
     try:
@@ -454,6 +448,17 @@ def find_artifact(
         raise ValueError("Find expects valid UTF-8 text") from None
     if len(needle) > min(256, limit):
         raise ValueError("Find expects 1 to 256 UTF-8 bytes that fit in the page")
+    return needle
+
+
+def find_artifact(
+    directory: Path, record: dict, offset: int, limit: int, literal: str,
+) -> tuple[tuple[int, int] | None, int, bytes]:
+    """Find the first exact UTF-8 match and verify the complete retained stream."""
+    size = record["retained_bytes"]
+    if type(offset) is not int or type(limit) is not int or not 0 <= offset <= size or not 1 <= limit <= RANGE_LIMIT:
+        raise ValueError("Tool output search is outside the retained stream or read limit")
+    needle = artifact_search_needle(literal, limit)
 
     before = min(256, limit - len(needle), limit // 4)
     overlap = before + len(needle) - 1

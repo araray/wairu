@@ -97,9 +97,11 @@ async def test_artifacts_command_reopens_verified_workspace_output(tmp_path, mon
     journal = default_journal()
     workspace = str(tmp_path.resolve())
     monkeypatch.setattr("wairu.sessions.produced_artifacts.PRODUCED_CATALOG_PAGE_SIZE", 1)
+    opening = b"Verified evidence in the saved report."
+    evidence = opening + b"\n" + b"x" * 5_000 + b"\nSecond evidence from the saved report."
     report, (artifact,) = publish_artifact_batch(
         journal, workspace, "research", kind="research",
-        outputs=(ProducedArtifact("Workspace report", "text/plain", b"Verified evidence in the saved report."),),
+        outputs=(ProducedArtifact("Workspace report", "text/plain", evidence),),
     )
     publish_artifact_batch(
         journal, workspace, "generate", kind="media",
@@ -134,6 +136,26 @@ async def test_artifacts_command_reopens_verified_workspace_output(tmp_path, mon
         await wait_for(lambda: host.artifact_browser is not None)
         press("Enter")
         await wait_for(lambda: "Verified evidence in the saved report." in backend.plain_text())
+        browser = host.artifact_browser
+        press("Ctrl+F")
+        await wait_for(lambda: host.surface.tree.focused_widget is browser.query)
+        browser.query.set_value("draft")
+        press("Esc")
+        await wait_for(lambda: host.surface.tree.focused_widget is browser.selection)
+        assert host.artifact_browser is browser and "Verified evidence" in backend.plain_text()
+        press("Ctrl+F")
+        await wait_for(lambda: host.surface.tree.focused_widget is browser.query)
+        browser.query.set_value("evidence")
+        press("Enter")
+        await wait_for(lambda: "match bytes [9, 17)" in backend.plain_text())
+        press("Enter")
+        second = evidence.rindex(b"evidence")
+        await wait_for(lambda: f"match bytes [{second}, {second + 8})" in backend.plain_text())
+        assert "Second evidence from the saved report." in backend.plain_text()
+        press("Enter")
+        await wait_for(lambda: "No matching text in retained bytes" in backend.plain_text())
+        press("Enter")
+        await wait_for(lambda: f"match bytes [{second}, {second + 8})" in backend.plain_text())
         press("Esc")
         await wait_for(lambda: host.artifact_browser is None and host.surface.tree.focused_widget is library.selection)
         press("Esc")

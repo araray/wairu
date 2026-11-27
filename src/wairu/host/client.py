@@ -17,6 +17,7 @@ from uuid import UUID
 from wairu.host.artifacts import (
     CATALOG_LIMIT,
     CATALOG_SCHEMA,
+    FIND_SCHEMA,
     RANGE_SCHEMA,
     TRANSFER_PAGE_SCHEMA,
     TRANSFER_SCHEMA,
@@ -36,7 +37,7 @@ from wairu.sessions.journal import contract_digest
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, COMPLETION_LIMIT, STREAMS
 from wairu.sessions.swarm_job_notices import valid_review_completion
 from wairu.sessions.swarm_usage import SWARM_USAGE, valid_swarm_provider_requests
-from wairu.sessions.tool_artifacts import TRANSFER_CHUNK, TURN_LIMIT
+from wairu.sessions.tool_artifacts import TRANSFER_CHUNK, TURN_LIMIT, artifact_search_needle
 
 _HANDLE = re.compile(r"[0-9a-f]{32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -128,6 +129,39 @@ def decode_artifact_range(reply, kind, stream, artifact_id, offset, limit, expec
             raise ValueError
     except (TypeError, ValueError, KeyError) as exc:
         raise HostConnectionError("Retained artifact range or digest differs from the request") from exc
+    return reply, data
+
+
+def decode_artifact_find(reply, kind, stream, artifact_id, literal, offset, limit, expected):
+    record = reply.get("artifact")
+    try:
+        needle = artifact_search_needle(literal, limit)
+        if ((reply.get("schema"), reply.get("kind"), reply.get("stream_id")) != (FIND_SCHEMA, kind, stream)
+                or not _artifact_record(record) or record["artifact_id"] != artifact_id
+                or (expected is not None and record["sha256"] != expected)):
+            raise ValueError
+        size = record["retained_bytes"]
+        start, end = reply["start"], reply["end"]
+        match, match_end = reply["match_start"], reply["match_end"]
+        next_match, next_offset = reply["next_match_offset"], reply["next_offset"]
+        data = b64decode(reply["base64"], validate=True)
+        if (type(start) is not int or type(end) is not int or not 0 <= offset <= start <= end <= size
+                or end - start != len(data) or hashlib.sha256(data).hexdigest() != reply["page_sha256"]
+                or (start == 0 and end == size and reply["page_sha256"] != record["sha256"])):
+            raise ValueError
+        if match is None:
+            if start != offset or data or any(value is not None for value in (match_end, next_match, next_offset)):
+                raise ValueError
+        else:
+            if (type(match) is not int or type(match_end) is not int or not start <= match < match_end <= end
+                    or match_end - match != len(needle) or data[match - start:match_end - start] != needle
+                    or end != min(size, start + limit)
+                    or any(value is not None and type(value) is not int for value in (next_match, next_offset))
+                    or next_match != (match_end if match_end < size else None)
+                    or next_offset != (end if end < size else None)):
+                raise ValueError
+    except (TypeError, ValueError, KeyError) as exc:
+        raise HostConnectionError("Retained artifact match or digest differs from the request") from exc
     return reply, data
 
 
@@ -367,6 +401,15 @@ class HostClient:
             params["expected"] = expected
         reply = await self.call("artifact.open", **params)
         return decode_artifact_range(reply, kind, stream, identifier, offset, limit, expected)
+
+    async def find_artifact(self, kind, stream_id, artifact_id, literal, *, offset=0, limit=4096, expected=None):
+        stream, identifier = UUID(stream_id).hex, UUID(artifact_id).hex
+        params = {"kind": kind, "stream_id": stream, "artifact_id": identifier, "literal": literal,
+                  "offset": offset, "limit": limit}
+        if expected is not None:
+            params["expected"] = expected
+        reply = await self.call("artifact.find", **params)
+        return decode_artifact_find(reply, kind, stream, identifier, literal, offset, limit, expected)
 
     async def list_jobs(self, turn_id, *, conversation=False):
         reply = await self.call("job.list", **_job_scope(turn_id, conversation))

@@ -261,9 +261,7 @@ def tool_output(
     """Read or search verified bytes from a settled tool result in this workspace."""
     try:
         if socket_path is not None:
-            if find is not None:
-                raise ValueError("Use --find from the workspace that retains the output")
-            result = socket_artifact_output("turn", turn_id, artifact_id, socket_path, offset, limit)
+            result = socket_artifact_output("turn", turn_id, artifact_id, socket_path, offset, limit, find=find)
             typer.echo(json.dumps(result, ensure_ascii=False))
             return
         turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn_id)
