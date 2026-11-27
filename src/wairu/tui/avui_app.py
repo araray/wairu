@@ -232,7 +232,7 @@ class WairuAvui:
         self.artifact_library = None
         self.side_chat = None
         self.foreground_job_id = None
-        self._running_tools: dict[asyncio.Task, str] = {}
+        self._running_tools: dict[asyncio.Task, tuple[str, str]] = {}
         self.turn: asyncio.Task | None = None
         self._recorded_turn: _RecordedTurn | None = None
         self._cancel_attempt: tuple[_RecordedTurn, str] | None = None
@@ -291,11 +291,16 @@ class WairuAvui:
             self._append(TranscriptRole.ASSISTANT, text)
 
     def tool_activity(self, tool_name: str, arguments: dict, status: str) -> None:
+        if status == "progress":
+            for owner, (name, _) in self._running_tools.items():
+                if name == tool_name and not owner.done():
+                    self._running_tools[owner] = (name, tool_activity_label(name, arguments, status))
+            return
         if self.turn is not None and not self.turn.done() and (task := asyncio.current_task()) is not None:
             # Each parallel read has its own task. One result only releases its own slot.
             if status == "start":
                 name = " ".join(plain_output(redact_known_secrets(tool_name)).split())[:40]
-                self._running_tools[task] = name or "tool"
+                self._running_tools[task] = (tool_name, name or "tool")
             elif status in {"success", "error", "denied", "detached"}:
                 self._running_tools.pop(task, None)
         self._settle_stream(TranscriptStatus.COMPLETE)
@@ -3744,7 +3749,7 @@ class WairuAvui:
         chat = self._foreground_chat
         target = self._recorded_turn
         recorded_turn_id = target.receipts.id if target and target.owner is self.turn and target.started.done() else None
-        tools = [name for task, name in self._running_tools.items() if not task.done()]
+        tools = [label for task, (_, label) in self._running_tools.items() if not task.done()]
         if self.pending is not None and not self.pending.done():
             label = f"Waiting for approval · /allow {self.decision_id} or /deny {self.decision_id}"
         elif self.pending_question is not None and not self.pending_question[1].done():

@@ -1762,14 +1762,14 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
     first_read, prepare, settle = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def chat(_):
-        async def read(release, path):
-            session.ui.tool_activity("read_file_lines", {"path": path}, "start")
+        async def tool(release, name, arguments):
+            session.ui.tool_activity(name, arguments, "start")
             await release.wait()
-            session.ui.tool_activity("read_file_lines", {"path": path}, "success")
+            session.ui.tool_activity(name, arguments, "success")
 
         async with asyncio.TaskGroup() as readers:
-            readers.create_task(read(first_read, "first.txt"))
-            readers.create_task(read(prepare, "second.txt"))
+            readers.create_task(tool(first_read, "read_file_lines", {"path": "first.txt"}))
+            readers.create_task(tool(prepare, "mcp__fetch", {}))
         tally.begin_turn()
         tally.record_call(12, 3, route=UsageRoute("deepseek", "text", "served"))
         session.ui.token("Alpha ")
@@ -1804,7 +1804,10 @@ async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path,
         await wait_for(lambda: host.live_activity.text == "Running 2 tools · read_file_lines")
         await inspect("/status", "Activity · Running 2 tools · read_file_lines")
         first_read.set()
-        await wait_for(lambda: host.live_activity.text == "Running read_file_lines")
+        await wait_for(lambda: host.live_activity.text == "Running mcp__fetch")
+        host.tool_activity("mcp__fetch", {"progress": 2.0, "total": 5.0}, "progress")
+        await wait_for(lambda: host.live_activity.text == "Running mcp__fetch · MCP progress 2/5")
+        assert all("MCP progress" not in block.content for block in host.model.blocks)
         prepare.set()
         await wait_for(lambda: host.streaming_block is not None)
         await wait_for(lambda: host.live_activity.text == "Receiving a response")

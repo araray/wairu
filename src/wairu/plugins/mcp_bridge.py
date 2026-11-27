@@ -58,11 +58,15 @@ Config (see ``[wairu.mcp.servers.<name>]`` in ``default_config.toml``)::
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
+import math
 import sys
 import threading
 import time
 from concurrent.futures import CancelledError as WorkerCancelled
+from contextlib import contextmanager, suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -88,6 +92,54 @@ if TYPE_CHECKING:
     import concurrent.futures
 
 logger = logging.getLogger(__name__)
+
+_progress_observer: ContextVar[Callable | None] = ContextVar("mcp_progress_observer", default=None)
+
+
+@contextmanager
+def observe_mcp_progress(callback):
+    token = _progress_observer.set(callback)
+    try:
+        yield
+    finally:
+        _progress_observer.reset(token)
+
+
+class _MCPProgress:
+    """Relay bounded numeric updates to the caller's event loop."""
+
+    def __init__(self, observer):
+        self.observer = observer
+        self.loop = asyncio.get_running_loop()
+        self.pending = None
+        self.closed = False
+        self.last = -1.0
+        self.next_update = 0.0
+
+    async def update(self, progress: float, total: float | None, _message: str | None = None):
+        if (not math.isfinite(progress) or progress < 0 or progress <= self.last
+                or (total is not None and (not math.isfinite(total) or total <= 0 or progress > total))):
+            return
+        now = time.monotonic()
+        if self.closed or now < self.next_update or (self.pending is not None and not self.pending.done()):
+            return
+        self.last = progress
+        self.next_update = now + 0.5
+        update = self._deliver(progress, total)
+        try:
+            self.pending = asyncio.run_coroutine_threadsafe(update, self.loop)
+        except RuntimeError:
+            update.close()
+
+    async def _deliver(self, progress, total):
+        if not self.closed:
+            await self.observer(progress, total)
+
+    def close(self):
+        self.closed = True
+        if self.pending is not None:
+            self.pending.cancel()
+
 
 # Separator between the server name and the remote tool name.
 TOOL_NAME_SEPARATOR = "__"
@@ -759,9 +811,15 @@ class MCPToolSource:
         return await self._execute(tool_name, arguments)
 
     async def _execute(self, tool_name, arguments, *, contract=None, epoch=None):
-        value = await self._run_on_worker(
-            lambda: self._invoke_current(tool_name, dict(arguments or {}), contract), epoch=epoch,
-        )
+        observer = _progress_observer.get()
+        progress = _MCPProgress(observer) if observer is not None else None
+        try:
+            value = await self._run_on_worker(
+                lambda: self._invoke_current(tool_name, dict(arguments or {}), contract, progress), epoch=epoch,
+            )
+        finally:
+            if progress is not None:
+                progress.close()
         if value is None:
             raise LookupError(
                 f"MCP server {self._server.name!r} is unavailable or reconnected. "
@@ -1025,7 +1083,7 @@ class MCPToolSource:
         if tool is None:
             raise LookupError(f"MCP server {self._server.name!r} is unavailable or reconnected. Start a new turn.")
 
-    async def _invoke_current(self, tool_name, arguments, contract):
+    async def _invoke_current(self, tool_name, arguments, contract, progress=None):
         tool = await self._resolve_current(tool_name, contract)
         if tool.remote_name is None:
             operation = tool_name.removeprefix(f"{self._server.name}{TOOL_NAME_SEPARATOR}")
@@ -1037,16 +1095,21 @@ class MCPToolSource:
             if arguments.keys() - {"cursor"}:
                 raise ValueError("Supply only an optional MCP resource cursor")
             return (await self._inventory(field_name, cursor)).page(field_name, cursor)
-        return await self._call_tool(tool.remote_name, arguments)
+        return await self._call_tool(tool.remote_name, arguments, progress=progress)
 
-    async def _call_tool(self, remote_name: str, arguments: dict[str, Any]) -> Any:
+    async def _call_tool(self, remote_name: str, arguments: dict[str, Any], *, progress=None) -> Any:
         """Run one ``call_tool`` on the worker loop and map its result."""
         session = self._session
         if session is None:
             raise RuntimeError(f"MCP server {self._server.name!r} session is closed")
+        options = {}
+        if progress is not None:
+            with suppress(TypeError, ValueError):
+                if "progress_callback" in inspect.signature(session.call_tool).parameters:
+                    options["progress_callback"] = progress.update
         try:
             async with asyncio.timeout(self._server.call_timeout_seconds):
-                result = await session.call_tool(remote_name, arguments)
+                result = await session.call_tool(remote_name, arguments, **options)
         except Exception as exc:
             from anyio import BrokenResourceError, ClosedResourceError
             from httpx import TransportError

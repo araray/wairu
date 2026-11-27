@@ -923,6 +923,43 @@ main()
             await source.close()
         assert source.state == "closed"
 
+    async def test_live_progress_arrives_before_the_remote_tool_finishes(self, tmp_path):
+        from inspect import signature
+
+        from mcp.client.session import ClientSession
+
+        if "progress_callback" not in signature(ClientSession.call_tool).parameters:
+            pytest.skip("Requires the MCP SDK progress callback")
+        calls = tmp_path / "progress.jsonl"
+        source = MCPToolSource(_echo_server_config(
+            name="dynamic", allow=["progress"], args=[str(CATALOG_SERVER), str(calls), "progress"],
+        ))
+        llm = ScriptedLLMCore("dynamic__progress", {})
+        observed = asyncio.Event()
+        updates = []
+
+        def activity(name, arguments, status):
+            if status == "progress":
+                updates.append((name, arguments))
+                observed.set()
+
+        dispatcher = ToolDispatcher(llm, "sid", sources=[source], on_tool_activity=activity)
+        turn = asyncio.create_task(dispatcher.run_turn("Check live progress.", "SYS"))
+        try:
+            await asyncio.wait_for(observed.wait(), timeout=10)
+            assert not turn.done()
+            assert updates == [("dynamic__progress", {"progress": 2.0, "total": 5.0})]
+            calls.with_suffix(".release").touch()
+            result = await asyncio.wait_for(turn, timeout=10)
+            assert result.response_text == "final answer"
+            assert len(result.tools_executed) == 1 and result.tools_executed[0]["success"]
+            assert calls.read_text().splitlines() == ['["progress", {}]']
+            assert "private server notice" not in repr(llm.chat_calls)
+        finally:
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
+            await source.close()
+
     async def test_single_round_rejects_mcp_arguments_before_approval_or_server_call(self, monkeypatch):
         source = MCPToolSource(_echo_server_config())
         approve = AsyncMock(return_value=True)

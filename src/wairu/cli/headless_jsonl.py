@@ -125,6 +125,8 @@ class HeadlessJsonl:
                 self.emit("response.delta", attempt_at=self.attempt, text=visible[offset:offset + 4096])
 
     def tool_activity(self, name, _arguments, status):
+        if status == "progress":
+            return
         if status == "start":
             self.visible = VisibleResponse()
         self.emit("tool.activity", name=name, status=status)

@@ -34,6 +34,10 @@ def tool_activity_label(name: str, arguments: dict | None, status: str, *, width
     arguments = arguments if arguments is not None else {}
     safe_name = redact_known_secrets(name) if isinstance(name, str) and name.isprintable() else "Tool"
     labels = [safe_name[:96]]
+    if status == "progress":
+        progress, total = arguments["progress"], arguments["total"]
+        amount = f"{progress:.6g}/{total:.6g}" if total is not None else f"{progress:.6g}"
+        return f"{labels[0]} · MCP progress {amount}"
     if name in _FILE_TOOLS | _DIRECTORY_TOOLS:
         default = "." if name in _DIRECTORY_TOOLS else None
         if path := _target(arguments.get("path", default), max(8, width)):

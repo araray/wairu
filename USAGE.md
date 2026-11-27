@@ -9605,6 +9605,10 @@ Set `call_timeout_seconds = 60` in a server's `[wairu.mcp.servers.NAME]` table
 to bound the time waiting for an MCP tool reply. A timeout stops the turn the
 same way. The server may still finish the action.
 
+When an MCP server reports tool progress, AVUI updates its activity line and
+the classic terminal shows periodic counts. These updates are separate from
+the recorded result and do not include server message text.
+
 After editing MCP server settings, run `/config reload` between turns in
 a Lite session. Wairu opens the added or changed servers and checks their
 tool inventories before switching. If the profile is invalid or a new server

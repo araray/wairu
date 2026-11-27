@@ -65,7 +65,7 @@ if TYPE_CHECKING:
 from wairu.agent_skills import SKILL_TOOL, AgentSkills
 from wairu.credentials import DetachedReviewCredentialsError
 from wairu.plugins.line_reader import compact_line_page
-from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource
+from wairu.plugins.mcp_bridge import MCPCallUnconfirmed, MCPToolSource, observe_mcp_progress
 from wairu.plugins.patch_files import MAX_BYTES as MAX_UNDO_IMAGE_BYTES
 from wairu.plugins.patch_files import observe_write_images
 from wairu.sessions import correlation
@@ -5499,11 +5499,12 @@ class ToolDispatcher:
                 finally:
                     file_reference_dirs.reset(token)
             elif tool_source is None or isinstance(tool_source, MCPToolSource):
-                exec_result = await execute_tool(
-                    tool_def,
-                    execution_arguments,
-                    retry_policy=tool_retry,
+                tracking = (
+                    observe_mcp_progress(partial(self._emit_mcp_progress, call["name"]))
+                    if isinstance(tool_source, MCPToolSource) and self._on_tool_activity is not None else nullcontext()
                 )
+                with tracking:
+                    exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
             elif isinstance(tool_source, PeerMessenger):
                 # Bind the caller to the original provider message and wire call at dispatch.
                 send_peer = partial(
@@ -6544,6 +6545,9 @@ class ToolDispatcher:
                 await result
         except Exception as e:
             logger.debug("on_token callback failed: %s", e)
+
+    async def _emit_mcp_progress(self, tool_name: str, progress: float, total: float | None) -> None:
+        await self._emit_tool_activity(tool_name, {"progress": progress, "total": total}, "progress")
 
     async def _emit_tool_activity(
         self,

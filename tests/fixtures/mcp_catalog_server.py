@@ -25,7 +25,7 @@ async def list_tools(request: ListToolsRequest) -> ListToolsResult:
     if request.params is None or request.params.cursor is None:
         control = Tool(name="advance", inputSchema={"type": "object", "properties": {}})
         tools = [control]
-        if test_mode in {"disconnect", "stall"}:
+        if test_mode in {"disconnect", "stall", "progress"}:
             tools.append(Tool(name=test_mode, inputSchema={"type": "object", "properties": {}}))
         return ListToolsResult(tools=tools, nextCursor="messages")
     assert request.params.cursor == "messages"
@@ -48,6 +48,13 @@ async def call_tool(name, arguments):
         os._exit(73)
     if name == "stall":
         await asyncio.sleep(30)
+    if name == "progress":
+        context = server.request_context
+        await context.session.send_progress_notification(
+            context.meta.progressToken, 2, total=5, message="private server notice",
+        )
+        while not calls.with_suffix(".release").exists():
+            await asyncio.sleep(0.02)
     if name == "advance":
         updated = True
         await server.request_context.session.send_tool_list_changed()
