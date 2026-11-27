@@ -21,6 +21,7 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
 from types import MethodType
 from typing import BinaryIO
@@ -961,12 +962,28 @@ class TraceProjection:
         }
 
 
+class TracePrefix:
+    """Accumulate the complete source records accepted into a trace view."""
+
+    def __init__(self):
+        self.extent = 0
+        self._digest = sha256()
+
+    def add(self, line):
+        self.extent += len(line)
+        self._digest.update(line)
+
+    def checkpoint(self) -> tuple[int, str]:
+        return self.extent, self._digest.hexdigest()
+
+
 def inspect_trace(
     path: Path | BinaryIO,
     *,
     include_context: bool = False,
     on_record: Callable[[dict], None] | None = None,
     extent: int | None = None,
+    prefix: TracePrefix | None = None,
 ) -> dict:
     """Summarize a partial or closed run without echoing untrusted file contents."""
     projection = TraceProjection(include_context=include_context)
@@ -980,6 +997,8 @@ def inspect_trace(
             row = projection.accept_line(line)
             if row is None:
                 break
+            if prefix is not None:
+                prefix.add(line)
             if on_record is not None:
                 on_record(row)
     return projection.snapshot()

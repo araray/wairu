@@ -6,11 +6,12 @@ import argparse
 import operator
 import re
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import uuid4
 
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
+from wairu.sessions.trace import TracePrefix
 from wairu.sessions.trace_catalog import RecordedTrace, recorded_traces
 from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
 from wairu.sessions.trace_follow import TraceSourceChanged, open_capture
@@ -48,6 +49,7 @@ _MAX_RESULTS = 500
 class TraceSearch:
     report: dict
     snapshots: dict[int, dict]
+    sources: dict[int, tuple[Path, tuple[int, str]]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -203,7 +205,7 @@ def _observe(item, field, portable):
 
 
 def find_trace_attempts(paths, where=(), *, offset=0, limit=50, journal=None, workspace=None,
-                        recent=False, snapshots=None):
+                        recent=False, snapshots=None, sources=None):
     minimum = 0 if recent else 1
     if not minimum <= len(paths) <= _MAX_CAPTURES or offset < 0 or not 1 <= limit <= _MAX_RESULTS:
         raise ValueError(f"Choose 1 to {_MAX_CAPTURES} captures, a nonnegative offset and a limit of 1 to {_MAX_RESULTS}")
@@ -233,7 +235,8 @@ def find_trace_attempts(paths, where=(), *, offset=0, limit=50, journal=None, wo
                     capture["state"] = "byte_limit"
                     continue
                 remaining_bytes -= info.st_size
-                report = read_trace_report(stream, extent=info.st_size, include_context=snapshots is not None)
+                prefix = TracePrefix() if sources is not None else None
+                report = read_trace_report(stream, extent=info.st_size, include_context=snapshots is not None, prefix=prefix)
         except TraceSourceChanged:
             capture["state"] = "binding_changed"
             continue
@@ -271,6 +274,8 @@ def find_trace_attempts(paths, where=(), *, offset=0, limit=50, journal=None, wo
             if matched > offset and len(rows) < limit:
                 if snapshots is not None:
                     snapshots[source] = report
+                if sources is not None:
+                    sources[source] = path, prefix.checkpoint()
                 rows.append({"capture": source, "attempt": number, "fields": {
                     field: {"state": state, "value": value} for field, (state, value) in values.items()
                 }})
@@ -379,9 +384,10 @@ def trace_find_command(parts, *, conversation=None, interactive_recent=False):
             raise ValueError("Use /trace find --recent with predicates and an optional result range")
         captures = recorded_traces(conversation, limit=_MAX_CAPTURES)
         snapshots = {} if interactive_recent else None
+        sources = {} if interactive_recent else None
         report = find_trace_attempts(
             captures, parsed.where, offset=0 if parsed.offset is None else parsed.offset,
-            limit=50 if parsed.limit is None else parsed.limit, recent=True, snapshots=snapshots,
+            limit=50 if parsed.limit is None else parsed.limit, recent=True, snapshots=snapshots, sources=sources,
         )
-        return TraceSearch(report, snapshots) if snapshots is not None else format_trace_query(report)
+        return TraceSearch(report, snapshots, sources) if snapshots is not None else format_trace_query(report)
     return format_trace_query(run_trace_query(action, **vars(parsed)))

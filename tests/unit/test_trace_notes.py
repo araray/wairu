@@ -12,7 +12,7 @@ from typer.testing import CliRunner
 from tests.unit.test_trace_context import write_context_trace
 from wairu.cli.main import app
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.trace import inspect_trace_command
+from wairu.sessions.trace import TracePrefix, inspect_trace, inspect_trace_command
 from wairu.sessions.trace_export import export_shareable_trace
 from wairu.sessions.trace_notes import add_trace_note, inspect_note_checkpoint, list_trace_notes
 
@@ -88,6 +88,20 @@ def test_concurrent_notes_use_one_scoped_sequence(tmp_path):
     assert len({row["id"] for row in notes}) == 13
 
 
+def test_note_refuses_a_changed_browser_snapshot(tmp_path):
+    path = tmp_path / "native.jsonl"
+    write_context_trace(path)
+    prefix = TracePrefix()
+    inspect_trace(path, prefix=prefix)
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[1]["model"] = "changed-model"
+    write_rows(path, rows)
+    journal = SessionJournal(tmp_path / "journal")
+    with pytest.raises(ValueError, match="changed after this attempt was viewed"):
+        add_trace_note(path, "2", "A draft hypothesis", checkpoint=prefix.checkpoint(), journal=journal)
+    assert not journal.path.exists()
+
+
 def test_cli_and_slash_keep_claim_files_out_of_capture_and_export(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -139,3 +153,50 @@ asyncio.run(WairuAvui(ReviewSession()).run())
     journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
     [note] = list_trace_notes(path, journal=journal, workspace=tmp_path)["notes"]
     assert note["claim"] == "A private hypothesis." and note["kind"] == "hypothesis"
+
+
+def test_real_avui_trace_comparison_keeps_the_viewed_checkpoint(tmp_path):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    path = tmp_path / "comparison.jsonl"
+    write_context_trace(path)
+    header, first, second, close = [json.loads(line) for line in path.read_text().splitlines()]
+    second.update(provider_request="b" * 32, route_ordinal=1, observation_sequence=1)
+    write_rows(path, [header, first, second])
+
+    def finish_attempt():
+        returned = {key: value for key, value in second.items() if key != "context_manifest"}
+        returned.update(seq=4, phase="finished", outcome="returned", observed_ns=3, observation_sequence=2)
+        with path.open("ab") as writer:
+            for row in (returned, {**close, "seq": 5}):
+                writer.write((json.dumps(row) + "\n").encode())
+        return b"The second route may have received less context.\r"
+
+    script = """import asyncio
+from tests.unit.test_avui_app import ReviewSession
+from wairu.tui.avui_app import WairuAvui
+
+asyncio.run(WairuAvui(ReviewSession()).run())
+"""
+    run_terminal_case([sys.executable, "-B", "-c", script], {**os.environ, "HOME": str(tmp_path)}, [
+        (b"Enter sends", b"/trace browse comparison.jsonl\r"),
+        (b"F7 notes", b" \x1b[B\r"),
+        (b"After", b"\x1b[18~"),
+        ((b"Citing attempt 1", b"New hypothesis"), b"\x1b[B\r"),
+        (b"Enter saves privately", finish_attempt),
+        (b"Saved trace checkpoint", b"\x1b"),
+        (b"Base attempt 1", b"\x1b[18~"),
+        (b"New hypothesis", b"\x1b[B\x1b[B\r"),
+        (b"Saved trace checkpoint", b"\x1b"),
+        (b"Base attempt 1", b"\x1b"),
+        (b"Enter sends", b"/quit\r"),
+    ], cwd=tmp_path, dimensions=(28, 110), line_input=False)
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    location = {"journal": journal, "workspace": tmp_path}
+    [note] = list_trace_notes(path, "2", **location)["notes"]
+    assert note["kind"] == "hypothesis" and note["evidence_attempts"] == [1]
+    assert note["claim"] == "The second route may have received less context."
+    assert note["anchor"]["trace_sequence"] == 3
+    checkpoint = inspect_note_checkpoint(path, note["id"], **location)
+    assert checkpoint["attempt"]["outcome"] == "unconfirmed" and checkpoint["attempt"]["finished"] is False

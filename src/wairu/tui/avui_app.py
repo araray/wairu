@@ -3159,15 +3159,16 @@ class WairuAvui:
             follower, first = await asyncio.to_thread(start_trace_follow, path)
             self._mount_trace_browser(first.report, follower=follower, update=first)
         else:
-            report = await asyncio.to_thread(read_browser_snapshot, path)
-            self._mount_trace_browser(report)
+            report, checkpoint = await asyncio.to_thread(read_browser_snapshot, path)
+            self._mount_trace_browser(report, path=path, checkpoint=checkpoint)
 
-    def _mount_trace_browser(self, report, *, follower=None, update=None) -> None:
+    def _mount_trace_browser(self, report, *, follower=None, update=None, path=None, checkpoint=None) -> None:
         from wairu.tui.trace_browser import TraceBrowser
 
         assert report is not None
         browser = TraceBrowser(report, str(Path.cwd().resolve()), self._close_trace_browser,
-                               follow_state=update.state if update else None)
+                               follow_state=update.state if update else None, path=follower.path if follower else path,
+                               checkpoint=update.checkpoint if update else checkpoint)
         self._mount_view(browser, browser.selection)
         self.trace_browser = browser
         if follower is not None and not update.terminal:

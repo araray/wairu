@@ -3881,6 +3881,11 @@ Use `--claim-file FILE` in place of the claim argument to keep the claim text
 out of command history. In the REPL or AVUI, use `/trace note`, `/trace notes`,
 and `/trace checkpoint` with the same arguments and omit `--tree`.
 
+In the AVUI trace browser, select an attempt and press **F7**. Choose
+**New observation** or **New hypothesis**, enter your note, and press Enter.
+When you have a comparison open, the note cites the base attempt as evidence.
+Select a saved note to reopen its checkpoint. Esc returns to the trace.
+
 Notes live in the local workspace journal. Each note preserves the operator,
 claim, optional counterexample, and verified byte boundary of every cited
 attempt. `trace checkpoint` replays the original attempt up to the boundary

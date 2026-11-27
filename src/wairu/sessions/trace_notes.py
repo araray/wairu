@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import os
 import re
 from dataclasses import dataclass
@@ -12,7 +11,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
-from wairu.sessions.trace import _RECORD_LIMIT, TraceProjection
+from wairu.sessions.trace import _RECORD_LIMIT, TracePrefix, TraceProjection
 from wairu.sessions.trace_context import _select_attempt
 from wairu.sessions.trace_export import _PREFIXES
 from wairu.sessions.trace_follow import open_capture
@@ -28,6 +27,7 @@ class _Capture:
     report: dict
     by_sequence: dict[int, dict]
     by_attempt: dict[str, dict]
+    checkpoint: tuple[int, str]
 
     def select(self, selector):
         return _select_attempt(self.report["provider_attempts"], selector)[1]["provider_attempt"]
@@ -41,23 +41,24 @@ def _read_capture(stream, extent):
     if stream.peek(max(map(len, _PREFIXES))).startswith(_PREFIXES):
         raise ValueError("Trace notes require the original native capture")
     projection = TraceProjection()
-    prefix = hashlib.sha256()
+    prefix = TracePrefix()
     by_sequence, by_attempt = {}, {}
     while stream.tell() < extent:
         line = stream.readline(min(_RECORD_LIMIT + 1, extent - stream.tell()))
         if not line or (row := projection.accept_line(line)) is None:
             break
-        prefix.update(line)
+        prefix.add(line)
         if row["kind"] == "provider.observation":
+            through, digest = prefix.checkpoint()
             pin = {
                 "attempt_id": row["provider_attempt"], "trace_sequence": row["seq"],
-                "phase": row["phase"], "through_bytes": stream.tell(), "sha256": prefix.hexdigest(),
+                "phase": row["phase"], "through_bytes": through, "sha256": digest,
             }
             by_sequence[row["seq"]] = by_attempt[row["provider_attempt"]] = pin
     report = projection.snapshot()
     if "provider_attempts" not in report:
         raise ValueError("Trace notes require a native capture with provider observations")
-    return _Capture(report, by_sequence, by_attempt)
+    return _Capture(report, by_sequence, by_attempt, prefix.checkpoint())
 
 
 def _scope(workspace, run):
@@ -87,7 +88,7 @@ def _local_author():
 
 def add_trace_note(
     path, selector, claim=None, *, claim_file=None, subject=None, hypothesis=False, counterexample=None, evidence=(),
-    journal=None, workspace=None,
+    journal=None, workspace=None, checkpoint=None,
 ):
     if (claim is None) == (claim_file is None):
         raise ValueError("Give a claim or one --claim-file")
@@ -104,7 +105,12 @@ def add_trace_note(
     if len(evidence) > _EVIDENCE_LIMIT:
         raise ValueError(f"Cite up to {_EVIDENCE_LIMIT} additional attempts")
     with open_capture(Path(path).expanduser()) as (stream, info):
-        capture = _read_capture(stream, info.st_size)
+        extent = info.st_size if checkpoint is None else checkpoint[0]
+        if extent > info.st_size:
+            raise ValueError("The capture changed after this attempt was viewed. Reopen the trace before saving.")
+        capture = _read_capture(stream, extent)
+        if checkpoint is not None and capture.checkpoint != checkpoint:
+            raise ValueError("The capture changed after this attempt was viewed. Reopen the trace before saving.")
     attempt = capture.select(selector)
     cited = tuple(dict.fromkeys(capture.select(ref) for ref in evidence))
     note = {

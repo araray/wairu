@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from wairu.sessions.trace import _RECORD_LIMIT, TraceProjection
+from wairu.sessions.trace import _RECORD_LIMIT, TracePrefix, TraceProjection
 from wairu.sessions.trace_export import _PREFIXES
 from wairu.sessions.trace_liveness import writer_lock_held
 from wairu.sessions.trace_timing import TraceTiming
@@ -61,6 +61,7 @@ def open_capture(path, *, binding: TraceBinding | None = None):
 class TraceFollowUpdate:
     report: dict | None
     state: str
+    checkpoint: tuple[int, str] | None = None
 
     @property
     def terminal(self) -> bool:
@@ -76,6 +77,7 @@ class TraceFollower:
         except RuntimeError as exc:
             raise ValueError("Could not expand the trace path") from exc
         self.projection = TraceProjection(include_context=True)
+        self.prefix = TracePrefix()
         self.timing = TraceTiming()
         self.binding = binding
         self.identity: tuple[int, int] | None = None
@@ -113,7 +115,7 @@ class TraceFollower:
                 self.timing.augment(report)
             self.published_sequence = self.projection.seq
             self.published_timing = timed
-        return TraceFollowUpdate(report, state)
+        return TraceFollowUpdate(report, state, self.prefix.checkpoint() if report is not None else None)
 
     def _consume(self, stream, extent):
         stream.seek(self.offset)
@@ -128,6 +130,7 @@ class TraceFollower:
             row = self.projection.accept_line(raw)
             if row is None:
                 return False
+            self.prefix.add(raw)
             self.timing.observe(row)
             if not self.header:
                 self.header = raw

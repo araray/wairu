@@ -1,4 +1,4 @@
-"""Keyboard navigation for saved and changing read-only trace snapshots."""
+"""Keyboard navigation and private notes for saved and live trace snapshots."""
 
 from __future__ import annotations
 
@@ -9,10 +9,13 @@ from pathlib import Path
 from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
-from avui.widgets import Label, ListSelectionMode, ListView, Stack, TextBuffer, TextView, TextWrap
+from avui.widgets import (
+    AgentComposer, AgentComposerConfig, Label, ListSelectionMode, ListView, Stack, TextBuffer, TextView, TextWrap,
+)
 
 from wairu.host.job_access import plain_output
 from wairu.sessions.journal import default_journal
+from wairu.sessions.trace import TracePrefix
 from wairu.sessions.trace_ancestry import format_ancestry, inspect_ancestry
 from wairu.sessions.trace_context import compare_contexts, format_context_diff
 from wairu.sessions.trace_council_inputs import (
@@ -22,9 +25,10 @@ from wairu.sessions.trace_council_inputs import (
 )
 from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
 from wairu.sessions.trace_find import format_trace_query
-from wairu.sessions.trace_follow import TraceFollower, TraceSourceChanged
+from wairu.sessions.trace_follow import TraceFollower, TraceSourceChanged, open_capture
 from wairu.sessions.trace_http import format_http, inspect_http
 from wairu.sessions.trace_links import describe_effect_link, format_effect_link, inspect_effect_link
+from wairu.sessions.trace_notes import add_trace_note, format_note_checkpoint, inspect_note_checkpoint, list_trace_notes
 from wairu.sessions.trace_timing import TraceTiming, format_trace_timing
 from wairu.sessions.trace_tool_calls import describe_tool_call, tool_call_timings
 from wairu.sessions.trace_tools import format_attempt_tools
@@ -32,14 +36,17 @@ from wairu.sessions.trace_tools import format_attempt_tools
 _PAGE_SIZE = 256
 
 
-def read_browser_snapshot(path: Path) -> dict:
+def read_browser_snapshot(path: Path) -> tuple[dict, tuple[int, str]]:
     try:
         path = path.expanduser()
     except RuntimeError as exc:
         raise ValueError("Could not expand the trace path") from exc
     timing = TraceTiming()
-    snapshot = read_trace_report(path, include_context=True, on_record=timing.observe)
-    return timing.augment(snapshot)
+    prefix = TracePrefix()
+    with open_capture(path) as (stream, info):
+        snapshot = read_trace_report(stream, include_context=True, on_record=timing.observe,
+                                     extent=info.st_size, prefix=prefix)
+    return timing.augment(snapshot), prefix.checkpoint()
 
 
 class TraceEntryList(ListView):
@@ -67,13 +74,140 @@ class TraceEntryList(ListView):
         return super().type_ahead(text)
 
 
+class _TraceNotes(Stack):
+    def __init__(self, path, workspace, selector, heading, evidence, checkpoint, close):
+        self.path, self.workspace, self.selector, self.close = path, workspace, selector, close
+        self.evidence, self.checkpoint = evidence, checkpoint
+        self.task = self.handler = self.router = None
+        self.editing = None
+        self.row_count = 0
+        self.title = Label(f"Private notes · {heading}")
+        self.selection = TraceEntryList(self._select, identifier="trace-note-list")
+        self.detail = TextView(WidgetConfig("trace-note-checkpoint", focusable=True, tab_index=2), TextBuffer())
+        self.detail.set_wrap(TextWrap.WORD)
+        self.detail.set_selectable(True)
+        self.editor = AgentComposer(WidgetConfig("trace-note-claim", focusable=True, tab_index=3),
+                                    AgentComposerConfig(persist_history=False))
+        self.editor.set_submission_handler(self._submit)
+        self.hint = Label("")
+        super().__init__(self.title, self.selection, self.detail, self.editor, self.hint, id="trace-notes")
+        self._layout()
+
+    def _layout(self):
+        self.editor.set_visibility(Visibility.VISIBLE if self.editing else Visibility.HIDDEN)
+        self.selection.set_visibility(Visibility.HIDDEN if self.editing else Visibility.VISIBLE)
+        self.detail.set_visibility(Visibility.HIDDEN if self.editing else Visibility.VISIBLE)
+        tracks = [Length.cells(0), Length.cells(0), Length.fill()] if self.editing else [
+            Length.cells(min(7, self.row_count)), Length.fill(), Length.cells(0),
+        ]
+        self.set_tracks([Length.cells(1), *tracks, Length.cells(1)])
+
+    def on_mount(self):
+        super().on_mount()
+        self.router = self.tree.router
+        self.handler = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
+        self.task = asyncio.create_task(self._load())
+
+    def on_unmount(self):
+        if self.handler is not None:
+            self.router.remove_handler(self.handler)
+        if self.task is not None:
+            self.task.cancel()
+        super().on_unmount()
+
+    def _key(self, context):
+        if context.event.payload.get("key") not in ("Esc", "Escape"):
+            return
+        if self.editing and not self.editor.submission_pending:
+            self._show_list()
+        elif not self.editing:
+            asyncio.get_running_loop().call_soon(self.close, self)
+        context.mark_handled()
+        context.prevent_default()
+        context.stop_propagation()
+
+    def _show_list(self):
+        self.editing = None
+        self._layout()
+        self.hint.set_text("Enter opens a checkpoint or starts a note · Esc trace")
+        self.tree.focus_manager.request_focus(self.selection, "trace-notes")
+
+    async def _load(self, saved=None):
+        try:
+            report = await asyncio.to_thread(list_trace_notes, self.path, self.selector, workspace=self.workspace)
+            rows = [
+                {"id": "observation", "label": "New observation"},
+                {"id": "hypothesis", "label": "New hypothesis"},
+            ]
+            rows.extend({"id": note["id"], "label": plain_output(
+                f"{note['kind'].capitalize()} · {note['claim'].splitlines()[0][:120]}",
+            )} for note in report["notes"])
+            self.row_count = len(rows)
+            self.selection.model.replace_all(rows)
+            self.selection.move_cursor_edge(False)
+            self._show_list()
+            if saved is not None:
+                self.selection.move_cursor(next((i for i, row in enumerate(rows) if row["id"] == saved), 0))
+                await self._inspect(saved)
+            else:
+                count = report["unmatched"]
+                self.detail.set_text(f"Notes with unverifiable evidence · {count}" if count else "Choose a note or add one.")
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.hint.set_text(plain_output(str(exc)))
+        finally:
+            self.task = None
+
+    def _select(self, key):
+        if self.task is not None:
+            return
+        if key in ("observation", "hypothesis"):
+            self.editing = key
+            self.editor.set_text("")
+            self._layout()
+            self.hint.set_text(f"New {key} · Enter saves privately · Esc notes")
+            self.tree.focus_manager.request_focus(self.editor, "trace-note-claim")
+        else:
+            self.task = asyncio.create_task(self._inspect(key))
+
+    async def _inspect(self, key):
+        try:
+            report = await asyncio.to_thread(inspect_note_checkpoint, self.path, key, workspace=self.workspace)
+            self.detail.set_text(plain_output(format_note_checkpoint(report)))
+            self.detail.scroll_to_line(0)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.hint.set_text(plain_output(str(exc)))
+        finally:
+            self.task = None
+
+    def _submit(self, claim, done):
+        self.task = asyncio.create_task(self._save(claim, done))
+
+    async def _save(self, claim, done):
+        try:
+            saved = await asyncio.to_thread(
+                add_trace_note, self.path, self.selector, claim, hypothesis=self.editing == "hypothesis",
+                evidence=self.evidence, workspace=self.workspace, checkpoint=self.checkpoint,
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            message = plain_output(str(exc))
+            self.hint.set_text(message)
+            done(False, message)
+            self.task = None
+        else:
+            done(True, "")
+            await self._load(saved["id"])
+
+
 class TraceBrowser(Stack):
-    def __init__(self, report, workspace, close, *, follow_state=None, attempt=None, close_label="Return to chat"):
+    def __init__(self, report, workspace, close, *, follow_state=None, attempt=None, close_label="Return to chat",
+                 path=None, checkpoint=None):
         self._load_report(report)
         self.workspace = workspace
         self.close = close
         self.close_label = close_label
         self.follow_state = follow_state
+        self.path, self.checkpoint = path, checkpoint
+        self.notes = self.notes_return = None
         position = (attempt or 1) - 1
         self.page_start = position // _PAGE_SIZE * _PAGE_SIZE
         self.base: str | None = None
@@ -91,7 +225,9 @@ class TraceBrowser(Stack):
         self.details.set_selectable(True)
         self.title = Label(self._title())
         self.page_rows = []
-        super().__init__(self.title, self.selection, self.instructions, self.details, id="trace-browser")
+        self.view = Stack(self.title, self.selection, self.instructions, self.details)
+        super().__init__(self.view, id="trace-browser")
+        self.set_tracks([Length.fill()])
         self._populate(reset=True)
         self._instructions()
         if attempt is None:
@@ -163,7 +299,9 @@ class TraceBrowser(Stack):
             if update.report is not None:
                 had_rows = bool(self.row_keys)
                 self._load_report(update.report)
+                self.checkpoint = update.checkpoint
                 self._populate(reset=not had_rows)
+                self._instructions()
                 if self.detail_timing:
                     self._show_timing(reset_scroll=False)
                 elif not had_rows and self.row_keys:
@@ -184,11 +322,17 @@ class TraceBrowser(Stack):
 
     def _key(self, context):
         payload = context.event.payload
-        if not isinstance(payload, dict):
+        if self.notes is not None or not isinstance(payload, dict):
             return
         if payload.get("key") == "Esc":
             self.close()
             context.mark_handled()
+        elif (payload.get("key") == "F7" and self.path is not None and self.checkpoint is not None
+              and not self.portable and (key := self.selection.cursor_key) in self.attempt_indices):
+            base = self.detail_attempt[1] if self.detail_attempt and self.detail_attempt[0] == key else None
+            asyncio.get_running_loop().call_soon(self._open_notes, key, base, self.checkpoint)
+            context.mark_handled()
+            context.prevent_default()
         elif payload.get("key") == "F6" and self._has_timing():
             if self.lookup is not None:
                 self.lookup.cancel()
@@ -209,6 +353,32 @@ class TraceBrowser(Stack):
             self.lookup = asyncio.create_task(self._open_local_sources(self.report, str(index + 1)))
             context.mark_handled()
             context.prevent_default()
+
+    def _open_notes(self, key, base, checkpoint):
+        if self.tree is None or self.notes is not None or key not in self.attempt_indices:
+            return
+        index = self.attempt_indices[key]
+        evidence = (base.removeprefix("attempt:"),) if base else ()
+        heading = f"Attempt {index + 1}"
+        if base:
+            heading += f" · Citing attempt {self.attempt_indices[base] + 1}"
+        self.notes_return = self.tree.focused_widget
+        self.notes = _TraceNotes(self.path, self.workspace, key.removeprefix("attempt:"), heading,
+                                 evidence, checkpoint, self._close_notes)
+        self.tree.mount(self, self.notes)
+        self.view.set_visibility(Visibility.HIDDEN)
+        self.set_tracks([Length.cells(0), Length.fill()])
+        self.tree.focus_manager.request_focus(self.notes.selection, "trace-notes")
+
+    def _close_notes(self, notes):
+        if self.notes is not notes or self.tree is None:
+            return
+        self.tree.unmount(notes.identifier)
+        self.notes = None
+        self.view.set_visibility(Visibility.VISIBLE)
+        self.set_tracks([Length.fill()])
+        self.tree.focus_manager.request_focus(self.notes_return or self.selection, "return-to-trace")
+        self.notes_return = None
 
     def _title(self):
         state = "closed" if self.report["closed"] else "open or interrupted"
@@ -256,7 +426,7 @@ class TraceBrowser(Stack):
         if rows != self.page_rows:
             self.selection.model.replace_all(rows)
             self.page_rows = rows
-            self.set_tracks([Length.cells(1), Length.cells(min(5, len(rows))), Length.cells(1), Length.fill()])
+            self.view.set_tracks([Length.cells(1), Length.cells(min(5, len(rows))), Length.cells(1), Length.fill()])
         if reset:
             self.selection.move_cursor_edge(False)
             if self.page_start:
@@ -275,6 +445,8 @@ class TraceBrowser(Stack):
             prompt += " · F4 local sources"
         if self._has_timing():
             prompt = "F6 timing · " + prompt
+        if self.path is not None and not self.portable and self.attempts:
+            prompt = "F7 notes · " + prompt
         self.instructions.set_text(prompt)
 
     def _has_timing(self):
@@ -471,8 +643,10 @@ class TraceSearchView(Stack):
             return
         row = self.search.report["matches"][index]
         snapshot = self.search.snapshots[row["capture"]]
+        path, checkpoint = self.search.sources.get(row["capture"], (None, None))
         self.browser = TraceBrowser(snapshot, self.workspace, self._return,
-                                    attempt=row["attempt"], close_label="Return to search results")
+                                    attempt=row["attempt"], close_label="Return to search results",
+                                    path=path, checkpoint=checkpoint)
         self.tree.mount(self, self.browser)
         self.results.set_visibility(Visibility.HIDDEN)
         self.set_tracks([Length.cells(0), Length.fill()])
