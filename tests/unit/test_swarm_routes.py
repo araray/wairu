@@ -72,6 +72,8 @@ def test_worker_effort_is_pinned_with_the_configured_target():
         "model_name": "team/model:tag",
         "thinking": {"type": "enabled"},
     }
+    disabled = MemberRoute("gateway/team/model:tag?effort=none", "deepseek", "gateway")
+    assert disabled.request_options()["thinking"] == {"type": "disabled"}
     with pytest.raises(ValueError, match="supported .*effort"):
         canonical_worker_route("gateway:team/model?effort=high&temperature=1")
     from wairu.sessions.turn_recovery import recorded_route_row, recorded_turn_route

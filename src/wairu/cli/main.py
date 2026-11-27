@@ -1188,7 +1188,7 @@ def goal(
     operands: Optional[list[str]] = typer.Argument(None, help="Additional verified goal operands."),
     session: Optional[str] = typer.Option(None, "--session", help="Recorded session for a verified goal action."),
     rounds: Optional[int] = typer.Option(None, "--rounds", help="Total round limit for the first verified goal run."),
-    route: Optional[str] = typer.Option(None, "--route", help="Configured INSTANCE/MODEL for the first goal run."),
+    route: Optional[str] = typer.Option(None, "--route", help="Exact INSTANCE:MODEL[?effort=LEVEL] for the first goal run."),
     budget: Optional[str] = typer.Option(None, "--budget", help="Workspace spending budget for the first goal run."),
     verify_rounds: bool = typer.Option(False, "--verify-rounds", help="Run the enrolled verifier against each settled candidate."),
     fresh_rounds: bool = typer.Option(False, "--fresh-rounds", help="Start each verified round with a fresh worker."),
@@ -1206,7 +1206,7 @@ def goal(
     Recorded session actions use --session SESSION with status, track, pause,
     resume, cancel, complete, waive, revoke-waiver or history. Use
     goal checks VERIFICATION CHECK --session SESSION to read one local check receipt.
-    Use goal run AT --session SESSION --rounds N --route INSTANCE/MODEL --budget BUDGET
+    Use goal run AT --session SESSION --rounds N --route INSTANCE:MODEL --budget BUDGET
     for bounded work on an accepted plan. Reopen an interrupted run with the current
     revision and session alone.
 

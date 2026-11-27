@@ -28,7 +28,7 @@ from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_parent import recorded_swarm_result
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import retry_candidate
-from wairu.sessions.swarm_routes import MemberRoute, split_route
+from wairu.sessions.swarm_routes import MemberRoute, canonical_worker_route, split_worker_route
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS
 from wairu.sessions.tool_dispatch import ToolDispatcher
 from wairu.sessions.verified_goals import (
@@ -62,10 +62,11 @@ def select_goal_run(goal, at, *, limit, route, budget, verify_rounds=False, fres
         return route, budget, round_outcome(execution)
     else:
         if limit is None or not route or not budget:
-            raise ValueError("The first run requires --rounds, --route INSTANCE/MODEL and --budget")
+            raise ValueError("The first run requires --rounds, --route INSTANCE:MODEL and --budget")
         if type(limit) is not int or not 1 <= limit <= MAX_ROUNDS:
             raise ValueError(f"Choose between 1 and {MAX_ROUNDS} goal rounds")
-        split_route(route)
+        route = canonical_worker_route(route)
+        split_worker_route(route)
         fresh_deadline_seconds(fresh_rounds, deadline_seconds, limit)
     return route, budget, None
 
@@ -83,7 +84,7 @@ async def _while_busy(journal, workspace, session, at, local_idle):
 
 
 async def _runtime(client, journal, workspace, session, assignment, route, budget, config, *, worktree_catalog_digest=None):
-    instance, model = split_route(route)
+    instance, model, _ = split_worker_route(route)
     section = config.get("wairu", {})
     settings = workspace_plugin_config(section.get("plugins")).get("files", {})
     if not settings.get("enabled", True):
@@ -167,7 +168,7 @@ async def run_verified_goal(client_factory, journal, workspace, session, at, *, 
         if "execution" not in goal:
             worktrees = await asyncio.to_thread(Worktrees, journal, Path(workspace))
             await asyncio.to_thread(worktrees.bind_worker, goal["assignment"])
-        instance, model = split_route(route)
+        instance, model, _ = split_worker_route(route)
         async with client_factory(instance, model) as client:
             catalog = (goal.get("execution") or {}).get("authority", {}).get("catalog_sha256")
             swarm, authority = await _runtime(

@@ -491,7 +491,7 @@ class REPLCommandHandler:
             "/goal clear      Clear legacy goals\n"
             "/goal status     Inspect conversation and verified goals\n"
             "/goal track ASSIGNMENT PLAN_REVISION DIGEST\n"
-            "/goal run AT [--rounds N --route INSTANCE/MODEL --budget BUDGET]\n"
+            "/goal run AT [--rounds N --route INSTANCE:MODEL[?effort=LEVEL] --budget BUDGET]\n"
             "  Add --verify-rounds on the first run to use the enrolled verifier after each round\n"
             "  Use --fresh-rounds [--deadline-seconds N] for fresh workers and candidate verification\n"
             "/goal complete AT BASE HEAD, or /goal pause|resume|cancel AT\n"

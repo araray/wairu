@@ -44,7 +44,7 @@ app.add_typer(schedule_app, name="schedule")
 schedule_app.command()(preview)
 InputFile = Annotated[Path | None, typer.Option(help="A JSON object binding workflow inputs.")]
 ModelRoute = Annotated[
-    str | None, typer.Option(help="Exact INSTANCE/MODEL for model and swarm steps.")
+    str | None, typer.Option(help="Exact INSTANCE:MODEL[?effort=LEVEL] for model and swarm steps.")
 ]
 ModelBudget = Annotated[
     str | None, typer.Option(help="Shared workspace budget for model, swarm and council steps.")
@@ -181,7 +181,7 @@ async def _prepare(
         store = _store()
         ledger = BudgetLedger(store.journal, store.workspace)
     if model_route:
-        instance, model_name = route_parts(model_route)
+        instance, model_name, _ = route_parts(model_route)
         async with _model_client(config_path, instance, model_name) as client:
             model = await asyncio.to_thread(
                 enroll_model,

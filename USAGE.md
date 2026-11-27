@@ -480,12 +480,14 @@ available. Each later round waits for the foreground conversation to settle.
 AVUI also waits while you have a draft or an inspection open.
 
 ```text
-/goal run AT --rounds 2 --route INSTANCE/MODEL --budget BUDGET
+/goal run AT --rounds 2 --route INSTANCE:MODEL --budget BUDGET
 /goal status
 /goal pause AT
 ```
 
-Use the revision shown by `/goal status` for each decision. After
+Append `?effort=LEVEL` to pin a supported reasoning level for the goal's
+workers. The older `INSTANCE/MODEL` form remains valid. Use the revision
+shown by `/goal status` for each decision. After
 `/goal resume AT`, get the current revision and explicitly send `/goal run AT`.
 Closing the client disarms its local driver. Reopening the client restores the
 recorded round and history, ready for an explicit rearm.
@@ -514,7 +516,7 @@ commit it and run `worktree verify-profile` before recording `goal complete`.
 ##### Give each goal round a fresh worker
 
 ```sh
-wairu goal run AT --session SESSION --rounds 3 --route INSTANCE/MODEL \
+wairu goal run AT --session SESSION --rounds 3 --route INSTANCE:MODEL \
   --budget BUDGET --fresh-rounds --deadline-seconds 600
 ```
 
@@ -5939,7 +5941,9 @@ council roster, and the item's spending ceiling in nanoUSD.
       collect: [count, items]
 ```
 
-Open the ritual with `--model-route INSTANCE/MODEL --budget ID`. For
+Open the ritual with `--model-route INSTANCE:MODEL --budget ID`. Append
+`?effort=LEVEL` to pin a supported reasoning setting for model and swarm
+steps. The older `INSTANCE/MODEL` form remains valid. For
 `council.review`, supply `question` and `options` alongside `evidence`
 and enroll with `--council-preset NAME --budget ID`. Use
 `workflow approval "$run" summaries:1 "$approval" --review` or select the child

@@ -95,6 +95,8 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
                 or not body.get("stream_options", {}).get("include_usage")
                 or body.get("tools")
                 or body.get("model") != fixture.MODEL
+                or body.get("thinking") != {"type": "enabled"}
+                or body.get("reasoning_effort") != "high"
                 or body.get("max_tokens") != 80
                 or '"evidence":"The gate passed."' not in user
                 or '"instruction":' not in user
@@ -138,7 +140,7 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
                 "open",
                 "team/summarize",
                 "--model-route",
-                f"deepseek/{fixture.MODEL}",
+                f"deepseek:{fixture.MODEL}?effort=high",
                 "--budget",
                 budget,
                 **kwargs,
@@ -154,6 +156,7 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
             )
             assert record["request"]["arguments"]["evidence"] == "The gate passed."
             assert record["request"]["model"]["budget"] == budget
+            assert record["request"]["model"]["target"] == f"deepseek:{fixture.MODEL}#deepseek?effort=high"
             cli("workflow", "decide", run, record["approval"], "approve")
             return run, record
 

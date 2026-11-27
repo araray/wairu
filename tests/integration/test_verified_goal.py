@@ -621,6 +621,8 @@ async def test_avui_goal_controls_remain_available_during_a_foreground_round(pla
     rounds = []
 
     def answer(body):
+        assert body.get("model") == transport.MODEL
+        assert body.get("thinking") == {"type": "enabled"} and body.get("reasoning_effort") == "high"
         inputs = [m["content"] for m in body["messages"] if m["role"] == "user" and "Accepted plan:\n" in m["content"]]
         rounds.append(inputs[-1].splitlines()[2])
         entered.set()
@@ -634,7 +636,8 @@ async def test_avui_goal_controls_remain_available_during_a_foreground_round(pla
                    "--tui-backend", "avui", "--provider", "deepseek", "--model", transport.MODEL],
                   {**env, "TERM": "xterm-256color"}, workspace, 25, workspace.parent / "goal-driver.log") as terminal:
             terminal.terminal(b"Enter sends")
-            arm = f"/goal run {goal['at']} --rounds 2 --route deepseek/{transport.MODEL} --budget {budget['budget_id']}"
+            route = f"deepseek:{transport.MODEL}?effort=high"
+            arm = f"/goal run {goal['at']} --rounds 2 --route {route} --budget {budget['budget_id']}"
             terminal.send((arm + "\r").encode())
             try:
                 terminal.terminal(b"Goal runner armed")

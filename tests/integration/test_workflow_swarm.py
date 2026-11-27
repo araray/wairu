@@ -105,6 +105,8 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
                 or not body.get("stream")
                 or not body.get("stream_options", {}).get("include_usage")
                 or body.get("model") != fixture.MODEL
+                or body.get("thinking") != {"type": "disabled"}
+                or "reasoning_effort" in body
                 or body.get("max_tokens") != 50
                 or [tool["function"]["name"] for tool in body.get("tools", [])]
                 != ["read_file_lines"]
@@ -161,6 +163,7 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env["PYTHONPATH"] = str(Path(wairu.__file__).resolve().parents[1])
         config = tmp_path / "wairu.toml"
+        config.write_text(config.read_text().replace('thinking="disabled"', 'thinking="enabled"'))
         with config.open("a") as stream:
             stream.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
             if scheduled:
@@ -192,7 +195,7 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
             authority = (
                 "team/review",
                 "--model-route",
-                f"deepseek/{fixture.MODEL}",
+                f"deepseek:{fixture.MODEL}?effort=none",
                 "--budget",
                 budget,
                 "--model-tokens",
@@ -207,6 +210,7 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
                 offered = drive(run)
             record = offered["steps"]["review"]
             assert record["state"] == "awaiting_approval"
+            assert record["request"]["review"]["route"]["grant"] == f"deepseek/{fixture.MODEL}?effort=none"
             assert [row["path"] for row in record["request"]["review"]["files"]] == [
                 str(left),
                 str(root / "right.txt"),

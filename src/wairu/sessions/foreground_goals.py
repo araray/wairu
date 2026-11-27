@@ -15,7 +15,7 @@ from wairu.sessions.verified_goals import (
 logger = logging.getLogger(__name__)
 _FLAGS = {"--rounds": "limit", "--route": "route", "--budget": "budget", "--deadline-seconds": "deadline_seconds"}
 _SWITCHES = {"--verify-rounds": "verify_rounds", "--fresh-rounds": "fresh_rounds"}
-_USAGE = "Use /goal run AT [--rounds N --route INSTANCE/MODEL --budget BUDGET --fresh-rounds --deadline-seconds N]"
+_USAGE = "Use /goal run AT [--rounds N --route INSTANCE:MODEL --budget BUDGET --fresh-rounds --deadline-seconds N]"
 
 
 def _request(arguments):

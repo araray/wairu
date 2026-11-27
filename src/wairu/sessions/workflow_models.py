@@ -10,6 +10,7 @@ from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_pool import checked_destination
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
+from wairu.sessions.swarm_routes import MemberRoute, canonical_worker_route, split_worker_route, worker_grant
 
 DEFAULT_OUTPUT_TOKENS = 800
 MAX_OUTPUT_TOKENS = 1600
@@ -23,11 +24,28 @@ _SYSTEM = (
 )
 
 
-def route_parts(route: str) -> tuple[str, str]:
-    instance, slash, model = route.partition("/")
-    if not slash or not instance or not model or any(c in route for c in ":#?\r\n"):
-        raise ValueError("Choose a configured workflow route as INSTANCE/MODEL")
-    return instance, model
+def route_parts(route: str) -> tuple[str, str, str | None]:
+    return split_worker_route(canonical_worker_route(route))
+
+
+def workflow_member_route(authority: dict) -> MemberRoute:
+    """Reuse the enrolled target's effort for the workflow's native worker or model request."""
+    from llmcore.routing.models import Target
+
+    target = Target.parse(authority["target"])
+    if (target.provider, target.instance, target.model) != (authority["provider"], authority["instance"], authority["model"]) or (
+        target.params.keys() - {"effort"}
+    ):
+        raise ValueError("The workflow request differs from its enrolled model route")
+    effort = target.params.get("effort")
+    if effort is None and "effort" in target.params:
+        effort = "none"
+    if effort is not None and (not isinstance(effort, str) or not effort):
+        raise ValueError("The enrolled workflow effort is invalid")
+    return MemberRoute(
+        worker_grant(authority["instance"], authority["model"], effort),
+        authority["provider"], authority["instance"], authority["destination_revision"],
+    )
 
 
 def _require_client(client) -> None:
@@ -49,6 +67,16 @@ def _prompt_version() -> str:
     )
 
 
+def _check_effort(client, instance, model, effort):
+    if effort is None:
+        return
+    from wairu.repl.route_picker import model_effort_choices
+
+    choices = model_effort_choices(client, instance, model)
+    if effort not in choices:
+        raise ValueError(f"Choose an effort supported by {instance}:{model} ({', '.join(choices)}).")
+
+
 def enroll_model(
     client,
     ledger: BudgetLedger,
@@ -63,7 +91,7 @@ def enroll_model(
     _require_client(client)
     if scheduled:
         require_guarded_chat(client, stream=True, scheduled=True)
-    instance, model = route_parts(route)
+    instance, model, effort = route_parts(route)
     output_limit = min(output_tokens, ledger.status(budget)["output_token_limit"])
     if type(output_limit) is not int or not 1 <= output_limit <= MAX_OUTPUT_TOKENS:
         raise ValueError("Choose a supported workflow output-token cap")
@@ -75,13 +103,15 @@ def enroll_model(
         )
         if selected.instance != instance or selected.model != model or not selected.provider:
             raise ValueError("The selected workflow route cannot be pinned")
-        target = selected.spec()
-        destination = checked_destination(client, target)
+        destination = checked_destination(client, selected.spec())
+        _check_effort(client, instance, model, effort)
+        if effort is not None:
+            selected = selected.with_params(effort=effort)
     except LLMCoreError as exc:
         raise ValueError("The selected workflow model route is unavailable") from exc
     return {
         "version": 1,
-        "target": target,
+        "target": selected.spec(),
         "provider": selected.provider,
         "instance": instance,
         "model": model,
@@ -178,6 +208,9 @@ async def _send(client, pin, request, guard, schedule) -> str:
 
     model = request["model"]
     try:
+        route = workflow_member_route(model)
+        _check_effort(client, *split_worker_route(route.grant))
+        native = route.request_options()
         if schedule is not None:
             require_guarded_chat(client, stream=True, scheduled=True)
         await asyncio.wait_for(
@@ -189,7 +222,8 @@ async def _send(client, pin, request, guard, schedule) -> str:
                 session_input_pin=pin,
                 completion_key=request["completion_key"],
                 target=model["target"],
-                expected_destinations={model["target"]: model["destination_revision"]},
+                expected_destinations=route.destination_bindings(),
+                **({"thinking": native["thinking"]} if "thinking" in native else {}),
                 max_tokens=model["output_limit"],
                 save_session=True,
                 stream=True,

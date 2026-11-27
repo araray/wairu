@@ -107,8 +107,8 @@ class MemberRoute:
         if effort is not None:
             # Guarded native streams require effort to travel on the pinned target.
             options["target"] = f"{self.target}?effort={effort}"
-            if self.provider == "deepseek" and effort != "none":
-                options["thinking"] = {"type": "enabled"}
+            if self.provider == "deepseek":
+                options["thinking"] = {"type": "disabled" if effort == "none" else "enabled"}
         return options
 
     def record(self) -> dict[str, str]:

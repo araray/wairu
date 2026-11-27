@@ -15,9 +15,10 @@ from wairu.sessions.swarm_parent import recorded_swarm_result, workflow_swarm_ef
 from wairu.sessions.swarm_reads import read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import retry_candidate
-from wairu.sessions.swarm_routes import MemberRoute
+from wairu.sessions.swarm_routes import read_member_route, split_worker_route
 from wairu.sessions.tool_dispatch import ToolDispatcher
 from wairu.sessions.workflow_artifacts import read_workflow_source
+from wairu.sessions.workflow_models import workflow_member_route
 from wairu.sessions.workflow_plan import READ
 from wairu.subagents import subagent_system_prompt
 
@@ -66,12 +67,7 @@ def prepare_review(
             origin = "ranked search" if discovery and "index" in discovery else "committed Git"
             raise ValueError(f"A workflow review file differs from its {origin} revision: {item!r}")
         files.append({"path": str(path), "revision": digest})
-    route = MemberRoute(
-        f"{authority['instance']}/{authority['model']}",
-        authority["provider"],
-        authority["instance"],
-        authority["destination_revision"],
-    )
+    route = workflow_member_route(authority)
     return {
         "arguments": arguments,
         "review": {
@@ -92,7 +88,7 @@ def prepare_review(
 
 
 async def _local_swarm(client, journal, parent, host, review, *, worker_capture=None):
-    provider, model = review["route"]["grant"].split("/", 1)
+    provider, model, _ = split_worker_route(review["route"]["grant"])
     dispatcher = ToolDispatcher(
         client,
         parent,
@@ -130,7 +126,7 @@ async def run_review(client_factory, journal, workspace, host, run_id, step, cal
         return await asyncio.to_thread(_report, journal, workspace, review, sealed, True)
     if host.swarm_policy != review["policy"]:
         return {"state": "unconfirmed" if admitted else "failed", "reason": "swarm_policy_changed"}
-    provider, model = review["route"]["grant"].split("/", 1)
+    provider, model, _ = split_worker_route(review["route"]["grant"])
     try:
         async with client_factory(provider, model) as client:
             if storage_binding(client) != review["store"]:
@@ -164,7 +160,7 @@ async def run_review(client_factory, journal, workspace, host, run_id, step, cal
                     _, sealed = await observe()
             else:
                 if (
-                    checked_destination(client, review["target"])
+                    checked_destination(client, read_member_route(review["route"]).target)
                     != review["route"]["destination_revision"]
                 ):
                     return {"state": "failed", "reason": "swarm_destination_changed"}
