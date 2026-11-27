@@ -1745,8 +1745,10 @@ class WairuAvui:
             self.notices.waiting("Finish the current inspection before searching code")
             return
         try:
-            view = CodeSearchView(self._draft_files(), self._close_code_search,
-                                  search=partial(search_workspace, self.session), add_quote=self._append_code_search_quote,
+            source = self._draft_files()
+            view = CodeSearchView(source, self._close_code_search,
+                                  search=partial(search_workspace, self.session, verify_source=source.verify_search_hit),
+                                  add_quote=self._append_code_search_quote,
                                   indexes=partial(workspace_keyword_indexes, self.session),
                                   open_source=self.composer.open_source)
             self._mount_view(view, view.query)

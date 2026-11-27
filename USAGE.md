@@ -8090,6 +8090,12 @@ search time, and generation without rerunning retrieval. The panel shows the
 receipt digest and a `wairu index verify` command. Add `--checkout DIRECTORY`
 when verifying to check whether the saved excerpts still match the files.
 
+Use `/search --open-receipt PATH [--expect SHA256]` to reopen a receipt without
+running retrieval. AVUI checks the saved revisions and spans with the current
+file grants. Inspect historical hits in the result list. Space adds only a
+current hit and rechecks it before staging the excerpt with its receipt digest
+and rank. The classic terminal shows the saved hits with source state unchecked.
+
 Press **F2** inside the panel to browse published keyword indexes across
 collections in this checkout. Select an active or retained generation to pin
 subsequent queries to that snapshot. These queries use local keyword ranking

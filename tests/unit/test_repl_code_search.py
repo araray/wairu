@@ -196,6 +196,10 @@ def test_avui_search_revalidates_the_excerpt_and_stages_it_without_sending(tmp_p
         assert not submitted.exists()
         return b" "
 
+    def reopen_receipt():
+        digest = json.loads(saved.read_text())["sha256"]
+        return f'/search --open-receipt "search receipt.json" --expect {digest}\r'.encode()
+
     command = b"/search --path native.py --strategy regex '^reconcile_.*'\r"
     env = {**os.environ, "HOME": str(tmp_path), "TERM": "xterm-256color", "VISUAL": str(editor)}
     run_terminal_case([sys.executable, "-B", "-c", _SEARCH_TERMINAL], env, [
@@ -207,6 +211,12 @@ def test_avui_search_revalidates_the_excerpt_and_stages_it_without_sending(tmp_p
         (b"Enter saves receipt", b"search receipt.json\r"),
         (b"Receipt path already exists", b"\x1b"),
         (b"Enter inspect", b"\x1b"),
+        (b"Enter sends", b"/quit\r"),
+    ], cwd=tmp_path, dimensions=(30, 116), line_input=False)
+    run_terminal_case([sys.executable, "-B", "-c", _SEARCH_TERMINAL], env, [
+        (b"Enter sends", reopen_receipt),
+        (b"1 historical", b" "),
+        (b"Historical hit", b"\x1b"),
         (b"Enter sends", command),
         (b"UPDATED-SEARCH-EVIDENCE", b"\x0f"),
         (b"Opened native.py at line 1", verify_launch),
@@ -276,9 +286,11 @@ async def test_avui_search_pins_a_retained_keyword_generation_until_scope_change
     from avui.runtime import EventEmitter, VirtualClock
 
     from tests.unit.test_avui_app import ReviewSession, wait_for
+    from wairu.repl.code_search import search_workspace
     from wairu.sessions.code_index_job import prepare_index_request, run_index_build
     from wairu.sessions.code_search_receipt import verify_code_search_receipt
     from wairu.tui.avui_app import WairuAvui
+    from wairu.tui.file_picker import DraftFiles
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
@@ -341,6 +353,26 @@ async def test_avui_search_pins_a_retained_keyword_generation_until_scope_change
         key("Esc")
         await wait_for(lambda: host.code_search is None)
         assert host.composer.value.startswith('Check this evidence.\n\nSearch excerpt from "old.py"')
+        digest = receipt["sha256"]
+        assert (await search_workspace(host.session, "--open-receipt retained.json"))["results"][0]["status"] == "unchecked"
+        restricted = DraftFiles(tmp_path, (tmp_path / "another-directory",))
+        refused = await search_workspace(host.session, "--open-receipt retained.json", verify_source=restricted.verify_search_hit)
+        assert refused["results"][0]["status"] == "historical"
+        host._open_code_search(f"--open-receipt retained.json --expect {digest}")
+        reopened = host.code_search
+        await wait_for(lambda: reopened.report and reopened.pending is None)
+        assert reopened.report["expected_digest_matched"] and reopened.observation is None
+        assert reopened.hits[0]["status"] == "current"
+        source = tmp_path / "old.py"
+        original = source.read_bytes()
+        source.write_bytes(original + b"# changed after opening the receipt\n")
+        backend.push_event(emitter.emit("input.text", {"text": " "}))
+        await wait_for(lambda: "Source changed since the search" in reopened.status.text)
+        assert not reopened.added
+        source.write_bytes(original)
+        backend.push_event(emitter.emit("input.text", {"text": " "}))
+        await wait_for(lambda: len(reopened.added) == 1)
+        assert f"receipt {digest} · hit #1" in host.composer.value
     finally:
         host.app.stop(reason="test complete")
         await run

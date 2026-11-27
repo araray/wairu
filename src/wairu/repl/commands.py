@@ -2059,10 +2059,11 @@ class REPLCommandHandler:
             console.print(str(exc), markup=False, highlight=False)
         return True
 
-    @command("search", options=("--collection", "--generation", "--path", "--strategy", "--top"),
+    @command("search", options=("--collection", "--generation", "--open-receipt", "--path", "--strategy", "--top"),
              help=("Search verified workspace code. /search QUERY [--path PATH] [--strategy STRATEGY] "
                    "[--collection NAME] [--generation ID] [--top N]\n"
                    "A path narrows live text search. Use --strategy regex for a regular expression.\n"
+                   "/search --open-receipt PATH [--expect DIGEST]    Reopen a saved search receipt.\n"
                    "In AVUI, F2 browses keyword indexes and F3 saves the displayed search receipt."))
     async def _cmd_search(self, args: str) -> bool:
         from wairu.repl.code_search import format_workspace_search, search_workspace

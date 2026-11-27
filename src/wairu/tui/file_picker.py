@@ -175,25 +175,28 @@ class DraftFiles:
 
     def quote_search_hit(self, hit):
         """Stage the observed excerpt after rechecking the exact file revision."""
-        relative, revision, span, excerpt = self._verified_search_hit(hit)
+        relative, revision, span, excerpt = self.verify_search_hit(hit)
         label = json.dumps(relative, ensure_ascii=False)
         locator = f"{label} lines {span['start_line']}-{span['end_line']}"
-        if hit.get("content_offset") or hit.get("excerpt_truncated"):
+        if span["start_column"] or hit.get("excerpt_truncated"):
             locator += f" from column {span['start_column']} to column {span['end_column']} exclusive"
-        return self._render_quote(f"Search excerpt from {locator} ({revision})", excerpt)
+        label = f"Search excerpt from {locator} ({revision})"
+        if receipt := hit.get("receipt_sha256"):
+            label += f" · receipt {receipt} · hit #{hit['receipt_rank']}"
+        return self._render_quote(label, excerpt)
 
     def search_editor_target(self, hit):
-        _, _, span, _ = self._verified_search_hit(hit)
+        _, _, span, _ = self.verify_search_hit(hit)
         return self.workspace / hit["file_path"], span["start_line"]
 
-    def _verified_search_hit(self, hit):
+    def verify_search_hit(self, hit):
         if hit.get("status") != "current" or hit.get("source_kind") != "working_tree":
-            raise ValueError("Choose a verified working-tree match")
+            raise ValueError(hit.get("source_problem") or "Choose a verified working-tree match")
         relative, data = self._search_snapshot(hit["file_path"])
         revision = byte_revision(data)
         if revision != hit["file_revision"]:
             raise ValueError("Source changed since the search. Run /search again.")
-        span = search_hit_locator(hit, indexed="chunk_id" in hit)
+        span = hit.get("locator") or search_hit_locator(hit, indexed="chunk_id" in hit)
         excerpt = search_source_excerpt(data, span)
         if excerpt != hit["content"] or byte_revision(excerpt.encode("utf-8")) != hit["excerpt_revision"]:
             raise ValueError("The recorded excerpt does not match its source span. Run /search again.")

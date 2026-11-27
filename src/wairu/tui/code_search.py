@@ -51,10 +51,14 @@ class CodeSearchView(Stack):
         self.detail.set_wrap(TextWrap.WORD)
         self.detail.set_selectable(True)
         self.coverage = ""
-        self.instructions = "Enter inspect · Space add · Ctrl+F refine · F2 index · F3 receipt · Ctrl+O editor · Esc draft"
         self.status = Label(self.instructions)
         super().__init__(self.title, self.query, self.selection, self.status, self.detail, id="code-search")
         self._show(None)
+
+    @property
+    def instructions(self):
+        save = " · F3 receipt" if self.observation is not None else ""
+        return f"Enter inspect · Space add · Ctrl+F refine · F2 index{save} · Ctrl+O editor · Esc draft"
 
     def _show(self, report):
         self.report = report
@@ -222,7 +226,7 @@ class CodeSearchView(Stack):
             self.status.set_text(plain_output(str(exc)))
         else:
             if self.query.value.strip() == query:
-                if report.get("status") == "success":
+                if report.get("status") == "success" and "receipt_sha256" not in report:
                     self.observation = (round((time.monotonic() - started) * 1000), datetime.now(UTC))
                 self._show(report)
                 if self.hits:
@@ -282,6 +286,8 @@ class CodeSearchView(Stack):
     def _inspect(self, index):
         hit = self.hits[index]
         detail = f"{search_hit_label(hit)}\nRevision {hit['file_revision']}\n\n{hit['content']}"
+        if problem := hit.get("source_problem"):
+            detail += "\n\n" + problem
         if relationships := search_hit_relationships(hit):
             detail += "\n\n" + "\n".join(relationships)
         if self.coverage:
@@ -291,8 +297,12 @@ class CodeSearchView(Stack):
 
     def _stage(self, index):
         if index is not None and self.pending is None and self.index_choices is None and self.receipt_query is None:
+            hit = self.hits[index]
+            if hit.get("status") == "historical":
+                self.status.set_text("Historical hit · run a new search for current code")
+                return
             self.status.set_text("Checking source revision…")
-            self.pending = asyncio.create_task(self._stage_excerpt(self.hits[index]))
+            self.pending = asyncio.create_task(self._stage_excerpt(hit))
 
     async def _stage_excerpt(self, hit):
         try:

@@ -6,9 +6,11 @@ import json
 import shlex
 from collections import Counter
 from contextlib import nullcontext
+from pathlib import Path
 
 from wairu.plugins.code_index import LOCAL_STALE_OVERLAY
 from wairu.sessions.code_index_job import run_index_list, run_index_search, run_keyword_index_list
+from wairu.sessions.code_search_receipt import verify_code_search_receipt
 from wairu.sessions.tool_routes import provider_tool_scope
 
 SEARCH_STRATEGIES = ("lexical", "regex", "live-keyword", "dependency", "sparse", "dense", "hybrid", "local", "auto")
@@ -52,7 +54,41 @@ async def workspace_keyword_indexes(session, before):
     return await asyncio.to_thread(run_keyword_index_list, getattr(session, "config_path", None), before=before)
 
 
-async def search_workspace(session, args, *, keyword_scope=None):
+def _open_search_receipt(path, expect, verify_source):
+    if not path or not path.isprintable():
+        raise ValueError("Choose a receipt file path.")
+    try:
+        address = Path(path).expanduser()
+    except RuntimeError as exc:
+        raise ValueError("Could not expand the receipt path.") from exc
+    receipt = verify_code_search_receipt(address, expect=expect)
+    digest = receipt["sha256"]
+    hits = []
+    for row in receipt["hits"]:
+        span = row["locator"]
+        hit = {
+            "file_path": row["path"], "file_revision": row["file_revision"],
+            "excerpt_revision": row["excerpt_revision"], "content": row["excerpt"], "locator": span,
+            "start_line": span["start_line"], "end_line": span["end_line"], "strategy": row["strategy"],
+            "source_kind": "working_tree", "status": "unchecked", "receipt_sha256": digest, "receipt_rank": row["rank"],
+            "relationships": row.get("relationships", ()), "excerpt_truncated": row.get("excerpt_truncated", False),
+        }
+        if verify_source is not None:
+            hit["status"] = "current"
+            try:
+                verify_source(hit)
+            except (OSError, ValueError) as exc:
+                hit.update(status="historical", source_problem=str(exc))
+        hits.append(hit)
+    return {
+        "status": "success", "results": hits, "receipt_sha256": digest,
+        "generation": receipt["scope"]["generation"], "observed_at": receipt["search"]["observed_at"],
+        "strategy_selected": receipt["search"]["strategy_selected"],
+        "expected_digest_matched": receipt["expected_digest_matched"],
+    }
+
+
+async def search_workspace(session, args, *, keyword_scope=None, verify_source=None):
     if keyword_scope is not None:
         collection, generation = keyword_scope
         return await _search_workspace(session, args, collection, generation, "sparse", 12)
@@ -64,7 +100,15 @@ async def search_workspace(session, args, *, keyword_scope=None):
     parser.add_argument("--path", default="")
     parser.add_argument("--top", type=int, default=12, dest="top_k")
     try:
-        flags, unknown = parser.parse_known_intermixed_args(shlex.split(args))
+        terms = shlex.split(args)
+    except ValueError as exc:
+        raise ValueError(f"Use {SEARCH_USAGE}") from exc
+    if terms[:1] == ["--open-receipt"]:
+        if len(terms) not in (2, 4) or (len(terms) == 4 and terms[2] != "--expect"):
+            raise ValueError("Use /search --open-receipt PATH [--expect DIGEST]")
+        return await asyncio.to_thread(_open_search_receipt, terms[1], terms[3] if len(terms) == 4 else "", verify_source)
+    try:
+        flags, unknown = parser.parse_known_intermixed_args(terms)
     except (argparse.ArgumentError, ValueError) as exc:
         raise ValueError(f"Use {SEARCH_USAGE}") from exc
     strategy = flags.strategy or ("local" if flags.generation is None and not flags.path else "")
@@ -90,7 +134,8 @@ async def _search_workspace(session, query, collection, generation, strategy, to
 def search_hit_label(hit):
     first, last = hit["start_line"], hit["end_line"]
     span = str(first) if first == last else f"{first}-{last}"
-    return f"{hit['file_path']}:{span} · {hit['strategy']}"
+    label = f"{hit['file_path']}:{span} · {hit['strategy']}"
+    return f"{label} · {hit['status']}" if "receipt_sha256" in hit else label
 
 
 def search_hit_relationships(hit):
@@ -103,12 +148,18 @@ def search_hit_relationships(hit):
 def search_summary(report):
     count = len(report.get("results", ()))
     strategy = report.get("strategy_selected") or report.get("strategy_requested", "search")
-    lines = [f"Code search · {count} {'match' if count == 1 else 'matches'} · {strategy}"]
+    if digest := report.get("receipt_sha256"):
+        states = Counter(row["status"] for row in report["results"])
+        counts = " · ".join(f"{number} {state}" for state, number in sorted(states.items())) or "no hits"
+        seal = " · expected digest matched" if report["expected_digest_matched"] else ""
+        lines = [f"Saved search receipt · {counts}", f"{digest}{seal}", f"Observed {report['observed_at']} · {strategy}"]
+    else:
+        lines = [f"Code search · {count} {'match' if count == 1 else 'matches'} · {strategy}"]
     if search_path := report.get("search_path"):
         lines.append(f"Search path {json.dumps(search_path, ensure_ascii=False)}")
     if generation := report.get("generation"):
         lines.append(f"Index generation {generation}")
-    if strategy == LOCAL_STALE_OVERLAY:
+    if strategy == LOCAL_STALE_OVERLAY and "receipt_sha256" not in report:
         changed = {row["file_path"] for row in report["results"] if "chunk_id" not in row}
         lines.append(f"Live matches from {len(changed)} changed {'file' if len(changed) == 1 else 'files'}")
     if report.get("status") == "not_indexed":
