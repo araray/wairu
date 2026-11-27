@@ -2764,17 +2764,27 @@ class REPLCommandHandler:
             limit = min(limit, 1)
         return f"Tool rounds per new Lite turn · {limit}"
 
-    @command("diff", options=("--operation", "--page"),
-             help="Review file edits and receipts. /diff [TURN] [--operation N] [--page N]")
+    @command("diff", options=("workspace", "workspace --staged", "workspace --unstaged", "workspace --path",
+                              "--operation", "--page"),
+             help=("Review recorded edits or current Git changes.\n"
+                   "/diff [TURN] [--operation N] [--page N]\n"
+                   "/diff workspace [--staged|--unstaged] [--path PATH] [--operation N] [--page N]"))
     async def _cmd_diff(self, args: str) -> bool:
         from wairu.sessions.turn_diff import format_turn_diff, turn_diff_command
+        from wairu.sessions.workspace_diff import format_workspace_diff, workspace_diff_command
 
         try:
-            report = await asyncio.to_thread(turn_diff_command, self.session.session_id, args)
+            fields = args.split(maxsplit=1)
+            if fields and fields[0].casefold() == "workspace":
+                report, _ = await workspace_diff_command(fields[1] if len(fields) > 1 else "")
+                text = format_workspace_diff(report)
+            else:
+                report = await asyncio.to_thread(turn_diff_command, self.session.session_id, args)
+                text = format_turn_diff(report, Path.cwd().resolve())
         except (OSError, ValueError, sqlite3.Error) as exc:
             console.print(Text(_escape_terminal_controls(str(exc)), style="yellow"))
         else:
-            console.print(Text(format_turn_diff(report, Path.cwd().resolve())), soft_wrap=True)
+            console.print(Text(text), soft_wrap=True)
         return True
 
     @command(

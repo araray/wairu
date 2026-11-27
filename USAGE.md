@@ -3060,8 +3060,14 @@ The view pairs each approved diff with its recorded file outcomes and receipt
 numbers. It shows denied proposals, interrupted effects, and individual file
 states for stopped patches. A later working-tree edit leaves these historical
 results intact. Older recordings with missing previews show their available
-receipts. Use the checkout's Git diff to include changes made through a shell
-command or outside Wairu.
+receipts.
+
+Use `/diff workspace` to inspect the current checkout, including changes made
+through a shell command or outside Wairu. It shows staged and unstaged patches
+and lists untracked paths. Add `--staged`, `--unstaged`, or repeat
+`--path PATH` to narrow the view. In AVUI, choose a section and page through
+the captured text with **Left** and **Right**. The classic REPL accepts
+`--operation N --page N`. Reopen the view to see subsequent edits.
 
 When a guarded edit has an undo snapshot, `/undo` compares the current bytes
 against the intended post-image before restoring or deleting anything. On

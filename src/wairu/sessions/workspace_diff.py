@@ -1,0 +1,91 @@
+"""Read a bounded live Git diff for the local terminal."""
+
+import argparse
+import json
+import shlex
+from functools import partial
+from pathlib import Path
+
+from wairu.git_environment import GitOutputLimit, read_git_output
+from wairu.sessions.turn_diff import select_edit_page
+from wairu.sessions.workflow_discovery import is_roster_path
+
+_GIT_DIFF = (
+    "diff", "--patch", "--no-ext-diff", "--no-textconv", "--no-color", "--relative",
+    "--no-renames", "--submodule=short", "--ignore-submodules=none",
+)
+_PATCH_LIMIT = 384 * 1024
+_PATH_LIMIT = 64 * 1024
+_USAGE = "Use /diff workspace [--staged|--unstaged] [--path PATH] [--operation N] [--page N]."
+
+
+async def workspace_diff_command(arguments):
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    layer = parser.add_mutually_exclusive_group()
+    layer.add_argument("--staged", action="store_true")
+    layer.add_argument("--unstaged", action="store_true")
+    parser.add_argument("--path", action="append", default=[])
+    parser.add_argument("--operation", type=int)
+    parser.add_argument("--page", type=int, default=1)
+    try:
+        options, unknown = parser.parse_known_args(shlex.split(arguments))
+    except (argparse.ArgumentError, ValueError) as exc:
+        raise ValueError(_USAGE) from exc
+    if unknown or len(options.path) > 32:
+        raise ValueError(_USAGE)
+    if any(path != "." and not (is_roster_path(path) and path.isprintable()) for path in options.path):
+        raise ValueError("Use literal paths relative to this workspace with --path.")
+
+    layers = []
+    if not options.unstaged:
+        layers.append(("Staged changes", (*_GIT_DIFF, "--cached"), _PATCH_LIMIT))
+    if not options.staged:
+        layers.extend((
+            ("Unstaged changes", _GIT_DIFF, _PATCH_LIMIT),
+            ("Untracked files", ("ls-files", "--others", "--exclude-standard", "-z"), _PATH_LIMIT),
+        ))
+    workspace, paths = Path.cwd().resolve(), options.path or ["."]
+    sections = []
+    for label, command, limit in layers:
+        try:
+            data = await read_git_output(workspace, *command, "--", *paths, limit=limit)
+        except GitOutputLimit:
+            text = f"This section exceeds {limit // 1024} KiB. Narrow the view with --path."
+        else:
+            text = _section_text(data, files_only=command[0] == "ls-files")
+        if text:
+            sections.append(({"operation": len(sections) + 1, "state": label, "label": label}, text))
+
+    command = ["/diff", "workspace"]
+    if options.staged or options.unstaged:
+        command.append("--staged" if options.staged else "--unstaged")
+    command.extend(f"--path={path}" for path in options.path)
+    read = partial(_workspace_diff_page, sections, shlex.join(command))
+    return read(operation=options.operation, page=options.page), read
+
+
+def _section_text(data, *, files_only):
+    if files_only:
+        return "\n".join(json.dumps(path.decode("utf-8", errors="backslashreplace"))
+                         for path in data.split(b"\0") if path)
+    text = data.decode("utf-8", errors="backslashreplace")
+    return "".join(char if char.isprintable() or char in "\n\t" else f"\\u{ord(char):04x}" for char in text)
+
+
+def _workspace_diff_page(sections, command, *, operation=None, page=1):
+    selection = 1 if operation is None and sections else operation
+    selected = select_edit_page(sections, selection, page)
+    return {"operations": [meta for meta, _ in sections], "selected": selected, "command": command}
+
+
+def format_workspace_diff(report, *, inventory=True):
+    if (selected := report["selected"]) is None:
+        return "No Git changes in the selected workspace scope."
+    lines = ["Workspace Git changes"]
+    if inventory:
+        lines.extend(f"{row['operation']}. {row['label']}" for row in report["operations"])
+    lines.extend((f"{selected['label']} · page {selected['page']}/{selected['page_count']}",
+                  selected["reviewed_diff"].rstrip("\n")))
+    if selected["page"] < selected["page_count"] and inventory:
+        lines.append(f"Next page · {report['command']} --operation {selected['operation']} --page {selected['page'] + 1}")
+    return "\n".join(lines)

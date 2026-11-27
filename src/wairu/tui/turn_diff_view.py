@@ -15,7 +15,7 @@ from wairu.tui.trace_browser import TraceEntryList
 
 class TurnDiffView(Stack):
     def __init__(self, report, workspace, read, close, *, undo=None, formatter=None, return_to="chat", read_async=False,
-                 review=None, commit=None):
+                 review=None, commit=None, title="Recorded file edits"):
         self.workspace, self.read, self.close = workspace, read, close
         self.report = report
         self.undo = undo
@@ -31,7 +31,7 @@ class TurnDiffView(Stack):
         self.detail.set_selectable(True)
         self.detail.set_wrap(TextWrap.CHAR)
         self.hint = Label("")
-        super().__init__(Label("Recorded file edits"), self.list, self.detail, self.hint, id="turn-diff")
+        super().__init__(Label(title), self.list, self.detail, self.hint, id="turn-diff")
         self.set_tracks([Length.cells(1), Length.cells(min(6, len(report["operations"]))), Length.fill(), Length.cells(1)])
         self.list.model.replace_all([{
             "id": str(row["operation"]), "label": self._label(row),
@@ -41,6 +41,8 @@ class TurnDiffView(Stack):
         self._render(report)
 
     def _label(self, row):
+        if label := row.get("label"):
+            return plain_output(f"{row['operation']} · {label}")
         path = row["files"][0]["path"].rsplit("/", 1)[-1] if row["files"] else row["tool"]
         return plain_output(f"{row['operation']} · {row['state']} · {path}")
 

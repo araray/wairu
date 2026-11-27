@@ -3805,23 +3805,31 @@ class WairuAvui:
 
     async def _inspect_turn_diff(self, args):
         from wairu.sessions.turn_diff import format_turn_diff, read_turn_diff, turn_diff_command
+        from wairu.sessions.workspace_diff import format_workspace_diff, workspace_diff_command
         from wairu.tui.turn_diff_view import TurnDiffView
 
         workspace = Path.cwd().resolve()
         parent = self.session.session_id
         try:
-            report = await asyncio.to_thread(turn_diff_command, parent, args)
+            fields = args.split(maxsplit=1)
+            if fields and fields[0].casefold() == "workspace":
+                report, read = await workspace_diff_command(fields[1] if len(fields) > 1 else "")
+                formatter = format_workspace_diff
+                view_options = {"title": "Workspace Git changes"}
+            else:
+                report = await asyncio.to_thread(turn_diff_command, parent, args)
+                read = partial(read_turn_diff, default_journal(), str(workspace), report["turn_id"], parent=parent)
+                formatter = partial(format_turn_diff, workspace=workspace)
+                undo = getattr(getattr(self.session, "_tool_dispatcher", None), "undo_patch_at", None)
+                view_options = {"undo": partial(undo, report["turn_id"])} if callable(undo) else {}
             if self._closing:
                 return
             if (report["selected"] is None or self.streaming_block is not None
                     or (self.turn is not None and not self.turn.done())
                     or (self.pending is not None and not self.pending.done())):
-                self._show_report(format_turn_diff(report, workspace))
+                self._show_report(formatter(report))
                 return
-            read = partial(read_turn_diff, default_journal(), str(workspace), report["turn_id"], parent=parent)
-            undo = getattr(getattr(self.session, "_tool_dispatcher", None), "undo_patch_at", None)
-            view = TurnDiffView(report, workspace, read, self._close_turn_diff,
-                                undo=partial(undo, report["turn_id"]) if callable(undo) else None)
+            view = TurnDiffView(report, workspace, read, self._close_turn_diff, formatter=formatter, **view_options)
             self._mount_view(view, view.list)
             self.turn_diff_view = view
         except (OSError, ValueError, sqlite3.Error) as exc:
