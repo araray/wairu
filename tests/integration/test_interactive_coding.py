@@ -3061,6 +3061,7 @@ def test_avui_local_followups_survive_process_death_before_and_after_native_admi
     from wairu.sessions.followups import ConversationFollowups
 
     with_image = image_source is not None
+    edit_queued_image = image_source == "file"
     use_clipboard = image_source in ("clipboard", "clipboard-command", "clipboard-file-list")
     if use_clipboard:
         target = "text/uri-list" if image_source == "clipboard-file-list" else "image/png"
@@ -3098,6 +3099,9 @@ def test_avui_local_followups_survive_process_death_before_and_after_native_admi
         peer.terminal(b"Enter sends")
         peer.send(PROMPT.encode() + b"\r")
         peer.terminal(b"/allow 1")
+        if edit_queued_image:
+            peer.send(FRESH_ATTACHED.encode() + b"\r")
+            peer.terminal("waiting · /queue".encode())
         if use_clipboard:
             peer.send(b"\x16" if image_source == "clipboard" else b"/image paste\r")
             peer.terminal(b"1 staged image")
@@ -3107,14 +3111,27 @@ def test_avui_local_followups_survive_process_death_before_and_after_native_admi
             peer.send(b"\x1b[200~draft.\x1b[201~\r")
         elif with_image:
             peer.send(b'/image "screen detail.png"\r')
-            peer.terminal(b"1 staged image")
-        if not use_clipboard:
+            peer.terminal(b"staged image" if edit_queued_image else b"1 staged image")
+        if edit_queued_image:
+            peer.send(b"Review this screenshot later.\r")
+        elif not use_clipboard:
             peer.send(LOCAL_DRAFT.encode() + b"\r")
-        peer.terminal("waiting · /queue".encode())
-        peer.send(FRESH_ATTACHED.encode() + b"\r")
+        if not edit_queued_image:
+            peer.terminal("waiting · /queue".encode())
+            peer.send(FRESH_ATTACHED.encode() + b"\r")
         while len(queue.entries()) < 2:
             assert peer.process.poll() is None and time.monotonic() < peer.deadline
             time.sleep(0.02)
+        if edit_queued_image:
+            _, image_prompt = queue.entries()
+            peer.send(f"/queue edit {image_prompt.turn_id[:8]} {LOCAL_DRAFT}\r".encode())
+            peer.terminal(b"Follow-ups")
+            assert queue.entries()[1].text == LOCAL_DRAFT
+            move = f"/queue move {image_prompt.turn_id[:8]} 1".encode()
+            peer.send(move)
+            peer.terminal(move)
+            peer.send(b"\r")
+            peer.terminal(f"{image_prompt.turn_id[:8]}  {LOCAL_DRAFT}".encode())
         first, second = queue.entries()
         assert (first.text, second.text) == (LOCAL_DRAFT, FRESH_ATTACHED)
         assert (first.image_count, second.image_count) == (int(with_image), 0)
