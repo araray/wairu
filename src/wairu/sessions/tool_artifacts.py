@@ -439,6 +439,52 @@ def read_artifact(directory: Path, record: dict, offset: int, limit: int) -> byt
     return bytes(selected)
 
 
+def find_artifact(
+    directory: Path, record: dict, offset: int, limit: int, literal: str,
+) -> tuple[tuple[int, int] | None, int, bytes]:
+    """Find the first exact UTF-8 match and verify the complete retained stream."""
+    size = record["retained_bytes"]
+    if type(offset) is not int or type(limit) is not int or not 0 <= offset <= size or not 1 <= limit <= RANGE_LIMIT:
+        raise ValueError("Tool output search is outside the retained stream or read limit")
+    if not isinstance(literal, str) or not 1 <= len(literal) <= 256:
+        raise ValueError("Find expects 1 to 256 UTF-8 bytes that fit in the page")
+    try:
+        needle = literal.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ValueError("Find expects valid UTF-8 text") from None
+    if len(needle) > min(256, limit):
+        raise ValueError("Find expects 1 to 256 UTF-8 bytes that fit in the page")
+
+    before = min(256, limit - len(needle), limit // 4)
+    overlap = before + len(needle) - 1
+    carry, selected = b"", bytearray()
+    match, start, end = None, offset, offset
+
+    def select(cursor, block):
+        nonlocal carry, match, start, end
+        if match is None:
+            cursor -= len(carry)
+            block = carry + block
+            hit = block.find(needle, max(0, offset - cursor))
+            if hit < 0:
+                carry = block[-overlap:] if overlap else b""
+                return
+            match = cursor + hit
+            start = max(offset, match - before)
+            end = min(size, start + limit)
+        if cursor < end and cursor + len(block) > start:
+            selected.extend(block[max(0, start - cursor):end - cursor])
+
+    _verify_artifact(directory, record, select)
+    bounds = (match, match + len(needle)) if match is not None else None
+    return bounds, start, bytes(selected)
+
+
+def output_match_fields(match: tuple[int, int] | None, size: int) -> dict[str, int | None]:
+    start, end = match if match is not None else (None, None)
+    return {"match_start": start, "match_end": end, "next_match_offset": end if end is not None and end < size else None}
+
+
 def verify_artifact_chunks(directory: Path, record: dict) -> tuple[bytes, ...]:
     """Return chunk digests calculated during verification of the original receipt."""
     if not 0 <= record["retained_bytes"] <= TURN_LIMIT:

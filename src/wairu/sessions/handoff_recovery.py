@@ -4,7 +4,6 @@ from wairu.sessions.coding_receipts import (
     CodingReceipts,
     OutputNotLinked,
     _archive_binding,
-    public_output_record,
 )
 from wairu.sessions.handoff_summary import json_line
 from wairu.sessions.journal import JournalConflict
@@ -101,7 +100,7 @@ def render_footer(footer):
     )
 
 
-def read_handoff_output(turn, artifact_id, offset, limit):
+def handoff_output_binding(turn, artifact_id):
     """Resolve a granted artifact by the exact saved footer and source result coordinates."""
     from wairu.sessions.coding_handoff import POLICY, admitted_handoff_body
 
@@ -135,8 +134,7 @@ def read_handoff_output(turn, artifact_id, offset, limit):
                 and record.get("artifact_id") == artifact_id):
             if _output_reference(source.id, sequence, record) != grant:
                 raise ValueError("The historical output receipt changed")
-            data = read_artifact(source.output_directory, record, offset, limit)
-            return {**public_output_record(record), "source_turn": source.id, "source_sequence": sequence}, data
+            return source.output_directory, {**record, "source_turn": source.id, "source_sequence": sequence}
     raise ValueError("The historical output result is unavailable")
 
 

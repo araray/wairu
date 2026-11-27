@@ -2217,7 +2217,7 @@ class ToolDispatcher:
         if recorded and not planning:
             if self._output_reader_guard(entries):
                 entries.append((RecordedOutputReader.tool_definition(
-                    RecordedOutputReader.read, handoff=bool(handoff or automatic_handoff),
+                    RecordedOutputReader.read, handoff=bool(handoff or automatic_handoff), searchable=True,
                 ), None))
             if self._mcp_output_sources(entries):
                 entries.append((RecordedMCPOutputReader.tool_definition(RecordedMCPOutputReader.read), None))

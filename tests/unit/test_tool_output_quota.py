@@ -27,6 +27,33 @@ def spill_for(turn):
     return artifacts.ShellOutputSpill(turn.output_directory, quota=quota)
 
 
+def test_literal_search_verifies_the_stream_and_crosses_block_boundaries(tmp_path):
+    directory = tmp_path / "private" / "output"
+    directory.parent.mkdir(mode=0o700)
+    directory.mkdir(mode=0o700)
+    literal = "Ω:error"
+    needle = literal.encode()
+    first = 65_535
+    payload = b"x" * first + needle + b" next " + needle + b"z" * 65_536
+    identifier = uuid4().hex
+    record = {"artifact_id": identifier, "retained_bytes": len(payload),
+              "sha256": hashlib.sha256(payload).hexdigest(), "expires_at": int(time.time()) + 60}
+    path = directory / f"{identifier}.bin"
+    path.touch(mode=0o600)
+    path.write_bytes(payload)
+
+    match, start, data = artifacts.find_artifact(directory, record, 0, 32, literal)
+    assert match == (first, first + len(needle)) and start == first - 8
+    assert data == payload[start:start + 32]
+    match, start, _ = artifacts.find_artifact(directory, record, match[1], 32, literal)
+    second = first + len(needle) + len(b" next ")
+    assert match == (second, second + len(needle)) and start == first + len(needle)
+    assert artifacts.find_artifact(directory, record, match[1], 32, literal) == (None, match[1], b"")
+    path.write_bytes(payload[:-1] + b"!")
+    with pytest.raises(ValueError, match="bytes differ"):
+        artifacts.find_artifact(directory, record, 0, 32, literal)
+
+
 def hold_staged_capture(journal_directory, workspace, turn_id, ready):
     artifacts.TURN_LIMIT = 8
     artifacts.WORKSPACE_LIMIT = 12

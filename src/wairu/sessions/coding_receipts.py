@@ -74,7 +74,7 @@ from wairu.sessions.swarm_index import INDEX_READER
 from wairu.sessions.swarm_job_notices import notice_tip, valid_notice_selection
 from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
-from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
+from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_REDRAFT_POLICY,
@@ -141,6 +141,11 @@ _BUDGETED_INTERACTIVE_PROFILES = (
 )
 OUTPUT_READER_VERSION = 1
 HANDOFF_OUTPUT_READER_VERSION = 2
+SEARCH_OUTPUT_READER_VERSION = 3
+HANDOFF_SEARCH_OUTPUT_READER_VERSION = 4
+_HANDOFF_OUTPUT_READERS = (HANDOFF_OUTPUT_READER_VERSION, HANDOFF_SEARCH_OUTPUT_READER_VERSION)
+_SEARCH_OUTPUT_READERS = (SEARCH_OUTPUT_READER_VERSION, HANDOFF_SEARCH_OUTPUT_READER_VERSION)
+_OUTPUT_READERS = (OUTPUT_READER_VERSION, HANDOFF_OUTPUT_READER_VERSION, *_SEARCH_OUTPUT_READERS)
 OUTPUT_READER_TOOL = "read_tool_output"
 SHELL_OUTPUT_EXCERPT_VERSION = 1
 GRIMOIRE_SKILLDOC_PROFILE = 2
@@ -677,9 +682,9 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Unsupported budgeted interactive receipt")
             if "output_reader" in body:
                 reader = body["output_reader"]
-                if type(reader) is not int or reader not in (OUTPUT_READER_VERSION, HANDOFF_OUTPUT_READER_VERSION):
+                if type(reader) is not int or reader not in _OUTPUT_READERS:
                     raise ValueError("Unsupported recorded tool output reader")
-                if reader == HANDOFF_OUTPUT_READER_VERSION and (
+                if reader in _HANDOFF_OUTPUT_READERS and (
                     self.stream_category != "coding" or version not in _INTERACTIVE_VERSIONS
                     or not (body.get("history_handoff") or body.get("compaction"))
                 ):
@@ -2138,8 +2143,8 @@ class CodingReceipts(JournalWriter):
             **({"output_limit_redraft": OUTPUT_LIMIT_REDRAFT_POLICY}
                if "plan_policy" not in body and "response_schema" not in body else {}),
             parent_session=self.parent, before_insert=require_idle,
-            output_reader=(HANDOFF_OUTPUT_READER_VERSION if (pin or body.get("compaction")) and "plan_policy" not in body
-                           else OUTPUT_READER_VERSION),
+            output_reader=(HANDOFF_SEARCH_OUTPUT_READER_VERSION
+                           if (pin or body.get("compaction")) and "plan_policy" not in body else SEARCH_OUTPUT_READER_VERSION),
             shell_output_excerpt=SHELL_OUTPUT_EXCERPT_VERSION,
             mcp_output=MCP_OUTPUT_VERSION,
             **({"swarm_result_reader": True, "default_swarm_reviews": True} if "plan_policy" not in body else {}),
@@ -2638,7 +2643,7 @@ class CodingReceipts(JournalWriter):
 
     @property
     def output_reader_enabled(self) -> bool:
-        return self.step_scoped and self.opened.get("output_reader") in (OUTPUT_READER_VERSION, HANDOFF_OUTPUT_READER_VERSION)
+        return self.step_scoped and self.opened.get("output_reader") in _OUTPUT_READERS
 
     @property
     def shell_output_excerpt(self) -> bool:
@@ -2665,11 +2670,20 @@ class CodingReceipts(JournalWriter):
                     **record, "stream": name, "step": event.get("step"), "call_id": result["call_id"],
                 }
 
-    def read_output(self, artifact_id: str, offset: int, limit: int, *, streams=None) -> tuple[dict[str, Any], bytes]:
+    def _output_record(self, artifact_id: str, *, streams=None):
         for record in self.output_records():
             if record.get("artifact_id") == artifact_id and (streams is None or record["stream"] in streams):
-                return public_output_record(record), read_artifact(self.output_directory, record, offset, limit)
+                return record
         raise OutputNotLinked("Tool output is not linked to a settled result in this turn")
+
+    def read_output(self, artifact_id: str, offset: int, limit: int, *, streams=None) -> tuple[dict[str, Any], bytes]:
+        record = self._output_record(artifact_id, streams=streams)
+        return public_output_record(record), read_artifact(self.output_directory, record, offset, limit)
+
+    def find_output(self, artifact_id: str, offset: int, limit: int, literal: str):
+        record = self._output_record(artifact_id)
+        match, start, data = find_artifact(self.output_directory, record, offset, limit, literal)
+        return {**public_output_record(record), **output_match_fields(match, record["retained_bytes"])}, start, data
 
     def status(self) -> dict[str, Any]:
         calls = []
@@ -2839,15 +2853,18 @@ class RecordedOutputReader:
         self.allowed = allowed
 
     def definition(self) -> ToolDefinition:
-        handoff = self.turn.opened.get("output_reader") == HANDOFF_OUTPUT_READER_VERSION
-        return self.tool_definition(self.read, handoff=handoff)
+        version = self.turn.opened.get("output_reader")
+        return self.tool_definition(self.read, handoff=version in _HANDOFF_OUTPUT_READERS,
+                                    searchable=version in _SEARCH_OUTPUT_READERS)
 
     @staticmethod
-    def tool_definition(handler: Callable[..., Any], *, handoff=False) -> ToolDefinition:
+    def tool_definition(handler: Callable[..., Any], *, handoff=False, searchable=False) -> ToolDefinition:
         description = (
             "Read verified shell output authorized by this turn or its handoff."
             if handoff else "Read verified bytes from a settled shell output artifact in the current turn."
         )
+        if searchable:
+            description += " Use find for the first case-sensitive literal match at or after offset."
         return ToolDefinition(
             name=OUTPUT_READER_TOOL,
             description=description,
@@ -2857,6 +2874,9 @@ class RecordedOutputReader:
                     "artifact_id": {"type": "string", "pattern": "^[a-f0-9]{32}$", "maxLength": 32},
                     "offset": {"type": "integer", "minimum": 0, "default": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": MODEL_RANGE_LIMIT, "default": 1024},
+                    **({"find": {"type": "string", "minLength": 1, "maxLength": 256,
+                                 "description": "Literal UTF-8 text. Use next_match_offset for the following match."}}
+                       if searchable else {}),
                 },
                 "required": ["artifact_id"],
                 "additionalProperties": False,
@@ -2865,23 +2885,32 @@ class RecordedOutputReader:
             idempotent=True,
         )
 
-    def _read_output(self, artifact_id, offset, limit):
+    def _output_binding(self, artifact_id):
         try:
-            return self.turn.read_output(artifact_id, offset, limit, streams=("stdout", "stderr"))
+            return self.turn.output_directory, self.turn._output_record(artifact_id, streams=("stdout", "stderr"))
         except OutputNotLinked:
-            if self.turn.opened.get("output_reader") != HANDOFF_OUTPUT_READER_VERSION:
+            if self.turn.opened.get("output_reader") not in _HANDOFF_OUTPUT_READERS:
                 raise
-        from wairu.sessions.handoff_recovery import read_handoff_output
+        from wairu.sessions.handoff_recovery import handoff_output_binding
 
-        return read_handoff_output(self.turn, artifact_id, offset, limit)
+        return handoff_output_binding(self.turn, artifact_id)
 
-    async def read(self, artifact_id: str, offset: int = 0, limit: int = 1024) -> dict[str, Any]:
+    def _read_output(self, artifact_id, offset, limit, find):
+        directory, record = self._output_binding(artifact_id)
+        if find is None:
+            return record, offset, read_artifact(directory, record, offset, limit), {}
+        match, start, data = find_artifact(directory, record, offset, limit, find)
+        return record, start, data, output_match_fields(match, record["retained_bytes"])
+
+    async def read(self, artifact_id: str, offset: int = 0, limit: int = 1024, find: str | None = None) -> dict[str, Any]:
         if not self.allowed():
             raise ValueError("Shell output access was withdrawn")
         if type(offset) is not int or type(limit) is not int or not 1 <= limit <= MODEL_RANGE_LIMIT:
             raise ValueError("Invalid tool output page size or offset")
+        if find is not None and self.turn.opened.get("output_reader") not in _SEARCH_OUTPUT_READERS:
+            raise ValueError("This recorded output reader does not support search")
         try:
-            record, data = await asyncio.to_thread(self._read_output, artifact_id, offset, limit)
+            record, start, data, match_fields = await asyncio.to_thread(self._read_output, artifact_id, offset, limit, find)
         except OSError:
             raise ValueError("Stored tool output is unavailable") from None
         if not self.allowed():
@@ -2892,12 +2921,13 @@ class RecordedOutputReader:
         except UnicodeDecodeError:
             content = b64encode(data).decode("ascii")
             encoding = "base64"
-        end = offset + len(data)
+        end = start + len(data)
         return {
-            "artifact_id": artifact_id, "stream": record["stream"], "start": offset, "end": end,
+            "artifact_id": artifact_id, "stream": record["stream"], "start": start, "end": end,
             "encoding": encoding, "data": content,
-            "next_offset": end if end < record["retained_bytes"] else None,
+            "next_offset": end if data and end < record["retained_bytes"] else None,
             "retained_bytes": record["retained_bytes"], "observed_bytes": record["observed_bytes"],
+            **match_fields,
             **({"gap": record["gap"]} if "gap" in record else {}),
             **({"source_turn": record["source_turn"], "source_sequence": record["source_sequence"]}
                if "source_turn" in record else {}),

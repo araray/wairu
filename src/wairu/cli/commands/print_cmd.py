@@ -69,8 +69,8 @@ from wairu.sessions.coding_receipts import (
     GRIMOIRE_SKILLDOC_PROFILE,
     HEADLESS_CONTEXT_TURN_VERSION,
     HEADLESS_ROUTE_TURN_VERSION,
-    OUTPUT_READER_VERSION,
     POOLED_CODING_RECEIPT_VERSION,
+    SEARCH_OUTPUT_READER_VERSION,
     SHELL_OUTPUT_EXCERPT_VERSION,
     STRUCTURED_CODING_VERSIONS,
     CodingReceipts,
@@ -537,7 +537,7 @@ def print_command(
                         **({"pool_name": pool} if pool is not None else {}),
                         **({"response_schema": response_schema.record} if response_schema else {}),
                         **({"required_check": require_check} if require_check is not None else {}),
-                        **({"output_reader": OUTPUT_READER_VERSION,
+                        **({"output_reader": SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
                             "mcp_output": MCP_OUTPUT_VERSION}
                            if CODING_RECEIPT_VERSION > 1 else {}),

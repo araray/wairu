@@ -1114,6 +1114,12 @@ an artifact ID and a byte range of up to 4 KiB. It can read artifacts from the
 current turn and from that turn's admitted handoff when the footer grants them.
 It returns a continuation offset plus UTF-8 text or base64 for a binary range.
 Historical results identify the original turn and result sequence.
+New recordings also accept `find` in `read_tool_output`. It searches the
+verified retained bytes for the first case-sensitive literal at or after
+`offset` and returns a bounded excerpt and the exact match byte range. Use
+`next_match_offset` to look for another non-overlapping match. A null match
+means the search found nothing in the retained range. Operators can search
+the same bytes locally with `wairu turn output TURN_ID ARTIFACT_ID --find TEXT`.
 New recordings retain streams of at least 4 KiB even when they fit the shell's
 display cap, so a smaller model window can still use a compact result.
 
