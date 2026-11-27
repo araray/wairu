@@ -7,6 +7,7 @@ import pytest
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.session_history import (
     browse_sessions,
+    has_pending_workspace_conversation,
     read_session_title,
     recorded_display_turns,
     set_session_title,
@@ -151,6 +152,35 @@ def test_workspace_history_uses_the_latest_matching_settled_turn(tmp_path):
     assert show_session(journal, "/repo", "parent", limit=1)["turns"][0]["turn_id"] == latest_match
     with pytest.raises(ValueError, match="Unknown recorded session"):
         show_session(journal, "/repo", "foreign")
+
+
+def test_pending_conversations_expose_display_prompts_and_keep_their_own_cursor(tmp_path):
+    journal = SessionJournal(tmp_path)
+    assert not has_pending_workspace_conversation(journal, "/repo")
+    assert not journal.path.exists()
+    old = add_turn(journal, "old", "Review the migration")
+    add_turn(journal, "followup", "Original subject", "Settled answer")
+    new = add_turn(journal, "followup", "Check the failed verifier")
+    add_turn(journal, "recent", "Newest conversation", "Settled answer")
+    add_turn(journal, "archive", "Archived proposal", archived=True)
+    add_turn(journal, "foreign", "Another checkout", workspace="/elsewhere")
+
+    assert has_pending_workspace_conversation(journal, "/repo")
+    assert has_pending_workspace_conversation(journal, "/elsewhere")
+    assert not has_pending_workspace_conversation(journal, "/empty")
+    page = browse_sessions(journal, "/repo", pending_only=True, limit=1)
+    [followup] = page["sessions"]
+    assert (followup["resume_turn_id"], followup["title"], followup["preview"]) == (
+        new, "Original subject", "Check the failed verifier",
+    )
+    journal.append(stream=old, workspace="/repo", parent="old", category="coding", expected_tail=1,
+                   command="end", kind="turn.closed", body={"response": "Migration reviewed"})
+    [older] = browse_sessions(journal, "/repo", pending_only=True, cursor=page["next_cursor"])["sessions"]
+    assert (older["resume_turn_id"], older["title"], older["state"]) == (old, "Review the migration", "pending")
+    assert [row["session_id"] for row in browse_sessions(journal, "/repo", pending_only=True)["sessions"]] == ["followup"]
+    with pytest.raises(ValueError, match="Invalid history cursor"):
+        browse_sessions(journal, "/repo", cursor=page["next_cursor"])
+    assert not browse_sessions(journal, "/repo", query="Check the failed verifier")["sessions"]
 
 
 def test_search_finds_visible_tool_text_and_anchors_the_transcript(tmp_path):

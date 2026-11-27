@@ -220,6 +220,12 @@ conversation has an unfinished turn, Wairu opens its saved recovery point.
 Use `/resume SESSION_ID` to reopen the selected recorded conversation from
 either terminal. Use `/image clear` first if you have staged unsent images.
 
+When Wairu starts a new recorded conversation in a workspace with unfinished
+turns, it points you to `/resume --pending`. The AVUI picker shows the pending
+prompt for each conversation. Select one and press Enter to reopen it. The
+classic terminal lists the same conversations. `wairu session list --pending`
+returns them as JSON.
+
 Use `/sessions --turns TEXT` to see every matching settled turn, including
 several from the same conversation. In AVUI, Enter reads the selected match.
 Enter again opens that conversation at its latest saved point. The classic

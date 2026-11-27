@@ -31,9 +31,10 @@ def list_sessions(
     cursor: str | None = typer.Option(None, help="Use the next_cursor from the previous page."),
     since: str | None = typer.Option(None, help="Include activity on or after this UTC date."),
     before: str | None = typer.Option(None, help="Include activity before this UTC date."),
+    pending: bool = typer.Option(False, "--pending", help="List conversations with an unfinished turn."),
 ) -> None:
     """List recorded conversations in this checkout."""
-    _history(browse_sessions, limit=limit, cursor=cursor, since=since, before=before)
+    _history(browse_sessions, limit=limit, cursor=cursor, since=since, before=before, pending_only=pending)
 
 
 @app.command("search")

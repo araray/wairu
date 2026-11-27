@@ -992,7 +992,7 @@ class WairuAvui:
                 done(False, str(exc))
                 return
             self.turn = asyncio.create_task(self._process(draft) if turn else self._open_rewind(name))
-        elif token == "sessions" or command.casefold() == "/resume":
+        elif token == "sessions" or command.casefold().split() in (["/resume"], ["/resume", "--pending"]):
             if self.inspection is not None and not self.inspection.done():
                 done(False, "Inspection in progress")
                 return
@@ -1955,13 +1955,16 @@ class WairuAvui:
 
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         try:
-            query, by_turn = session_search_args(query)
-            page = await asyncio.to_thread(browse_sessions, journal, workspace, query=query, limit=_PAGE_SIZE, by_turn=by_turn)
+            query, by_turn, pending_only = session_search_args(query)
+            page = await asyncio.to_thread(
+                browse_sessions, journal, workspace, query=query, limit=_PAGE_SIZE, by_turn=by_turn,
+                pending_only=pending_only,
+            )
             if self.turn is not None and not self.turn.done():
                 raise ValueError("Turn in progress")
             browser = SessionBrowser(journal, workspace, page, query, self._close_session_browser,
-                                     self._select_session, by_turn=by_turn)
-            self._mount_view(browser, browser.list if browser.rows else browser.search)
+                                     self._select_session, by_turn=by_turn, pending_only=pending_only)
+            self._mount_view(browser, browser.list if browser.rows or pending_only else browser.search)
             self.session_browser = browser
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.error(str(exc))

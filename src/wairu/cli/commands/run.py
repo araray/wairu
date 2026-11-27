@@ -617,6 +617,19 @@ async def _run_interactive(
                     version=__version__, provider=info["provider"], model=info["model"], session_id=session_id,
                 )
         notices = [startup_notice] if startup_notice else []
+        if record_turns and session_id is None and fresh is None and not launch_textual:
+            from wairu.sessions.journal import default_journal
+            from wairu.sessions.session_history import has_pending_workspace_conversation
+
+            try:
+                pending = await asyncio.to_thread(
+                    has_pending_workspace_conversation, default_journal(), str(Path.cwd().resolve()),
+                )
+            except (OSError, sqlite3.Error) as exc:
+                logger.debug("Could not inspect pending workspace conversations: %s", exc)
+            else:
+                if pending:
+                    notices.append("This workspace has unfinished turns. Use /resume --pending to reopen one.")
         if getattr(repl_session, "needs_model_selection", False) is True:
             notices.append("No active model. Use /model to choose a route or /provider to set up a key.")
         if not launch_avui:

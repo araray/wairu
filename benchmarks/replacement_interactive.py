@@ -363,9 +363,12 @@ def terminal_arm(arm, command, env, root, script, before, before_git, decision, 
             ident = original["id"]
             pending = pending_wairu_edit(events(ident), script.call_ids[1])
             interrupted_edit(peer, script, before, before_git, ident, pending)
-            peer = stack.enter_context(open_terminal([
-                *base_flags, "--resume-turn", ident,
-            ], "reopened.terminal.log"))
+            peer = stack.enter_context(open_terminal([*base_flags, "--record-turns"], "reopened.terminal.log"))
+            peer.terminal(b"Use /resume --pending to reopen one.")
+            peer.send(b"/resume --pending\r")
+            peer.terminal(b"Pending conversations")
+            peer.terminal(b"Fix quote.py so each item")
+            peer.send(b"\r")
             edit_panel(peer)
             if pending_wairu_edit(events(ident), script.call_ids[1]) != pending:
                 raise ValueError("The reopened Wairu turn changed the pending approval")

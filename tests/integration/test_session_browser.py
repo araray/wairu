@@ -214,6 +214,10 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
 
         pending = cli("show", "review")
         assert pending["state"] == "pending" and pending["turns"] == []
+        [listed] = cli("list", "--pending")["sessions"]
+        assert (listed["session_id"], listed["resume_turn_id"], listed["preview"]) == (
+            "review", pending["resume_turn_id"], "Review the edit in record.txt.",
+        )
         [match] = cli("search", marker, "--role", "user")["sessions"]
         assert match["session_id"] == "original" and match["role"] == "user"
         foreign = tmp_path / "other-checkout"
@@ -280,7 +284,10 @@ def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, mo
             peer.terminal(continued.encode())
             peer.terminal(b"turn 2")
 
-            peer.send(b"/resume review\r")
+            peer.send(b"/sessions --pending\r")
+            peer.terminal(b"Pending conversations")
+            peer.terminal(b"Review the edit in record.txt.")
+            peer.send(b"\r")
             peer.terminal(b"/allow 1")
             assert record.read_text() == "before\n" and script.calls == ["start", "offer", "continue"]
             peer.send(b"/allow 1\r")

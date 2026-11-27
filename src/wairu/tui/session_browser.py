@@ -124,11 +124,12 @@ class RewindBrowser(Stack):
 
 
 class SessionBrowser(Stack):
-    def __init__(self, journal, workspace, first, query, close, reopen, *, by_turn=False):
+    def __init__(self, journal, workspace, first, query, close, reopen, *, by_turn=False, pending_only=False):
         self.journal = journal
         self.workspace = workspace
         self.query = query
         self.by_turn = by_turn
+        self.pending_only = pending_only
         self.close = close
         self.reopen = reopen
         self.pages = [first]
@@ -198,7 +199,7 @@ class SessionBrowser(Stack):
         else:
             self.rows = {f"session:{row['session_id']}": row for row in page["sessions"]}
             rows = [{"id": key, "label": f"{row['state']} · {row['title']}"} for key, row in self.rows.items()]
-        if self.query:
+        if self.query or self.pending_only:
             rows.append({"id": "all", "label": "All workspace sessions"})
         if page["next_cursor"] is not None:
             rows.append({"id": "older", "label": "Older results"})
@@ -210,7 +211,7 @@ class SessionBrowser(Stack):
         self.hint.set_text(self._result_hint())
 
     def _result_heading(self):
-        heading = "Matching turns" if self.by_turn else "Workspace sessions"
+        heading = "Pending conversations" if self.pending_only else "Matching turns" if self.by_turn else "Workspace sessions"
         if self.query:
             heading += f" · {self.query}"
         return f"{heading} · page {self.index + 1}"
@@ -218,6 +219,8 @@ class SessionBrowser(Stack):
     def _result_hint(self):
         if self.by_turn and self.query is None:
             return "Type words to find a saved turn · Esc back"
+        if self.pending_only:
+            return "Enter reopens · Tab searches all sessions · Esc back"
         return "Enter reads the matched turn · Tab to search · Esc back" if self.by_turn else _BROWSER_HINT
 
     def _preview(self, key):
@@ -234,7 +237,7 @@ class SessionBrowser(Stack):
         elif key in {"older", "newer"}:
             self.detail.set_text("Press Enter to load this page.")
         elif key == "all":
-            self.detail.set_text("Press Enter to clear the search.")
+            self.detail.set_text("Press Enter to show all workspace sessions.")
         elif self.by_turn:
             self.detail.set_text("Enter search text." if self.query is None else "No saved turns match.")
         else:
@@ -275,11 +278,14 @@ class SessionBrowser(Stack):
 
     async def _load(self, query, cursor, by_turn=None):
         by_turn = self.by_turn if by_turn is None else by_turn
-        page = await asyncio.to_thread(browse_sessions, self.journal, self.workspace,
-                                       query=query, cursor=cursor, limit=_PAGE_SIZE, by_turn=by_turn)
+        pending_only = self.pending_only and cursor is not None
+        page = await asyncio.to_thread(
+            browse_sessions, self.journal, self.workspace, query=query, cursor=cursor, limit=_PAGE_SIZE,
+            by_turn=by_turn, pending_only=pending_only,
+        )
         if cursor is None:
             self.query, self.pages, self.index = query, [page], 0
-            self.by_turn = by_turn
+            self.by_turn, self.pending_only = by_turn, pending_only
         else:
             self.pages.append(page)
             self.index += 1

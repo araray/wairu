@@ -92,8 +92,10 @@ _TURNS = f"""
                     WHEN head.kind='turn.closed' THEN 'settled' ELSE 'archived' END AS state,
                parents.settled_turns,
                coalesce(titles.title,forks.name,legacy.title,
-                        substr(json_extract(first.body,'$.display_prompt'),1,500)) AS title,
-               CASE WHEN head.kind='turn.closed' THEN substr(json_extract(head.body,'$.response'),1,900) END AS preview,
+                        substr(json_extract(first.body,'$.display_prompt'),1,500),
+                        substr(json_extract(pending.body,'$.display_prompt'),1,500)) AS title,
+               CASE WHEN pending.stream IS NOT NULL THEN substr(json_extract(pending.body,'$.display_prompt'),1,900)
+                    WHEN head.kind='turn.closed' THEN substr(json_extract(head.body,'$.response'),1,900) END AS preview,
                forks.source_parent,forks.source_turn_id,legacy.position AS legacy_position,titles.title_source
         FROM parents JOIN events head ON head.rowid=parents.latest
         LEFT JOIN events pending ON pending.rowid=parents.pending
@@ -178,6 +180,7 @@ _SEARCH = f"""
 """
 _LIST = """
     SELECT *,position AS sort_position FROM summaries WHERE position<:after
+    AND (NOT :pending_only OR state='pending')
     AND updated_at>=:since AND updated_at<:before ORDER BY sort_position DESC LIMIT :limit
 """
 _PARENT_SNAPSHOT = f"""
@@ -388,11 +391,26 @@ def _summary(row) -> dict:
     return value
 
 
-def session_search_args(arguments: str | None) -> tuple[str | None, bool]:
+def session_search_args(arguments: str | None) -> tuple[str | None, bool, bool]:
     terms = (arguments or "").strip().split(maxsplit=1)
+    if terms and terms[0].casefold() == "--pending":
+        if len(terms) != 1:
+            raise ValueError("Use /sessions --pending without search text.")
+        return None, False, True
     if terms[:1] == ["--turns"]:
-        return (terms[1] if len(terms) > 1 else None), True
-    return (arguments or "").strip() or None, False
+        return (terms[1] if len(terms) > 1 else None), True, False
+    return (arguments or "").strip() or None, False, False
+
+
+def has_pending_workspace_conversation(journal, workspace: str) -> bool:
+    try:
+        with journal.transaction() as db:
+            row = db.execute(f"""SELECT 1 {_SCOPED} AND NOT EXISTS (
+                SELECT 1 FROM events e WHERE e.stream=s.id AND e.kind IN ('turn.closed','turn.archived')
+            ) LIMIT 1""", {"workspace": workspace}).fetchone()
+            return row is not None
+    except (FileNotFoundError, UninitializedJournal):
+        return False
 
 
 def workspace_conversation_status(journal, workspace: str) -> dict:
@@ -443,7 +461,7 @@ def workspace_conversation_rows(report: dict) -> list[tuple[str, str]]:
 
 def browse_sessions(journal, workspace: str, *, query: str | None = None, role: str = "any",
                     since: str | None = None, before: str | None = None, cursor: str | None = None,
-                    limit: int = 20, by_turn: bool = False) -> dict:
+                    limit: int = 20, by_turn: bool = False, pending_only: bool = False) -> dict:
     """Page through recorded conversations or exact matches in settled turns."""
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError("History page size must be between 1 and 100")
@@ -452,6 +470,8 @@ def browse_sessions(journal, workspace: str, *, query: str | None = None, role: 
         raise ValueError("Search role must be any, user or assistant")
     if query is not None and not 1 <= len(query) <= 160:
         raise ValueError("History query must contain between 1 and 160 characters")
+    if pending_only and (query is not None or by_turn):
+        raise ValueError("List pending conversations without a history search.")
     if by_turn and query is None:
         if cursor is not None:
             raise ValueError("A turn search cursor requires its original query")
@@ -460,7 +480,8 @@ def browse_sessions(journal, workspace: str, *, query: str | None = None, role: 
             "since": _day(since, ""), "before": _day(before, "~")}
     if args["since"] >= args["before"]:
         raise ValueError("History start date must precede the end date")
-    scope = contract_digest({**args, "by_turn": True} if by_turn else args)
+    scope = contract_digest({**args, **({"by_turn": True} if by_turn else {}),
+                             **({"pending_only": True} if pending_only else {})})
     pinned = _cursor_data(cursor, scope) if cursor is not None else None
     try:
         with journal.transaction() as db:
@@ -485,7 +506,7 @@ def browse_sessions(journal, workspace: str, *, query: str | None = None, role: 
             rows = db.execute(_TURNS + statement, {
                 **args, "parent": None, "through": snapshot["position"],
                 "after": pinned["after"] if pinned else snapshot["position"] + 1, "limit": limit + 1,
-                "by_turn": by_turn,
+                "by_turn": by_turn, "pending_only": pending_only,
             }).fetchall()
     except (FileNotFoundError, UninitializedJournal) as exc:
         if pinned:

@@ -1717,28 +1717,33 @@ class REPLCommandHandler:
         return False
 
     @command(
-        "sessions", options=("--turns",),
-        help="Browse workspace conversations with /sessions [SEARCH] or find matching turns with /sessions --turns SEARCH",
+        "sessions", options=("--pending", "--turns"),
+        help="Browse workspace conversations with /sessions [SEARCH], /sessions --pending or /sessions --turns SEARCH",
     )
     async def _cmd_sessions(self, args: str) -> bool:
         from wairu.sessions.journal import default_journal
         from wairu.sessions.session_history import browse_sessions, session_search_args
 
         try:
-            query, by_turn = session_search_args(args)
+            query, by_turn, pending_only = session_search_args(args)
             if by_turn and query is None:
                 raise ValueError("Use /sessions --turns SEARCH to find matching turns.")
             page = await asyncio.to_thread(
                 browse_sessions, default_journal(), str(Path.cwd().resolve()), query=query, by_turn=by_turn,
+                pending_only=pending_only,
             )
         except (OSError, ValueError, sqlite3.Error) as exc:
             console.print(Text(str(exc), style="yellow"))
             return True
         if not page["sessions"]:
+            if pending_only:
+                console.print("No conversations with a pending turn in this workspace.")
+                return True
             console.print("No matching recorded conversations in this workspace.")
             return True
 
-        table = Table(title="Matching turns" if by_turn else "Workspace sessions", box=None)
+        heading = "Pending conversations" if pending_only else "Matching turns" if by_turn else "Workspace sessions"
+        table = Table(title=heading, box=None)
         table.add_column("Session ID", style="cyan")
         table.add_column("Turn ID" if by_turn else "State")
         table.add_column("Conversation")
@@ -1786,10 +1791,11 @@ class REPLCommandHandler:
 
     @command(
         "resume",
-        options=("legacy",),
+        options=("--pending", "legacy"),
         help=(
             "List or reopen conversations\n"
             "/resume           Browse recorded workspace conversations or list legacy sessions\n"
+            "/resume --pending Browse conversations with an unfinished turn\n"
             "/resume ID        Reopen a recorded workspace conversation by its session ID\n"
             "/resume legacy ID Copy a legacy conversation and open it in recorded Lite\n"
             "/resume N         Pick a session by index in a legacy REPL"
@@ -1800,6 +1806,8 @@ class REPLCommandHandler:
         parts = args.split(maxsplit=1)
         if len(parts) == 2 and parts[0] == "legacy":
             return await self._resume_legacy(parts[1])
+        if parts[:1] == ["--pending"]:
+            return await self._cmd_sessions(args)
         recorded = getattr(self.session, "_record_coding_turns", False) is True
         if not args and recorded:
             return await self._cmd_sessions("")
