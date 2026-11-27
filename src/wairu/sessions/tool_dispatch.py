@@ -2839,7 +2839,7 @@ class ToolDispatcher:
                 await record_context_pressure(
                     self._llmcore, receipts, handoff, provider=provider or self._provider,
                     model=model or self._model, tools=llmcore_tools, prompt=pressure_prompt,
-                    guidance=pressure_guidance, attachments=attachment_messages,
+                    guidance=pressure_guidance, attachments=attachment_messages, target=route_options.get("target"),
                 )
             except StopBeforeDispatch:
                 raise asyncio.CancelledError(MEMBER_STOP) from None

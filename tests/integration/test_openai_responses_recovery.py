@@ -5,6 +5,7 @@ import subprocess
 import sys
 from functools import partial
 from pathlib import Path
+from time import monotonic, sleep
 
 import pytest
 
@@ -197,12 +198,25 @@ def test_installed_responses_replays_native_feedback_after_a_pending_approval_re
     script = ResponsesCodingScript(workspace, stream=stream, effort=effort)
     captures = tmp_path / "traces"
     captures.mkdir()
+    previous = None
     with replacement.serve(script, responses=responses_completion) as endpoint:
         env, profile = configure_responses(tmp_path, endpoint, stream=stream, transport=transport)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         if effort == "high":
+            from tests.integration.test_interactive_handoff import _closed_turn, conversation
+
             with profile.open("a") as config:
                 config.write('\n[routing]\nenabled=true\ndefault_pool="other"\n'
-                             '[routing.pools.other]\ntargets=["openai:gpt-4.1-mini#openai"]\n')
+                             '[routing.classifier]\nchain=["magic_string"]\n'
+                             '[routing.pools.other]\ntargets=["openai:gpt-4.1-mini#openai"]\n'
+                             '[wairu.compaction]\nauto="literal"\nthreshold=0.001\nkeep_recent=2\n')
+            history = conversation()
+            (tmp_path / "sessions").mkdir()
+            (tmp_path / "sessions/owner.json").write_text(history.model_dump_json())
+            with monkeypatch.context() as seeded:
+                seeded.setenv("HOME", env["HOME"])
+                seeded.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
+                previous = _closed_turn(workspace, history.messages, provider="openai", model=MODEL)
         command = [str(entry), "--config", str(profile)]
         with Peer([*command, "run", "--session", "owner", "--trace-dir", str(captures), "--trace-http"],
                   env, workspace, 90, tmp_path / "before.log") as peer:
@@ -215,6 +229,7 @@ def test_installed_responses_replays_native_feedback_after_a_pending_approval_re
             assert len(script.requests) == 2 and (workspace / "quote.py").read_text() == replacement.ORIGINAL
             peer.kill()
 
+        [turn] = [row for row in journal.streams(str(workspace), "coding") if previous is None or row["id"] != previous.id]
         with Peer([*command, "--resume", "owner"], env, workspace, 90, tmp_path / "resume.log") as peer:
             peer.terminal(b"/allow 1")
             assert len(script.requests) == 2 and not executions.exists()
@@ -223,7 +238,9 @@ def test_installed_responses_replays_native_feedback_after_a_pending_approval_re
             assert (workspace / "quote.py").read_text() == replacement.EXPECTED and not executions.exists()
             peer.send(b"/allow 2\r")
             peer.terminal(replacement.FINAL.encode())
-            peer.terminal(b"turn 1")
+            while not any(event["kind"] == "turn.closed" for event in journal.events(str(workspace), "coding", turn["id"])):
+                assert peer.process.poll() is None and monotonic() < peer.deadline
+                sleep(0.02)
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
@@ -251,9 +268,13 @@ def test_installed_responses_replays_native_feedback_after_a_pending_approval_re
     portable = tmp_path / "shareable.json"
     export_shareable_trace(capture, portable)
     assert all(value not in portable.read_bytes() for value in (b'"endpoint"', b'"byte_count"', b'"fingerprint"'))
-    journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
-    [turn] = journal.streams(str(workspace), "coding")
     events = journal.events(str(workspace), "coding", turn["id"])
+    if previous:
+        [measurement] = [event["body"] for event in events if event["kind"] == "context.pressure"]
+        [route] = measurement["routes"]
+        assert (route["instance"], route["model"]) == ("openai", MODEL)
+        assert measurement["outcome"] == "compacted" and measurement["after_tokens"] < measurement["before_tokens"]
+        assert all("Keep this recent question." in json.dumps(request["body"]) for request in script.requests)
     assert events[0]["body"]["options"].get("effort") == effort
     assert sum(event["kind"] == "effect.started" for event in events) == 3
     [proof] = [

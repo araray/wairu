@@ -787,7 +787,8 @@ to enable automatic handoffs before the first model request of a turn.
 existing workspace budget by its `summary_budget` ID. The default threshold
 is `0.8` of locally estimated usable input and `keep_recent` defaults to eight
 messages. The estimate includes current guidance and tool schemas. Wairu
-keeps a candidate only when it reduces the current projection and fits the
+uses the exact model's window when you select a provider and model directly.
+Wairu keeps a candidate only when it reduces the current projection and fits the
 estimated input ceiling. `wairu turn show "$turn"` reports the decision,
 the estimates, and the handoff pinned for replay. The provider still applies
 its actual context limit.

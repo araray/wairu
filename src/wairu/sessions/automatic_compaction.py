@@ -252,7 +252,9 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
     return {"outcome": "compacted", **result, "handoff": {"sequence": writer.tail, "proposal": proposal}}
 
 
-async def record_context_pressure(client, receipts, before_handoff, *, provider, model, tools, prompt, guidance, attachments):
+async def record_context_pressure(
+    client, receipts, before_handoff, *, provider, model, tools, prompt, guidance, attachments, target=None,
+):
     """Seal a decision before dispatch. A published cut survives a crash before the turn binds it."""
     from llmcore.context.budgeting import should_compress_prompt
     from llmcore.exceptions import LLMCoreError
@@ -286,7 +288,7 @@ async def record_context_pressure(client, receipts, before_handoff, *, provider,
         elif history_receipt(session.messages) != receipts.opened["history"]:
             raise UnsettledTurn("history_changed", "The admitted history changed before compaction")
         try:
-            route_options = {}
+            route_options = {"target": target} if target else {}
             if receipts.pool:
                 route_options["windows"] = [
                     {"instance": offer["instance"], "model": offer["model"], "window": offer["quote"]["input_limit"]}
