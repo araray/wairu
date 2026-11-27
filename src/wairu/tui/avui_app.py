@@ -3119,6 +3119,7 @@ class WairuAvui:
                 launch = OperatorSwarmLaunch.for_session(self.session, args)
                 if launch.guided:
                     await launch.capture_changes()
+                    await launch.capture_reused_assignments()
                     if launch.continued:
                         await asyncio.to_thread(launch.review_sources)
                     if launch.flags.preset is not None:

@@ -59,8 +59,8 @@ async def operator_swarm_command(session, action: str, arguments: str) -> str:
         return await asyncio.to_thread(swarm_brief_command, arguments)
     if action == "launch":
         launch = OperatorSwarmLaunch.for_session(session, arguments)
-        if launch.flags.draft or launch.flags.watch:
-            raise ValueError("Open Wairu in AVUI to use --draft or --watch.")
+        if launch.flags.draft or launch.flags.watch or launch.flags.reuse is not None:
+            raise ValueError("Open Wairu in AVUI to use --draft, --watch or --reuse.")
         await launch.capture_changes()
         return await asyncio.to_thread(launch.queue, tuple(launch.change_assignments) if launch.change_assignments else None)
     if action == "follow":
@@ -233,6 +233,7 @@ _LAUNCH_USAGE = ('Use /swarm launch --task "PROMPT" [--task "PROMPT" ...], '
 
 LAUNCH_OPTIONS = {
     "--manifest": (1, False, "Read assignments from a local manifest"),
+    "--reuse": (1, False, "Open a fresh AVUI draft from a settled swarm"),
     "--compare-models": (0, False, "Give several model routes the same read-only assignment"),
     "--changes": (1, False, "Capture tracked changes against BASE, BASE..HEAD or BASE...HEAD"),
     "--staged": (0, False, "Compare the Git index with HEAD or a selected base"),
@@ -276,6 +277,9 @@ def _launch_flags(arguments):
         raise ValueError(_LAUNCH_USAGE) from exc
     flags.changes = git_review_selector(flags.changes, staged=flags.staged, unstaged=flags.unstaged)
     manifest_selected = flags.manifest is not None
+    if flags.reuse is not None and (manifest_selected or flags.task or flags.changes is not None or flags.compare_models
+                                    or flags.continue_worker):
+        raise ValueError("Use --reuse BATCH as the source of assignments for a fresh draft.")
     if flags.worktree and (not flags.task or manifest_selected or flags.changes is not None or flags.compare_models):
         raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments.")
     if flags.member_role and (not flags.task or manifest_selected or flags.changes is not None
@@ -334,6 +338,7 @@ class OperatorSwarmLaunch:
         self.reviewed_sources = None
         self.inherited_code_index = None
         self.change_assignments = {}
+        self.reused = None
 
     @classmethod
     def for_session(cls, session, arguments):
@@ -355,6 +360,14 @@ class OperatorSwarmLaunch:
             self.change_assignments = await capture_git_assignments(
                 self.workspace, self.flags.changes, paths=self.flags.change_path or (), focus=self.flags.review,
                 together=self.flags.together, staged=self.flags.staged, unstaged=self.flags.unstaged,
+            )
+
+    async def capture_reused_assignments(self):
+        if self.flags.reuse is not None:
+            from wairu.sessions.swarm_assignments import read_recorded_swarm_draft
+
+            self.reused = await asyncio.to_thread(
+                read_recorded_swarm_draft, default_journal(), str(self.workspace), self.flags.reuse,
             )
 
     def models_for(self, count):

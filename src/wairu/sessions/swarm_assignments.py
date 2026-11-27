@@ -1,5 +1,6 @@
 """Read the immutable assignment recorded at swarm admission."""
 
+import json
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -8,6 +9,49 @@ from uuid import UUID
 from wairu.sessions.journal import default_journal
 
 _PAGE_CHARS = 3200
+
+
+@dataclass(frozen=True)
+class RecordedSwarmDraft:
+    batch: str
+    prompts: tuple[str, ...]
+    routes: tuple[str | None, ...]
+    roles: tuple[str | None, ...]
+
+
+def read_recorded_swarm_draft(journal, workspace, batch) -> RecordedSwarmDraft:
+    """Read fresh assignment presets from a settled independent swarm in this workspace."""
+    from wairu.plugins.swarm import expand_swarm_prompts
+    from wairu.sessions.swarm_roles import manifest_roles
+    from wairu.sessions.swarm_routes import MemberRoute, manifest_routes
+
+    try:
+        batch = UUID(batch).hex
+    except ValueError:
+        raise ValueError("Use a complete swarm batch ID.") from None
+    with journal.transaction() as db:
+        row = db.execute("""
+            SELECT opening.body FROM streams s
+            JOIN events opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='batch.opened'
+            WHERE s.id=? AND s.workspace=? AND s.category='swarm' AND 'batch.closed'=(
+                SELECT kind FROM events WHERE stream=s.id AND kind IN ('batch.closed','batch.resumed','batch.opened')
+                ORDER BY seq DESC LIMIT 1
+            )
+        """, (batch, workspace)).fetchone()
+    if row is None:
+        raise ValueError("Choose a settled swarm in this workspace.")
+    data = json.loads(row["body"])
+    if any(data.get(key) for key in ("continuations", "fork", "model_comparison", "wake_request", "member_worktrees")):
+        raise ValueError("Choose an independent read-only swarm with distinct fresh assignments.")
+    prompts = tuple(expand_swarm_prompts(data.get("description"), data.get("prompt_template"), data.get("items"), minimum=1))
+    if any(not (char.isprintable() or char in "\n\t") for prompt in prompts for char in prompt):
+        raise ValueError("This swarm contains assignment text that the terminal draft cannot represent.")
+    routes = []
+    for route in manifest_routes(data) or [None] * len(prompts):
+        routes.append(route.grant if isinstance(route, MemberRoute) else f"pool:{route.name}" if route else None)
+    packets = manifest_roles(data) or [None] * len(prompts)
+    roles = [f"{packet['id']}@{packet['sha256']}" if packet else None for packet in packets]
+    return RecordedSwarmDraft(batch, prompts, tuple(routes), tuple(roles))
 
 
 def _split_pages(text):

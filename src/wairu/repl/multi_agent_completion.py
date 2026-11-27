@@ -62,6 +62,8 @@ def _scan_options(tokens, fields):
 
 
 def _value_options(session, command, flag, fragment):
+    if flag == "--reuse":
+        return _saved_swarm_options("reuse", [], fragment)
     if flag == "--budget":
         from wairu.repl.usage_stats import budget_id_completions
 
@@ -130,7 +132,7 @@ def _saved_swarm_options(action, completed, fragment):
         if _BATCH_PREFIX.fullmatch(prefix := fragment.lower()):
             rows = read_swarm_batch_page(default_journal(), workspace, prefix=prefix)
             options.extend((row["id"], swarm_batch_label(row)) for row in rows[:SWARM_BATCH_PAGE_SIZE]
-                           if _BATCH_ID.fullmatch(row["id"]))
+                           if _BATCH_ID.fullmatch(row["id"]) and (action != "reuse" or row["settled"]))
         return options
     if action == "brief":
         try:

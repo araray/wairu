@@ -113,6 +113,73 @@ def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_pa
     assert len(script.requests) == 3 and not script.failures
 
 
+def test_avui_reuses_a_settled_swarm_with_fresh_workers(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    class ReusableReview(Script):
+        def answer(self, body):
+            return "Reviewed the fresh assignment. GOAL_COMPLETE"
+
+    with replacement.serve(script := ReusableReview()) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
+        profile, manifest = tmp_path / "wairu.toml", tmp_path / "review.json"
+        items = ["Check parser boundaries.\n\nInclude an empty input case.", "Check formatter boundaries."]
+        routes = [f"deepseek:{replacement.MODEL}"] * len(items)
+        manifest.write_text(json.dumps({
+            "description": "Reusable parser and formatter review", "prompt_template": "Review {{item}}",
+            "items": items, "member_models": routes, "member_roles": [ROLE, None],
+        }))
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        jobs = ProcessJobs(journal, tmp_path, "owner")
+        workspace = str(tmp_path.resolve())
+        command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner",
+                   "--provider", "deepseek", "--model", replacement.MODEL, "--tui-backend", "avui"]
+
+        def finished(job):
+            deadline = time.monotonic() + 20
+            while (state := jobs.inspect(job["id"]))["state"] in ACTIVE_JOB_STATES:
+                assert time.monotonic() < deadline, state["state"]
+                time.sleep(.025)
+            assert state["state"] == "exited" and state["returncode"] == 0
+            return journal.events(workspace, "swarm", job["swarm_batch"], limit=1)[0]["body"]
+
+        with Peer(command, env, tmp_path, 65, tmp_path / "reuse.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/swarm launch --manifest review.json\r")
+            peer.terminal(b"Background swarm")
+            [original] = jobs.list()
+            first = finished(original)
+            batch = original["swarm_batch"]
+            reuse = f"/swarm launch --reuse {batch}\r".encode()
+            peer.send(reuse)
+            peer.terminal(b"Separate assignments with")
+            peer.terminal(b"Include an empty input case.")
+            peer.send(b"\x1bOQ")  # F2
+            peer.terminal(b"Review swarm workers")
+            peer.terminal(ROLE.encode())
+            assert [job["id"] for job in jobs.list()] == [original["id"]]
+            assert len(script.requests) == 2
+            peer.send(b"\x1b")
+            peer.terminal(b"Separate assignments with")
+            peer.send(b"\r")
+            peer.terminal(b"Background swarm")
+            [fresh] = [job for job in jobs.list() if job["id"] != original["id"]]
+            second = finished(fresh)
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=8) == 0
+
+    assert fresh["swarm_batch"] != batch
+    assert second["items"] == [f"Review {item}" for item in items] and second["prompt_template"] == "{{item}}"
+    assert [route["grant"] for route in second["member_routes"]] == [route["grant"] for route in first["member_routes"]]
+    assert second["member_roles"] == first["member_roles"]
+    assert "continuations" not in second and "fork" not in second
+    assert len(script.requests) == 4 and not script.failures
+
+
 @pytest.mark.parametrize("members", [1, 2])
 def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path, monkeypatch, members):
     pytest.importorskip("avui")

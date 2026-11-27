@@ -47,6 +47,7 @@ class SwarmLaunchView(Stack):
         self.role_overrides = {}
         self.profile_overrides = {}
         self.worktree_overrides = {}
+        self.assignment_divider = None
         self.choosing_worktree = False
         self._router = self._keys = self._observer = None
         self.editor = AgentComposer(
@@ -55,9 +56,28 @@ class SwarmLaunchView(Stack):
         )
         self.editor.set_submission_handler(self._submit)
         changes = self.launch.change_assignments
+        reused = self.launch.reused
         if changes:
             self.editor.set_text("\n\n".join(changes))
-        self.count = Label(f"{len(changes)} assignments")
+        elif reused is not None:
+            divider = "=== next assignment ==="
+            lines = {line for prompt in reused.prompts for line in prompt.splitlines()}
+            while divider in lines:
+                divider += "="
+            self.assignment_divider = f"\n{divider}\n"
+            text = self.assignment_divider.join(reused.prompts)
+            self.editor.set_text(text)
+            if self.editor.value != text:
+                raise ValueError("The saved assignments exceed the terminal draft limits. Reopen the original via its manifest.")
+            if not launch.reviewed_preset:
+                if not launch.flags.model:
+                    self.model_overrides.update((task, route) for task, route in zip(reused.prompts, reused.routes, strict=True)
+                                                if route is not None)
+                if launch.flags.role is None:
+                    self.role_overrides.update((task, role) for task, role in zip(reused.prompts, reused.roles, strict=True)
+                                               if role is not None)
+        self.count = Label("")
+        self._changed(None)
         self.status = Label(self._editor_hint())
         self.selection = Label(self._selection_text())
         self.index_label = Label("")
@@ -120,12 +140,18 @@ class SwarmLaunchView(Stack):
         if self.launch.flags.compare_models:
             self.guidance.set_text("One assignment for all selected models · Ctrl+J for newlines")
             return
+        if self.assignment_divider is not None:
+            source = self.launch.reused.batch[:8]
+            self.guidance.set_text(f"From swarm {source} · Separate assignments with {self.assignment_divider.strip()}")
+            return
         self.guidance.set_text(f"Continuing {count} saved · original budget · Ctrl+J for newlines." if count else
                                "Separate assignments with a blank line · Ctrl+J for newlines.")
 
     def _selection_text(self):
         if preset := self.launch.reviewed_preset:
             selection = f"Worker preset {preset['name']} · default {preset['default']} · {preset['sha256'][:12]}"
+        elif self.launch.reused is not None and (self.model_overrides or self.role_overrides):
+            selection = "Saved worker choices · F2 reviews routes and roles"
         else:
             default = "Add with F3" if self.launch.flags.compare_models else self.launch.default_route or "Choose with F2"
             routes = self.launch.flags.model or [default]
@@ -135,6 +161,8 @@ class SwarmLaunchView(Stack):
         return plain_output(selection)
 
     def _draft_assignments(self, draft):
+        if self.assignment_divider is not None:
+            return tuple(task for task in draft.split(self.assignment_divider) if task.strip())
         if self.launch.flags.compare_models and not self.launch.change_assignments:
             return (text,) if (text := draft.replace("\r\n", "\n").strip()) else ()
         return _assignments(draft)
