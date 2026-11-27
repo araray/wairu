@@ -169,7 +169,14 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
                 peer.send(b"\x1bOQ")
                 peer.terminal(b"Launch review swarm")
                 draft = "\n\n".join(assignments).encode()
-                peer.send(b"\x1b[200~" + draft + b"\x1b[201~\r")
+                peer.send(b"\x1b[200~" + draft + b"\x1b[201~")
+                if members == 1:
+                    peer.send(b"\x1bOQ")  # F2
+                    peer.terminal(b"Review swarm workers")
+                    peer.terminal(b"deepseek:deepseek-v4-pro?effort=high")
+                    peer.send(b"\x1b")
+                    peer.terminal(b"Launch review swarm")
+                peer.send(b"\r")
                 peer.terminal(b"new swarm")
                 assert all(event.wait(10) for event in entered)
                 peer.send(b"\x1b")
@@ -227,6 +234,88 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
     assert worker_models == {"deepseek-v4-pro"} and worker_efforts == {"high"}
     assert parent == replacement.MODEL and not script.failures
     assert len(script.requests) == members + 2
+
+
+def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    assignment = "Check the parser boundary.\n\nCite one regression test."
+    findings = ("The parser skips an empty token.", "The parser keeps its final separator.")
+
+    class Review(Script):
+        def __init__(self, index):
+            super().__init__()
+            self.index = index
+
+        def answer(self, body):
+            prompt = body["messages"][-1]["content"]
+            if prompt == f"Task: {assignment}":
+                assert "Trace the changed behavior" in body["messages"][0]["content"]
+                return findings[self.index] + " GOAL_COMPLETE"
+            assert self.index == 0 and all(prompt.count(f"> {finding}") == 1 for finding in findings)
+            return "Both routed findings reached chat."
+
+    primary, alternative = Review(0), Review(1)
+    with replacement.serve(primary) as base, replacement.serve(alternative) as alternate_base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
+        profile = tmp_path / "wairu.toml"
+        with profile.open("a") as settings:
+            settings.write(
+                '\n[providers.review-backend]\ntype="deepseek"\n'
+                f'base_url="{alternate_base}/v1"\napi_key="{replacement.KEY}"\n'
+                'default_model="deepseek-v4-pro"\nthinking="disabled"\n'
+            )
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        jobs = ProcessJobs(journal, tmp_path, "owner")
+        command = [str(entry), "--config", str(profile), "run", "--session", "owner"]
+        with Peer(command, env, tmp_path, 65, tmp_path / "compare-models.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send((f"/swarm launch --compare-models --model deepseek:{replacement.MODEL} --role {ROLE}\r").encode())
+            peer.terminal(b"F3 add model")
+            peer.send(b"\x1b[200~" + assignment.encode() + b"\x1b[201~")
+            peer.send(b"\r")
+            peer.terminal(b"Choose 2 to 128 model routes")
+            peer.send(b"\x1bOR")  # F3
+            peer.terminal(b"Choose a worker provider")
+            peer.send(b"review-backend")
+            peer.terminal(b"1 matching provider")
+            peer.send(b"\r")
+            peer.terminal(b"model on review-backend")
+            peer.send(b"\r")
+            chosen = f"deepseek:{replacement.MODEL}, review-backend:deepseek-v4-pro".encode()
+            if peer.terminal(b"Choose effort", chosen) == b"Choose effort":
+                peer.send(b"\r")
+                peer.terminal(chosen)
+            assert not primary.requests and not alternative.requests and not jobs.list()
+            peer.send(b"\r")
+            peer.terminal(b"Background swarm")
+            [job] = jobs.list()
+            deadline = time.monotonic() + 25
+            while (finished := jobs.inspect(job["id"]))["state"] in ACTIVE_JOB_STATES:
+                assert time.monotonic() < deadline
+                time.sleep(.025)
+            assert finished["returncode"] == 0, jobs.read(job["id"], "stderr", 0, 4096)
+            batch = job["swarm_batch"]
+            read = read_swarm(journal, jobs.workspace, batch, include_result_sequences=True)
+            assert read["model_comparison"] and [member["item"] for member in read["members"]] == [assignment] * 2
+            assert [member["requested_route"]["instance"] for member in read["members"]] == ["deepseek", "review-backend"]
+            peer.send(f"/swarm compare {batch} 1 2\r".encode())
+            peer.terminal(b"a draft both")
+            peer.send(b"a")
+            peer.terminal(f"> {findings[-1]}".encode())
+            assert len(primary.requests) == len(alternative.requests) == 1
+            peer.send(b"\r")
+            peer.terminal(b"Both routed findings reached chat.")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+    assert len(primary.requests) == 2 and len(alternative.requests) == 1
+    assert not primary.failures and not alternative.failures
 
 
 def _session_only_reviewer(monkeypatch, profile, journal, base, *, instance="deepseek", endpoint="/v1"):

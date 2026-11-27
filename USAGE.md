@@ -1523,6 +1523,29 @@ before previewing the vote. **Esc** returns to the roster.
 For `wairu council run` or `/council run`, select the same reports with
 `--swarm-evidence BATCH --blind-swarm --finding 1@1 --finding 1@2`.
 
+#### Compare models on one assignment
+
+```sh
+wairu swarm run --compare-models --task 'Find regressions in the parser' \
+  --model deepseek:deepseek-flash \
+  --model openrouter:thinkingmachines/inkling-2-mini
+```
+
+Wairu gives each selected route the same assignment in a separate read-only
+worker. Choose two or more distinct provider, model, and effort combinations.
+`--role` applies one Grimoire role to all reviewers. `--budget` shares a workspace
+budget across the batch. Independent reads of live files can observe later edits.
+For the same captured patch, use `--changes HEAD --change-path PATH` with a
+single file. In a manifest, set `"compare_models": true`, provide one `items`
+entry, and list the routes in `member_models`.
+
+In AVUI, open `/swarm launch --compare-models` and write one assignment.
+Press **F3** for each model you want to add. Use **F2** to review the roster,
+**Enter** there to replace a model, or **Delete** to remove it. The slash command
+also accepts inline `--task` and repeated `--model` flags. Use
+`/swarm compare BATCH 1 2` to open two saved findings, then **a** to quote them
+in chat or **v** to start a blind council draft with both reports.
+
 Use `/swarm compare BATCH 1@1 2@3` to compare specific saved generations.
 `wairu swarm compare BATCH 1@1 2@3` gives the same comparison in text.
 Omitting `@GENERATION` uses the member's current generation. Add

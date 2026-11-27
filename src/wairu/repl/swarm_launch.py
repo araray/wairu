@@ -29,6 +29,7 @@ from wairu.sessions.swarm_follow_up import (
 from wairu.sessions.swarm_retry import parse_retry_options
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
+    comparison_routes,
     read_submission,
     validate_submission,
     workspace_reader_roots,
@@ -109,6 +110,13 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
         args["code_index"] = flags.code_index
     if continued:
         args["resume_agent_ids"] = continued
+    if flags.compare_models:
+        if any(value is not None for value in (member_models, member_roles, reviewed_preset, member_workers, member_worktrees)):
+            raise ValueError("Choose direct model routes and one shared role for a comparison.")
+        args.update(description="Model comparison", compare_models=True, member_models=flags.model or [])
+        if flags.role is not None:
+            args["role"] = flags.role
+        return validate_submission(args)
     if not tasks:
         return validate_submission(args)
     if reviewed_preset is not None:
@@ -203,6 +211,7 @@ _LAUNCH_USAGE = ('Use /swarm launch --task "PROMPT" [--task "PROMPT" ...], '
 
 LAUNCH_OPTIONS = {
     "--manifest": (1, False, "Read assignments from a local manifest"),
+    "--compare-models": (0, False, "Give several model routes the same read-only assignment"),
     "--changes": (1, False, "Capture tracked changes against BASE or between BASE..HEAD"),
     "--change-path": (1, True, "Include a literal path or directory in a Git change review"),
     "--review": (1, False, "Set the review focus for a Git change review"),
@@ -249,6 +258,11 @@ def _launch_flags(arguments):
         raise ValueError("--change-path and --review require --changes.")
     if flags.preset is not None and (flags.model or flags.role is not None):
         raise ValueError("Choose a swarm preset or explicit model and role fields")
+    if flags.compare_models:
+        if manifest_selected or flags.preset is not None or flags.continue_worker:
+            raise ValueError("Compare models on one fresh read-only assignment with direct model routes.")
+        if flags.model:
+            flags.model = [route.replace("/", ":", 1) for route in comparison_routes(flags.model, minimum=1)]
     if flags.code_index is not None:
         parse_review_index(flags.code_index)
     if flags.member_timeout is not None:

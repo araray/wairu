@@ -14,6 +14,7 @@ from avui.widgets import AgentComposer, AgentComposerConfig, Label, Stack, TextB
 from wairu.exceptions import ConfigurationError
 from wairu.host.job_access import plain_output
 from wairu.repl.startup_route import StartupRoute
+from wairu.sessions.swarm_submissions import comparison_routes
 from wairu.tui.trace_browser import TraceEntryList
 
 
@@ -90,6 +91,8 @@ class SwarmLaunchView(Stack):
         self.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
 
     def _editor_hint(self):
+        if self.launch.flags.compare_models:
+            return "Enter launches · F3 add model · F2 review models · F7 budget · Esc cancels"
         workers = "F2 profiles · F5 reload" if self.launch.reviewed_preset else "F2 workers · F3 shared route"
         budget = "" if self.launch.continued else " · F7 budget"
         saved = "" if self.launch.change_assignments else " · F4 saved"
@@ -107,7 +110,11 @@ class SwarmLaunchView(Stack):
             label = f"Index {index} · F11 changes" if index else "F11 chooses a keyword index"
         self.index_label.set_text(plain_output(label))
         if self.launch.change_assignments:
-            self.guidance.set_text("Captured Git changes · Remove rows to skip files · F2 then F8 to inspect a patch")
+            retain = "Keep one file" if self.launch.flags.compare_models else "Remove rows to skip files"
+            self.guidance.set_text(f"Captured Git changes · {retain} · F2 then F8 to inspect a patch")
+            return
+        if self.launch.flags.compare_models:
+            self.guidance.set_text("One assignment for all selected models · Ctrl+J for newlines")
             return
         self.guidance.set_text(f"Continuing {count} saved · original budget · Ctrl+J for newlines." if count else
                                "Separate assignments with a blank line · Ctrl+J for newlines.")
@@ -116,11 +123,17 @@ class SwarmLaunchView(Stack):
         if preset := self.launch.reviewed_preset:
             selection = f"Worker preset {preset['name']} · default {preset['default']} · {preset['sha256'][:12]}"
         else:
-            routes = self.launch.flags.model or [self.launch.default_route or "Choose with F2"]
+            default = "Add with F3" if self.launch.flags.compare_models else self.launch.default_route or "Choose with F2"
+            routes = self.launch.flags.model or [default]
             selection = "Models · " + ", ".join(routes)
             if self.launch.flags.role:
                 selection += f" · Role {self.launch.flags.role}"
         return plain_output(selection)
+
+    def _draft_assignments(self, draft):
+        if self.launch.flags.compare_models and not self.launch.change_assignments:
+            return (text,) if (text := draft.replace("\r\n", "\n").strip()) else ()
+        return _assignments(draft)
 
     def _show_page(self, page, focus):
         children = [self.compose, self.options, self.follow_panel]
@@ -136,14 +149,20 @@ class SwarmLaunchView(Stack):
     def _open_workers(self):
         from wairu.plugins.swarm import MAX_MEMBERS
 
-        tasks = _assignments(self.editor.value)
+        tasks = self._draft_assignments(self.editor.value)
         if self.launch.change_assignments and any(task not in self.launch.change_assignments for task in tasks):
             self.status.set_text("Keep or remove captured Git assignments. Use --review to change their focus.")
             return
-        minimum = 1 if self.launch.continued else 2
+        if self.launch.flags.compare_models:
+            if len(tasks) != 1 or not self.launch.flags.model:
+                self.status.set_text("Enter one assignment and choose models with F3.")
+                return
+            self.worker_tasks = tasks * len(self.launch.flags.model)
+            self._show_workers()
+            return
         maximum = MAX_MEMBERS - len(self.launch.continued)
-        if not minimum <= len(tasks) <= maximum or len(tasks) != len(set(tasks)):
-            self.status.set_text(f"Enter {minimum} to {maximum} distinct fresh assignments before choosing workers.")
+        if not 1 <= len(tasks) <= maximum or len(tasks) != len(set(tasks)):
+            self.status.set_text(f"Enter 1 to {maximum} distinct fresh assignments before choosing workers.")
             return
         try:
             if self.launch.reviewed_preset is None:
@@ -168,6 +187,8 @@ class SwarmLaunchView(Stack):
         return f"{profile['name']} · {profile['route']} · {role.split('@', 1)[0] if role else 'No role'}"
 
     def _worker_labels(self):
+        if self.launch.flags.compare_models:
+            return self.launch.flags.model
         if preset := self.launch.reviewed_preset:
             profiles = {worker["name"]: worker for worker in preset["workers"]}
             return [self._profile_label(profiles[name]) for name in self._selected_profiles(self.worker_tasks)]
@@ -185,11 +206,15 @@ class SwarmLaunchView(Stack):
         self.choice_worker = None
         self.choosing_worktree = False
         action = "Enter profile" if self.launch.reviewed_preset else "Enter model · F3 role"
+        if self.launch.flags.compare_models:
+            action = "Enter replaces model · Delete removes"
         if self.launch.change_assignments:
             action += " · F8 patch"
-        elif not self.launch.reviewed_preset:
+        elif not self.launch.reviewed_preset and not self.launch.flags.compare_models:
             action += " · F4 worktree"
-        hint = f"{action} · Delete resets selection · Esc assignments"
+        if not self.launch.flags.compare_models:
+            action += " · Delete resets selection"
+        hint = f"{action} · Esc assignments"
         labels = [f"{index} · {worker} · {' '.join(task.split())[:90]}"
                   for index, (task, worker) in enumerate(zip(self.worker_tasks, self._worker_labels(), strict=True), 1)]
         self._show_options("Review swarm workers", hint, labels, selected)
@@ -462,7 +487,8 @@ class SwarmLaunchView(Stack):
         if self._picker_cleanup is not None and not self._picker_cleanup.done():
             return
         picker = RoutePicker(self.launch.session, partial(self._close_model_picker, index), assignment=True,
-                             pools=self.launch.pool_names(), preview_pool=self.launch.preview_pool)
+                             pools=() if self.launch.flags.compare_models else self.launch.pool_names(),
+                             preview_pool=self.launch.preview_pool)
         self.tree.mount(self, picker.root)
         self.model_picker = picker
         self._show_page(picker.root, picker.list)
@@ -473,25 +499,50 @@ class SwarmLaunchView(Stack):
             return
         self.tree.unmount(picker.root.identifier)
         self._picker_cleanup = asyncio.create_task(picker.shutdown())
+        problem = None
         if route is not None:
             from wairu.sessions.swarm_routes import worker_grant
 
-            task = None if index is None else self.worker_tasks[index]
-            if isinstance(route, StartupRoute):
-                self.saved_model_routes[task] = route
-                route = route.choice
+            saved = route if isinstance(route, StartupRoute) else None
+            choice = saved.choice if saved is not None else route
+            spec = (choice if isinstance(choice, str) else
+                    worker_grant(choice.provider, choice.model, choice.effort).replace("/", ":", 1))
+            if self.launch.flags.compare_models:
+                try:
+                    self._set_comparison_model(index, spec, saved)
+                except ValueError as exc:
+                    problem = str(exc)
             else:
-                self.saved_model_routes.pop(task, None)
-            spec = route if isinstance(route, str) else worker_grant(route.provider, route.model, route.effort).replace("/", ":", 1)
-            if index is None:
-                self.launch.flags.model = [spec]
-                self.selection.set_text(self._selection_text())
-            else:
-                self.model_overrides[task] = spec
+                task = None if index is None else self.worker_tasks[index]
+                if saved is not None:
+                    self.saved_model_routes[task] = saved
+                else:
+                    self.saved_model_routes.pop(task, None)
+                if index is None:
+                    self.launch.flags.model = [spec]
+                    self.selection.set_text(self._selection_text())
+                else:
+                    self.model_overrides[task] = spec
         if index is None:
             self._return_to_editor()
         else:
             self._show_workers(index)
+        if problem:
+            (self.status if index is None else self.roster_hint).set_text(problem)
+
+    def _set_comparison_model(self, index, spec, saved):
+        models = list(self.launch.flags.model or ())
+        if index is None:
+            models.append(spec)
+        else:
+            models[index] = spec
+        comparison_routes(models, minimum=1)
+        if index is not None:
+            self.saved_model_routes.pop(self.launch.flags.model[index], None)
+        if saved is not None:
+            self.saved_model_routes[spec] = saved
+        self.launch.flags.model = models
+        self.selection.set_text(self._selection_text())
 
     def _open_roles(self, index):
         from wairu.sessions.swarm_roles import worker_catalog
@@ -591,7 +642,7 @@ class SwarmLaunchView(Stack):
         super().on_unmount()
 
     def _changed(self, _change):
-        tasks = _assignments(self.editor.value)
+        tasks = self._draft_assignments(self.editor.value)
         count = len(tasks)
         overrides = ((self.profile_overrides,) if self.launch.reviewed_preset else
                      (self.model_overrides, self.role_overrides, self.worktree_overrides))
@@ -633,11 +684,12 @@ class SwarmLaunchView(Stack):
             action = self._open_workers
         elif key == "F3" and not self.worker_tasks and self.launch.reviewed_preset is None and self.task is None:
             action = self._open_model_picker
-        elif key == "F4" and not self.worker_tasks and self.task is None and not self.launch.change_assignments:
+        elif (key == "F4" and not self.worker_tasks and self.task is None and not self.launch.change_assignments
+              and not self.launch.flags.compare_models):
             action = self._open_saved_reviewers
         elif key == "F5" and self.launch.reviewed_preset and not self.worker_tasks and self.task is None:
             action = self._reload_preset
-        elif key == "F6" and not self.worker_tasks and self.task is None:
+        elif key == "F6" and not self.worker_tasks and self.task is None and not self.launch.flags.compare_models:
             action = self._open_presets
         elif key == "F7" and not self.worker_tasks and not self.launch.continued and self.task is None:
             action = self._open_budgets
@@ -645,9 +697,10 @@ class SwarmLaunchView(Stack):
             action = self._open_indexes
         elif (self.worker_tasks and self.task is None and self.model_picker is None and self.choice_worker is None
               and isinstance(index := self.roster.cursor_key, int)):
-            if key == "F3" and self.launch.reviewed_preset is None:
+            if key == "F3" and self.launch.reviewed_preset is None and not self.launch.flags.compare_models:
                 action = partial(self._open_roles, index)
-            elif key == "F4" and self.launch.reviewed_preset is None and not self.launch.change_assignments:
+            elif (key == "F4" and self.launch.reviewed_preset is None and not self.launch.change_assignments
+                  and not self.launch.flags.compare_models):
                 action = partial(self._open_worktrees, index)
             elif key == "F8" and self.launch.change_assignments:
                 action = partial(self._open_patch, index)
@@ -666,6 +719,16 @@ class SwarmLaunchView(Stack):
             asyncio.get_running_loop().call_soon(action)
 
     def _reset_worker(self, index):
+        if self.launch.flags.compare_models:
+            model = self.launch.flags.model.pop(index)
+            self.saved_model_routes.pop(model, None)
+            self.selection.set_text(self._selection_text())
+            self.worker_tasks = self.worker_tasks[:-1]
+            if self.worker_tasks:
+                self._show_workers(min(index, len(self.worker_tasks) - 1))
+            else:
+                self._return_to_editor()
+            return
         task = self.worker_tasks[index]
         self.model_overrides.pop(task, None)
         self.saved_model_routes.pop(task, None)
@@ -709,7 +772,7 @@ class SwarmLaunchView(Stack):
         done(False, message)
 
     def _submit(self, draft, done):
-        tasks = _assignments(draft)
+        tasks = self._draft_assignments(draft)
         if self.task is not None:
             self._reject(done, "Wait for the current draft action.")
         elif self.editor.paste_region and self.editor.paste_region.transport_truncated:
@@ -752,8 +815,10 @@ class SwarmLaunchView(Stack):
 
     def _saved_route_scopes(self, tasks):
         scopes = {}
-        for task in tasks:
-            key = task if task in self.model_overrides else None
+        keys = (self.launch.flags.model or ()) if self.launch.flags.compare_models else (
+            task if task in self.model_overrides else None for task in tasks
+        )
+        for key in keys:
             if route := self.saved_model_routes.get(key):
                 name = route.choice.provider
                 if scopes.setdefault(name, route.scope) != route.scope:
