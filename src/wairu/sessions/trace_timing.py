@@ -76,7 +76,7 @@ class TraceTiming:
         elif (call := observed_call(row)) is not None:
             self.tools.setdefault(call, ToolTraceCall(call)).observe(row, self.gaps)
 
-    def report(self, trace):
+    def windows(self):
         if self.clock_invalid:
             raise ValueError("The capture's elapsed clock moved backwards.")
         groups = {key: [] for key in _LABELS}
@@ -98,7 +98,10 @@ class TraceTiming:
                 groups["approval_wait"].append((reference, windows["approval_wait_ns"]))
             if any(kind.startswith("effect.") for kind in call.boundaries):
                 groups["tool_invocation"].append((reference, windows["invocation_ns"]))
+        return groups
 
+    def report(self, trace):
+        groups = self.windows()
         all_intervals = []
         categories = {}
         for key, candidates in groups.items():

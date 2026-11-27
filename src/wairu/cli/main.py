@@ -522,19 +522,20 @@ def trace(
     path: Path | None = typer.Argument(None, exists=True, dir_okay=False),
     left: str | None = typer.Argument(None, help="Attempt selector, effect journal sequence, or second timeline capture."),
     right: str | None = typer.Argument(None, help="Second comparison attempt, third timeline capture, or note claim."),
-    more: list[Path] = typer.Argument(None, help="Additional capture paths for find or timeline."),
+    more: list[Path] = typer.Argument(None, help="Additional capture paths for find, timeline or metrics."),
     tree: bool = typer.Option(False, "--tree", help="Render the trace or comparison as text."),
     sources: bool = typer.Option(False, "--sources", help="Resolve council input grants in the local workspace journal."),
     profile: str | None = typer.Option(None, "--profile", help="Export profile. Defaults to shareable."),
     output: Path | None = typer.Option(None, "--output", "-o", dir_okay=False, help="New local report or body range file."),
     direction: str | None = typer.Option(None, "--direction", help="Request or response for a retained body."),
     offset: int | None = typer.Option(None, "--offset", min=0, help="Body byte offset or number of trace matches to skip."),
-    limit: int | None = typer.Option(None, "--limit", min=1, max=16384, help="Maximum body bytes or trace matches to show."),
-    captures: list[Path] = typer.Option(None, "--capture", help="Additional capture for trace timeline or find. Repeat to add more."),
+    limit: int | None = typer.Option(None, "--limit", min=1, max=16384, help="Limit body bytes, search matches or recent captures."),
+    captures: list[Path] = typer.Option(None, "--capture", help="Additional capture for timeline, find or metrics."),
     against: Path | None = typer.Option(
         None, "--against", exists=True, dir_okay=False, help="Read the right-hand attempt for trace diff from this capture.",
     ),
     turn_id: str | None = typer.Option(None, "--turn", help="Recorded coding turn to inspect with trace timeline or loops."),
+    session: str | None = typer.Option(None, "--session", help="Summarize this conversation's latest captures with trace metrics."),
     where: list[str] = typer.Option(None, "--where", help="Trace filter or preset. Repeat to require every condition."),
     save: str | None = typer.Option(None, "--save", help="Save the filters of trace find under a workspace name."),
     forget: str | None = typer.Option(None, "--forget", help="Remove a workspace preset with trace queries."),
@@ -578,12 +579,25 @@ def trace(
             raise ValueError("Use --against with trace diff FILE LEFT RIGHT.")
         if sources and action != "inputs":
             raise ValueError("Use --sources with trace inputs.")
-        if (captures or more) and action not in ("timeline", "find"):
-            raise ValueError("Additional captures apply to trace timeline or find.")
+        if (captures or more) and action not in ("timeline", "find", "metrics"):
+            raise ValueError("Additional captures apply to trace timeline, find or metrics.")
         if turn_id is not None and action not in ("timeline", "loops"):
             raise ValueError("Use --turn with trace timeline or loops.")
         if action != "note" and (hypothesis or evidence or any(x is not None for x in (claim_file, subject, counterexample))):
             raise ValueError("Note options apply to trace note.")
+        if session is not None and action != "metrics":
+            raise ValueError("Use --session with trace metrics.")
+        if action == "metrics":
+            from wairu.sessions.trace_metrics import format_trace_metrics, inspect_trace_metrics
+
+            if where or any(value is not None for value in (profile, output, direction, offset, save, forget)):
+                raise ValueError("Use trace metrics FILE [FILE ...] or trace metrics --session ID [--limit N].")
+            paths = [part for part in (path, left, right) if part is not None] + (more or []) + (captures or [])
+            report = inspect_trace_metrics(paths, conversation=session, limit=limit)
+            typer.echo(format_trace_metrics(report) if tree else json.dumps(report, indent=2))
+            if report["captures"] and not any(row["state"] == "read" for row in report["captures"]):
+                raise typer.Exit(1)
+            return
         if action in ("find", "queries"):
             from wairu.sessions.trace_find import format_trace_query, run_trace_query
 
@@ -682,7 +696,7 @@ def trace(
             timeline = inspect_local_timeline(paths, turn_id=turn_id)
             typer.echo(format_timeline(timeline) if tree else json.dumps(timeline, indent=2))
         else:
-            raise ValueError("Choose a trace action such as show, timing, find, queries, diff, loops, timeline, or export.")
+            raise ValueError("Choose a trace action such as show, timing, metrics, find, diff, loops, timeline, or export.")
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

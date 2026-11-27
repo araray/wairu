@@ -166,6 +166,9 @@ def test_installed_trace_capture_toggles_without_restarting(tmp_path, monkeypatc
             peer.terminal(b"Enter sends")
             peer.send(b"/trace recent\r")
             peer.terminal(b"Recent traces for this conversation")
+            peer.send(b"/trace metrics --recent\r")
+            peer.terminal(b"2 of 2 captures read")
+            peer.terminal(b"Observed timing distributions")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 

@@ -1058,6 +1058,10 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
     from wairu.sessions.trace_export import format_trace_report, read_trace_report
 
     parts = shlex.split(args)
+    if parts[:1] == ["metrics"]:
+        from wairu.sessions.trace_metrics import trace_metrics_command
+
+        return trace_metrics_command(parts[1:], conversation=conversation)
     if parts[:1] == ["timing"]:
         from wairu.sessions.trace_timing import format_trace_timing, inspect_trace_timing
 

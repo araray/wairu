@@ -3407,6 +3407,27 @@ AVUI's private trace browser, press F6 for timing. When following an active
 capture, the timing view updates as requests and tool calls settle. Enter on
 a listed item returns to its details.
 
+Use `/trace metrics --recent` after reopening a conversation to see latency
+distributions, provider outcomes and coverage across its saved captures.
+`/trace metrics FILE [FILE ...]` reads a selected set in either terminal.
+
+```sh
+wairu trace metrics first.jsonl second.jsonl --tree
+wairu trace metrics --session SESSION --limit 8
+```
+
+The report gives p50, p95 and maximum durations for observed model requests,
+first streamed text, provider adapter windows, approval waits and tool
+invocations. It samples each measured interval across captures and shows
+unmeasured windows separately. Route rows cover resolution through finish
+and group attempts by configured instance, model and destination revision
+when known. Route rows show provider-reported token counts and coverage.
+Returned adapter attempts can still belong to a turn that later failed.
+
+The report marks interrupted, replaced, missing and duplicate captures.
+Shareable exports contribute their own outcome counts and keep their timings
+and route identities private. Each report reads up to 16 captures and 64 MiB.
+
 The recorder exclusively creates a private file. Numbered records correlate each
 model call observed at the Wairu boundary with tool proposals, decisions and
 outcomes. With llmcore's optional attempt observer, a step lists every resolved

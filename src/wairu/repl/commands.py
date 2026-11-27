@@ -1955,13 +1955,15 @@ class REPLCommandHandler:
     @command(
         "trace", options=("ancestry", "body", "capture", "capture on", "capture http", "capture off", "capture default",
                           "checkpoint", "diff", "effect", "explain", "find", "http", "http latest", "inputs",
-                          "latest", "loops", "note", "notes", "open", "queries", "recent", "timeline", "timing", "tools"),
+                          "latest", "loops", "metrics", "metrics --recent", "note", "notes", "open", "queries", "recent",
+                          "timeline", "timing", "tools"),
         help=("Inspect private or shareable traces\n"
               "/trace                             Inspect the pending or newest turn from the journal\n"
               "/trace capture [on|http|off|default]    Configure provider capture for upcoming recorded turns\n"
               "/trace timeline [--turn TURN_ID]   Open a recorded turn and its linked captures\n"
               "/trace FILE                        Show the trace\n"
               "/trace timing FILE|latest          Break down observed elapsed time\n"
+              "/trace metrics FILE [FILE ...] or /trace metrics --recent [--limit N]    Compare timing and outcomes\n"
               "/trace http FILE ATTEMPT or /trace http latest [ATTEMPT]    Show HTTP exchanges\n"
               "/trace recent                      List captures for this conversation\n"
               "/trace latest                      Open the most recent capture\n"
