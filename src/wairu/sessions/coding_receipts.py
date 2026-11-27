@@ -1636,7 +1636,8 @@ class CodingReceipts(JournalWriter):
                         or result.get("tool_name") != START_MANAGED_JOB
                         or not valid_admission(result.get("result"), review, self.parent or f"headless-{self.id}")):
                     raise ValueError("Recorded managed job result differs from its approval")
-            if (job_id := (self.effects.get(key, {}).get("proof") or {}).get("foreground_job")) and result.get("success"):
+            foreground_job = (self.effects.get(key, {}).get("proof") or {}).get("foreground_job")
+            if foreground_job and result.get("success"):
                 payload = result.get("result")
                 if (
                     key in self.results or result.get("tool_name") != FOREGROUND_TOOL or body.get("pending") is not None
@@ -1646,12 +1647,12 @@ class CodingReceipts(JournalWriter):
                 status = payload.get("status")
                 if status == "detached":
                     valid = (
-                        payload.get("job_id") == job_id and "returncode" in payload and payload["returncode"] is None
+                        payload.get("job_id") == foreground_job and "returncode" in payload and payload["returncode"] is None
                         and payload.get("detach_reason") in (None, "foreground_deadline")
                     )
                 elif status in ("exited", "cancelled", "failed", "timed_out"):
                     valid = (
-                        payload.get("job_id") == job_id and type(payload.get("returncode")) is int
+                        payload.get("job_id") == foreground_job and type(payload.get("returncode")) is int
                         and payload.get("timed_out") is (status == "timed_out")
                         and all(isinstance(payload.get(stream), str) for stream in ("stdout", "stderr"))
                     )
@@ -1700,6 +1701,8 @@ class CodingReceipts(JournalWriter):
                 ):
                     raise ValueError("Recorded question feedback lacks its exact resolution")
             if "shell_completion" in body:
+                from wairu.sessions.foreground_jobs import FOREGROUND_EXIT_STATES
+
                 payload = result.get("result")
                 if (
                     not self.step_scoped or key in self.results or key not in self.effect_sequences
@@ -1714,6 +1717,7 @@ class CodingReceipts(JournalWriter):
                     or not isinstance(payload, dict) or type(payload.get("returncode")) is not int
                     or type(payload.get("timed_out")) is not bool
                     or not all(isinstance(payload.get(stream), str) for stream in ("stdout", "stderr"))
+                    or (foreground_job and payload.get("status") not in FOREGROUND_EXIT_STATES)
                 ):
                     raise ValueError("Invalid recorded shell completion")
             if target := body.get("file_instruction_target"):

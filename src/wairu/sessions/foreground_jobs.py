@@ -9,6 +9,8 @@ from contextvars import ContextVar
 
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, PAGE_BYTES, JobError
 
+FOREGROUND_EXIT_STATES = frozenset({"exited", "timed_out"})
+
 
 class ForegroundCommand:
     def __init__(self, jobs, job_id, turn_id, max_output, *, env, detach_after_seconds=0):

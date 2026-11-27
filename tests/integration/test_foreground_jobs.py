@@ -17,6 +17,7 @@ from wairu.host.service import HostService
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import JobError, ProcessJobs
+from wairu.sessions.required_check import write_workspace_check
 from wairu.sessions.tool_outcomes import tool_outcome_ok
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
@@ -24,7 +25,7 @@ PROFILE = "\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\n"
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
-@pytest.mark.parametrize("action", ["detach", "recover", "recover_detach", "cancel", "deadline", "recover_deadline"])
+@pytest.mark.parametrize("action", ["pass", "detach", "recover", "recover_detach", "cancel", "deadline", "recover_deadline"])
 async def test_native_foreground_shell_survives_detach_or_recovers_original_result(plan_host, action, request):
     workspace, connect, model, transport, command, _ = plan_host
     request.addfinalizer((workspace / "finish").touch)
@@ -36,12 +37,13 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
         foreground_profile += "detach_after_seconds=3\n"
     await asyncio.to_thread(profile.write_text, foreground_profile)
     feedback = []
+    exit_code = 0 if action == "pass" else 6
     code = (
         "import os,time\nfrom pathlib import Path\n"
         "with Path('invocations').open('a') as stream: stream.write(str(os.getpid())+'\\n')\n"
         "print('before detach', flush=True)\n"
         "while not Path('finish').exists(): time.sleep(.025)\n"
-        "print('after release', flush=True); raise SystemExit(6)"
+        f"print('after release', flush=True); raise SystemExit({exit_code})"
     )
     shell = f"{shlex.quote(PYTHON)} -c {shlex.quote(code)}"
 
@@ -71,6 +73,7 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
     model.answer = answer
     editor = JobEditor(workspace)
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    await asyncio.to_thread(write_workspace_check, journal, str(workspace), shell)
     host = HostService(journal, str(workspace))
     async with connect(editor) as (connection, process):
         session = await _new(connection, workspace, notices=True)
@@ -85,7 +88,10 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
 
             await asyncio.wait_for(editor.job.wait(), timeout=5)
             assert editor.binding == {"id": job, "attachment": "foreground"}
-            if action == "detach":
+            if action == "pass":
+                await asyncio.to_thread((workspace / "finish").touch)
+                assert (await work).field_meta["wairu.dev/requiredCheck"]["status"] == "passed"
+            elif action == "detach":
                 with pytest.raises(HostError) as read_only:
                     await asyncio.to_thread(HostService(journal, str(workspace), read_only=True).call,
                                             "job.detach", {"turn_id": turn, "job_id": job})
@@ -149,17 +155,24 @@ async def test_native_foreground_shell_survives_detach_or_recovers_original_resu
     finally:
         await asyncio.to_thread((workspace / "finish").touch)
     final = await asyncio.to_thread(settled, jobs, job)
-    assert final["returncode"] == (None if action == "cancel" else 6)
+    assert final["returncode"] == (None if action == "cancel" else exit_code)
     assert len((workspace / "invocations").read_text().splitlines()) == 1
     receipts = CodingReceipts(journal, str(workspace), turn, parent=session)
     await asyncio.to_thread(receipts.load)
     [original_effect] = receipts.effects.values()
     assert original_effect["proof"] == {"foreground_job": job}
+    if action in ("pass", "recover"):
+        check = receipts.closed["required_check"]
+        [saved] = receipts.results.values()
+        assert check["status"] == ("passed" if action == "pass" else "failed")
+        assert check["exit_code"] == exit_code and check["result_sequence"] == saved["sequence"]
     if action in ("detach", "recover_detach", "deadline", "recover_deadline"):
         [result] = receipts.results.values()
         payload = result["result"]["result"]
         assert payload["job_id"] == job and payload["returncode"] is None
         assert payload.get("detach_reason") == ("foreground_deadline" if automatic else None)
+        assert receipts.closed["required_check"]["status"] == "unconfirmed"
+        assert "shell_completion" not in result
         assert not tool_outcome_ok("run_command", result["result"])
         assert (await asyncio.to_thread(jobs.read, job, "stdout", 0, 4096))[1] == b"before detach\nafter release\n"
 

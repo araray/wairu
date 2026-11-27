@@ -8182,7 +8182,9 @@ wairu -p "Fix the failing tests" --allowed-tools run_command \
 
 The check passes when the latest exact invocation has a recorded local shell
 exit of zero and any later effects are verified local reads. Run the verifier
-again after further edits. If the model finishes with a missing or superseded
+again after further edits. With foreground jobs enabled, a supervised exit
+also supplies verification evidence after recovery. A detached job leaves the
+turn unverified. If the model finishes with a missing or superseded
 check and has a tool round left, Lite makes one follow-up request with only the
 exact verifier available. The command goes through normal tool approval.
 Missing, denied, timed-out, unconfirmed, failed, or superseded

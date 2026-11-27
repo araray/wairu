@@ -4658,6 +4658,14 @@ class ToolDispatcher:
                    if provider_usage and receipts.step_scoped else {}),
                 **instruction_target,
             }
+            required = receipts.opened.get("required_check")
+            if (required is not None and call["name"] == "run_command" and call["arguments"].get("command") == required
+                    and (receipts.effects.get(key, {}).get("proof") or {}).get("foreground_job")
+                    and result.get("success") is True):
+                from wairu.sessions.foreground_jobs import FOREGROUND_EXIT_STATES
+
+                if result["result"].get("status") in FOREGROUND_EXIT_STATES:
+                    body["shell_completion"] = receipts.effect_sequences[key]
             try:
                 await receipts.add_call("tool.result", step, call_id, **body)
             except JournalConflict:
