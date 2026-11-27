@@ -19,8 +19,10 @@ import logging
 import os
 import re
 import shlex
+import signal
 import sqlite3
 import sys
+import threading
 import uuid
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, replace
@@ -285,6 +287,7 @@ class REPLSession:
         self.model = model
         self.route_sources = dict(route_sources or ())
         self._provider_attempts = LastProviderAttempt()
+        self._classic_turn_stop = None
         opening = resume_turn.opened if resume_turn is not None else {}
         same_route = (provider in (None, opening.get("provider")) and model in (None, opening.get("model")))
         saved_route = (opening.get("options") or {}) if same_route else {}
@@ -1966,18 +1969,70 @@ class REPLSession:
 
         if callback := getattr(self._ui, "recorded_turn_started", None):
             await callback(receipts)
-        request, response = await run_cancellable(
-            receipts, lambda: self._execute_recorded_turn(receipts, recorder, spending=spending, swarm_retry=swarm_retry),
-        )
-        if request is not None:
-            if receipts.saved_answer_only:
-                raise SavedAnswerNeedsReview
-            await self._finish_recorded_cancel(receipts, request)
-        elif receipts.closed:
-            await self._record_tool_text(receipts)
-            if receipts.steering_steps:
-                await self._record_delivered_steering(receipts)
+        async with self._classic_recorded_interrupts(receipts):
+            request, response = await run_cancellable(
+                receipts, lambda: self._execute_recorded_turn(receipts, recorder, spending=spending, swarm_retry=swarm_retry),
+            )
+            if request is not None:
+                if receipts.saved_answer_only:
+                    raise SavedAnswerNeedsReview
+                await self._finish_recorded_cancel(receipts, request)
+            elif receipts.closed:
+                await self._record_tool_text(receipts)
+                if receipts.steering_steps:
+                    await self._record_delivered_steering(receipts)
         return response
+
+    @asynccontextmanager
+    async def _classic_recorded_interrupts(self, receipts):
+        if not self.can_edit_terminal_draft or threading.current_thread() is not threading.main_thread():
+            yield
+            return
+
+        from wairu.sessions.turn_cancellation import describe_cancellation, queue_cancel
+
+        loop = asyncio.get_running_loop()
+        command_id = uuid.uuid4().hex
+        pending = None
+        active = True
+
+        async def save_stop():
+            try:
+                result = await asyncio.to_thread(
+                    queue_cancel, receipts.journal, receipts.workspace, receipts.id, command_id, None, pause_queue=True,
+                )
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                self._recorded_notice(f"Could not stop this recorded turn. {escape(str(exc))}")
+                return False
+            self._recorded_notice(describe_cancellation(result))
+            return True
+
+        def request_stop():
+            nonlocal pending
+            if active and (pending is None or (pending.done() and not pending.result())):
+                pending = loop.create_task(save_stop())
+            return pending
+
+        previous = signal.signal(signal.SIGINT, lambda *_: loop.call_soon_threadsafe(request_stop))
+        self._classic_turn_stop = request_stop
+        try:
+            yield
+        finally:
+            active = False
+            self._classic_turn_stop = None
+            signal.signal(signal.SIGINT, previous)
+            if pending is not None:
+                await asyncio.shield(pending)
+
+    async def _prompt_turn_input(self, label):
+        stop = self._classic_turn_stop
+        options = {"handle_sigint": False} if stop is not None else {}
+        try:
+            return await self._prompt_session.prompt_async(label, **options)
+        except KeyboardInterrupt:
+            if stop is not None and (pending := stop()) is not None:
+                await asyncio.shield(pending)
+            raise
 
     async def _record_tool_text(self, receipts: CodingReceipts) -> None:
         from wairu.repl.transcript import tool_text_row
@@ -2988,7 +3043,7 @@ class REPLSession:
         console.print(form.describe() if form else describe_question(question), markup=False, highlight=False)
         try:
             while True:
-                draft = await self._prompt_session.prompt_async("Question answer> ")
+                draft = await self._prompt_turn_input("Question answer> ")
                 if draft == "/quit":
                     return None
                 try:
@@ -3042,9 +3097,7 @@ class REPLSession:
                     )
                 )
             try:
-                answer = await self._prompt_session.prompt_async(
-                    f"Approve {tool_def.name}? [y/N] "
-                )
+                answer = await self._prompt_turn_input(f"Approve {tool_def.name}? [y/N] ")
             except (EOFError, KeyboardInterrupt):
                 return False
             return answer.strip().lower() in ("y", "yes")

@@ -3289,6 +3289,59 @@ def test_avui_owner_cancel_preserves_the_stop_and_paused_queue_across_restart(wo
     assert not (workspace / "verifier.finished").exists()
 
 
+@pytest.mark.parametrize("stage", ["approval", "verifier"])
+def test_classic_ctrl_c_archives_the_turn_without_exiting_and_pauses_the_queue(workspace, monkeypatch, stage):
+    from uuid import uuid4
+
+    from wairu.sessions.followups import ConversationFollowups
+
+    fcntl = pytest.importorskip("fcntl")
+    _seed_conversation(workspace)
+    _install_blocking_verifier(workspace)
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    queue = ConversationFollowups(journal, str(workspace), "owner")
+    before_edit = (workspace / "answer.py").read_text()
+    with terminal("classic-cancel.log", "--record-turns", "--session", "owner", backend="classic") as peer:
+        peer.terminal(b"wairu [owner]")
+        peer.send(PROMPT.encode() + b"\r")
+        peer.terminal(b"Approve patch_file?")
+        if stage == "verifier":
+            peer.send(b"y\r")
+            peer.terminal(b"Approve run_command?")
+            peer.send(b"y\r")
+            while not (workspace / "verifier.ready").exists():
+                assert peer.process.poll() is None and time.monotonic() < peer.deadline
+                time.sleep(0.02)
+        [queued] = queue.add(uuid4().hex, NEXT_PROMPT)
+        peer.send(b"\x03")
+        peer.terminal(b"Turn cancelled and archived")
+        peer.terminal(b"wairu [owner]")
+        original = _turn(workspace)
+        assert original.cancelled and original.archived and not original.closed
+        [held] = queue.entries()
+        assert (held.turn_id, held.state) == (queued.turn_id, "paused")
+        assert "after archive" not in (workspace / "requests").read_text()
+        if stage == "verifier":
+            with (workspace / "verifier.lock").open("rb") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            assert not (workspace / "verifier.finished").exists()
+            assert (workspace / "answer.py").read_text() == "value = 2\n"
+        else:
+            assert not original.approvals
+            assert (workspace / "answer.py").read_text() == before_edit
+
+        peer.send(b"/queue resume\r")
+        peer.terminal(b"Verified conversation continued.")
+        peer.terminal(b"wairu [owner]")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+    continued = CodingReceipts(journal, str(workspace), queued.turn_id, parent="owner")
+    continued.load()
+    assert continued.closed and not queue.entries()
+    assert (workspace / "requests").read_text().splitlines().count("after archive") == 1
+
+
 def test_owner_avui_answers_in_a_separate_composer_and_keeps_its_local_draft(workspace):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case

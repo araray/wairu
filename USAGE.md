@@ -7951,9 +7951,10 @@ holds up to 16 prompts of at most 32 KiB of UTF-8 text each.
   tool-loop stall or terminal tool-proposal rejection pauses waiting prompts
   when the turn closes. Use `/queue resume` after reviewing the stop.
 
-In recorded Lite, `Ctrl+C` or `/cancel` in the owner terminal saves the stop
-request and pauses waiting follow-ups together. Wairu stops and archives the
-active turn, keeping completed edits in the workspace. The next prompt
+In recorded Lite, `Ctrl+C` in either owner terminal saves the stop request
+and pauses waiting follow-ups together. AVUI also accepts `/cancel`.
+Wairu stops and archives the active turn, keeping completed edits in the
+workspace. The next prompt
 continues from the verified conversation before that turn. If Wairu exits
 before the archive finishes, reopen the turn with `--resume-turn TURN_ID`.
 
