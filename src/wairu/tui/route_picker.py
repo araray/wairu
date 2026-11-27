@@ -127,6 +127,7 @@ class RoutePicker:
         self.close = close
         self.provider_only = provider_only
         self.key_menu = key_menu
+        self.key_return = None
         self.worker = worker
         self.assignment = assignment
         self.vision_required = vision_required
@@ -281,8 +282,9 @@ class RoutePicker:
         self.key_menu = True
         self.providers()
 
-    def show_keys(self, provider):
-        self._menu("Reading provider key status…", [], back=self.key_providers)
+    def show_keys(self, provider, *, back=None):
+        self.key_return = back or self.key_providers
+        self._menu("Reading provider key status…", [], back=self.key_return)
         self.pending = asyncio.create_task(self._read_keys(provider))
 
     async def _read_keys(self, provider):
@@ -299,7 +301,7 @@ class RoutePicker:
              else partial(self._start_key_action, menu, action))
             for action, label in menu.actions().items()
         ]
-        self._menu(f"Provider keys · {menu.instance}", choices, back=self.key_providers, details=menu.details())
+        self._menu(f"Provider keys · {menu.instance}", choices, back=self.key_return, details=menu.details())
         if choices:
             self.hint.set_text("Enter keys only at the hidden prompt · Esc returns to chat")
 
@@ -441,20 +443,21 @@ class RoutePicker:
         finally:
             self.pending = None
 
-    def select_provider(self, provider, *, query=""):
+    def select_provider(self, provider, *, query="", model=None, back=None):
         if self.provider_only:
             self.apply(provider, None, "default")
             return
         self.hint.set_text("Preparing provider…")
-        self.pending = asyncio.create_task(self._prepare_provider(provider, query=query))
+        self.pending = asyncio.create_task(self._prepare_provider(provider, model, query=query, back=back))
 
-    async def _prepare_provider(self, provider, model=None, *, query=""):
+    async def _prepare_provider(self, provider, model=None, *, query="", back=None):
         try:
+            await self.close_draft()
             self.draft_client = await prepare_provider_selection(self.session, provider, detached=self.assignment)
             if model is None:
                 self.models(provider, query)
             else:
-                self.select_model(provider, model, back=partial(self.find_models, self.route_search.value))
+                self.select_model(provider, model, back=back or partial(self.find_models, self.route_search.value))
         except ValueError as exc:
             self.hint.set_text(str(exc))
         finally:
@@ -602,6 +605,8 @@ class RoutePicker:
             self.pending = None
 
     def select_model(self, provider, model, *, back=None, notice=""):
+        from wairu.repl.provider_check import allows_metered_probe
+
         worker = self.worker or self.assignment
         pick_effort = worker_effort_choices if worker else effort_choices
         choices = pick_effort(self.session, provider, model, draft_client=self.draft_client)
@@ -611,15 +616,20 @@ class RoutePicker:
         if worker and choices == ("default",) and not can_fetch and not notice:
             self.apply(provider, model, "default")
             return
+        back = back or partial(self.models, provider, self.route_search.value)
         options = [(effort, partial(self.apply, provider, model, effort)) for effort in choices]
         if can_fetch:
             options.append(("Fetch provider efforts", partial(self.fetch_efforts, provider, model, back)))
         if self.draft and not worker and getattr(self.session, "_tool_dispatcher", None) is not None:
             options.append(("Preview draft context", partial(self.preview_context, provider, model)))
+        if not worker and allows_metered_probe(self.session):
+            for label, tools in (("Test chat · one provider request", False),
+                                 ("Test native tools · up to two provider requests", True)):
+                options.append((label, partial(self.probe_model, provider, model, back, tools=tools)))
         self._menu(
             f"{provider}:{model} · Choose effort",
             options,
-            back=back or partial(self.models, provider, self.route_search.value),
+            back=back,
             details=model_preview(self.session, provider, model, draft_client=self.draft_client),
         )
         current = current_route(self.session)
@@ -629,6 +639,35 @@ class RoutePicker:
             self.hint.set_text(notice)
         elif choices == ("default",):
             self.hint.set_text("Enter selects provider default · Esc cancels")
+
+    def probe_model(self, provider, model, back, *, tools):
+        self.hint.set_text(f"Testing {'native tool calling' if tools else 'chat'} on {provider}…")
+        self.pending = asyncio.create_task(self._probe_model(provider, model, back, tools=tools))
+
+    async def _probe_model(self, provider, model, back, *, tools):
+        from llmcore.exceptions import LLMCoreError
+
+        from wairu.repl.provider_check import check_provider, format_provider_check
+
+        try:
+            report = await check_provider(self.session, f"{provider}:{model}", chat=not tools, tools=tools,
+                                          draft_client=self.draft_client)
+            lines = format_provider_check(report).splitlines()
+            # Keep the result, key source and metering visible in the existing details area.
+            detail = lines[1:3] + lines[-2:]
+            choices = []
+            if report["status"] in {"authentication_rejected", "missing_credentials"}:
+                reload_model = partial(self.select_provider, provider, model=model, back=back)
+                choices.append(("Manage provider keys", partial(self.show_keys, provider, back=reload_model)))
+            self._menu(
+                f"{provider}:{model} · {'Tool test' if tools else 'Chat test'}", choices,
+                back=partial(self.select_model, provider, model, back=back),
+                details=tuple(dict.fromkeys(plain_output(line) for line in detail)),
+            )
+        except (LLMCoreError, OSError, ValueError, sqlite3.Error) as exc:
+            self.hint.set_text(plain_output(str(exc)).split("\n", 1)[0])
+        finally:
+            self.pending = None
 
     def fetch_efforts(self, provider, model, back):
         self.hint.set_text(f"Fetching supported efforts from {provider}…")

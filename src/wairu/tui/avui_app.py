@@ -1066,14 +1066,14 @@ class WairuAvui:
             await self._open_recovery()
         elif getattr(self.session, "needs_model_selection", False) is True:
             done(False, "Choose a model to send this draft")
-            self._open_route_picker(vision_required=image_draft)
+            self._open_route_picker(vision_required=image_draft, draft=draft if skill_args is None else None)
         else:
             if image_draft:
                 try:
                     self.session.check_draft_image_route(draft)
                 except VisionRouteUnavailable:
                     done(False, "Choose a vision model to send this draft")
-                    self._open_route_picker(vision_required=True)
+                    self._open_route_picker(vision_required=True, draft=draft)
                     return
                 except ValueError as exc:
                     done(False, str(exc))
@@ -1089,7 +1089,8 @@ class WairuAvui:
             elif problem:
                 done(False, problem)
                 self._show_report(problem)
-                self._open_route_picker(provider=self.session.provider, effort_model=self.session.model)
+                self._open_route_picker(provider=self.session.provider, effort_model=self.session.model,
+                                        draft=draft if skill_args is None else None)
             elif skill_args is not None:
                 await self._send_skill_draft(draft, skill_args, done)
             else:
@@ -3936,7 +3937,7 @@ class WairuAvui:
             return
         if draft.images:
             self.session.append_prepared_draft_images(draft.images)
-        self._open_route_picker(vision_required=bool(draft.images))
+        self._open_route_picker(vision_required=bool(draft.images), draft=draft.prompt)
 
     async def _stage_archived_prompt(self, submitted, turn_id, done):
         try:

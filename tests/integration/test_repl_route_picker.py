@@ -2067,6 +2067,7 @@ async def test_avui_opens_vision_picker_without_submitting_a_staged_draft(tmp_pa
         assert host.composer.submit()
         await wait_for(lambda: host.route_picker and host.route_picker.local_models_page is not None)
         assert host.route_picker.route_search.value == "has:vision"
+        assert host.route_picker.draft == draft
         assert host.route_picker.matches >= 1
         assert host.composer.value == draft and session.staged_images == (image,)
         assert not host.followups.entries
@@ -2094,6 +2095,87 @@ async def test_avui_opens_vision_picker_without_submitting_a_staged_draft(tmp_pa
     finally:
         host.app.stop(reason="test complete")
         await run
+
+
+async def test_avui_probes_a_route_before_switching_from_a_failed_startup(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from avui.backend import HeadlessBackend, HeadlessConfig
+    from avui.core import Size
+
+    from tests.unit.test_avui_app import wait_for
+    from wairu.tui.avui_app import WairuAvui
+
+    draft, model, provider = "Preserve my unsent request.", "team/diagnostic-model", "gateway"
+
+    class ProbeScript(Script):
+        def answer(self, body):
+            assert body["model"] == model
+            if any(message.get("content") == "Reply with OK." for message in body["messages"]):
+                return replacement.HttpFailure(401, {"message": "private gateway rejection"})
+            if any(tool["function"]["name"] == "wairu_probe" for tool in body.get("tools") or ()):
+                assert not body.get("stream") and draft not in json.dumps(body)
+                if body["messages"][-1]["role"] == "tool":
+                    return json.loads(body["messages"][-1]["content"])["code"]
+                return "fixture-test-call", "wairu_probe", {"operation": "ping"}
+            return super().answer(body)
+
+    script = ProbeScript()
+    with replacement.serve(script) as endpoint:
+        config = setup_workspace(tmp_path, monkeypatch, endpoint, startup="offline-startup", name=provider,
+                                 adapter="openai", model=model)
+        session = REPLSession(config_path=config, provider="offline-startup", enable_tui=False)
+        await session.initialize()
+        assert session._llmcore is None
+        backend = HeadlessBackend(HeadlessConfig(Size(112, 29)))
+        host = WairuAvui(session, backend)
+        run = asyncio.create_task(host.run())
+        try:
+            await wait_for(lambda: host.composer.mounted)
+            host.composer.set_text(draft)
+            assert host.composer.submit()
+            await wait_for(lambda: host.route_picker and host.route_picker.provider_page is not None)
+            picker = host.route_picker
+            assert picker.draft == draft and not script.requests
+            picker.select_provider(provider)
+            await wait_for(lambda: picker.model_page is not None)
+            assert picker.list.activate_cursor()
+            await wait_for(lambda: "Test native tools" in backend.plain_text())
+            picker.list.move_cursor(1)
+            assert picker.list.activate_cursor()
+            await wait_for(lambda: "Manage provider keys" in backend.plain_text())
+            assert "Authentication rejected" in backend.plain_text()
+            assert "private gateway rejection" not in backend.plain_text()
+            assert len(script.requests) == 1 and session._llmcore is None and host.composer.value == draft
+
+            previous_client = picker.draft_client
+            assert picker.list.activate_cursor()
+            await wait_for(lambda: "Provider keys" in picker.title.text and picker.pending is None)
+            picker.list.move_cursor_edge(True)
+            picker.list.move_cursor(-1)
+            assert picker.list.activate_cursor()
+            await wait_for(lambda: "Choose effort" in picker.title.text and picker.pending is None)
+            assert picker.draft_client is not previous_client
+
+            picker.list.move_cursor(2)
+            assert picker.list.activate_cursor()
+            await wait_for(lambda: "Native tool round trip verified" in backend.plain_text())
+            assert len(script.requests) == 3 and not script.failures
+            assert session._llmcore is None and host.composer.value == draft
+            assert all(draft not in json.dumps(request["body"]) for request in script.requests)
+
+            assert picker.list.activate_cursor()  # Back from the result.
+            assert picker.list.activate_cursor()  # Accept the model and its default effort.
+            await wait_for(lambda: host.route_picker is None)
+            assert current_route(session).provider == provider and current_route(session).model == model
+            assert len(script.requests) == 3 and host.composer.value == draft
+            assert host.composer.submit()
+            await wait_for(lambda: "Wairu route verified." in backend.plain_text())
+            assert len(script.requests) == 4 and draft in json.dumps(script.requests[-1]["body"])
+        finally:
+            host.app.stop(reason="test complete")
+            await run
+            if session._llmcore is not None:
+                await session._llmcore.close()
 
 
 @pytest.mark.parametrize("query", ["team chat:2026", "team has:vision has:tools"])

@@ -228,16 +228,22 @@ async def _chat_probe(name, model, settings, session_keys, effort, *, tools=Fals
     return result
 
 
-async def check_provider(session, reference=None, *, chat=False, tools=False, profile=False, effort=None) -> dict:
+def allows_metered_probe(session):
+    return not (getattr(session, "_recorded_budget", None) or getattr(session, "recorded_pool_name", None))
+
+
+async def check_provider(session, reference=None, *, chat=False, tools=False, profile=False, effort=None,
+                         draft_client=None) -> dict:
     """Probe the effective provider with an isolated adapter and keep the result local."""
     if chat and tools:
         raise ValueError("Choose either the chat probe or the native tool probe.")
     inference = chat or tools
     if effort is not None and (not inference or effort not in _PROBE_EFFORTS):
         raise ValueError(f"Use --effort with a chat or tool probe. Choose one of {', '.join(_PROBE_EFFORTS)}.")
-    if inference and (getattr(session, "_recorded_budget", None) or getattr(session, "recorded_pool_name", None)):
+    if inference and not allows_metered_probe(session):
         raise ValueError("This conversation uses a spending budget or model pool. Use its regular chat for a metered test.")
-    client = getattr(session, "_llmcore", None)
+    active = getattr(session, "_llmcore", None)
+    client = active if draft_client is None else draft_client
     use_profile = profile or client is None
     try:
         config = await asyncio.to_thread(_load_provider_config, session) if use_profile else client.config
@@ -249,7 +255,7 @@ async def check_provider(session, reference=None, *, chat=False, tools=False, pr
     inventory = await asyncio.to_thread(provider_inventory, session, instance=name, config=config)
     provider = inventory[name]
     report = {"schema": "wairu.provider.check.v1", "instance": name, "adapter": provider["adapter"],
-              "configuration_source": "profile" if use_profile else "loaded",
+              "configuration_source": "profile" if use_profile else "loaded" if client is active else "picker",
               "credential_source": provider["credential"], "model": model, "model_listing": "untested",
               "inference": "untested"}
     if url := settings.get("base_url"):
@@ -335,7 +341,9 @@ def format_provider_check(report):
         status += f" · {report['elapsed_ms']:,} ms"
     lines = [f"Provider check · {report['instance']}", status,
              f"Credential source · {report['credential_source'] or 'unknown'}"]
-    source = "on-disk profile" if report["configuration_source"] == "profile" else "loaded configuration"
+    source = {"profile": "on-disk profile", "picker": "model picker configuration"}.get(
+        report["configuration_source"], "loaded configuration",
+    )
     lines.append(f"Settings tested · {source}")
     if origin := report.get("configured_origin"):
         lines.append(f"Configured origin · {origin}")
