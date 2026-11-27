@@ -281,6 +281,10 @@ def main_callback(
     record_turn: bool = typer.Option(
         False, "--record-turn", help="Run a recoverable lite coding turn and print its ID on stderr."
     ),
+    swarm: bool = typer.Option(False, "--swarm", help="Expose a recorded read-only reviewer swarm to a new Lite prompt."),
+    swarm_retry: str | None = typer.Option(
+        None, "--swarm-retry", metavar="SELECTION", help="Recover a recorded headless swarm with BATCH --generation G and optional member flags.",
+    ),
     budget: str | None = typer.Option(
         None, "--budget", help="Workspace spending limit for a new recorded headless coding turn.",
     ),
@@ -407,6 +411,11 @@ def main_callback(
         record_turn |= print_prompt is not None
 
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
+    if swarm and print_prompt is None:
+        raise typer.BadParameter("--swarm requires a new --print prompt.")
+    if swarm_retry is not None and resume_turn is None:
+        raise typer.BadParameter("--swarm-retry requires --resume-turn.")
+    record_turn |= swarm
     if record_turn and print_prompt is None:
         raise typer.BadParameter("--record-turn requires --print.")
     if budget is not None and (not record_turn or resume_turn is not None):
@@ -440,6 +449,8 @@ def main_callback(
             options = dict(
                 prompt=print_prompt or "",
                 **({"record_turn": True} if record_turn else {}),
+                **({"swarm": True} if swarm else {}),
+                **({"swarm_retry": swarm_retry} if swarm_retry is not None else {}),
                 **({"scoped_instructions_default": True} if ctx.obj.get("next_profile") else {}),
                 **({"resume_turn": resume_turn} if resume_turn is not None else {}),
                 **({"budget": budget} if budget is not None else {}),

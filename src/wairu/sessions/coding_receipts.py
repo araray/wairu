@@ -656,6 +656,13 @@ class CodingReceipts(JournalWriter):
                 if version not in _INTERACTIVE_VERSIONS:
                     raise ValueError("Invalid recorded swarm parent profile")
                 validate_swarm_scope(body.get("swarm_scope"), body.get("llmcore_session_id"))
+            elif "swarm_scope" in body and "swarm_profile" not in body and version in _HEADLESS_CODING_VERSIONS:
+                from wairu.sessions.swarm_parent import validate_headless_swarm_scope
+
+                if (self.stream_category != "coding" or self.parent or body.get("parent_session")
+                        or body.get("llmcore_session_id") != f"headless-{self.id}"):
+                    raise ValueError("Invalid recorded headless swarm parent")
+                validate_headless_swarm_scope(body["swarm_scope"], body.get("budget_id"), body.get("pool_name"))
             elif any(field in body for field in ("swarm_profile", "swarm_scope")):
                 raise ValueError("Unsupported recorded swarm scope")
             if version not in (

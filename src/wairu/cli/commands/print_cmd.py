@@ -38,6 +38,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import shlex
 import sys
 import uuid
 from collections.abc import Callable
@@ -90,6 +91,9 @@ from wairu.sessions.required_check import (
 )
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema
 from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule
+from wairu.sessions.swarm_parent import coding_swarm_effects, headless_swarm_scope, validate_headless_swarm_scope
+from wairu.sessions.swarm_retry import parse_retry_options
+from wairu.sessions.swarm_routes import worker_grant
 from wairu.sessions.swarm_scheduling import recorded_capacity_schedule
 from wairu.sessions.tool_dispatch import (
     ApprovalCallback,
@@ -161,6 +165,8 @@ def print_command(
     tool_round_limit: int | None = None,
     require_check: str | None = None,
     scoped_instructions_default: bool = False,
+    swarm: bool = False,
+    swarm_retry: str | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -216,6 +222,7 @@ def print_command(
         print(f"Error: {e}", file=sys.stderr)
         return EXIT_FATAL
 
+    record_turn |= swarm
     if resume_turn is not None and (record_turn or prompt or image):
         print("Error: --resume-turn takes its prompt and attachments from the journal", file=sys.stderr)
         return EXIT_FATAL
@@ -267,6 +274,22 @@ def print_command(
     configured_model = wairu_config.get("default_model") or llmcore_config.get("default_model")
     provider_default_model = provider is not None and model is None
     effective_model = None if provider_default_model else model or configured_model
+    try:
+        swarm_recovery = _headless_swarm_retry(swarm_retry, resume_turn) if swarm_retry is not None else None
+        swarm_scope = None
+        if swarm:
+            worker_route = f"pool:{pool}" if pool else None
+            if budget and not pool:
+                if effective_provider and not effective_model:
+                    effective_model = early_config.get("providers", {}).get(effective_provider, {}).get("default_model")
+                if not effective_provider or not effective_model:
+                    raise ValueError("Choose --model INSTANCE:MODEL or --pool for a budgeted swarm.")
+                worker_route = worker_grant(effective_provider, effective_model, None)
+            swarm_scope = headless_swarm_scope(budget, worker_route)
+            validate_headless_swarm_scope(swarm_scope, budget, pool)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_FATAL
 
     # R-2: [wairu.protocol] tool_role guard ("auto" default).
     protocol_section = (
@@ -434,6 +457,18 @@ def print_command(
                 receipts.load()
                 if receipts.interactive:
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
+                swarm_scope = receipts.opened.get("swarm_scope")
+                if (swarm_scope and swarm_scope["budget_id"] and not receipts.pool_name
+                        and provider_default_model and not effective_model):
+                    from wairu.sessions.swarm_routes import split_worker_route
+
+                    worker_provider, worker_model, _ = split_worker_route(swarm_scope["routes"][0])
+                    if worker_provider == effective_provider:
+                        effective_model = worker_model
+                if swarm_recovery and not any(
+                    effect["batch"] == swarm_recovery[0] for effect in coding_swarm_effects(receipts, pending=True)
+                ):
+                    raise ValueError("Choose a batch pending in this recorded headless turn")
                 if require_check is not None and require_check != receipts.opened.get("required_check"):
                     raise UnsettledTurn("contract_changed", "Resume with the originally recorded required check")
                 require_check = receipts.opened.get("required_check")
@@ -476,6 +511,8 @@ def print_command(
             if effective_engine != "darwin" and (resume_turn is None or receipts.opened.get("headless_mcp")):
                 mcp_sources = build_mcp_sources(load_mcp_config(config))
             if receipts:
+                if swarm_scope and hook_runner and (hook_runner.has_pre_tool or hook_runner.has_post_tool):
+                    raise ValueError("Recorded headless swarms require a profile without pre-tool or post-tool hooks")
                 if resume_turn is not None:
                     tool_limits = {key: receipts.opened[key] for key in ("max_tool_rounds", "tool_limit_synthesis")
                                    if key in receipts.opened}
@@ -498,6 +535,7 @@ def print_command(
                     **tool_limits,
                     **({"mcp_sources": [source.server.binding_record() for source in mcp_sources]} if mcp_sources else {}),
                     **({"headless_route": asdict(saved_route)} if saved_route else {}),
+                    **({"swarm_scope": swarm_scope} if swarm_scope is not None else {}),
                 }
                 binding = contract_digest(binding_fields)
                 if resume_turn is not None:
@@ -543,6 +581,8 @@ def print_command(
                            if stream and isinstance(protocol_section, dict) and protocol_section.get("stream_tools") is True
                            and not moderation_guard and not response_schema and budget is None else {}),
                         **context_fields,
+                        **({"swarm_scope": swarm_scope, "llmcore_session_id": f"headless-{receipts.id}"}
+                           if swarm_scope is not None else {}),
                         **({"workspace_instructions": workspace_instructions} if workspace_instructions else {}),
                         **({"program_profile_version": profile_version} if program_opt_in else {}),
                         **({"budget_id": budget} if budget is not None else {}),
@@ -594,6 +634,7 @@ def print_command(
                     persona_tool_allow=persona_tool_allow,
                     mcp_sources=mcp_sources,
                     **({"program_config": early_config} if program_opt_in else {}),
+                    **({"swarm_retry": swarm_recovery} if swarm_recovery else {}),
                     **({"direct_route": True, "effort": effort, "saved_route": saved_route,
                         "direct_opening": direct_opening} if direct_route else {}),
                 )
@@ -639,6 +680,17 @@ def print_command(
             recorder.close(exit_code)
 
 
+def _headless_swarm_retry(selection, turn_id):
+    parts = shlex.split(selection)
+    if not turn_id or not parts:
+        raise ValueError("Use --swarm-retry 'BATCH --generation G' with --resume-turn.")
+    batch = uuid.UUID(parts[0]).hex
+    options = parse_retry_options(parts[1:], allow_cursor=True, allow_restart_members=True)
+    if "generation" not in options:
+        raise ValueError("Include the reviewed --generation in --swarm-retry.")
+    return batch, options
+
+
 async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any]) -> None:
     if "required_check" in opening:
         opening = {**opening, "required_check_profile_version": opening["version"], "version": REQUIRED_CHECK_TURN_VERSION}
@@ -677,6 +729,7 @@ async def _run_headless(
     saved_route: StartupRoute | None = None,
     direct_opening: tuple[dict, dict] | None = None,
     request_guidance: str | None = None,
+    swarm_retry: tuple[str, dict] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
@@ -858,6 +911,17 @@ async def _run_headless(
         )
 
         try:
+            if receipts and (scope := receipts.opened.get("swarm_scope")):
+                from wairu.plugins.builtin.subagents import SubagentsPlugin
+                from wairu.plugins.swarm import LocalSwarm
+
+                plugin = registry.get("subagents") if registry is not None else None
+                if not isinstance(plugin, SubagentsPlugin):
+                    raise UnsettledTurn("contract_changed", "The headless swarm reviewer plugin is unavailable")
+                plugin.configure_parent(dispatcher=dispatcher, provider=provider, model=model)
+                swarm_source = LocalSwarm(dispatcher, plugin, journal=receipts.journal, runtime=runtime)
+                await asyncio.to_thread(swarm_source.restore_recorded_scope, scope)
+                dispatcher.add_source(swarm_source)
             if receipts and receipts.headless_program:
                 if program_config is None:
                     raise UnsettledTurn("contract_changed", "Resume with the original headless program policy")
@@ -879,6 +943,7 @@ async def _run_headless(
                     prompt, system_prompt, attachments=attachments,
                     **({"receipts": receipts} if receipts else {}),
                     **({"request_guidance": request_guidance} if request_guidance else {}),
+                    **({"swarm_retry": swarm_retry} if swarm_retry else {}),
                     **route_options,
                     **response_options,
                 )

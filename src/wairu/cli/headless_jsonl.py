@@ -197,10 +197,12 @@ class HeadlessJsonl:
             self.emit("tool.approval", step=self._step(body, body["call_id"]), call_id=body["call_id"],
                       approved=body["approved"], **origin)
         elif kind == "effect.started":
-            program = (body.get("proof") or {}).get("program")
+            proof = body.get("proof") or {}
+            program, swarm = proof.get("program"), proof.get("swarm")
             self.emit(
                 "tool.started", step=self._step(body, body["call_id"]), call_id=body["call_id"], **origin,
                 **({"workflow_id": program["workflow"]} if program else {}),
+                **({"batch_id": swarm["batch"]} if swarm else {}),
             )
         elif kind == "tool.result":
             result = body["result"]

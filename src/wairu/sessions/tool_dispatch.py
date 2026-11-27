@@ -4804,8 +4804,10 @@ class ToolDispatcher:
             if not admitted:
                 return outcome
         if sealed is None:
+            recovery = (f"/swarm recover {batch} --generation G" if receipts.interactive else
+                        f"wairu --resume-turn {receipts.id} --swarm-retry '{batch} --generation G'")
             raise UnsettledTurn(
-                "swarm_pending", f"Inspect with wairu swarm status {batch}. Then use /swarm recover {batch} --generation G.",
+                "swarm_pending", f"Inspect with wairu swarm status {batch}. Then use {recovery}.",
             )
         return {"success": True, "result": sealed}
 

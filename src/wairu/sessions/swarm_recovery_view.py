@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 from uuid import UUID
 
 from wairu.sessions.journal import JournalWriter
@@ -88,36 +89,54 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
     if submission == "tower":
         blockers.append("tower")
     parent_turn = None
+    headless_parent = False
     if submission == "operator":
         operation = "wairu swarm resume"
     else:
         local = foreground_retry_mode(journal, workspace, batch, owner)
         operation = f"/swarm {local}" if local else None
         if local == "recover":
-            from wairu.sessions.coding_receipts import pending_interactive
+            from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive
+            from wairu.sessions.swarm_parent import coding_swarm_effects
 
             opening, *_ = journal.events(workspace, "swarm", batch, limit=1)
             parent_turn = opening["body"]["parent_effect"]["turn"]
-            if "parent_settled" not in blockers and pending_interactive(journal, workspace, owner) != parent_turn:
+            parents = journal.events(workspace, "coding", parent_turn, limit=1)
+            parent = parents[0]["body"] if parents else {}
+            headless_parent = not parent.get("parent_session") and bool(parent.get("swarm_scope"))
+            if headless_parent:
+                operation = f"wairu-next --resume-turn {parent_turn} --swarm-retry"
+                if "parent_settled" not in blockers:
+                    receipts = CodingReceipts(journal, workspace, parent_turn)
+                    receipts.load()
+                    if receipts.closed or not any(effect["batch"] == batch for effect in coding_swarm_effects(receipts, pending=True)):
+                        blockers.append("parent_inactive")
+            elif "parent_settled" not in blockers and pending_interactive(journal, workspace, owner) != parent_turn:
                 blockers.append("parent_inactive")
     if operation is None and not any(code in blockers for code in {"tower", "delegated", "workflow", "goal"}):
         blockers.append("owner_unavailable")
     choices = []
     if operation and not blockers:
+        def command_for(ordinals, fresh, unknown):
+            if headless_parent:
+                selection = swarm_recovery_command("", batch, generation, cursor, ordinals, fresh, unknown).strip()
+                return f"{operation} {shlex.quote(selection)}"
+            return swarm_recovery_command(operation, batch, generation, cursor, ordinals, fresh, unknown)
+
         for action, unknown in (("resume", False), ("resume", True), ("restart", False), ("restart", True)):
             ordinals = [worker["ordinal"] for worker in workers
                         if worker["action"] == action and worker["retry_unknown"] == unknown]
             if not ordinals:
                 continue
             fresh = ordinals if action == "restart" else []
-            command = swarm_recovery_command(operation, batch, generation, cursor, ordinals, fresh, unknown)
+            command = command_for(ordinals, fresh, unknown)
             choices.append({"action": action, "members": ordinals, "retry_unknown": unknown, "command": command})
         actionable = [worker for worker in workers if worker["action"]]
         fresh = [worker["ordinal"] for worker in actionable if worker["action"] == "restart"]
         if 0 < len(fresh) < len(actionable):
             ordinals = [worker["ordinal"] for worker in actionable]
             unknown = any(worker["retry_unknown"] for worker in actionable)
-            command = swarm_recovery_command(operation, batch, generation, cursor, ordinals, fresh, unknown)
+            command = command_for(ordinals, fresh, unknown)
             choices.insert(0, {"action": "mixed", "members": ordinals, "restart_members": fresh,
                                "retry_unknown": unknown, "command": command})
         if parent_turn and not selected and roster.get("owner_recovery"):
@@ -125,11 +144,12 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
                         and worker["state"] in {"queued", "started"} and worker["action"]]
             if admitted:
                 choices.insert(0, {"action": "resume_admission", "members": admitted,
-                                   "command": f"wairu run --resume-turn {parent_turn}"})
+                                   "command": f"{'wairu-next' if headless_parent else 'wairu run'} --resume-turn {parent_turn}"})
     return {
         "schema": "wairu.swarm.recovery.v1", "batch_id": batch, "session_id": owner, "generation": generation,
         "through_seq": cursor, "blockers": blockers, "workers": workers, "choices": choices,
         **({"parent_turn": parent_turn} if parent_turn else {}),
+        **({"parent_surface": "headless"} if headless_parent else {}),
     }
 
 
@@ -149,6 +169,8 @@ def format_swarm_recovery(report: dict) -> str:
         lines.append(choice["command"])
     if len(report["choices"]) > 1:
         lines.append("Refresh the recovery report after running one of these commands.")
+    if report["choices"] and report.get("parent_surface") == "headless":
+        lines.append("Use the original configuration and allowed tools when resuming.")
     if any(choice["command"].startswith("/") for choice in report["choices"]):
         lines.append(f"Run the slash command in conversation {report['session_id']}.")
         if (turn := report.get("parent_turn")) and report["choices"][0]["action"] != "resume_admission":

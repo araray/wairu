@@ -1,6 +1,8 @@
 """Use the AVUI composer to grant a swarm for just one turn."""
 
 import json
+import shlex
+import signal
 import sys
 import time
 from pathlib import Path
@@ -36,6 +38,100 @@ WairuAvui._process = observe_input
 REPLSession.resume_recorded_turn = observe_resume
 main()
 """
+
+
+@pytest.mark.parametrize("profile", ["buffered", "open", "sealed", "guarded", "pool", "denied"])
+def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, profile):
+    from tests.integration.test_recorded_swarm_parent import FAULT_HOST
+    from wairu.sessions.spending import BudgetLedger
+    from wairu.sessions.swarm_receipts import read_swarm
+    from wairu.sessions.swarm_recovery_view import read_swarm_recovery
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_swarm import FINAL, ITEMS, PROMPT, SwarmScript
+
+    workspace = tmp_path / "workspace"
+    (workspace / "checks").mkdir(parents=True)
+    for path, token in ITEMS.items():
+        (workspace / path).write_text(f"review_token = {token!r}\n")
+    class HeadlessSwarm(SwarmScript):
+        def answer_parent(self, messages, advertised):
+            if profile == "denied" and self.parent:
+                [denial] = [message["content"] for message in messages if message["role"] == "tool"]
+                assert "denied" in denial.lower() or "not approved" in denial.lower()
+                return "Swarm approval denied."
+            return super().answer_parent(messages, advertised)
+
+    script = HeadlessSwarm("wairu", 45, "fresh")
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        budget = None
+        if profile in ("guarded", "pool"):
+            code, expired, stdout, error = fixture.invoke(
+                entry, [*flags[:2], "budget", "create", "--usd", "1", "--max-output-tokens", "768"], env, workspace, 30,
+            )
+            assert code == 0 and not expired, error.decode(errors="replace")
+            budget = json.loads(stdout)["budget_id"]
+        options = [*flags[:2], "--output-format", "jsonl"]
+        if profile != "denied":
+            options.extend(("--allowed-tools", "agent_swarm"))
+        if profile == "pool":
+            with Path(flags[1]).open("a") as config:
+                config.write(f'\n[routing.pools.review]\nstrategy="priority"\ntargets=["deepseek:{fixture.MODEL}"]\n')
+            route = ["--pool", "review"]
+        else:
+            route = ["--model", f"deepseek:{fixture.MODEL}"]
+        start = [*options, *route, "--swarm", "-p", PROMPT]
+        if budget:
+            start.extend(("--budget", budget))
+
+        def run(command, arguments, expected=0):
+            code, expired, stdout, stderr = fixture.invoke(command, arguments, env, workspace, 45)
+            assert code == expected and not expired, (stdout, stderr, script.failures)
+            return [json.loads(line) for line in stdout.splitlines()]
+
+        cut = profile if profile in ("open", "sealed") else None
+        if cut:
+            env["WAIRU_SWARM_TEST_CUT"] = profile
+            frames = run(sys.executable, ["-c", FAULT_HOST, *start], -signal.SIGKILL)
+        else:
+            frames = run(entry, start)
+        if profile == "denied":
+            assert frames[-1]["result"]["response"] == "Swarm approval denied."
+            assert len(script.requests) == 2 and not script.failures
+            assert not journal.streams(str(workspace), "swarm")
+            return
+        [effect] = [frame for frame in frames if frame["type"] == "tool.started" and "batch_id" in frame]
+        batch, turn = effect["batch_id"], effect["turn_id"]
+        if cut:
+            assert len(script.requests) == (1 if cut == "open" else 7)
+            recovery = read_swarm_recovery(journal, str(workspace), batch)
+            assert recovery["parent_surface"] == "headless" and recovery["parent_turn"] == turn
+            if cut == "open":
+                [choice] = recovery["choices"]
+                assert not recovery["blockers"] and choice["members"] == [1, 2, 3]
+                _, *action = shlex.split(choice["command"])
+            else:
+                assert recovery["blockers"] == ["parent_settled"]
+                action = ["--resume-turn", turn]
+            frames = run(entry, [*options, *action])
+            assert any(row["type"] == "tool.started" and row.get("batch_id") == batch and row["replayed"] for row in frames)
+        assert FINAL in frames[-1]["result"]["response"]
+        assert len(script.requests) == 8 and not script.failures
+        roster = read_swarm(journal, str(workspace), batch)
+        assert roster["generation"] == (2 if cut == "open" else 1)
+        assert [row["state"] for row in roster["members"]] == ["completed"] * 3
+        assert script.aggregate["finding_order"] == list(ITEMS)
+        if budget:
+            spending = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)
+            assert roster["budget_id"] == budget
+            assert spending["held"] == 0 and len(spending["attempts"]) == len(script.requests)
+            assert all(attempt["state"] == "settled" for attempt in spending["attempts"])
 
 
 @pytest.mark.parametrize("profile", ["unrecorded", "buffered", "guarded"])

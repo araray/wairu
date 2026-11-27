@@ -185,7 +185,7 @@ def _review_inputs(description, template, items, resume_agent_ids, *, minimum=2)
 
 
 class LocalSwarm:
-    """A dynamic ToolSource owned by a single interactive lite session."""
+    """A dynamic ToolSource owned by one Lite session."""
 
     name = "subagents"
 

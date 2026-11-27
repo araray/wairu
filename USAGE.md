@@ -8601,6 +8601,35 @@ sentinel. For a recorded Lite turn, use `wairu turn show TURN_ID` to inspect
 the saved outcome offline and `wairu turn output TURN_ID ARTIFACT_ID` to read
 an artifact's retained bytes in pages.
 
+### Delegate reviews from a headless turn
+
+`--swarm` enables recording and gives the Lite model an `agent_swarm` tool.
+The tool starts independent read-only reviewers. The parent gets their results
+in assignment order as native tool feedback. The normal headless approval
+policy applies, so name `agent_swarm` in `--allowed-tools` to let it run.
+
+```sh
+wairu-next --swarm --allowed-tools agent_swarm --output-format jsonl \
+  -p 'Have reviewers inspect the parser and serializer independently, then summarize the findings.'
+```
+
+Use the `batch_id` from `tool.started` to follow the batch with `wairu swarm
+status`, `wairu swarm attach`, or `wairu swarm usage`. A budgeted swarm uses
+the same budget as the parent and the selected route or pool. Use a profile
+without pre-tool or post-tool hooks for a headless swarm.
+
+Resume with the original configuration and approval policy. A sealed batch
+replays its saved result. For an unfinished batch, `wairu swarm recovery BATCH`
+shows a command based on the current generation and available worker receipts.
+
+```sh
+wairu-next --resume-turn TURN --allowed-tools agent_swarm --output-format jsonl \
+  --swarm-retry 'BATCH --generation 1 --member 2'
+```
+
+Include `--retry-unknown` inside the selection if you authorize another send
+for a worker whose provider outcome remains unconfirmed.
+
 ### Require a recorded shell check
 
 Use `--require-check COMMAND` when a script needs evidence that its verifier

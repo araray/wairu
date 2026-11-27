@@ -26,6 +26,22 @@ from wairu.sessions.workflow_parent import (
 )
 
 
+def headless_swarm_scope(budget, route=None):
+    return {
+        "allow_fork": False, "allow_peers": False, "peer_group": None, "budget_id": budget,
+        "routes": [route] if route else [], "roles": [], "guarded_streams": budget is not None, "history": None,
+    }
+
+
+def validate_headless_swarm_scope(scope, budget, pool):
+    validate_swarm_scope(scope, None)
+    routes = scope["routes"]
+    route = routes[0] if len(routes) == 1 else None
+    if ((budget is not None) != (route is not None) or (pool and route != f"pool:{pool}")
+            or (not pool and route and route.startswith("pool:")) or scope != headless_swarm_scope(budget, route)):
+        raise ValueError("Invalid headless swarm reader or spending scope")
+
+
 def validate_swarm_scope(scope, session):
     flags = {"allow_fork", "allow_peers", "guarded_streams"}
     grants = {"routes", "roles"}
