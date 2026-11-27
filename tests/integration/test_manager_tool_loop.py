@@ -15,26 +15,16 @@ logic without requiring real LLM calls.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 
+from wairu.plugins.base import ToolDefinition
+
 # ---------------------------------------------------------------------------
-# Stubs for wairu and llmcore types used by manager.py
+# Stubs for llmcore types used by manager.py
 # ---------------------------------------------------------------------------
-
-
-@dataclass
-class ToolDefinition:
-    """Stub for wairu.plugins.base.ToolDefinition."""
-
-    name: str
-    description: str
-    parameters: dict[str, Any]
-    handler: Callable[..., Any]
-    requires_approval: bool = False
-    risk_level: str = "low"
 
 
 @dataclass
