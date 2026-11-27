@@ -2235,10 +2235,9 @@ class WairuAvui:
                 or self._staged_images()):
             hint.set_text("Save or clear the chat draft before staging a council.")
             return
-        arguments = ["/council", "ask"]
-        for ref in refs:
-            arguments.extend(("--finding", f"{ref.batch}:{ref.ordinal}@{ref.generation}"))
-        command = shlex.join(arguments)
+        from wairu.repl.council_draft import swarm_council_draft
+
+        command = swarm_council_draft(refs)
         self.composer.set_text(command)
         if self.composer.value != command:
             self.composer.set_text("")
@@ -2904,14 +2903,16 @@ class WairuAvui:
                                      not self._comparison_is_open(from_comparison, from_tasks, from_roster)):
                     return
             recent_roster = prior.recent_roster if prior is not None else None
-            if chat_draft is not None:
+            finding_roster = saved_findings and (initial is None or not (initial.preset or initial.roster_from))
+            if (chat_draft is not None or finding_roster) and (parent := getattr(self.session, "session_id", None)):
                 from wairu.sessions.council_history import read_recorded_council_roster
 
                 with suppress(OSError, ValueError, sqlite3.Error):
                     recent_roster = await asyncio.to_thread(
                         read_recorded_council_roster, default_journal(), str(Path.cwd().resolve()), "latest",
-                        conversation=self.session.session_id,
+                        conversation=parent,
                     )
+            if chat_draft is not None:
                 if not self._same_paste_draft(chat_draft) or self._inspection_open():
                     return
             picker = CouncilPicker(

@@ -3809,6 +3809,7 @@ if __name__ == "__main__":
 async def test_avui_can_stage_marked_swarm_findings_before_the_parent_turn_finishes(tmp_path, monkeypatch):
     from avui.runtime import Event
 
+    from wairu.sessions import council_history
     from wairu.sessions.journal import default_journal
     from wairu.sessions.swarm_receipts import SwarmReceipts
     from wairu.subagents import SubagentResult
@@ -3816,6 +3817,13 @@ async def test_avui_can_stage_marked_swarm_findings_before_the_parent_turn_finis
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
     journal = default_journal()
+    previous_roster = SimpleNamespace(council_id="a" * 32)
+
+    def latest_roster(_journal, workspace, selector, *, conversation):
+        assert (workspace, selector, conversation) == (str(tmp_path), "latest", "parent")
+        return previous_roster
+
+    monkeypatch.setattr(council_history, "read_recorded_council_roster", latest_roster)
     batch = SwarmReceipts(journal, str(tmp_path), "parent")
     await batch.record("open", "batch.opened", {
         "version": 1, "session_id": "parent", "description": "Review changes",
@@ -3885,7 +3893,10 @@ async def test_avui_can_stage_marked_swarm_findings_before_the_parent_turn_finis
         host.composer.set_text("")
         key("v", "text")
         await wait_for(lambda: host.swarm_roster is None)
-        command = f"/council ask --finding {batch.id}:1@1 --finding {batch.id}:3@1"
+        addresses = [view._selected_result(node) for node in (first, third)]
+        command = "/council ask " + " ".join(
+            f"--finding '{ref.batch}:{ref.ordinal}@{ref.generation}#{ref.receipt}'" for ref in addresses
+        )
         assert host.composer.value == command
         assert host.turn is owner and host.picker is None
         assert host.composer.submit()
@@ -3899,6 +3910,7 @@ async def test_avui_can_stage_marked_swarm_findings_before_the_parent_turn_finis
         assert host.composer.submit()
         await wait_for(lambda: host.picker is not None)
         assert host.picker.question == ""
+        assert host.picker.recent_roster is previous_roster
         assert {row["summary"] for row in host.picker.finding_rows.values()} == {"First finding.", "Third finding."}
     finally:
         release.set()

@@ -7,7 +7,7 @@ import socket
 import stat
 import subprocess
 import sys
-from base64 import b64decode
+from base64 import b64decode, b64encode
 from contextlib import asynccontextmanager, contextmanager, suppress
 from importlib.util import find_spec
 from pathlib import Path
@@ -498,3 +498,52 @@ async def test_swarm_view_pages_freeze_full_roster_per_connection(tmp_path):
                 assert frozen["nodes"][-1]["state"] == "queued"
                 assert len(frozen["nodes"]) == len(fresh["nodes"]) == 129
                 assert fresh["nodes"][-1]["id"] == f"{batch.id}/128"
+
+
+async def test_read_only_swarm_terminal_copies_exact_council_drafts(tmp_path):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    from wairu.subagents import SubagentResult
+
+    workspace, home, observer_home = (tmp_path / name for name in ("project", "home", "observer"))
+    workspace.mkdir()
+    observer_home.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    batch = SwarmReceipts(journal, str(workspace), "owner")
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": "owner", "description": "Review changes", "items": ["API", "CLI", "UI"],
+    })
+    await batch.member_event(1, SubagentResult(ok=True, summary="First confirmed finding."))
+    first = batch.tail
+    await batch.member_event(2, SubagentResult(error="No finding"))
+    await batch.member_event(3, SubagentResult(ok=True, summary="Third confirmed finding."))
+    third = batch.tail
+    await batch.record("close", "batch.closed", {"state": "partial"})
+
+    def clipboard(*reports):
+        selectors = " ".join(f"--finding '{batch.id}:{member}@1#{receipt}'" for member, receipt in reports)
+        command = f"/council ask {selectors}"
+        return b"\x1b]52;c;" + b64encode(command.encode()) + b"\x07"
+
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint, "--read-only") as process:
+            async with ready_socket(process, endpoint, workspace) as client:
+                view = await client.read_swarm_view(batch.id)
+                assert view["council_receipts"] == [first, third]
+            command = [*COMMAND[:-1], "swarm", "attach", batch.id, "--socket", str(endpoint)]
+            env = {key: value for key, value in os.environ.items() if key not in ("DISPLAY", "WAYLAND_DISPLAY")}
+            env.update(HOME=str(observer_home), TERM="xterm-256color", PATH="")
+            down = b"\x1b[B"
+            await asyncio.to_thread(
+                run_terminal_case, command, env,
+                [
+                    (b"v Copy council draft", down + b" " + down * 2 + b" v"),
+                    ((clipboard((1, first), (3, third)), b"Terminal copy requested"), b"o"),
+                    ((b"Third confirmed finding.", b"v Copy council draft"), b"v"),
+                    ((clipboard((3, third)), b"Terminal copy requested"), b"\x11"),
+                ],
+                cwd=workspace, line_input=False,
+            )
+    assert not (observer_home / ".local/share/wairu/journal").exists()

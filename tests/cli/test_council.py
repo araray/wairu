@@ -678,7 +678,10 @@ def test_blind_council_uses_exact_findings_from_multiple_batches(tmp_path, monke
 
     seats = ["one=p/a", "two=q/b"]
     outcomes = {"p:a#p": ("A", "a"), "q:b#q": ("B", "b")}
-    flags = ["--blind-swarm", "--finding", f"{batches[1]}:1@1", "--finding", f"{batches[0]}:1@1", "--record"]
+    flags = ["--blind-swarm", "--finding", f"{batches[1]}:1@1#2", "--finding", f"{batches[0]}:1@1", "--record"]
+    invalid = [value.replace("#2", "#3") for value in flags]
+    refused, provider = run_council(tmp_path, monkeypatch, seats, outcomes, *invalid, "--preview-roster")
+    assert refused.exit_code == 2 and "does not match result receipt #3" in refused.output and not provider.calls
     result, provider = run_council(tmp_path, monkeypatch, seats, outcomes, *flags, "--preview-roster")
     assert result.exit_code == 0 and not provider.calls, result.output
     preview = json.loads(result.stdout)["evidence_preview"]

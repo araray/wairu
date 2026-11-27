@@ -35,7 +35,7 @@ from avui.widgets import (
 
 from wairu.host.client import HostConnectionError
 from wairu.host.service import HostService
-from wairu.sessions.council_blind import completed_finding
+from wairu.repl.council_draft import swarm_council_draft
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.live_response import live_response_supported
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES
@@ -140,12 +140,13 @@ class _InspectorSurface(Stack):
 
 class _WorkerResultView(Stack):
     def __init__(self, page, refs, *, edits=False, predecessor=False, stage=False, review=False, follow=False,
-                 timeline=False):
+                 timeline=False, review_label="v Council"):
         self.refs = refs
         self.edits = edits
         self.predecessor = predecessor
         self.stage = stage
         self.review = review
+        self.review_label = review_label
         self.follow = follow
         self.timeline = timeline
         self.title = Label("")
@@ -174,7 +175,7 @@ class _WorkerResultView(Stack):
         hints = [prefix, "←/→ pages" if self.page.count > 1 else "",
                  "[/] generations" if len(self.refs) > 1 else "", "p Edits" if self.edits else "",
                  "a Draft page" if completed and self.stage else "",
-                 "v Council" if completed and self.review else "",
+                 self.review_label if completed and self.review else "",
                  "f Follow up" if self.can_follow else "",
                  "t Timeline" if self.timeline else "",
                  "b Compare predecessor" if self.predecessor else "", "Esc roster"]
@@ -205,10 +206,10 @@ class SwarmInspector(AgentTaskActionService):
         self.stage_comparison = stage_comparison
         self.review_comparison = review_comparison
         self.stage_result = stage_result
-        self.review_result = review_result
+        self.review_result = review_result or (self._copy_result_council if close is None else None)
         self.follow_result = follow_result
         self.stage_brief = stage_brief
-        self.review_findings = review_findings
+        self.review_findings = review_findings or (self._copy_roster_council if close is None else None)
         self.reuse_roster = reuse_roster
         self._service = HostService(journal, workspace, read_only=close is not None) if self.connection is None else None
         self.eligible: dict[str, tuple[int, int]] = {}
@@ -731,7 +732,7 @@ class SwarmInspector(AgentTaskActionService):
                     self._request_result(view.refs[index], 1, continuing=True)
             elif key == "a" and self.stage_result is not None and view.page.state == "completed":
                 asyncio.get_running_loop().call_soon(self.stage_result, self, view.page)
-            elif key == "v" and self.review_result is not None and view.page.state == "completed":
+            elif key == "v" and view.review and view.page.state == "completed":
                 asyncio.get_running_loop().call_soon(self.review_result, self, view.page)
             elif key == "f" and view.can_follow:
                 asyncio.get_running_loop().call_soon(self.follow_result, self, view.page)
@@ -952,6 +953,30 @@ class SwarmInspector(AgentTaskActionService):
         else:
             self.status.set_text("Choose the swarm or a worker with a completed finding")
 
+    def _copy_roster_council(self, _inspector, refs):
+        self._queue_council_copy(refs, self.status.set_text)
+
+    def _copy_result_council(self, _inspector, page):
+        view = self.result_view
+        if view is not None and view.page is page:
+            self._queue_council_copy((page.ref,), view.show_hint)
+
+    def _queue_council_copy(self, refs, notice):
+        if "council.copy" not in self.pending:
+            self.pending["council.copy"] = asyncio.create_task(self._copy_council(refs, notice))
+
+    async def _copy_council(self, refs, notice):
+        from wairu.tui.clipboard import copy_text
+
+        try:
+            target = await copy_text(swarm_council_draft(refs), suspend=self.app.suspend_for)
+            message = "Copied council draft" if target == "desktop" else "Terminal copy requested"
+            notice(f"{message} · Paste into Wairu to choose the council")
+        except (OSError, RuntimeError, ValueError) as exc:
+            notice(str(exc))
+        finally:
+            self.pending.pop("council.copy", None)
+
     def _has_edits(self, ref):
         return any(node.get("worktree_edits") is True and self._result_ref(node) == ref
                    for node in self.last_roster["nodes"])
@@ -979,9 +1004,12 @@ class SwarmInspector(AgentTaskActionService):
             tree, view = self.surface.tree, self.result_view
             if tree is None or (continuing and view is None):
                 return
+            can_review = (self.review_result is not None
+                          and ref.receipt in self.last_roster.get("council_receipts", ()))
             if view is not None:
                 if result.ref == view.page.ref and result.count != view.page.count:
                     raise ValueError("The host returned a different page count for this result.")
+                view.review = can_review
                 view.show(result)
                 return
             if self.tree_view is not None or self.diff_view is not None:
@@ -997,8 +1025,10 @@ class SwarmInspector(AgentTaskActionService):
             view = _WorkerResultView(result, sorted(refs, key=lambda item: item.generation),
                                      edits=self._permits(SWARM_DIFF_READ) and self._has_edits(ref),
                                      predecessor=predecessor, stage=self.stage_result is not None,
-                                     review=self.review_result is not None, follow=self.follow_result is not None,
-                                     timeline=self._permits(_TIMELINE))
+                                     review=can_review, follow=self.follow_result is not None,
+                                     timeline=self._permits(_TIMELINE),
+                                     review_label="v Copy council draft" if self.review_result == self._copy_result_council
+                                     else "v Council")
             self.result_return_focus = tree.focused_widget
             tree.mount(self.surface, view)
             self.surface.set_tracks([Length.cells(0), Length.fill()])
@@ -1533,12 +1563,12 @@ class SwarmInspector(AgentTaskActionService):
         elif ((self.background_tasks is not None or self.stage_retry is not None) and view["retryable"]
               or self.stage_retry is not None and view.get("restartable")):
             navigation.append("Space Mark")
-        elif self.review_findings is not None and view.get("council_receipts"):
-            navigation.append("Space Mark findings")
         elif not (_DISPATCH in optional and view.get("dispatch_action")) and (
             self.connection is not None or self.embedded_close is not None
         ):
             navigation.insert(0, "Read-only roster")
+        if self.review_findings is not None and view.get("council_receipts") and "Space Mark" not in navigation:
+            navigation.append("Space Mark findings")
         navigation.append(self.close_label if self.embedded_close is not None else "Ctrl+Q Quit")
         self.graph_hint.set_text(" · ".join(navigation))
         shortcuts = ["o Result"] if SWARM_RESULT_READ in optional else []
@@ -1548,8 +1578,8 @@ class SwarmInspector(AgentTaskActionService):
             shortcuts.append("a Brief to chat (selection)")
         if self._can_reuse(view):
             shortcuts.insert(0, "R Reuse assignments")
-        if view.get("council_receipts"):
-            shortcuts.append("v Council")
+        if self.review_findings is not None and view.get("council_receipts"):
+            shortcuts.append("v Copy council draft" if self.review_findings == self._copy_roster_council else "v Council")
         if SWARM_LIVE in optional:
             shortcuts.append("L Live")
         if SWARM_DIFF_READ in optional and any(node.get("worktree_edits") is True for node in view["nodes"]):
@@ -1606,6 +1636,8 @@ class SwarmInspector(AgentTaskActionService):
                 self.graph.tree_view.clear_selection()
             else:
                 self.graph.tree_view.replace_selection(tuple(key for key in marked if key in self.eligible or key in finding_nodes))
+        if self.embedded_close is None and previous is not None and view["generation"] != previous["generation"]:
+            self.graph.tree_view.clear_selection()
         self.retryable = {key: tuple(value) for key, value in view["retryable"].items()}
         if (self.background_tasks is not None or self.stage_retry is not None) and previous is not None:
             if view["generation"] != previous["generation"]:
@@ -1619,17 +1651,7 @@ class SwarmInspector(AgentTaskActionService):
     async def _read_view(self):
         if self.connection is None:
             def project():
-                roster = self._snapshot()
-                view = project_swarm_view(self.batch, roster)
-                if self.review_findings is not None:
-                    view["council_receipts"] = frozenset(
-                        attempt["result_sequence"] for member in roster["members"]
-                        for attempt in (member, *member.get("history", ()))
-                        if "result_sequence" in attempt and completed_finding({
-                            "state": attempt["state"], "summary": (attempt.get("result") or {}).get("summary"),
-                        })
-                    )
-                return view
+                return project_swarm_view(self.batch, self._snapshot())
 
             return await asyncio.to_thread(project)
         view = await self.connection.read(self.batch)

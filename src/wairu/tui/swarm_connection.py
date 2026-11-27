@@ -36,6 +36,11 @@ class SwarmConnection:
                     or view.get("dispatch_action") not in (None, "pause", "continue")
                 ):
                     raise HostConnectionError("The host returned a different swarm view")
+                receipts = view.get("council_receipts", [])
+                if (not isinstance(receipts, list) or len(receipts) >= len(view["nodes"])
+                        or any(type(seq) is not int or not 0 < seq <= view["through_seq"] for seq in receipts)
+                        or receipts != sorted(set(receipts))):
+                    raise HostConnectionError("The host returned invalid council finding receipts")
                 return view
             except OSError:
                 await self._close()

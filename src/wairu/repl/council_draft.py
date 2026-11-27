@@ -13,7 +13,7 @@ from wairu.workspace_instructions import read_regular_prefix
 _MAX_BRIEF_BYTES = 24 * 1024
 _USAGE = ('Use /council ask QUESTION or /council ask --question TEXT [--option TEXT ...] '
           '[--preset NAME | --roster-from ID|latest] '
-          '[--swarm-evidence BATCH [--member N[@GENERATION] ...] | --finding BATCH:N@GENERATION ...] '
+          '[--swarm-evidence BATCH [--member N[@GENERATION] ...] | --finding BATCH:N@GENERATION[#RECEIPT] ...] '
           '[--budget ID]. To choose findings before writing the question, use /council ask --finding BATCH:MEMBER@GENERATION. '
           'For committed work, use /council ask --worktree ID [--verification SEQ].')
 
@@ -25,7 +25,7 @@ DRAFT_OPTIONS = {
     "--roster-from": (1, False, "Reuse the roster of a closed council"),
     "--swarm-evidence": (1, False, "Select completed findings from a saved swarm"),
     "--member": (1, True, "Choose a worker or a saved generation in the selected swarm"),
-    "--finding": (1, True, "Select a saved finding as BATCH:MEMBER@GENERATION"),
+    "--finding": (1, True, "Select a saved finding as BATCH:MEMBER@GENERATION[#RECEIPT]"),
     "--worktree": (1, False, "Choose a committed managed worktree"),
     "--base": (1, False, "Target commit shown in the worktree diff"),
     "--head": (1, False, "Candidate commit shown in the worktree diff"),
@@ -48,6 +48,14 @@ class CouncilDraft:
     base: str | None = None
     head: str | None = None
     verifications: tuple[int, ...] = ()
+
+
+def swarm_council_draft(refs):
+    """Carry reviewed result addresses into an editable council command."""
+    arguments = ["/council", "ask"]
+    for ref in refs:
+        arguments.extend(("--finding", f"{ref.batch}:{ref.ordinal}@{ref.generation}#{ref.receipt}"))
+    return shlex.join(arguments)
 
 
 def parse_council_draft(text: str) -> CouncilDraft:

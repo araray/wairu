@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import UUID
 
+from wairu.sessions.council_blind import completed_finding
 from wairu.sessions.journal import JournalWriter, UninitializedJournal, default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_peer_groups import read_peer_group
@@ -743,6 +744,7 @@ def project_swarm_view(batch, roster):
     nodes = [_node(batch, title, roster["state"], _batch_detail(batch, roster, requests))]
     activity = _provider_activity(roster, time.time())
     eligible, retryable, restartable = {}, {}, {}
+    council_receipts = []
 
     for member in roster["members"]:
         ordinal, state, owner = member["ordinal"], member["state"], member["id"]
@@ -787,7 +789,13 @@ def project_swarm_view(batch, roster):
         nodes.append(_node(owner, title, display, "\n".join(filter(None, detail)), parent=batch,
                            result=worker_result_ref(batch, ordinal, member), worktree=bool(member.get("worktree")),
                            worker_id=member.get("agent_id"), activity=phase))
-        for prior in member.get("history", [])[-5:]:
+        history = member.get("history", [])[-5:]
+        for finding in (member, *history):
+            if "result_sequence" in finding and completed_finding({
+                "state": finding["state"], "summary": (finding.get("result") or {}).get("summary"),
+            }):
+                council_receipts.append(finding["result_sequence"])
+        for prior in history:
             number = prior["generation"]
             last_state = _summary(prior) or (
                 "Outcome unknown after start" if prior["state"] == "started" else f"Last recorded state: {prior['state']}"
@@ -800,6 +808,7 @@ def project_swarm_view(batch, roster):
     return {
         "schema": SWARM_VIEW, "batch_id": batch, "generation": generation, "through_seq": roster["through_seq"],
         "nodes": nodes, "eligible": eligible, "retryable": retryable,
+        **({"council_receipts": sorted(council_receipts)} if council_receipts else {}),
         **({"restartable": restartable} if restartable else {}),
         **({"dispatch_action": dispatch_action} if dispatch_action else {}),
         "steering": roster.get("steering"), "peer_messages": bool(roster.get("peer_messages")),

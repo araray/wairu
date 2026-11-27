@@ -121,14 +121,23 @@ def swarm_evidence_rows(batch: str) -> tuple[dict[int, dict], str | None]:
 
 
 def _saved_findings(roster: dict, selectors: list[str]) -> list[dict]:
-    positions = [parse_worker_result_selector(value) for value in selectors]
-    if any(generation is None for _, generation in positions) or len(set(positions)) != len(positions):
-        raise ValueError("Select each saved finding once with --finding MEMBER@GENERATION.")
+    positions = {}
+    for value in selectors:
+        position, separator, receipt = value.partition("#")
+        ordinal, generation = parse_worker_result_selector(position)
+        if generation is None or (ordinal, generation) in positions:
+            raise ValueError("Select each saved finding once with --finding MEMBER@GENERATION[#RECEIPT].")
+        if separator and (not receipt.isascii() or not receipt.isdecimal() or len(receipt) > 19 or not int(receipt)):
+            raise ValueError("Use a positive result receipt after # in --finding.")
+        positions[ordinal, generation] = int(receipt) if separator else None
     findings = []
-    for ordinal, generation in sorted(positions):
+    for (ordinal, generation), expected in sorted(positions.items()):
         member, attempt = select_worker_attempt(roster, ordinal, generation)
-        if attempt.get("result_sequence") is None:
+        sequence = attempt.get("result_sequence")
+        if sequence is None:
             raise ValueError(f"Worker {ordinal}@{generation} has no saved result.")
+        if expected is not None and sequence != expected:
+            raise ValueError(f"Worker {ordinal}@{generation} does not match result receipt #{expected}.")
         # Assignment, role and route grant come from the immutable member opening.
         row = swarm_finding({**member, **attempt})
         if not completed_finding(row):
@@ -1942,7 +1951,7 @@ def run(
         [], "--member", help="Include this swarm ordinal. Repeat to select a subset."
     ),
     finding: list[str] = typer.Option(
-        [], "--finding", help="Include MEMBER@GENERATION or BATCH:MEMBER@GENERATION in blind review. Repeat for more."
+        [], "--finding", help="Include [BATCH:]MEMBER@GENERATION[#RECEIPT] in blind review. Repeat for more."
     ),
     swarm_edit: str | None = typer.Option(
         None, "--swarm-edit", help="Review one saved BATCH/MEMBER@GENERATION:OPERATION preview and outcome.",

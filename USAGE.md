@@ -4852,6 +4852,7 @@ To go from a swarm to a vote preview in one command, use a preset or
 Omit `--member` to select all completed findings visible when the draft opens.
 Use `--member N@GENERATION` for a historical result, or repeat
 `--finding BATCH:N@GENERATION` to select results across swarms.
+Add `#RECEIPT` to an exact `--finding` selector to require that result receipt.
 The draft pins the selected result receipts. A later worker retry leaves those
 selections intact. The preview shows the pinned receipts and inherited budget
 before you start the vote. Choose **Inspect selected findings** to read the
@@ -4862,6 +4863,12 @@ that selection to a council. When the parent turn is still running, `v`
 stages a `/council ask` draft addressed to those exact worker generations.
 After the current turn settles, send the draft to write the question and
 review the voters. Unmarked, unfinished workers stay out of the draft.
+
+In `wairu swarm attach`, press Space to mark completed findings and `v` to copy
+a receipt-pinned `/council ask` draft. Press `v` inside a saved result to copy
+the draft for that result alone. Paste it into the Wairu conversation that
+can read the source swarm. **Reuse last roster** is available if that conversation
+has a completed council.
 
 In the AVUI `/council` picker, select **Blind swarm findings** in the brief.
 Choose a batch, open a worker's completed summary, and select **Add finding**.
