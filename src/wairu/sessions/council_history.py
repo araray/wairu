@@ -3,6 +3,7 @@
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, contract_digest
@@ -15,6 +16,7 @@ COUNCIL_DECISION_PAGE_SIZE = 24
 
 @dataclass(frozen=True)
 class RecordedCouncilRoster:
+    council_id: str
     seats: tuple["Seat", ...]
     facilitator: "Seat | None"
     roles: dict[str, str]
@@ -25,22 +27,51 @@ class RecordedCouncilRoster:
     quorum: dict | None
     pause_rounds: bool
     guarded_stream: bool
+    destinations: dict[str | None, dict[str, str]]
 
 
-def read_recorded_council_roster(journal, workspace: str, source: dict) -> RecordedCouncilRoster:
-    """Read the roster behind an observed memo in the current workspace."""
+def council_preview_destinations(report):
+    """Read destination evidence per seat, using None for the facilitator."""
+    bindings = {}
+    for row in report.get("seats", ()):
+        key = row["name"] if row["role"] == "voter" else None
+        if row.get("pool_name"):
+            pins = {f"{offer['provider']}:{offer['model']}#{offer['instance']}": offer["destination_revision"]
+                    for offer in row["candidates"] if offer.get("destination_revision")}
+        elif revision := row.get("destination_revision"):
+            pins = {f"{row['adapter']}:{row['model']}#{row['instance']}": revision}
+        else:
+            continue
+        if pins:
+            bindings[key] = pins
+    return bindings
+
+
+def read_recorded_council_roster(journal, workspace: str, source: dict | str, *, conversation=None) -> RecordedCouncilRoster:
+    """Read the roster behind a closed council in the current workspace."""
     from wairu.sessions.council import Seat, council_knowledge, council_order, parse_seats
     from wairu.sessions.council_decision import council_quorum, method_rounds
     from wairu.sessions.council_memo import closed_council_row_in
     from wairu.sessions.council_roles import seat_roles
 
-    identifier = source["id"]
+    observed = source if isinstance(source, dict) else None
+    identifier = observed["id"] if observed is not None else source
+    if identifier != "latest":
+        try:
+            identifier = UUID(identifier).hex
+        except (ValueError, AttributeError):
+            raise ValueError("Choose a recorded council ID or use latest.") from None
     with journal.transaction() as db:
         db.execute("BEGIN")
+        if identifier == "latest":
+            if not conversation or not (identifier := latest_council_decision_in(db, workspace, conversation)):
+                raise ValueError("No closed council decision belongs to this conversation.")
         closed = closed_council_row_in(db, workspace, identifier)
-        if (closed is None or closed["seq"] != source["memo_seq"]
-                or contract_digest(json.loads(closed["body"])) != source["memo_sha256"]):
+        if observed is not None and (closed is None or closed["seq"] != observed["memo_seq"]
+                or contract_digest(json.loads(closed["body"])) != observed["memo_sha256"]):
             raise ValueError("Council memo changed. Reopen it to reuse its roster.")
+        if closed is None:
+            raise ValueError("Choose a closed council in this workspace.")
         opening = db.execute(
             "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='council.opened'", (identifier,),
         ).fetchone()
@@ -61,14 +92,20 @@ def read_recorded_council_roster(journal, workspace: str, source: dict) -> Recor
         roles = seat_roles([
             f"{name}={role['id']}@{role['sha256']}" for name, role in data.get("voter_roles", {}).items()
         ], seats)
-        quorum = data.get("quorum") or (data.get("roster_preview") or {}).get("quorum")
+        preview = data.get("roster_preview") or {}
+        quorum = data.get("quorum") or preview.get("quorum")
         if quorum is not None:
             quorum = council_quorum(quorum, [seat.name for seat in seats])
+        pinned = [Seat.from_record(row) for row in data.get("pinned_seats", ())]
+        destinations = council_preview_destinations(preview)
+        destinations.update((seat.name, pins) for seat in pinned if (pins := seat.destination_bindings()))
+        if row := data.get("pinned_facilitator"):
+            destinations[None] = Seat.from_record(row).destination_bindings()
     except (AttributeError, KeyError, TypeError, ValueError):
         raise ValueError("This council does not have a reusable roster.") from None
     return RecordedCouncilRoster(
-        tuple(seats), facilitator, roles, rounds, method, order, knowledge, quorum,
-        data.get("pause_between_rounds") is True, bool(data.get("transport")),
+        identifier, tuple(seats), facilitator, roles, rounds, method, order, knowledge, quorum,
+        data.get("pause_between_rounds") is True, bool(data.get("transport")), destinations,
     )
 
 

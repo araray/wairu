@@ -4194,6 +4194,12 @@ settings. Enter a new question, options, and any budget. The new brief starts
 without evidence from the old vote. **Preview council** checks today's routes
 and shows them for review before you start a recorded vote.
 
+Use `/council ask --question "Which rollout should we use?" --option staged
+--option immediate --roster-from ID` to go straight to the preview. Use
+`latest` for the last closed decision in your current conversation. If a
+recorded destination changed, the preview names the seat and labels the start
+action so you can decide whether to use the new destination.
+
 ### Turn a council memo into a session plan
 
 In recorded Lite with AVUI, open a memo from `/council history` and choose

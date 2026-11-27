@@ -124,6 +124,9 @@ async def test_registry_drives_help_and_alias_completion(capsys):
     assert [entry.text for entry in completer.get_completions(Document("/council ask --question-f"), None)] == [
         "/council ask --question-file",
     ]
+    assert [entry.text for entry in completer.get_completions(Document("/council ask --roster-from l"), None)] == [
+        "/council ask --roster-from latest",
+    ]
     assert not list(completer.get_completions(Document("/usage l", 4), None))
     assert [entry.text for entry in completer.get_completions(Document("/model default sa"), None)] == [
         "/model default save",
@@ -151,6 +154,11 @@ def test_council_draft_keeps_plain_questions_and_checks_structured_options(tmp_p
     assert parse_council_draft('--question-file "decision brief.md" --preset pair') == (
         CouncilDraft("Ship now?\n\nHold the migration until Friday.", preset="pair")
     )
+    assert parse_council_draft('--question "What next?" --option A --option B --roster-from latest') == (
+        CouncilDraft("What next?", ("A", "B"), roster_from="latest")
+    )
+    with pytest.raises(ValueError, match="either --preset or --roster-from"):
+        parse_council_draft("--question Q --preset pair --roster-from latest")
     with pytest.raises(ValueError, match="distinct nonempty"):
         parse_council_draft('--question Q --option A --option " A "')
     with pytest.raises(ValueError, match="Use /council ask"):

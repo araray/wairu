@@ -2322,7 +2322,7 @@ class WairuAvui:
                 return
         elif key in ("Tab", "Esc", "Escape"):
             self._cancel_prediction()
-        if key in ("Esc", "Escape") and self._council_origin is not None:
+        if key in ("Esc", "Escape") and self.picker is not None:
             self._close_picker(None)
             context.mark_handled()
             context.prevent_default()
@@ -2573,6 +2573,7 @@ class WairuAvui:
         try:
             batch = source_ref = None
             source_workspace = False
+            review_recorded_roster = False
             if prior is not None:
                 batch, source_ref = prior.read_batch, prior.source_ref
                 source_workspace = prior.source_workspace
@@ -2645,6 +2646,15 @@ class WairuAvui:
                 picker.budget = initial.budget
                 if initial.preset is not None:
                     picker.use_preset(initial.preset)
+                elif initial.roster_from is not None:
+                    from wairu.sessions.council_history import read_recorded_council_roster
+
+                    roster = await asyncio.to_thread(
+                        read_recorded_council_roster, default_journal(), str(Path.cwd().resolve()), initial.roster_from,
+                        conversation=self.session.session_id,
+                    )
+                    picker.use_recorded_roster(roster)
+                    review_recorded_roster = len(initial.options) >= 2
             origin = None
             if from_history is not None:
                 from wairu.sessions.council_history import read_recorded_council_roster
@@ -2685,6 +2695,8 @@ class WairuAvui:
             self._mount_view(picker.root, picker.list, covered=origin[0] if origin is not None else None)
             self.picker = picker
             self._council_origin = origin
+            if review_recorded_roster:
+                picker.start_preview()
         except Exception as exc:
             message = f"Could not open council picker. {exc}"
             if from_history is not None:

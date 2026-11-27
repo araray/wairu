@@ -1931,6 +1931,8 @@ class REPLCommandHandler:
                  "workgroup", "workgroups"),
         help=("Consult selected models and inspect recorded decisions. Use /council for options.\n"
               "/council ask QUESTION    Start a draft in AVUI\n"
+              "/council ask --question TEXT --option TEXT --option TEXT --roster-from ID|latest\n"
+              "    Review a fresh vote with a saved roster. latest is scoped to this conversation.\n"
               "/council ask --question TEXT [--option TEXT ...] [--preset NAME] [--budget ID]\n"
               "Use --question-file PATH to read a written brief.\n"
               "/council history [--workspace]    Browse sealed decisions\n"

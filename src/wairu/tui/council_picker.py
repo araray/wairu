@@ -93,6 +93,7 @@ class CouncilPicker:
         self.close = close
         self.return_to = return_to
         self.selected = None
+        self.recorded_roster = None
         self.seats = []
         self.saved_seat_routes = {}
         self.roles = {}
@@ -139,6 +140,7 @@ class CouncilPicker:
     def restore(self, prior, reason):
         self.question, self.options = prior.question, list(prior.options)
         self.roles = dict(prior.roles)
+        self.recorded_roster = prior.recorded_roster
         self.budget, self.pause_rounds = prior.budget, prior.pause_rounds
         self.guarded_stream = prior.guarded_stream
         self.method = prior.method
@@ -198,10 +200,11 @@ class CouncilPicker:
             ]
         )
         self.hint.set_text(
-            "Enter saves · Tab for navigation"
+            "Enter saves · Tab for navigation · Esc returns"
             if editing
             else "↑↓ Choose · Type to find · Enter selects"
             + (" · Tab to scroll the brief" if details else "")
+            + " · Esc returns"
         )
         self._focus(self.editor if editing else self.list)
 
@@ -229,6 +232,7 @@ class CouncilPicker:
 
     def use_preset(self, name):
         self.selected = resolve_preset(self.section, name)
+        self.recorded_roster = None
         if any(s.pool_name for s in self.selected.seats) or (
             self.selected.facilitator and self.selected.facilitator.pool_name
         ):
@@ -236,6 +240,7 @@ class CouncilPicker:
         self.brief()
 
     def use_recorded_roster(self, roster):
+        self.recorded_roster = roster
         self.seats = list(roster.seats)
         self.moderator = roster.facilitator
         self.roles = dict(roster.roles)
@@ -662,7 +667,10 @@ class CouncilPicker:
             choices.append((f"Blind swarm findings · {len(self.findings)} selected", self.choose_findings))
         if method:
             choices.append((f"Decision method · {method}", self.choose_method))
-        self.menu("Council brief", choices)
+        title = "Council brief"
+        if self.recorded_roster is not None:
+            title += f" · roster from {self.recorded_roster.council_id[:8]}"
+        self.menu(title, choices)
 
     def show_worker_edit(self):
         edit = self.worker_edit[1]["edit"]
@@ -966,6 +974,20 @@ class CouncilPicker:
         self.menu("Preparing council preview", [])
         self.pending = asyncio.create_task(self.preview())
 
+    def _changed_recorded_destinations(self, report):
+        if self.recorded_roster is None:
+            return []
+        from wairu.sessions.council_history import council_preview_destinations
+
+        current = council_preview_destinations(report)
+        changed = []
+        for row in report["seats"]:
+            key = row["name"] if row["role"] == "voter" else None
+            previous = self.recorded_roster.destinations.get(key)
+            if previous and current.get(key) != previous:
+                changed.append(row["name"] if key is not None else "facilitator")
+        return changed
+
     async def preview(self):
         try:
             method = None if self.selected else self.method
@@ -1076,6 +1098,11 @@ class CouncilPicker:
             )
             args.extend(("--expect-roster", report["sha256"]))
             lines = [self.question, *[f"  {i}. {v}" for i, v in enumerate(self.options, 1)], ""]
+            changed = self._changed_recorded_destinations(report)
+            if self.recorded_roster is not None:
+                lines.append(f"Roster from council {self.recorded_roster.council_id[:8]}")
+            if changed:
+                lines.append(f"Destination changed since the saved council · {', '.join(changed)}")
             if self.selected:
                 lines.append(f"Preset {self.selected.name} · revision {self.selected.revision}")
             if method:
@@ -1174,7 +1201,8 @@ class CouncilPicker:
                 "Review council",
                 [
                     ("Edit brief", self.brief),
-                    ("Start recorded vote", partial(self.close, command)),
+                    ("Start recorded vote with changed destinations" if changed else "Start recorded vote",
+                     partial(self.close, command)),
                     ("Edit run command in chat", partial(self.close, command, draft=True)),
                 ],
                 details="\n".join(lines),

@@ -763,6 +763,54 @@ def test_terminal_reuses_a_recorded_roster_with_a_fresh_brief(tmp_path, council_
     assert (memo["order"], memo["knowledge"]) == ("fixed", "latest")
 
 
+def test_terminal_asks_a_recorded_roster_and_discloses_a_changed_destination(tmp_path, council_http):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    seed = (
+        "council", "run", "--question", "Old private question",
+        "--option", "A", "--option", "B", "--order", "fixed",
+        "--seat", "critic=ab-deep:deepseek-chat", "--seat", "reader=aa-kimi:moonshot-v1-8k",
+    )
+    pinned = council_http.cli(*seed, "--preview-roster")["roster_preview"]
+    assert all(seat.get("destination_revision") for seat in pinned["seats"])
+    council_http.cli(*seed, "--record", "--expect-roster", pinned["sha256"])
+    [old] = council_http.cli("council", "list")
+    council_http.calls.clear()
+    profile = tmp_path / "wairu.toml"
+    profile.write_text(profile.read_text().replace("/west/v1", "/moved/v1"))
+    command = f'/council ask --question "Review new rollout" --option B --option A --roster-from {old["id"]}'
+    followup = b'/council ask --question "Review second rollout" --option A --option B --roster-from latest\r'
+
+    def accept():
+        assert not council_http.calls
+        return b"\x1b[B\r"
+
+    def cancel_followup():
+        assert len(council_http.calls) == 2
+        return b"\x1b"
+
+    run_terminal_case(
+        [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite", "--session", "owner",
+         "--provider", "aa-kimi", "--model", "moonshot-v1-8k"],
+        council_http.env,
+        [
+            (b"Enter sends", command.encode() + b"\r"),
+            ((b"Start recorded vote with changed destinations", b"Destination changed since the saved council"), accept),
+            (b"Recommendation", followup),
+            ((b"Start recorded vote", b"Review second rollout", b"Roster from council"), cancel_followup),
+            (b"Enter sends", b"/quit\r"),
+        ],
+        cwd=tmp_path, dimensions=(32, 120), line_input=False,
+    )
+    assert [path for path, _ in council_http.calls] == ["/moved/v1/chat/completions", "/east/v1/chat/completions"]
+    for _, wire in council_http.calls:
+        brief = json.loads(wire["messages"][-1]["content"])
+        assert brief["question"] == "Review new rollout" and brief["options"] == ["B", "A"]
+    rows = council_http.cli("council", "list")
+    assert len(rows) == 2 and rows[-1] == old
+
+
 def test_terminal_turns_a_split_council_memo_into_an_exact_reviewed_plan(tmp_path, council_http):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case

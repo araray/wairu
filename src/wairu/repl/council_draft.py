@@ -10,7 +10,8 @@ from wairu.plugins.workspace import open_canonical_directory
 from wairu.workspace_instructions import read_regular_prefix
 
 _MAX_BRIEF_BYTES = 24 * 1024
-_USAGE = ('Use /council ask QUESTION or /council ask --question TEXT [--option TEXT ...] [--preset NAME] '
+_USAGE = ('Use /council ask QUESTION or /council ask --question TEXT [--option TEXT ...] '
+          '[--preset NAME | --roster-from ID|latest] '
           '[--budget ID]. Use --question-file PATH for a written brief.')
 
 DRAFT_OPTIONS = {
@@ -18,6 +19,7 @@ DRAFT_OPTIONS = {
     "--question-file": (1, False, "Read a local UTF-8 brief"),
     "--option": (1, True, "Add one alternative"),
     "--preset": (1, False, "Choose a saved council roster"),
+    "--roster-from": (1, False, "Reuse the roster of a closed council"),
     "--budget": (1, False, "Use a shared workspace budget"),
 }
 
@@ -28,11 +30,12 @@ class CouncilDraft:
     options: tuple[str, ...] = ()
     preset: str | None = None
     budget: str | None = None
+    roster_from: str | None = None
 
 
 def parse_council_draft(text: str) -> CouncilDraft:
     question = text.strip()
-    options, preset, budget = (), None, None
+    options, preset, budget, roster_from = (), None, None, None
     if question.startswith("--"):
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
         for flag, (_, repeat, _) in DRAFT_OPTIONS.items():
@@ -43,6 +46,8 @@ def parse_council_draft(text: str) -> CouncilDraft:
             raise ValueError(_USAGE) from exc
         if rest or (args.question is None) == (args.question_file is None):
             raise ValueError(_USAGE)
+        if args.preset is not None and args.roster_from is not None:
+            raise ValueError("Choose either --preset or --roster-from for this council.")
         if args.question_file is not None:
             path = Path(args.question_file).expanduser().resolve(strict=True)
             try:
@@ -58,7 +63,7 @@ def parse_council_draft(text: str) -> CouncilDraft:
         options = tuple(option.strip() for option in args.option or ())
         if not all(options) or len(set(options)) != len(options):
             raise ValueError("Enter distinct nonempty council options.")
-        preset, budget = args.preset, args.budget
+        preset, budget, roster_from = args.preset, args.budget, args.roster_from
     if not question:
         raise ValueError(_USAGE)
     question = question.replace("\r\n", "\n").replace("\r", "\n")
@@ -66,4 +71,4 @@ def parse_council_draft(text: str) -> CouncilDraft:
         raise ValueError("Council questions and options must contain plain text.")
     if len(question.encode("utf-8")) > _MAX_BRIEF_BYTES:
         raise ValueError("A council brief can be at most 24 KiB.")
-    return CouncilDraft(question, options, preset, budget)
+    return CouncilDraft(question, options, preset, budget, roster_from)

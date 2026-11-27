@@ -64,6 +64,8 @@ def _scan_options(tokens, fields):
 def _value_options(session, command, flag, fragment):
     if flag == "--reuse":
         return _saved_swarm_options("reuse", [], fragment)
+    if flag == "--roster-from":
+        return [("latest", "Reuse the last closed council in this conversation")]
     if flag == "--budget":
         from wairu.repl.usage_stats import budget_id_completions
 
