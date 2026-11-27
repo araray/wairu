@@ -1211,6 +1211,13 @@ def test_pending_avui_reports_ordered_guarded_provider_failover(tmp_path):
                 "deepseek-primary", "unconfirmed", 429,
             )
             assert (fallback["instance"], fallback["outcome"]) == ("kimi", "returned")
+            balance = cli("budget", "show", budget, "--by-route")
+            charges = {row["configured_instance"]: row for row in balance["routes"]}
+            assert charges["deepseek-primary"]["held"] == balance["held"] > 0
+            assert charges["deepseek-primary"]["holds"]["unknown"]["attempts"] == 1
+            assert charges["deepseek-primary"]["prompt_tokens"] is None
+            assert charges["kimi"]["settled"] == balance["settled"] > 0
+            assert charges["kimi"]["usage_receipts"] == 1
             assert len(harness.calls) == 2 and harness.source.read_text() == harness.original
             cli("turn", "decide", turn["id"], approval["request_id"], "allow",
                 "--session", "owner", "--at", str(approval["sequence"]))
@@ -1220,7 +1227,8 @@ def test_pending_avui_reports_ordered_guarded_provider_failover(tmp_path):
             [*harness.exe, "run", "--engine", "lite", "--tui-backend", "avui", "--record-turns",
              "--session", "owner", "--budget", budget, "--pool", "review"],
             harness.env,
-            [(b"Enter sends", b"Set the fixture answer to one.\r"), (b"/allow 1", inspect_and_approve),
+            [(b"Enter sends", b"Set the fixture answer to one.\r"), (b"/allow 1", b"/usage budget\r"),
+             ((b"deepseek-primary:deepseek-chat", b"kimi:moonshot-v1-8k"), inspect_and_approve),
              (b"tokens: in", b"/quit\r")],
             cwd=tmp_path, dimensions=(25, 100), line_input=False,
         )

@@ -632,7 +632,7 @@ async def _budget_usage_rows(session, selector: str | None) -> Rows:
             budget = UUID(selector).hex
         except ValueError:
             raise ValueError("Use /usage budget BUDGET_ID or /usage budget list.") from None
-        balance = await asyncio.to_thread(ledger.status, budget, by_workload=True)
+        balance = await asyncio.to_thread(ledger.status, budget, by_workload=True, by_route=True)
     except (OSError, sqlite3.Error) as exc:
         raise ValueError("Could not read spending receipts in this workspace.") from exc
 
@@ -649,6 +649,22 @@ async def _budget_usage_rows(session, selector: str | None) -> Rows:
         rows.extend(_hold_rows(usage["holds"], label))
     if not balance["workloads"]:
         rows.append(("Recorded spending", "No attempts on this budget"))
+    for route in balance["routes"][:12]:
+        instance, provider, model = route["configured_instance"], route["provider"], route["model"]
+        name = f"{_display(instance or provider)}:{_display(model)}"
+        if not instance:
+            name += " (instance unrecorded)"
+        elif instance != provider and provider:
+            name += f" ({_display(provider)})"
+        label = f"Route · {name}"
+        counted, attempts = route["usage_receipts"], route["attempts"]
+        tokens = f"{route['prompt_tokens']:,} in / {route['completion_tokens']:,} out" if counted else "tokens unavailable"
+        overrun = " · quote exceeded" if route["quote_breached"] else ""
+        rows.append((label, f"{format_usd(route['settled'])} settled · {format_usd(route['held'])} held "
+                            f"· {tokens} · {counted:,}/{attempts:,} with token receipts{overrun}"))
+        rows.extend(_hold_rows(route["holds"], label))
+    if len(balance["routes"]) > 12:
+        rows.append((f"All {len(balance['routes']):,} routes", f"wairu budget show {budget} --by-route"))
     return rows
 
 

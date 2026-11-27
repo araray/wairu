@@ -5168,6 +5168,12 @@ Tab completes workspace budget IDs in `/usage budget`,
 `wairu budget show BUDGET_ID --by-workload` returns the same breakdown in nanoUSD
 as JSON. These figures come from the local budget ledger.
 
+The budget view also shows settled spend, open holds and measured tokens by
+the provider instance and model on each saved quote. A fallback is attributed
+to its own route. Older quotes without an instance appear under the adapter
+and model. Use `wairu budget show BUDGET_ID --by-route` for every route as JSON.
+The route totals describe the local ledger. Provider invoices can differ.
+
 `/usage session` also shows the conversation's recorded guarded coding spend
 across the budgets pinned when its turns opened. Each budget row shows that
 conversation's settled and held amounts. To inspect individual holds in the

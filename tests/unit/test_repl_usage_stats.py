@@ -485,6 +485,8 @@ async def test_saved_swarm_usage_checks_background_job_bindings_and_counts_ledge
 
 
 async def test_workspace_budget_usage_reconciles_workloads_without_a_provider(tmp_path, monkeypatch):
+    from dataclasses import replace
+
     from llmcore.routing.reservations import SpendQuote
     from typer.testing import CliRunner
 
@@ -501,7 +503,8 @@ async def test_workspace_budget_usage_reconciles_workloads_without_a_provider(tm
     foreign = BudgetLedger(journal, str(tmp_path / "different-checkout")).create(1_000_000_000, 10)
     quote = SpendQuote("deepseek", "review-model", "fixture", 20, 10, 1_000_000, 2_000_000)
     for owner, tokens in (("coding/turn", 5), ("council/panel/seat/a", 3)):
-        ledger.reserve(budget, owner, owner, quote, dispatch=True)
+        tariff = replace(quote, configured_instance="fallback") if owner.startswith("council/") else quote
+        ledger.reserve(budget, owner, owner, tariff, dispatch=True)
         ledger.finish(budget, owner, owner, {"prompt_tokens": tokens, "completion_tokens": 2}, quote.model)
     swarm = "swarm/batch/generation/1/member/2"
     ledger.reserve(budget, swarm, "waiting", quote, dispatch=True)
@@ -523,6 +526,12 @@ async def test_workspace_budget_usage_reconciles_workloads_without_a_provider(tm
     assert rows["Swarm workers · Dispatched, awaiting receipt"] == "$0.04 held · 1 attempt"
     assert rows["Swarm workers · Outcome unknown"] == "$0.04 held · 1 attempt"
     assert rows["Other attempts"] == "$0 settled · $0 held · 1 attempt"
+    old_route = "Route · deepseek:review-model (instance unrecorded)"
+    assert rows[old_route] == "$0.009 settled · $0.12 held · 5 in / 2 out · 1/5 with token receipts"
+    assert rows[f"{old_route} · Outcome unknown"] == "$0.04 held · 1 attempt"
+    assert rows["Route · fallback:review-model (deepseek)"] == (
+        "$0.007 settled · $0 held · 3 in / 2 out · 1/1 with token receipts"
+    )
     assert dict(await usage_rows(session(), f"budget {budget}")) == rows
     inventory = dict(await usage_rows(session(), "budget list"))
     assert budget in inventory and foreign not in inventory
@@ -536,14 +545,20 @@ async def test_workspace_budget_usage_reconciles_workloads_without_a_provider(tm
         await usage_rows(current, f"budget {foreign}")
     assert not client.session_reads and not client.price_checks
 
-    listed = CliRunner().invoke(app, ["budget", "show", budget, "--by-workload", "--attempts"])
+    listed = CliRunner().invoke(app, ["budget", "show", budget, "--by-workload", "--by-route", "--attempts"])
     assert listed.exit_code == 0, listed.output
     report = json.loads(listed.stdout)
     groups = report.pop("workloads")
+    routes = report.pop("routes")
     assert report == ledger.status(budget, attempts=True)
     assert sum(group["attempts"] for group in groups.values()) == len(report["attempts"])
     for key in ("settled", "held"):
         assert sum(group[key] for group in groups.values()) == report[key]
+        assert sum(route[key] for route in routes) == report[key]
+    assert sum(route["attempts"] for route in routes) == len(report["attempts"])
+    assert [(row["configured_instance"], row["usage_receipts"], row["prompt_tokens"]) for row in routes] == [
+        (None, 1, 5), ("fallback", 1, 3),
+    ]
 
 
 async def test_usage_last_attributes_legacy_steps_to_the_bound_storage_and_current_conversation(tmp_path, monkeypatch):

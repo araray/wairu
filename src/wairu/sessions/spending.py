@@ -59,6 +59,31 @@ class _SpendTotals:
         return {"held": self.held, "settled": self.settled, "holds": self.holds, "quote_breached": self.quote_breached}
 
 
+@dataclass
+class _RouteSpendTotals(_SpendTotals):
+    prompt: int = 0
+    completion: int = 0
+    usage_receipts: int = 0
+
+    def add_attempt(self, state: str, ceiling: int, amount: str | None, receipt: str | None) -> None:
+        self.add(state, ceiling, amount)
+        if state in {"settled", "overrun"} and receipt:
+            usage = json.loads(receipt).get("usage") or {}
+            prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+            if type(prompt) is int and type(completion) is int and min(prompt, completion) >= 0:
+                self.prompt += prompt
+                self.completion += completion
+                self.usage_receipts += 1
+
+    def record(self, provider, instance, model) -> dict:
+        return {
+            "provider": provider, "configured_instance": instance, "model": model,
+            "attempts": self.attempts, **self.report(), "usage_receipts": self.usage_receipts,
+            "prompt_tokens": self.prompt if self.usage_receipts else None,
+            "completion_tokens": self.completion if self.usage_receipts else None,
+        }
+
+
 def usd_limit(text: str) -> int:
     try:
         dollars = Decimal(text)
@@ -219,17 +244,20 @@ class BudgetLedger:
 
     def status(
         self, budget: str, *, attempts: bool = False, owner_prefix: str | None = None, by_workload: bool = False,
+        by_route: bool = False,
     ) -> dict:
         with self.journal.transaction() as db:
             db.execute("BEGIN")
-            return self.status_in(db, budget, attempts=attempts, owner_prefix=owner_prefix, by_workload=by_workload)
+            return self.status_in(db, budget, attempts=attempts, owner_prefix=owner_prefix, by_workload=by_workload,
+                                  by_route=by_route)
 
     def status_in(
         self, db, budget: str, *, attempts: bool = False, owner_prefix: str | None = None, by_workload: bool = False,
+        by_route: bool = False,
     ) -> dict:
         """Read the shared balance and optionally project operation-scoped attempt receipts."""
         row = self._budget(db, budget)
-        summary = self._balance(db, row, by_workload=by_workload)
+        summary = self._balance(db, row, by_workload=by_workload, by_route=by_route)
         if attempts:
             query = "SELECT * FROM spend_attempts WHERE budget=?"
             params = (budget,)
@@ -281,31 +309,49 @@ class BudgetLedger:
         return []
 
     @staticmethod
-    def _workload_totals(db, budget):
+    def _breakdown_totals(db, budget, *, by_workload, by_route):
         totals = _SpendTotals()
         workloads = {}
-        for owner, state, ceiling, amount in db.execute(
-            "SELECT owner,state,ceiling,amount FROM spend_attempts WHERE budget=?", (budget,),
-        ):
-            kind, separator, _ = owner.partition("/")
-            if owner.startswith("btw-"):
-                kind = "btw"
-            elif not separator or kind not in SPEND_WORKLOAD_LABELS:
-                kind = "other"
-            if kind not in workloads:
-                workloads[kind] = _SpendTotals()
-            workloads[kind].add(state, ceiling, amount)
+        routes = {}
+        extra_columns = ",quote,receipt" if by_route else ""
+        for row in db.execute(f"SELECT owner,state,ceiling,amount{extra_columns} FROM spend_attempts WHERE budget=?",
+                              (budget,)):
+            owner, state, ceiling, amount = row[:4]
             totals.add(state, ceiling, amount)
-        return totals, {
-            kind: {"attempts": subtotal.attempts, **subtotal.report()}
-            for kind in SPEND_WORKLOAD_LABELS if (subtotal := workloads.get(kind)) is not None
-        }
-
-    def _balance(self, db, row, *, by_workload=False):
+            if by_workload:
+                kind, separator, _ = owner.partition("/")
+                if owner.startswith("btw-"):
+                    kind = "btw"
+                elif not separator or kind not in SPEND_WORKLOAD_LABELS:
+                    kind = "other"
+                if kind not in workloads:
+                    workloads[kind] = _SpendTotals()
+                workloads[kind].add(state, ceiling, amount)
+            if by_route:
+                quote = json.loads(row["quote"])
+                key = quote.get("provider"), quote.get("configured_instance"), quote.get("model")
+                if key not in routes:
+                    routes[key] = _RouteSpendTotals()
+                routes[key].add_attempt(state, ceiling, amount, row["receipt"])
+        breakdown = {}
         if by_workload:
-            totals, workloads = self._workload_totals(db, row["id"])
+            breakdown["workloads"] = {
+                kind: {"attempts": subtotal.attempts, **subtotal.report()}
+                for kind in SPEND_WORKLOAD_LABELS if (subtotal := workloads.get(kind)) is not None
+            }
+        if by_route:
+            breakdown["routes"] = sorted(
+                (subtotal.record(*route) for route, subtotal in routes.items()),
+                key=lambda row: (-(row["settled"] + row["held"]), row["provider"] or "",
+                                 row["configured_instance"] or "", row["model"] or ""),
+            )
+        return totals, breakdown
+
+    def _balance(self, db, row, *, by_workload=False, by_route=False):
+        if by_workload or by_route:
+            totals, breakdown = self._breakdown_totals(db, row["id"], by_workload=by_workload, by_route=by_route)
         else:
-            totals = self._totals(db, row["id"])
+            totals, breakdown = self._totals(db, row["id"]), {}
         return {
             "budget_id": row["id"],
             "unit": "nanoUSD",
@@ -313,7 +359,7 @@ class BudgetLedger:
             **totals.report(),
             "available": 0 if totals.quote_breached else max(0, row["cap"] - totals.held - totals.settled),
             "output_token_limit": row["output_limit"],
-            **({"workloads": workloads} if by_workload else {}),
+            **breakdown,
         }
 
     def recovery_balance_in(self, db, budget, owner):

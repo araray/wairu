@@ -32,11 +32,12 @@ def show(
     budget_id: str, attempts: bool = False, by_workload: bool = typer.Option(
         False, "--by-workload", help="Break down settled and held amounts by workload.",
     ),
+    by_route: bool = typer.Option(False, "--by-route", help="Break down usage and spending by the quoted provider route."),
 ) -> None:
     """Read the remaining budget, workload totals, and optional wire attempts."""
     try:
         ledger = BudgetLedger(default_journal(), str(Path.cwd().resolve()))
-        typer.echo(json.dumps(ledger.status(budget_id, attempts=attempts, by_workload=by_workload)))
+        typer.echo(json.dumps(ledger.status(budget_id, attempts=attempts, by_workload=by_workload, by_route=by_route)))
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
