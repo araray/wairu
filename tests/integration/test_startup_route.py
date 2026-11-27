@@ -328,6 +328,10 @@ def test_headless_route_is_pinned_through_process_death(tmp_path, monkeypatch, s
         )
         if selection == "legacy":
             profile_text = profile_text.replace('default_provider="deepseek"', 'default_provider="alt"')
+        key_variable = "WAIRU_HEADLESS_FIXTURE_KEY"
+        if selection == "explicit":
+            profile_text = profile_text.replace(f'api_key="{replacement.KEY}"', f'api_key_env_var="{key_variable}"')
+            env.update({key_variable: replacement.KEY, "DBUS_SESSION_BUS_ADDRESS": f"unix:path={tmp_path / 'no-bus'}"})
         if selection == "split-flags":
             profile_text += (
                 f'\n[providers.fallback]\ntype="deepseek"\nbase_url="{base}/fallback/v1"\n'
@@ -371,9 +375,9 @@ CodingReceipts.add = stop_after_tool
 main()
 """
 
-        def run(entry, *flags):
+        def run(entry, *flags, output_format="json"):
             return subprocess.run(
-                [sys.executable, *entry, "--config", str(profile), "--output-format", "json", *flags],
+                [sys.executable, *entry, "--config", str(profile), "--output-format", output_format, *flags],
                 cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=25,
             )
 
@@ -402,6 +406,28 @@ main()
 
         profile.write_text(profile_text.replace(instance_model, profile_model)
                            if selection in {"provider-default", "split-flags"} else profile_text)
+        if selection == "explicit":
+            turn.load()
+            tail = turn.tail
+            del env[key_variable]
+            command = ["-m", "wairu.cli.main"]
+            missing = run(command, "--resume-turn", turn.id)
+            assert missing.returncode == 3
+            blocked = json.loads(missing.stdout)
+            target = {"provider": "alt", "environment_variable": key_variable}
+            assert blocked["state"] == "provider_credentials_required" and blocked["turn_id"] == turn.id
+            assert blocked["credential_required"] == target and key_variable in blocked["detail"]
+            missing_stream = run(command, "--resume-turn", turn.id, output_format="jsonl")
+            assert missing_stream.returncode == 3
+            frames = [json.loads(row) for row in missing_stream.stdout.splitlines()]
+            assert frames[-1]["type"] == "result" and frames[-1]["status"] == "provider_unavailable"
+            assert {key: frames[-1][key] for key in blocked} == blocked
+            assert not any(not frame["replayed"] for frame in frames if "replayed" in frame)
+            assert replacement.KEY not in missing.stdout + missing_stream.stdout
+            assert len(fixture.requests) == 1
+            turn.load()
+            assert turn.tail == tail and not turn.closed
+            env[key_variable] = "fixture-rotated-headless-key"
         if selection == "split-flags":
             wrong_model = run(["-m", "wairu.cli.main"], "--resume-turn", turn.id, "--model", "different-model")
             assert wrong_model.returncode == 1 and json.loads(wrong_model.stdout)["state"] == "contract_changed"

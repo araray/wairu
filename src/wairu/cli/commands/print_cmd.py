@@ -675,15 +675,25 @@ async def _run_headless(
     # provider-unavailable condition.
     runtime = await asyncio.to_thread(build_grimoire_runtime, grimoire_config or {})
 
+    startup_error = None
     try:
         llmcore = await _create_llmcore(
             config, provider, model, **runtime.llmcore_options()
         )
-    except Exception as e:
-        print(f"Error: llmcore/provider unavailable: {e}", file=sys.stderr)
-        return EXIT_PROVIDER_UNAVAILABLE
+    except Exception as exc:
+        llmcore, startup_error = None, exc
     if llmcore is None:
-        print("Error: llmcore/provider unavailable", file=sys.stderr)
+        from wairu.credentials import missing_provider_credential, provider_instance_name
+
+        instance = provider_instance_name(provider)
+        requirement = await asyncio.to_thread(
+            missing_provider_credential, SimpleNamespace(config_path=config), instance,
+        ) if instance else None
+        if requirement:
+            _report_missing_headless_key(requirement, output_format, stream, receipts)
+        else:
+            detail = f": {startup_error}" if startup_error else ""
+            print(f"Error: llmcore/provider unavailable{detail}", file=sys.stderr)
         return EXIT_PROVIDER_UNAVAILABLE
 
     # F3: session_start fires once at init, matching the REPL/fly seams
@@ -1160,6 +1170,22 @@ def _resolve_prompt(prompt: str) -> str:
     if stdin_text:
         return f"{prompt}\n\n{stdin_text}"
     return prompt
+
+
+def _report_missing_headless_key(requirement, output_format, stream, receipts):
+    provider = requirement["provider"]
+    detail = f"API key required for {provider}."
+    if variable := requirement.get("environment_variable"):
+        detail += f" Export {variable} or unlock the provider's saved key."
+    else:
+        detail += " Check the provider's credential source."
+    fields = {"state": "provider_credentials_required", "credential_required": requirement, "detail": detail}
+    if stream is not None:
+        stream.credential_failure = fields
+    elif output_format == "json":
+        print(json.dumps({**fields, **({"turn_id": receipts.id} if receipts and receipts.opened else {})}))
+    else:
+        print(detail, file=sys.stderr)
 
 
 async def _create_llmcore(

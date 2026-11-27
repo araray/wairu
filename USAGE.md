@@ -9891,6 +9891,10 @@ environment and confirm with `wairu status`.
 **Provider / llmcore unavailable (headless exit code 3)** — the selected
 provider could not be reached (missing key, network, or bad `--provider`/
 `--model`). Check `wairu status` and your key env vars.
+If Wairu can identify a missing credential, it reports the provider instance
+and the name of its key environment variable. JSON and JSONL report
+`provider_credentials_required`. Restore the key and rerun the command against
+the same turn when resuming.
 
 **MCP commands do nothing / "mcp SDK not installed"** — install the extra:
 `pip install "wairu[mcp]"`.
