@@ -707,13 +707,17 @@ def usage(
 
 
 @app.command("read")
-def read(batch_id: str, read_id: str, member: int | None = typer.Option(None, "--member", min=1, max=128)) -> None:
+def read(batch_id: str, read_id: str, member: int | None = typer.Option(None, "--member", min=1, max=128),
+         quote: bool = typer.Option(False, "--quote", help="Print the verified rows as a ready-to-paste chat quote.")) -> None:
     """Inspect verified historical display rows from a worker's native file read."""
+    from wairu.sessions.swarm_reads import worker_read_quote
+
     try:
         report = inspect_read_evidence(default_journal(), str(Path.cwd().resolve()), batch_id, read_id, member=member)
+        output = worker_read_quote(report) if quote else json.dumps(report, indent=2)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(json.dumps(report, indent=2))
+    typer.echo(output)
 
 
 @app.command("timeline")

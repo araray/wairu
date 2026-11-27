@@ -4283,7 +4283,7 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
     from wairu.host.protocol import HostConnection
     from wairu.host.service import HostService
     from wairu.sessions.council_sources import freeze_sources, inspect_claim_worker_read
-    from wairu.sessions.swarm_reads import inspect_read_evidence, read_receipts
+    from wairu.sessions.swarm_reads import inspect_read_evidence, read_receipts, worker_read_quote
 
     config, calls = pinned_routes
     markers = {"kimi-fixture": "résumé😀", "deepseek-fixture": "評価🔍"}
@@ -4339,6 +4339,8 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
             assert hashlib.sha256(result["content"].encode()).hexdigest() == row["feedback_sha256"]
             unconfirmed = inspect_read_evidence(default_journal(), str(config.parent), batch, row["id"])
             assert unconfirmed["status"] == "unconfirmed" and unconfirmed["lines"] is None
+            with pytest.raises(ValueError, match="verified historical rows"):
+                worker_read_quote(unconfirmed)
             with pytest.raises(ValueError, match="no confirmed"):
                 freeze_sources([], ["voter"], original, [f"voter={batch}/{row['id']}"])
             seen[model] = row
@@ -4406,6 +4408,11 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
     historic = cli(["swarm", "read", batch, f"#{read['sequence']}", "--member", "1"])
     exact_rows = [f"3|{markers['kimi-fixture']}", "4|end"]
     assert historic["status"] == "verified" and historic["lines"] == exact_rows
+    quote = CliRunner().invoke(app, ["swarm", "read", batch, read["id"], "--quote"])
+    assert quote.exit_code == 0, quote.output
+    assert batch in quote.output and read["id"] in quote.output and read["revision"] in quote.output
+    assert quote.output.splitlines()[-2:] == [f"> {row}" for row in exact_rows]
+    assert "uncommitted work" not in quote.output and len(calls) == 4
     page = cli(["swarm", "reads", batch, "--member", "1"])
     assert [item["id"] for item in page["reads"]] == [read["id"]] and page["next_before"] is None
     older = cli(["swarm", "reads", batch, "--member", "1", "--before", str(read["sequence"])])
@@ -4427,6 +4434,18 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
         from tempfile import TemporaryDirectory
 
         from tests.integration.test_companion_socket import local_host
+
+        test_avui_app.run_terminal_case(
+            [sys.executable, test_avui_app.__file__, "--config", str(config),
+             "run", "--tui-backend", "avui", "--engine", "lite", "--provider", "fixture", "--model", "model"],
+            {**os.environ, "TERM": "xterm-256color"},
+            [(b"Enter sends", f"/swarm watch {batch}\r".encode()), (b"Generation 1", b"\x1b[Bl"),
+             (f"#{read['sequence']} · kimi-fixture".encode(), b"\r"),
+             ((b"Verified native read", b"[Quote]"), b"\t\t\r"),
+             ((b"Worker read added to draft", exact_rows[0].encode()), b"\x11")],
+            cwd=config.parent, dimensions=(32, 116), line_input=False,
+        )
+        assert len(calls) == 4
 
         if hasattr(socket, "SO_PEERCRED"):
             observer = config.parent / "observer"

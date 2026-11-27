@@ -186,7 +186,8 @@ class SwarmInspector(AgentTaskActionService):
     def __init__(self, journal: SessionJournal | None, workspace: str, batch: str, *, socket_path=None, backend=None,
                  close=None, owner=None, close_label="Esc chat", stage_comparison=None, review_comparison=None,
                  stage_result=None, review_result=None, stage_brief=None, review_findings=None, follow_result=None,
-                 hold_background_dispatch=None, reuse_roster=None, background_tasks=None, stage_retry=None):
+                 hold_background_dispatch=None, reuse_roster=None, background_tasks=None, stage_retry=None,
+                 stage_read=None):
         self.journal = journal
         self.workspace = workspace
         self.batch = batch
@@ -239,7 +240,8 @@ class SwarmInspector(AgentTaskActionService):
         self.wake_dialog.set_body_widget(self.wake_view)
         self.receipt_page_actions: dict[int, int | None] = {}
         self.receipt_worker: str | None = None
-        self.worker_reads = WorkerReadDialog(self._choose_read, self._move_reads)
+        self.worker_reads = WorkerReadDialog(self._choose_read, self._move_reads,
+                                             partial(stage_read, self) if stage_read else None)
         self.read_member = self.read_before = None
         self.peer_dialog = Dialog(WidgetConfig("peer-permission"))
         self.peer_dialog.set_auto_open(False)

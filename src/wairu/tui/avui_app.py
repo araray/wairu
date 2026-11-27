@@ -3249,7 +3249,7 @@ class WairuAvui:
                                   stage_brief=self._request_roster_brief, review_findings=self._review_roster_findings,
                                   follow_result=follow, hold_background_dispatch=hold_dispatch,
                                   reuse_roster=self._request_swarm_reuse, background_tasks=background_tasks,
-                                  stage_retry=stage_retry)
+                                  stage_retry=stage_retry, stage_read=self._stage_roster_read)
             await view._update()
             if self._closing or (history is not None and self.swarm_history is not history):
                 return
@@ -3463,6 +3463,21 @@ class WairuAvui:
         if self._add_swarm_findings((result,), roster.result_view.hint):
             self._leave_roster_for_chat(roster)
             self.notices.announce("Swarm finding added to draft · Enter sends")
+
+    def _stage_roster_read(self, roster, report):
+        from wairu.sessions.swarm_reads import worker_read_quote
+
+        if self._closing or self.swarm_roster is not roster:
+            return "This swarm view has closed."
+        try:
+            quote = worker_read_quote(report)
+        except ValueError as exc:
+            return str(exc)
+        if not self._add_swarm_evidence((quote,), roster.status, "Review the historical file evidence below."):
+            return roster.status.text
+        self._leave_roster_for_chat(roster)
+        self.notices.announce("Worker read added to draft · Enter sends")
+        return None
 
     def _request_roster_brief(self, roster, refs):
         if self._closing or self.swarm_roster is not roster:

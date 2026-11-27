@@ -1675,6 +1675,12 @@ In chat, press **a** in either comparison to add both displayed completed
 findings to the draft. Each quote carries its batch, member, generation and
 receipt.
 
+For the source behind a finding, open `/swarm watch BATCH`, select the
+worker, and press **l**. Open a confirmed file read and choose **Quote**.
+Wairu appends the historical rows with their path, revision, and receipt.
+Edit the draft before sending it. Use `wairu swarm read BATCH READ_ID --quote`
+to obtain the same quote from a shell.
+
 For a quick review, put the exact assignments in the command.
 
 ```text

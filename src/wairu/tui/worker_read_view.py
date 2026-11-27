@@ -1,6 +1,6 @@
 """Read-only AVUI view of one worker's delivered file evidence."""
 
-import unicodedata
+from functools import partial
 
 from avui.core import Visibility
 from avui.layout import Length
@@ -16,11 +16,7 @@ from avui.widgets import (
     TextWrap,
 )
 
-from wairu.sessions.swarm_reads import read_confirmation_label
-
-
-def _safe(text):
-    return "".join(char if char in "\n\t" or unicodedata.category(char)[0] != "C" else repr(char)[1:-1] for char in text)
+from wairu.sessions.swarm_reads import read_confirmation_label, safe_worker_read_text
 
 
 def format_worker_read(report):
@@ -41,7 +37,7 @@ def format_worker_read(report):
         lines.extend(("", "Delivery was not confirmed."))
     else:
         lines.extend(("", "Historical display rows are unavailable for this receipt."))
-    return _safe("\n".join(lines))
+    return safe_worker_read_text("\n".join(lines))
 
 
 class _ReadList(ListView):
@@ -55,13 +51,14 @@ class _ReadList(ListView):
 
 
 class WorkerReadDialog(Dialog):
-    def __init__(self, select=None, move=None):
+    def __init__(self, select=None, move=None, stage=None):
         super().__init__(WidgetConfig("worker-file-evidence"))
         self.set_auto_open(False)
         self.set_dismiss_policy("dismiss")
         self.set_close_callback(self._closed)
         self.move = move
-        self.cursors = {}
+        self.stage = stage
+        self.handlers = {}
         self.list = _ReadList(select) if select else None
         self.text = TextView(WidgetConfig("worker-read-body", focusable=True, tab_index=2),
                              TextBuffer(TextBufferConfig(max_lines=8192, max_line_bytes=65536)))
@@ -71,24 +68,25 @@ class WorkerReadDialog(Dialog):
         self.set_body_widget(self.panel)
 
     def _configure_actions(self, entries=()):
-        self.cursors = {index: cursor for index, (_, cursor) in enumerate(entries, 1)}
+        self.handlers = {index: handler for index, (_, handler) in enumerate(entries, 1)}
         self.set_actions([{"label": "Close", "role": "default"}] + [{"label": label} for label, _ in entries])
 
     def _closed(self, result):
-        if result.reason == "action" and result.action_index in self.cursors:
-            self.move(self.cursors[result.action_index])
+        if result.reason == "action" and (handler := self.handlers.get(result.action_index)):
+            handler()
 
     def display_page(self, page, before):
         actions = []
         if (older := page["next_before"]) is not None:
-            actions.append(("Older", older))
+            actions.append(("Older", partial(self.move, older)))
         if before is not None:
-            actions.append(("Latest", None))
+            actions.append(("Latest", partial(self.move, None)))
         self._configure_actions(actions)
         self.set_title(f"Worker {page['member']} · file reads")
         rows = page["reads"]
         self.list.model.replace_all([
-            {"id": row["id"], "label": _safe(f"#{row['sequence']} · {row['source']} · {row['delivery']}")} for row in rows
+            {"id": row["id"], "label": safe_worker_read_text(f"#{row['sequence']} · {row['source']} · {row['delivery']}")}
+            for row in rows
         ])
         self.text.set_text("" if rows else "No file reads recorded for this worker")
         self.list.set_visibility(Visibility.VISIBLE if rows else Visibility.HIDDEN)
@@ -100,8 +98,12 @@ class WorkerReadDialog(Dialog):
             self.list.tree.focus_manager.request_focus(self.list, "worker-reads")
 
     def display_read(self, report, *, before=None):
-        self._configure_actions([("Reads", before)] if self.move else [])
-        self.set_title("Worker file read")
+        actions = [("Reads", partial(self.move, before))] if self.move else []
+        can_quote = self.stage is not None and report["status"] == "verified" and bool(report["lines"])
+        if can_quote:
+            actions.append(("Quote", partial(self._stage_read, report)))
+        self._configure_actions(actions)
+        self.set_title("Worker file read · Quote adds to draft" if can_quote else "Worker file read")
         content = format_worker_read(report)
         self.set_body(content.splitlines()[0])
         if self.list is not None:
@@ -113,6 +115,13 @@ class WorkerReadDialog(Dialog):
         self.open()
         if self.text.tree is not None:
             self.text.tree.focus_manager.request_focus(self.text, "worker-read")
+
+    def _stage_read(self, report):
+        if problem := self.stage(report):
+            self.set_title(problem)
+            self.open()
+            if self.text.tree is not None:
+                self.text.tree.focus_manager.request_focus(self.text, "worker-read")
 
     def display_error(self, message):
         self._configure_actions()
