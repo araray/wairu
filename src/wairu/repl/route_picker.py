@@ -421,7 +421,7 @@ def worker_effort_choices(session, provider: str, model: str, *, draft_client=No
     llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
     if llm is None or provider not in llm.get_available_providers():
         return ("default",)
-    return model_effort_choices(llm, provider, model)
+    return model_effort_choices(llm, provider, model, advertised=discovered_efforts(session, provider, model, llm))
 
 
 async def check_selected_effort(session) -> bool:
@@ -648,6 +648,12 @@ async def apply_worker_route(session, provider: str | None, model: str | None, e
     if provider is None or model is None or not _INSTANCE.fullmatch(provider) or not MODEL_ID.fullmatch(model):
         raise ValueError("Use /secondary-model INSTANCE:MODEL with a configured provider instance.")
     await prepare_provider_selection(session, provider)
+    if (effort != "default" and _adapter(llm.get_provider(provider)) == "openrouter"
+            and not has_current_catalog(session, provider, llm)
+            and effort not in model_effort_choices(llm, provider, model)):
+        [listing] = await refresh_catalogs(session, provider, client=llm)
+        if listing.problem:
+            raise ValueError(listing.problem)
     route = detached_route_choice(session, provider, model, effort=effort)
     grant = worker_grant(route.provider, route.model, route.effort)
     pinned = await asyncio.to_thread(swarm.prepare_worker_default, grant)
@@ -695,7 +701,7 @@ def detached_route_choice(session, provider: str, model: str, *, effort="default
     route = _validate_route(session, llm, route, provider, model, "default")
     if effort == "default":
         return route
-    choices = model_effort_choices(llm, provider, model)
+    choices = worker_effort_choices(session, provider, model, draft_client=llm)
     if effort not in choices:
         raise ValueError(f"Choose an effort supported by this worker model ({', '.join(choices)}).")
     return replace(route, effort=effort)

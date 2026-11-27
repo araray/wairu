@@ -287,20 +287,23 @@ async def _fetch(name, settings, *, client=None, session_keys=None):
         return _text_models(details, namespaces, native_openrouter=adapter == "openrouter" and not custom_openrouter)
 
 
-async def native_openrouter_efforts(client, routes: set[tuple[str, str]]) -> dict:
-    """Read admitted instances' shared public listing without touching their chat caches."""
-    if not routes:
-        return {}
+def native_openrouter_catalog_settings(instance) -> dict | None:
+    """Bind the public listing only to instances serving the official destination."""
     from llmcore.providers.openrouter_provider import OPENROUTER_BASE_URL, OpenRouterProvider
 
-    official = {}
-    for name in sorted({provider for provider, _ in routes}):
-        instance = client.get_provider(name)
-        if not isinstance(instance, OpenRouterProvider):
-            continue
+    if isinstance(instance, OpenRouterProvider):
         settings = instance.config
         if (settings.get("base_url") or OPENROUTER_BASE_URL).rstrip("/") == OPENROUTER_BASE_URL.rstrip("/"):
-            official[name] = {**settings, "type": "openrouter"}
+            return {**settings, "type": "openrouter"}
+    return None
+
+
+async def native_openrouter_efforts(client, routes: set[tuple[str, str]]) -> dict:
+    """Read admitted instances' shared public listing without touching their chat caches."""
+    official = {
+        name: settings for name in sorted({provider for provider, _ in routes})
+        if (settings := native_openrouter_catalog_settings(client.get_provider(name))) is not None
+    }
     if not official:
         return {}
     name, settings = next(iter(official.items()))

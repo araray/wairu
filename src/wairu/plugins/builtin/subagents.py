@@ -380,14 +380,22 @@ class SubagentsPlugin(WairuPlugin):
             raise ValueError(str(exc)) from exc
         from llmcore.usage import ChatUsage
 
+        listed_effort = False
         if effort is not None:
+            from wairu.repl.model_catalog import native_openrouter_catalog_settings
             from wairu.repl.route_picker import model_effort_choices
 
             choices = model_effort_choices(self._llmcore, instance, model)
             if effort not in choices:
-                raise ValueError(f"Choose a worker effort supported by {instance}:{model} ({', '.join(choices)}).")
+                candidate = self._llmcore.get_provider(instance)
+                listed_effort = (
+                    native_openrouter_catalog_settings(candidate) is not None
+                    and effort in model_effort_choices(self._llmcore, instance, model, advertised=(effort,))
+                )
+                if not listed_effort:
+                    raise ValueError(f"Choose a worker effort supported by {instance}:{model} ({', '.join(choices)}).")
         instance = target.instance if hasattr(ChatUsage, "configured_instance") else None
-        return MemberRoute(grant, target.provider, instance)
+        return MemberRoute(grant, target.provider, instance, listed_effort=listed_effort)
 
     async def review_transcript(self, result: dict) -> dict:
         from wairu.sessions.swarm_history import review_transcript

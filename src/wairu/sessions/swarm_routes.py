@@ -78,9 +78,10 @@ class MemberRoute:
     provider: str  # Adapter identity used in the producer's usage envelope.
     instance: str | None = None
     destination_revision: str | None = None
+    listed_effort: bool = False
 
     def __post_init__(self):
-        split_worker_route(self.grant)
+        _, _, effort = split_worker_route(self.grant)
         if not isinstance(self.provider, str) or not self.provider.strip():
             raise ValueError("Missing swarm route provider identity")
         if self.instance is not None:
@@ -91,6 +92,8 @@ class MemberRoute:
             or not re.fullmatch(r"[0-9a-f]{64}", self.destination_revision)
         ):
             raise ValueError("Invalid native swarm destination revision")
+        if type(self.listed_effort) is not bool or (self.listed_effort and not (self.instance and effort)):
+            raise ValueError("Listed worker effort requires a pinned instance and effort")
 
     @property
     def model(self) -> str:
@@ -104,19 +107,22 @@ class MemberRoute:
     def request_options(self) -> dict:
         _, _, effort = split_worker_route(self.grant)
         options: dict = {"target": self.target, "provider_name": self.provider, "model_name": self.model}
-        if effort is not None:
+        if self.listed_effort:
+            options["reasoning_effort"] = effort
+        elif effort is not None:
             # Guarded native streams require effort to travel on the pinned target.
             options["target"] = f"{self.target}?effort={effort}"
             if self.provider == "deepseek":
                 options["thinking"] = {"type": "disabled" if effort == "none" else "enabled"}
         return options
 
-    def record(self) -> dict[str, str]:
+    def record(self) -> dict[str, str | bool]:
         return {
             "grant": self.grant,
             "provider": self.provider,
             **({"instance": self.instance} if self.instance else {}),
             **({"destination_revision": self.destination_revision} if self.destination_revision else {}),
+            **({"listed_effort": True} if self.listed_effort else {}),
         }
 
     def destination_bindings(self) -> dict[str, str]:
@@ -131,12 +137,33 @@ WorkerRoute = MemberRoute | CodingPool
 def read_member_route(record: dict) -> WorkerRoute:
     if isinstance(record, dict):
         fields = set(record)
-        if fields in ({"grant", "provider"}, {"grant", "provider", "instance"},
-                      {"grant", "provider", "instance", "destination_revision"}):
+        native = fields - {"listed_effort"}
+        if native in ({"grant", "provider"}, {"grant", "provider", "instance"},
+                      {"grant", "provider", "instance", "destination_revision"}) and (
+            "listed_effort" not in record or record["listed_effort"] is True
+        ):
             return MemberRoute(**record)
         if fields == {"grant", "pool"} and (name := pool_grant(record["grant"])):
             return CodingPool.from_record(name, record["pool"])
     raise ValueError("Invalid swarm member route record")
+
+
+async def verify_worker_efforts(client, routes) -> None:
+    """Confirm provider-listed levels before writing a new swarm admission."""
+    required = {
+        (route.instance, route.model, split_worker_route(route.grant)[2])
+        for route in routes if isinstance(route, MemberRoute) and route.listed_effort
+    }
+    if not required:
+        return
+    from wairu.repl.model_catalog import native_openrouter_efforts
+    from wairu.repl.route_picker import model_effort_choices
+
+    listings = await native_openrouter_efforts(client, {(instance, model) for instance, model, _ in required})
+    for instance, model, effort in sorted(required):
+        choices = model_effort_choices(client, instance, model, advertised=listings.get((instance, model)) or ())
+        if effort not in choices:
+            raise ValueError(f"Worker effort {effort} is no longer listed for {instance}:{model} ({', '.join(choices)}).")
 
 
 def pinned_route(route: WorkerRoute | None) -> bool:

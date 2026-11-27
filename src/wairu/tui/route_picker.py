@@ -305,7 +305,9 @@ class RoutePicker:
         try:
             if self.assignment:
                 await self.close_draft()
-                self.draft_client = await prepare_saved_worker_route(self.session, saved, detached=True)
+                self.draft_client = await prepare_saved_worker_route(
+                    self.session, saved, detached=True, allow_listed_effort=True,
+                )
                 route = saved
             else:
                 route = await apply_named_route(self.session, saved)

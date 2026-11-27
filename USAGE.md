@@ -2036,6 +2036,13 @@ example, `openrouter:thinkingmachines/inkling-2-mini` keeps the embedded slash.
 Use Tab after `--route` for models and after `?effort=` for available effort
 levels. The older `INSTANCE/MODEL` spelling still works.
 
+For an official OpenRouter instance, **Refresh from provider** makes its listed
+reasoning levels available in the worker picker. The direct route syntax is
+`INSTANCE:team/model?effort=high`. Wairu validates a level available only through
+the catalog before creating a batch and before retrying a saved worker. If the
+level is withdrawn, the request stops before dispatch and the saved generation
+stays available for inspection.
+
 Ask Wairu to review two files, with Kimi reviewing the first and DeepSeek the second.
 On the approval screen, the `agent_swarm` arguments should include
 `"member_models": ["kimi/modelA", "deepseek/modelB"]` alongside the two items. A single

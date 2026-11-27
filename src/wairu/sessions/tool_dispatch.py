@@ -167,7 +167,9 @@ from wairu.sessions.swarm_streams import (
     STEERING_GUIDANCE,
     RecordedWorkerTurn,
 )
-from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, worker_replay_config
+from wairu.sessions.swarm_routes import (
+    MemberRoute, RouteEvidenceError, read_member_route, verify_worker_efforts, worker_replay_config,
+)
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.tool_artifacts import (
     MODEL_SPILL_MINIMUM,
@@ -4925,6 +4927,9 @@ class ToolDispatcher:
                     swarm_launch = await asyncio.to_thread(
                         prepare_review_launch, receipts, step, call, self._llmcore, self.last_service or {}, readers, swarm_jobs,
                         credential_check=credential_check,
+                    )
+                    await verify_worker_efforts(
+                        self._llmcore, map(read_member_route, swarm_launch.arguments["routes"].values()),
                     )
                 except DetachedReviewCredentialsError as exc:
                     round_results.append(await self._background_review_problem(call, ref, str(exc)))

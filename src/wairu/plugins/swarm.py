@@ -84,6 +84,7 @@ from wairu.sessions.swarm_routes import (
     pool_grant,
     read_member_route,
     split_worker_route,
+    verify_worker_efforts,
 )
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import (
@@ -309,7 +310,10 @@ class LocalSwarm:
         if enabled and worker_default is not None:
             saved = read_member_route(worker_default) if isinstance(worker_default, dict) else None
             grant = saved.grant if saved is not None else worker_default
-            default_route = self._bind_worker_default(grant, routes or (), worker_preset, budget_id, guarded_streams)
+            default_route = self._bind_worker_default(
+                grant, routes or (), worker_preset, budget_id, guarded_streams,
+                listed_effort=isinstance(saved, MemberRoute) and saved.listed_effort,
+            )
             if saved is not None and default_route != saved:
                 raise ValueError("The recorded default worker route changed after admission")
         if enabled and nested_reviewers is not None:
@@ -371,7 +375,10 @@ class LocalSwarm:
                 pin_destination = guarded_streams or bool(
                     isinstance(saved_route, MemberRoute) and saved_route.destination_revision
                 )
-                preset_pins[grant] = self._preview_route(grant, output_limit, guarded_streams, pin_destination=pin_destination)
+                preset_pins[grant] = self._preview_route(
+                    grant, output_limit, guarded_streams, pin_destination=pin_destination,
+                    listed_effort=isinstance(saved_route, MemberRoute) and saved_route.listed_effort,
+                )
             if not saved_pins and not guarded_streams:
                 preset_pins = dict(zip(preset_pins, self._pin_direct_worker_destinations(preset_pins.values()), strict=True))
         if profiles and not all(pinned_route(route) for route in preset_pins.values()):
@@ -816,16 +823,20 @@ class LocalSwarm:
         resolved = {}
         for grant in dict.fromkeys(choices):
             expected = default if not inherited and default and grant == default.grant else self._preset_routes.get(grant)
-            route = self._preview_route(grant, limit, guarded_stream, pin_destination=bool(
-                isinstance(expected, MemberRoute) and expected.destination_revision,
-            ))
+            native = isinstance(expected, MemberRoute)
+            route = self._preview_route(
+                grant, limit, guarded_stream, pin_destination=bool(native and expected.destination_revision),
+                listed_effort=native and expected.listed_effort,
+            )
             if expected is not None and route != expected:
                 raise ValueError(f"The admitted worker route changed for {grant}")
             resolved[grant] = route
         return [resolved[grant] for grant in choices]
 
-    def _preview_route(self, grant, limit, guarded, *, pin_destination=False):
+    def _preview_route(self, grant, limit, guarded, *, pin_destination=False, listed_effort=False):
         route = self.plugin.preview_member_route(grant, limit, **({"guarded_stream": True} if guarded else {}))
+        if listed_effort and isinstance(route, MemberRoute):
+            route = replace(route, listed_effort=True)
         if pin_destination and isinstance(route, MemberRoute):
             return replace(route, destination_revision=checked_destination(self.dispatcher._llmcore, route.target))
         return route
@@ -849,7 +860,7 @@ class LocalSwarm:
             pinned.append(route)
         return pinned
 
-    def _bind_worker_default(self, grant, routes, preset, budget, guarded) -> MemberRoute:
+    def _bind_worker_default(self, grant, routes, preset, budget, guarded, *, listed_effort=False) -> MemberRoute:
         grant = canonical_worker_route(grant)
         instance, _, _ = split_worker_route(grant)
         if preset:
@@ -857,7 +868,7 @@ class LocalSwarm:
         if routes and grant not in routes:
             raise ValueError("The current swarm grants exclude this route. Re-enable the swarm with a matching --route.")
         limit = BudgetLedger(self.journal, str(Path.cwd().resolve())).status(budget)["output_token_limit"] if budget else None
-        route = self._preview_route(grant, limit, guarded, pin_destination=guarded)
+        route = self._preview_route(grant, limit, guarded, pin_destination=guarded, listed_effort=listed_effort)
         if not isinstance(route, MemberRoute) or route.instance != instance:
             raise ValueError("The worker requires an exact configured model instance")
         return route
@@ -891,11 +902,16 @@ class LocalSwarm:
             raise ValueError(
                 "The original configured route now resolves to a different provider or instance"
             )
-        if isinstance(route, MemberRoute) and route.destination_revision:
-            destination = resolved.destination_revision or checked_destination(self.dispatcher._llmcore, route.target)
-            if destination != route.destination_revision:
-                raise ValueError("The admitted worker destination changed")
-            return route
+        if isinstance(route, MemberRoute):
+            if resolved.listed_effort and not route.listed_effort:
+                raise ValueError("The admitted worker effort no longer has its original parameter contract")
+            if route.destination_revision:
+                destination = resolved.destination_revision or checked_destination(self.dispatcher._llmcore, route.target)
+                if destination != route.destination_revision:
+                    raise ValueError("The admitted worker destination changed")
+                return route
+            if route.listed_effort:
+                return replace(resolved, listed_effort=True)
         return resolved
 
     async def _continuations(self, receipt, requests, policy, budget_id, scoped):
@@ -1311,6 +1327,7 @@ class LocalSwarm:
                 elif not guarded and routes and len(sources) < len(routes) and not (self.worker_preset or _wake_request):
                     fresh_routes = await asyncio.to_thread(self._pin_direct_worker_destinations, routes[len(sources):])
                     routes = routes[:len(sources)] + fresh_routes
+                await verify_worker_efforts(self.dispatcher._llmcore, routes)
                 if assignments or writers:
                     target = None
                     if tower_launch:
@@ -1788,6 +1805,7 @@ class LocalSwarm:
                             await self.plugin.verify_review_prefix(source["history"])
                 if destinations := (manifest.get("operator_submission") or {}).get("destinations"):
                     await asyncio.to_thread(self._require_background_destinations, routes, destinations)
+                await verify_worker_efforts(self.dispatcher._llmcore, routes)
                 items = [m["item"] for m in selected]
                 prompts = (
                     [manifest["member_prompts"][n - 1] for n in ordinals]

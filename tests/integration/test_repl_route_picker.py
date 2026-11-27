@@ -967,6 +967,114 @@ async def test_council_pins_live_openrouter_effort_and_refuses_a_changed_listing
         assert wire["reasoning_effort"] == "high" and not fake.failures
 
 
+async def test_worker_openrouter_effort_is_checked_at_launch_and_cold_retry(tmp_path, monkeypatch):
+    from llmcore.providers import openai_provider, openrouter_provider
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+    from wairu.repl.route_picker import apply_worker_route, worker_effort_choices
+    from wairu.sessions.swarm_receipts import read_swarm
+
+    instance = "gateway"
+    model = "team/live-worker-effort"
+    parent_model = "team/parent-chat"
+    target = f"{instance}:{model}?effort=high"
+    levels = ["high", "low"]
+    hold, release = threading.Event(), threading.Event()
+
+    class Reviews(Script):
+        def answer(self, body):
+            assert body["model"] == model and body["reasoning_effort"] == "high"
+            prompt = body["messages"][-1]["content"]
+            if "slow" in prompt and not hold.is_set():
+                def finish():
+                    hold.set()
+                    release.wait(20)
+                    return "Late review. GOAL_COMPLETE"
+
+                return finish
+            return "Verified review. GOAL_COMPLETE"
+
+    class Catalog(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            if self.command != "GET":
+                return True
+            assert self.headers.get("Authorization") is None
+            self.send(200, "application/json", json.dumps({
+                "data": [{"id": model, "context_length": 65536, "reasoning": {"supported_efforts": levels}}],
+            }))
+            return False
+
+    fake = Reviews()
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Catalog)
+    with replacement.serve(fake) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup=instance, name=instance,
+                                 adapter="openrouter", model=parent_model)
+        official = openrouter_provider.OPENROUTER_BASE_URL
+        config.write_text(config.read_text().replace(f"{base}/v1", official).replace(
+            'thinking="disabled"', 'responses_api="never"',
+        ))
+        monkeypatch.setattr(openrouter_provider, "OPENROUTER_MODELS_URL", f"{base}/v1/models")
+        sdk = openai_provider.AsyncOpenAI
+        monkeypatch.setattr(openai_provider, "AsyncOpenAI", lambda **kw: sdk(**{**kw, "base_url": f"{base}/v1"}))
+
+        session = REPLSession(config_path=config, provider=instance, model=parent_model, enable_tui=False)
+        await session.initialize()
+        try:
+            assert worker_effort_choices(session, instance, model) == ("default",)
+            choice = await apply_worker_route(session, instance, model, effort="high")
+            assert choice.effort == "high" and session.model == parent_model
+            assert worker_effort_choices(session, instance, model) == ("default", "low", "high")
+        finally:
+            await session.cleanup()
+
+        manifest = tmp_path / "reviews.json"
+        manifest.write_text(json.dumps({
+            "description": "Review", "prompt_template": "Check {{item}}",
+            "items": ["slow", "fast"], "model": target,
+        }))
+        journal = default_journal()
+
+        async def invoke(*args):
+            return await asyncio.to_thread(CliRunner().invoke, app, ["--config", str(config), "swarm", *args])
+
+        launch = ("run", "--manifest", str(manifest), "--member-timeout", "2")
+        levels[:] = ["low"]
+        rejected = await invoke(*launch)
+        assert rejected.exit_code != 0 and "no longer listed" in rejected.output
+        assert not fake.requests and not journal.streams(str(tmp_path), "swarm")
+        levels.append("high")
+        try:
+            started = await invoke(*launch)
+            if started.exit_code:
+                pytest.fail(started.output, pytrace=False)
+            partial = json.loads(started.stdout)
+            batch = partial["batch_id"]
+            assert hold.is_set() and partial["members"][1]["state"] == "completed"
+            assert partial["members"][0]["result"]["timed_out"] is True
+            assert all(member["requested_route"]["listed_effort"] is True for member in partial["members"])
+            assert len(fake.requests) == 2
+        finally:
+            release.set()
+
+        retry = ("resume", batch, "--generation", "1", "--member", "1", "--retry-unknown", "--restart")
+        levels[:] = ["low"]
+        rejected = await invoke(*retry)
+        assert rejected.exit_code != 0 and "no longer listed" in rejected.output
+        assert read_swarm(journal, str(tmp_path), batch)["generation"] == 1
+        assert len(fake.requests) == 2
+        levels.append("high")
+        resumed = await invoke(*retry)
+        if resumed.exit_code:
+            pytest.fail(resumed.output, pytrace=False)
+        settled = json.loads(resumed.stdout)
+        assert settled["generation"] == 2 and settled["state"] == "completed"
+        assert settled["members"][1] == partial["members"][1]
+        assert len(fake.requests) == 3 and not fake.failures
+
+
 @pytest.mark.parametrize(("launcher", "provider", "env_name", "separator", "model"), [
     ("wairu", "openai", "OPENAI_API_KEY", "/", "gpt-6-luna"),
     ("wairu-next", "openai", "OPENAI_API_KEY", "/", "gpt-6-luna"),
