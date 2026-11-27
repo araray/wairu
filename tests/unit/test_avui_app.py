@@ -671,6 +671,17 @@ async def test_composer_queues_only_submitted_prompts_and_can_remove_and_resume_
         await wait_for(lambda: "3 waiting" in backend.plain_text())
         removed = host.followups.entries[1]
         await submit(f"/queue remove {removed.turn_id[:8]}")
+        later = host.followups.entries[1]
+        await submit(f"/queue edit {later.turn_id[:8]}")
+        await wait_for(lambda: host.followup_editor is not None)
+        editor = host.followup_editor.children[1]
+        assert editor.value == "Keep this later follow-up"
+        edited = "Run this FIRST\nCompare the result"
+        editor.set_text(edited)
+        assert editor.submit()
+        await wait_for(lambda: host.followup_editor is None)
+        assert host.followups.entries[1].turn_id == later.turn_id
+        await submit(f"/queue move {later.turn_id[:8]} 1")
         await submit("/queue pause")
         await wait_for(lambda: "2 paused" in backend.plain_text())
         await submit("/allow 1")
@@ -678,8 +689,8 @@ async def test_composer_queues_only_submitted_prompts_and_can_remove_and_resume_
         assert sent == ["First turn"]
         await submit("/queue resume")
         host.composer.set_text("An unsent draft")
-        await wait_for(lambda: "Finished Keep this later follow-up" in backend.plain_text())
-        assert sent == ["First turn", "Keep this follow-up", "Keep this later follow-up"]
+        await wait_for(lambda: "Finished Keep this follow-up" in backend.plain_text())
+        assert sent == ["First turn", edited, "Keep this follow-up"]
         assert host.composer.value == "An unsent draft"
         assert len(host.followups.entries) == 0 and host.followup_status.text == ""
     finally:

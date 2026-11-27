@@ -2073,17 +2073,20 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("queue", options=("list", "pause", "resume", "remove"),
-             help="Inspect, pause, resume, or remove a pending AVUI follow-up. /queue [list|pause|resume|remove ID]")
+    @command("queue", options=("list", "pause", "resume", "remove", "move", "edit"),
+             help="Manage waiting follow-ups. /queue [list|pause|resume|remove ID|move ID POSITION|edit ID [TEXT]]. "
+                  "Omit TEXT in AVUI to open the editor.")
     async def _cmd_queue(self, args: str) -> bool:
         from wairu.sessions.followups import format_followups, parse_queue_command
 
         try:
-            action, identifier = parse_queue_command(args)
+            action, identifier, value = parse_queue_command(args)
             queue = self.session.recorded_followup_queue()
             if queue is None:
                 raise ValueError("Follow-ups run in AVUI. Reopen the same recorded Lite session to run saved prompts.")
-            message = format_followups(await asyncio.to_thread(queue.update, action, identifier))
+            if action == "edit" and value is None:
+                raise ValueError("Use /queue edit ID TEXT here, or open the editor in AVUI.")
+            message = format_followups(await asyncio.to_thread(queue.update, action, identifier, value))
         except (OSError, ValueError, sqlite3.Error) as exc:
             message = str(exc)
         console.print(message, markup=False, highlight=False)

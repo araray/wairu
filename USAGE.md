@@ -7362,7 +7362,7 @@ message to the agent.
 | `/archive-review` | | Inspect the pre-turn prefix and any unconfirmed effects |
 | `/archive CURSOR` | | Continue from the reviewed pre-turn prefix |
 | `/tools` | `all`, `checks [TURN [CALL_NUMBER]]`, `explain TOOL`, `search TERMS`, `sources [SOURCE]`, `saved [TURN [SEQUENCE]]` | Inspect shell results, tool inventories, and integration readiness |
-| `/queue [list\|pause\|resume\|remove ID]` | | Manage next-turn prompts in the AVUI terminal |
+| `/queue [list\|pause\|resume\|remove ID\|move ID POSITION\|edit ID [TEXT]]` | | Manage next-turn prompts in the AVUI terminal |
 | `/cancel` | | Stop the active AVUI turn and pause waiting follow-ups |
 | `/editor [COMMAND\|auto]` | | Show or choose the external editor for this AVUI terminal |
 | `/attach PATH [PATH ...]` | | Stage image files and add workspace references to an AVUI draft |
@@ -7530,6 +7530,11 @@ route and tool permissions. An unsent draft stays in the composer. The queue
 holds up to 16 prompts of at most 32 KiB of UTF-8 text each.
 
 - `/queue` lists the pending prompts and their short IDs.
+- `/queue edit ID` opens a waiting prompt in the AVUI editor. Enter saves it
+  and Esc cancels. Use `/queue edit ID TEXT` to replace the text inline.
+  The prompt keeps its ID and attached images.
+- `/queue move ID POSITION` changes the order. Use `1` to put a prompt first.
+  Text and order changes survive restart in recorded Lite sessions.
 - `/queue remove ID` withdraws one pending prompt.
 - `/queue pause` holds the waiting prompts. `/queue resume` lets them run
   again when chat is idle. `/cancel` interrupts the current turn and pauses

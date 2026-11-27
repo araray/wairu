@@ -1,4 +1,4 @@
-"""Private FIFO of explicitly submitted next-turn prompts."""
+"""Private queue of explicitly submitted next-turn prompts."""
 
 import json
 from dataclasses import dataclass
@@ -22,6 +22,10 @@ class Followup:
     text: str
     state: str = "queued"
     image_count: int = 0
+
+
+class StaleFollowup(JournalConflict):
+    """The selected entry can no longer start as reviewed."""
 
 
 def _exists(db):
@@ -83,14 +87,42 @@ def select_followup(entries, identifier):
 
 
 def parse_queue_command(arguments):
-    parts = arguments.lower().split()
+    parts = arguments.split(maxsplit=2)
     if not parts:
-        return "list", ""
-    if parts in (["list"], ["pause"], ["resume"]):
-        return parts[0], ""
-    if len(parts) == 2 and parts[0] == "remove":
-        return "remove", parts[1]
-    raise ValueError("Use /queue [list|pause|resume|remove ID]")
+        return "list", "", None
+    action = parts[0].casefold()
+    if len(parts) == 1 and action in {"list", "pause", "resume"}:
+        return action, "", None
+    if len(parts) == 2 and action == "remove":
+        return action, parts[1], None
+    if action == "edit" and len(parts) >= 2:
+        return action, parts[1], parts[2] if len(parts) == 3 else None
+    if action == "move" and len(parts) == 3:
+        position = parts[2].strip()
+        if not (position.isascii() and position.isdecimal() and len(position) <= 2
+                and 1 <= int(position) <= MAX_FOLLOWUPS):
+            raise ValueError(f"Use a queue position from 1 to {MAX_FOLLOWUPS}.")
+        return action, parts[1], int(position)
+    raise ValueError("Use /queue [list|pause|resume|remove ID|move ID POSITION|edit ID [TEXT]]")
+
+
+def edited_followup(entries, selected, text):
+    validate_prompt(text)
+    if text.lstrip().startswith("/"):
+        raise ValueError("Enter a chat prompt for the follow-up.")
+    entry = select_followup(entries, selected.turn_id if isinstance(selected, Followup) else selected)
+    if isinstance(selected, Followup) and selected != entry:
+        raise JournalConflict("The queued prompt changed. Open it again to edit.")
+    return entry
+
+
+def move_followup(entries, identifier, position):
+    entry = select_followup(entries, identifier)
+    if type(position) is not int or not 1 <= position <= len(entries):
+        raise ValueError(f"Use a queue position from 1 to {len(entries)}.")
+    ordered = [item for item in entries if item != entry]
+    ordered.insert(position - 1, entry)
+    return ordered
 
 
 def format_followups(entries):
@@ -98,13 +130,13 @@ def format_followups(entries):
         return "No follow-ups waiting."
     state = "paused" if entries[0].state == "paused" else "waiting"
     lines = [f"Follow-ups · {state}"]
-    for entry in entries:
+    for number, entry in enumerate(entries, 1):
         preview = " ".join(entry.text.split())
         preview = "".join(char for char in preview if char.isprintable())
         image_count = (
             f" · {entry.image_count} {'image' if entry.image_count == 1 else 'images'}" if entry.image_count else ""
         )
-        lines.append(f"{entry.turn_id[:8]}  {preview[:120]}" + ("…" if len(preview) > 120 else "") + image_count)
+        lines.append(f"{number}. {entry.turn_id[:8]}  {preview[:120]}" + ("…" if len(preview) > 120 else "") + image_count)
     return "\n".join(lines)
 
 
@@ -155,23 +187,44 @@ class ConversationFollowups:
             db.execute("BEGIN")
             pending = _entries(db, *self.scope) if _exists(db) else []
             if not pending or pending[0] != selected or selected.state != "queued":
-                raise JournalConflict("The follow-up is no longer ready")
-            payload = db.execute("SELECT body FROM coding_followup_images WHERE turn_id=?", (selected.turn_id,)).fetchone() if (
-                selected.image_count
-            ) else None
-            images = json.loads(payload["body"])["images"] if payload else []
+                raise StaleFollowup("The follow-up is no longer ready")
+            images = _saved_images(db, selected)
             _verify_submission(db, selected, selected.text, images)
         return images
 
-    def update(self, action, identifier=""):
+    def edit(self, selected, text):
+        with self.journal.transaction(write=True) as db:
+            entries = _entries(db, *self.scope) if _exists(db) else []
+            entry = edited_followup(entries, selected, text)
+            images = _saved_images(db, entry)
+            _verify_submission(db, entry, entry.text, images)
+            digest = contract_digest(_submission(text, images))
+            db.execute("UPDATE coding_followups SET text=?,digest=? WHERE turn_id=?", (text, digest, entry.turn_id))
+            return _entries(db, *self.scope)
+
+    def update(self, action, identifier="", value=None):
         if action == "list":
             return self.entries()
+        if action == "edit":
+            return self.edit(identifier, value)
         with self.journal.transaction(write=True) as db:
             entries = _entries(db, *self.scope) if _exists(db) else []
             if action == "remove":
                 selected = select_followup(entries, identifier)
                 db.execute("UPDATE coding_followups SET state='removed',text=NULL WHERE turn_id=?", (selected.turn_id,))
                 _drop_images(db, selected.turn_id)
+            elif action == "move":
+                ordered = move_followup(entries, identifier, value)
+                if ordered != entries:
+                    positions = [row[0] for row in db.execute(
+                        "SELECT position FROM coding_followups WHERE workspace=? AND parent=? "
+                        "AND state IN ('queued','paused') ORDER BY position", self.scope,
+                    )]
+                    # Vacate the positive positions before reusing them. Image rows keep their turn IDs.
+                    db.executemany("UPDATE coding_followups SET position=-position WHERE turn_id=?",
+                                   ((entry.turn_id,) for entry in entries))
+                    db.executemany("UPDATE coding_followups SET position=? WHERE turn_id=?",
+                                   ((slot, entry.turn_id) for slot, entry in zip(positions, ordered, strict=True)))
             elif action == "pause":
                 pause_followups(db, *self.scope)
             elif entries and action == "resume":
@@ -180,6 +233,13 @@ class ConversationFollowups:
                     self.scope,
                 )
             return _entries(db, *self.scope) if entries else []
+
+
+def _saved_images(db, entry):
+    if not entry.image_count:
+        return []
+    payload = db.execute("SELECT body FROM coding_followup_images WHERE turn_id=?", (entry.turn_id,)).fetchone()
+    return json.loads(payload["body"])["images"] if payload else []
 
 
 def _verify_submission(db, selected, text, images):
@@ -195,7 +255,7 @@ def bind_followup(db, workspace, parent, turn_id, display_prompt, selected, imag
         not pending or pending[0] != selected or selected.state != "queued"
         or selected.turn_id != turn_id or selected.text != display_prompt
     ):
-        raise JournalConflict("The follow-up changed, was paused, or is no longer first in the queue")
+        raise StaleFollowup("The follow-up changed, was paused, or is no longer first in the queue")
     _verify_submission(db, selected, display_prompt, images)
     db.execute("UPDATE coding_followups SET state='admitted',text=NULL WHERE turn_id=?", (turn_id,))
     _drop_images(db, turn_id)

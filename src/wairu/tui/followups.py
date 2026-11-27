@@ -3,7 +3,14 @@
 import asyncio
 from dataclasses import replace
 
-from wairu.sessions.followups import MAX_FOLLOWUPS, Followup, select_followup, validate_prompt
+from wairu.sessions.followups import (
+    MAX_FOLLOWUPS,
+    Followup,
+    edited_followup,
+    move_followup,
+    select_followup,
+    validate_prompt,
+)
 
 
 class TerminalFollowups:
@@ -38,14 +45,27 @@ class TerminalFollowups:
                 if images:
                     self._live_images[turn_id] = tuple(images)
 
-    async def update(self, action, identifier=""):
+    async def edit(self, selected, text):
         async with self._lock:
             if self.store is not None:
-                self._refresh(await asyncio.to_thread(self.store.update, action, identifier))
+                self._refresh(await asyncio.to_thread(self.store.edit, selected, text))
+            else:
+                current = edited_followup(self.entries, selected, text)
+                self.entries[self.entries.index(current)] = replace(current, text=text)
+
+    async def update(self, action, identifier="", value=None):
+        if action == "edit":
+            await self.edit(identifier, value)
+            return
+        async with self._lock:
+            if self.store is not None:
+                self._refresh(await asyncio.to_thread(self.store.update, action, identifier, value))
             elif action == "remove":
                 entry = select_followup(self.entries, identifier)
                 self.entries.remove(entry)
                 self._live_images.pop(entry.turn_id, None)
+            elif action == "move":
+                self.entries = move_followup(self.entries, identifier, value)
             elif action in ("pause", "resume"):
                 state = "paused" if action == "pause" else "queued"
                 self.entries = [replace(entry, state=state) for entry in self.entries]

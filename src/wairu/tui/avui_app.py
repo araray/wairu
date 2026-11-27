@@ -56,7 +56,7 @@ from wairu.repl.usage_stats import (
     usage_rows,
     usage_turn_number,
 )
-from wairu.sessions.followups import format_followups, parse_queue_command
+from wairu.sessions.followups import StaleFollowup, format_followups, parse_queue_command, select_followup
 from wairu.sessions.handoff_images import VisionRouteUnavailable
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import ProcessJobs
@@ -203,6 +203,7 @@ class WairuAvui:
         self.swarm_launch_view = None
         self.job_output = None
         self.managed_jobs = None
+        self.followup_editor = None
         self.task_browser = None
         self.swarm_comparison = None
         self.swarm_assignment = None
@@ -489,7 +490,7 @@ class WairuAvui:
             self._request_cancel(done)
             return
         elif token == "queue":
-            args = command.split(maxsplit=1)
+            args = draft.split(maxsplit=1)
             self._start_queue_action(self._queue_command, done, args[1] if len(args) > 1 else "")
             return
         elif token == "steer":
@@ -1344,11 +1345,58 @@ class WairuAvui:
             raise ValueError("The clipboard has no supported text or image")
 
     async def _queue_command(self, args):
-        action, identifier = parse_queue_command(args)
-        await self.followups.update(action, identifier)
+        action, identifier, value = parse_queue_command(args)
+        if action == "edit" and value is None:
+            await self._open_followup_editor(identifier)
+            return
+        await self.followups.update(action, identifier, value)
         if action == "resume" or not self.followups.entries:
             self.followup_blocked = False
         self._show_report(format_followups(self.followups.entries))
+
+    async def _open_followup_editor(self, identifier):
+        from avui.widgets import AgentComposer, AgentComposerConfig
+
+        if self._inspection_open():
+            raise ValueError("Close the current view before editing a queued prompt.")
+        await self.followups.update("list")
+        selected = select_followup(self.followups.entries, identifier)
+        if self._closing:
+            return
+        title = f"Edit queued prompt {selected.turn_id[:8]}"
+        if selected.image_count:
+            title += f" · {selected.image_count} attached {'image' if selected.image_count == 1 else 'images'}"
+        editor = AgentComposer(WidgetConfig("followup-prompt", focusable=True), AgentComposerConfig(persist_history=False))
+        editor.set_text(selected.text)
+        if editor.value != selected.text:
+            raise ValueError("That queued prompt could not be opened in the editor.")
+        hint = Label("Enter saves · Ctrl+J inserts a newline · Esc cancels")
+        view = Stack(Label(title), editor, hint, id="followup-editor")
+        view.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
+
+        def submit(text, done):
+            def complete(ok, message):
+                done(ok, message)
+                if not ok:
+                    hint.set_text(plain_output(message))
+
+            self._start_queue_action(self._save_followup_edit, complete, view, selected, text)
+
+        editor.set_submission_handler(submit)
+        self._mount_view(view, editor)
+        self.followup_editor = view
+
+    async def _save_followup_edit(self, view, selected, text):
+        if self.followup_editor is not view:
+            raise ValueError("Open the queued prompt again to edit it.")
+        await self.followups.edit(selected, text)
+        self._show_report(format_followups(self.followups.entries))
+        asyncio.get_running_loop().call_soon(self._close_followup_editor, view)
+
+    def _close_followup_editor(self, view):
+        if self.followup_editor is view and self.surface.tree is not None:
+            self.followup_editor = None
+            self._unmount_view(view)
 
     async def _control_conversation_goal(self, action):
         self._show_report(await self.session.conversation_goal_command(action))
@@ -1495,7 +1543,7 @@ class WairuAvui:
                                                 self.settings_view, self.recovery_view, self.council_retry_view, self.rewind_view,
                                                 self.swarm_launch_view, self.swarm_comparison, self.swarm_assignment, self.swarm_history,
                                                 self.swarm_roster, self.council_history, self.artifact_browser,
-                                                self.artifact_library))
+                                                self.artifact_library, self.followup_editor))
 
     def _draft_files(self):
         from wairu.workspace_instructions import instruction_scope
@@ -2161,6 +2209,13 @@ class WairuAvui:
             context.prevent_default()
             context.stop_propagation()
             asyncio.get_running_loop().call_soon(self._close_settings)
+            return
+        if key in ("Esc", "Escape") and self.followup_editor is not None:
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            if not self._queue_busy():
+                asyncio.get_running_loop().call_soon(self._close_followup_editor, self.followup_editor)
             return
         if key in ("Esc", "Escape") and self.side_chat is not None:
             context.mark_handled()
@@ -3920,6 +3975,8 @@ class WairuAvui:
         self._opening_followup = request.turn_id
         try:
             return await self.session.run_recorded_followup(request)
+        except StaleFollowup:
+            return None  # Refresh and allow the newly selected head to start.
         except asyncio.CancelledError:
             self._settle_stream(TranscriptStatus.CANCELLED)
             self.status.set_text("Turn cancelled")

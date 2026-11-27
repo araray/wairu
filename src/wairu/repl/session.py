@@ -48,6 +48,7 @@ from wairu.repl.provider_attempt import LastProviderAttempt, ProviderAttempt, pr
 from wairu.sessions import signals as _signals
 from wairu.sessions.coding_archive import storage_binding, verify_archive_binding
 from wairu.sessions.coding_pool import CodingPool, bind_coding_pool, prepare_coding_pool
+from wairu.sessions.followups import StaleFollowup
 from wairu.sessions.coding_receipts import (
     GRIMOIRE_SKILLDOC_PROFILE,
     RECORDED_PROJECT_BINDING,
@@ -931,6 +932,10 @@ class REPLSession:
             self._show_usage_footer()
             return not isinstance(response, _UnavailableReply)
 
+        except StaleFollowup:
+            if renderer is not None:
+                renderer.stop()
+            raise
         except UnsettledTurn as e:
             if renderer is not None:
                 renderer.stop()

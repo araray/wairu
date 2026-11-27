@@ -6,7 +6,7 @@ import pytest
 
 from wairu.repl.session import REPLSession
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn
-from wairu.sessions.followups import ConversationFollowups, bind_followup
+from wairu.sessions.followups import ConversationFollowups, StaleFollowup, bind_followup
 from wairu.sessions.handoff_images import read_draft_image
 from wairu.sessions.journal import JournalConflict, SessionJournal
 
@@ -90,6 +90,42 @@ async def test_followup_admission_must_claim_the_exact_images(tmp_path):
     queue.update("remove", discarded.turn_id)
     with journal.transaction() as db:
         assert db.execute("SELECT count(*) FROM coding_followup_images").fetchone()[0] == 0
+
+
+async def test_followup_edits_and_moves_keep_identity_scope_and_image_bytes(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    queue = ConversationFollowups(journal, workspace, "owner")
+    other = ConversationFollowups(journal, workspace, "other")
+    image = {"data": "YWJj", "media_type": "image/png"}
+    [first] = queue.add(uuid4().hex, "First prompt")
+    [foreign] = other.add(uuid4().hex, "Other conversation")
+    _, second = queue.add(uuid4().hex, "Look at this image", [image])
+    assert queue.update("move", second.turn_id[:8], 1) == [second, first]
+    assert other.entries() == [foreign]
+    with pytest.raises(StaleFollowup, match="no longer ready"):
+        queue.images_for(first)
+    assert queue.images_for(second) == [image]
+
+    text = "Look at this IMAGE\nCompare the two lines.  "
+    edited, next_ = queue.edit(second, text)
+    assert (edited.turn_id, edited.text, edited.image_count, next_) == (second.turn_id, text, 1, first)
+    reopened = ConversationFollowups(SessionJournal(journal.path.parent), workspace, "owner")
+    assert reopened.entries() == [edited, first] and reopened.images_for(edited) == [image]
+    with pytest.raises(JournalConflict, match="queued prompt changed"):
+        reopened.edit(second, "Stale operator edit")
+    with pytest.raises(ValueError, match="Enter a chat prompt"):
+        queue.update("edit", first.turn_id, "/quit")
+    with pytest.raises(ValueError, match="position from 1 to 2"):
+        queue.update("move", first.turn_id, 3)
+
+    turn = CodingReceipts(journal, workspace, edited.turn_id, parent="owner")
+    options = {"attachments": [image], "require_attachments": True}
+    with pytest.raises(StaleFollowup):
+        await turn.open_interactive(submission=second, llmcore_session_id="owner", display_prompt=second.text, options=options)
+    await turn.open_interactive(submission=edited, llmcore_session_id="owner", display_prompt=text, options=options)
+    assert turn.opened["display_prompt"] == text and turn.opened["options"]["attachments"] == [image]
+    assert queue.entries() == [first] and other.entries() == [foreign]
 
 
 def test_draft_image_uses_the_file_content_instead_of_its_extension(tmp_path):
