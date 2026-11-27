@@ -149,6 +149,14 @@ class _DarwinEffortRoute:
         return await self._manager.chat_completion_with_retry(provider, model=model, **{**kwargs, **self._options})
 
 
+class DarwinRunLimit(BaseException):
+    """Unwind to Wairu without being treated as a failed model call by llmcore."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
 class _MeteredDarwinProvider:
     def __init__(self, provider: Any, usage: DarwinUsage, instance: str | None, request: Any):
         self._provider = provider
@@ -160,6 +168,7 @@ class _MeteredDarwinProvider:
         return getattr(self._provider, name)
 
     async def chat_completion(self, *, model: str, **kwargs: Any) -> Any:
+        self._usage.admit()
         response = None
         failure = None
         try:
@@ -200,6 +209,7 @@ class _MeteredDarwinProviderManager:
         usage = _usage_observer.get()
         if usage is None:
             return await self._manager.chat_completion_with_retry(provider, **kwargs)
+        remaining = usage.admit()
         trace = usage.trace
         phase = kwargs.get("operation", "").removeprefix("cognitive.")
         with trace.attempt(len(kwargs.get("tools") or ()), 0, 0, darwin_phase=phase) if trace else nullcontext():
@@ -215,7 +225,16 @@ class _MeteredDarwinProviderManager:
                 if callable(configured_name := getattr(self._manager, "configured_name", None)):
                     instance = configured_name(provider)
             wrapped = _MeteredDarwinProvider(provider, usage, instance, request)
-            return await self._manager.chat_completion_with_retry(wrapped, **kwargs)
+            # Cover retry delays as well as the adapter await. A provider's
+            # own TimeoutError retains its meaning unless our deadline fired.
+            deadline = asyncio.timeout(remaining)
+            try:
+                async with deadline:
+                    return await self._manager.chat_completion_with_retry(wrapped, **kwargs)
+            except TimeoutError:
+                if deadline.expired():
+                    raise DarwinRunLimit("deadline") from None
+                raise
 
 
 def keep_wairu_tool_catalog(manager: Any) -> None:
@@ -394,12 +413,17 @@ class DarwinUsage:
     def __init__(
         self, tally: UsageTally | None = None, *, trace: TraceRecorder | None = None,
         observer_factory: Callable[..., Any] | None = None,
+        admission: Callable[[], float | None] | None = None,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
         self.trace = trace
         self.observer_factory = observer_factory
         self.failure: dict[str, Any] | None = None
+        self._admission = admission
+
+    def admit(self) -> float | None:
+        return self._admission() if self._admission is not None else None
 
     @contextmanager
     def track(self):
@@ -856,6 +880,9 @@ def build_darwin_tool_handler(
             raise PermissionError(f"Tool '{name}' changed after registration. Use the current tool catalog.")
 
     async def handler(**arguments: Any) -> Any:
+        usage = _usage_observer.get()
+        if usage is not None:
+            usage.admit()
         risk = metadata["risk_level"]
         require_authority()
         try:
@@ -920,6 +947,8 @@ def build_darwin_tool_handler(
                 active.event("approval.granted")
 
         require_authority()
+        if usage is not None:
+            usage.admit()
         if active is not None:
             active.effect_started = True
             active.event("effect.started")

@@ -751,6 +751,13 @@ async def _run_autonomous(
                                 error=result.get("phase") == "error",
                             )
 
+                        termination = result.get("stop_reason")
+                        if termination in ("deadline", "cost_limit"):
+                            stop_reason = termination
+                            console.print("[yellow]Deadline reached[/yellow]" if termination == "deadline"
+                                          else "[yellow]Cost limit reached[/yellow]")
+                            break
+
                         # Check if goal is complete
                         if result.get("goal_complete", False):
                             stop_reason = "goal_complete"
@@ -1293,11 +1300,12 @@ async def _run_darwin_streaming_loop(
 
                     # Wairu-side limits at the update boundary: breaking out
                     # closes the stream generator (and llmcore's underneath).
-                    if datetime.now(timezone.utc) >= deadline:
+                    termination = result.get("stop_reason")
+                    if termination == "deadline" or datetime.now(timezone.utc) >= deadline:
                         stop_reason = "deadline"
                         console.print("[yellow]Deadline reached[/yellow]")
                         break
-                    if total_cost >= max_cost:
+                    if termination == "cost_limit" or total_cost >= max_cost:
                         stop_reason = "cost_limit"
                         console.print("[yellow]Cost limit reached[/yellow]")
                         break

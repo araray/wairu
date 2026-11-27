@@ -737,6 +737,16 @@ class TestFlyStreamingLoop:
         assert outcome["iteration"] == 2
         assert outcome["total_cost"] == 12.0
 
+    @pytest.mark.parametrize("reason", ["deadline", "cost_limit"])
+    async def test_host_limit_is_terminal_at_the_cli_boundary(self, reason):
+        session = FakeStreamingSession([
+            [make_result(is_final=True, stop_reason=reason, needs_escalation=True)],
+            [make_result(goal_complete=True)],
+        ])
+        outcome = await self._run(session)
+        assert outcome["stop_reason"] == reason
+        assert outcome["iteration"] == 1 and len(session.stream_calls) == 1
+
     async def test_deadline_stops_before_streaming(self):
         from datetime import datetime, timedelta, timezone
 

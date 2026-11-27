@@ -2125,9 +2125,9 @@ class AutonomousSession:
         if self._darwin_manager is None:
             return self._darwin_unavailable_result()
 
-        from wairu.sessions.darwin_stream import DarwinUsage, record_darwin_usage
+        from wairu.sessions.darwin_stream import DarwinRunLimit, DarwinUsage, record_darwin_usage
 
-        usage = DarwinUsage()
+        usage = DarwinUsage(admission=lambda: self._admit_darwin(usage.summary()))
         try:
             self._darwin_pending_tool_approval = []
             self._reset_darwin_tool_results()
@@ -2155,6 +2155,7 @@ class AutonomousSession:
 
             try:
                 with usage.track():
+                    usage.admit()
                     result = await self._darwin_manager.run(**run_kwargs)
                 result_agent_state = self._result_value(result, "agent_state", None)
                 if result_agent_state is not None:
@@ -2224,6 +2225,10 @@ class AutonomousSession:
                 result_dict["darwin_observability_events"] = observability_events
             self._apply_darwin_usage(result_dict, usage.summary())
             return result_dict
+        except DarwinRunLimit as stop:
+            result_dict = self._darwin_limit_result(stop.reason)
+            self._apply_darwin_usage(result_dict, usage.summary())
+            return result_dict
         except Exception as e:
             logger.exception("Darwin iteration failed")
             failure = {
@@ -2245,6 +2250,47 @@ class AutonomousSession:
             }
             self._apply_darwin_usage(failure, usage.summary())
             return failure
+
+    def _admit_darwin(self, unaccounted: dict) -> float | None:
+        from wairu.sessions.darwin_stream import DarwinRunLimit
+
+        remaining = None
+        if self.deadline is not None:
+            remaining = (self.deadline - datetime.now(self.deadline.tzinfo)).total_seconds()
+            if remaining <= 0:
+                raise DarwinRunLimit("deadline")
+        cost = self._total_cost + self._research_check_cost + (unaccounted["estimated_cost_usd"] or 0.0)
+        if cost >= self.max_cost_usd:
+            raise DarwinRunLimit("cost_limit")
+        return remaining
+
+    def _darwin_limit_result(self, reason: str, *, streaming: bool = False) -> dict:
+        state = self._agent_state
+        summary = None
+        if state is not None:
+            state.termination_reason = reason
+            state.pending_tool_call = None
+            state.pending_validation = None
+            state.awaiting_human_approval = False
+            state.pending_approval_prompt = None
+            if (iteration := state.current_iteration) is not None:
+                # A limit can land between ACT and reflection. Preserve the
+                # tool receipt and history before emitting the checkpoint.
+                iteration.update_token_totals_from_phases()
+                state.complete_iteration(success=False)
+                summary = iteration.to_history_summary()
+
+        result = self._darwin_streaming_result({
+            "status": "stopped", "is_final": True, "stop_reason": reason,
+            "darwin_iteration": state.iteration_count if state is not None else 0,
+        })
+        result.pop("pending_tool_approval", None)
+        result["needs_escalation"] = False
+        result["escalation_message"] = ""
+        result["streaming"] = streaming
+        if summary is not None:
+            result["tools_executed"] = self._darwin_tools_executed([summary])
+        return result
 
     def _apply_darwin_usage(self, result: dict, usage: dict) -> None:
         if not usage["model_attempts"]:
@@ -2346,14 +2392,16 @@ class AutonomousSession:
             return
 
         from wairu.sessions.darwin_state import bind_darwin_state
-        from wairu.sessions.darwin_stream import DarwinUsage, record_darwin_usage, stream_cognitive_updates
+        from wairu.sessions.darwin_stream import (
+            DarwinRunLimit, DarwinUsage, record_darwin_usage, stream_cognitive_updates,
+        )
 
         self._agent_state = bind_darwin_state(
             self._agent_state, goal=self.goal, session_id=f"fly-{self.session_id}",
         )
         previous_iteration = self._agent_state.iteration_count
-        usage = DarwinUsage()
         accounted = 0
+        usage = DarwinUsage(admission=lambda: self._admit_darwin(usage.summary(accounted)))
 
         self._darwin_pending_tool_approval = []
         self._reset_darwin_tool_results()
@@ -2394,26 +2442,23 @@ class AutonomousSession:
                 correlation_id = f"fly-{self.session_id}-i{self._iteration + 1}"
                 try:
                     with correlation_scope(correlation_id):
+                        usage.admit()
                         update = await stream.__anext__()
                 except StopAsyncIteration:
                     return
+                except DarwinRunLimit as stop:
+                    self._iteration += 1
+                    result = self._darwin_limit_result(stop.reason, streaming=True)
                 except Exception as e:
                     logger.exception("Darwin streaming iteration failed")
                     self._iteration += 1
                     result = self._darwin_unavailable_result()
                     result["escalation_message"] = f"Darwin streaming failed: {e}"
-                    result["correlation_id"] = correlation_id
                     result["streaming"] = True
                     result["is_final"] = True
-                    self._apply_darwin_usage(result, usage.summary(accounted))
-                    accounted = len(usage.records)
-                    with correlation_scope(correlation_id):
-                        await self._post_iteration(result)
-                    yield result
-                    return
-
-                self._iteration += 1
-                result = self._darwin_streaming_result(update)
+                else:
+                    self._iteration += 1
+                    result = self._darwin_streaming_result(update)
                 self._apply_darwin_usage(result, usage.summary(accounted))
                 accounted = len(usage.records)
                 result["correlation_id"] = correlation_id

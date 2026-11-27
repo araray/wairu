@@ -2,6 +2,8 @@
 
 import json
 import sys
+from contextlib import aclosing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -745,3 +747,116 @@ async def test_bounded_fly_darwin_preserves_the_empty_host_catalog(darwin_withou
     assert result["goal_complete"] is True and result["tools_executed"] == []
     assert result["usage"]["model_attempts"] > 0
     assert result["tokens_used"] == result["usage"]["model_attempts"] * 10
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["bounded", "streaming"])
+@pytest.mark.parametrize("limit", ["cost_limit", "deadline"])
+async def test_fly_darwin_stops_at_limits_and_preserves_settled_effects(
+    tmp_path, monkeypatch, darwin_provider, streaming, limit,
+):
+    from llmcore.agents.cognitive.models import EnhancedAgentState
+    from llmcore.agents.cognitive.phases import usage
+    from llmcore.api import LLMCore
+    from llmcore.providers.manager import ProviderManager
+
+    from wairu.plugins.base import ToolDefinition
+    from wairu.sessions.manager import AutonomousSession
+
+    provider, config = darwin_provider
+    config.write_text(config.read_text() + "\n[agents.convergence]\nfinalize_when_remaining=0\n")
+    monkeypatch.setattr(usage, "_pricing_for", lambda *args: SimpleNamespace(get_cost=lambda **kwargs: 0.02))
+    session = AutonomousSession(
+        session_id="limited-fly", goal="Write the local report and summarize what was saved.",
+        provider="fixture", model="review-model", max_iterations=3, max_cost_usd=0.01 if limit == "cost_limit" else 1.0,
+        deadline=None, manager=SimpleNamespace(config_path=config), execution_engine="darwin",
+    )
+    target = tmp_path / "report.txt"
+    phases = []
+    write_count = []
+    retry = ProviderManager.chat_completion_with_retry
+
+    async def observed_retry(manager, instance, *, operation, **kwargs):
+        phases.append(operation)
+        return await retry(manager, instance, operation=operation, **kwargs)
+
+    monkeypatch.setattr(ProviderManager, "chat_completion_with_retry", observed_retry)
+
+    async def respond(**kwargs):
+        phase = phases[-1]
+        if phase == "cognitive.think":
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "type": "function", "id": "report", "function": {"name": "write_file", "arguments": "{}"},
+            }]}, "usage": {"prompt_tokens": 10, "completion_tokens": 4}}
+        content = {
+            "cognitive.plan": "1. Write the report.\n2. Summarize what was saved.",
+            "cognitive.validate": "APPROVED: yes\nCONFIDENCE: high",
+        }[phase]
+        return {"message": {"role": "assistant", "content": content}}
+
+    async def write():
+        write_count.append(1)
+        target.write_text("verified local effect\n")
+        session.deadline = datetime.now(timezone.utc) - timedelta(seconds=1)
+        return {"path": "report.txt", "written": True}
+
+    provider.chat_completion.side_effect = respond
+    tool = ToolDefinition(name="write_file", description="Write the test report", parameters={}, handler=write)
+    session._plugin_registry = SimpleNamespace(get_all_tools=lambda: [tool])
+    async with await LLMCore.create(config_file_path=str(config)) as client:
+        session._llmcore = client
+        await session._init_darwin_manager()
+        await session._register_darwin_plugin_tools()
+        if streaming:
+            async with aclosing(session.run_darwin_streaming()) as stream:
+                [result] = [row async for row in stream]
+        else:
+            result = await session.run_iteration()
+        stats = await client.get_session_token_stats("fly-limited-fly")
+
+    assert result["stop_reason"] == limit
+    assert result["streaming"] is streaming
+    assert not result["goal_complete"] and not result["needs_escalation"]
+    assert result["tokens_used"] == stats.total_tokens == 14
+    assert result["cost"] == session._total_cost == pytest.approx(0.02)
+    assert "cognitive.reflect" not in phases and "cognitive.finalize" not in phases
+    if limit == "deadline":
+        assert write_count == [1] and target.read_text() == "verified local effect\n"
+        [effect] = result["tools_executed"]
+        assert effect["success"] and effect["result"] == {"path": "report.txt", "written": True}
+        restored = EnhancedAgentState.from_resume_snapshot(result["darwin_state"]["resume_snapshot"])
+        [settled] = [row for row in restored.recent_history_summaries() if row.get("tool_result")]
+        assert settled["tool_result"]["execution_success"] is True
+    else:
+        assert write_count == [] and not target.exists() and result["tools_executed"] == []
+
+
+@pytest.mark.parametrize("retrying", [False, True], ids=["in-flight", "retry-backoff"])
+async def test_fly_darwin_deadline_bounds_provider_wait_and_retries(darwin_provider, retrying):
+    import asyncio
+
+    from llmcore.api import LLMCore
+    from llmcore.exceptions import ProviderError
+
+    from wairu.sessions.manager import AutonomousSession
+
+    provider, config = darwin_provider
+    session = AutonomousSession(
+        session_id="deadline-fly", goal="Give a short answer.",
+        provider="fixture", model="review-model", max_iterations=1, max_cost_usd=1.0,
+        deadline=None, manager=SimpleNamespace(), execution_engine="darwin",
+    )
+
+    async def respond(**kwargs):
+        if retrying:
+            raise ProviderError("fixture", "Temporary failure", status_code=503, retry_after_seconds=300)
+        await asyncio.Future()
+
+    provider.chat_completion.side_effect = respond
+    async with await LLMCore.create(config_file_path=str(config)) as client:
+        session._llmcore = client
+        await session._init_darwin_manager()
+        session.deadline = datetime.now(timezone.utc) + timedelta(seconds=0.4)
+        result = await asyncio.wait_for(session.run_iteration(), timeout=4)
+    provider.chat_completion.assert_awaited_once()
+    assert result["stop_reason"] == "deadline"
+    assert result["usage"]["unmetered_attempts"] == 1 and not result["goal_complete"]
