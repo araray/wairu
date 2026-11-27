@@ -64,7 +64,7 @@ async def test_readonly_artifact_pages_are_scoped_and_survive_host_restart(tmp_p
         endpoint = Path(directory) / "host.sock"
         flags = ["--socket", str(endpoint)]
         with local_host(root, home, endpoint, "--read-only") as process:
-            async with ready_socket(process, endpoint, root) as host:
+            async with ready_socket(process, endpoint, root, request_timeout=10) as host:
                 index = await host.artifacts("workflow", run, limit=1)
                 (row,) = index["artifacts"]
                 assert row["artifact_id"] == report_id and row["state"] == "available"
@@ -73,6 +73,9 @@ async def test_readonly_artifact_pages_are_scoped_and_survive_host_restart(tmp_p
                 with pytest.raises(HostError) as unsettled:
                     await host.open_artifact("workflow", run, pending["empty"]["call_id"])
                 assert unsettled.value.error["code"] == "not_found"
+                with pytest.raises(HostError) as unsettled_search:
+                    await host.find_artifact("workflow", run, pending["empty"]["call_id"], "report")
+                assert unsettled_search.value.error["code"] == "not_found"
                 await store.decide(run, pending["empty"]["approval"], True)
                 await store.run(run, tools)
                 assert await host.artifacts("workflow", run, through=index["through_seq"], limit=1) == index
@@ -88,10 +91,16 @@ async def test_readonly_artifact_pages_are_scoped_and_survive_host_restart(tmp_p
                 (root / "report.txt").write_text("Changed source")
                 page, payload = await host.open_artifact("workflow", run, report_id, expected=row["sha256"])
                 assert payload == original[:4096] and page["next_offset"] == 4096
+                literal = "é second"
+                match, excerpt = await host.find_artifact("workflow", run, report_id, literal, limit=len(literal.encode()),
+                                                          expected=row["sha256"])
+                assert excerpt == literal.encode() and (match["match_start"], match["match_end"]) == (4095, 4104)
+                absent, data = await host.find_artifact("workflow", run, report_id, literal, offset=match["next_match_offset"])
+                assert absent["match_start"] is None and not data
 
         with ExitStack() as listeners:
             process = listeners.enter_context(local_host(root, home, endpoint, "--read-only"))
-            async with ready_socket(process, endpoint, root) as host:
+            async with ready_socket(process, endpoint, root, request_timeout=10) as host:
                 assert (await host.open_artifact("workflow", run, report_id, offset=4096))[1] == original[4096:]
                 output = await asyncio.to_thread(
                     subprocess.run,
@@ -99,6 +108,14 @@ async def test_readonly_artifact_pages_are_scoped_and_survive_host_restart(tmp_p
                     cwd=root, env=env, capture_output=True, check=True, timeout=20,
                 )
                 assert json.loads(output.stdout)["sha256"] == row["sha256"]
+                output = await asyncio.to_thread(
+                    subprocess.run,
+                    [*CLI, "artifact", "open", "workflow", run, report_id, "--find", "é second", "--limit", "9",
+                     "--expected", row["sha256"], *flags],
+                    cwd=root, env=env, capture_output=True, check=True, timeout=20,
+                )
+                result = json.loads(output.stdout)
+                assert result["match_start"] == 4095 and b64decode(result["base64"]).decode() == "é second"
 
             loop = asyncio.get_running_loop()
             replacement = None
@@ -110,33 +127,39 @@ async def test_readonly_artifact_pages_are_scoped_and_survive_host_restart(tmp_p
                 async with ready_socket(replacement, endpoint, root):
                     pass
 
-            def next_page_after_restart():
+            def search_after_restart():
                 asyncio.run_coroutine_threadsafe(restart(), loop).result(timeout=15)
-                return b"\r"
+                return b"\x06"
 
             await asyncio.to_thread(
                 run_terminal_case,
                 [*CLI, "workflow", "artifacts", run, *flags, "--tui"],
                 env,
-                [(b"Reviewed report", b"\r"), (b"First verified page", next_page_after_restart),
-                 ("é second verified page".encode(), b"\x1b")],
+                [(b"Reviewed report", b"\r"), (b"First verified page", search_after_restart),
+                 (b"Enter finds", "é second\r".encode()), ("é second verified page".encode(), b"\x1b")],
                 cwd=root, dimensions=(24, 80), line_input=False,
             )
-            async with ready_socket(replacement, endpoint, root) as host:
+            async with ready_socket(replacement, endpoint, root, request_timeout=10) as host:
                 [retained] = home.rglob(f"{report_id}.bin")
                 retained.write_bytes(b"!" + original[1:])
                 with pytest.raises(HostError) as corrupt:
                     await host.open_artifact("workflow", run, report_id, offset=4096)
                 assert corrupt.value.error["code"] == "artifact_invalid"
+                with pytest.raises(HostError) as corrupt_search:
+                    await host.find_artifact("workflow", run, report_id, "é second")
+                assert corrupt_search.value.error["code"] == "artifact_invalid"
                 retained.unlink()
                 with pytest.raises(HostError) as missing:
                     await host.open_artifact("workflow", run, report_id)
                 assert missing.value.error["code"] == "artifact_missing"
         with local_host(viewer, home, endpoint, "--read-only") as process:
-            async with ready_socket(process, endpoint, viewer) as host:
+            async with ready_socket(process, endpoint, viewer, request_timeout=10) as host:
                 with pytest.raises(HostError) as foreign:
                     await host.open_artifact("workflow", run, report_id)
                 assert foreign.value.error["code"] == "not_found"
+                with pytest.raises(HostError) as foreign_search:
+                    await host.find_artifact("workflow", run, report_id, "é second")
+                assert foreign_search.value.error["code"] == "not_found"
     assert not (viewer / ".local/share/wairu/journal").exists()
 
 

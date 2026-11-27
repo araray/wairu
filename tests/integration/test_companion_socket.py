@@ -45,12 +45,12 @@ def local_host(workspace, home, endpoint, *flags, command=COMMAND):
 
 
 @asynccontextmanager
-async def ready_socket(process, endpoint, workspace):
+async def ready_socket(process, endpoint, workspace, *, request_timeout=2):
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 12
     while True:
         try:
-            peer = attach_host(endpoint, workspace=workspace, request_timeout=2)
+            peer = attach_host(endpoint, workspace=workspace, request_timeout=request_timeout)
             client = await peer.__aenter__()
         except (OSError, HostConnectionError):
             if process.poll() is not None:
