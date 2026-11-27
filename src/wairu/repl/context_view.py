@@ -11,14 +11,21 @@ def _route_label(provider, instance, model):
     return route
 
 
-def format_context(details: dict, *, tools=None, omissions=(), show_text=False) -> str:
+def format_context(details: dict, *, tools=None, omissions=(), show_text=False, alternate=False) -> str:
     preview = tools is not None
     route = _route_label(details["provider"], details.get("configured_instance"), details["model"])
-    rows = [f"{'Draft context · local estimate' if preview else 'Last context'} · {route}"]
+    if alternate:
+        instance = details.get("configured_instance") or details["provider"]
+        rows = [f"Alternate route · local estimate · {instance}:{details['model']}"]
+    else:
+        rows = [f"{'Draft context · local estimate' if preview else 'Last context'} · {route}"]
     rows.extend(_context_rows(details, preview=preview))
     if preview:
         rows.append(_tool_row(tools))
-        rows.append("Initial Lite request. Send-time routing and provider limits or tokenization can differ.")
+        if alternate:
+            rows.append("Your chat route stays the same. Provider limits and tokenization can differ at send time.")
+        else:
+            rows.append("Initial Lite request. Send-time routing and provider limits or tokenization can differ.")
     rows.extend(omissions)
     if preview and show_text:
         rows.extend(_context_excerpt(details))

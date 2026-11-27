@@ -498,6 +498,9 @@ async def test_vllm_refresh_keeps_context_limits_on_the_serving_adapter(tmp_path
             await session.process_input("/provider refresh second")
             assert session.provider == "gateway"
             assert second.default_model == default and default != model
+            preview = await session.inspect_context(f"--text --route second:{model} Keep 'literal quotes'.")
+            assert f"second:{model}" in preview and "Window 16,384 tokens" in preview
+            assert "Keep 'literal quotes'." in preview and session.provider == "gateway"
             await session.process_input(f"/model second:{model}")
             assert "Window 16,384 tokens" in await session.inspect_context("Preview this draft.")
             await session.process_input(f"/model gateway:{model}")
@@ -1608,6 +1611,9 @@ async def test_preferred_provider_model_survives_reopen_and_stays_bound_to_desti
             complete = session._command_handler.registry.complete
             assert ("/providers default openai", "Provider client loaded") in complete("/providers default op")
             assert (f"/provider default OPENAI {configured}", "Chat model") in complete("/provider default OPENAI gpt-4.1-m")
+            assert (f"/context --text --route {name}:{configured}", "Configured or bundled model") in complete(
+                f"/context --text --route {name}:gpt-4.1-m"
+            )
             await session.process_input(f"/provider default {name} {preferred}")
             assert current_route(session).model == configured
             assert config.read_text() == original and not fake.requests

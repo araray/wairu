@@ -78,6 +78,10 @@ def test_pool_context_preview_assembles_every_named_route_without_spending(tmp_p
             peer.send(f"/context --text {draft}\r".encode())
             peer.terminal(b"Prepared message excerpts")
             peer.terminal(draft.encode())
+            peer.send(f"/context --route preview-kimi:moonshot-v1-8k {draft}\r".encode())
+            peer.terminal(b"Alternate route")
+            peer.terminal(b"preview-kimi:moonshot-v1-8k")
+            peer.terminal(b"Guarded input limits and prices are evaluated at send time")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
 
@@ -144,6 +148,8 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             config.write('\n[wairu.project]\nscoped_instructions = true\n[wairu.mcp.servers.demo]\ndeferred = true\n')
             config.write(f'command = {json.dumps(sys.executable)}\n')
             config.write(f'args = {json.dumps([str(server), str(calls), "disconnect"])}\n')
+            config.write(f'\n[providers.preview-local]\ntype="vllm"\nbase_url="{endpoint}/v1"\n'
+                         'default_model="team/default"\nfallback_context_length=32768\n')
         entry = Path(sys.executable).with_name("wairu")
         command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--record-turns",
                    "--tui-backend", "avui", "--provider", "deepseek", "--model", fixture.MODEL, "--session", "context"]
@@ -167,6 +173,11 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             count = len(script.requests)
             peer.send(f"/context {draft}\r".encode())
             peer.terminal(b"find_tools")
+            peer.send(f"/context --route preview-local:team/draft {draft}\r".encode())
+            peer.terminal(b"Alternate route")
+            peer.terminal(b"preview-local:team/draft")
+            peer.terminal(b"Window 32,768 tokens")
+            peer.terminal(b"Your chat route stays the same")
             peer.send(f"/context --text {draft}\r".encode())
             peer.terminal(evidence.encode())
             peer.terminal(draft.encode())

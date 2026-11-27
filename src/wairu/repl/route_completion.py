@@ -12,7 +12,7 @@ from wairu.repl.route_picker import (
     worker_effort_choices,
 )
 
-_ROUTE_COMMANDS = {"auth", "effort", "login", "logout", "model", "provider", "secondary-model", "status"}
+_ROUTE_COMMANDS = {"auth", "context", "effort", "login", "logout", "model", "provider", "secondary-model", "status"}
 _MODEL_ACTIONS = {"auto", "default", "find", "forget", "pick", "reset-health", "save", "saved", "show", "use"}
 
 
@@ -157,6 +157,8 @@ def route_argument_completions(session, command, suffix):
         return []
     stem, space, fragment = suffix.rpartition(" ")
     context = stem.split()
+    if command == "context" and context not in (["--route"], ["--text", "--route"]):
+        return []
     if len(context) == 1 and (command, context[0].casefold()) in {("status", "routes"), ("model", "reset-health")}:
         from wairu.repl.routing_status import route_health_completions
 
@@ -167,7 +169,11 @@ def route_argument_completions(session, command, suffix):
         return []
     client, configured, providers = _inventory(session)
     loaded = set(client.get_available_providers()) if client is not None else set()
-    if command == "provider" and context and context[0].casefold() == "add":
+    if command == "context":
+        options = _model_options(
+            session, fragment, [name for name in providers if name in loaded], configured, main=False,
+        )
+    elif command == "provider" and context and context[0].casefold() == "add":
         options = _provider_setup_options(context)
     elif command == "provider" and context and context[0].casefold() == "edit":
         options = _provider_edit_options(session, context, providers, configured)

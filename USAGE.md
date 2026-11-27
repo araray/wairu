@@ -3538,6 +3538,14 @@ in AVUI to inspect the same entries while a turn waits for approval.
 
 In the Lite REPL or AVUI, use `/context DRAFT` to see the opening request's selected route, context budget, message sources and active tools. `/context --text DRAFT` adds bounded excerpts. The preview uses local estimates and leaves the session and staged attachments in place. It reports cold MCP catalogs and any enabled features that need send-time work, such as memory recall or automatic compaction. Bare `/context` shows the last interaction's measurement. When a recorded Lite conversation reopens, `/context`, `/status` and `/usage session` can show the last saved context estimate for its current history. The saved estimate contains the serving route and aggregate token budgets.
 
+Use `/context --route INSTANCE:MODEL DRAFT` to estimate the same draft and
+history on a different configured route. For example,
+`/context --route openrouter:thinkingmachines/inkling-2-mini --text Explain this draft.`
+shows the local window and prepared excerpts while keeping the chat route
+and staged attachments in place. This works offline with the adapter's local
+model metadata. Guarded input limits and prices are evaluated at send time.
+Use `--` before draft text that starts with a preview option.
+
 Use `/context --recovery [TURN_ID]` to read saved context decisions from the
 current conversation. It opens the pending turn or the most recent recovery
 by default. The report distinguishes local no-send refusals from provider
