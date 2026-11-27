@@ -3,6 +3,7 @@
 import asyncio
 import time
 from copy import deepcopy
+from dataclasses import replace
 
 import pytest
 
@@ -36,6 +37,54 @@ def test_progress_keeps_settled_siblings_and_counts_only_current_worker_activity
         {"state": "saved tool request", "generation": 2},
     ]}
     assert format_swarm_progress(roster) == "Swarm g2 · 1/4 completed · 1 running · 1 queued · 1 unconfirmed"
+
+
+async def test_scheduled_progress_refreshes_between_member_receipts(tmp_path, monkeypatch):
+    from wairu.plugins import swarm
+    from wairu.sessions.swarm_control import set_dispatch_hold
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    journal = SessionJournal(tmp_path)
+    batch = SwarmReceipts(journal, "repo", "parent")
+    worker_swarm = swarm.LocalSwarm(None, None, journal=journal)
+    worker_swarm._active_batch = (batch, None)
+    scheduler = RouteScheduler(journal, "repo")
+    deadline = time.time() + 120
+    with batch.claim():
+        await batch.record("open", "batch.opened", {
+            "version": 1, "session_id": "parent", "description": "Review", "items": ["alpha", "beta"],
+            "member_control": 1, "route_schedule": 1, "generation_deadline": deadline,
+        })
+        await batch.member_event(1, None)
+        await batch.member_event(2, None)
+        scheduler.start_generation(batch.id, 1, dispatch_control=True)
+        scheduler.set_capacity("review", 1, ["openrouter"])
+        first = scheduler.bind(batch.id, 1, 1, deadline)
+        second = scheduler.bind(batch.id, 1, 2, deadline)
+        assert scheduler.poll("first", first, "openrouter", "review") == 0
+        assert scheduler.poll("second", second, "openrouter", "review") > 0
+        cursor, text = await worker_swarm.active_progress()
+        assert "1 running · 1 waiting for provider" in text
+        before = cursor.revision
+
+        def unexpected(*_):
+            pytest.fail("Scheduler refresh should reuse the member projection")
+
+        monkeypatch.setattr(swarm, "read_swarm", unexpected)
+        scheduler.finish("first", "throttled", hint=30)
+        assert scheduler.poll("retry", first, "openrouter", "review") > 0
+        cursor, text = await worker_swarm.active_progress(replace(cursor, recheck_at=0))
+        assert cursor.revision == before and "2 in provider cooldown" in text
+        roster = read_swarm(journal, "repo", batch.id)
+        nodes = project_swarm_view(batch.id, roster)["nodes"]
+        assert nodes[1]["state"] == "started" and nodes[1]["activity"] == "provider cooldown"
+        assert "openrouter/review · cooldown ends in" in nodes[1]["detail"]
+
+        set_dispatch_hold(journal, "repo", batch.id, 1, pause=True)
+        cursor, text = await worker_swarm.active_progress(replace(cursor, recheck_at=0))
+        assert cursor.revision == before and "dispatch paused · 2 held before dispatch" in text
+        worker_swarm._active_batch = None
+        assert await worker_swarm.active_progress(cursor) == (None, "")
 
 
 async def test_roster_can_mount_the_command_composer_after_the_first_refresh(tmp_path):

@@ -31,7 +31,7 @@ from wairu.sessions.swarm_continuations import (
     member_ref,
 )
 from wairu.sessions.swarm_control import (
-    member_stops, read_dispatch_hold, request_member_stop, request_members_stop, set_dispatch_hold,
+    member_stops, read_dispatch_control, read_dispatch_hold, request_member_stop, request_members_stop, set_dispatch_hold,
 )
 from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_index import bind_review_index, parse_review_index, reviewed_index
@@ -109,6 +109,7 @@ from wairu.sessions.worktrees import Worktrees
 
 if TYPE_CHECKING:
     from wairu.plugins.builtin.subagents import SubagentsPlugin
+    from wairu.sessions.swarm_view import ActiveSwarmProgress
     from wairu.sessions.tool_dispatch import ToolDispatcher
 
 
@@ -509,26 +510,50 @@ class LocalSwarm:
         return self.journal, receipt.workspace, receipt.id
 
     async def active_progress(
-        self, after: tuple[str, int, int] | None = None,
-    ) -> tuple[tuple[str, int, int] | None, str | None]:
-        """Read a new foreground roster projection when the coordinator advances."""
+        self, after: ActiveSwarmProgress | None = None,
+    ) -> tuple[ActiveSwarmProgress | None, str | None]:
+        """Follow worker receipts and refresh scheduler activity between receipt writes."""
+        from wairu.sessions.swarm_view import ActiveSwarmProgress, format_swarm_progress
+
         active = self._active_batch
         if active is None:
             return None, ""
         receipt, _ = active
-        cursor = (receipt.id, receipt.generation, receipt.tail)
-        if cursor == after:
-            return cursor, None
-        roster = await asyncio.to_thread(read_swarm, self.journal, receipt.workspace, receipt.id)
-        if self._active_batch is not active or roster["state"] != "open" or roster["generation"] != receipt.generation:
+        generation = receipt.generation
+        revision = (receipt.id, generation, receipt.tail)
+        now = asyncio.get_running_loop().time()
+        if after is not None and after.revision == revision:
+            if after.recheck_at is None or now < after.recheck_at:
+                return after, None
+            routes, paused_at = await asyncio.to_thread(
+                self._read_active_schedule, receipt.workspace, receipt.id, generation,
+            )
+            roster = {**after.roster, "routes": routes, "dispatch_paused_at": paused_at}
+        else:
+            saved = await asyncio.to_thread(read_swarm, self.journal, receipt.workspace, receipt.id)
+            if saved["state"] != "open" or saved["generation"] != generation:
+                return None, ""
+            roster = {key: saved[key] for key in ("generation", "routes", "dispatch_paused_at") if key in saved}
+            roster["members"] = [
+                {
+                    "ordinal": member["ordinal"], "state": member["state"], "generation": member.get("generation", 1),
+                    "result": {"timed_out": (member.get("result") or {}).get("timed_out") is True},
+                }
+                for member in saved["members"]
+            ]
+        if self._active_batch is not active or receipt.generation != generation:
             return None, ""
-        from wairu.sessions.swarm_view import format_swarm_progress
+        recheck_at = asyncio.get_running_loop().time() + 1 if "routes" in roster else None
+        return ActiveSwarmProgress(revision, roster, recheck_at), format_swarm_progress(roster)
 
-        return cursor, format_swarm_progress(roster)
+    def _read_active_schedule(self, workspace, batch, generation):
+        routes = RouteScheduler(self.journal, workspace).snapshot(batch, generation)
+        dispatch = read_dispatch_control(self.journal, batch)
+        return routes, dispatch["paused_at"] if dispatch is not None and dispatch["generation"] == generation else None
 
     async def status_text(self) -> str:
         """Snapshot the active batch and workspace ledger without taking the coordinator lease."""
-        from wairu.sessions.swarm_view import format_route_capacity
+        from wairu.sessions.swarm_view import format_route_capacity, format_swarm_progress
 
         if not self.enabled:
             return "Local swarm off."
@@ -566,6 +591,8 @@ class LocalSwarm:
             counts = Counter(member["state"] for member in roster["members"])
             summary = ", ".join(f"{n} {state}" for state, n in sorted(counts.items()))
             lines.append(f"Batch {receipt.id}, generation {roster['generation']}: {summary}.")
+            if roster.get("routes"):
+                lines.append(format_swarm_progress(roster))
             if "dispatch_paused_at" in roster:
                 lines.append("Dispatch paused. Use /swarm continue to release held requests.")
             if roster.get("worker_transport") == GUARDED_WORKER_TRANSPORT:

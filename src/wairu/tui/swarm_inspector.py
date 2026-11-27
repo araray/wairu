@@ -78,6 +78,10 @@ _STATES = {
     "saved tool request": AgentTaskState.PENDING,
     "open": AgentTaskState.RUNNING,
     "started": AgentTaskState.RUNNING,
+    "request active": AgentTaskState.RUNNING,
+    "waiting for provider": AgentTaskState.PENDING,
+    "provider cooldown": AgentTaskState.PENDING,
+    "dispatch held": AgentTaskState.PENDING,
     "stop_requested": AgentTaskState.RUNNING,
     "completed": AgentTaskState.SUCCEEDED,
     "cancelled": AgentTaskState.CANCELLED,
@@ -1471,7 +1475,7 @@ class SwarmInspector(AgentTaskActionService):
             self._put(AgentGraphNode(
                 item["id"], item["label"], delegated_by=item["parent"],
                 log_link=log,
-                state=_STATES.get(item["state"], AgentTaskState.FAILED), detail=detail,
+                state=_STATES.get(item.get("activity"), _STATES.get(item["state"], AgentTaskState.FAILED)), detail=detail,
             ))
         if previous is None:
             self.graph.tree_view.expand(self.batch)

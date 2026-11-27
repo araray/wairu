@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 import re
 import sqlite3
+import time
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -91,25 +93,52 @@ def swarm_batch_label(row: dict, *, full_id: bool = False) -> str:
 
 
 
+def _provider_activity(roster: dict, now: float) -> dict[int, tuple[str, str]]:
+    activity = {}
+    for route in roster.get("routes", ()):
+        target = f"{route['provider']}/{route['model']}"
+        wait = math.ceil(route["blocked_until"] - now)
+        if wait > 0:
+            waiting = ("provider cooldown", f"{target} · cooldown ends in {wait}s")
+        else:
+            waiting = ("waiting for provider", target)
+        for field, status in (
+            ("queued_members", waiting),
+            ("held_members", ("dispatch held", target)),
+            ("active_members", ("request active", target)),
+        ):
+            for ordinal in route.get(field, ()):
+                activity[ordinal] = status
+    return activity
+
+
 def format_swarm_progress(roster: dict) -> str:
     """Show the current generation's activity and its settled siblings."""
     generation = roster["generation"]
     members = roster["members"]
+    activity = _provider_activity(roster, time.time())
     states = Counter()
     for member in members:
         state = member["state"]
         pending = state in {"started", "queued", "saved tool request", "stop_requested"}
         if pending and member.get("generation", 1) != generation:
             state = "unconfirmed"
+        elif state == "started" and member.get("ordinal") in activity:
+            phase, _ = activity[member["ordinal"]]
+            if phase != "request active":
+                state = phase
         if state == "failed" and (member.get("result") or {}).get("timed_out") is True:
             state = "timed_out"
         states[state] += 1
     title = "Swarm" if generation == 1 else f"Swarm g{generation}"
     parts = [title, f"{states['completed']}/{len(members)} completed"]
-    if "dispatch_paused_at" in roster:
+    if roster.get("dispatch_paused_at") is not None:
         parts.append("dispatch paused")
     for count, label in (
         (states["started"], "running"),
+        (states["waiting for provider"], "waiting for provider"),
+        (states["provider cooldown"], "in provider cooldown"),
+        (states["dispatch held"], "held before dispatch"),
         (states["queued"] + states["saved tool request"], "queued"),
         (states["stop_requested"], "stopping"),
         (states["failed"], "failed"),
@@ -120,6 +149,13 @@ def format_swarm_progress(roster: dict) -> str:
         if count:
             parts.append(f"{count} {label}")
     return " · ".join(parts)
+
+
+@dataclass(frozen=True)
+class ActiveSwarmProgress:
+    revision: tuple[str, int, int]
+    roster: dict
+    recheck_at: float | None
 
 
 def read_swarm_roster(journal, workspace, batch, *, include_result_sequences=False) -> dict:
@@ -582,13 +618,14 @@ def swarm_result_report(journal, workspace, batch, ordinal, *, generation=None, 
     return "\n".join(filter(None, (title, result.label, follow, reads, details, result.text, more)))
 
 
-def _node(identity, label, state, detail, *, parent=None, result=None, worktree=False, worker_id=None):
+def _node(identity, label, state, detail, *, parent=None, result=None, worktree=False, worker_id=None, activity=None):
     return {
         "id": identity, "parent": parent, "label": clip_swarm_text(label, 512),
         "state": state, "detail": clip_swarm_text(detail, 4096),
         **({"result": result.coordinates()} if result else {}),
         **({"worktree_edits": True} if result and worktree else {}),
         **({"worker_id": worker_id} if worker_id else {}),
+        **({"activity": activity} if activity else {}),
     }
 
 
@@ -662,11 +699,8 @@ def project_swarm_view(batch, roster):
             dispatch_action = "pause"
     title = f"Generation {generation}{pause} · {roster['description'][:140]}"
     nodes = [_node(batch, title, roster["state"], _batch_detail(batch, roster, requests))]
-    routes, eligible, retryable = {}, {}, {}
-    for route in roster.get("routes", []):
-        for field, phase in (("queued_members", "waiting for"), ("held_members", "paused before"), ("active_members", "using")):
-            for ordinal in route.get(field, ()):
-                routes[ordinal] = f"{phase} {route['provider']}/{route['model']}"
+    activity = _provider_activity(roster, time.time())
+    eligible, retryable = {}, {}
 
     for member in roster["members"]:
         ordinal, state, owner = member["ordinal"], member["state"], member["id"]
@@ -677,8 +711,11 @@ def project_swarm_view(batch, roster):
         ):
             eligible[owner] = [ordinal, generation]
         display = state
+        phase, route_detail = None, ""
         if state == "started" and (attempt != generation or roster["state"] != "open" or roster.get("retry_available")):
             display = "saved tool request" if member.get("dispatch_state") == SAVED_TOOL_REQUEST else "outcome unknown"
+        elif state == "started" and ordinal in activity:
+            phase, route_detail = activity[ordinal]
         retry_hint = ""
         if retry_available and retry_candidate(member):
             unknown = needs_replay_authority(member)
@@ -687,7 +724,7 @@ def project_swarm_view(batch, roster):
             if state == "queued":
                 display = "queued for recovery"
         detail = (
-            f"Member {ordinal} · generation {attempt} · {display}",
+            f"Member {ordinal} · generation {attempt} · {phase or display}",
             f"Requested {member['requested_route']['grant']}" if "requested_route" in member else "",
             f"Agent {member['agent_id']}" if member.get("agent_id") else "",
             f"Head {owner} · generation {attempt}" if member.get("agent_id") and not member.get("continued_as") else "",
@@ -695,7 +732,7 @@ def project_swarm_view(batch, roster):
              if member.get("source_id") else ""),
             f"Continued in {member['continued_as']}" if member.get("continued_as") else "",
             f"/address {member['agent_id']}" if member.get("continued_as") else "",
-            _read_detail(batch, member, ordinal), retry_hint, routes.get(ordinal),
+            _read_detail(batch, member, ordinal), retry_hint, route_detail,
             member["item"][:1400], _summary(member),
         )
         role = member.get("role")
@@ -703,7 +740,7 @@ def project_swarm_view(batch, roster):
         title = f"{ordinal} · " + (f"{label} · " if label else "") + member["item"][:140]
         nodes.append(_node(owner, title, display, "\n".join(filter(None, detail)), parent=batch,
                            result=worker_result_ref(batch, ordinal, member), worktree=bool(member.get("worktree")),
-                           worker_id=member.get("agent_id")))
+                           worker_id=member.get("agent_id"), activity=phase))
         for prior in member.get("history", [])[-5:]:
             number = prior["generation"]
             last_state = _summary(prior) or (

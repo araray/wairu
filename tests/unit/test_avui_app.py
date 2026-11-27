@@ -2451,7 +2451,7 @@ async def test_inspection_reports_durable_workers_and_funds_during_a_running_tur
     journal = SessionJournal(tmp_path / "journal")
     ledger = BudgetLedger(journal, str(tmp_path))
     budget_id = ledger.create(20, 1)
-    session._swarm = LocalSwarm(SimpleNamespace(session_id="parent"), Workers(), journal=journal)
+    session._swarm = LocalSwarm(SimpleNamespace(session_id="parent", _llmcore=None), Workers(), journal=journal)
     session._swarm.set_enabled(True, budget_id=budget_id)
     host = WairuAvui(session, backend)
     run = asyncio.create_task(host.run())
@@ -2464,7 +2464,8 @@ async def test_inspection_reports_durable_workers_and_funds_during_a_running_tur
     try:
         await wait_for(lambda: "Earlier message" in backend.plain_text())
         await submit("Review both")
-        await asyncio.wait_for(admitted.wait(), timeout=4)
+        await wait_for(lambda: admitted.is_set() or (host.turn is not None and host.turn.done()))
+        assert admitted.is_set(), backend.plain_text()
         await wait_for(lambda: "Swarm · 0/2 completed · 1 running · 1 queued" in backend.plain_text())
         assert host.composer.tree.focused_widget is host.composer
         await submit("/swarm status")

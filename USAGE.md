@@ -1243,7 +1243,10 @@ of entirely new reviewers takes 2–128 distinct items. The default concurrency 
 with `[wairu.subagents] max_parallel`. Results preserve input order and include
 the member's actual tool usage and completion status. The owning AVUI terminal
 shows live swarm progress above the composer. Press F2 or enter `/swarm watch`
-to open the active roster. Use the arrow keys and Enter for worker details,
+to open the active roster. For scheduled routes the footer distinguishes workers
+doing work, waiting for provider capacity, cooling down after a rate limit,
+or held before dispatch. The roster shows the affected route and when its
+cooldown ends. Use the arrow keys and Enter for worker details,
 `o` for a saved result, and Esc or F2 to return to your draft. Press `c` to
 stop the highlighted worker, or use Space to mark several workers first.
 When the batch supports steering, highlight one queued or running worker and

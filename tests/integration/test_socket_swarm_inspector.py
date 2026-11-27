@@ -48,6 +48,8 @@ async def test_socket_avui_pauses_queued_dispatch_and_resumes_it_from_the_roster
     scheduler = RouteScheduler(journal, workspace)
     scheduler.set_capacity("fixture", 1, ["primary"], account=True)
     with TemporaryDirectory(prefix="wairu-sock-") as directory, batch.claim():
+        await batch.member_event(1, None)
+        await batch.member_event(2, None)
         scheduler.start_generation(batch.id, 1, dispatch_control=True)
         first = scheduler.bind(batch.id, 1, 1, deadline)
         second = scheduler.bind(batch.id, 1, 2, deadline)
@@ -64,12 +66,13 @@ async def test_socket_avui_pauses_queued_dispatch_and_resumes_it_from_the_roster
                 assert read_dispatch_hold(journal, batch.id) is not None
                 scheduler.finish("lead", "completed")
                 assert scheduler.poll("queued", second, "primary", "chat") > 0
-                return b"\t/continue\r"
+                return b"P"
 
             await asyncio.to_thread(
                 run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
-                [(b"P Pause dispatch", b"P"),
-                 (b"Dispatch paused.", check_hold_and_continue),
+                [(b"roster verified", b"\x1b[B\x1b[B\r"),
+                 (b"waiting for provider", b"P"),
+                 ((b"dispatch held", b"Dispatch paused."), check_hold_and_continue),
                  (b"hold cleared.", b"\x11")],
                 cwd=workspace, dimensions=(24, 100), line_input=False,
             )
