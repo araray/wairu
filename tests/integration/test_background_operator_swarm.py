@@ -662,6 +662,35 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
             peer.terminal(b"Recommendation")
             peer.send(f'/swarm commit {job["swarm_batch"]} 1\r'.encode())
             peer.terminal(b"Committed ")
+            if create_in_picker:
+                provider_requests = len(script.requests)
+                (checkout / "source.txt").write_text("after\n")
+                peer.send(f"/worktree show {assignment}\r".encode())
+                peer.terminal(b"Owned paths source.txt")
+                peer.send(f"/worktree diff {assignment}\r".encode())
+                peer.terminal(b"Worktree candidate")
+                peer.terminal(b"+after")
+                peer.send(b"\x1b")
+                peer.terminal(b"Enter sends")
+                revisions = f"{assignment} {parent.strip()} {head.strip()}"
+                check = shlex.join([sys.executable, "-c",
+                                    "from pathlib import Path; assert Path('source.txt').read_text() == 'after\\n'"])
+                peer.send(f"/worktree verify {revisions} -- {check}\r".encode())
+                peer.terminal(b"Output")
+                manager = Worktrees(journal, origin)
+                [verification] = manager.show(assignment)["verifications"]
+                assert verification["state"] == "passed" and verification["head"] == head.strip()
+                peer.send(f"/worktree review {revisions} approve --verification {verification['seq']}\r".encode())
+                peer.terminal(b"Prepare")
+                [review] = manager.show(assignment)["reviews"]
+                peer.send(f"/worktree prepare {assignment} {review['seq']}\r".encode())
+                peer.terminal(b"Prepared review #")
+                [publication] = manager.show(assignment)["prepared"]
+                assert publication["verifications"] == [verification["seq"]]
+                assert replacement.git(origin, "rev-parse", publication["branch"]) == head
+                assert replacement.git(origin, "rev-parse", "HEAD") == parent
+                assert len(script.requests) == provider_requests
+                (checkout / "source.txt").write_text("later owner edit\n")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         diff = subprocess.run([str(entry), "--config", str(profile), "swarm", "diff", job["swarm_batch"], "1", "--json"],

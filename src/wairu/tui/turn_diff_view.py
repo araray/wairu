@@ -140,7 +140,7 @@ class TurnDiffView(Stack):
             self.hint.set_text(plain_output(str(exc)))
         else:
             self.commit_report = report
-            self.detail.set_text(plain_output(format_worker_commit(report)))
+            self.detail.set_text(plain_output(format_worker_commit(report, prefix="/swarm")))
             self.detail.scroll_to_line(0)
             self.hint.set_text("a commits the listed files · Esc diff" if report["state"] in ("ready", "prepared")
                                else "Esc diff")

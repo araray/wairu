@@ -1,0 +1,139 @@
+"""Inspect and prepare managed worktree candidates from the owner terminal."""
+
+import argparse
+import shlex
+from pathlib import Path
+
+WORKTREE_OPTIONS = ("diff", "list", "prepare", "review", "show", "verification", "verify", "verify-profile")
+WORKTREE_HELP = (
+    "Review and prepare committed changes in a managed worktree\n"
+    "/worktree [list] | show ID\n"
+    "/worktree diff ID [--base SHA --head SHA] [--path PATH] [--operation N] [--page N]\n"
+    "/worktree verify ID BASE HEAD [--timeout SECONDS] [--run-id ID] -- COMMAND [ARGS...]\n"
+    "/worktree verify-profile ID BASE HEAD [--round-id ID]\n"
+    "/worktree verification ID RUN\n"
+    "/worktree review ID BASE HEAD approve|changes-requested [--verification N] [--council ID]\n"
+    "  Repeat --verification or --check as needed. Optional --reviewer NAME and --council-seat SEAT.\n"
+    "/worktree prepare ID REVIEW_SEQUENCE"
+)
+
+
+def _options(terms, syntax, **flags):
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
+    for flag, settings in flags.items():
+        parser.add_argument(f"--{flag.replace('_', '-')}", **settings)
+    try:
+        options, remaining = parser.parse_known_args(terms)
+    except (argparse.ArgumentError, ValueError):
+        raise ValueError(syntax) from None
+    if remaining:
+        raise ValueError(syntax)
+    return options
+
+
+def worktree_report(arguments):
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.worktrees import Worktrees
+
+    action, *terms = shlex.split(arguments) or ["list"]
+    action = action.casefold()
+    manager = Worktrees(default_journal(), Path.cwd())
+    if action == "list" and not terms:
+        rows = manager.list()
+        return "\n".join(f"{row['assignment']} · {row['state']} · {row['path']}" for row in rows) or "No managed worktrees."
+    if action == "show" and len(terms) == 1:
+        return _show(manager.show(terms[0]))
+    if action == "verification" and len(terms) == 2:
+        from wairu.sessions.session_redaction import redact_known_secrets
+
+        report = manager.verification(*terms)
+        lines = [_verifier(report)]
+        for key in ("stdout", "stderr"):
+            if output := report.get(key):
+                lines.append(f"{key.upper()}\n{redact_known_secrets(output).rstrip()}")
+        return "\n".join(lines)
+    if action == "prepare" and len(terms) == 2 and terms[1].isascii() and terms[1].isdecimal():
+        assignment, review = terms[0], int(terms[1])
+        report = manager.prepare(assignment, review)
+        manager.prepared_landing(assignment, review)
+        return _publication(report)
+    if action == "review":
+        return _review(manager, terms)
+    if action == "verify":
+        return _verify(manager, terms)
+    if action == "verify-profile":
+        syntax = "Use /worktree verify-profile ID BASE HEAD [--round-id ID]."
+        if len(terms) < 3:
+            raise ValueError(syntax)
+        options = _options(terms[3:], syntax, round_id={})
+        return _round(manager.verify_profile(*terms[:3], options.round_id))
+    raise ValueError("Use /help worktree for command arguments.")
+
+
+def _review(manager, terms):
+    syntax = "Use /worktree review ID BASE HEAD approve|changes-requested [--verification N] [--council ID]."
+    if len(terms) < 4:
+        raise ValueError(syntax)
+    options = _options(terms[4:], syntax, reviewer={"default": "owner"}, check={"action": "append", "default": []},
+                       verification={"action": "append", "type": int, "default": []}, council={}, council_seat={})
+    assignment, base, head, decision = terms[:4]
+    result = manager.review(assignment, base, head, options.reviewer, decision, options.check,
+                            tuple(options.verification), options.council, options.council_seat)
+    lines = [f"Review #{result['seq']} · {result['decision']} · {result['reviewer']}", f"Base {base}", f"Head {head}"]
+    if decision == "approve":
+        lines.append(f"Prepare · /worktree prepare {assignment} {result['seq']}")
+    return "\n".join(lines)
+
+
+def _verify(manager, terms):
+    syntax = "Use /worktree verify ID BASE HEAD [--timeout SECONDS] [--run-id ID] -- COMMAND [ARGS...]."
+    separator = terms.index("--") if "--" in terms else -1
+    if separator < 3 or separator == len(terms) - 1:
+        raise ValueError(syntax)
+    options = _options(terms[3:separator], syntax, timeout={"type": int, "default": 120}, run_id={})
+    result = manager.verify(*terms[:3], terms[separator + 1:], options.timeout, options.run_id)
+    return f"{_verifier(result)}\nOutput · /worktree verification {terms[0]} {result['run']}"
+
+
+def _verifier(report):
+    number = f" #{report['seq']}" if "seq" in report else ""
+    return f"Verification{number} · {report['state']} · run {report['run']}"
+
+
+def _round(report):
+    lines = [f"Verifier round {report['round']} · {report['state']}"]
+    lines.extend(f"{check['name']} · {check['state']}" + (f" · #{check['seq']}" if check.get("seq") else "")
+                 for check in report["checks"])
+    return "\n".join(lines)
+
+
+def _publication(report):
+    return (f"Prepared review #{report['review_seq']} · {report['branch']}\n"
+            f"Target {report['target']}\nBase {report['base']}\nHead {report['head']}")
+
+
+def _show(row):
+    assignment, base, head = row["assignment"], row["target_head"], row["head"]
+    dirty = " · uncommitted changes" if row["dirty"] else ""
+    lines = [f"Worktree {assignment} · {row['state']}{dirty}", f"Checkout {row['path']}",
+             f"Owned paths {', '.join(row['owned_paths'])}", f"Target {row['target']}",
+             f"Base {base or 'unavailable'}", f"Head {head or 'unavailable'}"]
+    if row["state"] == "ready" and not row["dirty"] and base and head and base != head:
+        lines.append(f"Diff · /worktree diff {assignment} --base {base} --head {head}")
+    if row.get("verification_profile"):
+        lines.append("Required checks · " + ", ".join(check["name"] for check in row["verification_profile"]["checks"]))
+    elif row.get("require_verification"):
+        lines.append("Requires passing verification")
+    if row.get("reviewer_profile"):
+        lines.append("Requires the pinned council review")
+    pair = (base, head)
+    for run in [r for r in row.get("verifications", ()) if (r["base"], r["head"]) == pair][-8:]:
+        lines.append(_verifier(run))
+    if row["reviews"]:
+        latest = row["reviews"][-1]
+        previous = " · prior candidate" if (latest["base"], latest["head"]) != pair else ""
+        lines.append(f"Latest review #{latest['seq']} · {latest['decision']} · {latest['reviewer']}{previous}")
+    if row["prepared"]:
+        latest = row["prepared"][-1]
+        lines.append(f"Saved publication · {latest['branch']} · review #{latest['review_seq']}")
+    return "\n".join(lines)

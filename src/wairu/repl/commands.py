@@ -43,6 +43,7 @@ from wairu.repl.skill_actions import (
     skill_pack_command,
     skill_text,
 )
+from wairu.repl.worktree_commands import WORKTREE_HELP, WORKTREE_OPTIONS
 
 if TYPE_CHECKING:
     from wairu.repl.session import REPLSession
@@ -2793,6 +2794,24 @@ class REPLCommandHandler:
             console.print(Text(_escape_terminal_controls(str(exc)), style="yellow"))
         else:
             console.print(Text(text), soft_wrap=True)
+        return True
+
+    @command("worktree", options=WORKTREE_OPTIONS, help=WORKTREE_HELP)
+    async def _cmd_worktree(self, args: str) -> bool:
+        from wairu.repl.worktree_commands import worktree_report
+        from wairu.sessions.workspace_diff import format_workspace_diff, worktree_diff_command
+
+        fields = args.split(maxsplit=1)
+        try:
+            if fields and fields[0].casefold() == "diff":
+                report, _ = await worktree_diff_command(fields[1] if len(fields) == 2 else "")
+                text = format_workspace_diff(report)
+            else:
+                text = await asyncio.to_thread(worktree_report, args)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(_escape_terminal_controls(str(exc)), style="yellow"))
+        else:
+            console.print(Text(_escape_terminal_controls(text)), soft_wrap=True)
         return True
 
     @command(

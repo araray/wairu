@@ -621,12 +621,16 @@ class WairuAvui:
                 return
             _, _, *args = command.split(maxsplit=2)
             self.inspection = asyncio.create_task(self._inspect_provider_check(args[0] if args else ""))
-        elif token == "diff":
+        elif token == "diff" or (token == "worktree" and command.casefold().split()[1:2] == ["diff"]):
             if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
                 done(False, "Close the current inspection view first")
                 return
-            parts = command.split(maxsplit=1)
-            self.inspection = asyncio.create_task(self._inspect_turn_diff(parts[1] if len(parts) == 2 else ""))
+            worktree = token == "worktree"
+            parts = command.split(maxsplit=2 if worktree else 1)
+            offset = 2 if worktree else 1
+            self.inspection = asyncio.create_task(self._inspect_turn_diff(
+                parts[offset] if len(parts) > offset else "", worktree=worktree,
+            ))
         elif token == "settings":
             if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
                 done(False, "Close the current inspection view first")
@@ -3851,16 +3855,20 @@ class WairuAvui:
             self.notices.announce("Tower report ready · /tower batches")
             self._tower_report(report)
 
-    async def _inspect_turn_diff(self, args):
+    async def _inspect_turn_diff(self, args, *, worktree=False):
         from wairu.sessions.turn_diff import format_turn_diff, read_turn_diff, turn_diff_command
-        from wairu.sessions.workspace_diff import format_workspace_diff, workspace_diff_command
+        from wairu.sessions.workspace_diff import format_workspace_diff, workspace_diff_command, worktree_diff_command
         from wairu.tui.turn_diff_view import TurnDiffView
 
         workspace = Path.cwd().resolve()
         parent = self.session.session_id
         try:
             fields = args.split(maxsplit=1)
-            if fields and fields[0].casefold() == "workspace":
+            if worktree:
+                report, read = await worktree_diff_command(args)
+                formatter = format_workspace_diff
+                view_options = {"title": "Worktree candidate"}
+            elif fields and fields[0].casefold() == "workspace":
                 report, read = await workspace_diff_command(fields[1] if len(fields) > 1 else "")
                 formatter = format_workspace_diff
                 view_options = {"title": "Workspace Git changes"}

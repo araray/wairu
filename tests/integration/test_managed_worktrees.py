@@ -229,6 +229,31 @@ def test_reviewed_handoffs_integrate_two_distinct_changes_after_refresh(workspac
     assert command("show", right["assignment"])["reviews"] == [second, renewed]
 
 
+async def test_terminal_worktree_diff_does_not_follow_a_moved_target(workspace, tmp_path, monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from wairu.repl.commands import REPLCommandHandler
+    from wairu.sessions.workspace_diff import worktree_diff_command
+
+    origin, journal = workspace
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+    checkout = tmp_path / "candidate"
+    opened = command("create", checkout, "--target", "main", "--owns", "left.txt")
+    assignment, base = opened["assignment"], opened["base"]
+    head = write_commit(checkout, "left.txt", "candidate\n")
+    args = f"{assignment} --path left.txt"
+    first, read = await worktree_diff_command(args)
+    assert first["candidate"] == (base, head) and "+candidate" in first["selected"]["reviewed_diff"]
+    write_commit(origin, "right.txt", "advanced\n")
+    assert read(operation=1) == first
+    with pytest.raises(ValueError, match="commit changed"):
+        await worktree_diff_command(f"{args} --base {base} --head {head}")
+    terminal = REPLCommandHandler(SimpleNamespace())
+    assert await terminal.handle(f"/worktree review {assignment} {base} {head} approve")
+    assert "Target advanced" in capsys.readouterr().out
+    assert not Worktrees(journal, origin).show(assignment)["reviews"]
+
+
 def test_retirement_retains_the_reviewed_commit_and_refuses_stale_or_locked_selection(workspace, tmp_path):
     origin, _ = workspace
     path = tmp_path / "retire candidate"
@@ -729,7 +754,10 @@ def two_check_profile(tmp_path):
 
 
 def test_frozen_verifier_profile_requires_one_complete_latest_round(workspace, tmp_path, monkeypatch):
+    from wairu.repl.worktree_commands import worktree_report
+
     origin, journal = workspace
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
     profile, counter = two_check_profile(tmp_path)
     path = tmp_path / "candidate"
     assignment = command("create", path, "--target", "main", "--owns", "left.txt", "--verifier-profile", profile)
@@ -741,6 +769,8 @@ def test_frozen_verifier_profile_requires_one_complete_latest_round(workspace, t
     manual = call(*verification_args(aid, base, head, sys.executable, "-c", "raise SystemExit(0)"))
     assert manual.exit_code != 0 and "Use verify-profile" in manual.output
     assert call(*approval_args(aid, base, head)).exit_code != 0
+    report = worktree_report(f"verify-profile {aid} {base} {head}")
+    assert "first · passed · #" in report and "second · passed · #" in report
     first = command(*args)
     assert command(*args) == first
     assert counter.read_text().splitlines() == ["first", "second"]

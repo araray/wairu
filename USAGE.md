@@ -6803,6 +6803,26 @@ record a fresh review for the new base and head. A `changes-requested` review
 supersedes the previous verdict. The journal retains earlier reviews and
 publication receipts for inspection.
 
+#### Review a candidate in the terminal
+
+Use `/worktree` to find the assignment and `/worktree show ID` for its
+current base, head and saved checks. Once the writer's checkout is clean
+and committed, `/worktree diff ID` opens the exact Git diff. In AVUI, use
+**Tab** to scroll the patch, the arrow keys to turn pages, and **Esc** to
+return to chat. Add `--path PATH` to narrow a large diff.
+
+```text
+/worktree verify ID BASE HEAD -- python -m pytest -q
+/worktree review ID BASE HEAD approve --verification CHECK_SEQUENCE
+/worktree prepare ID REVIEW_SEQUENCE
+```
+
+Use `/worktree verify-profile ID BASE HEAD` if the assignment has pinned
+checks. A review of that candidate automatically uses the complete passing
+round when you omit `--verification`. Use `/worktree verification ID RUN`
+to read check output. The prepared receipt gives the branch and commit to
+integrate. It preserves the target checkout until you integrate the change.
+
 #### Require passing verification before handoff
 
 Create the assignment with `--require-verification`. After committing the

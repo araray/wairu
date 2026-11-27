@@ -81,7 +81,8 @@ def format_worker_commit(report, *, prefix="wairu swarm"):
         *(f"  {path}" for path in report["paths"]),
     ]
     if head := report.get("head"):
-        lines.extend((f"Committed {head}", f"wairu worktree show {report['assignment']}"))
+        worktree = "/worktree" if prefix == "/swarm" else "wairu worktree"
+        lines.extend((f"Committed {head}", f"{worktree} show {report['assignment']}"))
     else:
         lines.append(f"{prefix} commit {source['batch']} {source['member']} --generation {source['generation']}"
                      f" --receipt {source['receipt']} --apply {report['sha256']}")
