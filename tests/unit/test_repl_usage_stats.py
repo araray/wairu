@@ -151,6 +151,7 @@ async def test_status_tracks_native_attempts_through_failover_and_clears_when_sc
 @pytest.mark.asyncio
 async def test_status_latency_reports_timed_returns_and_retained_outcomes(tmp_path, monkeypatch):
     from wairu.sessions import journal as journal_module
+    from wairu.sessions.recorded_provider import _record_first_stream_text
 
     monkeypatch.chdir(tmp_path)
     journal = SessionJournal(tmp_path / "journal")
@@ -181,6 +182,30 @@ async def test_status_latency_reports_timed_returns_and_retained_outcomes(tmp_pa
     assert clipped[label] == "0/2 returned · 1 budget denied · 1 failed · no timed returns"
     with pytest.raises(ValueError, match=r"/status latency"):
         await status_rows(current, "latency --limit 0")
+
+    # The earlier request includes fallbacks and clipped evidence. Its timing cannot identify a route.
+    _record_first_stream_text(journal, str(tmp_path), "latency-turn", 2, 10_000_000, category="coding")
+    for seq, first in ((3, 250_000_000), (4, 700_000_000)):
+        journal.append(**bound, expected_tail=seq - 1, command=f"start-{seq}", kind="attempt.started", body={"step": 0})
+        _record(journal, str(tmp_path), "latency-turn", seq, {
+            "step": 0, "attempt_sequence": seq, "observed_routes": 1, "routes": [routes[0]],
+        })
+        _record_first_stream_text(journal, str(tmp_path), "latency-turn", seq, first, category="coding")
+    first_text_label = "First streamed text · gateway:team/chat:2026"
+    first_text = dict(await status_rows(current, "latency gateway"))
+    assert first_text[first_text_label] == "p50 0.250s · p95 0.700s · 2/5 returns measured from dispatch"
+    latest = dict(await status_rows(current, "latency gateway --limit 1"))
+    assert latest[first_text_label] == "p50 0.700s · p95 0.700s · 1/1 returns measured from dispatch"
+    history = dict(await status_rows(current, "attempts gateway"))
+    assert "first streamed text 0.700s from dispatch" in history["Turn latency-turn · step 1 · request #4"]
+    assert "first streamed text" not in history["Turn latency-turn · step 1 · request #2"]
+
+    journal.append(**bound, expected_tail=4, command="start-5", kind="attempt.started", body={"step": 0})
+    _record(journal, str(tmp_path), "latency-turn", 5, {
+        "step": 0, "attempt_sequence": 5, "observed_routes": 1, "routes": [routes[0]], "capture_open": True,
+    })
+    _record_first_stream_text(journal, str(tmp_path), "latency-turn", 5, 20_000_000, category="coding")
+    assert first_text_label not in dict(await status_rows(current, "latency gateway --limit 1"))
 
 
 @pytest.mark.asyncio

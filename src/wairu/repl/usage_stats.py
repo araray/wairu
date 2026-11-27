@@ -446,7 +446,7 @@ async def _provider_attempt_history(session, args: str, *, summarize=False) -> R
         try:
             saved = await asyncio.to_thread(
                 conversation_provider_attempts, default_journal(), str(Path.cwd().resolve()), parent,
-                instance=instance, limit=limit - len(recent),
+                instance=instance, limit=limit - len(recent), include_first_text=True,
             )
         except (OSError, ValueError, sqlite3.Error) as exc:
             logger.debug("Saved provider attempt history unavailable (%s)", type(exc).__name__)
@@ -459,6 +459,8 @@ async def _provider_attempt_history(session, args: str, *, summarize=False) -> R
             for item in saved:
                 label = f"Turn {_display(item.turn_id)} · step {item.step + 1} · request #{item.request_sequence}"
                 summary = format_route_outcome(item.route, transport=True)
+                if item.first_stream_text_ns is not None:
+                    summary += f" · first streamed text {item.first_stream_text_ns / 1_000_000_000:.3f}s from dispatch"
                 rows.append((label, timed(summary, "request started", _timestamp(item.started_at))))
         clipped = {(item.turn_id, item.request_sequence): item.omitted_routes for item in saved if item.omitted_routes}
         if clipped:
@@ -468,34 +470,43 @@ async def _provider_attempt_history(session, args: str, *, summarize=False) -> R
     return rows
 
 
+def _latency_percentiles(samples):
+    count = len(samples)
+    p50 = samples[(count - 1) // 2] / 1_000_000_000
+    p95 = samples[math.ceil(count * 0.95) - 1] / 1_000_000_000
+    return f"p50 {p50:.3f}s · p95 {p95:.3f}s"
+
+
 def _provider_latency_rows(recent, saved, limit: int) -> Rows:
     rows = [("Sample", f"{len(recent) + len(saved):,} outcomes · up to {limit:,} recent · "
                        "latency from route resolution to finish")]
-    live = ((item.instance, item.model, item.outcome, item.elapsed_ns) for item in recent)
+    live = ((item.instance, item.model, item.outcome, item.elapsed_ns, None) for item in recent)
     journaled = (
-        (item.route["instance"], item.route["model"], item.route["outcome"], item.route.get("duration_ns"))
+        (item.route["instance"], item.route["model"], item.route["outcome"], item.route.get("duration_ns"),
+         item.first_stream_text_ns)
         for item in saved
     )
     for source, observations in (("This process", live), ("Journaled conversation", journaled)):
         groups = defaultdict(list)
-        for instance, model, outcome, elapsed in observations:
-            groups[instance, model].append((outcome, elapsed))
+        for instance, model, outcome, elapsed, first_text in observations:
+            groups[instance, model].append((outcome, elapsed, first_text))
         for (instance, model), group in groups.items():
-            outcomes = Counter(outcome for outcome, _ in group)
-            samples = sorted(elapsed for outcome, elapsed in group if outcome == "returned" and elapsed is not None)
+            outcomes = Counter(outcome for outcome, _, _ in group)
+            samples = sorted(elapsed for outcome, elapsed, _ in group if outcome == "returned" and elapsed is not None)
             returned = outcomes.pop("returned", 0)
             states = " · ".join(f"{count:,} {state.replace('_', ' ')}" for state, count in sorted(outcomes.items()))
             detail = f"{returned:,}/{len(group):,} returned"
             if states:
                 detail += f" · {states}"
             if samples:
-                count = len(samples)
-                p50 = samples[(count - 1) // 2] / 1_000_000_000
-                p95 = samples[math.ceil(count * 0.95) - 1] / 1_000_000_000
-                detail += f" · p50 {p50:.3f}s · p95 {p95:.3f}s · {count:,}/{returned:,} returns timed"
+                detail += f" · {_latency_percentiles(samples)} · {len(samples):,}/{returned:,} returns timed"
             else:
                 detail += " · no timed returns"
-            rows.append((f"{source} · {_display(instance)}:{_display(model)}", detail))
+            route = f"{_display(instance)}:{_display(model)}"
+            rows.append((f"{source} · {route}", detail))
+            if first_texts := sorted(first for _, _, first in group if first is not None):
+                rows.append((f"First streamed text · {route}", f"{_latency_percentiles(first_texts)} · "
+                             f"{len(first_texts):,}/{returned:,} returns measured from dispatch"))
     return rows
 
 

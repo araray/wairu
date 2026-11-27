@@ -48,6 +48,7 @@ class RecordedProviderAttempt:
     started_at: str
     route: dict
     omitted_routes: int
+    first_stream_text_ns: int | None = None
 
 
 class ProviderObservation:
@@ -296,10 +297,14 @@ def _record_first_stream_text(journal, workspace, turn_id, sequence, elapsed, *,
         logger.debug("First streamed text timing unavailable (%s)", type(exc).__name__)
 
 
-def read_first_stream_text_in(db, turn_id, sequences):
-    if not sequences or not db.execute(
+def _has_first_stream_text(db):
+    return db.execute(
         "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='provider_first_stream_text'"
-    ).fetchone():
+    ).fetchone() is not None
+
+
+def read_first_stream_text_in(db, turn_id, sequences):
+    if not sequences or not _has_first_stream_text(db):
         return {}
     return dict(db.execute("""
         SELECT attempt_seq, elapsed_ns FROM provider_first_stream_text
@@ -378,7 +383,7 @@ def _decode_outcome(raw, attempt_sequence, step):
     return result if valid_provider_outcome(result, attempt_sequence=attempt_sequence, step=step) else None
 
 
-def conversation_provider_attempts(journal, workspace, parent, *, instance=None, limit):
+def conversation_provider_attempts(journal, workspace, parent, *, instance=None, limit, include_first_text=False):
     """Read recent observed routes in reverse conversation append order."""
     if type(limit) is not int or not 1 <= limit <= 50:
         raise ValueError("Invalid provider attempt history limit")
@@ -389,10 +394,22 @@ def conversation_provider_attempts(journal, workspace, parent, *, instance=None,
             if not _has_outcomes(db):
                 return attempts
             positions, scope = conversation_positions(db, workspace, parent)
+            timing_column, timing_join = "NULL", ""
+            if include_first_text and _has_first_stream_text(db):
+                timing_column = """
+                    CASE WHEN json_extract(CASE WHEN json_valid(o.result) THEN o.result ELSE '{}' END,
+                                           '$.capture_open') IS NOT 1 THEN t.elapsed_ns END
+                """
+                timing_join = """
+                    LEFT JOIN provider_first_stream_text t ON t.stream=p.stream AND t.attempt_seq=p.seq
+                        AND typeof(t.elapsed_ns)='integer' AND t.elapsed_ns>=0
+                """
             rows = db.execute(f"""
-                SELECT p.stream, p.seq, a.at, json_extract(a.body,'$.step') AS step, o.result
+                SELECT p.stream, p.seq, a.at, json_extract(a.body,'$.step') AS step, o.result,
+                       {timing_column} AS first_stream_text_ns
                 FROM ({positions}) p JOIN coding_provider_outcomes o ON o.turn_id=p.stream AND o.attempt_seq=p.seq
                 JOIN events a ON a.stream=p.stream AND a.seq=p.seq AND a.kind='attempt.started'
+                {timing_join}
                 WHERE ? IS NULL OR EXISTS (
                     SELECT 1 FROM json_each(CASE WHEN json_valid(o.result) THEN o.result ELSE '{{}}' END, '$.routes') r
                     WHERE json_extract(CASE WHEN r.type='object' THEN r.value ELSE '{{}}' END, '$.instance')=?
@@ -406,8 +423,11 @@ def conversation_provider_attempts(journal, workspace, parent, *, instance=None,
                 omitted = result["observed_routes"] - len(result["routes"])
                 for route in reversed(result["routes"]):
                     if instance is None or instance == route["instance"]:
+                        # First text is a host request timing. A fallback can make its producing route ambiguous.
+                        first_text = (row["first_stream_text_ns"]
+                                      if result["observed_routes"] == 1 and route["outcome"] == "returned" else None)
                         attempts.append(RecordedProviderAttempt(
-                            row["stream"], row["seq"], row["step"], row["at"], route, omitted,
+                            row["stream"], row["seq"], row["step"], row["at"], route, omitted, first_text,
                         ))
                         if len(attempts) == limit:
                             return attempts

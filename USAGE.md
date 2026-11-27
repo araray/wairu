@@ -5419,6 +5419,10 @@ timing by provider instance and model. It reads up to 50 recent retained
 outcomes and shows how many returns had a timing sample. Percentiles use
 observed time from route resolution to finish for returned attempts. Current
 process observations and journaled conversation observations have their own rows.
+For recorded requests with one observed returning route, the report also
+shows p50 and p95 for the first nonblank streamed text measured from Wairu's
+dispatch. It shows how many returns supplied that measurement. Use `/status
+attempts` to see the timing on an individual request.
 
 `/status routes` shows the current llmcore client's lanes, pools and per-route
 health. Filter by `pool:NAME`, `lane:NAME` or the exact displayed target. The
