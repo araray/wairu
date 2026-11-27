@@ -38,6 +38,7 @@ from wairu.host.service import HostService
 from wairu.sessions.council_blind import completed_finding
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.live_response import live_response_supported
+from wairu.sessions.process_jobs import ACTIVE_JOB_STATES
 from wairu.sessions.swarm_addresses import (
     WORKER_MESSAGE_HISTORY,
     WORKER_MESSAGE_HISTORY_SCHEMA,
@@ -185,7 +186,7 @@ class SwarmInspector(AgentTaskActionService):
     def __init__(self, journal: SessionJournal | None, workspace: str, batch: str, *, socket_path=None, backend=None,
                  close=None, owner=None, close_label="Esc chat", stage_comparison=None, review_comparison=None,
                  stage_result=None, review_result=None, stage_brief=None, review_findings=None, follow_result=None,
-                 hold_background_dispatch=None, reuse_roster=None):
+                 hold_background_dispatch=None, reuse_roster=None, background_tasks=None):
         self.journal = journal
         self.workspace = workspace
         self.batch = batch
@@ -194,6 +195,8 @@ class SwarmInspector(AgentTaskActionService):
         self.close_label = close_label
         self.owner = owner
         self.hold_background_dispatch = hold_background_dispatch
+        self.background_tasks = background_tasks
+        self.retry_job = None
         self.stage_comparison = stage_comparison
         self.review_comparison = review_comparison
         self.stage_result = stage_result
@@ -293,7 +296,7 @@ class SwarmInspector(AgentTaskActionService):
         retry = "/retry GEN CURSOR MEMBER …"
         if view.get("steering") and self._permits("swarm.steer.member"):
             commands.append("GEN MEMBER TEXT")
-        elif not view.get("steering"):
+        if self.background_tasks is not None or not view.get("steering"):
             retry += " [--retry-unknown]"
         commands.extend(
             command for method, command in (
@@ -363,7 +366,7 @@ class SwarmInspector(AgentTaskActionService):
             unknown = tokens[-1:] == ["--retry-unknown"]
             if unknown:
                 tokens.pop()
-            if len(tokens) < 3 or not all(p.isascii() and p.isdecimal() for p in tokens):
+            if len(tokens) < 3 or not all(p.isascii() and p.isdecimal() and len(p) <= 19 for p in tokens):
                 self._reject(done, "Enter /retry GEN CURSOR MEMBER … [--retry-unknown]")
                 return
             generation, cursor, *members = map(int, tokens)
@@ -525,6 +528,8 @@ class SwarmInspector(AgentTaskActionService):
         if self.embedded_close is not None and self._service is not None:
             if method == _DISPATCH and self.hold_background_dispatch is not None:
                 return not self.read_error
+            if method == "swarm.retry" and self.background_tasks is not None:
+                return not self.read_error
             if method in _OWNER_ACTIONS:
                 return (not self.read_error and self.owner is not None
                         and self.owner.active_batch_scope() == (self.journal, self.workspace, self.batch))
@@ -549,6 +554,11 @@ class SwarmInspector(AgentTaskActionService):
         if field:
             command_id = self._unconfirmed.get(key) or uuid.uuid4().hex
             params = {**params, field: command_id}
+        if method == "swarm.retry" and self.background_tasks is not None:
+            return await asyncio.to_thread(
+                self.background_tasks.retry_background_swarm, self.batch, params["generation"], params["at"],
+                params["members"], params["retry_unknown"], params["request_id"],
+            )
         if self.owner is not None and method == "swarm.steer.member":
             return await self.owner.steer_roster_member(
                 self.batch, params["generation"], params["member"], params["text"],
@@ -725,6 +735,15 @@ class SwarmInspector(AgentTaskActionService):
                 self.cancel(selected, None)
             else:
                 self.status.set_text("Select queued or running workers with no stop already pending")
+        elif (self.background_tasks is not None and key == "r"
+              and self.surface.tree.focused_widget in (self.graph, self.graph.tree_view)):
+            selected = self.graph.selected_node
+            if self.retry_job is not None:
+                self.status.set_text("Background retry already queued for this batch")
+            elif selected is not None and self.can_retry(selected, None):
+                self.retry(selected, None)
+            else:
+                self.status.set_text("Select or mark workers eligible for retry")
         elif (key == "P" and self.surface.tree.focused_widget in (self.graph, self.graph.tree_view, self.graph.detail_view)
               and self._permits(_DISPATCH) and self.last_roster and (action := self.last_roster.get("dispatch_action"))):
             self._queue_dispatch(action, lambda *_: None)
@@ -1231,11 +1250,19 @@ class SwarmInspector(AgentTaskActionService):
             self.pending.pop(target, None)
 
     def can_retry(self, node, context):
-        return (
-            self._permits("swarm.retry") and self.batch not in self.pending
-            and self.graph.selected_node == node and len(self.graph.selected_task_ids) <= 1
-            and node.task_id in self.retryable and not self.retryable[node.task_id][1]
-        )
+        return bool(self._permits("swarm.retry") and self.batch not in self.pending
+                    and self.retry_job is None and self._retry_selection(node))
+
+    def _retry_selection(self, node):
+        if self.graph.selected_node != node:
+            return []
+        marked = self.graph.selected_task_ids or (node.task_id,)
+        if any(key not in self.retryable for key in marked):
+            return []
+        targets = sorted(self.retryable[key] for key in marked)
+        if self.background_tasks is not None or (len(targets) == 1 and node.task_id in marked and not targets[0][1]):
+            return targets
+        return []
 
     def can_raise_approval(self, node, context):
         return False
@@ -1256,15 +1283,20 @@ class SwarmInspector(AgentTaskActionService):
 
     def retry(self, node, context):
         if not self.can_retry(node, context):
-            return CommandResult.failed("Select one member eligible for retry")
-        member, _ = self.retryable[node.task_id]
-        self._enqueue_retry(
-            self.last_roster["generation"], self.last_roster["through_seq"], [member], False,
-        )
+            return CommandResult.failed("Select workers eligible for retry")
+        targets = self._retry_selection(node)
+        generation, cursor = self.last_roster["generation"], self.last_roster["through_seq"]
+        members = [ordinal for ordinal, _ in targets]
+        if any(unknown for _, unknown in targets):
+            numbers = " ".join(map(str, members))
+            self._stage_worker_message(f"/retry {generation} {cursor} {numbers} --retry-unknown",
+                                       "Worker outcome unconfirmed · Enter authorizes retry")
+        else:
+            self._enqueue_retry(generation, cursor, members, False)
         return CommandResult.pending()
 
     def _enqueue_retry(self, generation, cursor, members, unknown, done=None):
-        if self.batch in self.pending:
+        if self.batch in self.pending or self.retry_job is not None:
             if done:
                 done(False, "Another batch request is being sent")
             return
@@ -1274,7 +1306,12 @@ class SwarmInspector(AgentTaskActionService):
                     "batch_id": self.batch, "generation": generation, "at": cursor,
                     "members": members, "retry_unknown": unknown,
                 })
-                self.status.set_text(f"Retry {receipt['state']} for generation {generation}")
+                if job := receipt.get("job_id"):
+                    self.retry_job = job
+                    self.graph.tree_view.clear_selection()
+                    self.status.set_text(f"Background retry {receipt['state']} · job {job}")
+                else:
+                    self.status.set_text(f"Retry {receipt['state']} for generation {generation}")
                 if done:
                     done(True, "")
             except (OSError, ValueError, sqlite3.Error) as exc:
@@ -1434,6 +1471,8 @@ class SwarmInspector(AgentTaskActionService):
                 navigation.extend(("Space Mark", "c Stop selected members"))
             else:
                 navigation.append("wairu swarm stop")
+        elif self.background_tasks is not None and view["retryable"]:
+            navigation.append("Space Mark")
         elif not (_DISPATCH in optional and view.get("dispatch_action")) and (
             self.connection is not None or self.embedded_close is not None
         ):
@@ -1461,8 +1500,8 @@ class SwarmInspector(AgentTaskActionService):
             _WAKE_HISTORY in optional or {_READ_PAGE, _READ_EVIDENCE} <= optional
         ):
             shortcuts.append("l Reads/Wakes")
-        if self.supports_actions and "swarm.retry" in optional:
-            shortcuts.append("r Retry")
+        if view["retryable"] and "swarm.retry" in optional and (self.supports_actions or self.background_tasks is not None):
+            shortcuts.insert(0, "r Retry workers")
         self.graph_shortcuts.set_text(" · ".join(shortcuts))
         current = set()
         for item in view["nodes"]:
@@ -1499,6 +1538,10 @@ class SwarmInspector(AgentTaskActionService):
             else:
                 self.graph.tree_view.replace_selection(tuple(key for key in marked if key in self.eligible))
         self.retryable = {key: tuple(value) for key, value in view["retryable"].items()}
+        if self.background_tasks is not None and self.graph.selected_task_ids and previous is not None and (
+            view["generation"] != previous["generation"] or view["through_seq"] != previous["through_seq"]
+        ):
+            self.graph.tree_view.clear_selection()
         self.last_roster = view
         if (notice := view["retry_notice"]) and notice != (previous or {}).get("retry_notice"):
             self.status.set_text(notice)
@@ -1550,6 +1593,20 @@ class SwarmInspector(AgentTaskActionService):
                     self.diff_view.hint.set_text(f"Shared host reconnected · ←/→ pages · Esc {target}")
                 elif self.result_view is not None:
                     self.result_view.show_hint("Shared host reconnected")
+        if self.retry_job is not None:
+            await self._update_retry_job()
+
+    async def _update_retry_job(self):
+        job_id = self.retry_job
+        try:
+            job = await asyncio.to_thread(self.background_tasks.jobs.inspect, job_id)
+        except (OSError, ValueError, sqlite3.Error):
+            self.status.set_text(f"Could not read retry job {job_id}")
+            return
+        if job["state"] not in ACTIVE_JOB_STATES:
+            self.retry_job = None
+            message = "Background retry completed" if job["returncode"] == 0 else "Background retry did not complete"
+            self.status.set_text(f"{message} · job {job_id}")
 
     async def _refresh(self) -> None:
         while True:
@@ -1562,8 +1619,9 @@ class SwarmInspector(AgentTaskActionService):
         finally:
             pending = tuple(self.pending.values())
             if self.owner is None:
-                for read in pending:
-                    read.cancel()
+                for target, task in self.pending.items():
+                    if target != self.batch or self.background_tasks is None:
+                        task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
 
     async def run(self) -> None:

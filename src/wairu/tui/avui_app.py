@@ -3081,12 +3081,14 @@ class WairuAvui:
             owner = self.session._swarm if scope == active else None
             follow = None
             hold_dispatch = None
+            background_tasks = None
             if owner is None and getattr(self.session, "session_id", None):
                 store = ConversationTasks.for_session(self.session)
                 with suppress(OSError, sqlite3.Error):
                     if await asyncio.to_thread(store.owns_background_swarm, scope[2]):
                         follow = partial(self._follow_roster_result, store)
                         hold_dispatch = partial(self._hold_background_swarm_dispatch, store, scope[2])
+                        background_tasks = store
             view = SwarmInspector(*scope, close=self._close_swarm_roster, owner=owner,
                                   close_label="Esc history" if history is not None else "Esc chat",
                                   stage_comparison=self._stage_roster_comparison,
@@ -3094,7 +3096,7 @@ class WairuAvui:
                                   stage_result=self._stage_roster_result, review_result=self._review_roster_result,
                                   stage_brief=self._request_roster_brief, review_findings=self._review_roster_findings,
                                   follow_result=follow, hold_background_dispatch=hold_dispatch,
-                                  reuse_roster=self._request_swarm_reuse)
+                                  reuse_roster=self._request_swarm_reuse, background_tasks=background_tasks)
             await view._update()
             if self._closing or (history is not None and self.swarm_history is not history):
                 return

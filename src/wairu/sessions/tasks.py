@@ -309,15 +309,18 @@ class ConversationTasks:
         members = [item.ordinal for item in targets]
         unknown = any(item.unknown for item in targets)
         if self.owns_background_swarm(target.batch):
-            return queue_swarm_retry(
-                self.jobs, target.batch, target.generation, members, unknown, request_id,
-                config_path=self.config_path, cursor=target.cursor, credential_session=self.credential_session,
-            )
+            return self.retry_background_swarm(target.batch, target.generation, target.cursor, members, unknown, request_id)
         if not self._swarms(target.batch):
             raise ValueError("No matching swarm in this conversation")
         return request_retry(
             self.journal, self.workspace, self.parent, target.batch, target.generation, target.cursor,
             members, unknown, request_id,
+        )
+
+    def retry_background_swarm(self, batch, generation, cursor, members, retry_unknown, request_id):
+        return queue_swarm_retry(
+            self.jobs, batch, generation, members, retry_unknown, request_id,
+            config_path=self.config_path, cursor=cursor, credential_session=self.credential_session,
         )
 
     def reviewer_at(self, ref: WorkerResultRef):

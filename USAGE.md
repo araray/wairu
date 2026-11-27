@@ -1928,6 +1928,9 @@ mark before pressing `t`. If any marked worker has an uncertain provider
 outcome, Enter confirms the reviewed selection. Wairu queues one job using
 each selected worker's saved history, route and budget. Other workers keep
 their results.
+In `/swarm watch BATCH`, press `r` on an eligible worker in your background
+batch, or mark several with Space first. For an unconfirmed outcome, the
+roster fills in the exact retry command and waits for Enter before queuing it.
 The job can finish after you close the terminal. Its ID links to stderr if
 the reviewed roster or original configuration changed before recovery.
 If a selected worker fails or remains unfinished, the retry job exits with

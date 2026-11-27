@@ -4,6 +4,8 @@ import asyncio
 import time
 from copy import deepcopy
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -251,6 +253,34 @@ async def test_retry_composer_pins_exact_cursor_and_requires_explicit_unknown_au
     assert (await submit(f"/retry 1 {batch.tail} 2 1 --retry-unknown"))[0]
     [request] = batch_retries(journal, workspace, batch.id)
     assert request["members"] == [1, 2] and request["retry_unknown"]
+
+
+async def test_background_roster_retries_only_marked_workers_at_the_displayed_cursor(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    batch = SwarmReceipts(journal, workspace, "parent")
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": "parent", "description": "review",
+        "items": ["failed A", "completed", "failed B"], "member_control": 1,
+    })
+    await batch.member_event(1, SubagentResult(error="failed"))
+    await batch.member_event(2, SubagentResult(ok=True, summary="completed"))
+    await batch.member_event(3, SubagentResult(error="failed"))
+    retry = Mock(return_value={"job_id": "retry-job", "state": "queued"})
+    inspector = SwarmInspector(journal, workspace, batch.id, close=lambda view: None,
+                               background_tasks=SimpleNamespace(retry_background_swarm=retry))
+    inspector.show(inspector._snapshot())
+    assert inspector.graph.tree_view.move_cursor(1)
+    node = inspector.graph.selected_node
+    inspector.graph.tree_view.replace_selection((f"{batch.id}/1", f"{batch.id}/2"))
+    assert not inspector.can_retry(node, None)
+    inspector.graph.tree_view.replace_selection((f"{batch.id}/1", f"{batch.id}/3"))
+    assert inspector.can_retry(node, None)
+    inspector.retry(node, None)
+    await inspector.pending[batch.id]
+    assert retry.call_args.args[:5] == (batch.id, 1, batch.tail, [1, 3], False)
+    assert inspector.retry_job == "retry-job" and not inspector.can_retry(node, None)
+    assert not inspector.graph.selected_task_ids
 
 
 async def test_socket_draft_reuses_message_identity_after_lost_reply(tmp_path):

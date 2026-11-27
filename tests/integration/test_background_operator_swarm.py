@@ -1426,10 +1426,12 @@ def test_background_launch_inherits_the_active_swarm_budget_before_dispatch(tmp_
             assert peer.process.wait(timeout=10) == 0
 
 
-@pytest.mark.parametrize(("backend", "retry_fails"), [("avui", False), ("classic", False), ("avui", True)],
-                         ids=["avui", "classic", "avui-rejected"])
+@pytest.mark.parametrize(("backend", "retry_fails"),
+                         [("avui", False), ("classic", False), ("avui", True), ("roster", False)],
+                         ids=["avui", "classic", "avui-rejected", "avui-roster"])
 def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_path, monkeypatch, backend, retry_fails):
-    if backend == "avui":
+    use_avui = backend != "classic"
+    if use_avui:
         pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -1489,8 +1491,8 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
                         for name in ("owner", "other"))
         jobs = owner.jobs
         command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner", "--record-turns"]
-        command.extend(["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"])
-        ready = b"Enter sends" if backend == "avui" else b"wairu ["
+        command.extend(["--tui-backend", "avui"] if use_avui else ["--no-tui"])
+        ready = b"Enter sends" if use_avui else b"wairu ["
         with Peer(command, env, tmp_path, 90, tmp_path / "retry.log") as peer:
             try:
                 peer.terminal(ready)
@@ -1556,6 +1558,12 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
                 assert len(script.requests) == 5 and len(jobs.list()) == 1
                 peer.send(b"t")
                 peer.terminal(b"Retry unconfirmed worker")
+            elif backend == "roster":
+                peer.send(f"/swarm watch {batch}\r".encode())
+                peer.terminal(b"r Retry workers")
+                peer.send(b"\x1b[B\x1b[B r")
+                peer.terminal(b"Enter authorizes retry", f"/retry 1 {target.cursor} 2 --retry-unknown".encode())
+                assert len(script.requests) == 5 and len(jobs.list()) == 1
             else:
                 peer.terminal(ready)
                 peer.send(b"/tasks reviews\r")
@@ -1568,7 +1576,7 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
                 peer.terminal(ready)
                 assert len(script.requests) == 5 and len(jobs.list()) == 1
             try:
-                peer.send(b"\r" if backend == "avui" else (retry_command + " --retry-unknown\r").encode())
+                peer.send(b"\r" if use_avui else (retry_command + " --retry-unknown\r").encode())
                 peer.terminal(b"Background retry queued")
                 assert retry_started.wait(20), script.failures
                 if retry_fails:
@@ -1583,6 +1591,8 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
                 if backend == "avui":
                     peer.send(b"\x1b")
                     peer.terminal(b"Esc chat")
+                    peer.send(b"\x1b")
+                elif backend == "roster":
                     peer.send(b"\x1b")
                 peer.terminal(ready)
                 peer.send(b"/quit\r")
