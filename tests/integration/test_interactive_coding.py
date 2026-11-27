@@ -101,11 +101,15 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
                 assert kwargs["model_name"] == "review-model" and kwargs["target"] == "fixture:review-model#fixture"
                 assert synthesis == (metered_tool == "get_context")
                 if synthesis:
-                    assert "fixtureEvidence = 7" in kwargs["message"]
-                    assert "code-source.py" in kwargs["message"] and kwargs["enable_rag"] is False
+                    guidance = kwargs["request_guidance"]
+                    assert "fixtureEvidence = 7" in guidance and "code-source.py" in guidance
+                    assert kwargs["message"] == "Question: fixtureEvidence" and kwargs["enable_rag"] is False
+                    reply, _ = await native_chat(self, *args, **kwargs)
+                else:
+                    reply = "Search evidence."
                 with (root / "provider-tool-calls").open("a") as stream:
                     stream.write(metered_tool + "\n")
-                return "Search evidence.", SimpleNamespace(
+                return reply, SimpleNamespace(
                     provider="fixture", configured_instance="fixture", model="review-model",
                     prompt_tokens=40, completion_tokens=7, reported_cost_usd=0.001,
                 )
@@ -130,6 +134,11 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
     async def fixture_reply(*, context, **kwargs):
         current = next(m for m in reversed(context) if m.role == "user")
         prior = [m for m in context[:context.index(current)] if m.role != "system"]
+        if metered_tool == "get_context" and current.content.startswith("Verified source excerpts (JSON Lines):"):
+            excerpt = json.loads(current.content.splitlines()[1])
+            assert excerpt == {"file_path": "code-source.py", "start_line": 1, "end_line": 1, "content": "fixtureEvidence = 7"}
+            assert current.content.endswith("\n\nQuestion: fixtureEvidence") and not prior and not kwargs.get("tools")
+            return {"message": {"role": "assistant", "content": "Search evidence."}}
         if current.content == STRUCTURED_ACP_PROMPT or (
             current.content.startswith("The previous final answer did not satisfy the JSON Schema.")
             and any(m.content == STRUCTURED_ACP_PROMPT for m in prior)
@@ -154,9 +163,10 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
                 return {"message": {"role": "assistant", "content": PROVIDER_TOOL_FINAL}}
             assert any(tool.name == metered_tool for tool in kwargs["tools"])
             query = "fixtureEvidence" if metered_tool == "get_context" else "fixture"
+            arguments = {"query": query, **({"top_k": 1} if metered_tool == "get_context" else {})}
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": "fixture-search", "type": "function",
-                "function": {"name": metered_tool, "arguments": json.dumps({"query": query})},
+                "function": {"name": metered_tool, "arguments": json.dumps(arguments)},
             }]}}
         if current.content.startswith("Operator's answer to a background question:\n"):
             source = json.loads(current.content.split("\n", 1)[1])
@@ -554,6 +564,13 @@ def test_provider_tool_usage_survives_owner_exit_without_a_second_call(workspace
         _eventually(owner, output, reached.is_set)
         turn = _turn(workspace)
         assert turn.closed is None and len(turn.results) == 1
+        if tool == "get_context":
+            result = next(iter(turn.results.values()))["result"]["result"]
+            assert result["prepared_context"]["status"] == "matched"
+            [passage] = result["passages"]
+            assert passage["state"] == "included" and passage["file_path"] == "code-source.py"
+            [source] = result["sources"]
+            assert source["file_revision"] == passage["file_revision"]
     finally:
         _stop(owner, output)
 

@@ -7510,6 +7510,14 @@ the same index in an approved background job. The approval shows the mode,
 and recovery reuses the recorded job. `index_code` offers the same option
 for synchronous builds. Budgeted turns require keyword-only mode for both tools.
 
+`get_context` binds verified workspace excerpts to the synthesis request.
+Its `passages` rows carry the file and excerpt revisions and report which
+excerpts were included, left out by the local context budget, or refused before
+dispatch. With llmcore's prepared-query observation, Wairu returns the answer
+and citations only after confirming the answering adapter received the exact
+query. Older clients can report excerpts as supplied with preparation
+unobserved.
+
 In AVUI, Enter inspects a match and Space adds its exact excerpt to the draft.
 Wairu rechecks the file revision and the exact excerpt against its recorded
 line and column range. A dependency hit also rechecks the imported files.

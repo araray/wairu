@@ -53,6 +53,36 @@ async def plugin_for(path, backend, monkeypatch, *, strategy="hybrid", allowed_d
     return plugin, client.chat
 
 
+@pytest.mark.parametrize("boundary", ["changed", "not_sent"])
+async def test_workspace_synthesis_withholds_unconfirmed_passages(repositories, backend, monkeypatch, boundary):
+    from llmcore.exceptions import RequiredContextOverflow
+
+    workspace, _ = repositories
+    (workspace / "fixture.py").write_text("fixtureEvidence = 7\n")
+    plugin, _ = await plugin_for(workspace, backend, monkeypatch, strategy="lexical")
+
+    async def chat(message, *, request_guidance, attempt_context, attempt_observer, **kwargs):
+        assert message == "Question: fixtureEvidence" and "fixtureEvidence = 7" in request_guidance
+        assert attempt_context.text_probe.query and kwargs["save_session"] is False
+        if boundary == "not_sent":
+            error = RequiredContextOverflow("fixture", 40, 60, 35, 5, source="request_guidance")
+            error.request_not_sent = True
+            raise error
+        identity = {"request_id": "request", "attempt_id": "route"}
+        manifest = SimpleNamespace(prepared_text=(SimpleNamespace(source="query", status="changed", position=2),))
+        attempt_observer(SimpleNamespace(**identity, phase="adapter_entered", context_manifest=manifest))
+        attempt_observer(SimpleNamespace(**identity, phase="finished", outcome="returned"))
+        return "Answer based on other material."
+
+    plugin.set_llmcore(SimpleNamespace(chat=chat))
+    result = await plugin.get_context("fixtureEvidence")
+    assert result["status"] == "error" and result["answer"] == "" and result["chunks_used"] == 0 and result["sources"] == []
+    [passage] = result["passages"]
+    assert passage["file_path"] == "fixture.py" and passage["state"] == ("not_sent" if boundary == "not_sent" else "unverified")
+    assert result["prepared_context"] == ({"status": "not_sent", "required_input_tokens": 60, "available_input_tokens": 35}
+                                          if boundary == "not_sent" else {"status": "changed", "position": 2})
+
+
 @pytest.mark.asyncio
 async def test_auto_identifier_uses_live_bytes_with_grants_and_no_backend(repositories, monkeypatch):
     from wairu.plugins.builtin import FilesPlugin, SemantiscanPlugin
@@ -290,6 +320,11 @@ async def test_checkout_isolation_dirty_rename_and_verified_prompt(
     sent = chat.await_args.args[0]
     assert "current_symbol" in sent and "first_symbol" not in sent and "changed_symbol" not in sent
     assert chat.await_args.kwargs["save_session"] is False
+    assert context["prepared_context"] == {"status": "unobserved"} and context["passages"][0]["state"] == "supplied"
+    first_plugin.max_context_tokens = 0
+    withheld = await first_plugin.get_context("Explain the code", collection="review")
+    assert withheld["chunks_used"] == 0 and withheld["passages"][0]["state"] == "context_budget"
+    assert chat.await_count == 1
 
     source.rename(first / "renamed.py")
     missing = await first_plugin.search_code("symbol", collection="review")
