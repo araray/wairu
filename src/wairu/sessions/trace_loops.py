@@ -6,7 +6,7 @@ from uuid import UUID
 
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
-from wairu.sessions.tool_outcomes import shell_detached, tool_outcome_ok
+from wairu.sessions.tool_outcomes import TOOL_READ_STALLED, shell_detached, tool_outcome_ok
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
 _CALL_WINDOW = 20
@@ -100,7 +100,8 @@ def inspect_trace_loops(*, turn_id=None, path=None, conversation=None) -> dict:
         "schema": "wairu.trace.loops.v1", "turn_id": turn.id, "journal_tail": turn.tail,
         "state": "archived" if turn.archived else "cancelled" if turn.cancelled else "closed" if turn.closed else "open",
         "coverage": coverage, "patterns_truncated": truncated, "repeats": patterns,
-        "stop": {"step": stop["step"], "sequence": stop["sequence"]} if stop else None,
+        "stop": ({"step": stop["step"], "sequence": stop["sequence"],
+                  **({"reason": stop["reason"]} if "reason" in stop else {})} if stop else None),
     }
 
 
@@ -109,7 +110,8 @@ def format_trace_loops(report):
     lines = [f"Tool repetition · Turn {report['turn_id']} · {report['state']} at #{report['journal_tail']}",
              f"{coverage['comparable']} comparable · {coverage['settled']} settled · {coverage['proposed']} proposed"]
     if stop := report["stop"]:
-        lines.append(f"Wairu stopped after identical failed rounds · step {stop['step']} · receipt #{stop['sequence']}")
+        outcome = "unchanged local reads" if stop.get("reason") == TOOL_READ_STALLED else "identical failed rounds"
+        lines.append(f"Wairu stopped after {outcome} · step {stop['step']} · receipt #{stop['sequence']}")
     for repeat in report["repeats"]:
         calls = repeat["calls"]
         positions = ", ".join(f"{call['step']}.{call['invocation']} (#{call['result_sequence']})" for call in calls)

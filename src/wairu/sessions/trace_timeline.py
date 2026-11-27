@@ -25,6 +25,7 @@ from wairu.sessions.recorded_provider import (
 )
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION,
+    TOOL_READ_STALLED,
     shell_detached,
     shell_exit_details,
     tool_error_summary,
@@ -256,6 +257,8 @@ def project_coding_timeline(rows, needed=()):
                 entry["recovery_state"] = state
         elif kind == "turn.closed" and body.get("output_truncated") is True:
             entry["outcome"] = "answer incomplete"
+        elif kind == "tools.stalled" and body.get("reason") == TOOL_READ_STALLED:
+            entry["stall_reason"] = TOOL_READ_STALLED
         if kind in ("attempt.reconciled", "attempt.owner_retry", "attempt.undispatched_retry", "attempt.capacity_retry",
                     "attempt.throttled_retry"):
             source = body.get("attempt_sequence")
@@ -637,6 +640,8 @@ def format_timeline_capture(capture):
 
 def format_timeline_entry(entry):
     label = _LABELS[entry["kind"]]
+    if entry.get("stall_reason") == TOOL_READ_STALLED:
+        label = "Unchanged local reads stopped the loop"
     if rejected := entry.get("tool_rejection"):
         label = "Host rejected tool proposal" if rejected["reason"] == HOST_TOOL_REJECTION else "Tool proposal rejected"
         label += " · correction scheduled" if rejected["repair"] else " · turn stopped"

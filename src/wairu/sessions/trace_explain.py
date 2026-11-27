@@ -166,7 +166,7 @@ def _journal_call(report, proposition, links, *, journal, workspace):
         "turn.cancelled", "turn.closed", "turn.archived", "archive.requested", "recovery.blocked",
     )), "turn.open")
     stalls = [entry["sequence"] for entry in entries.values() if entry["kind"] == "tools.stalled"
-              and entry.get("step") in (proposal["step"], proposal["step"] + 1)]
+              and "step" in entry and 0 <= entry["step"] - proposal["step"] <= (2 if entry.get("stall_reason") else 1)]
     return {"state": "verified", "proposal": proposal, "events": events, "disposition": _disposition(events),
             "journal_tail": tail, "turn_state": turn_state, "related_stall_sequences": stalls}
 

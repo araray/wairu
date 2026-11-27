@@ -3501,7 +3501,7 @@ wairu trace loops capture.jsonl
 
 The report verifies the turn's journal receipts, so it covers recorded work
 across restarts and works without a capture file. It shows the saved stop
-receipt when Wairu halted after two identical failed rounds. For advisory
+receipt when Wairu halted after identical failed rounds or unchanged local reads. For advisory
 patterns, it reports equal tool inputs and outcomes across at least three
 model steps within 20 proposals. Steering and a missing tool result start a
 new window. Completed shell commands compare by their outcome without local
@@ -7717,6 +7717,14 @@ For a failed shell command with output saved to disk, Wairu compares the
 digests of the complete stdout or stderr it retained. Output retained only
 in part cannot establish a repeated failure.
 
+Recorded Lite coding turns also stop after three consecutive rounds of
+unchanged local reads. Wairu compares the exact read arguments and results,
+including file revisions where available. New evidence or steering breaks the
+streak. It asks for a final answer with tools disabled and keeps the model's
+summary alongside the stall notice. The receipt records
+`tool_stop: repeated_unchanged_reads`, and reopening the turn reuses its saved
+reads and outcome.
+
 With a compatible llmcore, Lite rejects a malformed native tool group and
 can ask for one corrected proposal within the turn's remaining tool rounds.
 Recorded JSONL shows `tools.rejected` and whether a correction is scheduled.
@@ -8435,7 +8443,7 @@ approved" tool result and still produces a final answer.
 | 0 | Success |
 | 1 | Fatal error (bad flags, empty prompt, turn failure) |
 | 3 | Provider / llmcore unavailable |
-| 6 | Coding loop stopped after two identical failed tool rounds |
+| 6 | Coding loop stopped after identical failed tool rounds or unchanged local reads |
 | 7 | Coding loop stopped on an invalid native tool proposal |
 | 8 | The saved response is incomplete after reaching an output limit or returning blank at the tool round limit |
 | 9 | A required local shell check lacks a qualifying successful exit |

@@ -11,6 +11,7 @@ from wairu.sessions.conversation_index import (
 )
 from wairu.sessions.response_schema import response_failure_text
 from wairu.sessions.tool_outcomes import (
+    TOOL_READ_STALLED,
     TOOL_REJECTED,
     TOOL_STALLED,
     TOOL_SYNTHESIS_EMPTY,
@@ -84,7 +85,7 @@ def _record(row):
             record["response_validation"] = validation
         if row["required_check"]:
             record["required_check"] = json.loads(row["required_check"])
-        if row["tool_stop"] in (TOOL_REJECTED, TOOL_STALLED, TOOL_SYNTHESIS_EMPTY):
+        if row["tool_stop"] in (TOOL_REJECTED, TOOL_STALLED, TOOL_READ_STALLED, TOOL_SYNTHESIS_EMPTY):
             record["tool_stop"] = row["tool_stop"]
         if limit := row["tool_round_limit_reached"]:
             record["tool_round_limit_reached"] = limit

@@ -78,10 +78,10 @@ from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory,
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_REDRAFT_POLICY,
-    REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
-    TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE,
+    REPEATABLE_READ_TOOLS, REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
+    TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_READ_STALLED, TOOL_REJECTED, TOOL_STALLED,
     TOOL_SYNTHESIS_EMPTY, compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
-    output_limited_answer, shell_result_summary, tool_error_summary, tool_failure,
+    output_limited_answer, shell_result_summary, stalled_tool_response, tool_error_summary, tool_failure, tool_outcome_ok,
 )
 from wairu.sessions.tool_routes import ToolRoute
 from wairu.sessions.turn_usage import valid_model_usage
@@ -1711,14 +1711,10 @@ class CodingReceipts(JournalWriter):
             self.instruction_sequence = sequence
         elif kind == "tools.stalled":
             step = body.get("step")
-            if (set(body) != {"step", "sha256"} or type(step) is not int or step < 1 or self.tool_stall
-                    or self.opened.get("repeated_tool_failure") not in REPEATED_TOOL_FAILURE_POLICIES
+            if (type(step) is not int or step < 1 or self.tool_stall
                     or self.inflight is not None or step != max(self.steps, default=-1)
-                    or self.has_step_input(step)
-                    or not body["sha256"] or any(
-                        self.failed_tool_round(number) != body["sha256"] for number in (step - 1, step)
-                    )):
-                raise ValueError("Invalid repeated tool failure receipt")
+                    or self.tool_stall_evidence(step) != body):
+                raise ValueError("Invalid repeated tool round receipt")
             self.tool_stall = {**body, "sequence": sequence}
         elif kind == "turn.closed":
             if self.cancelled:
@@ -1730,7 +1726,7 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("The required check outcome differs from its shell receipt")
             final_step = self.steps.get(max(self.steps, default=-1), {})
             last = final_step.get("tool_rejection")
-            expected_stop = TOOL_STALLED if self.tool_stall else TOOL_REJECTED if last else None
+            expected_stop = self.tool_stall.get("reason", TOOL_STALLED) if self.tool_stall else TOOL_REJECTED if last else None
             if not expected_stop and empty_tool_synthesis(final_step, self.empty_synthesis_limit):
                 redraft = self.final_redraft
                 if not redraft or redraft[0] > final_step["step"] or body.get("response") != EMPTY_SYNTHESIS_NOTICE:
@@ -1748,8 +1744,9 @@ class CodingReceipts(JournalWriter):
             reached = body.get("tool_round_limit_reached")
             if (reached is not None and type(reached) is not int) or reached != self.tool_round_limit_reached:
                 raise ValueError("The closed result differs from the recorded tool round limit")
-            if self.tool_stall and not self.response_schema and body.get("response") != TOOL_STALL_MESSAGE:
-                raise ValueError("The closed response differs from the tool failure outcome")
+            if self.tool_stall and not self.response_schema:
+                if body.get("response") != stalled_tool_response(expected_stop, final_step.get("text", "")):
+                    raise ValueError("The closed response differs from the tool stall outcome")
             self.closed = body
         elif kind == "turn.cancelled" and self.interactive:
             if (
@@ -1796,6 +1793,36 @@ class CodingReceipts(JournalWriter):
             results.append(settled["result"])
         policy = self.opened.get("repeated_tool_failure", REPEATED_TOOL_FAILURE_POLICY)
         return failed_tool_round(calls, results, policy=policy)
+
+    def _unchanged_read_round(self, step: int) -> str | None:
+        calls = self.steps.get(step, {}).get("calls", ())
+        entries = []
+        for call in calls:
+            key = self.call_key(step, call["id"])
+            saved = self.results.get(key, {})
+            result = saved.get("result", {})
+            if (call["name"] not in REPEATABLE_READ_TOOLS or saved.get("executed") is not True
+                    or self.effects.get(key, {}).get("proof") != {"local_read": True}
+                    or not tool_outcome_ok(call["name"], result)):
+                return None
+            entries.append({"name": call["name"], "arguments": call["arguments"], "result": result["result"]})
+        return contract_digest({"reads": entries}) if entries else None
+
+    def tool_stall_evidence(self, step: int) -> dict | None:
+        """Prove a stop from settled results, preserving each turn's admitted policy."""
+        policy = self.opened.get("repeated_tool_failure")
+        if policy not in REPEATED_TOOL_FAILURE_POLICIES or step < 1 or self.has_step_input(step):
+            return None
+        if (failure := self.failed_tool_round(step)) and failure == self.failed_tool_round(step - 1):
+            return {"step": step, "sha256": failure}
+        if (policy != REPEATED_TOOL_FAILURE_POLICY or self.stream_category != "coding"
+                or not self.repeatable_file_reads or step < 2 or self.has_step_input(step - 1)
+                or any("review_notice_cursor" in self.steps.get(number, {}) for number in (step - 1, step))):
+            return None
+        read = self._unchanged_read_round(step)
+        if read and read == self._unchanged_read_round(step - 1) == self._unchanged_read_round(step - 2):
+            return {"step": step, "sha256": read, "reason": TOOL_READ_STALLED}
+        return None
 
     def _check_structured_result(self, body):
         previous = self.steps[max(self.steps)] if self.steps else {}

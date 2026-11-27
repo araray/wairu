@@ -186,9 +186,10 @@ from wairu.sessions.tool_outcomes import (
     TOOL_LIMIT_SYNTHESIS,
     TOOL_LIMIT_SYNTHESIS_POLICIES,
     TOOL_LIMIT_SYNTHESIS_POLICY,
+    TOOL_READ_STALLED,
+    TOOL_READ_STALL_SYNTHESIS,
     TOOL_REJECTED,
     TOOL_STALLED,
-    TOOL_STALL_MESSAGE,
     TOOL_STALL_SYNTHESIS,
     TOOL_SYNTHESIS_EMPTY,
     TYPED_HOST_TOOL_VALIDATION_POLICY,
@@ -199,6 +200,7 @@ from wairu.sessions.tool_outcomes import (
     output_limited_answer,
     shell_detached,
     shell_exit_details,
+    stalled_tool_response,
     tool_effect_ok,
     tool_error_summary,
     tool_failure,
@@ -2848,7 +2850,7 @@ class ToolDispatcher:
         stop_on_repeat = self.coding_loop and (receipts is None or
             receipts.opened.get("repeated_tool_failure") in REPEATED_TOOL_FAILURE_POLICIES)
         tool_stall = receipts.tool_stall if receipts else None
-        previous_failure = receipts.failed_tool_round(start - 1) if stop_on_repeat and receipts and start else None
+        previous_failure = None
         structured_output = None
         tool_rejection = None
         repaired_tool_proposal = bool(receipts and any(
@@ -3275,15 +3277,15 @@ class ToolDispatcher:
 
             if stop_on_repeat and tool_stall is None:
                 if receipts:
-                    input_changed = receipts.has_step_input(_round)
-                failure = receipts.failed_tool_round(_round) if receipts else failed_tool_round(tool_calls, round_results)
-                if failure and failure == previous_failure and not input_changed:
-                    tool_stall = {"step": _round, "sha256": failure}
-                    if receipts:
+                    if tool_stall := receipts.tool_stall_evidence(_round):
                         await receipts.add("tools.stalled", str(_round), **tool_stall)
                         if self._recorder:
                             self._recorder.receipt("tools.stalled", receipts.tail)
-                previous_failure = failure
+                else:
+                    failure = failed_tool_round(tool_calls, round_results)
+                    if failure and failure == previous_failure and not input_changed:
+                        tool_stall = {"step": _round, "sha256": failure}
+                    previous_failure = failure
 
             # The legacy profile reserves feedback for the answer. A coding
             # turn can take dependent steps until its last execution round.
@@ -3329,8 +3331,10 @@ class ToolDispatcher:
                 pending_reads = await asyncio.to_thread(
                     prepare_reads, worker_inbox, self._session_id, request_id, round_results, feedback_messages[1:]
                 )
-            continuation = TOOL_STALL_SYNTHESIS if tool_stall else self._continuation
-            if not tool_stall and limit_reached:
+            continuation = self._continuation
+            if tool_stall:
+                continuation = TOOL_READ_STALL_SYNTHESIS if tool_stall.get("reason") == TOOL_READ_STALLED else TOOL_STALL_SYNTHESIS
+            elif limit_reached:
                 continuation = TOOL_LIMIT_SYNTHESIS
             results_text = format_tool_results_as_message(
                 round_results, continuation=continuation, include_error_code=include_error_code,
@@ -3352,7 +3356,8 @@ class ToolDispatcher:
                 request_options = {}
 
         if tool_stall:
-            response_text, stop = TOOL_STALL_MESSAGE, TOOL_STALLED
+            stop = tool_stall.get("reason", TOOL_STALLED)
+            response_text = stalled_tool_response(stop, response_text)
         elif empty_synthesis:
             response_text, stop = EMPTY_SYNTHESIS_NOTICE, TOOL_SYNTHESIS_EMPTY
         else:

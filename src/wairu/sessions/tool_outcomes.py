@@ -8,8 +8,11 @@ from wairu.sessions.journal import contract_digest
 from wairu.sessions.required_check import required_check_summary
 
 LEGACY_REPEATED_TOOL_FAILURE_POLICY = 1
-REPEATED_TOOL_FAILURE_POLICY = 2
-REPEATED_TOOL_FAILURE_POLICIES = (LEGACY_REPEATED_TOOL_FAILURE_POLICY, REPEATED_TOOL_FAILURE_POLICY)
+ARTIFACT_TOOL_FAILURE_POLICY = 2
+REPEATED_TOOL_FAILURE_POLICY = 3
+REPEATED_TOOL_FAILURE_POLICIES = (
+    LEGACY_REPEATED_TOOL_FAILURE_POLICY, ARTIFACT_TOOL_FAILURE_POLICY, REPEATED_TOOL_FAILURE_POLICY,
+)
 LEGACY_HOST_TOOL_VALIDATION_POLICY = 1
 TYPED_HOST_TOOL_VALIDATION_POLICY = 2
 # Version 3 allows one correction when the host rejects a flattened proposal.
@@ -25,6 +28,7 @@ EXIT_TOOL_STALLED = 6
 EXIT_TOOL_REJECTED = 7
 EXIT_OUTPUT_TRUNCATED = 8
 TOOL_STALLED = "repeated_tool_failure"
+TOOL_READ_STALLED = "repeated_unchanged_reads"
 TOOL_REJECTED = "invalid_tool_proposal"
 TOOL_SYNTHESIS_EMPTY = "empty_tool_synthesis"
 TOOL_STALL_MESSAGE = "Tool loop stopped after two identical failed rounds."
@@ -32,6 +36,12 @@ TOOL_STALL_SYNTHESIS = (
     "The last two tool rounds failed in the same way. Explain the blocker and any verified progress. "
     "Do not call tools or claim that the failed operations succeeded."
 )
+TOOL_READ_STALL_MESSAGE = "Tool loop stopped after three rounds of unchanged local reads."
+TOOL_READ_STALL_SYNTHESIS = (
+    "Three consecutive tool rounds returned the same local evidence. Tools are disabled for this answer. "
+    "Answer from the saved results. Say what remains unfinished or unverified."
+)
+REPEATABLE_READ_TOOLS = frozenset({"read_file_lines", "glob", "grep", "list_dir"})
 TOOL_LIMIT_SYNTHESIS = (
     "This turn reached its tool round limit. Tools are disabled for this answer. "
     "Summarize the settled results and identify any work or verification that remains pending. "
@@ -64,6 +74,12 @@ def max_tool_rounds_from_config(section: object) -> int:
 
 def tool_limit_notice(limit: int) -> str:
     return f"Tool round limit reached ({limit}). The final request had tools disabled."
+
+
+def stalled_tool_response(reason: str, text: str) -> str:
+    if reason == TOOL_READ_STALLED:
+        return f"{TOOL_READ_STALL_MESSAGE}\n\n{text.strip()}" if text.strip() else TOOL_READ_STALL_MESSAGE
+    return TOOL_STALL_MESSAGE
 
 
 def recorded_reply_notices(result: dict):
@@ -171,7 +187,7 @@ def failed_tool_round(
         payload = result.get("result")
         streams = None
         if artifacts := result.get("output_artifacts"):
-            if (policy != REPEATED_TOOL_FAILURE_POLICY or not shell_exit_details(name, result)
+            if (policy < ARTIFACT_TOOL_FAILURE_POLICY or not shell_exit_details(name, result)
                     or (streams := _complete_shell_artifacts(artifacts)) is None):
                 return None
         if name == "run_command" and isinstance(payload, dict):
