@@ -2,6 +2,7 @@
 
 import json
 import re
+from dataclasses import dataclass
 
 from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.provider_failure import valid_provider_failure
@@ -10,6 +11,14 @@ from wairu.sessions.usage import nonnegative_usd
 DARWIN_ATTEMPTS = "darwin_usage"
 _ATTEMPT = "provider.observed"
 _IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:@+\-]{0,255}")
+
+
+@dataclass(frozen=True)
+class DarwinAttempt:
+    turn_id: str
+    number: int
+    recorded_at: str
+    fields: dict
 
 
 async def save_darwin_attempt(writer, number: int, record: dict) -> None:
@@ -64,3 +73,22 @@ def read_darwin_attempt_page(journal, workspace, parent, turn_id=None, *, before
 def darwin_attempts_in(db, turn_id):
     rows = db.execute("SELECT body FROM events WHERE stream=? AND kind=? ORDER BY seq", (turn_id, _ATTEMPT))
     return [_attempt_fields(json.loads(row["body"])) for row in rows]
+
+
+def conversation_darwin_attempts(journal, workspace, parent, *, instance=None, limit=12):
+    """Read the latest saved attempts across this conversation's Darwin turns."""
+    if type(limit) is not int or not 1 <= limit <= 50:
+        raise ValueError("Invalid provider attempt history limit")
+    try:
+        with journal.transaction() as db:
+            rows = db.execute("""
+                SELECT s.id, e.seq, e.at, e.body FROM streams s JOIN events e ON e.stream=s.id
+                WHERE s.workspace=? AND s.parent=? AND s.category=? AND e.kind=?
+                  AND (? IS NULL OR coalesce(json_extract(e.body,'$.configured_instance'),
+                                              json_extract(e.body,'$.provider'))=?)
+                ORDER BY e.rowid DESC LIMIT ?
+            """, (workspace, parent, DARWIN_ATTEMPTS, _ATTEMPT, instance, instance, limit))
+            return [DarwinAttempt(row["id"], row["seq"], row["at"], _attempt_fields(json.loads(row["body"])))
+                    for row in rows]
+    except (FileNotFoundError, UninitializedJournal):
+        return []

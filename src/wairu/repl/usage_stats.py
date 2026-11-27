@@ -225,10 +225,13 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             rows.append(attempt)
         if attempt := last_attempt_row(session, instance):
             rows.append(attempt)
-        elif recorded:
-            parent = _text(session.get_session_info().get("session_id"))
-            if parent and (saved := await _last_recorded_provider(str(Path.cwd().resolve()), parent, instance=instance)):
-                rows.append(saved)
+        else:
+            info = session.get_session_info()
+            if (parent := _text(info.get("session_id"))) and (recorded or info.get("engine") == "darwin"):
+                if saved := await _last_recorded_provider(
+                    str(Path.cwd().resolve()), parent, instance=instance, darwin=info.get("engine") == "darwin",
+                ):
+                    rows.append(saved)
         return rows
     info = session.get_session_info()
     workspace, parent = str(Path.cwd().resolve()), _text(info.get("session_id"))
@@ -342,8 +345,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         provider_rows.append(("Turn recovery", turn_phase))
     if observed_route and (last_attempt is None or observed_route != last_attempt[1]):
         provider_rows.append(("Recorded provider outcome", observed_route))
-    if recorded and parent and last_attempt is None and not observed_route:
-        if saved_attempt := await _last_recorded_provider(workspace, parent):
+    if (recorded or info.get("engine") == "darwin") and parent and last_attempt is None and not observed_route:
+        if saved_attempt := await _last_recorded_provider(workspace, parent, darwin=info.get("engine") == "darwin"):
             provider_rows.append(saved_attempt)
     recovery_action = None
     if recovery:
@@ -413,13 +416,19 @@ async def _provider_attempt_history(session, args: str, *, summarize=False) -> R
     )
 
     usage = (
-        "Use /status latency [INSTANCE] [--limit N] with N between 1 and 50."
+        "Use /status latency [INSTANCE] [--darwin] [--limit N] with N between 1 and 50."
         if summarize else
-        "Use /status attempts [INSTANCE] [--limit N] or "
+        "Use /status attempts [INSTANCE] [--darwin] [--limit N] or "
         "/status attempts --turn TURN_ID [--before RECEIPT] [--limit N] with N between 1 and 50."
     )
     terms = args.split()[1:]
-    parent = _text(session.get_session_info().get("session_id"))
+    info = session.get_session_info()
+    parent = _text(info.get("session_id"))
+    darwin = "--darwin" in terms
+    if darwin:
+        terms.remove("--darwin")
+        if "--turn" in terms:
+            raise ValueError("Use /usage darwin TURN_ID for one saved Darwin turn.")
     if terms[:1] == ["--turn"]:
         if summarize:
             raise ValueError(usage)
@@ -452,6 +461,9 @@ async def _provider_attempt_history(session, args: str, *, summarize=False) -> R
     rows: Rows = []
     if progress := current_attempt_row(session, instance):
         rows.append(progress)
+    if darwin or info.get("engine") == "darwin":
+        rows.extend(await _darwin_attempt_history(parent, instance, limit, summarize=summarize))
+        return rows
     recorded = getattr(session, "_record_coding_turns", False) is True
     state = getattr(session, "_provider_attempts", None)
     recent = state.recent(instance)[:limit] if not recorded and isinstance(state, LastProviderAttempt) else ()
@@ -485,6 +497,37 @@ async def _provider_attempt_history(session, args: str, *, summarize=False) -> R
     return rows
 
 
+async def _darwin_attempt_history(parent, instance, limit, *, summarize) -> Rows:
+    from wairu.sessions.darwin_attempts import conversation_darwin_attempts
+    from wairu.sessions.journal import default_journal
+
+    try:
+        saved = await asyncio.to_thread(
+            conversation_darwin_attempts, default_journal(), str(Path.cwd().resolve()), parent,
+            instance=instance, limit=limit,
+        ) if parent else []
+    except (OSError, ValueError, TypeError, sqlite3.Error):
+        return [("Saved Darwin history", "Could not read recorded provider attempts")]
+    if not saved:
+        return [("Saved Darwin history", "No observed outcomes" + (f" for {instance}" if instance else ""))]
+    if summarize:
+        observations = (
+            (record.get("configured_instance") or record.get("provider"), record.get("model"),
+             "returned" if record.get("outcome") == "completed" else record.get("outcome", "phase_usage"),
+             record.get("elapsed_ns"), None)
+            for record in (item.fields for item in saved)
+        )
+        return [("Sample", f"{len(saved):,} Darwin observations · up to {limit:,} recent · provider call duration"),
+                *_provider_latency_groups("Saved Darwin", observations)]
+    rows = []
+    for item in saved:
+        detail = _format_darwin_observation(item.fields)
+        if at := _timestamp(item.recorded_at):
+            detail += f" · recorded {at:%Y-%m-%d %H:%M:%S} UTC"
+        rows.append((f"Darwin {item.turn_id} · attempt #{item.number:,}", detail))
+    return rows
+
+
 def _latency_percentiles(samples):
     count = len(samples)
     p50 = samples[(count - 1) // 2] / 1_000_000_000
@@ -502,30 +545,36 @@ def _provider_latency_rows(recent, saved, limit: int) -> Rows:
         for item in saved
     )
     for source, observations in (("This process", live), ("Journaled conversation", journaled)):
-        groups = defaultdict(list)
-        for instance, model, outcome, elapsed, first_text in observations:
-            groups[instance, model].append((outcome, elapsed, first_text))
-        for (instance, model), group in groups.items():
-            outcomes = Counter(outcome for outcome, _, _ in group)
-            samples = sorted(elapsed for outcome, elapsed, _ in group if outcome == "returned" and elapsed is not None)
-            returned = outcomes.pop("returned", 0)
-            states = " · ".join(f"{count:,} {state.replace('_', ' ')}" for state, count in sorted(outcomes.items()))
-            detail = f"{returned:,}/{len(group):,} returned"
-            if states:
-                detail += f" · {states}"
-            if samples:
-                detail += f" · {_latency_percentiles(samples)} · {len(samples):,}/{returned:,} returns timed"
-            else:
-                detail += " · no timed returns"
-            route = f"{_display(instance)}:{_display(model)}"
-            rows.append((f"{source} · {route}", detail))
-            if first_texts := sorted(first for _, _, first in group if first is not None):
-                rows.append((f"First streamed text · {route}", f"{_latency_percentiles(first_texts)} · "
-                             f"{len(first_texts):,}/{returned:,} returns measured from dispatch"))
+        rows.extend(_provider_latency_groups(source, observations))
     return rows
 
 
-async def _last_recorded_provider(workspace, parent, *, instance=None):
+def _provider_latency_groups(source, observations) -> Rows:
+    rows: Rows = []
+    groups = defaultdict(list)
+    for instance, model, outcome, elapsed, first_text in observations:
+        groups[instance, model].append((outcome, elapsed, first_text))
+    for (instance, model), group in groups.items():
+        outcomes = Counter(outcome for outcome, _, _ in group)
+        samples = sorted(elapsed for outcome, elapsed, _ in group if outcome == "returned" and elapsed is not None)
+        returned = outcomes.pop("returned", 0)
+        states = " · ".join(f"{count:,} {state.replace('_', ' ')}" for state, count in sorted(outcomes.items()))
+        detail = f"{returned:,}/{len(group):,} returned"
+        if states:
+            detail += f" · {states}"
+        if samples:
+            detail += f" · {_latency_percentiles(samples)} · {len(samples):,}/{returned:,} returns timed"
+        else:
+            detail += " · no timed returns"
+        route = f"{_display(instance)}:{_display(model)}"
+        rows.append((f"{source} · {route}", detail))
+        if first_texts := sorted(first for _, _, first in group if first is not None):
+            rows.append((f"First streamed text · {route}", f"{_latency_percentiles(first_texts)} · "
+                         f"{len(first_texts):,}/{returned:,} returns measured from dispatch"))
+    return rows
+
+
+async def _last_recorded_provider(workspace, parent, *, instance=None, darwin=False):
     from wairu.credentials import provider_instance_name
     from wairu.sessions.journal import default_journal
     from wairu.sessions.recorded_provider import (
@@ -533,6 +582,19 @@ async def _last_recorded_provider(workspace, parent, *, instance=None):
         format_route_outcome,
     )
 
+    if darwin:
+        from wairu.sessions.darwin_attempts import conversation_darwin_attempts
+
+        try:
+            saved = await asyncio.to_thread(
+                conversation_darwin_attempts, default_journal(), workspace, parent,
+                instance=provider_instance_name(instance) if instance is not None else None, limit=1,
+            )
+        except (OSError, ValueError, TypeError, sqlite3.Error):
+            return None
+        if saved:
+            return "Last saved Darwin attempt", _format_darwin_observation(saved[0].fields)
+        return None
     try:
         observed = await asyncio.to_thread(
             conversation_provider_attempts, default_journal(), workspace, parent,
@@ -1202,27 +1264,30 @@ async def _saved_darwin_attempt_rows(session, terms) -> Rows:
 
 
 def _format_darwin_attempt_rows(records) -> Rows:
+    return [(f"#{number:,}", _format_darwin_observation(record)) for number, record in records] or [
+        ("Model requests", "No settled Darwin attempts on this page"),
+    ]
+
+
+def _format_darwin_observation(record) -> str:
     from wairu.sessions.journal import format_elapsed_us
     from wairu.sessions.provider_failure import format_provider_failure
 
-    rows = []
-    for number, record in records:
-        parts = [_route(record.get("configured_instance") or record.get("provider"), record.get("model"))]
-        if phase := _text(record.get("phase")):
-            parts.append(_display(phase.upper()))
-        parts.append(record.get("outcome") or "phase usage")
-        if (elapsed := record.get("elapsed_ns")) is not None:
-            parts.append(format_elapsed_us(elapsed // 1000))
-        if "prompt_tokens" in record or "completion_tokens" in record:
-            parts.append(f"{_tokens(record.get('prompt_tokens'))} in / {_tokens(record.get('completion_tokens'))} out")
-        else:
-            parts.append("usage unavailable")
-        if (cost := nonnegative_usd(record.get("cost"))) is not None:
-            parts.append(f"${_money(cost)} USD estimated")
-        if failure := record.get("failure"):
-            parts.append(format_provider_failure(failure))
-        rows.append((f"#{number:,}", " · ".join(parts)))
-    return rows or [("Model requests", "No settled Darwin attempts on this page")]
+    parts = [_route(record.get("configured_instance") or record.get("provider"), record.get("model"))]
+    if phase := _text(record.get("phase")):
+        parts.append(_display(phase.upper()))
+    parts.append(record.get("outcome") or "phase usage")
+    if (elapsed := record.get("elapsed_ns")) is not None:
+        parts.append(format_elapsed_us(elapsed // 1000))
+    if "prompt_tokens" in record or "completion_tokens" in record:
+        parts.append(f"{_tokens(record.get('prompt_tokens'))} in / {_tokens(record.get('completion_tokens'))} out")
+    else:
+        parts.append("usage unavailable")
+    if (cost := nonnegative_usd(record.get("cost"))) is not None:
+        parts.append(f"${_money(cost)} USD estimated")
+    if failure := record.get("failure"):
+        parts.append(format_provider_failure(failure))
+    return " · ".join(parts)
 
 
 async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, title="Recorded turn") -> Rows:

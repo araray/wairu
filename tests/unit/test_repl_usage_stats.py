@@ -1230,6 +1230,8 @@ async def test_repl_darwin_turn_persists_phase_usage_for_session_view(tmp_path, 
 async def test_darwin_attempt_usage_pages_failures_and_keeps_serving_instance(tmp_path, monkeypatch):
     from wairu.repl.session import REPLSession
     from wairu.sessions import darwin_stream
+    from wairu.sessions.darwin_attempts import DARWIN_ATTEMPTS, save_darwin_attempt
+    from wairu.sessions.journal import JournalWriter, default_journal
 
     async def drive(*args, agent_state, usage, **kwargs):
         usage.observe("deepseek", "deepseek-v4-flash", None, instance="desk", phase="think",
@@ -1263,8 +1265,31 @@ async def test_darwin_attempt_usage_pages_failures_and_keeps_serving_instance(tm
     older = dict(await usage_rows(reopened, saved["Older attempts"].removeprefix("/usage ")))
     assert older["#1"] == second["#1"]
 
+    assert dict(await status_rows(reopened))["Last saved Darwin attempt"] == first["#2"]
+    later = JournalWriter(default_journal(), str(tmp_path), "owner", DARWIN_ATTEMPTS)
+    await save_darwin_attempt(later, 1, {
+        "provider": "deepseek", "configured_instance": "desk", "model": "deepseek-v4-flash",
+        "outcome": "completed", "elapsed_ns": 90_000_000,
+    })
+    await save_darwin_attempt(later, 2, {
+        "provider": "deepseek", "configured_instance": "alternate", "model": "deepseek-v4-flash",
+        "outcome": "interrupted",
+    })
+    lite = REPLSession(session_id="owner", engine="lite", enable_tui=False)
+    attempts = dict(await status_rows(lite, "attempts DESK --darwin --limit 2"))
+    assert list(attempts) == [f"Darwin {later.id} · attempt #1", f"Darwin {turn_id} · attempt #2"]
+    assert attempts[f"Darwin {turn_id} · attempt #2"].startswith(first["#2"] + " · recorded ")
+    latency = dict(await status_rows(reopened, "latency desk"))
+    assert "provider call duration" in latency["Sample"]
+    assert latency["Saved Darwin · desk:deepseek-v4-flash"] == (
+        "2/3 returned · 1 failed · p50 0.050s · p95 0.090s · 2/2 returns timed"
+    )
+    wrong_parent = REPLSession(session_id="different", engine="darwin", enable_tui=False)
+    assert "No observed outcomes" in dict(await status_rows(wrong_parent, "attempts"))["Saved Darwin history"]
+
     foreign = tmp_path / "different-workspace"
     foreign.mkdir()
     monkeypatch.chdir(foreign)
     with pytest.raises(ValueError, match="Unknown saved Darwin turn"):
         await usage_rows(reopened, f"darwin {turn_id}")
+    assert "No observed outcomes" in dict(await status_rows(reopened, "attempts"))["Saved Darwin history"]

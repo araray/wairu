@@ -5546,6 +5546,11 @@ shows p50 and p95 for the first nonblank streamed text measured from Wairu's
 dispatch. It shows how many returns supplied that measurement. Use `/status
 attempts` to see the timing on an individual request.
 
+In a Darwin conversation, `/status attempts` and `/status latency` read the
+saved Darwin observations across turns. Use `--darwin` to select those records
+from Lite or Auto. Darwin latency measures the provider call and reports timing
+coverage for completed attempts. Use `/usage darwin TURN_ID` for one turn.
+
 `/status routes` shows the current llmcore client's lanes, pools and per-route
 health. Filter by `pool:NAME`, `lane:NAME` or the exact displayed target. The
 view includes cooldown time, completed and failed requests, and smoothed
