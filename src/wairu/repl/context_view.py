@@ -57,11 +57,13 @@ def format_alternate_context(candidates, *, tools, omissions=(), show_text=False
         return (f"Alternate route · local estimate · {offer['instance']}:{offer['model']}\n"
                 f"{candidate['unavailable']}\nYour chat route stays the same.")
     rows = ["Compare draft context · local estimates"]
-    for candidate in candidates:
+    comparisons = _draft_comparison_rows(candidates)
+    for index, candidate in enumerate(candidates):
         offer = candidate["offer"]
         details = candidate.get("context")
         rows.extend((f"{offer['instance']}:{offer['model']}",
                      _context_fit(details) if details is not None else candidate["unavailable"]))
+        rows.extend(comparisons.get(index, ()))
         if details is not None and show_text:
             rows.extend(_context_excerpt(details))
     rows.extend((_tool_row(tools), *omissions))
@@ -74,6 +76,41 @@ def _context_fit(details):
     return f"Local · Window {details['max_context_length']:,} · {remaining:,} tokens left · {history}"
 
 
+def _draft_comparison_rows(candidates):
+    available = [(index, details) for index, candidate in enumerate(candidates)
+                 if (details := candidate.get("context")) is not None]
+    if len(available) < 2:
+        return {}
+    from wairu.sessions.trace_context import compare_draft_preparations
+
+    try:
+        comparisons = compare_draft_preparations([details for _, details in available])
+    except (ImportError, ValueError):
+        return {available[0][0]: ["Prepared message comparison unavailable with this context data."]}
+    rows = {available[0][0]: ["Prepared message reference · compares text, native calls and result links"]}
+    for (index, _), diff in zip(available[1:], comparisons, strict=True):
+        before, after = diff["before"], diff["after"]
+        uncovered = before["total"] - before["fingerprinted"], after["total"] - after["fingerprinted"]
+        lines = [f"Prepared messages vs reference · {before['total']} → {after['total']} · "
+                 f"{diff['unchanged_matches']} matching"]
+        if any(uncovered):
+            lines.append(f"Comparison coverage · {uncovered[0]} reference / {uncovered[1]} candidate messages unverified")
+        changes = {}
+        for entry in diff["changes"]:
+            source = entry.get("source_after") or entry.get("source_before") or ""
+            label = " ".join(part for part in (source.replace("_", " "), entry.get("label")) if part)
+            locations = " → ".join(f"{side} #{position}" for side, position in (
+                ("reference", entry["before"]), ("candidate", entry["after"]),
+            ) if position is not None)
+            for change in entry["changes"]:
+                changes.setdefault((change.replace("_", " "), label), []).append(locations)
+        for (action, label), locations in changes.items():
+            sample = ", ".join(locations[:3]) + (" …" if len(locations) > 3 else "")
+            lines.append(f"  {action.capitalize()} · {len(locations)} {label} · {sample}")
+        rows[index] = lines
+    return rows
+
+
 def format_pool_context(name, balance, candidates, *, tools, omissions=(), show_text=False) -> str:
     from llmcore.context.budgeting import build_context_budget
     from llmcore.routing.reservations import SpendQuote
@@ -83,7 +120,8 @@ def format_pool_context(name, balance, candidates, *, tools, omissions=(), show_
     rows = [f"Draft context · guarded pool {name} · local estimates",
             f"Budget snapshot · {format_usd(balance['available'])} available · {format_usd(balance['held'])} held",
             "Configured candidates · route selection happens at send time"]
-    for candidate in candidates:
+    comparisons = _draft_comparison_rows(candidates)
+    for index, candidate in enumerate(candidates):
         offer = candidate["offer"]
         quote = SpendQuote(**offer["quote"])
         route = _route_label(offer["provider"], offer["instance"], offer["model"])
@@ -99,6 +137,7 @@ def format_pool_context(name, balance, candidates, *, tools, omissions=(), show_
             rows.append(candidate["unavailable"])
             continue
         rows.extend(_context_rows(details, preview=True))
+        rows.extend(comparisons.get(index, ()))
         if quote.input_limit != details["max_context_length"]:
             guarded = build_context_budget(
                 context_window_tokens=quote.input_limit, reserved_output_tokens=details["reserved_response_tokens"],

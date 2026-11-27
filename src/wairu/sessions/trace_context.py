@@ -334,6 +334,25 @@ def _compare_blocks(before, after, *, messages, before_sources=None, after_sourc
     }
 
 
+def compare_draft_preparations(preparations):
+    """Compare locally prepared inputs with one transient key and no saved trace."""
+    from secrets import token_bytes
+
+    from llmcore.routing.context_manifest import AttemptContextPolicy, capture_context
+
+    policy = AttemptContextPolicy(token_bytes(32))
+    observations = []
+    for details in preparations:
+        messages = details["prepared_messages"]
+        manifest = manifest_fields(capture_context(policy, messages, None, None))["messages"]
+        sources = (details.get("preparation_evidence") or {}).get("sources") or ()
+        origins = {row[0]: sources[row[0] - 1] for row in manifest["blocks"]} if len(sources) == len(messages) else None
+        observations.append((manifest, origins))
+    before, before_sources = observations[0]
+    return [_compare_blocks(before, after, messages=True, before_sources=before_sources, after_sources=after_sources)
+            for after, after_sources in observations[1:]]
+
+
 def _select_attempt(attempts, selector):
     if selector.isascii() and selector.isdecimal() and len(selector) <= 10:
         index = int(selector)

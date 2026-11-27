@@ -3676,8 +3676,11 @@ model metadata. Guarded input limits and prices are evaluated at send time.
 Use `--` before draft text that starts with a preview option.
 Repeat `--route INSTANCE:MODEL` before the draft to compare up to eight routes
 in one report. Each route shows its local window, message budget left and
-whether context shortened. A route that cannot prepare the draft shows the
-reason in its row.
+whether context shortened. The first usable route is the reference for a
+bounded comparison of prepared text and native tool exchanges. The report
+shows additions, removals and changes by message source and role, and labels
+messages outside the comparison. A route that cannot prepare the draft shows
+the reason in its row.
 
 Use `/context --recovery [TURN_ID]` to read saved context decisions from the
 current conversation. It opens the pending turn or the most recent recovery
@@ -3693,8 +3696,8 @@ configured candidate. It shows the configured instance, local context estimate,
 guarded input window, output cap and reservation ceiling. The budget comparison
 uses the current shared balance and places no hold. If an adapter's local window
 differs from the guarded window, the two are shown separately. `--text` shows
-each candidate's prepared excerpts. The pool chooses the serving route at send
-time.
+each candidate's prepared excerpts. The comparison uses the local preparations.
+The pool chooses the serving route at send time.
 
 ### Compare prepared context
 

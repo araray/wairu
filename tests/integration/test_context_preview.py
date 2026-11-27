@@ -185,6 +185,7 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             peer.terminal(b"preview-small:team/draft")
             peer.terminal(b"Local ")
             peer.terminal(b"Window 16,384")
+            peer.terminal(b"Prepared messages vs reference")
             peer.send(f"/context --route preview-local:team/draft --route preview-local/team/draft {draft}\r".encode())
             peer.terminal(b"Duplicate context route preview-local:team/draft")
             peer.send(f"/context --text {draft}\r".encode())

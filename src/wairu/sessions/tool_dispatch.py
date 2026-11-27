@@ -2250,7 +2250,7 @@ class ToolDispatcher:
         offers = pool.offers if pool is not None else [{"instance": name, "model": model} for name, model in routes]
         loaded = self._llmcore.get_available_providers() if routes else ()
         inspect_input = getattr(self._llmcore, "get_session_input_pin", None)
-        pin = await inspect_input(self._session_id) if len(routes) > 1 and callable(inspect_input) else None
+        pin = await inspect_input(self._session_id) if len(offers) > 1 and callable(inspect_input) else None
         candidates = []
         for offer in offers:
             candidate = {"offer": offer}
