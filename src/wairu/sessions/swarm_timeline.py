@@ -68,6 +68,11 @@ def _batch_timeline(rows, size, batch):
                 raise ValueError("Invalid resumed swarm roster")
             entry.update(selected_members=ordinals, retry_unknown=body.get("retry_unknown") is True,
                          restart=body.get("restart") is True)
+            if "restart_members" in body:
+                from wairu.sessions.swarm_retry import resumed_fresh_members
+
+                checkpoint = rows[0]["body"].get("worker_checkpoint", {})
+                entry["restart_members"] = sorted(resumed_fresh_members(body, checkpoint.get("version")))
             for ordinal in ordinals:
                 admitted[ordinal] = generation
                 results.pop(ordinal, None)
@@ -434,6 +439,8 @@ def format_swarm_batch_entry(entry, parent):
             lines.append("  Owner allowed retry of unknown outcomes")
         if entry["restart"]:
             lines.append("  Selected workers restart with a new stream origin")
+        elif members := entry.get("restart_members"):
+            lines.append("  Fresh worker origins · " + ", ".join(map(str, members)))
         for result in entry["retained_results"]:
             lines.append(f"  Retained member {result['member']} · generation {result['generation']} · "
                          f"batch #{result['sequence']}")

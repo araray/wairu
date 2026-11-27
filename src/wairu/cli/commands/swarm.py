@@ -353,10 +353,12 @@ def resume_swarm(
     failed: bool = typer.Option(False, "--failed", help="Select only failed members."),
     retry_unknown: bool = typer.Option(False, "--retry-unknown", help="Authorize retry when an earlier request might have run."),
     restart: bool = typer.Option(False, "--restart", help="Start fresh sessions for explicitly selected buffered members."),
+    restart_member: list[int] | None = typer.Option(None, "--restart-member", min=1, max=128,
+                                                    help="Start a fresh session for this selected member only."),
     reviewed_at: int | None = typer.Option(None, "--at", min=1, hidden=True),
 ) -> None:
     """Recover a manifest-submitted batch from its saved route, role and reader scope."""
-    from wairu.sessions.swarm_retry import retry_candidate, select_retry_members
+    from wairu.sessions.swarm_retry import fresh_worker_selection, retry_candidate, select_retry_members
     from wairu.sessions.swarm_index import reviewed_index
     from wairu.sessions.swarm_routes import OPERATOR_REPLAY_SCOPE, operator_recovery_routes
     from wairu.sessions.swarm_view import select_worker_attempt
@@ -373,7 +375,7 @@ def resume_swarm(
         if reviewed_at is not None and reviewed_at != roster["through_seq"]:
             raise ValueError("The reviewed roster has changed")
         if failed:
-            if member or restart:
+            if member or restart or restart_member:
                 raise ValueError("Use --failed or select workers explicitly with --member")
             member = [row["ordinal"] for row in roster["members"] if row["state"] == "failed" and retry_candidate(row)]
             if not member:
@@ -385,7 +387,7 @@ def resume_swarm(
 
             if reviewed_at is not None:
                 raise ValueError("Recover Tower writers through their Tower roster")
-            if restart:
+            if restart or restart_member:
                 raise ValueError("Tower writers recover the original checkout and worker history")
             tower = Tower(Worktrees(journal, Path(workspace)))
             _, report = asyncio.run(resume(
@@ -395,6 +397,7 @@ def resume_swarm(
             return
         if restart and not member:
             raise ValueError("A fresh worker restart requires individual --member selections")
+        fresh_worker_selection(member, restart, restart_member)
         recovering_preset = "worker_preset" in opening
         selected = select_retry_members(roster, member or None, retry_unknown)
         ordinals = [row["ordinal"] for row in selected]
@@ -406,7 +409,8 @@ def resume_swarm(
 
         async def recover(swarm):
             return await swarm.resume(batch, generation=generation, members=ordinals,
-                                      retry_unknown=retry_unknown, restart=restart, reviewed_at=roster["through_seq"])
+                                      retry_unknown=retry_unknown, restart=restart, restart_members=restart_member,
+                                      reviewed_at=roster["through_seq"])
 
         result = asyncio.run(_coordinate_operator(
             ctx, journal, workspace, routes, opening.get("budget_id"), recover,

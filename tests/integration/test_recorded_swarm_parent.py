@@ -390,6 +390,8 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                                          b"Worker retry staged") == b"Enter may incur another charge"
                     assert len(script.requests) == requests_at_death
                     peer.send(b"\r")
+                elif cut == "partial-changed":
+                    peer.send(f"/swarm recover {batch} --generation {retry_generation} --member 3 --retry-unknown\r".encode())
                 else:
                     peer.send(f"/swarm recover {batch} --generation {retry_generation} --member 2 --member 3 --retry-unknown\r".encode())
                 if cut == "partial-changed":
@@ -397,7 +399,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     refused = cli("swarm", "status", batch)
                     assert refused["generation"] == 2
                     assert refused["members"][2]["result"]["recovery_state"] == "worker_source_changed"
-                    assert len(script.requests) == requests_at_death + 1
+                    assert len(script.requests) == requests_at_death
                     assert not cli("turn", "show", turn)["closed"]
                     recovery = cli("swarm", "recovery", batch, "--member", "3")
                     [choice] = recovery["choices"]
@@ -407,18 +409,25 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     assert choice["command"].startswith(f"/swarm recover {batch} --generation 2 ")
                     assert "--member 3 --restart" in choice["command"]
                     assert cli("swarm", "status", batch)["through_seq"] == refused["through_seq"]
-                    assert len(script.requests) == requests_at_death + 1
+                    mixed, *_ = cli("swarm", "recovery", batch)["choices"]
+                    assert mixed["action"] == "mixed" and mixed["members"] == [2, 3]
+                    assert mixed["restart_members"] == [3] and "--restart-member 3" in mixed["command"]
+                    assert len(script.requests) == requests_at_death
                     peer.send(f"/swarm watch {batch}\r".encode())
-                    peer.terminal(b"r Restart workers")
-                    peer.send(b"\x1b[B\x1b[B\x1b[B")
+                    peer.terminal(b"r Retry workers")
+                    peer.send(b"\x1b[B\x1b[B \x1b[B ")
+                    peer.read("the marked worker selection")
                     peer.send(b"r")
-                    peer.terminal(b"Fresh worker restart staged")
-                    assert len(script.requests) == requests_at_death + 1
+                    peer.terminal(b"Mixed recovery staged")
+                    assert len(script.requests) == requests_at_death
                     peer.send(b"\r")
                 peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
-                peer.terminal(b"turn 1")
-                peer.send(b"/swarm status\r")
-                peer.terminal(b"Local swarm off.")
+                if cut == "partial-changed":
+                    assert cli("turn", "show", turn)["closed"]
+                else:
+                    peer.terminal(b"turn 1")
+                    peer.send(b"/swarm status\r")
+                    peer.terminal(b"Local swarm off.")
         elif cut in {"open", "partial"}:
             with tty("suspended", "--resume-turn", turn) as peer:
                 peer.terminal(b"swarm_pending")
@@ -542,6 +551,11 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             [retained] = first_resume["retained_results"]
             assert retained["member"] == retained["generation"] == 1
             assert batch_events[retained["sequence"]]["kind"] == "member.result"
+            if cut == "partial-changed":
+                [mixed] = [entry for entry in batch_events.values() if "restart_members" in entry]
+                assert mixed["generation"] == 3 and mixed["selected_members"] == [2, 3]
+                assert mixed["restart_members"] == [3]
+                assert [member["stream_origin"] for member in roster["members"]] == [1, 1, 3]
             by_member = cli("swarm", "timeline", batch, "--member", "3")
             assert by_member["worker_events"] == [row for row in timeline["worker_events"] if row["member"] == 3]
             assert {row["origin"] for row in by_member["worker_events"]} == (

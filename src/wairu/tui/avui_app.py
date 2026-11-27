@@ -3493,7 +3493,9 @@ class WairuAvui:
         if self.swarm_history is not None:
             self._finish_swarm_history(self.swarm_history)
 
-    def _stage_owned_swarm_retry(self, operation, roster, generation, cursor, members, unconfirmed, restart):
+    def _stage_owned_swarm_retry(self, operation, roster, generation, cursor, members, unconfirmed, fresh):
+        from wairu.sessions.swarm_retry import swarm_recovery_command
+
         if self._closing or self.swarm_roster is not roster:
             return
         if self.turn is not None and not self.turn.done():
@@ -3502,15 +3504,14 @@ class WairuAvui:
         if self.composer.value or self.composer.submission_pending or self._staged_images():
             roster.status.set_text("Save or clear the chat draft before staging a worker retry.")
             return
-        selection = " ".join(f"--member {ordinal}" for ordinal in members)
-        command = f"/swarm {operation} {roster.batch} --generation {generation} --at {cursor} {selection}"
-        if restart:
-            command += " --restart"
-        if unconfirmed:
-            command += " --retry-unknown"
+        command = swarm_recovery_command(f"/swarm {operation}", roster.batch, generation, cursor, members, fresh, unconfirmed)
         self._leave_roster_for_chat(roster)
         self.composer.set_text(command)
-        if restart:
+        if fresh and len(fresh) < len(members):
+            status = "Mixed recovery staged · Enter resumes checkpoints and starts fresh readers"
+            if unconfirmed:
+                status += " · another charge is possible"
+        elif fresh:
             status = "Fresh worker restart staged · Enter starts a new child session"
             if unconfirmed:
                 status += " and may incur another charge"

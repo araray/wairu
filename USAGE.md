@@ -1358,10 +1358,13 @@ with `/swarm recover` or `/swarm resume` without
 `worker_read_unverifiable`, open `/swarm watch BATCH_ID` in the owning AVUI
 conversation. Select the affected read-only worker and press `r` to stage
 a fresh restart. Enter starts a new child session. Select fresh restarts
-separately from workers continuing their existing checkpoints.
+and workers continuing their checkpoints together to recover both in one
+generation. In a typed command, repeat `--member` for all selected workers
+and use `--restart-member N` only for the workers that need fresh reads.
 
 ```text
 /swarm recover BATCH_ID --generation 2 --member 3 --restart --retry-unknown
+/swarm recover BATCH_ID --generation 2 --member 2 --member 3 --restart-member 3 --retry-unknown
 ```
 
 The restart keeps the member's public identity and opens a new child session.

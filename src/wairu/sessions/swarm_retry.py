@@ -14,11 +14,13 @@ from wairu.sessions.journal import (
 )
 
 SAVED_TOOL_REQUEST = "saved_tool_request"
+MIXED_CHECKPOINT_RESUME = 2
 
 
-def parse_retry_options(tokens: list[str], *, allow_cursor: bool = False) -> dict:
+def parse_retry_options(tokens: list[str], *, allow_cursor: bool = False, allow_restart_members: bool = False) -> dict:
     options = {}
     members = []
+    restart_members = []
     numbers = {"--generation": "generation"}
     if allow_cursor:
         numbers["--at"] = "reviewed_at"
@@ -28,21 +30,62 @@ def parse_retry_options(tokens: list[str], *, allow_cursor: bool = False) -> dic
             options["retry_unknown"] = True
         elif flag == "--restart" and "restart" not in options:
             options["restart"] = True
-        elif flag == "--member" or (flag in numbers and numbers[flag] not in options):
+        elif (flag == "--member" or (flag == "--restart-member" and allow_restart_members)
+              or (flag in numbers and numbers[flag] not in options)):
             value = next(it, "")
             if not value.isascii() or not value.isdecimal() or len(value) > 19 or int(value) < 1:
                 raise ValueError(f"{flag} requires a positive integer")
             if flag == "--member":
                 members.append(int(value))
+            elif flag == "--restart-member":
+                restart_members.append(int(value))
             else:
                 options[numbers[flag]] = int(value)
         else:
             raise ValueError(f"Unexpected swarm resume option {flag}")
     if members:
         options["members"] = members
+    if restart_members:
+        fresh_worker_selection(members, options.get("restart", False), restart_members)
+        options["restart_members"] = restart_members
     if "reviewed_at" in options and not (members and "generation" in options):
         raise ValueError("Use --at with the reviewed --generation and at least one --member.")
     return options
+
+
+def fresh_worker_selection(members, restart, restart_members) -> set[int]:
+    if restart_members:
+        if (restart or not isinstance(members, list) or not members or not isinstance(restart_members, list)
+                or any(type(ordinal) is not int or ordinal < 1 for ordinal in members)
+                or any(type(ordinal) is not int or ordinal < 1 for ordinal in restart_members)
+                or len(set(restart_members)) != len(restart_members) or set(restart_members) - set(members)):
+            raise ValueError("Use --restart-member once for each fresh worker, with a matching --member and without --restart.")
+        return set(restart_members)
+    return set(members or ()) if restart else set()
+
+
+def swarm_recovery_command(operation, batch, generation, cursor, members, fresh, retry_unknown):
+    command = f"{operation} {batch} --generation {generation} --at {cursor}"
+    command += "".join(f" --member {ordinal}" for ordinal in members)
+    if fresh:
+        command += " --restart" if len(fresh) == len(members) else "".join(
+            f" --restart-member {ordinal}" for ordinal in fresh
+        )
+    return command + (" --retry-unknown" if retry_unknown else "")
+
+
+def resumed_fresh_members(body, checkpoint_version) -> set[int]:
+    marker = body.get("worker_checkpoint")
+    if "restart_members" in body:
+        selected, restart_members = body.get("ordinals"), body["restart_members"]
+        if (checkpoint_version != 1 or marker != MIXED_CHECKPOINT_RESUME or body.get("restart")
+                or not isinstance(selected, list) or not isinstance(restart_members, list) or not restart_members
+                or len(restart_members) >= len(selected)):
+            raise ValueError("Invalid mixed buffered worker recovery receipt")
+        return fresh_worker_selection(selected, False, restart_members)
+    if marker != checkpoint_version:
+        raise ValueError("The resumed batch changed its buffered worker checkpoint protocol")
+    return set(body["ordinals"]) if body.get("restart") else set()
 
 
 def foreground_retry_mode(journal, workspace, batch, parent):

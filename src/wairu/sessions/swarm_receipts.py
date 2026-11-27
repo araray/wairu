@@ -36,7 +36,13 @@ from wairu.sessions.swarm_peer_wakes import (
 from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_presets import manifest_worker_profiles
 from wairu.sessions.swarm_reads import read_counts
-from wairu.sessions.swarm_retry import SAVED_TOOL_REQUEST, admit_retry, select_retry_members, supersede_queued_retries
+from wairu.sessions.swarm_retry import (
+    SAVED_TOOL_REQUEST,
+    admit_retry,
+    resumed_fresh_members,
+    select_retry_members,
+    supersede_queued_retries,
+)
 from wairu.sessions.swarm_roles import manifest_roles, public_role
 from wairu.sessions.swarm_routes import SWARM_POOL_VERSION, manifest_routes, pinned_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
@@ -126,6 +132,13 @@ class SwarmReceipts(JournalWriter):
                 opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
                 manifest = json.loads(opening["body"]) if opening else {}
                 effect = manifest.get("parent_effect") or {}
+                if kind == "batch.resumed":
+                    fresh = resumed_fresh_members(body, manifest.get("worker_checkpoint", {}).get("version"))
+                    bindings = member_worktrees(manifest) if fresh else ()
+                    if bindings and any(bindings[ordinal - 1] for ordinal in fresh):
+                        raise ValueError("Writable members must recover their original recorded effects")
+                    if "restart_members" in body:
+                        _install_checkpoint_resume_guard(db)
                 if kind == "batch.resumed" and "wake_ancestry" in manifest:
                     if body.get("wake_ancestry") != manifest["wake_ancestry"]:
                         raise ValueError("Wake recovery requires the original review ancestry")
@@ -162,11 +175,7 @@ class SwarmReceipts(JournalWriter):
                       AND json_extract(body,'$.worker_transport') != coalesce(json_extract(NEW.body,'$.worker_transport'),''))
                     BEGIN SELECT RAISE(ABORT,'This batch requires the original guarded worker transport'); END""")
             if kind == "batch.opened" and "worker_checkpoint" in body:
-                db.execute("""CREATE TRIGGER IF NOT EXISTS require_buffered_worker_checkpoint BEFORE INSERT ON events
-                    WHEN NEW.kind='batch.resumed' AND EXISTS(SELECT 1 FROM events WHERE stream=NEW.stream
-                      AND kind='batch.opened' AND json_extract(body,'$.worker_checkpoint.version') IS NOT NULL
-                      AND json_extract(body,'$.worker_checkpoint.version') IS NOT json_extract(NEW.body,'$.worker_checkpoint'))
-                    BEGIN SELECT RAISE(ABORT,'This batch requires the recorded buffered worker checkpoint'); END""")
+                _install_checkpoint_resume_guard(db)
             if kind == "batch.opened" and "member_timeout_seconds" in body:
                 db.execute("""CREATE TRIGGER IF NOT EXISTS require_swarm_member_timeout BEFORE INSERT ON events
                     WHEN NEW.kind IN ('batch.resumed','member.started') AND EXISTS(
@@ -312,6 +321,21 @@ class SwarmReceipts(JournalWriter):
             },
             before_insert=verify,
         )
+
+
+def _install_checkpoint_resume_guard(db):
+    # The new marker makes older readers reject a mixed generation. Existing
+    # databases retain their checkpoint fence when an old trigger is replaced.
+    db.execute("""CREATE TRIGGER IF NOT EXISTS require_buffered_worker_checkpoint_v2 BEFORE INSERT ON events
+        WHEN NEW.kind='batch.resumed' AND EXISTS(SELECT 1 FROM events WHERE stream=NEW.stream
+          AND kind='batch.opened' AND json_extract(body,'$.worker_checkpoint.version') IS NOT NULL
+          AND json_extract(body,'$.worker_checkpoint.version') IS NOT json_extract(NEW.body,'$.worker_checkpoint')
+          AND NOT (json_extract(body,'$.worker_checkpoint.version') = 1
+                   AND json_extract(NEW.body,'$.worker_checkpoint') IS 2
+                   AND json_type(NEW.body,'$.restart_members') IS 'array'
+                   AND json_array_length(NEW.body,'$.restart_members') > 0))
+        BEGIN SELECT RAISE(ABORT,'This batch requires the recorded buffered worker checkpoint'); END""")
+    db.execute("DROP TRIGGER IF EXISTS require_buffered_worker_checkpoint")
 
 
 def _buffered_checkpoint(body: dict[str, Any]) -> dict | None:
@@ -566,6 +590,7 @@ def read_swarm(
     for event in events[1:]:
         kind, body = event["kind"], event["body"]
         if kind == "batch.resumed":
+            fresh = resumed_fresh_members(body, (checkpoint or {}).get("version"))
             if (
                 body.get("worker_transport") != transport or body.get("guarded_inputs") != guarded_inputs
                 or body.get("guarded_peer_effects") != guarded_peers
@@ -575,7 +600,6 @@ def read_swarm(
                 or body.get("peer_broadcast") != peer_broadcast
                 or body.get("pool_binding") != pool_binding
                 or body.get("worktree_binding") != opened.get("worktree_binding")
-                or body.get("worker_checkpoint") != (checkpoint or {}).get("version")
                 or body.get("code_index_grant") != index
                 or body.get("worker_compaction_binding") != opened.get("worker_compaction_binding")
                 or body.get("nested_binding") != nesting
@@ -590,7 +614,9 @@ def read_swarm(
             for ordinal in body["ordinals"]:
                 member = members[ordinal - 1]
                 prior = {"generation": member.get("generation", 1), "state": member["state"]}
-                if body.get("restart"):
+                if ordinal in fresh:
+                    if member.get("worktree"):
+                        raise ValueError("A writable member cannot restart with a new worker origin")
                     prior["stream_origin"] = member.pop("stream_origin", None)
                     member["stream_origin"] = generation
                 if "result" in member:

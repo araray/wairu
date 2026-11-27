@@ -62,8 +62,10 @@ from wairu.sessions.swarm_peers import PeerMessenger, peer_grant, revoke_peers
 from wairu.sessions.swarm_presets import preset_grants, preset_route_bindings, worker_profiles
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import (
+    MIXED_CHECKPOINT_RESUME,
     attached_retry_admission,
     decline_retry,
+    fresh_worker_selection,
     needs_replay_authority,
     next_retry,
     read_retry,
@@ -1693,6 +1695,7 @@ class LocalSwarm:
         reviewed_at: int | None = None,
         retry_request: dict | None = None,
         restart: bool = False,
+        restart_members: list[int] | None = None,
         workflow_effect: dict | None = None,
         nested_effect: dict | None = None,
         recover_effect: dict | None = None,
@@ -1755,7 +1758,8 @@ class LocalSwarm:
                     if (checkpoint["store"] != self.plugin.buffered_worker_store()
                         or checkpoint["readers"] != reader_catalog(scoped)):
                         raise ValueError("The buffered worker session store or reader catalog changed")
-                if restart and (not checkpoint or generation is None or not members or retry_request):
+                fresh_members = fresh_worker_selection(members, restart, restart_members)
+                if (restart or fresh_members) and (not checkpoint or generation is None or not members or retry_request or attached):
                     raise ValueError("A fresh worker restart requires the buffered checkpoint profile, generation and individual members")
                 if "reader_catalog" in manifest:
                     scoped = freeze_readers(scoped)
@@ -1785,15 +1789,15 @@ class LocalSwarm:
                 guarded_wake = manifest.get("guarded_wake_inputs") == GUARDED_WAKE_INPUTS
                 parent_effect = manifest.get("parent_effect")
                 nested_parent = parent_effect if "root_batch" in (parent_effect or {}) else None
-                if nested_parent and (nested_effect != nested_parent or retry_request or restart):
+                if nested_parent and (nested_effect != nested_parent or retry_request or fresh_members):
                     raise ValueError("Recover this review through its original delegating worker")
                 workflow_review = (parent_effect or {}).get("review")
                 if workflow_review and (
-                    workflow_effect != parent_effect or retry_unknown or retry_request or restart
+                    workflow_effect != parent_effect or retry_unknown or retry_request or fresh_members
                 ):
                     raise ValueError("Resume this review through its original workflow")
                 goal_round = (parent_effect or {}).get("goal")
-                if goal_round and (goal_effect != parent_effect or retry_unknown or retry_request or restart or recover_effect):
+                if goal_round and (goal_effect != parent_effect or retry_unknown or retry_request or fresh_members or recover_effect):
                     raise ValueError("Resume this writer through its original goal runner")
                 if parent_effect:
                     _, previous = await asyncio.to_thread(
@@ -1832,7 +1836,7 @@ class LocalSwarm:
                 checkouts, worktree_scope = {}, None
                 selected_bindings = [(n, bindings[n - 1]) for n in ordinals if bindings and bindings[n - 1]]
                 if selected_bindings:
-                    if restart:
+                    if any(ordinal in fresh_members for ordinal, _ in selected_bindings):
                         raise ValueError("Writable members must recover their original recorded effects")
                     worktree_scope = await asyncio.to_thread(self.plugin.worktree_scope, admitted=manifest["worktree_catalog"])
                     if worktree_scope[1] != manifest["worktree_catalog"]:
@@ -1943,6 +1947,13 @@ class LocalSwarm:
                         for inbox in inboxes:
                             await self.plugin.prepare_steering_retry(inbox)
                 if not attached:
+                    checkpoint_resume = {}
+                    if checkpoint:
+                        if fresh_members and len(fresh_members) < len(ordinals):
+                            checkpoint_resume = {"worker_checkpoint": MIXED_CHECKPOINT_RESUME,
+                                                 "restart_members": sorted(fresh_members)}
+                        else:
+                            checkpoint_resume = {"worker_checkpoint": checkpoint["version"], "restart": bool(fresh_members)}
                     await receipt.record(
                         "resume",
                         "batch.resumed",
@@ -1962,7 +1973,7 @@ class LocalSwarm:
                             **({"wake_ancestry": wake_scope} if wake_scope else {}),
                             **({"member_control": 1} if controls else {}),
                             **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
-                            **({"worker_checkpoint": checkpoint["version"], "restart": restart} if checkpoint else {}),
+                            **checkpoint_resume,
                             **({"code_index_grant": index_grant} if index_grant else {}),
                             **({"worker_compaction_binding": manifest["worker_compaction_binding"]}
                                if "worker_compaction_binding" in manifest else {}),
@@ -2005,7 +2016,7 @@ class LocalSwarm:
                     schedule=schedule == 1,
                     budget_id=budget_id,
                     stream_origins={
-                        m["ordinal"]: receipt.generation if restart else m.get("stream_origin", receipt.generation)
+                        m["ordinal"]: receipt.generation if m["ordinal"] in fresh_members else m.get("stream_origin", receipt.generation)
                         for m in selected
                     } if guarded or checkpoint else None,
                     buffered_checkpoint=bool(checkpoint),

@@ -13,6 +13,7 @@ from wairu.sessions.swarm_retry import (
     needs_fresh_reader,
     needs_replay_authority,
     retry_candidate,
+    swarm_recovery_command,
 )
 
 _BLOCKERS = {
@@ -108,11 +109,17 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
                         if worker["action"] == action and worker["retry_unknown"] == unknown]
             if not ordinals:
                 continue
-            command = f"{operation} {batch} --generation {generation} --at {cursor}"
-            command += "".join(f" --member {ordinal}" for ordinal in ordinals)
-            command += " --restart" if action == "restart" else ""
-            command += " --retry-unknown" if unknown else ""
+            fresh = ordinals if action == "restart" else []
+            command = swarm_recovery_command(operation, batch, generation, cursor, ordinals, fresh, unknown)
             choices.append({"action": action, "members": ordinals, "retry_unknown": unknown, "command": command})
+        actionable = [worker for worker in workers if worker["action"]]
+        fresh = [worker["ordinal"] for worker in actionable if worker["action"] == "restart"]
+        if 0 < len(fresh) < len(actionable):
+            ordinals = [worker["ordinal"] for worker in actionable]
+            unknown = any(worker["retry_unknown"] for worker in actionable)
+            command = swarm_recovery_command(operation, batch, generation, cursor, ordinals, fresh, unknown)
+            choices.insert(0, {"action": "mixed", "members": ordinals, "restart_members": fresh,
+                               "retry_unknown": unknown, "command": command})
     return {
         "schema": "wairu.swarm.recovery.v1", "batch_id": batch, "session_id": owner, "generation": generation,
         "through_seq": cursor, "blockers": blockers, "workers": workers, "choices": choices,

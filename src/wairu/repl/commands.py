@@ -2342,7 +2342,8 @@ class REPLCommandHandler:
             "/swarm revoke-peers GENERATION | revoke-peer-group ID | revoke-peer-wake GROUP GRANT\n"
             "/swarm accept REQUEST | activate REQUEST\n"
             "/swarm resume BATCH [--member N] [--generation G] [--at CURSOR] [--retry-unknown]\n"
-            "/swarm recover BATCH --generation G [--member N] [--at CURSOR] [--retry-unknown] [--restart]\n"
+            "/swarm recover BATCH --generation G [--member N] [--at CURSOR] [--retry-unknown]\n"
+            "    For either command, use --restart for every selected reader or --restart-member N for specific selections.\n"
             "/swarm recovery BATCH [--member N ...]    Inspect recovery options and exact commands\n"
             "/swarm assignment BATCH MEMBER [--page N] [--sha256 DIGEST]\n"
             "/swarm brief BATCH [--member N[@GENERATION]] [--focus QUESTION]    Prepare a synthesis draft\n"
@@ -2559,12 +2560,12 @@ class REPLCommandHandler:
             if len(tokens) < 2:
                 generation = "--generation G" if recovering else "[--generation G]"
                 console.print(f"Usage: /swarm {tokens[0]} BATCH_ID {generation} [--member N] "
-                              "[--at CURSOR] [--retry-unknown] [--restart]", markup=False)
+                              "[--at CURSOR] [--retry-unknown] [--restart | --restart-member N ...]", markup=False)
             elif self.session.active_engine != "lite":
                 console.print("Local review workers require /engine lite.")
             else:
                 try:
-                    options = parse_retry_options(tokens[2:], allow_cursor=True)
+                    options = parse_retry_options(tokens[2:], allow_cursor=True, allow_restart_members=True)
                     if recovering:
                         if "generation" not in options:
                             raise ValueError("/swarm recover requires the inspected --generation G")

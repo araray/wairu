@@ -1,6 +1,7 @@
 """Roster projection through the AVUI graph with full-sized batches and missed updates."""
 
 import asyncio
+import sqlite3
 import time
 from copy import deepcopy
 from dataclasses import replace
@@ -283,7 +284,7 @@ async def test_background_roster_retries_only_marked_workers_at_the_displayed_cu
     assert not inspector.graph.selected_task_ids
 
 
-async def test_owner_roster_stages_only_fresh_restarts_for_stale_readers(tmp_path):
+async def test_owner_roster_combines_resumes_with_fresh_restarts_for_stale_readers(tmp_path):
     journal = SessionJournal(tmp_path)
     restart = Mock()
     inspector = SwarmInspector(journal, "workspace", "batch", close=lambda view: None, stage_retry=restart)
@@ -304,13 +305,45 @@ async def test_owner_roster_stages_only_fresh_restarts_for_stale_readers(tmp_pat
     assert inspector.graph.tree_view.move_cursor(1)
     node = inspector.graph.selected_node
     inspector.graph.tree_view.replace_selection(("batch/1", "batch/2"))
-    assert not inspector.can_retry(node, None)
-    assert inspector._mixed_retry_selection(node)
+    assert inspector.can_retry(node, None)
+    inspector.retry(node, None)
+    await asyncio.sleep(0)
+    restart.assert_called_once_with(inspector, 2, 9, [1, 2], False, [1])
+    restart.reset_mock()
     inspector.graph.tree_view.clear_selection()
     assert inspector.can_retry(node, None)
     inspector.retry(node, None)
     await asyncio.sleep(0)
-    restart.assert_called_once_with(inspector, 2, 9, [1], False, True)
+    restart.assert_called_once_with(inspector, 2, 9, [1], False, [1])
+
+
+async def test_mixed_recovery_migrates_the_existing_checkpoint_fence(tmp_path):
+    from wairu.sessions.swarm_retry import MIXED_CHECKPOINT_RESUME, parse_retry_options, resumed_fresh_members
+
+    journal = SessionJournal(tmp_path / "journal")
+    batch = SwarmReceipts(journal, str(tmp_path), "owner")
+    coordinates = {"stream": batch.id, "workspace": batch.workspace, "parent": batch.parent, "category": "swarm"}
+    batch.tail = journal.append(**coordinates, expected_tail=0, command="open", kind="batch.opened",
+                                body={"worker_checkpoint": {"version": 1}})
+    with journal.transaction(write=True) as db:
+        db.execute("""CREATE TRIGGER require_buffered_worker_checkpoint BEFORE INSERT ON events
+            WHEN NEW.kind='batch.resumed' AND json_extract(NEW.body,'$.worker_checkpoint') IS NOT 1
+            BEGIN SELECT RAISE(ABORT,'Legacy checkpoint fence'); END""")
+    batch.generation = 2
+    args = ["--generation", "1", "--member", "1", "--member", "2", "--restart-member", "2"]
+    assert parse_retry_options(args, allow_restart_members=True)["restart_members"] == [2]
+    with pytest.raises(ValueError, match="matching --member"):
+        parse_retry_options([*args[:-1], "3"], allow_restart_members=True)
+    with pytest.raises(ValueError, match="without --restart"):
+        parse_retry_options([*args, "--restart"], allow_restart_members=True)
+    resumed = {"ordinals": [1, 2], "worker_checkpoint": MIXED_CHECKPOINT_RESUME, "restart_members": [2]}
+    await batch.record("resume", "batch.resumed", resumed)
+    assert resumed_fresh_members(resumed, 1) == {2}
+    assert resumed_fresh_members({"ordinals": [1, 2], "worker_checkpoint": 1, "restart": True}, 1) == {1, 2}
+    with pytest.raises(sqlite3.IntegrityError, match="recorded buffered worker checkpoint"):
+        journal.append(**coordinates, expected_tail=batch.tail, command="unpinned", kind="batch.resumed", body={})
+    with pytest.raises(ValueError, match="Invalid mixed buffered worker recovery"):
+        resumed_fresh_members({**resumed, "restart_members": [1, 2]}, 1)
 
 
 async def test_swarm_recovery_report_does_not_claim_or_advance_the_batch(tmp_path):
