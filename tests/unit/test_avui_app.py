@@ -509,6 +509,7 @@ async def test_file_picker_and_quote_preserve_caret_and_foreground_approval(tmp_
     monkeypatch.chdir(tmp_path)
     source = tmp_path / "spec v2.md"
     source.write_text("A file the agent can read")
+    (tmp_path / "spec archive.md").write_text("Previous draft")
     backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
     host = WairuAvui(ReviewSession(), backend)
     run = asyncio.create_task(host.run())
@@ -537,6 +538,11 @@ async def test_file_picker_and_quote_preserve_caret_and_foreground_approval(tmp_
 
         key("Tab")
         await wait_for(lambda: host.file_picker is not None and host.file_picker.rows)
+        picker = host.file_picker
+        assert picker.rows == ("spec archive.md", "spec v2.md")
+        backend.push_event(emitter.emit("input.text", {"text": " v2"}))
+        await wait_for(lambda: picker.rows == ("spec v2.md",))
+        assert host.composer.value == draft and host.composer.cursor == cursor
         key("Enter")
         await wait_for(lambda: host.file_picker is None)
         assert host.composer.value == 'First line\nCafe\u0301 @"spec v2.md" after'

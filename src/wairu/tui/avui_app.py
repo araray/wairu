@@ -1694,7 +1694,7 @@ class WairuAvui:
             self.notices.waiting(str(exc))
             return
         picker = FilePicker(source, prefix, close)
-        self._mount_view(picker, picker.list)
+        self._mount_view(picker, picker.query)
         self.file_picker = picker
 
     def _replace_submitted_draft(self, draft, text):

@@ -13,7 +13,7 @@ from threading import Event
 from avui.layout import Length
 from avui.text import ControlPolicy, SanitizeOptions, graphemes, sanitize
 from avui.widget import WidgetConfig
-from avui.widgets import Label, ListSelectionMode, ListView, Stack
+from avui.widgets import Label, ListSelectionMode, ListView, Stack, TextInput
 
 from wairu.plugins.lexical_search import (
     SearchBudget,
@@ -135,7 +135,16 @@ class DraftFiles:
             for root in allowed if root.is_relative_to(scope) or scope.is_relative_to(root)
         }
         roots = sorted(root for root in roots if not any(parent in roots for parent in root.parents))
-        query = query.removeprefix("./").casefold()
+        query = query.removeprefix("./")
+        folder, slash, _ = query.rpartition("/")
+        if slash and folder and not folder.startswith("/"):
+            anchor = Path(os.path.abspath(self.directory / folder))
+            if anchor.is_relative_to(scope):
+                scoped = [anchor if anchor.is_relative_to(root) else root for root in roots
+                          if anchor.is_relative_to(root) or root.is_relative_to(anchor)]
+                if scoped and anchor.is_dir() and anchor.resolve() == anchor:
+                    roots = scoped
+        query = query.casefold()
         limited = False
 
         def matches():
@@ -270,35 +279,55 @@ class DraftFiles:
 
 class FilePicker(Stack):
     def __init__(self, source, prefix, close):
-        self.source, self.prefix, self.close = source, prefix, close
-        self.budget = SearchBudget(1)
-        self.task = self.router = self.key_handler = None
+        self.source, self.close = source, close
+        self.budget = self.task = self.router = self.key_handler = None
         self.rows = ()
-        self.list = ListView(WidgetConfig("workspace-paths", tab_index=1))
+        self.query = TextInput(WidgetConfig("workspace-path-filter", tab_index=1))
+        self.query.set_placeholder("Filter workspace paths")
+        self.query.set_max_length(4096)
+        self.query.set_value(prefix)
+        self.query.move_end()
+        self.query.value_property.add_observer(self._query_changed)
+        self.list = ListView(WidgetConfig("workspace-paths", tab_index=2))
         self.list.set_selection_mode(ListSelectionMode.NONE)
-        heading = Label(f"Workspace files · @{prefix}")
         self.hint = Label("Searching… · Esc back")
-        super().__init__(heading, self.list, self.hint, id="file-picker")
-        self.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
+        super().__init__(Label("Workspace files"), self.query, self.list, self.hint, id="file-picker")
+        self.set_tracks([Length.cells(1), Length.cells(1), Length.fill(), Length.cells(1)])
 
     def on_mount(self):
         super().on_mount()
         self.router = self.tree.router
         self.key_handler = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
-        self.task = asyncio.create_task(self._search())
+        self.task = asyncio.create_task(self._search(self.query.value))
 
     def on_unmount(self):
         if self.key_handler is not None:
             self.router.remove_handler(self.key_handler)
             self.key_handler = None
-        if self.task is not None:
-            self.task.cancel()
-        self.budget.stop.set()
+        self._stop_search()
         super().on_unmount()
 
-    async def _search(self):
+    def _stop_search(self):
+        if self.budget is not None:
+            self.budget.stop.set()
+            self.budget = None
+        if self.task is not None:
+            self.task.cancel()
+            self.task = None
+
+    def _query_changed(self, _previous, query):
+        self._stop_search()
+        self.rows = ()
+        self.list.model.replace_all([])
+        self.hint.set_text("Searching… · Esc back")
+        self.task = asyncio.create_task(self._search(query, delay=0.08))
+
+    async def _search(self, query, *, delay=0):
+        if delay:
+            await asyncio.sleep(delay)
+        self.budget = SearchBudget(1)
         try:
-            rows, limited = await asyncio.to_thread(self.source.suggestions, self.prefix, self.budget)
+            rows, limited = await asyncio.to_thread(self.source.suggestions, query, self.budget)
         except (OSError, ValueError) as exc:
             self.hint.set_text(f"Could not list files. {exc} · Esc back")
             return
@@ -307,23 +336,26 @@ class FilePicker(Stack):
         if rows:
             self.list.move_cursor_edge(False)
         if limited and rows:
-            self.hint.set_text("Partial results · Enter inserts · Esc back to narrow")
+            self.hint.set_text("Partial results · Type to refine · Enter inserts · Esc back")
         elif rows:
             self.hint.set_text("Enter inserts path · Esc back")
         elif limited:
-            self.hint.set_text("Search timed out · Esc back to narrow")
+            self.hint.set_text("Search timed out · Type a narrower path · Esc back")
         else:
             self.hint.set_text("No matching files · Esc back")
 
     def _key(self, context):
         key = context.event.payload.get("key")
-        if key in ("Esc", "Escape"):
-            path = None
-        elif key == "Enter" and self.list.cursor_key is not None:
-            path = self.rows[int(self.list.cursor_key)]
+        if key in ("Esc", "Escape", "Enter"):
+            if key != "Enter" or (self.rows and self.list.cursor_key is not None):
+                path = self.rows[int(self.list.cursor_key)] if key == "Enter" else None
+                asyncio.get_running_loop().call_soon(self.close, self, path)
+        elif self.tree.focused_widget is self.query and key in {"Up", "Down"}:
+            self.list.move_cursor(-1 if key == "Up" else 1)
+        elif self.tree.focused_widget is self.query and key in {"PageUp", "PageDown"}:
+            self.list.move_cursor_page(-1 if key == "PageUp" else 1)
         else:
             return
         context.mark_handled()
         context.prevent_default()
         context.stop_propagation()
-        asyncio.get_running_loop().call_soon(self.close, self, path)

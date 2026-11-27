@@ -10,6 +10,7 @@ from avui.widget import WidgetConfig
 from avui.widgets import AgentComposer
 
 from wairu.plugins.lexical_search import SearchBudget
+from wairu.tui import file_picker
 from wairu.tui.file_picker import DraftFiles, format_mention, mention_at_cursor
 
 
@@ -49,6 +50,26 @@ def test_parent_paths_stay_relative_to_the_launch_directory(tmp_path):
         'Quoted "../README.md" lines 2-3 (sha256:' + hashlib.sha256(original).hexdigest()
         + ")\n```\n2|  café\n3|example\n```\n"
     )
+
+
+def test_literal_directory_prefix_scans_only_that_directory(tmp_path, monkeypatch):
+    subtree = tmp_path / "src" / "parser"
+    subtree.mkdir(parents=True)
+    (tmp_path / ".gitignore").write_text("src/parser/target-private*\n")
+    (subtree / "target.md").touch()
+    (subtree / "target-private.md").touch()
+    roots = []
+    discover = file_picker.discover_files
+
+    def track(root, *args, **kwargs):
+        roots.append(root)
+        return discover(root, *args, **kwargs)
+
+    monkeypatch.setattr(file_picker, "discover_files", track)
+    files = DraftFiles(tmp_path, ("src",))
+
+    assert files.suggestions("src/parser/target", SearchBudget(2)) == (["src/parser/target.md"], False)
+    assert roots == [subtree]
 
 
 def test_mixed_file_selection_uses_scoped_references_and_pins_local_images(tmp_path):

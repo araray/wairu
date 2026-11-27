@@ -8089,8 +8089,9 @@ the selection leaves the draft intact. A separate Enter sends or queues the
 prepared prompt.
 
 In the owning terminal, type `@` or `@partial-path` in your prompt and press
-Tab. Use the arrow keys to select a file and Enter to insert its path. Esc
-returns to the draft. Results respect the configured file roots and project
+Tab. Type to refine the filter in place. A directory prefix such as `src/wairu/`
+limits the scan to that directory. Use the arrow keys to select a file and Enter
+to insert its path. Esc returns to the draft. Results respect the configured file roots and project
 ignore rules. Paths are relative to the launch directory. The agent can
 read the selected path through its usual file tools after you send the prompt.
 
