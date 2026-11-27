@@ -184,6 +184,11 @@ def route_argument_completions(session, command, suffix):
         options = _provider_setup_options(context)
     elif command == "provider" and context and context[0].casefold() == "edit":
         options = _provider_edit_options(session, context, providers, configured)
+    elif command == "provider" and context and context[0].casefold() == "remove":
+        if len(context) == 1:
+            options = _provider_edit_options(session, context, providers, configured)
+        else:
+            options = [("--apply", "Reopen this conversation with the updated profile")] if len(context) == 2 else []
     elif command == "provider" and context and context[0].casefold() == "check":
         check_flags = {
             "--chat": "Send a short, metered chat probe",
@@ -203,7 +208,7 @@ def route_argument_completions(session, command, suffix):
     elif ((command in {"provider", "login", "logout"} and not context)
             or (command == "provider" and len(context) == 1 and context[0].casefold() in {"default", "list", "refresh"})
             or (command == "auth" and len(context) == 1 and context[0] in AUTH_PROVIDER_OPERATIONS)):
-        reserved = {"add", "default", "edit", "list", "pick", "refresh"} if command == "provider" and not context else set()
+        reserved = {"add", "check", "default", "edit", "list", "pick", "refresh", "remove"} if command == "provider" and not context else set()
         options = ((name, "Provider client loaded" if name in loaded else "Configured provider")
                    for name in providers if name not in reserved)
     elif (command == "provider" and len(context) == 2 and context[0].casefold() == "default"

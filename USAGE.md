@@ -5184,6 +5184,12 @@ to apply edits saved without `--apply`. `/status providers INSTANCE` lists
 gateway fields that differ from the loaded client.
 A saved key belongs to its original destination.
 
+To remove a gateway created by `/provider add`, switch away from it if it is
+active and run `/provider remove NAME --apply`. This updates the active TOML
+profile and reopens the conversation. Omit `--apply` to save the removal for
+the next launch or `/reload`. To clear its stored or session key, run
+`/auth remove NAME` before removing the gateway.
+
 Type `/model` to choose a provider, a chat model and its supported reasoning
 effort. If AVUI has no usable model client, Enter opens the picker and keeps
 your prompt in the composer. After selecting a route, press Enter to send it.

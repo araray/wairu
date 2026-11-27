@@ -1199,7 +1199,7 @@ class REPLCommandHandler:
     @command(
         "provider",
         aliases=("providers",),
-        options=("add", "check", "default", "edit", "list", "pick", "refresh"),
+        options=("add", "check", "default", "edit", "list", "pick", "refresh", "remove"),
         help=(
             "Choose a provider, with key setup for missing credentials\n"
             "/provider [pick]      Open the provider picker\n"
@@ -1218,7 +1218,9 @@ class REPLCommandHandler:
             "    Add an OpenAI-compatible endpoint\n"
             "/provider edit NAME [--url BASE_URL] [--model MODEL] [--protocol openai-chat|openai-responses]\n"
             "    [--key-env VARIABLE | --prompt-key | --no-key] [--context TOKENS | --clear-context] [--apply]\n"
-            "    Update a gateway created with /provider add. --apply reopens this conversation with the changes."
+            "    Update a gateway created with /provider add. --apply reopens this conversation with the changes.\n"
+            "/provider remove NAME [--apply]    Remove a gateway created with /provider add.\n"
+            "    To clear its session or keyring key, use /auth remove NAME first."
         ),
     )
     async def _cmd_provider(self, args: str) -> bool:
@@ -1237,10 +1239,11 @@ class REPLCommandHandler:
 
                 report = await check_provider_command(self.session, parts[1:])
                 console.print(Text(format_provider_check(report)))
-            elif parts and parts[0].casefold() == "edit":
-                from wairu.config.provider_setup import edit_provider
+            elif parts and parts[0].casefold() in {"edit", "remove"}:
+                from wairu.config.provider_setup import edit_provider, remove_provider
 
-                message, reloading = await edit_provider(self.session, parts[1:])
+                change = edit_provider if parts[0].casefold() == "edit" else remove_provider
+                message, reloading = await change(self.session, parts[1:])
                 console.print(Text(message))
                 return not reloading
             elif parts and parts[0].casefold() == "add":

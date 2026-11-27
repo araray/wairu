@@ -92,6 +92,35 @@ async def test_provider_edit_preserves_other_settings_and_requires_a_key_choice(
     assert profile.read_text() == with_inline_key
 
 
+async def test_provider_remove_is_scoped_to_managed_gateways_in_this_profile(tmp_path, capsys):
+    from wairu.repl.commands import REPLCommandHandler
+
+    profile = tmp_path / "profile.toml"
+    original = '# keep this note\n[wairu]\nstream_responses = false\n'
+    profile.write_text(original)
+    profile.chmod(0o640)
+    route = parse_provider_setup(["gateway", "https://relay.example/v1", "team/chat"])
+    _write_provider(profile, route, [])
+    before = profile.read_text()
+    session = REPLSession(config_path=profile, provider="gateway", enable_tui=False)
+    command = REPLCommandHandler(session).handle
+    await command("/provider remove gateway")
+    assert "before removing the active gateway" in capsys.readouterr().out
+    await command("/provider remove openai")
+    assert "Choose a gateway created with /provider add" in capsys.readouterr().out
+    await command("/provider remove gateway --unknown")
+    assert "Use /provider remove NAME [--apply]" in capsys.readouterr().out
+    assert profile.read_text() == before
+
+    session.provider = "ollama"
+    await command("/providers remove gateway")
+    assert "Removed provider gateway" in capsys.readouterr().out
+    assert "# keep this note" in profile.read_text()
+    assert tomllib.loads(profile.read_text()) == tomllib.loads(original)
+    assert profile.stat().st_mode & 0o777 == 0o640
+    assert list(tmp_path.iterdir()) == [profile]
+
+
 def test_installed_status_reports_one_provider_offline(tmp_path):
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -183,7 +212,7 @@ async def test_provider_check_can_probe_an_edited_gateway_before_reloading(tmp_p
     assert not script.failures
 
 
-def test_installed_provider_edit_applies_a_gateway_and_keeps_its_conversation(tmp_path, monkeypatch):
+def test_installed_provider_changes_apply_and_keep_the_conversation(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -214,6 +243,7 @@ def test_installed_provider_edit_applies_a_gateway_and_keeps_its_conversation(tm
         _write_provider(profile, parse_provider_setup([
             "lab", f"{base}/first/v1", route, "--key-env", "FIRST_GATEWAY_KEY", "--context", "65536",
         ]), [])
+        _write_provider(profile, parse_provider_setup(["temp-gateway", f"{base}/temp/v1", route, "--no-key"]), [])
         command = [str(entry), "--config", str(profile), "--model", f"lab:{route}"]
         transcript = tmp_path / "terminal.log"
         with Peer(command, env, tmp_path, 50, transcript) as peer:
@@ -238,6 +268,10 @@ def test_installed_provider_edit_applies_a_gateway_and_keeps_its_conversation(tm
             peer.send(edit.encode())
             peer.terminal(b"Reloaded profile for this conversation.")
             peer.terminal(b"Enter sends")
+            peer.send(b"/provider remove temp-gateway --apply\r")
+            peer.terminal(b"Reloaded profile for this conversation.")
+            peer.terminal(b"Enter sends")
+            assert "temp-gateway" not in tomllib.loads(profile.read_text())["providers"]
             peer.send(b"Use the conversation after reload.\r")
             peer.terminal(b"Reloaded gateway verified.")
             peer.terminal(b"turn 2")

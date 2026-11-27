@@ -21,12 +21,14 @@ from wairu.repl.model_catalog import MODEL_ID
 
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_PROVIDER_ACTIONS = {"add", "check", "default", "edit", "list", "pick", "refresh", "remove"}
 PROVIDER_PROTOCOLS = {"openai-chat": "OpenAI Chat Completions", "openai-responses": "OpenAI Responses"}
 _ADD_USAGE = ("Use /provider add NAME BASE_URL MODEL [--protocol openai-chat|openai-responses] "
               "[--key-env VARIABLE | --no-key] [--context TOKENS].")
 _EDIT_USAGE = ("Use /provider edit NAME [--url BASE_URL] [--model MODEL] "
                "[--protocol openai-chat|openai-responses] [--key-env VARIABLE | --prompt-key | --no-key] "
                "[--context TOKENS | --clear-context] [--apply].")
+_REMOVE_USAGE = "Use /provider remove NAME [--apply]."
 
 
 @dataclass(frozen=True)
@@ -61,8 +63,15 @@ class _SetupParser(argparse.ArgumentParser):
 
 def _provider_name(value: str) -> str:
     name = value.lower()
-    if not _NAME.fullmatch(name) or name in {"add", "default", "edit", "list", "pick", "refresh"}:
+    if not _NAME.fullmatch(name):
         raise ValueError("Use a provider name with letters, digits, hyphens or underscores.")
+    return name
+
+
+def _new_provider_name(value: str) -> str:
+    name = _provider_name(value)
+    if name in _PROVIDER_ACTIONS:
+        raise ValueError("Choose a name that is different from a /provider action.")
     return name
 
 
@@ -111,7 +120,7 @@ def _protocol(value: str) -> str:
 
 
 GUIDED_FIELDS = (
-    ("Provider name", "Use letters, digits, hyphens or underscores.", _provider_name, ()),
+    ("Provider name", "Use letters, digits, hyphens or underscores.", _new_provider_name, ()),
     ("API protocol", "Use openai-chat (default) or openai-responses.", _protocol,
      tuple((label, value) for value, label in PROVIDER_PROTOCOLS.items())),
     ("Base URL", "Include the API path, such as /v1.", _base_url, ()),
@@ -173,7 +182,7 @@ def parse_provider_setup(parts) -> ProviderSetup:
     parser.add_argument("--protocol", choices=PROVIDER_PROTOCOLS, default="openai-chat")
     options = parser.parse_args(parts)
     return ProviderSetup(
-        _provider_name(options.name), _base_url(options.url), _chat_model(options.model),
+        _new_provider_name(options.name), _base_url(options.url), _chat_model(options.model),
         _key_env(options.key_env), requires_key=not options.no_key, context=_context_length(options.context),
         protocol=options.protocol,
     )
@@ -237,7 +246,11 @@ def _update_table(original, name, changes, *, edit=False):
         providers = document["providers"]
         if not isinstance(providers, MutableMapping):
             raise ValueError
-        if edit:
+        if changes is None:
+            del providers[name]
+            if not providers:
+                del document["providers"]
+        elif edit:
             table = providers[name]
             for key, value in changes.items():
                 if value is None:
@@ -249,10 +262,15 @@ def _update_table(original, name, changes, *, edit=False):
             table.update(changes)
             providers[name] = table
         updated = document.as_string()
-        previous = before.get("providers", {})
-        settings = {key: value for key, value in {**previous.get(name, {}), **changes}.items() if value is not None}
-        expected = {**before, "providers": {**previous, name: settings}}
-        if tomllib.loads(updated) != expected:
+        previous = before.pop("providers", {})
+        if changes is None:
+            del previous[name]
+        else:
+            previous[name] = {key: value for key, value in {**previous.get(name, {}), **changes}.items()
+                              if value is not None}
+        if previous:
+            before["providers"] = previous
+        if tomllib.loads(updated) != before:
             raise ValueError
     except (ValueError, TypeError, tomlkit.exceptions.TOMLKitError):
         raise ValueError("Could not update this provider while preserving the existing TOML profile.") from None
@@ -323,10 +341,7 @@ def _write_provider(config_path, setup, occupied):
 def _edit_provider(config_path, name, changes):
     def edit(logical, original):
         existing, effective = _provider_tables(logical, original)
-        saved = existing.get(name)
-        if (not isinstance(saved, Mapping) or saved.get("type") != "vllm"
-                or saved.get("transport") != "httpx" or saved.get("wairu_auth") not in ("key", "none")):
-            raise ValueError("Choose a gateway created with /provider add in this TOML profile.")
+        saved = _managed_gateway(existing, name)
         current = effective.get(name, saved)
         if not isinstance(current, Mapping):
             raise ValueError("Could not read this gateway's effective settings.")
@@ -340,14 +355,50 @@ def _edit_provider(config_path, name, changes):
     return _write_profile(config_path, edit)
 
 
+def _managed_gateway(existing, name):
+    saved = existing.get(name)
+    if (not isinstance(saved, Mapping) or saved.get("type") != "vllm"
+            or saved.get("transport") != "httpx" or saved.get("wairu_auth") not in ("key", "none")):
+        raise ValueError("Choose a gateway created with /provider add in this TOML profile.")
+    return saved
+
+
+def _remove_provider(config_path, name):
+    from llmcore.providers.manager import PROVIDER_MAP
+
+    def remove(logical, original):
+        existing, _ = _provider_tables(logical, original)
+        if name in PROVIDER_MAP:
+            raise ValueError("Choose a gateway created with /provider add in this TOML profile.")
+        _managed_gateway(existing, name)
+        return _update_table(original, name, None)
+
+    return _write_profile(config_path, remove)
+
+
 async def edit_provider(session, parts: Sequence[str]) -> tuple[str, bool]:
     name, changes, apply = parse_provider_edit(parts)
+    return await _change_provider_profile(session, name, "Updated", _edit_provider, changes, apply=apply)
+
+
+async def remove_provider(session, parts: Sequence[str]) -> tuple[str, bool]:
+    parser = _SetupParser(_REMOVE_USAGE)
+    parser.add_argument("name")
+    parser.add_argument("--apply", action="store_true")
+    options = parser.parse_args(parts)
+    name = _provider_name(options.name)
+    if name == session.provider:
+        raise ValueError("Select another provider with /provider before removing the active gateway.")
+    return await _change_provider_profile(session, name, "Removed", _remove_provider, apply=options.apply)
+
+
+async def _change_provider_profile(session, name, action, change, *args, apply):
     if apply:
         try:
             await session.check_profile_reload()
         except (OSError, sqlite3.Error):
             raise ValueError("Could not check whether this conversation can reload.") from None
-    task = asyncio.create_task(asyncio.to_thread(_edit_provider, session.config_path, name, changes))
+    task = asyncio.create_task(asyncio.to_thread(change, session.config_path, name, *args))
     try:
         profile = await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -356,7 +407,7 @@ async def edit_provider(session, parts: Sequence[str]) -> tuple[str, bool]:
         raise
     except (OSError, ImportError):
         raise ValueError("Could not write the active TOML config profile.") from None
-    result = f"Updated provider {name} in {profile}."
+    result = f"{action} provider {name} in {profile}."
     if not apply:
         return result + " Use /reload to apply the settings in this conversation.", False
     try:
