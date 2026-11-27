@@ -3379,6 +3379,21 @@ no failure is recorded.
 Press `r` to refresh the same turn while keeping the selected receipt.
 The classic REPL prints the same timeline. A separate capture is optional.
 
+Use `/trace capture on` to collect provider attempts and timings from upcoming
+recorded Lite turns. `/trace capture http` also records supported redacted HTTP
+exchange metadata. Inspect the result with `/trace latest` or
+`/trace timing latest`. `/trace capture off` leaves earlier captures available
+and pauses capture for upcoming turns. `/trace capture default` restores the
+launch flags or profile. With no `--trace-dir`, the first captured turn creates
+a private `traces` directory beside the local session journal.
+
+Set `trace_capture = "metadata"` or `trace_capture = "http"` in
+`[wairu.interactive]` to start recording provider traces with each recorded
+Lite terminal. The default is `"off"`. Runtime capture settings apply to the
+open terminal conversation. Reopening a completed turn reads the earlier
+capture. Context evidence, private HTTP body retention, and dedicated replay
+captures use the existing explicit launch flags.
+
 Enter `/trace browse "FILE"` to open the saved capture. Use ↑ and ↓ to move and
 Enter to inspect the highlighted provider attempt, tool effect or denied approval. For a
 context comparison, press Space on the first attempt, move to the second and
@@ -3728,7 +3743,9 @@ wairu -p 'Review the current diff' --trace-file review.jsonl --trace-http
 wairu trace http review.jsonl 1 --tree
 ```
 
-Use `/trace http FILE ATTEMPT` in either terminal composer. Each SDK retry has
+Use `/trace http latest` for the last observed provider attempt in the
+conversation's latest capture. Give an attempt number to choose an earlier
+one, or use `/trace http FILE ATTEMPT` with an explicit capture. Each SDK retry has
 its own HTTP exchange number under the same provider attempt. The report shows
 the buffered request size before transport, the HTTP status, observed response
 bytes and whether the HTTP reader reached end of body. It keeps a captured

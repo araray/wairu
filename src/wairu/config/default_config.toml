@@ -58,6 +58,8 @@ tui = false
 # Keep recoverable Lite turns in the local journal. Use --no-record-turns
 # for a one-off override of an enabled profile.
 record_turns = false
+# Provider trace capture for recorded turns: "off", "metadata", or "http".
+trace_capture = "off"
 
 # Show welcome banner on start
 show_banner = true

@@ -58,12 +58,29 @@ class RecordedTrace:
         except OSError:
             raise ValueError(f"Recorded trace {self.binding.run_id} is unavailable at its saved path") from None
 
+    def http(self, attempt: str | None):
+        from wairu.sessions.trace_http import format_http, inspect_http
+
+        try:
+            with open_capture(self.path, binding=self.binding) as (stream, info):
+                report = inspect_trace(stream, extent=info.st_size)
+        except OSError:
+            raise ValueError(f"Recorded trace {self.binding.run_id} is unavailable at its saved path") from None
+        attempts = report.get("provider_attempts", ())
+        if not attempts:
+            raise ValueError("This capture has no observed provider attempts.")
+        return format_http(inspect_http(report, attempt or str(len(attempts))))
+
 
 def conversation_trace(args: str, conversation: str | None) -> str | RecordedTrace | None:
     """Handle conversation lookups, leaving explicit file commands to the regular parser."""
     words = args.split()
     if words == ["timing", "latest"]:
         action, params = "timing", []
+    elif words[:2] == ["http", "latest"]:
+        if len(words) > 3:
+            raise ValueError("Use /trace http latest [ATTEMPT].")
+        action, params = "http", []
     elif not words or words[0] not in ("recent", "latest", "open"):
         return None
     else:
@@ -79,9 +96,11 @@ def conversation_trace(args: str, conversation: str | None) -> str | RecordedTra
             raise ValueError("Unknown trace capture in this conversation")
         return ("No saved trace captures for this conversation. "
                 "Use /trace to inspect its recorded turn timeline. "
-                "Start Wairu with --record-turns and --trace-dir DIR to capture new turns.")
+                "Use /trace capture on to capture upcoming recorded Lite turns.")
     if action == "timing":
         return captures[0].timing()
+    if action == "http":
+        return captures[0].http(words[2] if len(words) == 3 else None)
     if action != "recent":
         return captures[0]
     lines = [

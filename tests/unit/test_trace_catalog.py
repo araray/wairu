@@ -74,6 +74,6 @@ async def test_lookup_checks_saved_file_before_showing_or_following(tmp_path, mo
         path.chmod(0o644)
 
     assert run in conversation_trace("recent", "owner")
-    for read in (saved.show, saved.follow, saved.timing):
+    for read in (saved.show, saved.follow, saved.timing, lambda: saved.http(None)):
         with pytest.raises(ValueError, match="unavailable|replaced|header does not match|no longer private"):
             read()

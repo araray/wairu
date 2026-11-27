@@ -17,6 +17,28 @@ from wairu.sessions.coding_receipts import UnsettledTurn
 logger = logging.getLogger(__name__)
 
 
+def local_capture_directory(journal) -> Path:
+    """Create the private trace directory beside the already-open journal."""
+    from wairu.sessions.tool_artifacts import _private_directory
+
+    directory = journal.path.parent / "traces"
+    _private_directory(directory, create=True)
+    return directory
+
+
+def interactive_trace_capture(session, args: str) -> str | None:
+    """Shared terminal command for host capture at the next turn boundary."""
+    words = args.casefold().split()
+    if words[:1] != ["capture"]:
+        return None
+    modes = {"on": "metadata", "http": "http", "off": "off", "default": "default"}
+    if len(words) > 2 or (len(words) == 2 and words[1] not in modes):
+        raise ValueError("Use /trace capture [on|http|off|default].")
+    if len(words) == 2:
+        session.set_trace_capture(modes[words[1]])
+    return f"Trace capture for the next recorded turn · {session.trace_capture_status()}"
+
+
 @asynccontextmanager
 async def capture_recorded_turn(
     receipts, directory: Path, *, worker=None, context=False, http=False, http_bodies=None, notice=None,

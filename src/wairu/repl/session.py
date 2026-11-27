@@ -331,6 +331,7 @@ class REPLSession:
         self._trace_http = trace_http
         self._trace_http_bodies = trace_http_bodies
         self._trace_worker_http_bodies = trace_worker_http_bodies
+        self._trace_capture_override = None
         self.enable_tui = enable_tui
 
         # Components initialized in initialize()
@@ -1772,17 +1773,62 @@ class REPLSession:
 
     @asynccontextmanager
     async def _capture_recorded_turn(self, receipts: CodingReceipts):
-        if self._trace_dir is None:
+        mode = self._interactive_trace_mode()
+        if mode == "off" or (receipts.closed is not None and mode != "launch"):
             yield None
             return
         from wairu.sessions.trace_capture import capture_recorded_turn
 
+        launch = mode == "launch"
+        directory = self._trace_dir
+        if directory is None:
+            from wairu.sessions.trace_capture import local_capture_directory
+
+            try:
+                directory = await asyncio.to_thread(local_capture_directory, receipts.journal)
+            except OSError:
+                self._notice_trace("Could not open the private trace directory. The recorded turn will continue.")
+                yield None
+                return
         async with capture_recorded_turn(
-            receipts, self._trace_dir, context=self._trace_context, http=self._trace_http,
-            http_bodies=self._trace_http_bodies, notice=self._notice_trace,
+            receipts, directory, context=launch and self._trace_context,
+            http=self._trace_http if launch else mode == "http",
+            http_bodies=self._trace_http_bodies if launch else None, notice=self._notice_trace,
             opened=getattr(self._ui, "recorded_trace_opened", None),
         ) as recorder:
             yield recorder
+
+    def _interactive_trace_mode(self) -> str:
+        if self._trace_capture_override is not None:
+            return self._trace_capture_override
+        if self._trace_dir is not None:
+            return "launch"
+        profile = self._wairu_config_section("interactive").get("trace_capture")
+        return profile if profile in ("metadata", "http") else "off"
+
+    def trace_capture_status(self) -> str:
+        """Describe capture for the next recorded turn in this terminal."""
+        if not self._record_coding_turns or self.active_engine != "lite":
+            return "Unavailable · requires recorded Lite turns"
+        mode = self._interactive_trace_mode()
+        if mode == "launch":
+            details = ["Provider metadata"]
+            if self._trace_context:
+                details.append("prepared-context evidence")
+            if self._trace_http or self._trace_http_bodies is not None:
+                details.append("HTTP timings")
+            if self._trace_http_bodies is not None:
+                details.append(f"private HTTP bodies ({self._trace_http_bodies} min)")
+            return " · ".join([", ".join(details), "launch flags"])
+        label = {"metadata": "Provider metadata", "http": "Provider metadata and HTTP timings", "off": "Off"}[mode]
+        if mode != "off" and self._trace_capture_override is None:
+            return f"{label} · profile"
+        return label
+
+    def set_trace_capture(self, mode: str) -> None:
+        if mode in ("metadata", "http") and (not self._record_coding_turns or self.active_engine != "lite"):
+            raise ValueError("Trace capture requires recorded Lite turns. Reopen with --engine lite --record-turns.")
+        self._trace_capture_override = None if mode == "default" else mode
 
     def _notice_trace(self, message: str) -> None:
         self._recorded_notice(escape(message))

@@ -2676,10 +2676,14 @@ class WairuAvui:
 
     async def _inspect_recorded_trace(self, args: str) -> None:
         from wairu.sessions.trace import inspect_trace_command
+        from wairu.sessions.trace_capture import interactive_trace_capture
         from wairu.sessions.trace_catalog import RecordedTrace, conversation_trace
         from wairu.sessions.trace_find import TraceSearch, trace_find_command
 
         try:
+            if message := interactive_trace_capture(self.session, args):
+                self._show_report(message)
+                return
             action = args.split(maxsplit=1)[:1]
             if action in (["browse"], ["follow"]):
                 await self._open_trace_browser(args)

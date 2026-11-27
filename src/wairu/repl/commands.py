@@ -1947,13 +1947,16 @@ class REPLCommandHandler:
         return True
 
     @command(
-        "trace", options=("ancestry", "body", "checkpoint", "diff", "effect", "explain", "find", "http", "inputs",
+        "trace", options=("ancestry", "body", "capture", "capture on", "capture http", "capture off", "capture default",
+                          "checkpoint", "diff", "effect", "explain", "find", "http", "http latest", "inputs",
                           "latest", "loops", "note", "notes", "open", "queries", "recent", "timeline", "timing", "tools"),
         help=("Inspect private or shareable traces\n"
               "/trace                             Inspect the pending or newest turn from the journal\n"
+              "/trace capture [on|http|off|default]    Configure provider capture for upcoming recorded turns\n"
               "/trace timeline [--turn TURN_ID]   Open a recorded turn and its linked captures\n"
               "/trace FILE                        Show the trace\n"
               "/trace timing FILE|latest          Break down observed elapsed time\n"
+              "/trace http FILE ATTEMPT or /trace http latest [ATTEMPT]    Show HTTP exchanges\n"
               "/trace recent                      List captures for this conversation\n"
               "/trace latest                      Open the most recent capture\n"
               "/trace open CAPTURE_ID             Open a capture from the list\n"
@@ -1973,9 +1976,13 @@ class REPLCommandHandler:
     )
     async def _cmd_trace(self, args: str) -> bool:
         from wairu.sessions.trace import inspect_trace_command
+        from wairu.sessions.trace_capture import interactive_trace_capture
         from wairu.sessions.trace_catalog import RecordedTrace, conversation_trace
 
         try:
+            if message := interactive_trace_capture(self.session, args):
+                console.print(message, markup=False, highlight=False)
+                return True
             conversation = getattr(self.session, "session_id", None)
             result = await asyncio.to_thread(conversation_trace, args, conversation)
             if isinstance(result, RecordedTrace):

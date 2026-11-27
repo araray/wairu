@@ -2,6 +2,7 @@
 
 import json
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -108,6 +109,74 @@ def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(
         assert request["body"]["reasoning_effort"] == "max"
     assert not fixture.failures and profile.read_bytes() == original
     assert replacement.KEY.encode() not in (tmp_path / "next.log").read_bytes()
+
+
+def test_installed_trace_capture_toggles_without_restarting(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT launcher")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    class CaptureScript(Script):
+        def answer(self, body):
+            return f"Trace fixture reply {len(self.requests)}."
+
+    fixture = CaptureScript()
+    with replacement.serve(fixture) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env["TERM"] = "xterm-256color"
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text() + '\n[wairu.interactive]\ntrace_capture="metadata"\n')
+        directory = Path(env["HOME"]) / ".local/share/wairu/journal/traces"
+        command = [str(entry), "--config", str(profile)]
+        with Peer(command, env, tmp_path, 65, tmp_path / "trace-capture.log") as peer:
+            peer.terminal(b"Enter sends")
+            assert not directory.exists()
+            peer.send(b"/trace capture http\r")
+            peer.terminal(b"HTTP timings")
+            peer.send(b"Private prompt for the HTTP trace.\r")
+            peer.terminal(b"Trace fixture reply 1.")
+            peer.send(b"/trace timing latest\r")
+            peer.terminal(b"Host model requests")
+            peer.send(b"/trace http latest\r")
+            peer.terminal(b"HTTP 200")
+            peer.send(b"/trace capture off\r")
+            peer.terminal("recorded turn · Off".encode())
+            peer.send(b"Do this without a capture.\r")
+            peer.terminal(b"Trace fixture reply 2.")
+            peer.send(b"/trace capture default\r")
+            peer.terminal("recorded turn · Provider metadata · profile".encode())
+            peer.send(b"Private prompt for the metadata trace.\r")
+            peer.terminal(b"Trace fixture reply 3.")
+            peer.send(b"/quit --after-turn\r")
+            assert peer.process.wait(timeout=10) == 0
+        assert len(list(directory.glob("*.jsonl"))) == 2
+        with Peer([*command, "--continue"], env, tmp_path, 45, tmp_path / "trace-reopen.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"/trace recent\r")
+            peer.terminal(b"Recent traces for this conversation")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert not fixture.failures and len(fixture.requests) == 3
+    assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+    paths = list(directory.glob("*.jsonl"))
+    assert len(paths) == 2
+    schemas = set()
+    for path in paths:
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        capture = path.read_text()
+        assert "Private prompt" not in capture and replacement.KEY not in capture
+        events = [json.loads(line) for line in capture.splitlines()]
+        schemas.add(events[0]["schema"])
+        assert not events[0].get("http_bodies")
+        assert events[-1]["kind"] == "run.closed"
+        assert any(event["kind"] == "provider.observation" for event in events)
+        if events[0]["schema"] == "wairu.trace.v4":
+            assert any(event["kind"] == "provider.transport" for event in events)
+    assert schemas == {"wairu.trace.v3", "wairu.trace.v4"}
 
 
 @pytest.mark.parametrize("separator", [":", "/"])

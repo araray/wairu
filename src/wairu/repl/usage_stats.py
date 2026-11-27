@@ -239,6 +239,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         ("Tool permission", _text(getattr(session, "tool_permission", None)) or "ask"),
         ("Turn count", _tokens(info.get("turn_count"))),
     ]
+    if recorded and callable(trace_status := getattr(session, "trace_capture_status", None)):
+        rows.append(("Trace capture", trace_status()))
     if activity:
         rows.insert(0, ("Activity", activity.label))
     run, side = _run_tally(session, _tally(session))
