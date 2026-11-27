@@ -79,7 +79,7 @@ main()
 
 
 @pytest.mark.parametrize("cut", [
-    "pending", "slot", "fork-slot", "fork-compact", "fork-compact-published", "open", "partial", "partial-inline", "partial-changed", "partial-authorized",
+    "pending", "slot", "slot-timeout", "fork-slot", "fork-compact", "fork-compact-published", "open", "partial", "partial-inline", "partial-changed", "partial-authorized",
     "partial-saved", "partial-council", "sealed",
 ])
 def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut):
@@ -273,17 +273,27 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     peer.terminal(b"Saved swarm")
                     peer.terminal(b"1 batch")
                 if browse_effect:
+                    from wairu.sessions.trace import inspect_trace
+
                     (trace,) = traces.glob("*.jsonl")
+                    report = inspect_trace(trace)
+                    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+                    kinds = {event["seq"]: event["kind"] for event in journal.replay(str(workspace), "coding", turn)}
+                    links = report["effect_links"]
+                    positions = {kinds[link["journal_seq"]]: index + len(report["provider_attempts"])
+                                 for index, link in enumerate(links)}
                     peer.send(f'/trace browse "{trace}"\r'.encode())
                     peer.terminal(b"Reconciled effect")
-                    peer.send(b"\x1b[F\x1b[A\r")
+                    peer.send(b"\x1b[H" + b"\x1b[B" * positions["tool.result"] + b"\r")
                     peer.terminal(b"Effect start")
-                    peer.send(b"\x1b[A\r")
+                    peer.send(b"\x1b[H" + b"\x1b[B" * positions["effect.started"] + b"\r")
                     peer.terminal(b"swarm effect start")
 
-        with tty("original", "--record-turns", "--session", "owner", *trace_workers, fault=cut) as peer:
+        fault = "slot" if cut == "slot-timeout" else cut
+        with tty("original", "--record-turns", "--session", "owner", *trace_workers, fault=fault) as peer:
             peer.terminal(b"Enter sends")
-            peer.send(b"/swarm on --fork\r" if fork_warmup else b"/swarm on\r")
+            swarm_options = b" --fork" if fork_warmup else b" --member-timeout 60" if cut in {"slot-timeout", "open"} else b""
+            peer.send(b"/swarm on" + swarm_options + b"\r")
             peer.terminal(b"Local swarm on.")
             if fork_warmup:
                 warmup(peer, seed_prompt, seed_reply, 1)
@@ -325,7 +335,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         turn = turn_row["id"]
         [call] = cli("turn", "show", turn)["calls"]
         batch = call.get("swarm_batch")
-        assert [row["id"] for row in cli("swarm", "list")] == ([] if fork_warmup or cut in {"slot", "pending"} else [batch])
+        assert [row["id"] for row in cli("swarm", "list")] == ([] if fork_warmup or cut in {"slot", "slot-timeout", "pending"} else [batch])
 
         if council:
             reads = {row["source"]: row for row in cli("council", "reads", batch)}
@@ -422,6 +432,9 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         status = cli("turn", "show", turn)
         assert status["closed"] and status["calls"][0]["swarm_batch"] == batch
         roster = cli("swarm", "status", batch)
+        if cut in {"slot-timeout", "open"}:
+            assert roster["member_timeout_seconds"] == 60
+            assert all(isinstance(member.get("deadline"), float) for member in roster["members"])
         expected_generation = 3 if cut in {"partial-authorized", "partial-changed"} else 2 if cut == "open" or partial or published_cut else 1
         assert roster["generation"] == expected_generation
         assert [member["result"]["summary"] for member in roster["members"]] == [

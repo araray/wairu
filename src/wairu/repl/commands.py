@@ -2075,7 +2075,7 @@ class REPLCommandHandler:
             "/swarm launch [--model INSTANCE:MODEL ... | --preset NAME]    Open an AVUI assignment draft\n"
             "In AVUI, F2 opens the worker list, F6 browses presets, and F5 reloads the selected preset. "
             "In the worker list, use F3 for roles and F4 for managed worktrees.\n"
-            "All launch forms accept --budget ID, --code-index COLLECTION[@GENERATION] and --request-id UUID.\n"
+            "All launch forms accept --member-timeout SECONDS, --budget ID, --code-index COLLECTION[@GENERATION] and --request-id UUID.\n"
             "The AVUI draft also accepts --role ROLE.\n"
             '/swarm follow [--before CURSOR]    Browse saved reviewers\n'
             '/swarm follow WORKER "INSTRUCTION" [--request-id UUID]\n'
@@ -2086,9 +2086,9 @@ class REPLCommandHandler:
             "/swarm usage BATCH [--member N] [--generation G] [--attempts]\n"
             "/swarm timeline BATCH [--member N] [--capture FILE ...]\n"
             "/swarm lineage WORKER [--capture FILE ...] | tree BATCH [--before SEQUENCE]\n"
-            "/swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--accept-retries] "
-            "[--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] "
-            "[--route INSTANCE/MODEL|pool:NAME] [--role ROLE] [--code-index COLLECTION[@GENERATION]] | off\n"
+            "/swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] "
+            "[--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--member-timeout SECONDS] "
+            "[--route INSTANCE/MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT] [--code-index COLLECTION[@GENERATION]] | off\n"
             "/swarm presets [NAME] | roles [ID]\n"
             '/swarm launch [--task "PROMPT"] [--continue-worker WORKER "INSTRUCTION"] [--draft]\n'
             "/swarm stop MEMBER [MEMBER …] | stop all | steer MEMBER TEXT | broadcast TEXT | address WORKER\n"
@@ -2297,12 +2297,15 @@ class REPLCommandHandler:
             console.print("Local review workers require /engine lite.")
         else:
             if choice.split()[:1] == ["on"]:
+                from wairu.sessions.swarm_member_limits import parse_member_timeout
+
                 tokens = args.split()[1:]
                 budget_id, allow_fork, allow_peers, accept_retries = None, False, False, False
                 accept_wakes = guarded_streams = False
                 peer_group = board = None
                 preset_selector = code_index = None
                 nested_reviewers = nested_depth = None
+                member_timeout = None
                 routes, roles, worktrees = [], [], []
                 try:
                     while tokens:
@@ -2331,6 +2334,8 @@ class REPLCommandHandler:
                             nested_reviewers = int(tokens.pop(0))
                         elif option == "--nested-depth" and nested_depth is None and tokens:
                             nested_depth = int(tokens.pop(0))
+                        elif option == "--member-timeout" and member_timeout is None and tokens:
+                            member_timeout = parse_member_timeout(tokens.pop(0))
                         elif option == "--route" and tokens and not tokens[0].startswith("-"):
                             routes.append(tokens.pop(0))
                         elif option == "--role" and tokens and not tokens[0].startswith("-"):
@@ -2338,7 +2343,7 @@ class REPLCommandHandler:
                         elif option == "--worktree" and tokens and not tokens[0].startswith("-"):
                             worktrees.append(tokens.pop(0))
                         else:
-                            raise ValueError("Usage: /swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] [--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--route INSTANCE/MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT] [--code-index COLLECTION[@GENERATION]]")
+                            raise ValueError("Unknown or incomplete /swarm on option. See /help swarm.")
                     preset = None
                     if preset_selector is not None:
                         from wairu.sessions.swarm_presets import resolve_swarm_preset
@@ -2369,6 +2374,7 @@ class REPLCommandHandler:
                         **({"guarded_streams": True} if guarded_streams else {}),
                         **({"nested_reviewers": nested_reviewers} if nested_reviewers is not None else {}),
                         **({"nested_depth": nested_depth} if nested_depth is not None else {}),
+                        **({"member_timeout_seconds": member_timeout} if member_timeout is not None else {}),
                         **({"worker_preset": preset} if preset else {}),
                         **({"code_index": code_index} if code_index is not None else {}),
                     )
@@ -2404,6 +2410,8 @@ class REPLCommandHandler:
                 console.print(f"Worker preset {preset['name']} (default {preset['default']}).", markup=False)
             if swarm.enabled and isinstance(collection := getattr(swarm, "code_index", None), str):
                 console.print(f"New review batches pin code index {collection}.", markup=False)
+            if swarm.enabled and (seconds := getattr(swarm, "member_timeout_seconds", None)) is not None:
+                console.print(f"Reviewer time limit {seconds:,} seconds after start.", markup=False)
             console.print(f"Local swarm {'on' if swarm.enabled else 'off'}.")
         return True
 

@@ -101,6 +101,8 @@ def format_swarm_progress(roster: dict) -> str:
         pending = state in {"started", "queued", "saved tool request", "stop_requested"}
         if pending and member.get("generation", 1) != generation:
             state = "unconfirmed"
+        if state == "failed" and (member.get("result") or {}).get("timed_out") is True:
+            state = "timed_out"
         states[state] += 1
     title = "Swarm" if generation == 1 else f"Swarm g{generation}"
     parts = [title, f"{states['completed']}/{len(members)} completed"]
@@ -109,6 +111,7 @@ def format_swarm_progress(roster: dict) -> str:
         (states["queued"] + states["saved tool request"], "queued"),
         (states["stop_requested"], "stopping"),
         (states["failed"], "failed"),
+        (states["timed_out"], "timed out"),
         (states["cancelled"], "cancelled"),
         (states["stop_unconfirmed"] + states["unconfirmed"], "unconfirmed"),
     ):

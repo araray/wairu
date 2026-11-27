@@ -252,12 +252,9 @@ def _launch_flags(arguments):
     if flags.code_index is not None:
         parse_review_index(flags.code_index)
     if flags.member_timeout is not None:
-        from wairu.sessions.swarm_member_limits import check_member_timeout
+        from wairu.sessions.swarm_member_limits import parse_member_timeout
 
-        if not flags.member_timeout.isascii() or not flags.member_timeout.isdecimal() or len(flags.member_timeout) > 4:
-            raise ValueError("--member-timeout requires seconds from 1 to 7200")
-        flags.member_timeout = int(flags.member_timeout)
-        check_member_timeout(flags.member_timeout)
+        flags.member_timeout = parse_member_timeout(flags.member_timeout)
     return flags
 
 

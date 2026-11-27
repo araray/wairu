@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.swarm_index import parse_review_index, reviewed_index
+from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_nested import (
     NESTED_COMPACTION_VERSION,
     NESTED_PEER_VERSION,
@@ -31,9 +32,11 @@ def validate_swarm_scope(scope, session):
     selectors = {"peer_group", "budget_id"}
     optional = {"worktree_grants", "worker_compaction", "nested_reviewers", "nested_depth", "nested_compaction",
                 "nested_peers", "nested_peer_group", "nested_peer_wakes", "task_board", "task_proposals",
-                "worker_preset", "worker_preset_routes", "worker_default", "code_index"}
+                "worker_preset", "worker_preset_routes", "worker_default", "code_index", "member_timeout_seconds"}
     if not isinstance(scope, dict) or set(scope) - optional != flags | grants | selectors | {"history"}:
         raise ValueError("Invalid recorded swarm scope")
+    if "member_timeout_seconds" in scope:
+        check_member_timeout(scope["member_timeout_seconds"])
     if "worker_compaction" in scope:
         from wairu.sessions.swarm_compaction import validate_worker_compaction_policy
 
@@ -217,6 +220,8 @@ def coding_parent_start(db, receipt, effect, *, opened=None):
         raise ValueError("Swarm batch is outside the recorded parent call")
     if opened is not None:
         scope = parent_scope["swarm_scope"]
+        if opened.get("member_timeout_seconds") != scope.get("member_timeout_seconds"):
+            raise ValueError("Reviewer time limit differs from the recorded parent grant")
         index = reviewed_index(opened)
         selection = scope.get("code_index")
         collection, generation = parse_review_index(selection) if selection is not None else (None, None)

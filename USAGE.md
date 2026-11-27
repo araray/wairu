@@ -1448,15 +1448,18 @@ result. Use Left and Right to turn pages and `[` and `]` to move between saved
 generations. The foreground conversation and worker histories
 are separate. A completed job posts a link to its batch in AVUI.
 
-Add `--member-timeout SECONDS` to `wairu swarm run` or `/swarm launch` to
-limit how long each reviewer can run. The JSON manifest accepts the same
+Add `--member-timeout SECONDS` to `wairu swarm run`, `/swarm launch` or
+`/swarm on` to limit how long each reviewer can run. The JSON manifest accepts the same
 setting as `member_timeout_seconds` (1–7,200). Each reviewer’s clock starts
 when it gets a worker slot. The limit includes any provider waits after
 that point and remains bounded by the batch deadline. A timed-out reviewer
 settles with partial usage while its siblings continue. The roster shows the
-limit and the member’s outcome. An explicit retry starts a fresh attempt
+limit and the member’s outcome. `wairu swarm timeline BATCH` shows the
+recorded deadline and the timed-out settlement. An explicit retry starts a fresh attempt
 under the original limit. If an earlier buffered request might have reached
 the provider, review the roster and use `--retry-unknown` to retry it.
+With `/swarm on`, the setting applies to new model-delegated swarms in that
+conversation. A recorded turn keeps the setting it opened with.
 
 Use `/swarm find "retry behavior"` to search completed findings in this
 workspace, including earlier worker generations. Add `--batch BATCH_ID`

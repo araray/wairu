@@ -34,6 +34,7 @@ from wairu.sessions.swarm_control import member_stops, request_member_stop, requ
 from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_index import bind_review_index, parse_review_index, reviewed_index
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
+from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_parent import recorded_swarm_result, require_parent_effect, validate_swarm_scope
 from wairu.sessions.swarm_nested import (
     TOOL as NESTED_REVIEW_TOOL,
@@ -185,6 +186,7 @@ class LocalSwarm:
         self._worker_compaction_config = worker_compaction_config or {}
         self._worktree_catalog_digest = worktree_catalog_digest
         self.worker_compaction = None
+        self.member_timeout_seconds: int | None = None
         self.nested_reviewers: int | None = None
         self.nested_depth: int | None = None
         self.nested_compaction: int | None = None
@@ -278,9 +280,12 @@ class LocalSwarm:
         worker_preset_routes: list[dict] | None = None,
         worker_default: str | dict | None = None,
         code_index: str | None = None,
+        member_timeout_seconds: int | None = None,
     ) -> None:
         from wairu.sessions.swarm_compaction import worker_compaction_policy
 
+        if member_timeout_seconds is not None:
+            check_member_timeout(member_timeout_seconds)
         compaction = worker_compaction_policy(self._worker_compaction_config) if enabled else None
         if enabled and code_index is not None:
             parse_review_index(code_index)
@@ -366,6 +371,7 @@ class LocalSwarm:
             revoke_peers(self.journal, receipt.workspace, receipt.parent, receipt.id, receipt.generation)
         self.allow_peers = enabled and allow_peers
         self.worker_compaction = compaction
+        self.member_timeout_seconds = member_timeout_seconds if enabled else None
         self.nested_reviewers = nested_reviewers if enabled else None
         self.nested_depth = nested_depth if enabled else None
         self.nested_compaction = NESTED_COMPACTION_VERSION if self.nested_reviewers and compaction else None
@@ -390,6 +396,8 @@ class LocalSwarm:
         self._history = None
         properties = self._tool.parameters["properties"]
         description = _SWARM_DESCRIPTION
+        if self.member_timeout_seconds is not None:
+            description += f" Each reviewer has an operator-set time limit of {self.member_timeout_seconds} seconds."
         if self.task_board:
             description += f" Workers can claim and submit tasks on the enrolled board {self.task_board['id']}."
         if self.worktree_grants:
@@ -506,6 +514,8 @@ class LocalSwarm:
         if not self.enabled:
             return "Local swarm off."
         lines = ["Local swarm on."]
+        if self.member_timeout_seconds is not None:
+            lines.append(f"Reviewer time limit {self.member_timeout_seconds:,} seconds after start.")
         if self.worker_preset:
             lines.append(f"Worker preset {self.worker_preset['name']} (default {self.worker_preset['default']}).")
         if self.worker_default:
@@ -702,6 +712,7 @@ class LocalSwarm:
             "allow_fork": self.allow_fork, "allow_peers": self.allow_peers, "peer_group": self.peer_group,
             "budget_id": self.budget_id, "routes": list(self.route_grants), "roles": list(self.role_grants),
             "guarded_streams": self.guarded_streams, "history": history,
+            **({"member_timeout_seconds": self.member_timeout_seconds} if self.member_timeout_seconds is not None else {}),
             **({"code_index": self.code_index} if self.code_index else {}),
             **({"worker_preset": deepcopy(self.worker_preset),
                 "worker_preset_routes": [route.record() for route in self._preset_routes.values()]} if self.worker_preset else {}),
@@ -1038,11 +1049,11 @@ class LocalSwarm:
         if reason := self._unavailable():
             return {"ok": False, "error": reason}
         if member_timeout_seconds is not None:
-            from wairu.sessions.swarm_member_limits import check_member_timeout
-
             check_member_timeout(member_timeout_seconds)
             if _operator_submission is None:
                 raise ValueError("Reviewer time limits must be set by the operator")
+        else:
+            member_timeout_seconds = self.member_timeout_seconds
         workflow_review = (_parent_effect or {}).get("review")
         goal_round = (_parent_effect or {}).get("goal")
         if not goal_round and (_goal_handoff is not None or _goal_deadline is not None):

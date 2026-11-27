@@ -6,6 +6,7 @@ import json
 import shlex
 import sqlite3
 from collections import defaultdict
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from wairu.sessions.journal import JournalWriter, SessionJournal, default_journa
 from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
 from wairu.sessions.swarm_continuations import continuation_records
 from wairu.sessions.swarm_history_inputs import inspect_handoff_inputs
+from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_nested import nested_child_in, nested_parent_start
 from wairu.sessions.swarm_parent import coding_parent_start, workflow_parent_start
 from wairu.sessions.swarm_roles import manifest_roles
@@ -53,6 +55,9 @@ def _batch_timeline(rows, size, batch):
         if body.get("generation", generation) != generation:
             raise ValueError("Swarm timeline receipt has a different generation")
         entry = {"sequence": sequence, "kind": kind, "generation": generation}
+        if kind in ("batch.opened", "batch.resumed") and "member_timeout_seconds" in body:
+            check_member_timeout(body["member_timeout_seconds"])
+            entry["member_timeout_seconds"] = body["member_timeout_seconds"]
         if kind == "batch.opened":
             entry["roster_size"] = size
         elif kind == "batch.resumed":
@@ -76,6 +81,11 @@ def _batch_timeline(rows, size, batch):
                 raise ValueError("Swarm member receipt is outside the admitted roster")
             entry["member"] = ordinal
             if kind == "member.started":
+                if "deadline" in body:
+                    deadline = body["deadline"]
+                    if type(deadline) not in (int, float) or not 0 < deadline < 253402300800:
+                        raise ValueError("Invalid recorded reviewer deadline")
+                    entry["deadline"] = deadline
                 if "stream_origin" in body:
                     origin = body["stream_origin"]
                     if (
@@ -92,6 +102,8 @@ def _batch_timeline(rows, size, batch):
                 entry["outcome"] = (
                     "cancelled" if result.get("cancelled") else "completed" if result["ok"] else "failed"
                 )
+                if entry["outcome"] == "failed" and result.get("timed_out") is True:
+                    entry["outcome"] = "timed_out"
                 results[ordinal] = entry
         elif kind == "batch.closed":
             if body.get("state") in _BATCH_OUTCOMES:
@@ -382,7 +394,8 @@ def format_swarm_batch_entry(entry, parent):
     title = f"Batch #{entry['sequence']} · {_BATCH_LABELS[entry['kind']]} · generation {entry['generation']}"
     for field, label in (("member", "member "), ("origin", "origin "), ("outcome", "")):
         if field in entry:
-            title += f" · {label}{entry[field]}"
+            value = entry[field].replace("_", " ") if field == "outcome" else entry[field]
+            title += f" · {label}{value}"
     lines = [title]
     if "roster_size" in entry:
         lines.append(f"  Roster · {entry['roster_size']} members")
@@ -415,6 +428,10 @@ def format_swarm_batch_entry(entry, parent):
                          f"batch #{result['sequence']}")
     if "start_sequence" in entry:
         lines.append(f"  Member start · batch #{entry['start_sequence']}")
+    if timeout := entry.get("member_timeout_seconds"):
+        lines.append(f"  Reviewer time limit · {timeout:,} seconds")
+    if deadline := entry.get("deadline"):
+        lines.append(f"  Reviewer deadline · {datetime.fromtimestamp(deadline, timezone.utc).isoformat(timespec='seconds')}")
     if entry.get("parent_result_sealed"):
         lines.append("  Parent report sealed in this batch")
     return "\n".join(lines)

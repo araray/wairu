@@ -29,16 +29,20 @@ def test_expansion_is_literal_and_accepts_128():
 
 
 class ReviewProvider:
-    def __init__(self):
+    def __init__(self, slow=False):
         self.raw = {}
         self.children = {}
         self.both_started = asyncio.Event()
+        self.slow = slow
 
     async def chat(self, message, *, session_id, tools=None, extra_messages=None, **kwargs):
         self.raw[session_id] = {}
         names = {t.name for t in tools or []}
         if session_id == "parent":
             if extra_messages:
+                if self.slow:
+                    assert "Reviewer reached its wall-clock time limit." in extra_messages[-1].content
+                    assert "ALPHA.PY" in extra_messages[-1].content
                 return "Reviews settled"
             assert "agent_swarm" in names
             name, args = (
@@ -60,6 +64,8 @@ class ReviewProvider:
             if len(self.children) == 2:
                 self.both_started.set()
             await asyncio.wait_for(self.both_started.wait(), timeout=3)
+            if self.slow and item == "beta.py":
+                await asyncio.Event().wait()
             name, args = "read_file_lines", {"path": item}
         self.raw[session_id] = {
             "message": {"tool_calls": [{"id": name, "function": {"name": name, "arguments": args}}]}
@@ -70,12 +76,13 @@ class ReviewProvider:
         return self.raw[session_id]
 
 
-async def test_repl_swarm_approval_scope_real_reads_and_disable(tmp_path, monkeypatch):
+@pytest.mark.parametrize("limited", [False, True], ids=["unlimited", "member-timeout"])
+async def test_repl_swarm_approval_scope_real_reads_and_disable(tmp_path, monkeypatch, limited):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     for item in ("alpha.py", "beta.py"):
         (tmp_path / item).write_text(item.upper())
-    provider = ReviewProvider()
+    provider = ReviewProvider(slow=limited)
     files = FilesPlugin({"allowed_dirs": [str(tmp_path)]})
     await files.initialize()
     plugin = SubagentsPlugin({"max_parallel": 2})
@@ -88,15 +95,17 @@ async def test_repl_swarm_approval_scope_real_reads_and_disable(tmp_path, monkey
     parent.add_source(swarm)
     repl = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite"))
     assert swarm.get_tool_definitions() == []
-    await repl.handle("/swarm on")
+    await repl.handle("/swarm on --member-timeout 1" if limited else "/swarm on")
+    assert swarm.member_timeout_seconds == (1 if limited else None)
+    assert "member_timeout_seconds" not in swarm.get_tool_definitions()[0].parameters["properties"]
     result = await parent.run_turn("Review both", "system")
     assert result.response_text == "Reviews settled"
     approve.assert_awaited_once()
     batch = result.tools_executed[0]["result"]
-    assert batch["ok"], batch
+    assert batch["ok"] is not limited, batch
     assert [(m["ordinal"], m["item"], m["tools_used"]) for m in batch["members"]] == [
         (1, "alpha.py", ["read_file_lines"]),
-        (2, "beta.py", ["read_file_lines"]),
+        (2, "beta.py", [] if limited else ["read_file_lines"]),
     ]
     from wairu.cli.main import app
 
@@ -105,10 +114,22 @@ async def test_repl_swarm_approval_scope_real_reads_and_disable(tmp_path, monkey
     assert json.loads(listing.stdout)[0]["id"] == batch["batch_id"]
     status = cli.invoke(app, ["swarm", "status", batch["batch_id"]])
     roster = json.loads(status.stdout)
-    assert roster["state"] == "completed" and roster["through_seq"] == 6
+    assert roster["state"] == ("partial" if limited else "completed") and roster["through_seq"] == 6
     assert [m["id"] for m in roster["members"]] == [m["id"] for m in batch["members"]]
-    assert all(m["state"] == "completed" for m in roster["members"])
+    assert [m["state"] for m in roster["members"]] == ["completed", "failed" if limited else "completed"]
+    if limited:
+        assert roster["member_timeout_seconds"] == 1
+        assert roster["members"][1]["result"]["timed_out"] is True
+        assert roster["members"][1]["result"]["usage"]["partial"] is True
+        timeline = cli.invoke(app, ["swarm", "timeline", batch["batch_id"], "--member", "2"])
+        events = json.loads(timeline.stdout)["batch_events"]
+        assert events[0]["member_timeout_seconds"] == 1
+        start = next(event for event in events if event["kind"] == "member.started")
+        outcome = next(event for event in events if event["kind"] == "member.result")
+        assert start["deadline"] == roster["members"][1]["deadline"]
+        assert outcome["outcome"] == "timed_out" and outcome["start_sequence"] == start["sequence"]
     assert len(provider.children) == 2
     await repl.handle("/swarm off")
+    assert swarm.member_timeout_seconds is None
     assert swarm.get_tool_definitions() == []
     assert not (await swarm.run("Review", "{{item}}", ["a", "b"]))["ok"]
