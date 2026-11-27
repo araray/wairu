@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import threading
 import time
+import uuid
 from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -81,7 +82,8 @@ main()
 """
 
 
-def test_operator_manifest_launches_recovers_and_continues_an_isolated_writer(tmp_path):
+@pytest.mark.parametrize("launch_form", ["manifest", "typed"])
+def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, launch_form):
     from benchmarks import replacement as fixture
 
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
@@ -142,11 +144,15 @@ def test_operator_manifest_launches_recovers_and_continues_an_isolated_writer(tm
         assignment = command(["worktree", "create", str(checkout), "--target", "main", "--owns", "source.txt"])["assignment"]
         manifest = tmp_path / "swarm.json"
         manifest.write_text(json.dumps({
-            "description": "Check mixed operator work", "prompt_template": "{{item}}",
+            "description": "Operator review", "prompt_template": "{{item}}",
             "items": ["Review the origin", "Edit your assigned source"],
             "model": f"deepseek:{fixture.MODEL}", "member_worktrees": [None, assignment],
         }))
-        command(["swarm", "run", "--manifest", str(manifest)], cut=True)
+        run = ["swarm", "run", "--request-id", uuid.uuid4().hex]
+        forms = {"manifest": ["--manifest", str(manifest)],
+                 "typed": ["--task", "Review the origin", "--task", "Edit your assigned source",
+                           "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"2={assignment}"]}
+        command([*run, *forms[launch_form]], cut=True)
         assert (checkout / "source.txt").read_text() == "writer output\n"
         assert (origin / "source.txt").read_text() == "original\n"
         [batch] = command(["swarm", "list"])
@@ -155,6 +161,10 @@ def test_operator_manifest_launches_recovers_and_continues_an_isolated_writer(tm
         reader, writer = roster["members"]
         assert reader.get("generation", 1) == 1 and writer["generation"] == 2
         assert writer["worktree"]["assignment"] == assignment and writer["state"] == "completed"
+        requests = len(script.requests)
+        equivalent = forms["manifest" if launch_form == "typed" else "typed"]
+        replay = command([*run, *equivalent])
+        assert replay["submission_reused"] and len(script.requests) == requests
         follow = command(["swarm", "follow", writer["agent_id"], "Inspect your saved checkout"])
         [continued] = follow["members"]
         assert continued["agent_id"] == writer["agent_id"] and continued["worktree"]["assignment"] == assignment

@@ -32,6 +32,7 @@ from wairu.sessions.swarm_submissions import (
     comparison_routes,
     read_submission,
     validate_submission,
+    worktree_options,
     workspace_reader_roots,
 )
 
@@ -222,6 +223,7 @@ LAUNCH_OPTIONS = {
     "--request-id": (1, False, "Use an explicit request ID"),
     "--role": (1, False, "Assign one Grimoire role to the workers"),
     "--task": (1, True, "Add a worker assignment"),
+    "--worktree": (1, True, "Assign an existing managed worktree as POSITION=ASSIGNMENT_ID"),
     "--model": (1, True, "Choose a worker route"),
     "--continue-worker": (2, True, "Continue a saved worker with a new assignment"),
     "--draft": (0, False, "Open an assignment draft in AVUI"),
@@ -247,6 +249,8 @@ def _launch_flags(arguments):
     except argparse.ArgumentError as exc:
         raise ValueError(_LAUNCH_USAGE) from exc
     manifest_selected = flags.manifest is not None
+    if flags.worktree and (not flags.task or manifest_selected or flags.changes is not None or flags.compare_models):
+        raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments.")
     if rest or (flags.draft and (manifest_selected or flags.task)) or (manifest_selected and (
         not flags.manifest or flags.task or flags.model or flags.role is not None or flags.continue_worker
     )):
@@ -477,12 +481,15 @@ class OperatorSwarmLaunch:
                 if any(reviewed_worktrees or ()):
                     raise ValueError("Git change assignments use read-only workers.")
                 tasks = [self.change_assignments[task] for task in tasks]
+            member_worktrees = None
+            if self.flags.worktree:
+                member_worktrees = worktree_options(len(tasks), self.flags.worktree)
+            elif reviewed_worktrees is not None:
+                member_worktrees = [row["assignment"] if row else None for row in reviewed_worktrees]
             args = _inline_submission(
                 self.flags, self.default_route, tasks, self.continued,
                 member_models=member_models, member_roles=member_roles, member_workers=member_workers,
-                reviewed_preset=self.reviewed_preset,
-                member_worktrees=([row["assignment"] if row else None for row in reviewed_worktrees]
-                                  if reviewed_worktrees is not None else None),
+                reviewed_preset=self.reviewed_preset, member_worktrees=member_worktrees,
             )
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         if args.get("resume_agent_ids"):

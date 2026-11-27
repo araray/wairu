@@ -298,6 +298,7 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
 
     swarm = '/swarm launch --task "Inspect the tests"'
     assert [text for text, _ in complete(swarm + " --mo")] == [swarm + " --model"]
+    assert [text for text, _ in complete(swarm + " --wor")] == [swarm + " --worktree"]
     assert [text for text, _ in complete(swarm + " --model openrouter:think")] == [
         f"{swarm} --model openrouter:{route}",
     ]

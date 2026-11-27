@@ -1655,7 +1655,8 @@ def test_launch_carries_the_effective_budget_and_pins_a_namespaced_model(tmp_pat
     assert options["swarm_review"] == {"batch": submission.batch, "sha256": submission.sha256}
 
 
-def test_inline_launch_uses_exact_tasks_and_does_not_put_them_in_process_arguments(tmp_path, monkeypatch):
+@pytest.mark.parametrize("writer", [False, True], ids=["reviewers", "writer"])
+def test_inline_launch_uses_exact_tasks_and_does_not_put_them_in_process_arguments(tmp_path, monkeypatch, writer):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     calls = []
@@ -1666,8 +1667,11 @@ def test_inline_launch_uses_exact_tasks_and_does_not_put_them_in_process_argumen
 
     monkeypatch.setattr(ProcessJobs, "start", start)
     request = uuid4().hex
+    assignment = uuid4().hex
     args = (f"--request-id {request} --task 'Inspect 実装' --task 'Check 検証' "
             "--model openrouter:thinkingmachines/inkling-2-mini --model deepseek:deepseek-chat")
+    if writer:
+        args += f" --worktree 2={assignment}"
     for _ in range(2):
         launch_operator_swarm(args, owner="owner", config_path=None, inherited_budget="review-budget")
     assert calls[0] == calls[1]
@@ -1676,11 +1680,20 @@ def test_inline_launch_uses_exact_tasks_and_does_not_put_them_in_process_argumen
     assert options["swarm_input"] == {
         "description": "Operator review", "prompt_template": "{{item}}", "items": ["Inspect 実装", "Check 検証"],
         "member_models": ["openrouter/thinkingmachines/inkling-2-mini", "deepseek/deepseek-chat"],
+        **({"member_worktrees": [None, assignment]} if writer else {}),
     }
     assert f"--local-job={options['job_id']}" in argv and "--budget=review-budget" in argv
     with pytest.raises(ValueError, match="per fresh item"):
         launch_operator_swarm(f"{args} --model deepseek:deepseek-chat", owner="owner", config_path=None,
                               inherited_budget=None)
+    for extra, error in (
+        (f"--worktree 3={assignment}", "outside the 2 fresh assignments"),
+        ("--worktree 1=prefix", "full managed worktree ID"),
+        (f"--worktree 1={assignment} --worktree 1={uuid4().hex}", "Choose one worktree"),
+        (f"--worktree 1={assignment} --compare-models", "with fresh --task assignments"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            launch_operator_swarm(f"{args} {extra}", owner="owner", config_path=None, inherited_budget=None)
     assert len(calls) == 2
 
 

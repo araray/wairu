@@ -51,6 +51,7 @@ from wairu.sessions.swarm_submissions import (
     operator_swarm,
     read_submission,
     validate_submission,
+    worktree_options,
 )
 from wairu.sessions.swarm_wake import list_wakes, read_wake, request_wake
 from wairu.sessions.swarm_wake_history import MAX_SEQUENCE, format_batch_wakes, read_batch_wakes
@@ -219,6 +220,8 @@ def run_swarm(
     review: str | None = typer.Option(None, "--review", help="Set the review focus for Git changes."),
     model: list[str] = typer.Option([], "--model", metavar="INSTANCE:MODEL",
                                     help="Use a common route, or repeat once per assignment."),
+    worktree: list[str] = typer.Option([], "--worktree", metavar="POSITION=ASSIGNMENT_ID",
+                                       help="Give a numbered fresh --task an existing managed worktree. Repeat for more writers."),
     role: str | None = typer.Option(None, "--role", help="Use one Grimoire role for workers from --task or --changes."),
     member_timeout: int | None = typer.Option(None, "--member-timeout", metavar="SECONDS",
                                               help="Maximum running time for each reviewer."),
@@ -227,13 +230,15 @@ def run_swarm(
     local_job: str | None = typer.Option(None, "--local-job", hidden=True),
     local_owner: str | None = typer.Option(None, "--local-owner", hidden=True),
 ) -> None:
-    """Review literal assignments, a JSON manifest, or tracked Git changes."""
+    """Run literal assignments, a JSON manifest, or tracked Git reviews."""
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         if sum((manifest is not None, changes is not None, bool(task))) > 1:
             raise ValueError("Choose --task, --manifest or --changes.")
         if changes is None and (change_path or review is not None):
             raise ValueError("--change-path and --review require --changes.")
+        if worktree and (not task or compare_models):
+            raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments.")
         if not (changes is not None or task) and (model or role is not None or compare_models):
             raise ValueError("Use --model, --role and --compare-models with --task or --changes.")
         submission = None
@@ -283,6 +288,8 @@ def run_swarm(
                 args["model"] = model[0]
             if role is not None:
                 args["role"] = role
+            if worktree:
+                args["member_worktrees"] = worktree_options(len(task), worktree)
             args = validate_submission(args, preset=preset, code_index=code_index, member_timeout=member_timeout)
         else:
             raise ValueError("Supply --task ASSIGNMENT, --manifest PATH or --changes BASE[..HEAD].")

@@ -99,6 +99,22 @@ def require_comparison_size(prompt: str, count: int) -> None:
         raise ValueError("The repeated comparison assignment exceeds 1 MiB. Shorten it or choose fewer models.")
 
 
+def worktree_options(count: int, options: list[str]) -> list[str | None]:
+    """Map one-based fresh assignment positions to explicit managed worktrees."""
+    result: list[str | None] = [None] * count
+    for option in options:
+        position, sep, assignment = option.partition("=")
+        if not sep or not re.fullmatch(r"[1-9][0-9]{0,2}", position) or not ASSIGNMENT_ID.fullmatch(assignment):
+            raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with a full managed worktree ID.")
+        index = int(position) - 1
+        if index >= count:
+            raise ValueError(f"Worktree position {position} is outside the {count} fresh assignments.")
+        if result[index] is not None:
+            raise ValueError(f"Choose one worktree for fresh assignment {position}.")
+        result[index] = assignment
+    return result
+
+
 def validate_submission(args, *, preset: str | None = None, code_index: str | None = None,
                         member_timeout: int | None = None, minimum_fresh: int = 1) -> dict:
     from wairu.plugins.swarm import _review_inputs
