@@ -2864,7 +2864,8 @@ class RecordedOutputReader:
             if handoff else "Read verified bytes from a settled shell output artifact in the current turn."
         )
         if searchable:
-            description += " Use find for the first case-sensitive literal match at or after offset."
+            scope = "this turn or its handoff" if handoff else "this turn"
+            description = f"Read shell output from {scope}. Use find for a literal match."
         return ToolDefinition(
             name=OUTPUT_READER_TOOL,
             description=description,
@@ -2874,8 +2875,7 @@ class RecordedOutputReader:
                     "artifact_id": {"type": "string", "pattern": "^[a-f0-9]{32}$", "maxLength": 32},
                     "offset": {"type": "integer", "minimum": 0, "default": 0},
                     "limit": {"type": "integer", "minimum": 1, "maximum": MODEL_RANGE_LIMIT, "default": 1024},
-                    **({"find": {"type": "string", "minLength": 1, "maxLength": 256,
-                                 "description": "Literal UTF-8 text. Use next_match_offset for the following match."}}
+                    **({"find": {"type": "string", "minLength": 1, "maxLength": 256}}
                        if searchable else {}),
                 },
                 "required": ["artifact_id"],

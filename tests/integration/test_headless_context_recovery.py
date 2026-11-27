@@ -58,11 +58,14 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         calls.usage_override = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
     budget = create("0.001") if budgeted else None
     verifier = workspace / "verifier.py"
+    needle = "BUILD-ERROR-42"
+    match_offset = 6 + 6 * 750
+    report = "noise " * 1500 if mode == "history" else "noise " * 750 + needle + " noise" * 750
     verifier.write_text(
         'import sys\n'
         'from pathlib import Path\n'
         'with Path("checks").open("a") as record: record.write("once\\n")\n'
-        'sys.stdout.write("BEGIN\\n" + "noise " * 1500 + "END\\n")\n'
+        f'sys.stdout.write("BEGIN\\n" + {report!r} + "END\\n")\n'
     )
     (workspace / "answer.py").write_text("value = 42\n")
     prompt = "Run the local verifier and report its result."
@@ -86,9 +89,13 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
             return _call("check", "read_file_lines", {"path": "answer.py"})
         if mode == "feedback" and feedback[-1]["tool_call_id"] == "verifier":
             artifact = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", feedback[-1]["content"])[1]
-            return _call("page", "read_tool_output", {"artifact_id": artifact, "offset": 6, "limit": 6})
+            assert needle not in feedback[-1]["content"]
+            tool = next(item["function"] for item in wire["tools"] if item["function"]["name"] == "read_tool_output")
+            assert "find" in tool["parameters"]["properties"]
+            return _call("page", "read_tool_output", {"artifact_id": artifact, "find": needle, "limit": len(needle)})
         if mode == "feedback":
-            assert json.loads(feedback[-1]["content"])["data"] == "noise "
+            page = json.loads(feedback[-1]["content"])
+            assert (page["data"], page["match_start"], page["match_end"]) == (needle, match_offset, match_offset + len(needle))
         return {"role": "assistant", "content": "Verified the workspace."}
 
     calls.http_failure = http_failure
@@ -161,6 +168,9 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         artifact = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", projected)[1]
         page = _command(["turn", "output", ident, artifact, "--offset", "6", "--limit", "6"])
         assert b64decode(page["base64"]) == b"noise "
+        match = _command(["turn", "output", ident, artifact, "--find", needle, "--limit", str(len(needle))])
+        assert match["match_start"] == match_offset and b64decode(match["base64"]).decode() == needle
+        assert match["next_match_offset"] == match_offset + len(needle)
         assert status["context_retry"]["feedback_calls"] == 1
     if budget:
         spending = _command(["budget", "show", budget, "--attempts"])

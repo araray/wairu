@@ -280,11 +280,12 @@ def _install_handoff_provider(root, cut=None, reached=None):
         feedback = [message for message in context if message.role == "tool"]
         if previous_output.exists():
             if feedback and feedback[-1].tool_call_id == "previous-output":
-                assert json.loads(feedback[-1].content)["data"] == "calibration"
+                page = json.loads(feedback[-1].content)
+                assert (page["data"], page["match_start"], page["match_end"]) == ("calibration", 8, 19)
                 return {"message": {"role": "assistant", "content": "Verified the earlier output page."}}
             artifact_id = previous_output.read_text()
             assert any(artifact_id in (message.content or "") for message in context)
-            return propose("previous-output", "read_tool_output", {"artifact_id": artifact_id, "offset": 8, "limit": 11})
+            return propose("previous-output", "read_tool_output", {"artifact_id": artifact_id, "find": "calibration", "limit": 11})
         if scoped_output:
             if not feedback:
                 return propose("shell", "run_command", {"command": shlex.join([sys.executable, "verifier.py"])})
@@ -928,7 +929,7 @@ def test_historical_output_page_survives_a_kill_after_its_read_receipt(workspace
     [current, earlier] = source.journal.streams(source.workspace, "coding")
     assert earlier["id"] == source.id
     timeline = _command(["turn", "show", current["id"], "--events"])
-    assert timeline[0]["body"]["output_reader"] == 2
+    assert timeline[0]["body"]["output_reader"] == 4
     [receipt] = [row["body"]["result"] for row in timeline if row["kind"] == "tool.result"]
     assert receipt["result"]["source_turn"] == source.id and receipt["result"]["source_sequence"] == sequence
     (source.output_directory / f"{identifier}.bin").unlink()
