@@ -191,7 +191,7 @@ class WairuAvui:
         self.surface.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
         self.app.set_root(InterruptSurface(
             self.surface, interrupt=self._interrupt_foreground, notice=self.notices.announce,
-            quit_terminal=self._request_exit,
+            quit_terminal=self._request_exit, review_approval=self._review_approval_shortcut,
         ))
         self.picker = None
         self._council_origin = None
@@ -251,6 +251,8 @@ class WairuAvui:
         self.inspection: asyncio.Task | None = None
         self.member_actions: set[asyncio.Task] = set()
         self.pending: asyncio.Future[bool] | None = None
+        self.approval_view = None
+        self._approval_content = None
         self.pending_question: tuple[dict, asyncio.Future[dict]] | None = None
         self.question_form: QuestionFormDraft | None = None
         self.decision_id = 0
@@ -443,8 +445,8 @@ class WairuAvui:
         self.decision_id += 1
         future = self.pending = asyncio.get_running_loop().create_future()
         prompt = f"{tool_def.name} · /allow {self.decision_id} or /deny {self.decision_id}"
-        self.status.set_text(prompt)
-        notice = self.notices.waiting(f"Approval waiting · /allow {self.decision_id} or /deny {self.decision_id}")
+        self.status.set_text(f"Alt+R review · {prompt}")
+        notice = self.notices.waiting(f"Approval waiting · Alt+R review · /allow {self.decision_id} or /deny {self.decision_id}")
         if self.question_inbox:
             self.question_inbox.attention.set_text("Current turn needs approval · F8 returns to chat")
         if self.swarm_board:
@@ -454,11 +456,17 @@ class WairuAvui:
         review = getattr(context, "review_arguments", None) or arguments
         details = json.dumps(review, ensure_ascii=False, indent=2, default=str)
         diff = getattr(getattr(context, "preview", None), "diff", None)
-        self._append(TranscriptRole.SYSTEM, f"{prompt}\n{details}" + (f"\n{diff}" if diff else ""))
+        if diff:
+            details += f"\n{diff}"
+        self._approval_content = (f"Review approval {self.decision_id} · {tool_def.name}", details)
+        self._append(TranscriptRole.SYSTEM, f"{prompt}\n{details}")
         try:
             return await future
         finally:
             self.pending = None
+            self._approval_content = None
+            if self.approval_view is not None:
+                self._close_approval_view(self.approval_view)
             self.notices.resolved(notice)
             self._flush_tower_reports()
             self.status.set_text("Decision closed")
@@ -468,6 +476,38 @@ class WairuAvui:
                 self.swarm_board.attention.set_text("")
             if self.side_chat:
                 self.side_chat.attention.set_text("")
+
+    def _review_approval_shortcut(self, focused):
+        future = self.pending
+        if focused is not self.composer or future is None or future.done() or self.recipe_review.is_open:
+            return False
+        asyncio.get_running_loop().call_soon(self._open_approval_view, future)
+        return True
+
+    def _open_approval_view(self, future):
+        from wairu.tui.approval_view import ApprovalView
+
+        tree = self.surface.tree
+        if (self._closing or tree is None or tree.focused_widget is not self.composer or self._inspection_open()
+                or self.pending is not future or future.done() or self.composer.editor_active
+                or self._approval_content is None):
+            return
+
+        async def decide(approved):
+            if self.pending is not future or future.done():
+                raise ValueError("The approval has already been resolved.")
+            future.set_result(approved)
+
+        title, details = self._approval_content
+        view = ApprovalView(title, details, self._close_approval_view, decide=decide)
+        self._mount_view(view, view.details)
+        self.approval_view = view
+
+    def _close_approval_view(self, view):
+        if self.approval_view is view:
+            self.approval_view = None
+            if self.surface.tree is not None:
+                self._unmount_view(view)
 
     async def prompt_question(self, question: dict) -> dict:
         self._cancel_prediction()
@@ -1189,6 +1229,9 @@ class WairuAvui:
         done(False, message)
 
     def _interrupt_foreground(self):
+        if self.approval_view is not None:
+            asyncio.get_running_loop().call_soon(self.approval_view.back)
+            return True
         if self.file_picker is not None:
             asyncio.get_running_loop().call_soon(self.file_picker.close, self.file_picker, None)
             return True
@@ -1679,7 +1722,8 @@ class WairuAvui:
                                                 self.council_retry_view, self.rewind_view,
                                                 self.swarm_launch_view, self.swarm_comparison, self.swarm_assignment, self.swarm_history,
                                                 self.swarm_roster, self.council_history, self.artifact_browser,
-                                                self.artifact_library, self.followup_editor, self.goal_queue))
+                                                self.artifact_library, self.followup_editor, self.goal_queue,
+                                                self.approval_view))
 
     def _draft_files(self):
         from wairu.workspace_instructions import instruction_scope

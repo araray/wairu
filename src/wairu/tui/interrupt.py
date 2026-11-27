@@ -10,10 +10,11 @@ from avui.widgets import Dialog, Stack
 
 
 class InterruptSurface(Stack):
-    def __init__(self, content, *, interrupt, notice, quit_terminal):
+    def __init__(self, content, *, interrupt, notice, quit_terminal, review_approval=None):
         self._interrupt = interrupt
         self._notice = notice
         self._quit_terminal = quit_terminal
+        self._review_approval = review_approval
         self._last_interrupt = None
         self._bindings = []
         self.confirmation = Dialog(WidgetConfig("terminal-quit-confirmation"))
@@ -33,9 +34,12 @@ class InterruptSurface(Stack):
         super().on_mount()
         if self.tree is not None and self.tree.router is not None:
             keymap = self.tree.router.keymap
-            for key, action in (("C", self._interrupt_key), ("\\", self._quit_key)):
+            shortcuts = [("C", "ctrl", self._interrupt_key), ("\\", "ctrl", self._quit_key)]
+            if self._review_approval is not None:
+                shortcuts.append(("R", "alt", self._approval_key))
+            for key, modifier, action in shortcuts:
                 binding = keymap.add_binding_tracked(KeyBinding(
-                    KeymapLayer.APPLICATION, make_chord(key, ("ctrl",)), action=action, provenance="wairu",
+                    KeymapLayer.APPLICATION, make_chord(key, (modifier,)), action=action, provenance="wairu",
                 ))
                 if binding is not None:
                     self._bindings.append(binding)
@@ -63,6 +67,9 @@ class InterruptSurface(Stack):
         self._last_interrupt = None
         self.confirmation.open()
         return True
+
+    def _approval_key(self, context):
+        return not self.confirmation.is_open and self._review_approval(context.focused)
 
     def _closed_confirmation(self, result):
         if result.action_index == 1:

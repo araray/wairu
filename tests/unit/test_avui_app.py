@@ -360,10 +360,16 @@ async def test_ctrl_c_copies_selected_draft_then_stops_the_turn_and_confirms_qui
 
 
 async def test_composer_can_submit_review_and_decide_exact_pending_request():
+    from avui.runtime import EventEmitter, VirtualClock
+
     backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
     session = ReviewSession()
     host = WairuAvui(session, backend)
     run = asyncio.create_task(host.run())
+    emitter = EventEmitter(lambda: 1, VirtualClock(), "approval-test")
+
+    def press(key):
+        backend.push_event(emitter.emit("input.key.pressed", {"key": key, "repeat": False}))
 
     async def submit(text):
         await wait_for(lambda: not host.composer.submission_pending)
@@ -385,8 +391,18 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
         await wait_for(lambda: "Press Enter to retry." in backend.plain_text())
         assert host.composer.value == "/new"
         assert not host.pending.done()
-        await submit("/deny 1")
+        pending, caret = host.pending, host.composer.cursor
+        press("Alt+R")
+        await wait_for(lambda: "Review approval 1" in backend.plain_text())
+        press("Esc")
+        await wait_for(lambda: host.approval_view is None)
+        assert host.pending is pending and not pending.done()
+        assert host.composer.value == "/new" and host.composer.cursor == caret
+        press("Alt+R")
+        await wait_for(lambda: host.approval_view is not None)
+        press("Alt+D")
         await wait_for(lambda: "Denied." in backend.plain_text())
+        assert host.approval_view is None and host.composer.value == "/new"
         await submit("second.py")
         await wait_for(lambda: "/allow 2" in backend.plain_text())
         await submit("/allow 2")

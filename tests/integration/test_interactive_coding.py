@@ -785,7 +785,6 @@ def test_avui_turn_attachment_approves_then_follows_a_recovered_turn(workspace, 
     )
     try:
         turn = _eventually(process, output, lambda: _pending(workspace))
-        [request] = turn.requests.values()
         with TemporaryDirectory(prefix="wairu-turn-") as directory, ExitStack() as hosts:
             endpoint = Path(directory) / "host.sock"
             listener = hosts.enter_context(local_host(workspace, workspace, endpoint))
@@ -812,8 +811,8 @@ def test_avui_turn_attachment_approves_then_follows_a_recovered_turn(workspace, 
             run_terminal_case(
                 command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
                 [
-                    (b"patch_file requires approval", b"/review\r"),
-                    (b"+value = 2", f"/allow {request['sequence']}\r".encode()),
+                    (b"patch_file requires approval", b"\x1br"),
+                    (b"+value = 2", b"\x1ba"),
                     (b"Decision recorded", disconnect),
                     (b"Shared host unavailable", recover),
                     (b"Verified the edit.", b"\x11"),
@@ -936,6 +935,8 @@ def test_approval_client_disconnect_leaves_the_owner_running(workspace, monkeypa
 
                     actions.append((workspace / "approval-traffic", deny))
                 confirmation = {"review": b"Decision recorded", "opposing": b"Denial confirmed"}
+                if cut == "committed":
+                    actions = [(b"patch_file requires approval", b"\x1br"), (b"+value = 2", b"\x1ba")]
                 actions.append((confirmation.get(cut, b"Approval confirmed"), b"\x11"))
                 run_terminal_case(command, env, actions, cwd=workspace, dimensions=(24, 80), line_input=False)
                 assert listener.poll() is None
@@ -1385,7 +1386,10 @@ def test_installed_avui_replaces_a_stale_pending_patch_with_a_fresh_review(tmp_p
                 decide_interactive_approval(turn.journal, str(tmp_path), turn.id, turn.parent,
                                             original["request_id"], original["sequence"], True)
             assert sibling.read_text() == "other = 1\n"
-            peer.send(b"/allow 1\r")
+            peer.send(b"\x1br")
+            peer.terminal(b"Review approval 1")
+            peer.terminal(b"Alt+A allow")
+            peer.send(b"\x1ba")
             peer.terminal(b"Applied the refreshed patch.")
             peer.terminal(b"turn 1")
             peer.send(b"Read the current workspace guidance.\r")

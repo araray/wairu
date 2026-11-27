@@ -65,6 +65,7 @@ class TurnObserver:
         self.cursor = 0
         self.pending = {}
         self.approval_notices = {}
+        self.approval_view = None
         self.review = None
         self.unconfirmed = None
         self.approval_message = None
@@ -129,7 +130,7 @@ class TurnObserver:
         self.surface.set_tracks([Length.fill(), Length.cells(0)])
         self.app.set_root(InterruptSurface(
             self.surface, interrupt=self._interrupt_foreground, notice=self.notices.announce,
-            quit_terminal=lambda: self.app.stop(reason="quit confirmed"),
+            quit_terminal=lambda: self.app.stop(reason="quit confirmed"), review_approval=self._review_approval_shortcut,
         ))
 
     def _layout_live(self, visible):
@@ -199,7 +200,7 @@ class TurnObserver:
                 text += f"\n[Preview · {row['text_bytes']} bytes · turn {turn_id[:8]} · sequence {row['seq']}]"
         elif kind == "approval.requested":
             self.pending[position] = row
-            text = f"{row['tool']} requires approval · /review {position}"
+            text = f"{row['tool']} requires approval · Alt+R or /review {position}"
             status = TranscriptStatus.PENDING
         elif kind == "approval.decided":
             for request_position, request in list(self.pending.items()):
@@ -233,7 +234,7 @@ class TurnObserver:
         for position in self.approval_notices.keys() - self.pending.keys():
             self.notices.resolved(self.approval_notices.pop(position))
         for position in self.pending.keys() - self.approval_notices.keys():
-            notice = self.notices.waiting(f"Approval waiting · /review {position}")
+            notice = self.notices.waiting(f"Approval waiting · Alt+R or /review {position}")
             if notice is not None:
                 self.approval_notices[position] = notice
 
@@ -339,6 +340,9 @@ class TurnObserver:
                 self.client = None
 
     def _interrupt_foreground(self):
+        if self.approval_view is not None:
+            asyncio.get_running_loop().call_soon(self.approval_view.back)
+            return True
         if not self.unconfirmed_cancel and (not self.cancel_target or self.cancel_target["state"] == "idle"):
             return False
         self._submit("/cancel", self._interrupt_result)
@@ -909,7 +913,56 @@ class TurnObserver:
         if receipt["state"] == "superseded":
             raise ValueError("Prompt superseded. Review the updated conversation before sending again")
 
+    def _review_approval_shortcut(self, focused):
+        if focused is not self.composer or not self.pending or self.action is not None or self.composer.editor_active:
+            return False
+        self.action = asyncio.create_task(self._open_approval_view(min(self.pending)))
+        return True
+
+    async def _open_approval_view(self, seq):
+        from wairu.tui.approval_view import ApprovalView
+
+        try:
+            title, details, pin, writable = await self._read_approval(seq)
+            tree = self.surface.tree
+            if tree is None or tree.focused_widget is not self.composer:
+                return
+
+            async def decide(approved):
+                if self.review is not pin or (seq not in self.pending and self.unconfirmed is None):
+                    raise ValueError("The approval has already been resolved. Press Esc to return.")
+                await self._decide(seq, approved)
+
+            view = ApprovalView(title, details, self._close_approval_view, decide=decide if writable else None)
+            tree.mount(self.surface, view)
+            self.approval_view, self.review = view, pin
+            self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.fill()])
+            self.root.set_visibility(Visibility.HIDDEN)
+            tree.focus_manager.request_focus(view.details, "review-approval")
+        except (OSError, ValueError) as exc:
+            self.status.set_text(str(exc))
+            self.notices.waiting(str(exc))
+        finally:
+            self.action = None
+
+    def _close_approval_view(self, view):
+        if self.approval_view is view:
+            self.approval_view = None
+            if (tree := self.surface.tree) is not None:
+                self.root.set_visibility(Visibility.VISIBLE)
+                tree.focus_manager.request_focus(self.composer, "close-approval-review")
+                tree.unmount(view.identifier)
+                self.surface.set_tracks([Length.fill(), Length.cells(0)])
+
     async def _review(self, seq):
+        title, details, self.review, writable = await self._read_approval(seq)
+        self.model.append_block(TranscriptRole.SYSTEM, f"{title}\n{details}", int(datetime.now().timestamp() * 1000))
+        if writable:
+            self.status.set_text(f"Reviewed {seq} · /allow {seq} or /deny {seq}")
+        else:
+            self.status.set_text(f"Reviewed {seq} · shared host is read-only")
+
+    async def _read_approval(self, seq):
         if self.unconfirmed is not None:
             raise ValueError("Repeat the unconfirmed decision to check its receipt first")
         client = self._connected("interaction.read")
@@ -920,7 +973,7 @@ class TurnObserver:
         self.review = None
         record = await client.call("interaction.read", turn_id=turn_id, request_id=request_id)
         if (
-            record.get("state") != "pending" or record["sequence"] != request["seq"]
+            self.pending.get(seq) is not request or record.get("state") != "pending" or record["sequence"] != request["seq"]
             or record["request_id"] != request_id or record["turn_id"] != turn_id
         ):
             raise ValueError("Approval has changed. Wait for the transcript to refresh")
@@ -938,20 +991,15 @@ class TurnObserver:
             review = steering_preview(record["arguments"], message)
         else:
             review = (record.get("index_job") or {}).get("arguments", record["arguments"])
-        arguments = json.dumps(review, indent=2)
-        text = f"{record['tool']} review {seq}\n{arguments}"
+        title, text = f"{record['tool']} review {seq}", json.dumps(review, indent=2)
         if diff := record.get("diff"):
             if any(ch != "\n" and not ch.isprintable() for ch in diff):
                 diff = "\n".join(json.dumps(line) for line in diff.split("\n"))
             text += f"\n{diff}"
-        if len(text.encode("utf-8")) > _APPROVAL_BYTES or text.count("\n") > 4096:
+        if len(title.encode("utf-8")) + 1 + len(text.encode("utf-8")) > _APPROVAL_BYTES or text.count("\n") >= 4096:
             raise ValueError("Approval details exceed the terminal review limit")
-        self.model.append_block(TranscriptRole.SYSTEM, text, int(datetime.now().timestamp() * 1000))
-        self.review = (seq, turn_id, request_id, record["arguments_sha256"], record["through_seq"])
-        if "interaction.decide" in client.hello["capabilities"]:
-            self.status.set_text(f"Reviewed {seq} · /allow {seq} or /deny {seq}")
-        else:
-            self.status.set_text(f"Reviewed {seq} · shared host is read-only")
+        pin = (seq, turn_id, request_id, record["arguments_sha256"], record["through_seq"])
+        return title, text, pin, "interaction.decide" in client.hello["capabilities"]
 
     async def _decide(self, seq, approved):
         client = self._connected("interaction.decide")
@@ -1011,6 +1059,8 @@ class TurnObserver:
             await self.composer.shutdown_editor()
             if self.action is not None:
                 await asyncio.gather(self.action, return_exceptions=True)
+            if self.approval_view is not None and self.approval_view.task is not None:
+                await asyncio.gather(self.approval_view.task, return_exceptions=True)
             update.cancel()
             await asyncio.gather(update, return_exceptions=True)
             if self.job_output is not None:
