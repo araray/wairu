@@ -7,7 +7,6 @@ import shlex
 import sqlite3
 from collections import defaultdict
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path
 
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest, default_journal
@@ -29,7 +28,7 @@ from wairu.sessions.trace_timeline import (
     read_timeline_capture,
     timeline_sequences,
 )
-from wairu.sessions.trace_worker_inputs import MAX_FEEDBACK, worker_input_origin
+from wairu.sessions.trace_worker_inputs import MAX_FEEDBACK, format_worker_inbox_delivery, worker_input_origin
 
 _BATCH_LABELS = {
     "batch.opened": "Roster admitted",
@@ -185,8 +184,8 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
         selected = captures.pop(stream, ())
         needed = set().union(*(timeline_sequences(marks) for _, _, marks in selected))
         rows = journal.replay_in(db, receipt.workspace, "swarm-turn", stream)
-        entries, receipts, tail = _project_worker(rows, starts, ordinal, origin, needed, db, receipt, stream, worker, manifest)
-        delivery = partial(worker.turn(iteration).trace_input_delivery, db, limit=MAX_FEEDBACK) if selected else None
+        worker_turn = worker.turn(iteration)
+        entries, receipts, tail = _project_worker(rows, starts, ordinal, origin, needed, db, receipt, worker_turn, manifest)
         for number, report, marks in selected:
             scope = report["worker"]
             start = starts.get((ordinal, scope["generation"]), {})
@@ -196,7 +195,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
             ):
                 raise ValueError("Worker capture differs from the admitted turn or generation")
             summary = project_timeline_capture(
-                number, report, marks, entries, receipts, input_origin=trace_inputs, input_delivery=delivery,
+                number, report, marks, entries, receipts, input_origin=trace_inputs,
             )
             summaries.append({**summary, "worker": scope, "batch_start_sequence": start["sequence"]})
         events.extend({**entry, "member": ordinal, "origin": origin, "iteration": iteration, "turn_id": stream}
@@ -206,10 +205,12 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
     return events, sorted(summaries, key=lambda summary: summary["number"])
 
 
-def _project_worker(rows, starts, ordinal, origin, needed, db, owner, turn, worker, manifest):
+def _project_worker(rows, starts, ordinal, origin, needed, db, owner, worker_turn, manifest):
+    turn = worker_turn.id
     observed = {}
     children = {}
     archived = {}
+    deliveries = {}
 
     def bound_rows():
         for row in rows:
@@ -218,12 +219,17 @@ def _project_worker(rows, starts, ordinal, origin, needed, db, owner, turn, work
                 if type(generation) is not int or starts.get((ordinal, generation), {}).get("origin") != origin:
                     raise ValueError("Worker request is outside its admitted generation")
                 observed[row["seq"]] = starts[ordinal, generation]
+                if row["body"].get("guarded_input"):
+                    try:
+                        deliveries[row["seq"]] = worker_turn.trace_input_delivery(db, row["body"], limit=MAX_FEEDBACK)
+                    except (AttributeError, KeyError, TypeError, ValueError, sqlite3.Error):
+                        deliveries[row["seq"]] = {"status": "unavailable"}
             if row["kind"] == "effect.started" and (effect := (row["body"].get("proof") or {}).get("nested_review")):
                 child = nested_child_in(db, owner, effect, member=ordinal, origin=origin, turn=turn, start=row["seq"])
                 if child:
                     children[row["seq"]] = child
             try:
-                evidence = _handoff_evidence(db, worker, manifest, turn, row["kind"], row["body"])
+                evidence = _handoff_evidence(db, worker_turn.worker, manifest, turn, row["kind"], row["body"])
             except (KeyError, TypeError, ValueError, sqlite3.Error):
                 evidence = {"entries": [], "unavailable": True}
             if evidence is not None:
@@ -240,6 +246,8 @@ def _project_worker(rows, starts, ordinal, origin, needed, db, owner, turn, work
         entries[sequence]["nested_batch"] = child
     for sequence, evidence in archived.items():
         entries[sequence]["archived_inputs"] = evidence
+    for sequence, evidence in deliveries.items():
+        entries[sequence]["inbox_delivery"] = evidence
     return entries, receipts, tail
 
 
@@ -483,6 +491,8 @@ def format_swarm_worker_entry(entry):
         details += ("\n" if details else "") + f"  Generation {entry['generation']} · batch start #{entry['batch_start_sequence']}"
     if "nested_batch" in entry:
         details += ("\n" if details else "") + f"  Nested review batch {entry['nested_batch']}"
+    if delivery := entry.get("inbox_delivery"):
+        details += ("\n" if details else "") + "\n".join(format_worker_inbox_delivery(delivery))
     if evidence := entry.get("archived_inputs"):
         lines = []
         for item in evidence["entries"]:

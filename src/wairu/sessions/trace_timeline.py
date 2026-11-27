@@ -348,7 +348,7 @@ def _project_tool(entry, body, proposals, effect_starts, requests, decisions):
         entry.update(shell_exit_details(tool, result))
 
 
-def project_timeline_capture(number, report, marks, entries, receipts, *, input_origin=None, input_delivery=None):
+def project_timeline_capture(number, report, marks, entries, receipts, *, input_origin=None):
     def event(sequence):
         if sequence not in receipts:
             raise ValueError("Receipt outside the captured journal snapshot")
@@ -403,11 +403,8 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
                     except ValueError:
                         observation["input_basis"] = {"status": "unavailable"}
                     else:
-                        if input_delivery is not None and basis["inbox_sequences"]:
-                            try:
-                                basis["inbox_delivery"] = input_delivery(start)
-                            except (AttributeError, KeyError, TypeError, ValueError, sqlite3.Error):
-                                basis["inbox_delivery"] = {"status": "unavailable"}
+                        if basis["inbox_sequences"]:
+                            basis["inbox_delivery"] = entries[sequence].get("inbox_delivery", {"status": "unavailable"})
                         observation["input_basis"] = basis
                         for route in observation["routes"]:
                             route["prepared_inputs"] = worker_route_inputs(attempts[route["number"] - 1], basis)

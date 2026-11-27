@@ -524,7 +524,8 @@ class RecordedWorkerTurn(CodingReceipts):
                     member_ref(source["worker_id"])
                     item["source"].update(batch_id=cross, worker_id=source["worker_id"])
             verified.append(item)
-        return {"status": "verified", "entries": verified}
+        omitted = len(instructions) - len(verified)
+        return {"status": "verified", "entries": verified, **({"omitted": omitted} if omitted else {})}
 
     def _reserve_input(self, db, step, binding):
         actual, instructions = self._read_input(db, step, binding)

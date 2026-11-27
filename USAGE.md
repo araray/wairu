@@ -2904,6 +2904,10 @@ On new recorded worker requests, the selected model-start receipt also
 shows the observed routes, HTTP exchanges, and response endings for that
 worker and generation. The request's last saved checkpoint survives a
 worker interruption, and a later retry has its own receipt.
+With guarded streaming, the request also shows each bound operator or peer inbox
+receipt, including whether it was delivered, denied by the budget, or remains
+unconfirmed. This view works without a trace capture and keeps message text
+in the separate inbox reader.
 
 For richer provider and prepared-input traces, add `--trace-workers` to a
 recorded or resumed lite run with an existing `--trace-dir`. Use `--trace-http`

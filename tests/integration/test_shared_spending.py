@@ -2005,20 +2005,30 @@ async def test_steer_pinned_worker_after_file_read_with_shared_budget(pinned_rou
         await client.close()
 
 
-async def test_steered_call_denied_before_transport_retries_from_its_saved_file(pinned_routes):
+@pytest.mark.parametrize("guarded_streams", [False, True], ids=["buffered", "streamed"])
+async def test_steered_call_denied_before_transport_retries_from_its_saved_file(pinned_routes, guarded_streams):
     from llmcore.api import LLMCore
+    from llmcore.routing.reservations import SpendQuote
 
     from wairu.sessions.spending import BudgetLedger
 
     if "feedback_messages" not in inspect.signature(LLMCore.fork_session).parameters:
         pytest.skip("requires llmcore steering snapshots")
+    if guarded_streams and not getattr(LLMCore, "supports_saved_stream_tool_results", False):
+        pytest.skip("requires llmcore saved native delivery evidence")
     config, calls = pinned_routes
+    calls.stream_workers = guarded_streams
+    calls.usage_override = {"prompt_tokens": 8, "completion_tokens": 3, "total_tokens": 11}
     f = config.parent / "example.py"
     f.write_text("first revision\n")
-    budget = create("0.000008217")  # One maximum-sized attempt.
+    budget = create("0.000016434")  # Two maximum-sized attempts, one reserved by another workload.
     journal = default_journal()
+    ledger = BudgetLedger(journal, str(config.parent))
+    ledger.reserve(budget, "other", "other-request", SpendQuote("fixture", "model", "rev", 8192, 25, 1, 1))
     client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
     swarm = await make_guarded_swarm(config, client, journal, budget, "parent", "deepseek")
+    if guarded_streams:
+        swarm.set_enabled(True, budget_id=budget, routes=[DEEP], guarded_streams=True)
     entered, release = asyncio.Event(), asyncio.Event()
     calls.pause_on = ("request a file", entered, release)
     task = asyncio.create_task(swarm.run("review", "Check {{item}}", ["request a file", "peer"]))
@@ -2033,17 +2043,27 @@ async def test_steered_call_denied_before_transport_retries_from_its_saved_file(
         assert len(calls) == 1
         [msg] = read_swarm(journal, str(config.parent), batch)["members"][0]["messages"]
         assert msg["attempts"] == [{"state": "budget_denied", "generation": 1}]
-        f.write_text("different revision\n")
-        # Reconcile the withheld charge with the usage reported by the operator.
-        ledger = BudgetLedger(journal, str(config.parent))
-        [attempt] = ledger.status(budget, attempts=True)["attempts"]
-        ledger.finish(budget, attempt["owner"], attempt["id"], usage={"prompt_tokens": 0, "completion_tokens": 0},
-                      model="deepseek-fixture")
+        delivery = {"sequence": receipt["sequence"], "queued_generation": 1,
+                    "attempt_generation": 1, "state": "budget_denied"}
+        denied = {"status": "verified", "entries": [delivery]}
+        if guarded_streams:
+            report = cli(["swarm", "timeline", batch, "--member", "1"])
+            assert [row["inbox_delivery"] for row in report["worker_events"] if "inbox_delivery" in row] == [denied]
+        else:
+            f.write_text("different revision\n")
+        ledger.transition_reserved(budget, "other", "other-request", release=True)
         retried = await swarm.resume(batch, members=[1], generation=1)
-        assert retried["members"][0]["ok"], retried
+        assert retried["members"][0]["ok"], retried["members"][0].get("error")
         assert len(calls) == 2 and "first revision" in json.dumps(calls[1])
         assert "different revision" not in json.dumps(calls[1])
         assert read_swarm(journal, str(config.parent), batch)["members"][0]["messages"][0]["state"] == "delivered"
+        if guarded_streams:
+            report = cli(["swarm", "timeline", batch, "--member", "1"])
+            delivered = {**delivery, "attempt_generation": 2, "state": "delivered"}
+            assert [row["inbox_delivery"] for row in report["worker_events"] if "inbox_delivery" in row] == [
+                denied, {"status": "verified", "entries": [delivered]},
+            ]
+            assert "Check the observed revision" not in json.dumps(report)
     finally:
         release.set()
         task.cancel()
@@ -2346,6 +2366,13 @@ async def test_guarded_cross_batch_discovery_and_observation_share_a_budget(pinn
                 "sequence": sent["sequence"], "queued_generation": 1, "attempt_generation": 1, "state": "delivered",
                 "source": {"kind": "peer", "batch_id": ids["sender"], "worker_id": worker, "member": 1, "generation": 1},
             }]}
+            without_capture = inspect_swarm_timeline(journal, workspace, ids["recipient"], 1)
+            [bound] = [event["inbox_delivery"] for event in without_capture["worker_events"] if "inbox_delivery" in event]
+            assert bound == delivery_event["inbox_delivery"] == observed
+            rendered = format_swarm_timeline(without_capture)
+            assert f"Inbox #{sent['sequence']} · Peer member 1 · generation 1 · delivered" in rendered
+            assert f"Sender batch {ids['sender']} · Worker {worker}" in rendered
+            assert observation.splitlines()[0] not in rendered + json.dumps(without_capture)
             assert "Cross-batch finding" not in json.dumps(timeline)
             ledger = cli(["budget", "show", budget, "--attempts"])
             calls_before = 8 if sender_origin else 7

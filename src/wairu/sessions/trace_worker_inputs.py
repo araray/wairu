@@ -212,6 +212,21 @@ def worker_route_inputs(route, basis):
     return result
 
 
+def format_worker_inbox_delivery(delivery):
+    if delivery["status"] == "unavailable":
+        return ["  Inbox delivery evidence unavailable"]
+    lines = []
+    for row in delivery.get("entries", ()):
+        sender = row.get("source")
+        origin = f"Peer member {sender['member']} · generation {sender['generation']}" if sender else "Operator"
+        lines.append(f"  Inbox #{row['sequence']} · {origin} · {row['state'].replace('_', ' ')}")
+        if sender and "batch_id" in sender:
+            lines.append(f"    Sender batch {sender['batch_id']} · Worker {sender['worker_id']}")
+    if omitted := delivery.get("omitted"):
+        lines.append(f"  More inbox receipts outside this view · {omitted}")
+    return lines
+
+
 def format_worker_input_basis(basis):
     if basis["status"] != "verified":
         return ["  Worker input receipt unavailable"]
@@ -226,14 +241,7 @@ def format_worker_input_basis(basis):
         omitted = basis["inbox_count"] - len(sequences)
         lines.append(f"  Bound inbox receipts · {details}" + (f" · {omitted} more" if omitted else ""))
     if delivery := basis.get("inbox_delivery"):
-        if delivery["status"] == "unavailable":
-            lines.append("  Inbox delivery evidence unavailable")
-        for row in delivery.get("entries", ()):
-            sender = row.get("source")
-            origin = f"Peer member {sender['member']} · generation {sender['generation']}" if sender else "Operator"
-            lines.append(f"  Inbox #{row['sequence']} · {origin} · {row['state'].replace('_', ' ')}")
-            if sender and "batch_id" in sender:
-                lines.append(f"    Sender batch {sender['batch_id']} · Worker {sender['worker_id']}")
+        lines.extend(format_worker_inbox_delivery(delivery))
     if projection := basis["projection_sequence"]:
         lines.append(f"  Compacted feedback · journal #{projection}")
     if basis["feedback_count"]:
