@@ -857,6 +857,7 @@ def build_darwin_tool_handler(
 
     from wairu.sessions.tool_dispatch import (
         TOOL_NOT_ALLOWED_ERROR,
+        _is_builtin_shell,
         execute_tool,
         tool_argument_schema,
         validate_tool_arguments,
@@ -969,7 +970,19 @@ def build_darwin_tool_handler(
         if active is not None:
             active.effect_started = True
             active.event("effect.started")
-        result = await execute_tool(tool_def, execution_arguments)
+        if receipt is not None and _is_builtin_shell(tool_def) and tool_def.execution_target != "remote":
+            from wairu.plugins.builtin.shell import shell_exit_receipt
+
+            async def record_exit(payload: dict) -> None:
+                await effects.observe_shell_exit(receipt, payload)
+
+            token = shell_exit_receipt.set(record_exit)
+            try:
+                result = await execute_tool(tool_def, execution_arguments)
+            finally:
+                shell_exit_receipt.reset(token)
+        else:
+            result = await execute_tool(tool_def, execution_arguments)
         if receipt is not None:
             await effects.settle(receipt, result)
         returned = bool(result.get("success"))

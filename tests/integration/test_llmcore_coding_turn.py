@@ -862,9 +862,10 @@ async def test_fly_darwin_deadline_bounds_provider_wait_and_retries(darwin_provi
     assert result["usage"]["unmetered_attempts"] == 1 and not result["goal_complete"]
 
 
-@pytest.mark.parametrize("crash_point", ["during", "after", "post-image"])
+@pytest.mark.parametrize("crash_point", ["during", "after", "post-image", "shell-exit"])
 def test_fly_darwin_recovers_effect_checkpoint_after_process_death(tmp_path, darwin_provider, crash_point):
     import os
+    import shlex
     import stat
     import subprocess
 
@@ -873,8 +874,20 @@ def test_fly_darwin_recovers_effect_checkpoint_after_process_death(tmp_path, dar
     provider, config = darwin_provider
     state = tmp_path / "fly.json"
     config.write_text(config.read_text() + f"\n[autonomous.state]\npath={json.dumps(str(state))}\n")
+    tool_name = "write_file"
+    arguments = {"path": "effect-count", "content": "private fixture argument"}
+    if crash_point == "shell-exit":
+        tool_name = "run_command"
+        (tmp_path / "command.py").write_text(
+            'with open("effect-count", "a") as file:\n'
+            '    file.write("one effect\\n")\n'
+            'print("private output marker")\n'
+            'raise SystemExit(7)\n'
+        )
+        arguments = {"command": shlex.join([sys.executable, "command.py", "private fixture argument"])}
     script = """
 import asyncio
+import json
 import os
 import sys
 from pathlib import Path
@@ -904,30 +917,42 @@ async def main():
         assert execution["success"] and execution["result"]["written"]
         os._exit(86)
 
+    observe_shell_exit = effects.observe_shell_exit
+
+    async def exit_after_shell_receipt(receipt, payload):
+        await observe_shell_exit(receipt, payload)
+        os._exit(86)
+
     with claim_fly_checkpoint(state):
         await effects.initialize()
-        if sys.argv[2] == "post-image":
+        if sys.argv[2] in {"post-image", "shell-exit"}:
             plugin = ShellPlugin({"allowed_dirs": [str(Path.cwd())]})
             await plugin.initialize()
-            definition = next(tool for tool in plugin.get_tools() if tool.name == "write_file")
-            effects.settle = exit_before_settlement
+            definition = next(tool for tool in plugin.get_tools() if tool.name == sys.argv[3])
+            if sys.argv[2] == "shell-exit":
+                effects.observe_shell_exit = exit_after_shell_receipt
+            else:
+                effects.settle = exit_before_settlement
         else:
             definition = ToolDefinition(name="write_file", description="Write local report", parameters={}, handler=write)
         handle = build_darwin_tool_handler(definition, approval=review)
         with DarwinUsage(effects=effects).track():
-            await handle(path="effect-count", content="private fixture argument")
+            await handle(**json.loads(sys.argv[4]))
         os._exit(86)
 
 asyncio.run(main())
 """
     process = subprocess.run(
-        [sys.executable, "-c", script, str(config), crash_point],
+        [sys.executable, "-c", script, str(config), crash_point, tool_name, json.dumps(arguments)],
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, cwd=tmp_path, capture_output=True, timeout=35,
     )
     assert process.returncode == 86, process.stderr.decode()
     saved = json.loads(state.read_text())
     marker = saved["extra"]["darwin_effect"]
-    assert marker["state"] == ("succeeded" if crash_point == "after" else "started")
+    assert marker["state"] == {"after": "succeeded", "shell-exit": "failed"}.get(crash_point, "started")
+    if crash_point == "shell-exit":
+        assert marker["evidence"] == {"exit_code": 7, "timed_out": False}
+        assert "private output marker" not in state.read_text()
     assert ("file_edit" in marker) is (crash_point == "post-image")
     assert stat.S_IMODE(state.stat().st_mode) == 0o600
     assert "private fixture argument" not in state.read_text()
@@ -946,12 +971,12 @@ asyncio.run(main())
     async def respond(*, context, tools=None, **kwargs):
         nonlocal proposed
         worked_from_receipt.extend(message.content for message in context if isinstance(message.content, str))
-        if not proposed and any(tool.name == "write_file" for tool in tools or []):
+        if not proposed and any(tool.name == tool_name for tool in tools or []):
             proposed = True
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "type": "function", "id": "new-provider-call-id", "function": {
-                    "name": "write_file",
-                    "arguments": '{"path":"effect-count","content":"private fixture argument"}',
+                    "name": tool_name,
+                    "arguments": json.dumps(arguments),
                 },
             }]}}
         return {"message": {"role": "assistant", "content": "Final Answer: Recovered the tool evidence."}}
@@ -963,6 +988,8 @@ asyncio.run(main())
     assert "Recovered the tool evidence." in recovered.output
     assert proposed and any(marker["id"] in message for message in worked_from_receipt)
     assert any("This exact invocation was covered by Darwin recovery." in message for message in worked_from_receipt)
+    if crash_point == "shell-exit":
+        assert any("failed (exit_code=7" in message for message in worked_from_receipt)
     target = tmp_path / "effect-count"
     if crash_point == "post-image":
         assert target.read_text() == "private fixture argument"

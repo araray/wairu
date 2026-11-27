@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, matches_mutation_revision
-from wairu.sessions.tool_outcomes import shell_result_summary, tool_outcome_ok
+from wairu.sessions.tool_outcomes import shell_exit_details, shell_result_summary, tool_outcome_ok
 
 if TYPE_CHECKING:
     from wairu.sessions.mutation_preview import MutationPreview
@@ -194,6 +194,11 @@ class DarwinEffectCheckpoint:
         await self._save(receipt)
         return receipt
 
+    async def observe_shell_exit(self, receipt: dict, payload: dict) -> None:
+        execution = {"success": True, "result": payload}
+        if shell_exit_details(receipt["tool"], execution):
+            await self.settle(receipt, execution)
+
     async def settle(self, receipt: dict, execution: dict) -> None:
         from wairu.sessions.darwin_stream import DarwinStop
 
@@ -213,7 +218,8 @@ class DarwinEffectCheckpoint:
         else:
             state = "unknown"
         settled = {**receipt, "state": state, "evidence": evidence}
-        await self._save(settled)
+        if self._effect != settled:
+            await self._save(settled)
         if state == "unknown":
             raise DarwinStop("effect_outcome_unknown", self.review_message(settled))
 
