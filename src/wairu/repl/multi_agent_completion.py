@@ -189,6 +189,11 @@ def multi_agent_completions(session, command, suffix):
         options = _preset_options(session, command) if not completed or (command == "council" and completed == ["--forget"]) else []
     elif command == "swarm" and action in _SWARM_BATCH_ACTIONS:
         options = _saved_swarm_options(action, completed, fragment)
+    elif command == "swarm" and action == "list":
+        if completed == ["--before"]:
+            options = _saved_swarm_options(action, [], fragment)
+        else:
+            options = [("--before", "List batches older than this batch")] if not completed else []
     elif command == "swarm" and action == "on":
         if completed[-1:] == ["--route"]:
             options = _value_options(session, command, "--route", fragment)

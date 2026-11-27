@@ -112,10 +112,13 @@ def test_batch_history_is_workspace_scoped_and_paginates_equal_timestamps(tmp_pa
     for batch in batches:
         journal.append(stream=batch, workspace="workspace", parent="parent", category="swarm", expected_tail=0,
                        command="open", kind="batch.opened", body={"description": "Review\nworkspace", "items": ["x"]})
-    journal.append(stream="foreign", workspace="elsewhere", parent="parent", category="swarm", expected_tail=0,
+    foreign_batch = "f" * 32
+    journal.append(stream=foreign_batch, workspace="elsewhere", parent="parent", category="swarm", expected_tail=0,
                    command="open", kind="batch.opened", body={"description": "Foreign", "items": ["y"]})
     journal.append(stream=batches[-1], workspace="workspace", parent="parent", category="swarm", expected_tail=1,
                    command="close", kind="batch.closed", body={"state": "completed"})
+    journal.append(stream=batches[-1], workspace="workspace", parent="parent", category="swarm", expected_tail=2,
+                   command="park", kind="member.parked", body={"ordinal": 1})
     with journal.transaction(write=True) as db:
         db.execute("UPDATE streams SET created='2026-01-01T00:00:00Z'")
     first = read_swarm_batch_page(journal, "workspace")
@@ -123,7 +126,13 @@ def test_batch_history_is_workspace_scoped_and_paginates_equal_timestamps(tmp_pa
     anchor = first[SWARM_BATCH_PAGE_SIZE - 1]
     second = read_swarm_batch_page(journal, "workspace", (anchor["created"], anchor["id"]))
     assert [row["id"] for row in second] == batches[SWARM_BATCH_PAGE_SIZE:]
+    assert read_swarm_batch_page(journal, "workspace", anchor["id"]) == second
     assert "Review workspace · 1 worker · completed" in swarm_batch_label(second[-1])
+    with pytest.raises(ValueError, match="unavailable in this workspace"):
+        read_swarm_batch_page(journal, "workspace", foreign_batch)
+    journal.append(stream=batches[-1], workspace="workspace", parent="parent", category="swarm", expected_tail=3,
+                   command="resume", kind="batch.resumed", body={"generation": 2})
+    assert read_swarm_batch_page(journal, "workspace", anchor["id"])[-1]["settled"] is None
     matches = read_swarm_batch_page(journal, "workspace", prefix=batches[-1][:-1])
     assert [row["id"] for row in matches] == batches[16:]
 

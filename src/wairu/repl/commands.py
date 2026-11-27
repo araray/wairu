@@ -2263,6 +2263,7 @@ class REPLCommandHandler:
             '/swarm follow WORKER "INSTRUCTION" [--request-id UUID]\n'
             "/swarm retry BATCH --generation G --member N [--retry-unknown]    Retry owned background workers\n"
             "/swarm status [BATCH]\n"
+            "/swarm list [--before BATCH]    List saved batches in this workspace\n"
             "/swarm watch [BATCH|history]    Open the active roster, a saved roster or workspace history in AVUI.\n"
             "F2 opens the active roster. Press m to message or c to stop.\n"
             "/swarm usage BATCH [--member N] [--generation G] [--attempts]\n"
@@ -2292,7 +2293,7 @@ class REPLCommandHandler:
         ),
         options=(
             "address", "assignment", "brief", "broadcast", "commit", "compare", "continue", "diff", "find", "follow",
-            "launch", "lineage", "off", "on", "pause", "presets", "recover", "result", "resume", "retry", "roles",
+            "launch", "lineage", "list", "off", "on", "pause", "presets", "recover", "result", "resume", "retry", "roles",
             "status", "steer", "stop", "task", "timeline", "tree", "usage", "watch",
         ),
     )
@@ -2303,7 +2304,7 @@ class REPLCommandHandler:
         if fields and (
             fields[0].lower() in {
                 "assignment", "brief", "commit", "compare", "continue", "diff", "find",
-                "launch", "follow", "pause", "retry", "result",
+                "launch", "list", "follow", "pause", "retry", "result",
             }
             or (len(fields) == 2 and fields[0].lower() == "status")
         ):

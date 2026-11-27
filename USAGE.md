@@ -1269,7 +1269,9 @@ BATCH` to open a saved roster by ID. Select a batch by description and press
 Enter. Esc returns to the same place in history. Tab completes saved batch IDs
 for `watch`, `status`, `result`, `diff`, `compare`, `timeline`, `tree` and
 `usage` in this checkout. After a batch ID, `result`, `diff` and `compare`
-show worker numbers with their assignments. `/swarm off` closes new
+show worker numbers with their assignments. `/swarm list` prints descriptions,
+states and full batch IDs in either terminal. Use the displayed `/swarm list
+--before BATCH` command to see older batches. `/swarm off` closes new
 admissions. Switching engine or attaching
 to another session clears the setting. The journal records local review progress
 across restarts.

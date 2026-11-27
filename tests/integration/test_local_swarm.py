@@ -77,7 +77,7 @@ class ReviewProvider:
 
 
 @pytest.mark.parametrize("limited", [False, True], ids=["unlimited", "member-timeout"])
-async def test_repl_swarm_approval_scope_real_reads_and_disable(tmp_path, monkeypatch, limited):
+async def test_repl_swarm_approval_scope_real_reads_and_disable(tmp_path, monkeypatch, capsys, limited):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     for item in ("alpha.py", "beta.py"):
@@ -112,6 +112,13 @@ async def test_repl_swarm_approval_scope_real_reads_and_disable(tmp_path, monkey
     cli = CliRunner()
     listing = cli.invoke(app, ["swarm", "list"])
     assert json.loads(listing.stdout)[0]["id"] == batch["batch_id"]
+    capsys.readouterr()
+    await repl.handle("/swarm list")
+    report = capsys.readouterr().out
+    assert "Saved swarms in this workspace" in report and batch["batch_id"] in report
+    assert f"2 workers · {'partial' if limited else 'completed'}" in report
+    await repl.handle(f"/swarm list --before {batch['batch_id']}")
+    assert "No older saved swarms" in capsys.readouterr().out
     status = cli.invoke(app, ["swarm", "status", batch["batch_id"]])
     roster = json.loads(status.stdout)
     assert roster["state"] == ("partial" if limited else "completed") and roster["through_seq"] == 6

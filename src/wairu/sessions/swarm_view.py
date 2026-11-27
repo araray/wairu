@@ -33,21 +33,28 @@ SWARM_BATCH_PAGE_SIZE = 24
 
 
 def read_swarm_batch_page(
-    journal, workspace: str, before: tuple[str, str] | None = None, *, prefix: str = "",
+    journal, workspace: str, before: tuple[str, str] | str | None = None, *, prefix: str = "",
 ) -> list[dict]:
     """List saved admissions in one checkout without replaying worker results."""
-    params = [workspace]
-    older = ""
-    if before is not None:
-        created, batch = before
-        older = "AND (s.created < ? OR (s.created = ? AND s.id > ?))"
-        params.extend((created, created, batch))
-    matching = ""
-    if prefix:
-        matching = "AND substr(s.id, 1, length(?)) = ?"
-        params.extend((prefix, prefix))
     try:
         with journal.transaction() as db:
+            if isinstance(before, str):
+                anchor = db.execute(
+                    "SELECT created, id FROM streams WHERE id=? AND workspace=? AND category='swarm'",
+                    (before, workspace),
+                ).fetchone()
+                if anchor is None:
+                    raise ValueError("The batch after --before is unavailable in this workspace.")
+                before = (anchor["created"], anchor["id"])
+            params = [workspace]
+            older = matching = ""
+            if before is not None:
+                created, batch = before
+                older = "AND (s.created < ? OR (s.created = ? AND s.id > ?))"
+                params.extend((created, created, batch))
+            if prefix:
+                matching = "AND substr(s.id, 1, length(?)) = ?"
+                params.extend((prefix, prefix))
             rows = db.execute(f"""
                 SELECT s.id, s.created,
                        substr(json_extract(opening.body,'$.description'),1,256) AS description,
@@ -55,11 +62,17 @@ def read_swarm_batch_page(
                        CASE WHEN latest.kind='batch.closed' THEN json_extract(latest.body,'$.state') END AS settled
                 FROM streams s
                 JOIN events opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='batch.opened'
-                JOIN events latest ON latest.stream=s.id AND latest.seq=s.tail
+                JOIN events latest ON latest.stream=s.id AND latest.seq=(
+                    SELECT e.seq FROM events e WHERE e.stream=s.id
+                        AND e.kind IN ('batch.opened','batch.resumed','batch.closed')
+                    ORDER BY e.seq DESC LIMIT 1
+                )
                 WHERE s.workspace=? AND s.category='swarm' {older} {matching}
                 ORDER BY s.created DESC,s.id LIMIT ?
             """, (*params, SWARM_BATCH_PAGE_SIZE + 1)).fetchall()
     except (FileNotFoundError, UninitializedJournal):
+        if isinstance(before, str):
+            raise ValueError("The batch after --before is unavailable in this workspace.") from None
         return []
     return [dict(row) for row in rows]
 
@@ -524,6 +537,25 @@ def format_swarm_comparison(results) -> str:
 
 def swarm_batch_report(action: str, arguments: str) -> str:
     """Inspect a recorded worker or publish the exact confirmed changes."""
+    if action == "list":
+        fields = arguments.split()
+        before = None
+        if fields:
+            if len(fields) != 2 or fields[0] != "--before":
+                raise ValueError("Use /swarm list [--before BATCH].")
+            try:
+                before = UUID(fields[1]).hex
+            except ValueError:
+                raise ValueError("Use a batch ID from /swarm list after --before.") from None
+        batches = read_swarm_batch_page(default_journal(), str(Path.cwd().resolve()), before)
+        if not batches:
+            return "No older saved swarms." if before else "No saved swarms in this workspace."
+        page = batches[:SWARM_BATCH_PAGE_SIZE]
+        lines = ["Saved swarms in this workspace", *(swarm_batch_label(row, full_id=True) for row in page)]
+        if len(batches) > len(page):
+            lines.append(f"Older swarms · /swarm list --before {page[-1]['id']}")
+        lines.append("Inspect workers with /swarm status BATCH.")
+        return "\n".join(lines)
     if action == "assignment":
         from wairu.sessions.swarm_assignments import workspace_worker_assignment
 

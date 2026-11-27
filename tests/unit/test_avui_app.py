@@ -2133,7 +2133,7 @@ asyncio.run(WairuAvui(ReviewSession()).run())
     )
 
 
-@pytest.mark.parametrize("action", ["timeline", "lineage", "watch", "history", "find"])
+@pytest.mark.parametrize("action", ["timeline", "lineage", "watch", "history", "find", "list"])
 def test_real_terminal_reads_swarm_timeline_during_pending_approval(tmp_path, action):
     import os
     import sys
@@ -2170,7 +2170,7 @@ asyncio.run(WairuAvui(ReviewSession()).run())
     selector = {
         "watch": batch, "lineage": f"{batch}/1", "find": f'"retry finding" --batch {batch}',
     }.get(action, f"{batch} --member 1")
-    command = "/swarm watch" if action == "history" else f"/swarm {action} {selector}"
+    command = {"history": "/swarm watch", "list": "/swarm list"}.get(action, f"/swarm {action} {selector}")
     heading = b"Original assignment" if action == "lineage" else b"Roster admitted"
     actions = [
         (b"Enter sends", b"review edit\r"),
@@ -2193,12 +2193,16 @@ asyncio.run(WairuAvui(ReviewSession()).run())
         ])
     elif action == "watch":
         actions.append((b"Read-only roster", b"\x1b"))
+    elif action == "list":
+        actions.extend([
+            ((b"Saved swarms in this workspace", batch.encode()), f"/swarm list --before {batch}\r".encode()),
+            (b"No older saved swarms", b"/allow 1\r"),
+        ])
     else:
         actions.extend([(heading, b"\x1b[F\x1b[A\r"), (b"No recorded worker turn receipts", b"\x1b")])
-    actions.extend([
-        (b"/allow 1", b"/allow 1\r"),
-        (b"Approved.", b"/quit\r"),
-    ])
+    if action != "list":
+        actions.append((b"/allow 1", b"/allow 1\r"))
+    actions.append((b"Approved.", b"/quit\r"))
     run_terminal_case(
         [sys.executable, "-c", program], {**os.environ, "TERM": "xterm-256color", "HOME": str(home)},
         actions, cwd=tmp_path, dimensions=(24, 80), line_input=False,
