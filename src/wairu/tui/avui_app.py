@@ -158,9 +158,9 @@ class WairuAvui:
         )
         self.composer.set_submission_handler(self.submit)
         self.status = Label(
-            "Enter sends · @ Tab files · Ctrl+F search · Ctrl+G edits · F9 skills · F8 questions"
+            "Enter sends · F6 models · @ Tab files · Ctrl+F search · Ctrl+G edits · F9 skills · F8 questions"
             if self._background_enabled() else
-            "Enter sends · @ Tab files · Ctrl+F search · Ctrl+G edits · F9 skills · Ctrl+C stops"
+            "Enter sends · F6 models · @ Tab files · Ctrl+F search · Ctrl+G edits · F9 skills · Ctrl+C stops"
         )
         self.inline_view = TextView(WidgetConfig("inline-details", focusable=True, tab_index=2))
         self.inline_view.set_visibility(Visibility.HIDDEN)
@@ -1828,7 +1828,7 @@ class WairuAvui:
         cleanup.add_done_callback(self.member_actions.discard)
 
     def _open_route_picker(self, provider_only=False, worker=False, start_add=False, *, provider=None, route_group=None,
-                           effort_model=None, model_query=None, vision_required=False):
+                           effort_model=None, model_query=None, vision_required=False, draft=None):
         from wairu.tui.route_picker import RoutePicker
 
         if not worker and (pool := getattr(self.session, "recorded_pool_name", None)):
@@ -1838,13 +1838,25 @@ class WairuAvui:
             picker = RoutePicker(
                 self.session, self._close_route_picker, provider_only=provider_only, worker=worker, start_add=start_add,
                 provider=provider, route_group=route_group, effort_model=effort_model, model_query=model_query,
-                vision_required=vision_required,
+                vision_required=vision_required, draft=draft,
             )
             self._mount_view(picker.root, picker.search if start_add else picker.list)
         except ValueError as exc:
             self.error(str(exc))
         else:
             self.route_picker = picker
+
+    def _open_model_shortcut(self):
+        if self._closing or self._inspection_open():
+            return
+        if (self._queue_busy() or self.composer.submission_pending or self.composer.editor_active
+                or (self.turn is not None and not self.turn.done())
+                or (self.inspection is not None and not self.inspection.done())):
+            self.notices.waiting("Wait for the current action before changing models")
+            return
+        draft = self.composer.value.strip()
+        self._open_route_picker(draft=draft if draft and not draft.startswith("/") else None,
+                                vision_required=bool(self._staged_images()))
 
     def _close_route_picker(self, route):
         picker = self.route_picker
@@ -2395,6 +2407,13 @@ class WairuAvui:
             context.stop_propagation()
             if not context.event.payload.get("repeat"):
                 asyncio.get_running_loop().call_soon(self._open_task_shortcut)
+            return
+        if key == "F6" and self.surface.tree.focused_widget is self.composer:
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            if not context.event.payload.get("repeat"):
+                asyncio.get_running_loop().call_soon(self._open_model_shortcut)
             return
         if key in {"F4", "F5"} and self.surface.tree.focused_widget is self.composer:
             context.mark_handled()

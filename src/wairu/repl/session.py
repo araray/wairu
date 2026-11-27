@@ -1490,10 +1490,8 @@ class REPLSession:
         return prompt
 
     async def inspect_context(self, arguments: str) -> str:
-        from llmcore.exceptions import RequiredContextOverflow
-
         from wairu.repl.context_recovery import RECOVERY_OPTION, inspect_context_recovery
-        from wairu.repl.context_view import format_context, format_pool_context, format_saved_context
+        from wairu.repl.context_view import format_context, format_saved_context
 
         draft = arguments.strip()
         fields = draft.split(maxsplit=1)
@@ -1512,19 +1510,19 @@ class REPLSession:
                 return format_saved_context(*saved)
             return ("No context from a completed interaction in this process. Use /context DRAFT to preview "
                     "or /context --recovery to inspect recorded decisions.")
-        usage = "Use /context [--route INSTANCE:MODEL] [--text] DRAFT"
-        alternate = None
+        usage = "Use /context [--route INSTANCE:MODEL ...] [--text] DRAFT"
+        references = []
         show_text = False
         while draft:
             flag, *rest = draft.split(maxsplit=1)
             if flag == "--text" and not show_text:
                 show_text = True
                 draft = rest[0] if rest else ""
-            elif flag == "--route" and alternate is None:
+            elif flag == "--route":
                 reference = rest[0].split(maxsplit=1) if rest else []
                 if not reference:
                     raise ValueError(usage)
-                alternate = reference[0]
+                references.append(reference[0])
                 draft = reference[1] if len(reference) == 2 else ""
             else:
                 if flag == "--":
@@ -1532,17 +1530,28 @@ class REPLSession:
                 break
         if not draft:
             raise ValueError(usage)
+        routes = []
+        if references:
+            from wairu.repl.model_catalog import MODEL_ID
+            from wairu.repl.route_picker import route_candidates, split_model_reference
+
+            if len(references) > 8:
+                raise ValueError("Compare up to eight configured routes per draft.")
+            configured = route_candidates(self)
+            for reference in references:
+                instance, _, model = split_model_reference(reference, configured)
+                if instance is None or not MODEL_ID.fullmatch(model) or not model.isprintable():
+                    raise ValueError(usage + ". Use /provider list to see configured instances.")
+                if (instance, model) in routes:
+                    raise ValueError(f"Duplicate context route {instance}:{model}")
+                routes.append((instance, model))
+        return await self.preview_draft_context(draft, routes=routes, show_text=show_text)
+
+    async def preview_draft_context(self, draft, *, routes=(), show_text=False, compact=False) -> str:
+        from wairu.repl.context_view import format_alternate_context, format_context, format_pool_context
+
         if self.active_engine != "lite" or self._tool_dispatcher is None or self._llmcore is None:
             raise ValueError("Draft context preview requires the Lite dispatcher")
-        if alternate is not None:
-            from wairu.repl.model_catalog import MODEL_ID
-            from wairu.repl.route_picker import parse_model_reference
-
-            instance, model = parse_model_reference(self, alternate)
-            if instance is None or not MODEL_ID.fullmatch(model) or not model.isprintable():
-                raise ValueError(usage + ". Use /provider list to see configured instances.")
-            if instance not in self._llmcore.get_available_providers():
-                raise ValueError(f"Provider {instance} is unavailable. Check /auth or its local configuration.")
         if pending := await self._pending_recorded_turn():
             raise ValueError(f"Resume the pending turn with wairu run --resume-turn {pending}")
         if (archive := await self._find_archive_binding()) and archive["destination_session"] != self.llmcore_session_id:
@@ -1550,7 +1559,7 @@ class REPLSession:
 
         workspace = Path.cwd().resolve()
         pool = balance = None
-        if self.recorded_pool_name and alternate is None:
+        if self.recorded_pool_name and not routes:
             if self._pending_attachments:
                 raise ValueError("Guarded pool turns require text-only input. Remove staged images to preview this draft.")
             if getattr(self._llmcore, "supports_guarded_chat_pools", False) is not True:
@@ -1591,9 +1600,9 @@ class REPLSession:
             automatic_handoff = bool(compaction_policy(self._wairu_config_section("compaction")))
             if automatic_handoff:
                 omissions.append("Automatic compaction runs at send time. Published handoffs are included here.")
-            if self._recorded_budget is not None and pool is None and alternate is None:
+            if self._recorded_budget is not None and pool is None and not routes:
                 omissions.append("The recorded spend cap can reduce the context window at send time.")
-        if alternate is not None and self._recorded_budget is not None:
+        if routes and self._recorded_budget is not None:
             omissions.append("This estimate uses the local window. Guarded input limits and prices are evaluated at send time.")
         if any("saved_ref" in image for image in self._pending_attachments):
             omissions.append("Saved image references are resolved against the committed handoff at send time.")
@@ -1601,29 +1610,23 @@ class REPLSession:
             omissions.append("Staged image positions are included. Image token costs require provider accounting.")
         if self._wairu_config_section("memory").get("long_term"):
             omissions.append("Long-term memory recall runs at send time.")
-        if alternate is None:
+        instance = model = None
+        if not routes:
             route = self._maybe_route(draft, announce=False)
             instance, model = ((route.provider, route.model) if route is not None
                                else (self.provider, self.model) if self.manual_route else (None, None))
-        try:
-            details, tools = await self._tool_dispatcher.preview_context(
-                message, self._build_repl_system_prompt(), workspace=workspace,
-                recorded=self._record_coding_turns, planning=planning, questions=questions,
-                swarm_scope=swarm_scope, attachments=self._pending_attachments, handoff=handoff,
-                guidance=guidance, omissions=omissions, automatic_handoff=automatic_handoff,
-                provider=instance, model=model, pool=pool,
-            )
-        except RequiredContextOverflow as exc:
-            if alternate is None:
-                raise
-            return (f"Alternate route · local estimate · {instance}:{model}\n"
-                    f"Required input needs {exc.required_input:,} tokens with {exc.available_input:,} available locally.\n"
-                    "Your chat route stays the same.")
+        details, tools = await self._tool_dispatcher.preview_context(
+            message, self._build_repl_system_prompt(), workspace=workspace,
+            recorded=self._record_coding_turns, planning=planning, questions=questions,
+            swarm_scope=swarm_scope, attachments=tuple(self._pending_attachments), handoff=handoff,
+            guidance=guidance, omissions=omissions, automatic_handoff=automatic_handoff,
+            provider=instance, model=model, pool=pool, routes=routes,
+        )
         if pool is not None:
             return format_pool_context(pool.name, balance, details, tools=tools, omissions=omissions, show_text=show_text)
-        if alternate is not None and (details.get("configured_instance"), details["model"]) != (instance, model):
-            raise ValueError("Draft preparation resolved a different configured route.")
-        return format_context(details, tools=tools, omissions=omissions, show_text=show_text, alternate=alternate is not None)
+        if routes:
+            return format_alternate_context(details, tools=tools, omissions=omissions, show_text=show_text, compact=compact)
+        return format_context(details, tools=tools, omissions=omissions, show_text=show_text)
 
     @contextmanager
     def _one_turn_swarm(self, spending=None):

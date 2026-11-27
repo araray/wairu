@@ -3581,6 +3581,10 @@ shows the local window and prepared excerpts while keeping the chat route
 and staged attachments in place. This works offline with the adapter's local
 model metadata. Guarded input limits and prices are evaluated at send time.
 Use `--` before draft text that starts with a preview option.
+Repeat `--route INSTANCE:MODEL` before the draft to compare up to eight routes
+in one report. Each route shows its local window, message budget left and
+whether context shortened. A route that cannot prepare the draft shows the
+reason in its row.
 
 Use `/context --recovery [TURN_ID]` to read saved context decisions from the
 current conversation. It opens the pending turn or the most recent recovery
@@ -5162,6 +5166,9 @@ A saved key belongs to its original destination.
 Type `/model` to choose a provider, a chat model and its supported reasoning
 effort. If AVUI has no usable model client, Enter opens the picker and keeps
 your prompt in the composer. After selecting a route, press Enter to send it.
+Press **F6** in the AVUI composer to open the same picker with your draft in
+place. Choose a model, then use **Preview draft context** on the effort screen
+to estimate how much room the draft and current history leave on that route.
 Esc returns to the draft. Use `/model pick INSTANCE` to start at that provider’s
 models. The model list puts your saved `/provider default INSTANCE MODEL`
 preference first, even for a custom ID, and marks the current and configured

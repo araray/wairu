@@ -45,6 +45,35 @@ def format_saved_context(details, observed_at):
     return "\n".join(rows)
 
 
+def format_alternate_context(candidates, *, tools, omissions=(), show_text=False, compact=False) -> str:
+    if len(candidates) == 1:
+        candidate = candidates[0]
+        details = candidate.get("context")
+        if compact:
+            return _context_fit(details) if details is not None else candidate["unavailable"]
+        if details is not None:
+            return format_context(details, tools=tools, omissions=omissions, show_text=show_text, alternate=True)
+        offer = candidate["offer"]
+        return (f"Alternate route · local estimate · {offer['instance']}:{offer['model']}\n"
+                f"{candidate['unavailable']}\nYour chat route stays the same.")
+    rows = ["Compare draft context · local estimates"]
+    for candidate in candidates:
+        offer = candidate["offer"]
+        details = candidate.get("context")
+        rows.extend((f"{offer['instance']}:{offer['model']}",
+                     _context_fit(details) if details is not None else candidate["unavailable"]))
+        if details is not None and show_text:
+            rows.extend(_context_excerpt(details))
+    rows.extend((_tool_row(tools), *omissions))
+    return "\n".join(rows)
+
+
+def _context_fit(details):
+    remaining = max(0, details["available_context_tokens"] - details["final_token_count"])
+    history = "context shortened" if details.get("context_truncation_applied") else "context fits"
+    return f"Local · Window {details['max_context_length']:,} · {remaining:,} tokens left · {history}"
+
+
 def format_pool_context(name, balance, candidates, *, tools, omissions=(), show_text=False) -> str:
     from llmcore.context.budgeting import build_context_budget
     from llmcore.routing.reservations import SpendQuote

@@ -2183,7 +2183,7 @@ class ToolDispatcher:
 
     async def preview_context(
         self, message, system_prompt, *, workspace, recorded, planning, questions, swarm_scope,
-        provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False, pool=None,
+        provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False, pool=None, routes=(),
     ):
         """Build the opening Lite request with a local, inspection-only catalog."""
         from wairu.sessions.session_plans import CRITERIA_PLAN_TURN_VERSION, plan_proposal_tool, trusted_plan_read
@@ -2240,14 +2240,22 @@ class ToolDispatcher:
             "history_handoff": handoff, "request_guidance": guidance,
         }
         tool_names = [td.name for td in definitions]
-        if pool is None:
+        if pool is None and not routes:
             return await preview(provider_name=provider or self._provider, model_name=model or self._model, **request), tool_names
 
         from llmcore.exceptions import ConfigError, RequiredContextOverflow
 
+        offers = pool.offers if pool is not None else [{"instance": name, "model": model} for name, model in routes]
+        loaded = self._llmcore.get_available_providers() if routes else ()
+        inspect_input = getattr(self._llmcore, "get_session_input_pin", None)
+        pin = await inspect_input(self._session_id) if len(routes) > 1 and callable(inspect_input) else None
         candidates = []
-        for offer in pool.offers:
+        for offer in offers:
             candidate = {"offer": offer}
+            candidates.append(candidate)
+            if routes and offer["instance"] not in loaded:
+                candidate["unavailable"] = f"Provider {offer['instance']} is unavailable. Check /auth or its configuration."
+                continue
             try:
                 details = await preview(provider_name=offer["instance"], model_name=offer["model"], **request)
             except RequiredContextOverflow as exc:
@@ -2258,11 +2266,12 @@ class ToolDispatcher:
                 candidate["unavailable"] = "Local context preparation is unavailable for this route."
             else:
                 if any(details.get(actual) != offer[expected] for actual, expected in (
-                    ("configured_instance", "instance"), ("provider", "provider"), ("model", "model"),
-                )):
-                    raise ValueError("Draft preparation resolved a different configured pool member")
+                    ("configured_instance", "instance"), ("model", "model"), ("provider", "provider"),
+                ) if expected in offer):
+                    raise ValueError("Draft preparation resolved a different configured route")
                 candidate["context"] = details
-            candidates.append(candidate)
+        if pin is not None and pin != await inspect_input(self._session_id):
+            raise ValueError("Conversation history changed during preview. Run the comparison again.")
         return candidates, tool_names
 
     async def _program_host(self, workspace, entries):

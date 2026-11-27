@@ -150,6 +150,8 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             config.write(f'args = {json.dumps([str(server), str(calls), "disconnect"])}\n')
             config.write(f'\n[providers.preview-local]\ntype="vllm"\nbase_url="{endpoint}/v1"\n'
                          'default_model="team/default"\nfallback_context_length=32768\n')
+            config.write(f'\n[providers.preview-small]\ntype="vllm"\nbase_url="{endpoint}/v1"\n'
+                         'default_model="team/default"\nfallback_context_length=16384\n')
         entry = Path(sys.executable).with_name("wairu")
         command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--record-turns",
                    "--tui-backend", "avui", "--provider", "deepseek", "--model", fixture.MODEL, "--session", "context"]
@@ -178,6 +180,13 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             peer.terminal(b"preview-local:team/draft")
             peer.terminal(b"Window 32,768 tokens")
             peer.terminal(b"Your chat route stays the same")
+            peer.send(f"/context --route preview-local:team/draft --route preview-small:team/draft -- {draft}\r".encode())
+            peer.terminal(b"Compare draft context")
+            peer.terminal(b"preview-small:team/draft")
+            peer.terminal(b"Local ")
+            peer.terminal(b"Window 16,384")
+            peer.send(f"/context --route preview-local:team/draft --route preview-local/team/draft {draft}\r".encode())
+            peer.terminal(b"Duplicate context route preview-local:team/draft")
             peer.send(f"/context --text {draft}\r".encode())
             peer.terminal(evidence.encode())
             peer.terminal(draft.encode())
@@ -185,7 +194,20 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
 
             peer.send(b"/context\r")
             peer.terminal(b"Interaction usage")
-            peer.send(draft.encode() + b"\r")
+            peer.send(draft.encode() + b"\x1b[17~")  # F6
+            peer.terminal(b"Choose a provider")
+            peer.send(b"preview-local\r")
+            peer.terminal(b"team/default")
+            peer.send(b"=team/draft\r")
+            peer.terminal(b"Choose effort")
+            peer.terminal(b"Preview draft context")
+            peer.send(b"\x1b[B\r")
+            peer.terminal(b"Window 32,768")
+            peer.terminal(b"tokens left")
+            peer.send(b"\x1b")
+            peer.terminal(b"Draft kept")
+            assert len(script.requests) == count and session.read_bytes() == before
+            peer.send(b"\r")
             peer.terminal(continued.encode())
             peer.terminal(b"COMPLETE]")
             peer.send(b"/quit\r")

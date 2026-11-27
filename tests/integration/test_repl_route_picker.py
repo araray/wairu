@@ -592,6 +592,8 @@ async def test_vllm_refresh_keeps_context_limits_on_the_serving_adapter(tmp_path
         with config.open("a") as file:
             file.write(f'\n[providers.second]\ntype="vllm"\nbase_url="{base}/second/v1"\n'
                        'api_key_env_var="WAIRU_PICKER_FIXTURE_KEY"\n')
+            file.write('\n[providers.unavailable]\ntype="openrouter"\napi_key_env_var="WAIRU_CONTEXT_MISSING_KEY"\n')
+        monkeypatch.delenv("WAIRU_CONTEXT_MISSING_KEY", raising=False)
         session = REPLSession(config_path=config, provider=startup, enable_tui=False)
         await session.initialize()
         try:
@@ -617,6 +619,16 @@ async def test_vllm_refresh_keeps_context_limits_on_the_serving_adapter(tmp_path
             preview = await session.inspect_context(f"--text --route second:{model} Keep 'literal quotes'.")
             assert f"second:{model}" in preview and "Window 16,384 tokens" in preview
             assert "Keep 'literal quotes'." in preview and session.provider == "gateway"
+            compare = await session.inspect_context(
+                f"--route gateway:{model} --route unavailable:{model} --text --route second:{model} -- --route literal"
+            )
+            assert "Window 32,768" in compare and "Window 16,384" in compare
+            assert "Provider unavailable is unavailable" in compare
+            assert compare.count("--route literal") == 2
+            from wairu.repl.route_completion import route_argument_completions
+
+            completions = dict(route_argument_completions(session, "context", f"--route gateway:{model} --route second:team"))
+            assert f"--route gateway:{model} --route second:{model}" in completions
             await session.process_input(f"/model second:{model}")
             assert "Window 16,384 tokens" in await session.inspect_context("Preview this draft.")
             await session.process_input(f"/model gateway:{model}")

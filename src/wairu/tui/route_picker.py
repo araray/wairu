@@ -117,13 +117,14 @@ class _RouteSearch(TextInput):
 class RoutePicker:
     def __init__(self, session, close, *, provider_only=False, worker=False, start_add=False, provider=None,
                  assignment=False, route_group=None, effort_model=None, model_query=None, pools=(), preview_pool=None,
-                 vision_required=False):
+                 vision_required=False, draft=None):
         self.session = session
         self.close = close
         self.provider_only = provider_only
         self.worker = worker
         self.assignment = assignment
         self.vision_required = vision_required
+        self.draft = draft
         self.pools, self.preview_pool = pools, preview_pool
         self.pending = None
         self.draft_client = None
@@ -526,9 +527,12 @@ class RoutePicker:
         if worker and choices == ("default",):
             self.apply(provider, model, "default")
             return
+        options = [(effort, partial(self.apply, provider, model, effort)) for effort in choices]
+        if self.draft and not worker and getattr(self.session, "_tool_dispatcher", None) is not None:
+            options.append(("Preview draft context", partial(self.preview_context, provider, model)))
         self._menu(
             f"{provider}:{model} · Choose effort",
-            [(effort, partial(self.apply, provider, model, effort)) for effort in choices],
+            options,
             back=back or partial(self.models, provider, self.route_search.value),
             details=model_preview(self.session, provider, model, draft_client=self.draft_client),
         )
@@ -537,6 +541,22 @@ class RoutePicker:
             self.list.move_cursor(choices.index(current.effort))
         if choices == ("default",):
             self.hint.set_text("Enter selects provider default · Esc cancels")
+
+    def preview_context(self, provider, model):
+        self.hint.set_text("Preparing local context estimate…")
+        self.pending = asyncio.create_task(self._preview_context(provider, model))
+
+    async def _preview_context(self, provider, model):
+        from llmcore.exceptions import LLMCoreError
+
+        try:
+            summary = await self.session.preview_draft_context(self.draft, routes=((provider, model),), compact=True)
+        except (ValueError, OSError, sqlite3.Error, LLMCoreError) as exc:
+            self.hint.set_text(plain_output(str(exc)).split("\n", 1)[0])
+        else:
+            self.hint.set_text(summary)
+        finally:
+            self.pending = None
 
     def apply(self, provider, model, effort):
         self.hint.set_text("Selecting route…")

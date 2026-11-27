@@ -157,8 +157,15 @@ def route_argument_completions(session, command, suffix):
         return []
     stem, space, fragment = suffix.rpartition(" ")
     context = stem.split()
-    if command == "context" and context not in (["--route"], ["--text", "--route"]):
-        return []
+    if command == "context":
+        if not context or context[-1] != "--route":
+            return []
+        args = iter(context[:-1])
+        for flag in args:
+            if flag == "--text":
+                continue
+            if flag != "--route" or next(args, "").startswith("--"):
+                return []
     if len(context) == 1 and (command, context[0].casefold()) in {("status", "routes"), ("model", "reset-health")}:
         from wairu.repl.routing_status import route_health_completions
 
