@@ -2216,7 +2216,11 @@ class WairuAvui:
             return
         if self.turn is None or self.turn.done():
             if self._can_open_swarm_council(hint):
-                self.turn = asyncio.create_task(self._open_picker(**options))
+                opening = asyncio.create_task(self._open_picker(**options))
+                if options.get("from_swarm_search") is not None:
+                    self.inspection = opening
+                else:
+                    self.turn = opening
             return
         if (self.pending is not None or self.pending_question is not None or self._queue_busy()):
             hint.set_text("Finish the pending decision before staging a council.")
@@ -2780,7 +2784,7 @@ class WairuAvui:
     async def _open_picker(
         self, prior=None, reason=None, *, read_args="", draft_args=None, findings=None, finding_budget=None,
         from_tasks=None, from_comparison=None, from_edit=None, from_result=None, from_batch=(), from_roster=None,
-        from_history=None, from_worktree=None,
+        from_history=None, from_worktree=None, from_swarm_search=None,
     ) -> None:
         from wairu.cli.main import _load_toml_config
         from wairu.sessions.council_presets import council_presets_for_profile
@@ -2880,7 +2884,8 @@ class WairuAvui:
                 source_workspace=source_workspace, findings=findings, finding_budget=finding_budget,
                 saved_findings=saved_findings, worker_edit=worker_edit, worktree_evidence=worktree_evidence,
                 return_to=("council memo" if from_history is not None else "saved result" if from_result is not None
-                           else "swarm roster" if from_batch else "worktree diff" if from_worktree else "chat"),
+                           else "swarm findings" if from_swarm_search is not None else "swarm roster" if from_batch
+                           else "worktree diff" if from_worktree else "chat"),
             )
             if prior is not None:
                 picker.restore(prior, reason)
@@ -2902,6 +2907,11 @@ class WairuAvui:
             origin = None
             if from_worktree is not None:
                 origin = from_worktree, from_worktree.list, partial(self._close_turn_diff, from_worktree)
+            elif from_swarm_search is not None:
+                if self._closing or self.swarm_history is not from_swarm_search or self.swarm_roster is not None:
+                    return
+                origin = (from_swarm_search, from_swarm_search.selection,
+                          partial(self._finish_swarm_history, from_swarm_search))
             elif from_history is not None:
                 from wairu.sessions.council_history import read_recorded_council_roster
 
@@ -2947,6 +2957,8 @@ class WairuAvui:
             message = f"Could not open council picker. {exc}"
             if from_worktree is not None and self.turn_diff_view is from_worktree:
                 from_worktree.hint.set_text(plain_output(str(exc)))
+            elif from_swarm_search is not None and self.swarm_history is from_swarm_search:
+                from_swarm_search.hint.set_text(plain_output(str(exc)))
             elif from_history is not None:
                 view, memo = from_history
                 if self.council_history is view and view.memo is memo:
@@ -2972,7 +2984,7 @@ class WairuAvui:
     def _finish_picker(self, picker, command, draft) -> None:
         if self.picker is not picker or self.surface.tree is None:
             return
-        if (draft and self._council_origin is not None and self._council_origin[0] is self.council_history
+        if (draft and self._council_origin is not None and self._council_origin[0] in (self.council_history, self.swarm_history)
                 and self.composer.value):
             picker.hint.set_text("Chat has an unsent draft. Start the vote here or return to keep editing it.")
             return
@@ -3332,9 +3344,45 @@ class WairuAvui:
             before = options.get("before")
             page = await asyncio.to_thread(search_swarm_findings, journal, workspace, query, **options)
         if not self._closing:
-            view = SwarmHistory(journal, workspace, page, self._select_swarm_history, self._close_swarm_history, before=before)
+            view = SwarmHistory(
+                journal, workspace, page, self._select_swarm_history, self._close_swarm_history, before=before,
+                finding_action=self._act_on_swarm_findings if find is not None else None,
+            )
             self._mount_view(view, view.selection)
             self.swarm_history = view
+
+    def _act_on_swarm_findings(self, view, action, findings):
+        if self._closing or self.swarm_history is not view or self.swarm_roster is not None:
+            return
+        if self.inspection is not None and not self.inspection.done():
+            view.hint.set_text("Inspection in progress")
+            return
+        if action == "v":
+            refs = tuple(finding.ref for finding in findings)
+            batch = refs[0].batch if all(ref.batch == refs[0].batch for ref in refs) else ""
+            self._open_swarm_council(refs, view.hint, partial(self._finish_swarm_history, view),
+                                     read_args=batch, from_batch=refs, from_swarm_search=view)
+        else:
+            self.inspection = asyncio.create_task(self._stage_swarm_search(view, findings, self.composer.value))
+
+    async def _stage_swarm_search(self, view, findings, draft):
+        from wairu.sessions.swarm_view import read_worker_result_page
+
+        def read_pages():
+            return tuple(read_worker_result_page(view.journal, view.workspace, hit.ref, hit.page) for hit in findings)
+
+        try:
+            pages = await asyncio.to_thread(read_pages)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            view.hint.set_text(plain_output(str(exc)))
+            return
+        if self._closing or self.swarm_history is not view or self.swarm_roster is not None:
+            return
+        if self.composer.value != draft:
+            view.hint.set_text("The chat draft changed. Press a again to add the findings.")
+        elif self._add_swarm_findings(pages, view.hint):
+            self._finish_swarm_history(view)
+            self.notices.announce("Swarm findings added to draft · Enter sends")
 
     def _select_swarm_history(self, view, item):
         from wairu.sessions.swarm_finding_search import SwarmFinding

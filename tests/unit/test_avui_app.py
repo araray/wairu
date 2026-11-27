@@ -3853,6 +3853,91 @@ async def test_avui_can_stage_marked_swarm_findings_before_the_parent_turn_finis
         await run
 
 
+async def test_swarm_search_stages_marked_pages_and_exact_council_findings(tmp_path, monkeypatch):
+    from avui.runtime import Event
+
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+    from wairu.subagents import SubagentResult
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("wairu.sessions.swarm_finding_search.FINDING_PAGE_SIZE", 2)
+    journal = default_journal()
+
+    async def finding(summary):
+        batch = SwarmReceipts(journal, str(tmp_path), "parent")
+        await batch.record("open", "batch.opened", {
+            "version": 1, "session_id": "parent", "items": ["Review changes"], "description": "Review changes",
+        })
+        await batch.member_event(1, SubagentResult(ok=True, summary=summary))
+        await batch.record("close", "batch.closed", {"state": "completed"})
+        return batch
+
+    older_page = "X" * 1800 + "Search evidence from the old generation."
+    older = await finding(older_page)
+    await finding("Search evidence to leave unselected.")
+    latest = await finding("Search evidence from another batch.")
+
+    class Session(ReviewSession):
+        session_id = "parent"
+        config_path = None
+        _llmcore = object()
+
+        async def _chat(self, prompt):
+            pytest.fail("Selecting saved findings dispatched a chat request")
+
+    backend = HeadlessBackend(HeadlessConfig(Size(90, 24)))
+    host = WairuAvui(Session(), backend)
+    run = asyncio.create_task(host.run())
+
+    def key(value, kind="key.pressed"):
+        payload = {"text" if kind == "text" else "key": value}
+        host.surface.tree.router.dispatch_input(Event(f"input.{kind}", source="test", payload=payload))
+
+    try:
+        await wait_for(lambda: host.composer.mounted)
+        host.composer.set_text("/swarm find search evidence")
+        assert host.composer.submit()
+        await wait_for(lambda: host.swarm_history is not None and host.inspection.done())
+        view = host.swarm_history
+        await wait_for(lambda: host.surface.tree.focused_widget is view.selection and view.selection.cursor_key in view.entries)
+        key("Space")
+        await wait_for(lambda: len(view.marked) == 1)
+        assert tuple(view.marked.values())[0].ref.batch == latest.id
+        view.activate("older")
+        await wait_for(lambda: view.loading is None and view.before is not None)
+        key("Space")
+        await wait_for(lambda: len(view.marked) == 2)
+        _, old_hit = view.marked.values()
+        assert old_hit.ref.batch == older.id and old_hit.page == 2
+        older.generation = 2
+        await older.record("retry", "batch.resumed", {"ordinals": [1]})
+        await older.member_event(1, SubagentResult(ok=True, summary="Search evidence from a replacement generation."))
+        await older.record("close/2", "batch.closed", {"state": "completed"})
+
+        host.composer.set_text("Keep this draft and use the evidence below.")
+        key("v", "text")
+        await wait_for(lambda: host.picker is not None)
+        assert {row["summary"] for row in host.picker.finding_rows.values()} == {
+            older_page, "Search evidence from another batch.",
+        }
+        assert host.picker.return_to == "swarm findings"
+        host._close_picker(None)
+        await wait_for(lambda: host.picker is None and host.inspection.done())
+        assert host.swarm_history is view and len(view.marked) == 2
+        key("a", "text")
+        await wait_for(lambda: host.swarm_history is None)
+        draft = host.composer.value
+        assert draft.startswith("Keep this draft and use the evidence below.\n\n")
+        assert f"receipt {old_hit.ref.receipt} · page 2/2" in draft
+        assert "Search evidence from the old generation." in draft and "Search evidence from another batch." in draft
+        assert "leave unselected" not in draft and "replacement generation" not in draft and "X" * 1800 not in draft
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_council_finding_opens_and_grants_reads_from_its_exact_generation(tmp_path, monkeypatch):
     from wairu.plugins.text_edits import file_revision
     from wairu.sessions.council import Seat

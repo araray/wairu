@@ -521,7 +521,7 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
         assert all(value not in brief for value in hidden)
 
 
-@pytest.mark.parametrize("selection", ["single", "comparison", "cross-batch"])
+@pytest.mark.parametrize("selection", ["single", "comparison", "cross-batch", "cross-search"])
 def test_terminal_council_pins_saved_generations_after_another_retry(tmp_path, council_http, selection):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
@@ -556,7 +556,8 @@ def test_terminal_council_pins_saved_generations_after_another_retry(tmp_path, c
     latest = "This report arrived after the comparison."
     down, enter = b"\x1b[B", b"\r"
     second_batch = "e" * 32
-    if selection == "cross-batch":
+    cross_batch = selection in {"cross-batch", "cross-search"}
+    if cross_batch:
         for sequence, (kind, body) in enumerate((
             ("batch.opened", {"version": 1, "session_id": "worker-parent", "description": "Another review",
                               "items": ["Private parallel assignment"]}),
@@ -578,7 +579,13 @@ def test_terminal_council_pins_saved_generations_after_another_retry(tmp_path, c
         (b"Enter sends", b"/tasks\r"), (b"Esc chat", enter),
         (b"d compare", down + b"o"),
     ]
-    if selection == "single":
+    if selection == "cross-search":
+        actions = [
+            (b"Enter sends", b"/swarm find review\r"), (b"Enter reads result", b" "),
+            (b"1 marked", down * 2 + b" "), ((b"[x]", b"original review"), b"v"),
+            (b"Return to swarm findings", b"\x1b"), (b"Enter reads result", b"v"),
+        ]
+    elif selection == "single":
         expected_receipts = expected_receipts[:1]
         actions.extend([
             (newer.encode(), b"["), (b"original review", b"v"),
@@ -618,7 +625,7 @@ def test_terminal_council_pins_saved_generations_after_another_retry(tmp_path, c
     [record] = council_http.cli("council", "list")
     memo = council_http.cli("council", "show", record["id"])
     blind = memo["blind_swarm"]
-    if selection == "cross-batch":
+    if cross_batch:
         assert blind["sources"] == [{"batch_id": source, "through_seq": sequence}
                                     for source, sequence in zip((batch, second_batch), expected_receipts, strict=True)]
         positions = [(batch, 1), (second_batch, 1)]

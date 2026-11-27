@@ -1601,10 +1601,12 @@ Use `/swarm find "retry behavior"` to search completed findings in this
 workspace, including earlier worker generations. Add `--batch BATCH_ID`
 to search one roster. Search matches a literal phrase without regard to case.
 In AVUI, press Enter on a match to open the page containing it. Esc returns
-through the roster to the search results. On a completed report, press **a**
-to quote the displayed page in your unsent chat draft, or **v** to open a
-council draft with the full report from that exact generation and receipt.
-Esc from the council draft returns to the report.
+through the roster to the search results. Use **Space** to mark matches across
+pages and batches. Press **a** to add the matched pages to your unsent chat
+draft, or **v** to open a council draft with the full reports from those exact
+generations and receipts. With no marks, the same keys act on the focused
+match. They also work inside a completed report. Esc from the council draft
+returns to the view it opened from.
 In a shell, use
 `wairu swarm find "retry behavior" [--json]` for the same search and exact
 generation, receipt, and page. Follow the older-matches cursor to continue.

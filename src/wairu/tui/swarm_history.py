@@ -14,11 +14,13 @@ from wairu.tui.trace_browser import TraceEntryList
 
 
 class SwarmHistory(Stack):
-    def __init__(self, journal, workspace, page, open_roster, close, *, before=None):
+    def __init__(self, journal, workspace, page, open_roster, close, *, before=None, finding_action=None):
         self.journal, self.workspace = journal, workspace
         self.open_roster, self.close = open_roster, close
         self.before, self.previous = before, ()
         self.loading = None
+        self.finding_action = finding_action
+        self.marked = {}
         self.selection = TraceEntryList(self.activate, identifier="swarm-history-entries")
         self.hint = Label("")
         if isinstance(page, SwarmFindings):
@@ -34,26 +36,45 @@ class SwarmHistory(Stack):
     def on_mount(self):
         super().on_mount()
         self.router = self.tree.router
-        self.keys = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
+        self.keys = tuple(self.router.add_handler(self, kind, self._key, capture=True)
+                          for kind in ("input.key.pressed", "input.text"))
 
     def on_unmount(self):
         if self.loading is not None:
             self.loading.cancel()
-        self.router.remove_handler(self.keys)
+        for key in self.keys:
+            self.router.remove_handler(key)
         super().on_unmount()
 
     def _key(self, context):
-        if context.event.payload.get("key") in ("Esc", "Escape"):
+        event = context.event
+        key = event.payload.get("text" if event.type == "input.text" else "key")
+        if key in ("Esc", "Escape"):
             self.close(self)
-            context.mark_handled()
-            context.prevent_default()
-            context.stop_propagation()
+        elif (key in ("Space", " ", "a", "v") and self.finding_action is not None
+              and self.tree.focused_widget is self.selection and self.loading is None):
+            cursor = self.selection.cursor_key
+            if key in ("Space", " "):
+                self._toggle_finding(cursor)
+            else:
+                findings = tuple(self.marked.values())
+                if not findings and (focused := self.entries.get(cursor)) is not None:
+                    findings = (focused,)
+                if findings:
+                    self.finding_action(self, key, findings)
+        else:
+            return
+        context.mark_handled()
+        context.prevent_default()
+        context.stop_propagation()
 
-    def show(self, page):
+    def show(self, page, *, selected=None):
+        self.page = page
         if isinstance(page, SwarmFindings):
             self.older = page.next_before
             self.entries = {f"{hit.ref.batch}/{hit.ref.receipt}": hit for hit in page.hits}
-            rows = [{"id": key, "label": hit.label} for key, hit in self.entries.items()]
+            rows = [{"id": key, "label": f"[x] {hit.label}" if key in self.marked else hit.label}
+                    for key, hit in self.entries.items()]
             kind, enter, empty = "matches", "Enter reads result", "No saved swarm findings match this phrase"
         else:
             batches = page[:SWARM_BATCH_PAGE_SIZE]
@@ -68,7 +89,24 @@ class SwarmHistory(Stack):
         rows.append({"id": "close", "label": "Return to chat"})
         self.selection.model.replace_all(rows)
         self.selection.move_cursor_edge(False)
+        for position, row in enumerate(rows):
+            if row["id"] == selected:
+                self.selection.move_cursor(position)
+                break
+        if self.finding_action is not None and (self.entries or self.marked):
+            count = f" · {len(self.marked)} marked" if self.marked else ""
+            self.hint.set_text(f"Enter reads result · Space marks · a draft · v council{count} · Esc")
+            return
         self.hint.set_text(f"↑↓ Select · {enter} · Esc chat" if rows[:-1] else f"{empty} · Esc chat")
+
+    def _toggle_finding(self, key):
+        if key not in self.entries:
+            return
+        if key in self.marked:
+            del self.marked[key]
+        else:
+            self.marked[key] = self.entries[key]
+        self.show(self.page, selected=key)
 
     def activate(self, key):
         if key == "close":
