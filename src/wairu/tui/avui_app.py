@@ -156,7 +156,7 @@ class WairuAvui:
         self.composer = DraftComposer(
             WidgetConfig("prompt", focusable=True, tab_index=1),
             suspend=getattr(self.app, "suspend_for", None), notice=lambda message: self.notices.announce(message),
-            setting=getattr(session, "draft_editor_command", None),
+            setting=getattr(session, "draft_editor_command", None), steering=True,
         )
         self.composer.set_submission_handler(self.submit)
         self.status = Label(
@@ -238,6 +238,7 @@ class WairuAvui:
         self._recorded_turn: _RecordedTurn | None = None
         self._cancel_attempt: tuple[_RecordedTurn, str] | None = None
         self._unconfirmed_steer = None
+        self._steering_action: asyncio.Task | None = None
         recorded_queue = getattr(session, "recorded_followup_queue", None)
         self.followups = TerminalFollowups(recorded_queue() if callable(recorded_queue) else None)
         self.followup_action: asyncio.Task | None = None
@@ -511,6 +512,12 @@ class WairuAvui:
         command = draft.strip()
         token = command_token(command)
         self._hide_slash_menu()
+        if self.composer.steering_submission:
+            if self._staged_images():
+                self._reject_steering("Ctrl+S sends text. Use Enter to queue the draft with its images.", done)
+            else:
+                self._start_steering_text(command, done)
+            return
         if credential_command_has_extra_input(command):
             self.composer.set_text("")
             self.error("Use /help auth for key setup. Only enter the key at the hidden prompt.")
@@ -1131,7 +1138,12 @@ class WairuAvui:
         if len(parts) != 2:
             self._reject_steering("Use /steer TEXT to guide the active recorded Lite turn", done)
             return
-        text = parts[1]
+        self._start_steering_text(parts[1], done)
+
+    def _start_steering_text(self, text, done):
+        if self._steering_action is not None and not self._steering_action.done():
+            self._reject_steering("Wait for the current steering request to settle", done)
+            return
         target = self._active_recorded_turn()
         if self._unconfirmed_steer is not None and self._unconfirmed_steer[2] == text:
             attempt = self._unconfirmed_steer
@@ -1141,6 +1153,7 @@ class WairuAvui:
             self._reject_steering("No active recorded Lite turn that supports steering", done)
             return
         action = asyncio.create_task(self._submit_steering(attempt, done))
+        self._steering_action = action
         self.member_actions.add(action)
         action.add_done_callback(self.member_actions.discard)
 
@@ -1162,7 +1175,7 @@ class WairuAvui:
             receipt = await asyncio.to_thread(send)
         except (OSError, sqlite3.Error):
             self._unconfirmed_steer = attempt
-            self._reject_steering("Steering receipt unavailable. Repeat the unchanged /steer command", done)
+            self._reject_steering("Steering receipt unavailable. Retry the unchanged correction with Ctrl+S or /steer", done)
         except ValueError as exc:
             self._unconfirmed_steer = None
             self._reject_steering(str(exc), done)

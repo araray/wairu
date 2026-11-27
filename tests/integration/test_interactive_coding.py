@@ -2101,7 +2101,7 @@ def test_attached_steering_pins_a_natural_stop_continuation_across_owner_death(w
                 run_terminal_case(
                     command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
                     [
-                        (b"Response in progress.", f"/steer {FIRST_STEER}\r".encode()),
+                        (b"Response in progress.", FIRST_STEER.encode() + b"\x13"),
                         (b"queued for the next model step", finish_reply),
                         (b"included in the admitted request", b"\x11"),
                     ],
@@ -2232,7 +2232,7 @@ _interactive_host(Path.cwd(), sys.argv[1:], None, Event(), None, False, terminal
         turn = _turn(workspace)
         assert turn.opened["owner_steering"] is True and not turn.attached_steering
         original.append((turn.id, turn.tail, turn.status()["pending_approvals"]))
-        return f"/steer {FIRST_STEER}\r".encode()
+        return FIRST_STEER.encode() + b"\x13\x13"
 
     def authorize_original_patch():
         turn = _turn(workspace)

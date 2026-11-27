@@ -8326,8 +8326,8 @@ while a recorded queue is waiting.
 
 ### Steer the active turn in AVUI
 
-On a recorded Lite turn with a compatible native session, submit `/steer TEXT`
-in the owning terminal. Wairu queues the correction for the next model step
+On a recorded Lite turn with a compatible native session, type a correction
+in the composer and press **Ctrl+S**, or submit `/steer TEXT`. Wairu queues it for the next model step
 of that turn. The in-flight request and any pending approval keep their
 original input. A queued correction can also continue a turn that reaches a
 natural stop. Plain prompts still enter the next-turn queue.
@@ -8335,8 +8335,9 @@ natural stop. Plain prompts still enter the next-turn queue.
 The owner can steer without a companion host. For steering from an attached
 terminal, enable `accept_attached_prompts = true` in `[wairu.protocol]` when
 starting the turn. Each turn accepts up to eight corrections of up to 4,096
-UTF-8 bytes each. If the receipt is unavailable, repeat the unchanged
-`/steer` command to check the original submission.
+UTF-8 bytes each. If the receipt is unavailable, retry the unchanged correction
+with Ctrl+S or `/steer` to check the original submission. Drafts with staged
+images use Enter to start a follow-up turn.
 
 In AVUI, including attached turns, job completions and requests for attention
 appear as brief alerts while you work. `/notices` opens their recent history
@@ -9058,7 +9059,7 @@ unconfirmed request or effect stays visible in `wairu turn show TURN_ID`.
 If the owner exits before the archive finishes, use
 `wairu run --resume-turn TURN_ID` to complete cancellation recovery.
 
-With attached prompt acceptance enabled, `/steer TEXT` sends a correction to
+With attached prompt acceptance enabled, Ctrl+S or `/steer TEXT` sends a correction to
 an active recorded Lite turn in either attached view. Use a writable host and
 a native session that supports recorded model input and completion receipts.
 The owner reads corrections in order at the next model step. This preserves

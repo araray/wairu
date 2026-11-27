@@ -127,7 +127,7 @@ async def _edit_source(argv, source, candidate, line):
 
 
 class DraftComposer(AgentComposer):
-    def __init__(self, widget, *, suspend, notice, setting=None):
+    def __init__(self, widget, *, suspend, notice, setting=None, steering=False):
         super().__init__(widget, AgentComposerConfig(
             persist_history=False, max_paste_bytes=_MAX_DRAFT_BYTES,
         ))
@@ -137,6 +137,8 @@ class DraftComposer(AgentComposer):
         self._editor_override = None
         self._editor_task = None
         self._editor_key = None
+        self._steering_enabled = steering
+        self.steering_submission = False
 
     def restore_prompt_history(self, transcript):
         """Seed local recall with bounded, editable text from saved user turns."""
@@ -196,12 +198,26 @@ class DraftComposer(AgentComposer):
         return self._editor_task is not None and not self._editor_task.done()
 
     def _draft_shortcut(self, context):
-        if context.event.payload.get("key") != "Ctrl+G":
+        key = context.event.payload.get("key")
+        if key != "Ctrl+G" and not (key == "Ctrl+S" and self._steering_enabled):
             return
         context.mark_handled()
         context.prevent_default()
         context.stop_propagation()
         if context.event.payload.get("repeat") or self.editor_active:
+            return
+        if key == "Ctrl+S":
+            if self.submission_pending:
+                return
+            draft = self.value.strip()
+            if not draft or draft.startswith(("/", "!")):
+                self._editor_notice("Type a text correction in the composer to steer the active turn.")
+                return
+            self.steering_submission = True
+            try:
+                self.submit()
+            finally:
+                self.steering_submission = False
             return
         if self.submission_pending:
             self._editor_notice("Wait for the current submission before editing the draft.")

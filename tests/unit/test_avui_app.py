@@ -400,6 +400,8 @@ async def test_composer_can_submit_review_and_decide_exact_pending_request():
 
 
 async def test_owner_steering_recovers_lost_acknowledgement_without_retargeting(tmp_path, monkeypatch):
+    from avui.runtime import Event
+
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.turn_steering import bind_steering, queue_steering, queued_steering
@@ -435,19 +437,27 @@ async def test_owner_steering_recovers_lost_acknowledgement_without_retargeting(
         assert host.composer.submit()
         await wait_for(lambda: not host.composer.submission_pending)
 
+    async def steer(text):
+        host.composer.set_text(text)
+        host.surface.tree.router.dispatch_input(Event("input.key.pressed", source="test", payload={"key": "Ctrl+S"}))
+        assert host.composer.submission_pending
+        await wait_for(lambda: not host.composer.submission_pending)
+
     try:
         await wait_for(lambda: host.composer.tree is not None)
+        draft = "Keep the review focused."
+        await steer(draft)
+        assert host.composer.value == draft and not turns and not host.followups.entries
         await submit("first.py")
         await wait_for(lambda: host.pending is not None)
-        draft = "/steer Keep the review focused."
-        await submit(draft)
+        await steer(draft)
         assert host.composer.value == draft and not host.pending.done()
         assert len(queued_steering(turns[0])) == 1
         await submit("/deny 1")
         await wait_for(lambda: host.turn.done())
         await submit("second.py")
         await wait_for(lambda: host.decision_id == 2 and host.pending is not None)
-        await submit(draft)
+        await submit(f"/steer {draft}")
         assert not host.composer.value and not host.pending.done()
         assert len(written) == 1 and written[0]["turn_id"] == turns[0].id
         assert turns[0].steering_steps[0][0]["command_id"] == written[0]["command_id"]

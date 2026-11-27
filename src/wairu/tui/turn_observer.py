@@ -108,6 +108,7 @@ class TurnObserver:
         self.composer = DraftComposer(
             WidgetConfig("turn-command", focusable=True, tab_index=1),
             suspend=getattr(self.app, "suspend_for", None), notice=lambda message: self.notices.announce(message),
+            steering=True,
         )
         self.composer.set_submission_handler(self._submit)
         self.status = Label("Connecting to shared host…")
@@ -260,7 +261,7 @@ class TurnObserver:
                     if "turn.cancel" in methods:
                         hint = hint.replace("Ctrl+Q", "Ctrl+C stops · Ctrl+Q")
                     if "turn.steer" in methods:
-                        hint = hint.replace("Ctrl+Q", "/steer · Ctrl+Q")
+                        hint = "Ctrl+S steer · " + hint
                     if "turn.provider_retry.inspect" in methods:
                         hint = hint.replace("Ctrl+Q", "/recovery · Ctrl+Q")
                     if "artifact.list" in methods:
@@ -352,15 +353,17 @@ class TurnObserver:
             done(False, "A review or decision is in progress")
             return
         self.approval_message = None
-        self.action = asyncio.create_task(self._command(draft, done))
+        self.action = asyncio.create_task(self._command(draft, done, steer=self.composer.steering_submission))
 
-    async def _command(self, draft, done):
+    async def _command(self, draft, done, *, steer=False):
         try:
             words = draft.split()
             if not words:
                 raise ValueError("Enter /review, /allow, or /deny")
             command, *rest = words
-            if command == "/quit" and not rest:
+            if steer:
+                await self._steer_turn(draft.strip())
+            elif command == "/quit" and not rest:
                 self.app.stop(reason="operator quit")
             elif command == "/editor":
                 args = draft.split(maxsplit=1)
@@ -607,7 +610,7 @@ class TurnObserver:
             receipt = await client.steer_turn(turn, command, at=at, text=text)
         except OSError as exc:
             self.unconfirmed_steer = (turn, command, at, text)
-            raise ValueError("Steering reply unavailable. Retry the unchanged /steer draft") from exc
+            raise ValueError("Steering reply unavailable. Retry the unchanged correction with Ctrl+S or /steer") from exc
         except HostError:
             self.unconfirmed_steer = None
             raise
