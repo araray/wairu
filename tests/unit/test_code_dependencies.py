@@ -123,9 +123,9 @@ async def test_ambiguous_module_names_and_missing_graph_report_the_outcome(proje
     assert report["dependency"]["candidates"] == ["other/store.py", "src/acme/store.py"]
     assert report["results"] == []
     fallback = await plugin.search_code("what imports absent?")
-    assert fallback["status"] == "not_indexed"
-    assert fallback["strategy_selected"] == "hybrid"
-    assert fallback["degradation"] == ["dependency_target_missing", "run_index_code"]
+    assert fallback["status"] == "success" and fallback["results"] == []
+    assert fallback["strategy_selected"] == "live-keyword"
+    assert fallback["degradation"] == ["dependency_target_missing", "index_not_published"]
 
 
 async def test_ecmascript_graph_cites_cross_language_workspace_edges(project, tmp_path):
