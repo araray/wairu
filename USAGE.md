@@ -850,17 +850,20 @@ For supervised foreground jobs, recovery can also reattach to the original
 job under a pre-tool or post-tool hook policy. The successor reads the
 supervisor's state and output. With tool hooks configured, a queued job
 without a live supervisor requires manual recovery.
-An interrupted command without a committed result enters `outcome_unknown`.
+When neither the journal nor a supervisor can establish the result,
+recovery reports `outcome_unknown`.
 For an approved local shell call offered by `/recovery pick`, choose **Supply
 result** and open a JSON file containing the outcome you observed. For example,
-`{"returncode": 0, "stdout": "12 passed", "stderr": ""}`. To proceed with an
-unconfirmed exit, use `{"unknown": "The output log ended before the exit"}`.
-The file limit is 8 KiB. After recording the observation, resume the turn.
-Wairu carries your observation into the original conversation and preserves its
-provenance in `/tools checks` and `wairu turn show`.
+`{"returncode": 0, "stdout": "12 passed", "stderr": ""}`. The file limit is
+8 KiB. If you cannot verify the exit, choose **Record unknown shell outcome**
+in the same menu. After either action, resume the turn. Wairu preserves the
+outcome and its provenance in the original conversation, `/tools checks`,
+and `wairu turn show`.
 
 `wairu turn recovery TURN` shows the effect receipt and review cursor for
 `wairu turn resolve-shell TURN EFFECT --at CURSOR --result FILE.json`.
+Use `--unknown "REASON"` in place of `--result FILE.json` to record an
+unverified exit. In chat, use `/resolve-shell TURN EFFECT CURSOR --unknown "REASON"`.
 
 After a crash, try ordinary resume first. With compatible llmcore, Wairu can
 recover a reply saved for the exact recorded attempt. Any tools in

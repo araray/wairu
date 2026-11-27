@@ -12,6 +12,7 @@ from avui.widget import WidgetConfig
 from avui.widgets import Label, Stack, TextInput, TextView, TextWrap
 
 from wairu.host.job_access import plain_output
+from wairu.sessions.shell_recovery import UNVERIFIED_SHELL_REASON
 from wairu.sessions.turn_recovery import (
     format_turn_recovery,
     observation_kind,
@@ -89,6 +90,10 @@ class RecoveryView(Stack):
                         if kind := observation_kind(effect):
                             sequence, tool = effect["sequence"], plain_output(effect["tool"])
                             choices.append((f"Supply result · #{sequence} · {tool}", partial(self._choose_result_path, kind, effect)))
+                            if kind == "shell":
+                                choices.append((f"Record unknown shell outcome · #{sequence}",
+                                                partial(self._start, self._record_result, kind, review, sequence,
+                                                        {"unknown": UNVERIFIED_SHELL_REASON}, change=True)))
                 if label := recovery_resume_label(snapshot):
                     choices.append((label, partial(self._start, self._resume, review, change=True)))
                 choices.append(("Review archive", partial(self._start, self._review_archive, review, change=True)))

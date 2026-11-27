@@ -265,14 +265,22 @@ class TurnRecovery:
     async def resolve_observation(self, kind, args: str) -> str:
         read, _ = _observation_handlers(kind)
         try:
-            ident, effect, cursor, path = shlex.split(args)
+            ident, effect, cursor, *source = shlex.split(args)
             turn_id = UUID(ident).hex
             if not all(re.fullmatch(r"[1-9][0-9]{0,18}", value) and int(value) < 2**63 for value in (effect, cursor)):
                 raise ValueError
+            if len(source) == 2 and kind == "shell" and source[0] == "--unknown":
+                observation = {"unknown": source[1]}
+            elif len(source) == 1 and source[0] != "--unknown":
+                observation = None
+            else:
+                raise ValueError
         except ValueError:
-            raise ValueError(f"Use /resolve-{kind.casefold()} TURN_ID EFFECT CURSOR RESULT_FILE from /recovery.") from None
+            choice = 'RESULT_FILE or --unknown "REASON"' if kind == "shell" else "RESULT_FILE"
+            raise ValueError(f"Use /resolve-{kind.casefold()} TURN_ID EFFECT CURSOR {choice} from /recovery.") from None
         review = RecoveryReview(str(Path.cwd().resolve()), turn_id, int(cursor))
-        observation = await asyncio.to_thread(read, path)
+        if observation is None:
+            observation = await asyncio.to_thread(read, source[0])
         return await self.record_observation(kind, review, int(effect), observation)
 
     async def preview_observation(self, kind, review: RecoveryReview, effect: int, path: str) -> tuple[str, dict]:
@@ -291,7 +299,8 @@ class TurnRecovery:
         _, record = _observation_handlers(kind)
         receipt = await asyncio.to_thread(record, self._turn(review), effect, review.cursor, observation)
         artifact = f" Full JSON retained as {receipt['artifact_id']}." if "artifact_id" in receipt else ""
-        return f"Recorded operator-observed {kind} outcome at #{receipt['result_sequence']}.{artifact} Use /resume-turn to continue."
+        status = "unknown" if receipt.get("outcome") == "unknown" else "operator-observed"
+        return f"Recorded {status} {kind} outcome at #{receipt['result_sequence']}.{artifact} Use /resume-turn to continue."
 
     async def archive(self, review: RecoveryReview) -> str:
         from wairu.config import llmcore_config_path
@@ -354,6 +363,12 @@ class TurnRecovery:
                 sequence = effect["sequence"]
                 choices.append((f"Supply observed {kind} result · #{sequence}",
                                 partial(self._pick_observation, kind, review, sequence, prompt)))
+                if kind == "shell":
+                    from wairu.sessions.shell_recovery import UNVERIFIED_SHELL_REASON
+
+                    choices.append((f"Record unknown shell outcome · #{sequence}",
+                                    partial(self.record_observation, kind, review, sequence,
+                                            {"unknown": UNVERIFIED_SHELL_REASON})))
         choices.append(("Review archive", partial(self._pick_archive, review, prompt)))
         menu = "\n".join(f"  {number}. {label}" for number, (label, _) in enumerate(choices, 1))
         answer = (await prompt(f"{details}\n\n{menu}\nChoose an action, blank cancels > ")).strip()

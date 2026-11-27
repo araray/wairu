@@ -68,7 +68,8 @@ async def test_reopened_avui_recalls_only_user_prompts_and_restores_the_unsent_d
         await run
 
 
-async def test_shell_recovery_records_the_observation_reviewed_in_avui(tmp_path, monkeypatch):
+@pytest.mark.parametrize("source", ["file", "menu", "slash"])
+async def test_shell_recovery_records_the_observation_reviewed_in_avui(tmp_path, monkeypatch, source):
     from wairu.repl.recovery import TurnRecovery
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.journal import SessionJournal
@@ -87,11 +88,21 @@ async def test_shell_recovery_records_the_observation_reviewed_in_avui(tmp_path,
 
     assert await turn.interactive_approval(call, 0, None, approve)
     await turn.add_call("effect.started", 0, call["id"], call_id=call["id"], proof=local_shell_proof(call))
+    key = turn.call_key(0, call["id"])
     observed = tmp_path / "observed.json"
-    observed.write_text(json.dumps({"returncode": 7, "stdout": "", "stderr": "Observed verifier failure."}))
+    if source == "file":
+        observed.write_text(json.dumps({"returncode": 7, "stdout": "", "stderr": "Observed verifier failure."}))
     session = ReviewSession()
     session.session_id = "owner"
     session.turn_recovery = TurnRecovery(session)
+    if source == "slash":
+        command = f'{turn.id} {turn.effect_sequences[key]} {turn.tail} --unknown "No exit receipt survived"'
+        message = await session.turn_recovery.command("resolve-shell", command)
+        assert "Recorded unknown shell outcome" in message
+        turn.load()
+        shell = turn.results[key]["result"]
+        assert shell["error_code"] == "outcome_unknown" and shell["error"].endswith("No exit receipt survived")
+        return
     backend = HeadlessBackend(HeadlessConfig(Size(104, 26)))
     host = WairuAvui(session, backend)
     run = asyncio.create_task(host.run())
@@ -107,6 +118,15 @@ async def test_shell_recovery_records_the_observation_reviewed_in_avui(tmp_path,
         assert host.composer.submit()
         await wait_for(lambda: host.recovery_view is not None and "Supply result" in backend.plain_text())
         view = host.recovery_view
+        if source == "menu":
+            assert "Record unknown shell outcome" in backend.plain_text()
+            view.selection.move_cursor(1)
+            assert view.selection.activate_cursor()
+            await wait_for(lambda: "Recorded unknown shell outcome" in backend.plain_text())
+            turn.load()
+            saved = turn.results[key]["result"]
+            assert saved["error_code"] == "outcome_unknown" and saved["result"] is None
+            return
         assert view.selection.activate_cursor()
         view.result_path.set_value(observed.name)
         assert view.result_path.submit()
@@ -117,7 +137,7 @@ async def test_shell_recovery_records_the_observation_reviewed_in_avui(tmp_path,
         assert view.selection.activate_cursor()
         await wait_for(lambda: "Recorded operator-observed shell outcome" in backend.plain_text())
         turn.load()
-        saved = turn.results[turn.call_key(0, call["id"])]["result"]
+        saved = turn.results[key]["result"]
         assert saved["result"]["returncode"] == 7 and saved["result"]["stderr"] == "Observed verifier failure."
     finally:
         host.app.stop(reason="test complete")

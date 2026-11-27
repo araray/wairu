@@ -2000,16 +2000,17 @@ def test_operator_can_attach_an_observation_and_resume_without_running_the_verif
     assert effect["shell_result_allowed"] is True
     assert (workspace / "checks").read_text() == "file checked\n"
     (workspace / f"shell-operator-{outcome}").touch()
-    result_file = workspace / "observed result.json"
-    observed = {"returncode": 0, "stdout": "file checked", "stderr": ""}
     if outcome == "unknown":
-        observed = {"unknown": "The file changed but the original exit was not retained."}
-    result_file.write_text(json.dumps(observed))
+        source = ["--unknown", "The file changed but the original exit was not retained."]
+    else:
+        result_file = workspace / "observed result.json"
+        result_file.write_text(json.dumps({"returncode": 0, "stdout": "file checked", "stderr": ""}))
+        source = ["--result", str(result_file)]
     with monkeypatch.context() as scoped:
         scoped.chdir(workspace)
         scoped.setenv("HOME", str(workspace))
         cli = CliRunner()
-        command = ["turn", "resolve-shell", turn.id, str(effect["sequence"]), "--result", str(result_file)]
+        command = ["turn", "resolve-shell", turn.id, str(effect["sequence"]), *source]
         stale = cli.invoke(app, [*command, "--at", str(at - 1)])
         assert stale.exit_code == 2 and "Turn changed" in stale.output
         first = cli.invoke(app, [*command, "--at", str(at)])

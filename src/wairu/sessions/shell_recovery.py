@@ -8,6 +8,7 @@ from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.tool_observation import unique_observation_fields
 
 SHELL_OWNER_RESULT = "shell_operator_observation"
+UNVERIFIED_SHELL_REASON = "Marked unverified from the recovery menu."
 _MAX_BYTES = 8192
 _UNKNOWN_PREFIX = "Operator could not verify the original shell outcome: "
 

@@ -397,6 +397,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
                 lines.append(f"wairu turn {command} {ident} {row['sequence']} --at {at} --result RESULT.json")
             elif surface == "owner":
                 lines.append(f"/{command} {ident} {row['sequence']} {at} RESULT.json")
+            if kind == "shell" and surface in {"cli", "owner"}:
+                lines.append('Use --unknown "REASON" in place of the result file to keep the exit unverified.')
     if settled := snapshot.get("settled_tools"):
         lines.append(f"Settled tool results · {settled:,}")
     if work := snapshot.get("recorded_work"):

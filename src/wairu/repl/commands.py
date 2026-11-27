@@ -1838,7 +1838,8 @@ class REPLCommandHandler:
     async def _cmd_resolve_mcp(self, args: str) -> bool:
         return await self._run_recovery_command("resolve-mcp", args)
 
-    @command("resolve-shell", help="Attach an observed shell outcome. /resolve-shell TURN_ID EFFECT CURSOR RESULT_FILE")
+    @command("resolve-shell", options=("--unknown",),
+             help='Settle a shell outcome. /resolve-shell TURN_ID EFFECT CURSOR [RESULT_FILE|--unknown "REASON"]')
     async def _cmd_resolve_shell(self, args: str) -> bool:
         return await self._run_recovery_command("resolve-shell", args)
 

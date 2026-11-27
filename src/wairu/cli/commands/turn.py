@@ -352,14 +352,18 @@ def resolve_shell(
     turn_id: str,
     effect: int = typer.Argument(..., min=1, help="Pending shell effect receipt from turn recovery."),
     at: int = typer.Option(..., "--at", min=1, help="Reviewed through_seq from turn recovery."),
-    result: Path = typer.Option(..., "--result", help="JSON file with the outcome you observed."),
+    result: Path | None = typer.Option(None, "--result", help="JSON file with the outcome you observed."),
+    unknown: str | None = typer.Option(None, "--unknown", help="Reason the original exit could not be verified."),
 ) -> None:
     """Attach an operator's observation to an interrupted local shell command."""
     from wairu.sessions.shell_recovery import read_shell_observation, record_shell_observation
 
+    if (result is None) == (unknown is None):
+        raise typer.BadParameter("Provide either --result FILE or --unknown REASON.")
     try:
         turn = CodingReceipts(default_journal(), str(Path.cwd().resolve()), turn_id)
-        receipt = record_shell_observation(turn, effect, at, read_shell_observation(result))
+        observation = read_shell_observation(result) if result is not None else {"unknown": unknown}
+        receipt = record_shell_observation(turn, effect, at, observation)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(receipt))
