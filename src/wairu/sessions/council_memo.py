@@ -9,6 +9,7 @@ from uuid import UUID
 
 from wairu.sessions.council_decision import METHODS
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.provider_failure import format_provider_failure, valid_provider_failure
 from wairu.sessions.spending import format_usd
 
 _SCHEMA = "wairu.council.memo.v1"
@@ -189,6 +190,9 @@ def _project(memo, rounds, seals, *, shareable):
         }
         if not shareable:
             summary.update(question=decision["question"], seal_seq=at, seal_sha256=contract_digest(seal))
+            facilitator = decision.get("facilitation") or {}
+            if failure := _provider_failure(facilitator):
+                summary["facilitator_failure"] = failure
         history.append(summary)
     report = {
         "schema": _SCHEMA, "profile": "shareable" if shareable else "private",
@@ -250,6 +254,8 @@ def _voter(row, options, seats, passages, claims, recommendation, *, shareable):
         vote["carried_from_round"] = carried["round"]
     if not shareable:
         vote["label"] = name
+        if failure := _provider_failure(row):
+            vote["provider_failure"] = failure
         if route := row.get("resolved"):
             vote["resolved_route"] = route
         if ballot:
@@ -257,6 +263,12 @@ def _voter(row, options, seats, passages, claims, recommendation, *, shareable):
         if usage := row.get("usage"):
             vote["usage"] = {key: usage[key] for key in ("prompt_tokens", "completion_tokens") if key in usage}
     return vote
+
+
+def _provider_failure(record):
+    diagnostics = record.get("provider_diagnostics")
+    failure = diagnostics.get("failure") if isinstance(diagnostics, dict) else None
+    return failure if valid_provider_failure(failure) else None
 
 
 def _round_usage(rounds):
@@ -330,6 +342,8 @@ def format_council_memo(report: dict) -> str:
         lines.extend((f"**Outcome** {decision['status']} · **Tally** {tally}", ""))
         if decision["recommendation"]:
             lines.extend((f"**Round recommendation** {options[decision['recommendation']]}", ""))
+        if failure := decision.get("facilitator_failure"):
+            lines.extend((f"**Facilitator** {format_provider_failure(failure)}", ""))
         for vote in decision["seats"]:
             name = f"Seat {vote['seat']}"
             if "label" in vote:
@@ -343,6 +357,8 @@ def format_council_memo(report: dict) -> str:
             lines.append(label)
             if route := vote.get("resolved_route"):
                 lines.append(f"  - **Served by** {_md(route)}")
+            if failure := vote.get("provider_failure"):
+                lines.append(f"  - {format_provider_failure(failure)}")
             if ballot := vote.get("ballot"):
                 lines.extend(f"  - **{title}** {_md(ballot[key])}" for key, title in
                              zip(_VOTE_TEXT, ("Rationale", "Objection", "Verification"), strict=True))

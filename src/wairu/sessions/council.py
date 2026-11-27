@@ -59,6 +59,7 @@ from wairu.sessions.council_sources import (
 )
 from wairu.sessions.council_usage import CouncilUsageObservation, council_budget_snapshot, council_owner_prefix
 from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest, default_journal
+from wairu.sessions.provider_failure import provider_failure_metadata
 from wairu.sessions.recorded_provider import observe_provider_options, record_provider_outcomes
 from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_chat
 from wairu.sessions.swarm_routes import canonical_worker_route, pool_grant, split_worker_route, worker_grant
@@ -441,6 +442,17 @@ def _check_direct_destination(llm: Any, target: str, revision: str) -> None:
         raise DestinationChanged()
 
 
+def _record_provider_failure(record, error, *, observed_failure):
+    summary = record.get("provider_diagnostics", {"observed_routes": 0, "routes": []})
+    last = summary["routes"][-1] if summary["routes"] else {}
+    failure = provider_failure_metadata(
+        error, observed_status=last.get("status_code") if last.get("outcome") == "failed" else None,
+        observed_failure=observed_failure,
+    )
+    if failure is not None:
+        record["provider_diagnostics"] = {**summary, "failure": failure}
+
+
 async def _ask(
     llm: Any,
     seat: Seat,
@@ -499,7 +511,8 @@ async def _ask(
             finally:
                 if diagnostics is not None and (summary := diagnostics.summary()):
                     record["provider_diagnostics"] = summary
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as exc:
+        _record_provider_failure(record, exc, observed_failure=True)
         if guarded_stream and guard.admissions:
             return {**record, "status": "budget_unconfirmed", "error": "Seat timed out before confirming spend"}
         return {**record, "status": "timed_out"}
@@ -510,6 +523,7 @@ async def _ask(
             if isinstance(exc, DestinationChanged):
                 return {**record, "status": "destination_changed"}
         if guard and (status := guard.failure_status(exc)):
+            _record_provider_failure(record, exc, observed_failure=False)
             return {**record, "status": status, "error": str(exc)}
         if schedule is not None:
             from llmcore.routing.scheduling import RequestScheduleError
@@ -517,6 +531,7 @@ async def _ask(
             if isinstance(exc, RequestScheduleError):
                 status = "schedule_release_failed" if exc.during_release else "schedule_denied"
                 return {**record, "status": status}
+        _record_provider_failure(record, exc, observed_failure=True)
         return {**record, "status": "failed", "error_type": type(exc).__name__}
 
     provider = getattr(usage, "adapter_provider", None) or usage.provider

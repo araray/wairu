@@ -143,13 +143,21 @@ def test_first_round_ballot_ranking_reveals_authors_only_after_a_complete_submis
 
 
 def test_mismatch_failure_and_abstention_cannot_vote(tmp_path, monkeypatch):
-    from wairu.cli.commands.council import format_memo
+    from llmcore.exceptions import ProviderError
 
+    from wairu.cli.commands.council import format_memo
+    from wairu.sessions.council_memo import format_council_memo, read_council_memo
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    detail = "private exception body fixture"
     result, _ = run_council(
         tmp_path,
         monkeypatch,
         ["one=p/a", "two=p/b", "three=p/c"],
-        {"p:a": ("A", "fallback"), "p:b": RuntimeError("offline"), "p:c": (None, "c")},
+        {"p:a": ("A", "fallback"), "p:b": ProviderError("p", detail, status_code=401), "p:c": (None, "c")},
+        "--record",
     )
     assert result.exit_code == 0, result.output
     report = json.loads(result.stdout)
@@ -158,6 +166,38 @@ def test_mismatch_failure_and_abstention_cannot_vote(tmp_path, monkeypatch):
     rendered = format_memo(report)
     assert "one (p:a) · route_mismatch\n  Served by p:fallback" in rendered
     assert rendered.count("Served by") == 2
+    assert "two (p:b) · failed\n  Provider diagnosis · Authentication rejected (HTTP 401)" in rendered
+    assert detail not in result.stdout and detail not in rendered
+    scope = default_journal(), str(tmp_path), report["council_id"]
+    memo = read_council_memo(*scope)
+    failed = memo["rounds"][0]["seats"][1]
+    assert failed["provider_failure"] == {"kind": "authentication", "status_code": 401}
+    assert "Authentication rejected (HTTP 401). Check /auth" in format_council_memo(memo)
+    public = read_council_memo(*scope, shareable=True)
+    assert public["rounds"][0]["seats"][1]["status"] == "failed"
+    assert "provider_failure" not in json.dumps(public)
+
+
+def test_council_memo_keeps_a_facilitator_timeout_with_its_round(tmp_path, monkeypatch):
+    from wairu.cli.commands.council import format_memo
+    from wairu.sessions.council_memo import format_council_memo, read_council_memo
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    result, _ = run_council(
+        tmp_path, monkeypatch, ["one=p/a", "two=q/b"],
+        {"p:a#p": ("A", "a"), "q:b#q": ("B", "b"), "p:mod#p": TimeoutError("private timeout details")},
+        "--max-rounds", "2", "--facilitator", "p/mod", "--order", "facilitator", "--record",
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    report = json.loads(result.stdout)
+    assert report["recommendation"] is None and report["votes"] == {"A": 1, "B": 1}
+    assert report["facilitation"]["status"] == "timed_out"
+    assert "Facilitator p:mod · timed_out\n  Provider diagnosis · Model request timed out" in format_memo(report)
+    memo = read_council_memo(default_journal(), str(tmp_path), report["council_id"])
+    assert memo["rounds"][1]["facilitator_failure"] == {"kind": "transport_timeout"}
+    assert "Model request timed out" in format_council_memo(memo) and "private timeout details" not in result.stdout
 
 
 def test_repeated_route_cannot_supply_two_distinct_supporters(tmp_path, monkeypatch):

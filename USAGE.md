@@ -4634,6 +4634,10 @@ same authorization.
 
 Use a fresh `--trace-file` on each command you want to observe.
 
+The private council report and saved memo show a known provider failure and
+its HTTP status when available, such as a rejected key or provider rate limit.
+Shareable memos retain the seat's outcome with the other vote states.
+
 For timings and outcomes, pass `--trace-file council.jsonl` and read it with
 `wairu trace show council.jsonl`. The trace identifies seats by roster position.
 Inspection shows each observed round and seat, facilitator outcomes, durations
