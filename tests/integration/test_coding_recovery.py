@@ -199,6 +199,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     changed_search_source = (workspace / "search-source-changed").exists()
     reader_config = workspace / "reader-case"
     reader_case = reader_config.read_text() if reader_config.exists() else ""
+    after_check = workspace / "after-check"
+    check_followup = after_check.read_text() if after_check.exists() else None
     foreign_id = (workspace / "foreign-id").read_text() if reader_case == "foreign" else None
     file_config = workspace / "file-case"
     file_case = file_config.read_text() if file_config.exists() else ""
@@ -521,6 +523,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             paired = context[context.index(last) - 1].tool_calls
             assert paired[0]["id"] == last.tool_call_id
             names = [m.tool_calls[0]["function"]["name"] for m in context if m.tool_calls]
+            if check_followup and names[-2:-1] == ["run_command"]:
+                assert names[-1] == ("patch_file" if check_followup == "edit" else "read_file_lines")
+                assert '"replaced": 1' in last.content if check_followup == "edit" else "value = 2" in last.content
+                return {"message": {"role": "assistant", "content": "Verified the edit."}}
             if names[-1] == "read_file_lines":
                 assert "value = 1" in last.content
                 name = handoff_tool or "patch_file"
@@ -605,20 +611,25 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 if spill_fixture:
                     assert len(last.content) < 1000 and "tail\n" in last.content
                     assert "Retained 60018 of 60018 bytes" in last.content
-                if not reader_case:
+                if check_followup == "edit":
+                    name, args = "patch_file", {"path": "answer.py", "old_string": "value = 2", "new_string": "value = 3"}
+                elif check_followup:
+                    name, args = "read_file_lines", {"path": "answer.py"}
+                elif not reader_case:
                     final = '{"finding":42}' if schema_case.exists() else "Verified the edit."
                     return {"message": {"role": "assistant", "content": final}}
-                name = "read_tool_output"
-                schema = next(t.parameters for t in tools if t.name == name)
-                assert set(schema["properties"]) == {"artifact_id", "offset", "limit"}
-                assert schema["properties"]["limit"]["maximum"] == 4096 and not schema["additionalProperties"]
-                artifact_id = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", last.content)[1]
-                if reader_case == "compact":
-                    assert len(last.content) < 1000 and "tail\n" in last.content
-                    assert "MID" not in last.content
-                if reader_case == "revoke":
-                    dispatcher.set_tool_allowlist({"read_file_lines", "patch_file", "read_tool_output"})
-                args = {"artifact_id": foreign_id or artifact_id, "offset": 6013, "limit": 4}
+                else:
+                    name = "read_tool_output"
+                    schema = next(t.parameters for t in tools if t.name == name)
+                    assert set(schema["properties"]) == {"artifact_id", "offset", "limit"}
+                    assert schema["properties"]["limit"]["maximum"] == 4096 and not schema["additionalProperties"]
+                    artifact_id = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", last.content)[1]
+                    if reader_case == "compact":
+                        assert len(last.content) < 1000 and "tail\n" in last.content
+                        assert "MID" not in last.content
+                    if reader_case == "revoke":
+                        dispatcher.set_tool_allowlist({"read_file_lines", "patch_file", "read_tool_output"})
+                    args = {"artifact_id": foreign_id or artifact_id, "offset": 6013, "limit": 4}
             else:
                 assert reader_case and names[-1] == "read_tool_output"
                 if reader_case == "revoke":
@@ -732,6 +743,10 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
     from wairu.cli.main import app
 
     install_coding_provider(workspace, crash, reached, legacy_feedback=legacy_feedback)
+    if (workspace / "legacy-check-profile").exists():
+        from wairu.cli.commands import print_cmd
+
+        print_cmd.REQUIRED_CHECK_TURN_VERSION = 27
     allowed = "run_command,patch_file"
     if (workspace / "historic-search").exists():
         allowed += ",glob,grep"
@@ -1706,6 +1721,24 @@ def test_required_shell_check_controls_the_headless_exit(workspace, case):
     assert (workspace / "checks").read_text() == "file checked\n"
     replay_code, replay, _ = run_host(workspace, resume)
     assert (replay_code, replay) == (code, result)
+    assert (workspace / "checks").read_text() == "file checked\n"
+
+
+@pytest.mark.parametrize("followup", ["read", "edit", "legacy"])
+def test_required_shell_check_distinguishes_later_reads_and_edits(workspace, followup):
+    from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
+
+    (workspace / "after-check").write_text(followup)
+    if followup == "legacy":
+        (workspace / "legacy-check-profile").touch()
+    verifier = f"{shlex.quote(sys.executable)} verify.py"
+    code, result, stderr = run_host(workspace, ["--require-check", verifier, "-p", PROMPT])
+    expected = "passed" if followup == "read" else "superseded"
+    assert code == (0 if expected == "passed" else EXIT_REQUIRED_CHECK_FAILED), (result, stderr)
+    assert result["required_check"]["status"] == expected
+    assert (workspace / "answer.py").read_text() == f"value = {3 if followup == 'edit' else 2}\n"
+    (workspace / "legacy-check-profile").unlink(missing_ok=True)
+    assert run_host(workspace, ["--resume-turn", result["turn_id"]])[:2] == (code, result)
     assert (workspace / "checks").read_text() == "file checked\n"
 
 

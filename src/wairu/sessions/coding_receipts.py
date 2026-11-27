@@ -36,8 +36,9 @@ from wairu.sessions.journal import (
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION, compact_mcp_feedback, valid_mcp_inline_output, valid_mcp_output
 from wairu.sessions.mcp_recovery import MCP_OWNER_RESULT, validate_mcp_owner_result
 from wairu.sessions.required_check import (
+    HEADLESS_CHECK_TURN_VERSIONS,
+    INTERACTIVE_CHECK_TURN_VERSIONS,
     INTERACTIVE_REQUIRED_CHECK_TURN_VERSION,
-    REQUIRED_CHECK_TURN_VERSION,
     required_check_report,
     valid_check_command,
 )
@@ -515,7 +516,7 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = body.get("version")
-            if version == REQUIRED_CHECK_TURN_VERSION:
+            if version in HEADLESS_CHECK_TURN_VERSIONS:
                 version = body.get("required_check_profile_version")
                 if (
                     self.stream_category != "coding" or self.parent or body.get("parent_session")
@@ -524,7 +525,7 @@ class CodingReceipts(JournalWriter):
                     or not valid_check_command(body.get("required_check"))
                 ):
                     raise ValueError("Invalid recorded headless check")
-            elif version == INTERACTIVE_REQUIRED_CHECK_TURN_VERSION:
+            elif version in INTERACTIVE_CHECK_TURN_VERSIONS:
                 version = body.get("required_check_profile_version")
                 if (
                     self.stream_category != "coding" or not body.get("parent_session") or "plan_policy" in body

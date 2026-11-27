@@ -8148,8 +8148,8 @@ wairu -p "Fix the failing tests" --allowed-tools run_command \
 ```
 
 The check passes when the latest exact invocation has a recorded local shell
-exit of zero and no later tool effect started. Run the verifier again after
-further edits. Missing, denied, timed-out, unconfirmed, failed, or superseded
+exit of zero and any later effects are verified local reads. Run the verifier
+again after further edits. Missing, denied, timed-out, unconfirmed, failed, or superseded
 checks yield exit code 9 when the turn otherwise succeeds. JSON and JSONL
 include a `required_check` result with its status, command digest, and the
 shell receipt sequence and exit code when available. `wairu turn show ID`

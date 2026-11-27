@@ -6,8 +6,10 @@ from uuid import NAMESPACE_URL, uuid5
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 
 EXIT_REQUIRED_CHECK_FAILED = 9
-REQUIRED_CHECK_TURN_VERSION = 27
-INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 28
+REQUIRED_CHECK_TURN_VERSION = 29
+INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 30
+HEADLESS_CHECK_TURN_VERSIONS = (27, REQUIRED_CHECK_TURN_VERSION)
+INTERACTIVE_CHECK_TURN_VERSIONS = (28, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION)
 _WORKSPACE_CHECK = "workspace-required-check"
 
 
@@ -102,5 +104,10 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     elif "exit_code" in outcome and outcome["exit_code"] != 0:
         report["status"] = "failed"
     elif outcome.get("exit_code") == 0:
-        report["status"] = "superseded" if any(seq > sequence for seq in turn.effect_sequences.values()) else "passed"
+        allow_local_reads = turn.opened.get("version") in (REQUIRED_CHECK_TURN_VERSION, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION)
+        later_effect = any(
+            seq > sequence and not (allow_local_reads and turn.effects.get(key, {}).get("proof") == {"local_read": True})
+            for key, seq in turn.effect_sequences.items()
+        )
+        report["status"] = "superseded" if later_effect else "passed"
     return report
