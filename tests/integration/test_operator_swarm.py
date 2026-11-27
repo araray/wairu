@@ -418,6 +418,8 @@ def test_operator_swarm_keeps_its_keyword_index_for_a_cold_mixed_followup(tmp_pa
     pytest.importorskip("semantiscan.indexing.passages")
     from benchmarks import replacement
 
+    explorer = "wairu/subagents/roles/explore"
+    explorer_readers = {"glob", "grep", "read_file_lines", "search_review_index"}
     workspace = tmp_path / "work"
     workspace.mkdir()
     (workspace / "checkpoint.py").write_text("def journal_checkpoint(): return 'original'\n")
@@ -433,6 +435,11 @@ def test_operator_swarm_keeps_its_keyword_index_for_a_cold_mixed_followup(tmp_pa
             messages = body["messages"]
             last = messages[-1]
             tools = {tool["function"]["name"] for tool in body.get("tools") or []}
+            system = next(message["content"] for message in messages if message["role"] == "system")
+            if "Trace the assigned behavior" in system:
+                assert tools == explorer_readers
+            else:
+                assert "read_file" in tools
             continued = last["role"] == "user" and last["content"].startswith("Continue your previous review")
             if continued or (last["role"] == "user" and last["content"].startswith("Task: ")):
                 assert "search_review_index" in tools
@@ -472,9 +479,11 @@ def test_operator_swarm_keeps_its_keyword_index_for_a_cold_mixed_followup(tmp_pa
         manifest.write_text(json.dumps({
             "description": "Index review", "prompt_template": "Inspect {{item}}",
             "items": ["the definition", "its return value"], "model": f"deepseek:{replacement.MODEL}",
+            "member_roles": [explorer, None],
         }))
         initial = cli("swarm", "run", "--manifest", str(manifest), "--code-index", "review", "--request-id", REQUEST_ID)
         assert initial["code_index_grant"]["generation"] == script.generation
+        assert set(initial["members"][0]["role"]["reader_tools"]) == explorer_readers
         assert [row["state"] for row in initial["members"]] == ["completed", "completed"], [
             row.get("result", {}).get("error") for row in initial["members"]
         ]
@@ -517,6 +526,7 @@ def test_operator_swarm_keeps_its_keyword_index_for_a_cold_mixed_followup(tmp_pa
         assert mixed["code_index_grant"] == initial["code_index_grant"]
         assert [row["state"] for row in mixed["members"]] == ["completed", "completed"]
         assert mixed["members"][0]["agent_id"] == worker
+        assert mixed["members"][0]["role"] == initial["members"][0]["role"]
     assert script.followed and not script.failures
     assert len(script.requests) == 12
 

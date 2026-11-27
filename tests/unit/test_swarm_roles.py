@@ -65,6 +65,23 @@ def test_worktree_role_requires_a_paired_position_and_remains_bound_to_it():
         admit_member_role(packet, [], 2, checkout={**binding, "assignment": "b" * 32})
 
 
+def test_scoped_role_exposes_pinned_search_only_with_a_read_back_tool():
+    from wairu.sessions.swarm_index import INDEX_READER, INDEX_READER_RUNE, ReviewIndexReader
+
+    scope = "wairu/plugins/files/"
+    grep = ToolDefinition("grep", "Find text", {}, lambda **kw: kw, rune_id=scope + "grep")
+    reader = ToolDefinition("read_file_lines", "Read", {}, lambda **kw: kw, rune_id=scope + "read_file_lines")
+    index = ReviewIndexReader(None, None, {"collection": "review", "generation": "a" * 32}).definition()
+    assert index.rune_id == INDEX_READER_RUNE
+    role = role_packet(bind_worker(None, "wairu/subagents/roles/explore"), "Host review protocol")
+    assert bind_role_readers(role, [(grep, None), (index, None)], 1)["reader_tools"] == ["grep"]
+    bound = bind_role_readers(role, [(grep, None), (reader, None), (index, None)], 1)
+    assert bound["reader_tools"] == ["grep", "read_file_lines", INDEX_READER]
+    required_index = {**role, "required_runes": [INDEX_READER_RUNE]}
+    with pytest.raises(ValueError, match="requires ungranted reader runes"):
+        bind_role_readers(required_index, [(grep, None), (index, None)], 1)
+
+
 def test_worker_catalog_isolated_and_receipt_rejects_damaged_instructions():
     role = role_packet(bind_worker(None, "wairu/subagents/roles/recovery"), "Host review protocol")
     td = ToolDefinition("read", "Read", {"path": {"type": "string"}}, lambda **kw: kw)

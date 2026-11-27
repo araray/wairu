@@ -1039,6 +1039,7 @@ async def test_review_workers_hold_and_recover_their_original_code_index(pinned_
 
     from wairu.plugins.code_index import WorkspaceCodeIndex
     from wairu.repl.commands import REPLCommandHandler
+    from wairu.repl.swarm_picker import inspect_swarm_choices
     from wairu.sessions.code_index_job import prepare_index_request, run_index_build
     from wairu.sessions.swarm_index import INDEX_READER
     from wairu.sessions.swarm_submissions import OperatorSubmission, operator_parent
@@ -1075,9 +1076,16 @@ async def test_review_workers_hold_and_recover_their_original_code_index(pinned_
     try:
         swarm = await make_guarded_swarm(config, client, journal, budget, parent, "deepseek", 2)
         swarm.dispatcher.coding_loop = True
-        commands = REPLCommandHandler(SimpleNamespace(_swarm=swarm, active_engine="lite"))
+        session = SimpleNamespace(_swarm=swarm, active_engine="lite", _wairu_config_section=lambda _: {})
+        commands = REPLCommandHandler(session)
         spending = f" --budget {budget} --guarded-stream" if guarded else ""
-        assert await commands.handle(f"/swarm on --code-index review@{generation} --route {DEEP} --route {KIMI}{spending}")
+        _, active_options = inspect_swarm_choices(session, "--code-index review")
+        assert active_options == ("--code-index", f"review@{updated['generation']}")
+        options = f"--code-index review@{generation} --route {DEEP} --route {KIMI}{spending}"
+        choices, retained_options = inspect_swarm_choices(session, options)
+        assert retained_options[1] == f"review@{generation}"
+        assert not calls
+        assert await commands.handle("/swarm " + choices[0].enable_arguments(retained_options))
         assert swarm.recorded_scope()["code_index"] == f"review@{generation}"
         assert INDEX_READER in swarm.get_tool_definitions()[0].description
         async with asyncio.TaskGroup() as group:
@@ -1151,7 +1159,10 @@ async def test_review_workers_hold_and_recover_their_original_code_index(pinned_
         denied = await swarm.run(**args, _operator_submission=OperatorSubmission.bind(str(workspace), None, args, budget))
         assert not denied["ok"] and "numbered file grants" in denied["error"]
         assert len(calls) == starts
-        assert (await index.prune(None, "review", keep=2))["generations"][0]["status"] == "pruned"
+        protected = await index.prune(None, "review", keep=2)
+        assert protected["generations"][0]["status"] == "retained_for_swarm_followup"
+        pruned = await index.prune(None, "review", keep=2, discard_saved_swarm_followups=True)
+        assert pruned["generations"][0]["status"] == "pruned"
         swarm.plugin._review_reader_roots = original_readers
         swarm.set_enabled(True, code_index=f"review@{generation}", budget_id=budget, guarded_streams=guarded,
                           routes=[DEEP, KIMI])

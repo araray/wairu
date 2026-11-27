@@ -36,7 +36,7 @@ async def test_classic_swarm_picker_grants_the_exact_explorer_role(monkeypatch, 
     from wairu.repl.swarm_picker import inspect_swarm_choices
     from wairu.sessions.swarm_roles import bind_worker, worker_info
 
-    def inspect(selector=None):
+    def inspect(selector=None, *, index_reader=None):
         reader = SimpleNamespace(name="read_file_lines", rune_id="wairu/plugins/files/read_file_lines")
         return worker_info(None, selector, scoped=[(reader, None)])
 

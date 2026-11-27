@@ -8,6 +8,7 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_index import INDEX_READER
 
 REVIEW = "wairu.swarm.review.v1"
 SCOPED_REVIEW = "wairu.swarm.review.v2"
@@ -76,8 +77,8 @@ def worker_info(runtime, selector=None, *, scoped=None, writer_tools=()):
     if scoped is not None:
         for row in rows:
             permitted = writer_tools if row["output"] == WORKTREE_ROLE else scoped
-            missing = sorted(set(row["required_runes"]) - _reader_runes(permitted))
             readers = _role_readers(row, permitted)
+            missing = sorted(set(row["required_runes"]) - _reader_runes(readers))
             row.update(available=bool(readers) and not missing, missing_runes=missing)
             if row["output"] == SCOPED_REVIEW:
                 row["reader_tools"] = [td.name for td, _ in readers]
@@ -121,17 +122,22 @@ def _role_readers(packet, scoped):
     if packet["output"] != SCOPED_REVIEW:
         return scoped
     runes = set(packet["required_runes"]) | set(packet["suggested_runes"])
-    return [(td, source) for td, source in scoped if getattr(td, "rune_id", None) in runes]
+    readers = [(td, source) for td, source in scoped if getattr(td, "rune_id", None) in runes]
+    if not any(td.name == "read_file_lines" for td, _ in readers):
+        readers = [(td, source) for td, source in readers if td.name != INDEX_READER]
+    return readers
 
 
 def bind_role_readers(packet, scoped, ordinal):
     """Pin each restrictive role's effective tools, or verify its archived selection."""
-    check_readers(packet, scoped, ordinal)
     if packet["output"] != SCOPED_REVIEW:
+        check_readers(packet, scoped, ordinal)
         return packet
-    names = [td.name for td, _ in _role_readers(packet, scoped)]
+    readers = _role_readers(packet, scoped)
+    names = [td.name for td, _ in readers]
     if not names:
         raise ValueError(f"Member {ordinal} has none of the scoped role's permitted readers")
+    check_readers(packet, readers, ordinal)
     if packet.get("reader_tools", names) != names:
         raise ValueError(f"Member {ordinal} reader tools differ from its archived role")
     return {**packet, "reader_tools": names}
@@ -244,6 +250,7 @@ def manifest_roles(opened):
                 not isinstance(names, list) or not names or not all(isinstance(name, str) and name for name in names)
                 or len(set(names)) != len(names)
                 or names != [row.get("name") for row in catalog if isinstance(row, dict) and row.get("name") in names]
+                or (INDEX_READER in names and ("read_file_lines" not in names or "code_index_grant" not in opened))
             ):
                 raise ValueError("Invalid archived worker reader tools")
         elif "reader_tools" in packet:

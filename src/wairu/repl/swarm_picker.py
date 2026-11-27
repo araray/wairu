@@ -26,6 +26,14 @@ def inspect_swarm_choices(session, args: str) -> tuple[tuple[SwarmChoice, ...], 
     swarm = getattr(session, "_swarm", None)
     if swarm is None or session.active_engine != "lite":
         raise ValueError("Local review workers require an initialized Lite session.")
+    index_reader = None
+    if "--code-index" in options:
+        position = options.index("--code-index") + 1
+        if options.count("--code-index") != 1 or position == len(options) or options[position].startswith("-"):
+            raise ValueError("Use --code-index COLLECTION or COLLECTION@GENERATION once.")
+        index_reader = swarm.preview_code_index(options[position])
+        grant = index_reader.grant
+        options = (*options[:position], f"{grant['collection']}@{grant['generation']}", *options[position + 1:])
     choices = [SwarmChoice("Standard worker", "Use this conversation's default worker route and reader permissions.")]
     section = session._wairu_config_section("swarm")
     incompatible = {"--route", "--fork", "--worktree"} & set(options)
@@ -45,10 +53,10 @@ def inspect_swarm_choices(session, args: str) -> tuple[tuple[SwarmChoice, ...], 
             lines.append(problem)
         label = f"Preset · {name} · {len(preset['workers'])} profiles"
         choices.append(SwarmChoice(label, "\n".join(lines), ("--preset", f"{name}@{preset['sha256']}"), problem))
-    for descriptor in swarm.inspect_roles():
+    for descriptor in swarm.inspect_roles(index_reader=index_reader):
         role_id = descriptor["id"]
         try:
-            role = swarm.inspect_roles(role_id)
+            role = swarm.inspect_roles(role_id, index_reader=index_reader)
         except ValueError as exc:
             choices.append(SwarmChoice(f"Role · {role_id}", str(exc), problem=str(exc)))
             continue
@@ -67,6 +75,8 @@ def inspect_swarm_choices(session, args: str) -> tuple[tuple[SwarmChoice, ...], 
                    "Allow the parent to choose this role for fresh read-only assignments.")]
         if "reader_tools" in role:
             detail.insert(1, "Readers · " + (", ".join(role["reader_tools"]) or "none"))
+        if grant := role.get("code_index_grant"):
+            detail.insert(2, f"Code index · {grant['collection']}@{grant['generation']} · {grant['source_root']}")
         if problem:
             detail.append(problem)
         choices.append(SwarmChoice(label, "\n".join(detail), ("--role", f"{role_id}@{role['sha256']}"), problem))

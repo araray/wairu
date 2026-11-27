@@ -34,7 +34,14 @@ from wairu.sessions.swarm_control import (
     member_stops, read_dispatch_control, read_dispatch_hold, request_member_stop, request_members_stop, set_dispatch_hold,
 )
 from wairu.sessions.swarm_history import ParentHistory
-from wairu.sessions.swarm_index import bind_review_index, parse_review_index, reviewed_index
+from wairu.sessions.swarm_index import (
+    INDEX_READER,
+    INDEX_READER_RUNE,
+    bind_review_index,
+    parse_review_index,
+    preview_review_index,
+    reviewed_index,
+)
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_parent import recorded_swarm_result, require_parent_effect, validate_swarm_scope
@@ -499,13 +506,35 @@ class LocalSwarm:
         else:
             properties.pop("fork", None)
 
-    def inspect_roles(self, selector=None):
+    def preview_code_index(self, reference):
+        if self.dispatcher.tool_allowlist is not None and "search_code" not in self.dispatcher.tool_allowlist:
+            raise ValueError("The active persona does not grant code search")
         scoped, _ = self.plugin.review_scope()
+        return preview_review_index(self.journal, str(Path.cwd().resolve()), scoped, reference)
+
+    def inspect_roles(self, selector=None, *, index_reader=_OMITTED):
+        scoped, _ = self.plugin.review_scope()
+        problem = None
+        if index_reader is _OMITTED:
+            index_reader = None
+            if self.code_index:
+                try:
+                    index_reader = self.preview_code_index(self.code_index)
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    problem = str(exc)
+        if index_reader:
+            scoped = [*scoped, (index_reader.definition(), None)]
         try:
             writer_tools, _ = self.plugin.worktree_scope()
         except ValueError:
             writer_tools = ()
-        return worker_info(self.runtime, selector, scoped=scoped, writer_tools=writer_tools)
+        info = worker_info(self.runtime, selector, scoped=scoped, writer_tools=writer_tools)
+        for row in ([info] if selector else info):
+            if index_reader and INDEX_READER in row.get("reader_tools", ()):
+                row["code_index_grant"] = index_reader.grant.copy()
+            elif problem and INDEX_READER_RUNE in (*row["required_runes"], *row["suggested_runes"]):
+                row["code_index_error"] = problem
+        return info
 
     async def board_status_text(self, board: str) -> str:
         from wairu.sessions.swarm_tasks import format_board, read_board
@@ -823,7 +852,7 @@ class LocalSwarm:
                 f"the batch's pinned keyword generation from collection {collection}"
             )
             return [replace(self._tool, description=(
-                f"{self._tool.description} Independent reviewers can use search_review_index to search "
+                f"{self._tool.description} Independent reviewers whose roles allow search_review_index can search "
                 f"{scope}."
             ))]
         return [self._tool]

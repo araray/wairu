@@ -1192,6 +1192,14 @@ workers to review code. Each approved batch pins one generation. Workers use
 The indexed directory must fit within their numbered file grants. This lookup
 uses local keywords and works in buffered and guarded recorded workers.
 
+Use `/swarm pick --code-index review` to inspect and select the **Code explorer**
+with a keyword index. The picker resolves the active generation before enabling
+the grant. It shows the exact collection, generation, source directory, and
+reader tools. The explorer can query the index and read the cited lines when
+the session grants both operations. The planner keeps its directory and line
+readers. A rebuild can publish a new generation while the selected grant
+continues to use the one you reviewed.
+
 Use `/swarm on --code-index review@GENERATION` to choose an exact retained
 generation for new batches. Find IDs with `/index list --collection review`
 or `wairu index list --collection review`. In either terminal, type
@@ -2223,6 +2231,9 @@ establish which steps can repeat and record where the evidence ends.
 Use `/swarm roles reviews/persistence` in the session after loading the pack.
 Existing `wairu.swarm.review.v1` roles continue to inherit the parent's reader
 catalog and use their rune lists for requirements and suggestions.
+A scoped role can declare `wairu/swarm/search_review_index` alongside
+`wairu/plugins/files/read_file_lines`. It receives the search tool when the
+swarm has a pinned index and the role also receives the line reader.
 If the role changes after its grant, inspect it and grant the current revision
 again. A failed admission identifies the affected member. No worker has started
 and no call has reserved funds. An already admitted worker retains its original
