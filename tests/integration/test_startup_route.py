@@ -654,10 +654,11 @@ def test_installed_conversation_uses_its_latest_explicit_route_after_reopen(tmp_
             assert settled_turn(peer)["id"] != turn["id"]
             quit_peer(peer)
 
-        for label, flags, expected in (
-            ("named", ("--session", "owner"), f"reviewed:{chosen} · effort max"),
-            ("override", ("--session", "owner", "--provider", "deepseek", "--model", configured), f"deepseek:{configured}"),
-            ("literal", ("--resume-turn", turn["id"]), f"deepseek:{configured}"),
+        for label, flags, expected, source in (
+            ("named", ("--session", "owner"), f"reviewed:{chosen} · effort max", "saved conversation route"),
+            ("override", ("--session", "owner", "--provider", "deepseek", "--model", configured),
+             f"deepseek:{configured}", "launch option"),
+            ("literal", ("--resume-turn", turn["id"]), f"deepseek:{configured}", "recorded turn"),
         ):
             with terminal(label, *flags) as peer:
                 peer.terminal(b"wairu [")
@@ -666,6 +667,10 @@ def test_installed_conversation_uses_its_latest_explicit_route_after_reopen(tmp_
                 peer.terminal(b"wairu [")
                 transcript = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", peer.log.read_text())
                 assert f"Current route · {expected}" in transcript
+                peer.send(b"/settings\r")
+                peer.terminal(f"Provider source  {source}".encode())
+                peer.terminal(f"Model source  {source}".encode())
+                peer.terminal(b"wairu [")
                 quit_peer(peer)
 
         profile.write_bytes(original.replace(b"/reviewed/v1", b"/moved/v1"))
