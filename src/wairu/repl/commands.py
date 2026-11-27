@@ -1943,6 +1943,7 @@ class REPLCommandHandler:
               "    Review a fresh vote with a saved roster. latest is scoped to this conversation.\n"
               "/council ask --question TEXT [--option TEXT ...] [--preset NAME] [--budget ID]\n"
               "    Use --swarm-evidence BATCH [--member N[@GENERATION] ...] or --finding BATCH:N@GENERATION for blind evidence.\n"
+              "/council ask --worktree ID [--verification SEQ]     Review the committed diff and verifier results\n"
               "Use --question-file PATH to read a written brief.\n"
               "/council history [--workspace]    Browse sealed decisions\n"
               "/council compare ID[@ROUND] ID[@ROUND] [MORE...]    Compare recorded decisions\n"

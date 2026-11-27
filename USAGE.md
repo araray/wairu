@@ -6820,7 +6820,19 @@ return to chat. Add `--path PATH` to narrow a large diff.
 Use `/worktree verify-profile ID BASE HEAD` if the assignment has pinned
 checks. A review of that candidate automatically uses the complete passing
 round when you omit `--verification`. Use `/worktree verification ID RUN`
-to read check output. The prepared receipt gives the branch and commit to
+to read check output.
+
+For a model review, press **v** in the AVUI worktree diff or enter
+`/council ask --worktree ID [--verification SEQ]`. Select a roster or use the
+assignment's pinned reviewers. The council reviews the whole committed candidate.
+The preview gives the exact commit pair, files, and verifier receipt numbers.
+It includes finished results from the latest
+check invocations on that pair. Repeat `--verification` to choose the checks
+explicitly. A changed commit or superseded receipt requires a fresh preview.
+Once the council closes, add `--council COUNCIL_ID` to `/worktree review` with
+the same check receipts to cite its advice.
+
+The prepared receipt gives the branch and commit to
 integrate. It preserves the target checkout until you integrate the change.
 
 #### Require passing verification before handoff

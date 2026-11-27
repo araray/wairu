@@ -616,6 +616,9 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
     import replacement as fixture
     from replacement_interactive import Peer
 
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import SessionJournal
+
     origin = tmp_path / "origin"
     origin.mkdir()
     items = ("left.txt", "right.txt")
@@ -801,6 +804,14 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             fixture.git(worktrees[1], "switch", created[1]["branch"].removeprefix("refs/heads/"))
             peer.send(recovery)
             peer.terminal(FINAL.encode())
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            receipts = CodingReceipts(journal, str(origin), turn["id"], parent="owner")
+            deadline = time.monotonic() + 5
+            receipts.load()
+            while receipts.closed is None:
+                assert time.monotonic() < deadline, "The resumed turn never closed"
+                time.sleep(.025)
+                receipts.load()
 
         assert not script.failures
         assert len(script.requests) == count + 2
@@ -849,6 +860,18 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
                     "--reviewer", "fixture", "--decision", "approve", reason="Approval requires a closed council")
             count = len(script.requests)
             preview = cli(*review_run, "--preview-roster")
+            reviewed_evidence = preview["evidence_preview"]["worktree"]
+            assert "diff" not in reviewed_evidence and reviewed_evidence["head"] == head
+            assert [row["seq"] for row in reviewed_evidence["verifications"]] == [verification["seq"]]
+            with Peer([str(host), *launch, "--session", "review-preview"], env, origin, timeout,
+                      tmp_path / "preview.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(f"/council ask --worktree {script.assignments[0]}\r".encode())
+                peer.terminal(b"Committed worktree")
+                peer.terminal(b"Pinned council draft ready")
+                assert len(script.requests) == count
+                peer.send(b"\x11")
+                assert peer.process.wait(timeout=10) == 0
             review_calls = preview["roster_preview"]["max_model_calls"]
             assert review_calls == 5
             assert preview["roster_preview"]["sha256"] == created[0]["reviewer_profile"]["roster_sha256"]
@@ -859,7 +882,7 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             assert moved_config != original_config
             config_file.write_text(moved_config)
             try:
-                refused(*review_run, reason="A route, role, price or transport changed")
+                refused(*review_run, reason="Preview the roster again")
             finally:
                 config_file.write_text(original_config)
             assert len(script.requests) == count
@@ -935,6 +958,8 @@ def test_writable_swarm_recovers_edit_in_its_original_assignment(tmp_path, monke
             newer = cli("worktree", "verify-profile", script.assignments[0], "--base", created[0]["base"],
                         "--head", head, "--round-id", "a" * 32)
             assert newer["state"] == "passed"
+            refused(*review_run, "--expect-evidence", preview["evidence_preview"]["sha256"],
+                    reason="Council evidence changed since preview")
             refused(
                 "worktree", "review", script.assignments[0], "--base", created[0]["base"], "--head", head,
                 "--reviewer", "fixture", "--decision", "approve", "--council", council["council_id"],

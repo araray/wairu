@@ -2664,7 +2664,7 @@ class WairuAvui:
     async def _open_picker(
         self, prior=None, reason=None, *, read_args="", draft_args=None, findings=None, finding_budget=None,
         from_tasks=None, from_comparison=None, from_edit=None, from_result=None, from_batch=(), from_roster=None,
-        from_history=None,
+        from_history=None, from_worktree=None,
     ) -> None:
         from wairu.cli.main import _load_toml_config
         from wairu.sessions.council_presets import council_presets_for_profile
@@ -2698,10 +2698,27 @@ class WairuAvui:
             )
             saved_findings = None
             initial = None
+            worktree_evidence = None
             if draft_args is not None:
                 from wairu.repl.council_draft import parse_council_draft
 
                 initial = await asyncio.to_thread(parse_council_draft, draft_args)
+                if initial.worktree is not None:
+                    from wairu.repl.council_draft import load_worktree_council
+                    from wairu.sessions.worktree_advice import WORKTREE_REVIEW_QUESTION, worktree_council_arguments
+
+                    worktree_evidence = await asyncio.to_thread(load_worktree_council, initial)
+                    if self._closing or (from_worktree is not None and self.turn_diff_view is not from_worktree):
+                        return
+                    if worktree_evidence.get("reviewer_profile_sha256"):
+                        if (initial.preset or initial.roster_from or initial.budget
+                                or initial.question != WORKTREE_REVIEW_QUESTION):
+                            raise ValueError("The worktree's pinned profile supplies the reviewers, brief, and budget.")
+                        if from_worktree is not None:
+                            self._close_turn_diff(from_worktree)
+                        command = ["/council", "run", "--preview-roster", *worktree_council_arguments(worktree_evidence)]
+                        await self._council(shlex.join(command))
+                        return
                 if initial.swarm_evidence is not None or initial.findings:
                     from wairu.cli.commands.council import draft_swarm_findings
                     from wairu.sessions.council_blind import bind_swarm_budget
@@ -2745,9 +2762,9 @@ class WairuAvui:
             picker = CouncilPicker(
                 self.session, section, self._close_picker, read_batch=batch, source_ref=source_ref,
                 source_workspace=source_workspace, findings=findings, finding_budget=finding_budget,
-                saved_findings=saved_findings, worker_edit=worker_edit,
+                saved_findings=saved_findings, worker_edit=worker_edit, worktree_evidence=worktree_evidence,
                 return_to=("council memo" if from_history is not None else "saved result" if from_result is not None
-                           else "swarm roster" if from_batch else "chat"),
+                           else "swarm roster" if from_batch else "worktree diff" if from_worktree else "chat"),
             )
             if prior is not None:
                 picker.restore(prior, reason)
@@ -2756,7 +2773,7 @@ class WairuAvui:
                 picker.budget = initial.budget
                 if initial.preset is not None:
                     picker.use_preset(initial.preset)
-                    preview_draft = bool(saved_findings) and len(initial.options) >= 2
+                    preview_draft = (bool(saved_findings) or worktree_evidence is not None) and len(initial.options) >= 2
                 elif initial.roster_from is not None:
                     from wairu.sessions.council_history import read_recorded_council_roster
 
@@ -2767,7 +2784,9 @@ class WairuAvui:
                     picker.use_recorded_roster(roster)
                     preview_draft = len(initial.options) >= 2
             origin = None
-            if from_history is not None:
+            if from_worktree is not None:
+                origin = from_worktree, from_worktree.list, partial(self._close_turn_diff, from_worktree)
+            elif from_history is not None:
                 from wairu.sessions.council_history import read_recorded_council_roster
 
                 view, memo = from_history
@@ -2810,7 +2829,9 @@ class WairuAvui:
                 picker.start_preview()
         except Exception as exc:
             message = f"Could not open council picker. {exc}"
-            if from_history is not None:
+            if from_worktree is not None and self.turn_diff_view is from_worktree:
+                from_worktree.hint.set_text(plain_output(str(exc)))
+            elif from_history is not None:
                 view, memo = from_history
                 if self.council_history is view and view.memo is memo:
                     view.hint.set_text(plain_output(str(exc)))
@@ -3867,7 +3888,7 @@ class WairuAvui:
             if worktree:
                 report, read = await worktree_diff_command(args)
                 formatter = format_workspace_diff
-                view_options = {"title": "Worktree candidate"}
+                view_options = {"title": "Worktree candidate", "review": self._council_from_worktree_diff}
             elif fields and fields[0].casefold() == "workspace":
                 report, read = await workspace_diff_command(fields[1] if len(fields) > 1 else "")
                 formatter = format_workspace_diff
@@ -3895,6 +3916,14 @@ class WairuAvui:
         if self.turn_diff_view is view and self.surface.tree is not None:
             self.turn_diff_view = None
             self._unmount_view(view)
+
+    def _council_from_worktree_diff(self, view):
+        if (self.turn_diff_view is not view or self._closing
+                or (self.inspection is not None and not self.inspection.done())):
+            return
+        base, head = view.report["candidate"]
+        args = shlex.join(["--worktree", view.report["assignment"], "--base", base, "--head", head])
+        self.inspection = asyncio.create_task(self._open_picker(draft_args=args, from_worktree=view))
 
     def _show_report(self, report: str, status: TranscriptStatus = TranscriptStatus.COMPLETE) -> None:
         if self.streaming_block is None:
@@ -3957,6 +3986,7 @@ class WairuAvui:
 
     def _present_council_evidence(self, report: dict, draft: str, submitted: str) -> str:
         from wairu.sessions.spending import format_usd
+        from wairu.sessions.worktree_advice import worktree_council_summary
 
         roster = report["roster_preview"]
         evidence = report["evidence_preview"]
@@ -3984,6 +4014,8 @@ class WairuAvui:
                     lines.append(f"All voters · swarm {source['batch_id']} through #{source['through_seq']} · members {members}")
             if swarm.get("blind"):
                 lines.append("Blind findings · separate order per seat · attribution in the saved memo")
+        if worktree := evidence.get("worktree"):
+            lines.extend(worktree_council_summary(worktree))
         sources = evidence.get("sources") or {}
         if commit := sources.get("commit"):
             lines.append(f"Git · {commit}")

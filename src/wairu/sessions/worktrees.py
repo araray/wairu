@@ -11,7 +11,7 @@ import stat
 import subprocess
 import tempfile
 import uuid
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
 
@@ -1029,10 +1029,11 @@ class Worktrees:
             self._changed_paths(manifest, base, head)
             return pins
 
-    def council_packet(self, assignment: str, base: str, head: str, verifications: list[int]) -> dict:
+    def council_packet(self, assignment: str, base: str, head: str, verifications: list[int], *,
+                       pin: bool = True, expected: str | None = None) -> dict:
         if not _OID.fullmatch(base) or not _OID.fullmatch(head):
             raise ValueError("Worktree review requires the exact base and head object IDs")
-        with self.coordinator.claim():
+        with self.coordinator.claim() if pin else nullcontext():
             events = self._events(assignment)
             manifest = events[0]["body"]
             if len(events) == 1:
@@ -1044,11 +1045,14 @@ class Worktrees:
                                    required=bool(manifest.get("require_verification")), approving=bool(profile))
             paths, touched = self._changed_paths(manifest, base, head)
             packet = self._council_evidence(assignment, base, head, paths, touched, runs, profile)
-            pin = f"refs/wairu/worktrees/{assignment}/advice/{packet['sha256']}"
-            self._transaction(
-                f"verify {manifest['branch']} {head}", f"verify {manifest['target']} {base}",
-                f"create {pin} {head}" if self._ref(pin) is None else f"verify {pin} {head}",
-            )
+            if expected is not None and packet["sha256"] != expected:
+                raise ValueError("The worktree patch or verifier receipts changed.")
+            if pin:
+                ref = f"refs/wairu/worktrees/{assignment}/advice/{packet['sha256']}"
+                self._transaction(
+                    f"verify {manifest['branch']} {head}", f"verify {manifest['target']} {base}",
+                    f"create {ref} {head}" if self._ref(ref) is None else f"verify {ref} {head}",
+                )
             return packet
 
     def _council_evidence(self, assignment, base, head, paths, touched, runs, profile):

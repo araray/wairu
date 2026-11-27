@@ -100,7 +100,8 @@ async def worktree_diff_command(arguments):
         raise ValueError(f"The diff exceeds {_PATCH_LIMIT // 1024} KiB. Narrow the view with --path.") from exc
     label = f"{base[:12]} → {head[:12]}"
     sections = [({"operation": 1, "state": "committed", "label": label}, _section_text(data, files_only=False))] if data else []
-    read = partial(_workspace_diff_page, sections, shlex.join(command), candidate=(base, head))
+    read = partial(_workspace_diff_page, sections, shlex.join(command), candidate=(base, head),
+                   assignment=options.assignment)
     return read(operation=options.operation, page=options.page), read
 
 
@@ -112,11 +113,11 @@ def _section_text(data, *, files_only):
     return "".join(char if char.isprintable() or char in "\n\t" else f"\\u{ord(char):04x}" for char in text)
 
 
-def _workspace_diff_page(sections, command, *, operation=None, page=1, candidate=None):
+def _workspace_diff_page(sections, command, *, operation=None, page=1, candidate=None, assignment=None):
     selection = 1 if operation is None and sections else operation
     selected = select_edit_page(sections, selection, page)
     return {"operations": [meta for meta, _ in sections], "selected": selected, "command": command,
-            **({"candidate": candidate} if candidate is not None else {})}
+            **({"candidate": candidate, "assignment": assignment} if candidate is not None else {})}
 
 
 def format_workspace_diff(report, *, inventory=True):

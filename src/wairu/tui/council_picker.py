@@ -35,6 +35,7 @@ from wairu.cli.commands.council import (
     swarm_evidence_rows,
 )
 from wairu.host.job_access import plain_output
+from wairu.repl.commands import _escape_terminal_controls
 from wairu.repl.model_catalog import discovered_efforts, discovered_models, provider_config_scope, refresh_catalogs
 from wairu.repl.route_picker import (
     close_provider_draft, prepare_provider_selection, provider_choices, route_candidates,
@@ -56,6 +57,7 @@ from wairu.sessions.swarm_view import (
     read_swarm_batch_page,
     swarm_batch_label,
 )
+from wairu.sessions.worktree_advice import worktree_council_arguments, worktree_council_summary
 from wairu.tui.worker_read_view import format_worker_read
 
 _READS_PER_PAGE = 20
@@ -86,7 +88,8 @@ class _Menu(ListView):
 
 class CouncilPicker:
     def __init__(self, session, section, close, *, read_batch=None, source_ref=None, source_workspace=False,
-                 findings=None, finding_budget=None, saved_findings=None, worker_edit=None, return_to="chat"):
+                 findings=None, finding_budget=None, saved_findings=None, worker_edit=None, worktree_evidence=None,
+                 return_to="chat"):
         self.session = session
         self.draft_client = None
         self.section = section
@@ -107,6 +110,7 @@ class CouncilPicker:
         self.question = "Should we keep this recorded edit?" if worker_edit else ""
         self.options = ["approve", "changes-requested"] if worker_edit else []
         self.worker_edit = worker_edit
+        self.worktree_evidence = worktree_evidence
         self.pause_rounds = False
         self.budget = None
         self.guarded_stream = False
@@ -153,6 +157,7 @@ class CouncilPicker:
         self.finding_batch, self.findings = prior.finding_batch, dict(prior.findings)
         self.finding_budget = prior.finding_budget
         self.worker_edit = prior.worker_edit
+        self.worktree_evidence = prior.worktree_evidence
         self.saved_findings = prior.saved_findings
         if self.saved_findings:
             self.finding_rows = dict(prior.finding_rows)
@@ -240,6 +245,8 @@ class CouncilPicker:
         self.brief()
 
     def use_recorded_roster(self, roster):
+        if self.worktree_evidence and roster.method:
+            raise ValueError("Choose a voting roster without a decision method for a worktree council.")
         self.recorded_roster = roster
         self.seats = list(roster.seats)
         self.moderator = roster.facilitator
@@ -278,7 +285,8 @@ class CouncilPicker:
             minimum = f"{self.minimum_votes} votes" if self.minimum_votes else f"majority ({len(self.seats) // 2 + 1})"
             required = f" · {len(self.required_seats)} required" if self.required_seats else ""
             choices.append((f"Quorum · {minimum}{required}", self.choose_quorum))
-        choices.append((f"Decision method · {self.method or 'standard vote'}", self.choose_method))
+        if not self.worktree_evidence:
+            choices.append((f"Decision method · {self.method or 'standard vote'}", self.choose_method))
         self.menu("Council seats", choices)
 
     def choose_method(self):
@@ -636,11 +644,9 @@ class CouncilPicker:
         if len(headline) > 100 or headline != self.question:
             headline = headline[:100] + "…"
         choices = [("Question · " + (headline or "enter question"), self.edit_question)]
-        choices.extend(
-            (f"Option {i + 1} · {v}", partial(self.edit_option, i))
-            for i, v in enumerate(self.options)
-        )
-        choices.append(("Add decision option", partial(self.edit_option, None)))
+        if not self.worktree_evidence:
+            choices.extend((f"Option {i + 1} · {v}", partial(self.edit_option, i)) for i, v in enumerate(self.options))
+            choices.append(("Add decision option", partial(self.edit_option, None)))
         source_budget = self.source_budget
         budget_label = f"Budget · swarm {source_budget}" if source_budget else "Budget · " + (self.budget or "none")
         choices.append((budget_label, self.edit_budget))
@@ -658,13 +664,16 @@ class CouncilPicker:
             )
         choices.append(("Preview council", self.start_preview))
         choices.append(("Change roster", self.home if self.selected else self.custom))
-        choices.append((f"Worker reads · {len(self.cite_reads)} selected",
-                        self.choose_reads if self.read_batch else partial(self.choose_swarm_batch, self.select_read_batch)))
-        if self.worker_edit:
-            edit = self.worker_edit[1]["edit"]
-            choices.append((f"Recorded worker edit · operation {edit['operation']}", self.show_worker_edit))
+        if self.worktree_evidence:
+            choices.append(("Committed worktree diff and checks", self.show_worktree_evidence))
         else:
-            choices.append((f"Blind swarm findings · {len(self.findings)} selected", self.choose_findings))
+            choices.append((f"Worker reads · {len(self.cite_reads)} selected",
+                            self.choose_reads if self.read_batch else partial(self.choose_swarm_batch, self.select_read_batch)))
+            if self.worker_edit:
+                edit = self.worker_edit[1]["edit"]
+                choices.append((f"Recorded worker edit · operation {edit['operation']}", self.show_worker_edit))
+            else:
+                choices.append((f"Blind swarm findings · {len(self.findings)} selected", self.choose_findings))
         if method:
             choices.append((f"Decision method · {method}", self.choose_method))
         title = "Council brief"
@@ -676,6 +685,11 @@ class CouncilPicker:
         edit = self.worker_edit[1]["edit"]
         scope = f"Worker {edit['member']} · generation {edit['generation']} · result #{edit['receipt']} · {edit['state']}"
         self.menu("Recorded worker edit", [("Back to brief", self.brief)], details=f"{scope}\n\n{edit['diff']}")
+
+    def show_worktree_evidence(self):
+        packet = self.worktree_evidence
+        details = "\n".join([*worktree_council_summary(packet), "", _escape_terminal_controls(packet["diff"])])
+        self.menu("Committed worktree evidence", [("Back to brief", self.brief)], details=details)
 
     def choose_swarm_batch(self, select, before=None):
         self.menu("Loading recent swarms", [])
@@ -1079,8 +1093,11 @@ class CouncilPicker:
                 args.extend(("--budget", budget))
             if guarded_stream:
                 args.append("--guarded-stream")
-            if swarm or packet:
-                args.extend(("--expect-evidence", preview_evidence(swarm, packet, blind_swarm=blind)["sha256"]))
+            if self.worktree_evidence:
+                args.extend(worktree_council_arguments(self.worktree_evidence))
+            if swarm or packet or self.worktree_evidence:
+                evidence = preview_evidence(swarm, packet, blind_swarm=blind, worktree=self.worktree_evidence)
+                args.extend(("--expect-evidence", evidence["sha256"]))
             if method:
                 validate_method_inputs(method, packet, seats, moderator)
             client = self.llm
@@ -1190,6 +1207,9 @@ class CouncilPicker:
                                   f"result #{edit['receipt']} · operation {edit['operation']} · {edit['state']}",
                               "\n".join(f"{file['path']} · {file['state']}" for file in edit["files"]),
                               edit["diff"]))
+            if self.worktree_evidence:
+                lines.extend(("", *worktree_council_summary(self.worktree_evidence), "",
+                              _escape_terminal_controls(self.worktree_evidence["diff"])))
             if packet:
                 label = "workspace snapshot" if self.source_workspace else f"Git {packet['commit']}"
                 lines.extend(("", f"Worker evidence · {label}"))

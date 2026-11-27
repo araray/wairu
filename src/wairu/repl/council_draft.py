@@ -7,13 +7,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from wairu.plugins.workspace import open_canonical_directory
+from wairu.sessions.worktree_advice import WORKTREE_REVIEW_OPTIONS, WORKTREE_REVIEW_QUESTION
 from wairu.workspace_instructions import read_regular_prefix
 
 _MAX_BRIEF_BYTES = 24 * 1024
 _USAGE = ('Use /council ask QUESTION or /council ask --question TEXT [--option TEXT ...] '
           '[--preset NAME | --roster-from ID|latest] '
           '[--swarm-evidence BATCH [--member N[@GENERATION] ...] | --finding BATCH:N@GENERATION ...] '
-          '[--budget ID]. Use --question-file PATH for a written brief.')
+          '[--budget ID]. For committed work, use /council ask --worktree ID [--verification SEQ].')
 
 DRAFT_OPTIONS = {
     "--question": (1, False, "Set the decision question"),
@@ -24,6 +25,10 @@ DRAFT_OPTIONS = {
     "--swarm-evidence": (1, False, "Select completed findings from a saved swarm"),
     "--member": (1, True, "Choose a worker or a saved generation in the selected swarm"),
     "--finding": (1, True, "Select a saved finding as BATCH:MEMBER@GENERATION"),
+    "--worktree": (1, False, "Choose a committed managed worktree"),
+    "--base": (1, False, "Target commit shown in the worktree diff"),
+    "--head": (1, False, "Candidate commit shown in the worktree diff"),
+    "--verification": (1, True, "Include a verifier result sequence for the selected worktree"),
     "--budget": (1, False, "Use a shared workspace budget"),
 }
 
@@ -38,12 +43,17 @@ class CouncilDraft:
     swarm_evidence: str | None = None
     members: tuple[str, ...] = ()
     findings: tuple[str, ...] = ()
+    worktree: str | None = None
+    base: str | None = None
+    head: str | None = None
+    verifications: tuple[int, ...] = ()
 
 
 def parse_council_draft(text: str) -> CouncilDraft:
     question = text.strip()
     options, preset, budget, roster_from = (), None, None, None
     batch, members, findings = None, (), ()
+    worktree, base, head, verifications = None, None, None, ()
     if question.startswith("--"):
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
         for flag, (_, repeat, _) in DRAFT_OPTIONS.items():
@@ -52,13 +62,24 @@ def parse_council_draft(text: str) -> CouncilDraft:
             args, rest = parser.parse_known_args(shlex.split(text))
         except (argparse.ArgumentError, ValueError) as exc:
             raise ValueError(_USAGE) from exc
-        if rest or (args.question is None) == (args.question_file is None):
+        worktree, base, head = args.worktree, args.base, args.head
+        if rest or (args.question is not None and args.question_file is not None):
+            raise ValueError(_USAGE)
+        if args.question is None and args.question_file is None and not worktree:
             raise ValueError(_USAGE)
         if args.preset is not None and args.roster_from is not None:
             raise ValueError("Choose either --preset or --roster-from for this council.")
         batch, members, findings = args.swarm_evidence, tuple(args.member or ()), tuple(args.finding or ())
         if members and (batch is None or findings):
             raise ValueError("Use --member with --swarm-evidence and select --finding separately.")
+        if worktree and (batch or findings):
+            raise ValueError("Choose a committed worktree or swarm evidence.")
+        if (base is None) != (head is None) or (not worktree and (base is not None or args.verification)):
+            raise ValueError("Use --base and --head together with --worktree. Only worktrees accept --verification.")
+        try:
+            verifications = tuple(int(value) for value in args.verification or ())
+        except ValueError:
+            raise ValueError("Enter a verification receipt sequence.") from None
         if args.question_file is not None:
             path = Path(args.question_file).expanduser().resolve(strict=True)
             try:
@@ -69,9 +90,15 @@ def parse_council_draft(text: str) -> CouncilDraft:
             if data is None or truncated:
                 raise ValueError("Choose a UTF-8 council brief of at most 24 KiB.")
             question = data.decode("utf-8").strip()
-        else:
+        elif args.question is not None:
             question = args.question.strip()
+        else:
+            question = WORKTREE_REVIEW_QUESTION
         options = tuple(option.strip() for option in args.option or ())
+        if worktree:
+            if options and options != WORKTREE_REVIEW_OPTIONS:
+                raise ValueError("A worktree council uses the approve and changes-requested options.")
+            options = WORKTREE_REVIEW_OPTIONS
         if not all(options) or len(set(options)) != len(options):
             raise ValueError("Enter distinct nonempty council options.")
         preset, budget, roster_from = args.preset, args.budget, args.roster_from
@@ -82,4 +109,24 @@ def parse_council_draft(text: str) -> CouncilDraft:
         raise ValueError("Council questions and options must contain plain text.")
     if len(question.encode("utf-8")) > _MAX_BRIEF_BYTES:
         raise ValueError("A council brief can be at most 24 KiB.")
-    return CouncilDraft(question, options, preset, budget, roster_from, batch, members, findings)
+    return CouncilDraft(question, options, preset, budget, roster_from, batch, members, findings,
+                        worktree, base, head, verifications)
+
+
+def load_worktree_council(draft):
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.worktrees import Worktrees
+
+    manager = Worktrees(default_journal(), Path.cwd())
+    base, head = draft.base, draft.head
+    row = manager.show(draft.worktree)
+    if base is None:
+        base, head = row["target_head"], row["head"]
+    if not base or not head:
+        raise ValueError("Open a committed worktree with a local target branch.")
+    sequences = list(draft.verifications)
+    if not sequences and not row.get("verification_profile"):
+        latest = {tuple(run["argv"]): run for run in row.get("verifications", ())
+                  if (run["base"], run["head"]) == (base, head)}
+        sequences = sorted(run["seq"] for run in latest.values() if "seq" in run)
+    return manager.council_packet(draft.worktree, base, head, sequences, pin=False)

@@ -25,6 +25,21 @@ _MAX_DIFF = 48 * 1024
 _MAX_PACKET = 64 * 1024
 
 
+def worktree_council_arguments(packet):
+    args = ["--worktree", packet["assignment"], "--base", packet["base"], "--head", packet["head"]]
+    for check in packet["verifications"]:
+        args.extend(("--verification", str(check["seq"])))
+    return args
+
+
+def worktree_council_summary(packet):
+    lines = [f"Committed worktree · {packet['assignment']}", f"Base {packet['base']}", f"Head {packet['head']}"]
+    lines.extend(f"  {json.dumps(path, ensure_ascii=False)}" for path in packet["paths"])
+    for check in packet["verifications"]:
+        lines.append(f"{check.get('check', check['executable'])} · {check['state']} · verification #{check['seq']}")
+    return lines
+
+
 def reviewer_profile(preset, roster_sha256, prompts_sha256, workspace, budget) -> dict:
     contract = {
         "version": 2, "preset": preset, "roster_sha256": roster_sha256,

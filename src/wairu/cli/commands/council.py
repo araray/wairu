@@ -263,11 +263,14 @@ def read_swarm_edit_evidence(selector: str, *, receipt=None):
     return _seal_swarm_packet(packet), budget
 
 
-def preview_evidence(evidence: dict | None, packet: dict | None, *, blind_swarm: dict | None = None) -> dict:
+def preview_evidence(evidence: dict | None, packet: dict | None, *, blind_swarm: dict | None = None,
+                     worktree: dict | None = None) -> dict:
     """Identify the prepared inputs without printing passage or summary text."""
     inputs = {"version": 1, "swarm": evidence, "sources": packet}
     if blind_swarm is not None:
         inputs["blind_swarm"] = blind_swarm
+    if worktree is not None:
+        inputs["worktree"] = worktree
     result: dict = {"sha256": contract_digest(inputs)}
     if blind_swarm is not None:
         result["swarm"] = {**blind_swarm, "blind": True}
@@ -289,6 +292,8 @@ def preview_evidence(evidence: dict | None, packet: dict | None, *, blind_swarm:
             for entry_id, row in packet["entries"].items()
         }
         result["sources"] = {**packet, "entries": entries}
+    if worktree is not None:
+        result["worktree"] = {key: value for key, value in worktree.items() if key != "diff"}
     return result
 
 
@@ -953,7 +958,7 @@ async def consult_options(
     if worktree is not None:
         if swarm or finding:
             raise ValueError("Choose either worktree or swarm evidence for the council")
-        if not preview_only and (worktree_base is None or worktree_head is None):
+        if (worktree_base is None) != (worktree_head is None) or (worktree_base is None and not preview_only):
             raise ValueError("--worktree requires --base and --head")
         from wairu.sessions.worktrees import Worktrees
 
@@ -1028,7 +1033,7 @@ async def consult_options(
         raise ValueError("--source-ref requires --cite, --cite-read or --cite-json")
     if source_workspace and (source_ref is not None or not (cite or cite_read or cite_json)):
         raise ValueError("Use --source-workspace with --cite, --cite-read or --cite-json and without --source-ref")
-    anonymous_sources = None
+    anonymous_sources = worktree_evidence = None
     evidence, source_budget = None, None
     try:
         if swarm or finding:
@@ -1041,8 +1046,12 @@ async def consult_options(
         if blind_swarm:
             swarm_packet = evidence
             evidence, anonymous_sources = freeze_blind_swarm(evidence)
+        if worktrees is not None and worktree_base is not None and (preview_only or expected_evidence is not None):
+            worktree_evidence = await asyncio.to_thread(
+                worktrees.council_packet, worktree, worktree_base, worktree_head, verification or [], pin=False,
+            )
     except ValueError as exc:
-        if expected_evidence is not None and (blind_swarm or swarm_edit):
+        if expected_evidence is not None and (blind_swarm or swarm_edit or worktree):
             raise CouncilEvidenceChanged(f"Council evidence changed since preview. {exc}") from exc
         raise
     if blind_swarm or swarm_edit:
@@ -1063,8 +1072,9 @@ async def consult_options(
     if decision_method is not None:
         validate_method_inputs(decision_method, source_packet, seats, moderator)
     evidence_preview = (
-        preview_evidence(evidence, source_packet, blind_swarm=anonymous_sources)
-        if (preview_only or expected_evidence is not None) and (evidence is not None or source_packet is not None)
+        preview_evidence(evidence, source_packet, blind_swarm=anonymous_sources, worktree=worktree_evidence)
+        if (preview_only or expected_evidence is not None)
+        and (evidence is not None or source_packet is not None or worktree_evidence is not None)
         else None
     )
     if expected_evidence is not None:
@@ -1123,9 +1133,15 @@ async def consult_options(
             **({"evidence_preview": evidence_preview} if evidence_preview else {}),
         }
     if worktrees is not None:
-        evidence = await asyncio.to_thread(
-            worktrees.council_packet, worktree, worktree_base, worktree_head, verification or [],
-        )
+        try:
+            evidence = await asyncio.to_thread(
+                worktrees.council_packet, worktree, worktree_base, worktree_head, verification or [],
+                expected=worktree_evidence["sha256"] if worktree_evidence is not None else None,
+            )
+        except ValueError as exc:
+            if expected_evidence is not None:
+                raise CouncilEvidenceChanged(f"Council evidence changed since preview. {exc}") from exc
+            raise
     parent = (
         review_owner(session)
         if evidence_requests or review_between_rounds or pooled or order != "concurrent" or blind_swarm or quorum
@@ -2314,8 +2330,12 @@ async def council_evidence_snapshot(args: str, *, config_path: Path | None = Non
 
 def _preview_run_draft(context, report: dict) -> str:
     """Rebuild a run from parsed values, preserving argument boundaries."""
-    args = ["/council", "run", f"--question={report['question']}"]
-    args.extend(f"--option={value}" for value in report["options"])
+    args = ["/council", "run"]
+    evidence = report["evidence_preview"]
+    pinned = bool(evidence.get("worktree", {}).get("reviewer_profile_sha256"))
+    if not pinned:
+        args.append(f"--question={report['question']}")
+        args.extend(f"--option={value}" for value in report["options"])
     handled = {"question", "question_file", "option", "preview_only", "expected_roster", "expected_evidence", "preset"}
     for parameter in context.command.params:
         if parameter.name in handled or context.get_parameter_source(parameter.name).name == "DEFAULT":
@@ -2334,8 +2354,9 @@ def _preview_run_draft(context, report: dict) -> str:
     inherited = (context.params["blind_swarm"] or context.params["swarm_edit"]) and context.params["budget"] is None
     if inherited and (budget := report["roster_preview"]["budget_id"]):
         args.append(f"--budget={budget}")
-    args.extend(("--expect-roster", report["roster_preview"]["sha256"],
-                 "--expect-evidence", report["evidence_preview"]["sha256"]))
+    if not pinned:
+        args.extend(("--expect-roster", report["roster_preview"]["sha256"]))
+    args.extend(("--expect-evidence", evidence["sha256"]))
     return shlex.join(args)
 
 
@@ -2552,7 +2573,7 @@ async def council_command(
             return "\n".join(lines) or "No council presets configured."
         report = await consult_options(session=session, council_config=section, **context.params)
         if context.params["preview_only"]:
-            if on_evidence_preview and "evidence_preview" in report and context.params["worktree"] is None:
+            if on_evidence_preview and "evidence_preview" in report:
                 return on_evidence_preview(report, _preview_run_draft(context, report))
             return json.dumps(report, ensure_ascii=False, indent=2)
         return format_memo(report)

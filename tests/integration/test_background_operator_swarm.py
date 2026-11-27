@@ -525,6 +525,13 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
         def answer(self, body):
             messages = body["messages"]
             wire = messages[-1]["content"]
+            if isinstance(wire, str) and wire.startswith("{"):
+                packet = json.loads(wire).get("review_evidence", {})
+                if packet.get("schema") == "wairu.worktree.review.v1":
+                    assert packet["paths"] == ["source.txt"] and "+after" in packet["diff"]
+                    assert [receipt["state"] for receipt in packet["verifications"]] == ["passed"]
+                    return json.dumps({"choice": "approve", "rationale": "The committed edit passed its check.",
+                                       "strongest_objection": "Other files were outside scope.", "verification": "Passed."})
             if isinstance(wire, str) and "Should we keep this recorded edit?" in wire:
                 assert "recorded worker edit" in wire and "+after" in wire
                 assert "later owner edit" not in wire and "writer-checkout" not in wire
@@ -680,16 +687,35 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
                 manager = Worktrees(journal, origin)
                 [verification] = manager.show(assignment)["verifications"]
                 assert verification["state"] == "passed" and verification["head"] == head.strip()
-                peer.send(f"/worktree review {revisions} approve --verification {verification['seq']}\r".encode())
+                peer.send(f"/worktree diff {assignment}\r".encode())
+                peer.terminal(b"+after")
+                peer.send(b"v")
+                peer.terminal(b"edit-review")
+                peer.send(b"\r")
+                peer.terminal(b"Committed worktree diff and checks")
+                peer.send(b"\x1b[B\x1b[B\r")
+                peer.terminal(b"Start recorded vote")
+                assert len(script.requests) == provider_requests
+                refs = f"refs/wairu/worktrees/{assignment}/advice"
+                assert not replacement.git(origin, "for-each-ref", "--format=%(refname)", refs)
+                peer.send(b"\x1b[B\r")
+                peer.terminal(b"Recommendation")
+                [worktree_council] = [row["id"] for row in journal.streams(jobs.workspace, "council")
+                                      if any(event["kind"] == "council.opened"
+                                             and event["body"].get("review_evidence", {}).get("assignment") == assignment
+                                             for event in journal.replay(jobs.workspace, "council", row["id"]))]
+                peer.send(f"/worktree review {revisions} approve --verification {verification['seq']} "
+                          f"--council {worktree_council}\r".encode())
                 peer.terminal(b"Prepare")
                 [review] = manager.show(assignment)["reviews"]
                 peer.send(f"/worktree prepare {assignment} {review['seq']}\r".encode())
                 peer.terminal(b"Prepared review #")
                 [publication] = manager.show(assignment)["prepared"]
                 assert publication["verifications"] == [verification["seq"]]
+                assert publication["council"]["id"] == worktree_council
                 assert replacement.git(origin, "rev-parse", publication["branch"]) == head
                 assert replacement.git(origin, "rev-parse", "HEAD") == parent
-                assert len(script.requests) == provider_requests
+                assert len(script.requests) == provider_requests + 2
                 (checkout / "source.txt").write_text("later owner edit\n")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
@@ -707,11 +733,13 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
         assert (result["state"], result["head"], result["source"]["receipt"]) == ("committed", head.strip(), receipt)
         from wairu.sessions.council_memo import read_council_memo
 
-        [council] = journal.streams(jobs.workspace, "council")
-        memo = read_council_memo(journal, jobs.workspace, council["id"])
+        memos = {row["id"]: read_council_memo(journal, jobs.workspace, row["id"])
+                 for row in journal.streams(jobs.workspace, "council")}
+        [recorded] = [identifier for identifier, value in memos.items() if "recorded_edit" in value]
+        memo = memos[recorded]
         assert memo["recorded_edit"]["receipt"] == json.loads(diff.stdout)["receipt"]
         assert memo["recorded_edit"]["result_sequence"] == selected["result_sequence"]
-        assert "recorded_edit" not in read_council_memo(journal, jobs.workspace, council["id"], shareable=True)
+        assert "recorded_edit" not in read_council_memo(journal, jobs.workspace, recorded, shareable=True)
         assert sum("Should we keep this recorded edit?" in str(row["body"]["messages"]) for row in script.requests) == 2
 
         if sys.platform.startswith("linux"):
