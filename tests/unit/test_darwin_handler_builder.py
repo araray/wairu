@@ -380,6 +380,19 @@ class TestFixedOrder:
 
 
 class TestOutcomeTelemetry:
+    async def test_checkpoint_failure_blocks_effect_before_invocation(self, tmp_path):
+        from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+        from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage
+
+        recorder = _Recorder()
+        storage = SimpleNamespace(checkpoint=AsyncMock(side_effect=OSError("disk full")))
+        effects = DarwinEffectCheckpoint(storage, tmp_path, "test-fly")
+        run = build_darwin_tool_handler(_make_tool(recorder, name="write_file"))
+        with DarwinUsage(effects=effects).track(), pytest.raises(DarwinStop) as stopped:
+            await run()
+        assert stopped.value.reason == "effect_checkpoint_failed"
+        assert recorder.events == []
+
     async def test_outcomes_match_the_headless_contract(self):
         outcomes: list[dict[str, Any]] = []
         on_outcome = outcomes.append

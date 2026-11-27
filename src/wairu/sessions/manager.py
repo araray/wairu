@@ -379,6 +379,8 @@ class AutonomousSession:
         self._darwin_observability: Optional[Any] = None
         self._darwin_observability_sink: Optional[Any] = None
         self._darwin_observability_cursor = 0
+        self._darwin_effects = None
+        self._darwin_recovery_context = ""
         # W0: shared Grimoire control plane — the runtime owns the layered
         # instance; _grimoire aliases runtime.grimoire (the facade handed to
         # LLMCore.create and every grimoire consumer in this session).
@@ -2125,14 +2127,14 @@ class AutonomousSession:
         if self._darwin_manager is None:
             return self._darwin_unavailable_result()
 
-        from wairu.sessions.darwin_stream import DarwinRunLimit, DarwinUsage, record_darwin_usage
+        from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage, record_darwin_usage
 
-        usage = DarwinUsage(admission=lambda: self._admit_darwin(usage.summary()))
+        usage = DarwinUsage(admission=lambda: self._admit_darwin(usage.summary()), effects=self._darwin_effects)
         try:
             self._darwin_pending_tool_approval = []
             self._reset_darwin_tool_results()
             run_kwargs: dict[str, Any] = {
-                "goal": self.goal,
+                "goal": self._darwin_goal(),
                 "context": prompt_augmentation or None,
                 "max_iterations": 1,
                 "provider_name": self.provider,
@@ -2225,8 +2227,8 @@ class AutonomousSession:
                 result_dict["darwin_observability_events"] = observability_events
             self._apply_darwin_usage(result_dict, usage.summary())
             return result_dict
-        except DarwinRunLimit as stop:
-            result_dict = self._darwin_limit_result(stop.reason)
+        except DarwinStop as stop:
+            result_dict = self._darwin_stop_result(stop.reason, stop.detail)
             self._apply_darwin_usage(result_dict, usage.summary())
             return result_dict
         except Exception as e:
@@ -2252,19 +2254,24 @@ class AutonomousSession:
             return failure
 
     def _admit_darwin(self, unaccounted: dict) -> float | None:
-        from wairu.sessions.darwin_stream import DarwinRunLimit
+        from wairu.sessions.darwin_stream import DarwinStop
 
         remaining = None
         if self.deadline is not None:
             remaining = (self.deadline - datetime.now(self.deadline.tzinfo)).total_seconds()
             if remaining <= 0:
-                raise DarwinRunLimit("deadline")
+                raise DarwinStop("deadline")
         cost = self._total_cost + self._research_check_cost + (unaccounted["estimated_cost_usd"] or 0.0)
         if cost >= self.max_cost_usd:
-            raise DarwinRunLimit("cost_limit")
+            raise DarwinStop("cost_limit")
         return remaining
 
-    def _darwin_limit_result(self, reason: str, *, streaming: bool = False) -> dict:
+    def _darwin_goal(self) -> str:
+        # Darwin's PLAN and THINK read the goal. The cycle's context field is
+        # used by finalization, so recovery evidence must arrive earlier.
+        return "\n\n".join(filter(None, (self.goal, self._darwin_recovery_context)))
+
+    def _darwin_stop_result(self, reason: str, detail: str, *, streaming: bool = False) -> dict:
         state = self._agent_state
         summary = None
         if state is not None:
@@ -2288,6 +2295,7 @@ class AutonomousSession:
         result["needs_escalation"] = False
         result["escalation_message"] = ""
         result["streaming"] = streaming
+        result["response"] = detail
         if summary is not None:
             result["tools_executed"] = self._darwin_tools_executed([summary])
         return result
@@ -2393,7 +2401,7 @@ class AutonomousSession:
 
         from wairu.sessions.darwin_state import bind_darwin_state
         from wairu.sessions.darwin_stream import (
-            DarwinRunLimit, DarwinUsage, record_darwin_usage, stream_cognitive_updates,
+            DarwinStop, DarwinUsage, record_darwin_usage, stream_cognitive_updates,
         )
 
         self._agent_state = bind_darwin_state(
@@ -2401,7 +2409,9 @@ class AutonomousSession:
         )
         previous_iteration = self._agent_state.iteration_count
         accounted = 0
-        usage = DarwinUsage(admission=lambda: self._admit_darwin(usage.summary(accounted)))
+        usage = DarwinUsage(
+            admission=lambda: self._admit_darwin(usage.summary(accounted)), effects=self._darwin_effects,
+        )
 
         self._darwin_pending_tool_approval = []
         self._reset_darwin_tool_results()
@@ -2419,7 +2429,7 @@ class AutonomousSession:
             self._darwin_manager,
             agent_state=self._agent_state,
             session_id=f"fly-{self.session_id}",
-            goal=self.goal,
+            goal=self._darwin_goal(),
             max_iterations=budget,
             provider=self.provider,
             model=self.model,
@@ -2446,9 +2456,9 @@ class AutonomousSession:
                         update = await stream.__anext__()
                 except StopAsyncIteration:
                     return
-                except DarwinRunLimit as stop:
+                except DarwinStop as stop:
                     self._iteration += 1
-                    result = self._darwin_limit_result(stop.reason, streaming=True)
+                    result = self._darwin_stop_result(stop.reason, stop.detail, streaming=True)
                 except Exception as e:
                     logger.exception("Darwin streaming iteration failed")
                     self._iteration += 1

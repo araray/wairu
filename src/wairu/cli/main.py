@@ -941,6 +941,9 @@ def fly(
         "--resume",
         help="Resume from the previous autonomous checkpoint",
     ),
+    skip_unknown_effect: str | None = typer.Option(
+        None, "--skip-unknown-effect", help="Skip this unresolved Darwin invocation after reviewing its effects.",
+    ),
     warm_up: Optional[bool] = typer.Option(
         None,
         "--warm-up/--no-warm-up",
@@ -1004,6 +1007,7 @@ def fly(
         dry_run=dry_run,
         early_config=early_config,
         persona=persona,
+        **({"skip_unknown_effect": skip_unknown_effect} if skip_unknown_effect is not None else {}),
     )
 
 

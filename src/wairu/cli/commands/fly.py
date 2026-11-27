@@ -19,9 +19,10 @@ Features:
 import asyncio
 import json
 import logging
+import os
 import re
 import signal
-from contextlib import aclosing
+from contextlib import ExitStack, aclosing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -33,6 +34,7 @@ from rich.table import Table
 from rich.text import Text
 
 from wairu.sessions.checkpoint_metadata import build_checkpoint_extra
+from wairu.sessions.darwin_effects import EFFECT_STOP_REASONS
 from wairu.tui.components import display_error
 
 logger = logging.getLogger(__name__)
@@ -84,6 +86,7 @@ def fly_command(
     research: bool = False,
     evidence_output: Path | None = None,
     retain_artifacts: bool = False,
+    skip_unknown_effect: str | None = None,
 ) -> None:
     """
     Start autonomous operation with a goal.
@@ -141,6 +144,7 @@ def fly_command(
                 research=research,
                 evidence_output=evidence_output,
                 retain_artifacts=retain_artifacts,
+                **({"skip_unknown_effect": skip_unknown_effect} if skip_unknown_effect is not None else {}),
             )
         )
     except KeyboardInterrupt:
@@ -323,13 +327,19 @@ async def _run_autonomous(
     research: bool = False,
     evidence_output: Path | None = None,
     retain_artifacts: bool = False,
+    skip_unknown_effect: str | None = None,
 ) -> None:
     """
     Run autonomous operation.
 
     This is the main async entry point for autonomous mode.
     """
+    from wairu.sessions.darwin_effects import DarwinEffectCheckpoint, claim_fly_checkpoint
+    from wairu.sessions.darwin_stream import DarwinStop
     from wairu.sessions.manager import SessionManager
+
+    if skip_unknown_effect is not None and (not resume or dry_run):
+        raise ValueError("--skip-unknown-effect requires an executing --resume run.")
 
     # Calculate deadline
     start_time = datetime.now(timezone.utc)
@@ -362,40 +372,41 @@ async def _run_autonomous(
     heartbeat = None
     state_mgr = _create_state_manager(config_path=config)
     resume_state = None
-
-    if state_mgr is not None:
-        try:
-            prev_state = await state_mgr.load()
-            if not prev_state.is_empty:
-                if resume:
-                    resume_state = prev_state
-                    logger.info(
-                        "Resuming autonomous state: session=%s iter=%d",
-                        prev_state.session_id,
-                        prev_state.iteration,
-                    )
-                else:
-                    # Previous state is informational unless --resume is explicit.
-                    logger.info(
-                        "Previous autonomous state found: session=%s iter=%d (starting fresh run)",
-                        prev_state.session_id,
-                        prev_state.iteration,
-                    )
-        except Exception as exc:
-            logger.debug("State load failed (non-fatal): %s", exc)
-
     execution_engine = _resolve_execution_engine(engine, early_config, config)
     warm_up_enabled = _resolve_warm_up(warm_up, early_config, config)
-    if resume_state is not None and not engine:
-        previous_engine = getattr(resume_state, "extra", {}).get("execution_engine")
-        if previous_engine:
-            execution_engine = previous_engine
-
-    resume_session_id = None
-    if resume_state is not None:
-        resume_session_id = getattr(resume_state, "session_id", "") or None
+    checkpoint = ExitStack()
 
     try:
+        effects = None
+        recovery_context = ""
+        previous_extra = {}
+        if state_mgr is not None:
+            if not dry_run:
+                checkpoint.enter_context(claim_fly_checkpoint(state_mgr))
+            prev_state = await state_mgr.load()
+            if not prev_state.is_empty:
+                previous_extra = getattr(prev_state, "extra", {}) or {}
+                if resume:
+                    resume_state = prev_state
+                    if not engine:
+                        execution_engine = previous_extra.get("execution_engine") or execution_engine
+                elif not dry_run and isinstance(pending := previous_extra.get("darwin_effect"), dict) and (
+                    pending.get("state") in ("started", "unknown")
+                ):
+                    raise ValueError(DarwinEffectCheckpoint.review_message(pending))
+        resume_session_id = (getattr(resume_state, "session_id", "") or None) if resume_state else None
+        if not dry_run and resume_state is not None and (
+            previous_extra.get("darwin_effect") or previous_extra.get("darwin_recovered_effects")
+        ):
+            if execution_engine != "darwin" or not resume_session_id:
+                raise ValueError("Resume a Darwin effect checkpoint with its original engine and session.")
+            effects = DarwinEffectCheckpoint(state_mgr, Path.cwd(), resume_session_id)
+            recovery_context = await effects.restore(previous_extra, skip_unknown_effect)
+        elif skip_unknown_effect is not None:
+            raise ValueError("No unresolved Darwin invocation matches --skip-unknown-effect.")
+        if not resume and not dry_run and callable(getattr(type(state_mgr), "start_fresh", None)):
+            state_mgr.start_fresh()
+
         # Create autonomous session
         session = await session_manager.create_autonomous_session(
             goal=goal,
@@ -419,6 +430,16 @@ async def _run_autonomous(
             session.set_research_evidence_observer(research_evidence.observe)
         if resume_state is not None:
             _restore_session_from_state(session, resume_state)
+        if effects is not None and session.execution_engine != "darwin":
+            raise ValueError("Could not start the Darwin engine for this recovered tool invocation.")
+        if not dry_run and session.execution_engine == "darwin":
+            if state_mgr is None:
+                raise ValueError("Darwin Fly needs its checkpoint store before executing tools.")
+            if effects is None:
+                effects = DarwinEffectCheckpoint(state_mgr, Path.cwd(), session.session_id)
+                await effects.initialize()
+            session._darwin_effects = effects
+            session._darwin_recovery_context = recovery_context
 
         if dry_run:
             # In dry run mode, just show the plan
@@ -752,6 +773,9 @@ async def _run_autonomous(
                             )
 
                         termination = result.get("stop_reason")
+                        if termination in EFFECT_STOP_REASONS:
+                            stop_reason = termination
+                            break
                         if termination in ("deadline", "cost_limit"):
                             stop_reason = termination
                             console.print("[yellow]Deadline reached[/yellow]" if termination == "deadline"
@@ -895,6 +919,8 @@ async def _run_autonomous(
             console.print(f"Retained research artifacts · {retained}\n"
                           f"wairu artifact list research {retained} --tui", markup=False)
 
+    except DarwinStop as stop:
+        raise ValueError(stop.detail or stop.reason) from None
     finally:
         # Cleanup: stop heartbeat, close autonomous session, then session manager
         if heartbeat is not None:
@@ -902,9 +928,12 @@ async def _run_autonomous(
                 await heartbeat.stop()
             except Exception:
                 pass
-        if session is not None:
-            await session.close()
-        await session_manager.close()
+        try:
+            if session is not None:
+                await session.close()
+            await session_manager.close()
+        finally:
+            checkpoint.close()
 
 
 def _display_constraints(
@@ -1635,7 +1664,16 @@ def _create_state_manager(
         Configured StateManager, or None.
     """
     try:
-        from llmcore.autonomous.state import StateManager
+        from llmcore.autonomous.state import AutonomousState, StateManager
+        from wairu.sessions.darwin_effects import save_fly_checkpoint
+
+        class FlyStateManager(StateManager):
+            def start_fresh(self) -> None:
+                # Replace the old snapshot only once the new run checkpoints.
+                self._state = AutonomousState()
+
+            async def save(self) -> None:
+                save_fly_checkpoint(self.path, self.state.to_dict())
 
         # Try to read state path from config
         state_path = None
@@ -1647,10 +1685,10 @@ def _create_state_manager(
 
         if state_path is None:
             state_dir = Path.home() / ".local" / "share" / "wairu" / "state"
-            state_dir.mkdir(parents=True, exist_ok=True)
             state_path = str(state_dir / "fly_state.json")
 
-        return StateManager(state_path=state_path)
+        path = Path(os.path.expandvars(os.path.expanduser(str(state_path)))).resolve()
+        return FlyStateManager(state_path=path)
 
     except ImportError:
         logger.debug("StateManager not available (llmcore.autonomous.state)")

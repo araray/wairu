@@ -4,6 +4,8 @@ from typing import Any
 
 from llmcore.agents.cognitive.models import EnhancedAgentState
 
+from wairu.sessions.darwin_effects import EFFECT_STOP_REASONS
+
 _LEGACY_ACTIVITY_KEYS = frozenset({
     "using_activity_fallback",
     "pending_activities_text",
@@ -44,7 +46,7 @@ def bind_darwin_state(state: Any, *, goal: str, session_id: str) -> WairuDarwinS
         state = WairuDarwinState.model_validate(state, from_attributes=True)
     for key in _LEGACY_ACTIVITY_KEYS:
         state.working_memory.pop(key, None)
-    if not state.is_finished and state.termination_reason in ("deadline", "cost_limit"):
+    if not state.is_finished and state.termination_reason in ({"deadline", "cost_limit"} | EFFECT_STOP_REASONS):
         state.termination_reason = None
     if state.pending_tool_call is not None and state.pending_tool_call.name.startswith("activity:"):
         state.pending_tool_call = None

@@ -57,6 +57,7 @@ from wairu.sessions.tool_outcomes import (
 from wairu.sessions.usage import UsageRoute, UsageTally, nonnegative_usd
 
 if TYPE_CHECKING:
+    from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
     from wairu.sessions.mutation_preview import MutationPreview
     from wairu.sessions.trace import TraceRecorder
 
@@ -149,12 +150,13 @@ class _DarwinEffortRoute:
         return await self._manager.chat_completion_with_retry(provider, model=model, **{**kwargs, **self._options})
 
 
-class DarwinRunLimit(BaseException):
+class DarwinStop(BaseException):
     """Unwind to Wairu without being treated as a failed model call by llmcore."""
 
-    def __init__(self, reason: str):
-        super().__init__(reason)
+    def __init__(self, reason: str, detail: str = ""):
+        super().__init__(detail or reason)
         self.reason = reason
+        self.detail = detail
 
 
 class _MeteredDarwinProvider:
@@ -233,7 +235,7 @@ class _MeteredDarwinProviderManager:
                     return await self._manager.chat_completion_with_retry(wrapped, **kwargs)
             except TimeoutError:
                 if deadline.expired():
-                    raise DarwinRunLimit("deadline") from None
+                    raise DarwinStop("deadline") from None
                 raise
 
 
@@ -414,6 +416,7 @@ class DarwinUsage:
         self, tally: UsageTally | None = None, *, trace: TraceRecorder | None = None,
         observer_factory: Callable[..., Any] | None = None,
         admission: Callable[[], float | None] | None = None,
+        effects: DarwinEffectCheckpoint | None = None,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -421,8 +424,11 @@ class DarwinUsage:
         self.observer_factory = observer_factory
         self.failure: dict[str, Any] | None = None
         self._admission = admission
+        self.effects = effects
 
     def admit(self) -> float | None:
+        if self.effects is not None:
+            self.effects.ensure_resolved()
         return self._admission() if self._admission is not None else None
 
     @contextmanager
@@ -858,6 +864,7 @@ def build_darwin_tool_handler(
 
     name = tool_def.name
     implementation = tool_def.handler
+    idempotent = getattr(tool_def, "idempotent", False) is True
     schema = deepcopy(tool_argument_schema(tool_def))
     metadata = darwin_tool_metadata(tool_def)
 
@@ -873,6 +880,7 @@ def build_darwin_tool_handler(
         if (
             tool_def.name != name
             or tool_def.handler is not implementation
+            or (getattr(tool_def, "idempotent", False) is True) != idempotent
             or darwin_tool_metadata(tool_def) != metadata
             or tool_argument_schema(tool_def) != schema
         ):
@@ -891,6 +899,9 @@ def build_darwin_tool_handler(
             _emit_outcome(on_outcome, name, False, False)
             raise
         arguments = deepcopy(arguments)
+        effects = usage.effects if usage is not None and not idempotent else None
+        if effects is not None:
+            effects.check(name, arguments)
 
         # 2. pre_tool — the operator's deterministic veto, before paying for
         # remote moderation.  Only a deliberate block (falsy return) stops
@@ -949,10 +960,13 @@ def build_darwin_tool_handler(
         require_authority()
         if usage is not None:
             usage.admit()
+        receipt = await effects.begin(name, arguments) if effects is not None else None
         if active is not None:
             active.effect_started = True
             active.event("effect.started")
         result = await execute_tool(tool_def, execution_arguments)
+        if receipt is not None:
+            await effects.settle(receipt, result)
         returned = bool(result.get("success"))
         ok = tool_outcome_ok(name, result)
         structured = result.get("result")

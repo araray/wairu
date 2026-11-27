@@ -860,3 +860,92 @@ async def test_fly_darwin_deadline_bounds_provider_wait_and_retries(darwin_provi
     provider.chat_completion.assert_awaited_once()
     assert result["stop_reason"] == "deadline"
     assert result["usage"]["unmetered_attempts"] == 1 and not result["goal_complete"]
+
+
+@pytest.mark.parametrize("settled", [False, True], ids=["during-effect", "after-effect"])
+def test_fly_darwin_recovers_effect_checkpoint_after_process_death(tmp_path, darwin_provider, settled):
+    import os
+    import stat
+    import subprocess
+
+    from wairu.cli.main import app
+
+    provider, config = darwin_provider
+    state = tmp_path / "fly.json"
+    config.write_text(config.read_text() + f"\n[autonomous.state]\npath={json.dumps(str(state))}\n")
+    script = """
+import asyncio
+import os
+import sys
+from pathlib import Path
+from wairu.cli.commands.fly import _create_state_manager
+from wairu.plugins.base import ToolDefinition
+from wairu.sessions.darwin_effects import DarwinEffectCheckpoint, claim_fly_checkpoint
+from wairu.sessions.darwin_stream import DarwinUsage, build_darwin_tool_handler
+
+async def main():
+    state = _create_state_manager(Path(sys.argv[1]))
+    effects = DarwinEffectCheckpoint(state, Path.cwd(), "recovered-fly")
+    target = Path("effect-count")
+
+    async def write(path, content):
+        with target.open("a") as file:
+            file.write("one effect\\n")
+        if sys.argv[2] == "during":
+            os._exit(86)
+        return {"written": True, "revision": "sha256:" + "a" * 64}
+
+    with claim_fly_checkpoint(state):
+        await effects.initialize()
+        handle = build_darwin_tool_handler(ToolDefinition(
+            name="write_file", description="Write local report", parameters={}, handler=write,
+        ))
+        with DarwinUsage(effects=effects).track():
+            await handle(path="effect-count", content="private fixture argument")
+        os._exit(86)
+
+asyncio.run(main())
+"""
+    process = subprocess.run(
+        [sys.executable, "-c", script, str(config), "after" if settled else "during"],
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, cwd=tmp_path, capture_output=True, timeout=35,
+    )
+    assert process.returncode == 86, process.stderr.decode()
+    saved = json.loads(state.read_text())
+    marker = saved["extra"]["darwin_effect"]
+    assert marker["state"] == ("succeeded" if settled else "started")
+    assert stat.S_IMODE(state.stat().st_mode) == 0o600
+    assert "private fixture argument" not in state.read_text()
+
+    command = ["--config", str(config), "fly", "Recover the local report.", "--engine", "darwin",
+               "--provider", "fixture", "--model", "review-model", "--max-iterations", "3", "--no-warm-up"]
+    if not settled:
+        for flags in ([], ["--resume"], ["--resume", "--skip-unknown-effect", "e" * 32]):
+            refused = CliRunner().invoke(app, [*command, *flags])
+            assert refused.exit_code != 0 and marker["id"] in refused.output
+            provider.chat_completion.assert_not_awaited()
+
+    proposed = False
+    worked_from_receipt = []
+
+    async def respond(*, context, tools=None, **kwargs):
+        nonlocal proposed
+        worked_from_receipt.extend(message.content for message in context if isinstance(message.content, str))
+        if not proposed and any(tool.name == "write_file" for tool in tools or []):
+            proposed = True
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "type": "function", "id": "new-provider-call-id", "function": {
+                    "name": "write_file",
+                    "arguments": '{"path":"effect-count","content":"private fixture argument"}',
+                },
+            }]}}
+        return {"message": {"role": "assistant", "content": "Final Answer: Recovered the tool evidence."}}
+
+    provider.chat_completion.side_effect = respond
+    flags = ["--resume", *([] if settled else ["--skip-unknown-effect", marker["id"]])]
+    recovered = CliRunner().invoke(app, [*command, *flags])
+    assert recovered.exit_code == 0, recovered.output
+    assert "Recovered the tool evidence." in recovered.output
+    assert proposed and any(marker["id"] in message for message in worked_from_receipt)
+    assert any("This exact invocation was covered by Darwin recovery." in message for message in worked_from_receipt)
+    assert (tmp_path / "effect-count").read_text() == "one effect\n"
