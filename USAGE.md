@@ -4773,6 +4773,24 @@ the same override to launch Darwin from a recording-enabled profile.
 `wairu run --resume-turn ID` reopens the saved turn with recording enabled.
 Headless `wairu -p` uses its own `--record-turn` option.
 
+#### Require verification in the terminal
+
+```sh
+wairu-next run --require-check 'python -m pytest -q'
+```
+
+This starts recorded Lite and asks the model to propose that exact local
+command after its other tool work. Review and approve the verifier as you
+would any other shell call. Wairu shows the recorded exit beside the answer.
+If the check fails or lacks a confirmed passing exit, the turn stays
+unverified and queued follow-ups pause. Read the outcome again with
+`/usage last` or inspect the command and its output with `/tools checks`.
+
+The flag applies to new coding turns in this launch. Planning turns use their
+read-only catalog. Use `wairu-next run --resume-turn ID` to reopen an interrupted
+turn with its saved verifier and approval. A recorded shell exit is reused on
+recovery. The command is sent to the model and stored in the private journal.
+
 #### Generate workspace instructions
 
 Run `/init` after selecting a model. Wairu inspects the project and proposes

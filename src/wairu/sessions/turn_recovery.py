@@ -12,6 +12,11 @@ from wairu.sessions.journal import UninitializedJournal
 from wairu.sessions.mcp_recovery import resolvable_mcp_effect
 from wairu.sessions.recorded_provider import provider_outcome_lines, provider_outcomes_in
 from wairu.sessions.recorded_throttle import throttle_retry_status
+from wairu.sessions.required_check import (
+    required_check_failed,
+    required_check_report,
+    required_check_summary,
+)
 from wairu.sessions.shell_recovery import resolvable_shell_effect
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.turn_cancellation import cancellation_requested_in
@@ -148,6 +153,8 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         approvals=approvals, approved=approved, questions=questions, effects=effects,
         context=context, blocked=blocked, settled_tools=len(turn.results),
     )
+    if check := required_check_report(turn, pending=turn.closed is None):
+        snapshot["required_check"] = check
     if (route := recorded_turn_route(turn)) and ("provider" in route or "pool" in route):
         snapshot["recorded_route"] = route
         startup = recorded_startup_provider(turn)
@@ -195,6 +202,8 @@ _PHASE_LABELS = {
 
 def describe_recovery_phase(snapshot):
     phase = snapshot.get("phase", "provider" if snapshot.get("recovery") else "ready")
+    if phase == "closed" and required_check_failed(snapshot.get("required_check")):
+        return "Turn closed · verification incomplete"
     if snapshot.get("saved_reply"):
         return "Saved reply awaiting recovery"
     if snapshot.get("credential_rejected"):
@@ -328,6 +337,8 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
     phase = snapshot.get("phase", "provider" if snapshot.get("recovery") else "ready")
     live = snapshot.get("coordinator_active")
     lines = [f"Turn {ident} · review through #{at}", describe_recovery_phase(snapshot)]
+    if check := snapshot.get("required_check"):
+        lines.append(f"Required shell check · {required_check_summary(check)}")
     if route := snapshot.get("recorded_route"):
         label, value = recorded_route_row(route)
         lines.append(f"{label} · {value}")

@@ -5,6 +5,7 @@ import re
 from typing import Any
 
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.required_check import required_check_summary
 
 LEGACY_REPEATED_TOOL_FAILURE_POLICY = 1
 REPEATED_TOOL_FAILURE_POLICY = 2
@@ -70,6 +71,8 @@ def recorded_reply_notices(result: dict):
         yield tool_limit_notice(limit)
     if result.get("output_truncated"):
         yield OUTPUT_LIMIT_NOTICE
+    if check := result.get("required_check"):
+        yield f"Required shell check {required_check_summary(check)}."
 
 
 def output_limited_answer(step: dict) -> bool:

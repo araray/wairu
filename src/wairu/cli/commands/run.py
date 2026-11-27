@@ -30,6 +30,7 @@ from rich.text import Text
 from wairu.credentials import SessionProviderKeys
 from wairu.exceptions import ConfigurationError, SessionError
 from wairu.repl.session import FreshConversation, REPLSession, normalize_engine
+from wairu.sessions.required_check import valid_check_command
 from wairu.sessions.session_history import SessionSelection
 from wairu.tui.components import display_error, display_welcome
 
@@ -120,6 +121,7 @@ def run_command(
     route: str | None = None,
     response_schema: "ResponseSchema | None" = None,
     tool_round_limit: int | None = None,
+    required_check: str | None = None,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -147,6 +149,14 @@ def run_command(
         resume_session: Reopen a recorded conversation by ID in this workspace.
         next_profile: Default to Lite recording, scoped instructions and terminal AVUI.
     """
+    if required_check is not None:
+        if not valid_check_command(required_check):
+            raise ConfigurationError("--require-check requires a nonempty command of at most 8192 characters.")
+        if record_turns is False or (engine is not None and normalize_engine(engine) != "lite"):
+            raise ConfigurationError("--require-check requires recorded Lite.")
+        if resume_turn is not None:
+            raise ConfigurationError("Omit --require-check with --resume-turn. The pending turn uses its saved verifier.")
+        engine, record_turns = "lite", True
     if continue_session or resume_session is not None:
         from wairu.sessions.journal import default_journal
         from wairu.sessions.session_history import UnknownRecordedSession, browse_sessions, select_session
@@ -276,6 +286,7 @@ def run_command(
                 **({"budget": budget} if budget is not None else {}),
                 **({"pool": pool} if pool is not None else {}),
                 **({"response_schema": response_schema} if response_schema is not None else {}),
+                **({"required_check": required_check} if required_check is not None else {}),
                 **({"tool_round_limit": tool_round_limit} if tool_round_limit is not None else {}),
                 **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
                 **({"trace_workers": True} if trace_workers else {}),
@@ -349,6 +360,7 @@ async def _run_interactive(
     response_schema: "ResponseSchema | None" = None,
     scoped_instructions_default: bool = False,
     tool_round_limit: int | None = None,
+    required_check: str | None = None,
 ) -> SessionSelection | FreshConversation | None:
     """
     Run the interactive session.
@@ -518,6 +530,7 @@ async def _run_interactive(
         **({"record_turns": True} if record_turns else {}),
         **({"scoped_instructions_default": True} if scoped_instructions_default else {}),
         **({"response_schema": response_schema} if response_schema is not None else {}),
+        **({"required_check": required_check} if required_check is not None else {}),
         **({"tool_round_limit": tool_round_limit} if tool_round_limit is not None else {}),
         **({"resume_turn": receipts} if receipts else {}),
         **({"budget": budget} if budget is not None else {}),

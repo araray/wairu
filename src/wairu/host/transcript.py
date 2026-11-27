@@ -42,6 +42,7 @@ _TEXT_COLUMN = f"""
 _RECORD_COLUMNS = f"""
     seq, at, kind, {_TEXT_COLUMN} AS text,
     CASE WHEN kind='turn.closed' THEN json_extract(body,'$.response_validation') END AS response_validation,
+    CASE WHEN kind='turn.closed' THEN json_extract(body,'$.required_check') END AS required_check,
     CASE WHEN kind='turn.closed' THEN json_extract(body,'$.tool_stop') END AS tool_stop,
     CASE WHEN kind='turn.closed' THEN json_extract(body,'$.tool_round_limit_reached') END AS tool_round_limit_reached,
     CASE WHEN kind='turn.closed' THEN json_type(body,'$.output_truncated')='true' END AS output_truncated,
@@ -81,6 +82,8 @@ def _record(row):
             record["background_reply"] = True
         if validation is not None:
             record["response_validation"] = validation
+        if row["required_check"]:
+            record["required_check"] = json.loads(row["required_check"])
         if row["tool_stop"] in (TOOL_REJECTED, TOOL_STALLED, TOOL_SYNTHESIS_EMPTY):
             record["tool_stop"] = row["tool_stop"]
         if limit := row["tool_round_limit_reached"]:

@@ -62,6 +62,7 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.deferred_tools import tool_schema_budget_from_config
 from wairu.sessions.journal import contract_digest, default_journal
+from wairu.sessions.required_check import required_check_failed, required_check_report
 from wairu.sessions.response_schema import ResponseSchema, response_failure_text
 from wairu.sessions.session_plans import format_plan, plan_command, plan_document, plan_pin, planning_instruction, read_plan
 from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule, require_guarded_chat
@@ -253,12 +254,14 @@ class REPLSession:
         response_schema: ResponseSchema | None = None,
         scoped_instructions_default: bool = False,
         tool_round_limit: int | None = None,
+        required_check: str | None = None,
     ):
         from wairu.repl.recovery import TurnRecovery
 
         self.config_path = config_path
         self.turn_recovery = TurnRecovery(self)
         self.response_schema = response_schema
+        self.required_check = required_check
         self._tool_round_limit = (
             max_tool_rounds_from_config({"max_tool_rounds": tool_round_limit}) if tool_round_limit is not None else None
         )
@@ -1525,6 +1528,10 @@ class REPLSession:
             plan = await self._session_plan(execution=True)
             planning = plan_pin(plan)
             accepted = plan.get("execution")
+            if self.required_check is not None and not planning:
+                runtime = self._require_grimoire_runtime()
+                system_prompt += "\n\n" + runtime.render("wairu/headless/required_check", command=json.dumps(self.required_check))
+                response_fields["required_check"] = self.required_check
             if planning and not self._tool_dispatcher.supports_planning():
                 raise UnsettledTurn(
                     "planning_unavailable", "Planning requires native tool feedback from the configured llmcore route",
@@ -1861,22 +1868,25 @@ class REPLSession:
                 if receipts.response_schema and turn.structured_output is None:
                     raise ValueError("The structured turn produced no validated outcome")
                 answer = turn.structured_output or {"response": clean_assistant_text(turn.response_text)}
+                check = required_check_report(receipts)
+                incomplete = turn.tool_stop or turn.output_truncated or required_check_failed(check)
 
                 def close_turn(db):
                     if receipts.steering_enabled:
                         require_steering_drained(db, receipts)
-                    if turn.tool_stop or turn.output_truncated:
+                    if incomplete:
                         pause_followups(db, receipts.workspace, receipts.parent)
 
                 try:
                     await receipts.add(
                         "turn.closed", "", turn_id=receipts.id, session_id=self.llmcore_session_id, **answer,
                         **({"budget_id": receipts.budget_id} if receipts.budget_id else {}),
+                        **({"required_check": check} if check else {}),
                         **receipts.question_markers,
                         **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
                         **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
                         **({"output_truncated": True} if turn.output_truncated else {}),
-                        before_insert=close_turn if receipts.steering_enabled or turn.tool_stop or turn.output_truncated else None,
+                        before_insert=close_turn if receipts.steering_enabled or incomplete else None,
                     )
                 except SteeringAdvanced:
                     continue
@@ -1891,7 +1901,9 @@ class REPLSession:
         if reason := closing.get("response_validation", {}).get("reason"):
             return _UnavailableReply(response_failure_text(reason))
         response = closing["response"]
-        return _UnavailableReply(response) if closing.get("tool_stop") or closing.get("output_truncated") else response
+        if closing.get("tool_stop") or closing.get("output_truncated") or required_check_failed(closing.get("required_check")):
+            return _UnavailableReply(response)
+        return response
 
     @property
     def has_turn_to_resume(self) -> bool:
@@ -2805,6 +2817,8 @@ class REPLSession:
             )
         if normalized != "lite" and self.reasoning_effort is not None:
             return False, "Use /effort default before switching away from Lite."
+        if normalized != "lite" and self.required_check is not None:
+            return False, "The required shell check uses recorded Lite."
         # darwin/auto both need a working Darwin manager; lite never does.
         if normalized in ("darwin", "auto") and not self.darwin_available:
             reason = (

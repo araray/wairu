@@ -1570,6 +1570,103 @@ def test_required_shell_check_controls_the_headless_exit(workspace, case):
     assert (workspace / "checks").read_text() == "file checked\n"
 
 
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, monkeypatch, exit_code):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import ApprovalScript, Peer, record_edit_decision, review_verifier, wairu_status
+
+    from wairu.host.transcript import read_conversation
+    from wairu.repl.transcript import recorded_turn_rows
+    from wairu.sessions.session_history import recorded_transcript_ranges
+
+    workspace = tmp_path / "checkout"
+    counter = tmp_path / "verifier-runs"
+    fixture.seed(workspace, verifier_counter=counter)
+    if exit_code:
+        with (workspace / "verify.py").open("a") as verifier:
+            verifier.write(f"raise SystemExit({exit_code})\n")
+    before = fixture.snapshot(workspace)
+    before_git = fixture.git_state(workspace)
+    script = ApprovalScript("wairu", workspace, counter, "allow")
+    verifier = script.steps[2][1]["command"]
+    outcome = "failed" if exit_code else "passed"
+    line = f"{outcome} (exit {exit_code})".encode()
+
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"),
+                   DEEPSEEK_API_KEY=fixture.KEY)
+        config = Path(flags[1])
+        profile = config.read_text().replace('default_provider="deepseek"', 'default_provider="offline-startup"')
+        config.write_text('[wairu]\ndefault_provider="offline-startup"\n' + profile.replace(f'api_key="{fixture.KEY}"\n', ""))
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        command = [str(entry), *flags[:2], "run"]
+
+        with Peer([*command, "--require-check", verifier, "--session", "owner"], env, workspace, 55,
+                  tmp_path / "required-check.log") as peer:
+            peer.terminal(b"No active model. Use /model")
+            peer.terminal(b"Enter sends")
+            peer.send(f"/model deepseek:{fixture.MODEL}\r".encode())
+            peer.terminal(b"Route selected")
+            peer.send(fixture.PROMPT.encode() + b"\r")
+            peer.terminal(b"/allow 1")
+            record_edit_decision(script, before, before_git, "allow", "/allow 1")
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"/allow 2")
+            [stream] = journal.streams(str(workspace), "coding")
+            turn_id = stream["id"]
+            pending = CodingReceipts(journal, str(workspace), turn_id, parent="owner")
+            pending.load()
+            assert pending.opened["required_check"] == verifier
+            assert pending.status()["required_check"]["status"] == "pending"
+            [approval] = pending.pending_approval_requests()
+            assert workspace.joinpath("quote.py").read_text() == fixture.EXPECTED and not counter.exists()
+            if not exit_code:
+                peer.kill()
+            else:
+                review_verifier(script, "/allow 2")
+                peer.send(b"/allow 2\r")
+                peer.terminal(b"Required shell check " + line)
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+
+        if not exit_code:
+            with Peer([*command, "--resume-turn", turn_id], env, workspace, 45,
+                      tmp_path / "resumed-check.log") as peer:
+                peer.terminal(b"/allow 1")
+                pending.load()
+                assert list(pending.pending_approval_requests()) == [approval]
+                review_verifier(script, "/allow 1")
+                peer.send(b"/allow 1\r")
+                peer.terminal(b"Required shell check " + line)
+                peer.send(b"/usage last\r")
+                peer.terminal(b"Required shell check")
+                peer.terminal(line)
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+
+        summary = wairu_status(entry, env, tmp_path, workspace, 20, "usage", turn_id, "--json")
+        code, expired, output, error = fixture.invoke(entry, [*flags[:2], "session", "show", "owner"], env, workspace, 20)
+        assert code == 0 and not expired, error.decode(errors="replace")
+        [reply] = json.loads(output)["turns"]
+        check = reply["required_check"]
+        assert check == summary["required_check"] and check["status"] == outcome and check["exit_code"] == exit_code
+        [history] = recorded_transcript_ranges(journal, str(workspace), "owner", pending.opened["llmcore_session_id"])
+        restored = list(recorded_turn_rows(history))[-1]
+        assert restored["required_check"] == check and (restored.get("kind") == "diagnostic") == bool(exit_code)
+        with journal.transaction() as db:
+            transcript = read_conversation(db, str(workspace), turn_id, 0, None, 256)
+        [closing] = [row for row in transcript["records"] if row["kind"] == "turn.closed"]
+        assert closing["required_check"] == check
+        assert verifier not in json.dumps(check)
+        assert counter.read_text() == "verified\n" and script.checks == list(fixture.MAIN_STEPS) and not script.failures
+
+
 @pytest.mark.parametrize(
     ("mode", "returncode", "response"),
     [("success", 0, "Verified the edit."), ("nonzero", 7, "Verifier exited with code 7."),

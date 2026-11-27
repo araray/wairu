@@ -17,6 +17,7 @@ from uuid import UUID
 from wairu import __version__
 from wairu.sessions.context_observation import read_live_context, read_saved_context
 from wairu.sessions.provider_tool_usage import saved_provider_usage
+from wairu.sessions.required_check import required_check_summary
 from wairu.sessions.usage import (
     TokenDetails, UsageRoute, UsageTally, estimate_route_cost, format_reported_fees, format_token_sources, nonnegative_usd,
 )
@@ -1031,6 +1032,8 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
         rows.append(recorded_route_row(route))
     if limit := report.get("tool_round_limit_reached"):
         rows.append(("Tool round limit", f"Reached at step {limit} · tools disabled for the final response"))
+    if check := report.get("required_check"):
+        rows.append(("Required shell check", required_check_summary(check)))
     counts = report["model_requests"].copy()
     reply = await read_pending_model_usage(client, journal, workspace, parent, report["pending_reply"])
     if reply:

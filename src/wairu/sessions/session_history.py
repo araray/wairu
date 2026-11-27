@@ -428,7 +428,7 @@ def show_session(journal, workspace: str, parent: str, *, limit: int = 8, cursor
                     JOIN events reply ON reply.rowid=turns.position
                     WHERE state='settled' AND turns.position<:after ORDER BY turns.position DESC LIMIT :limit
                 """, args).fetchall() if limit else ()
-                selected = [dict(row) for row in reversed(rows[:limit])]
+                selected = [_reply_row(row) for row in reversed(rows[:limit])]
                 steering = delivered_steering(db, workspace, [row["turn_id"] for row in selected])
                 _attach_tool_previews(db, workspace, selected, through)
                 next_cursor = _encode_cursor(scope, snapshot, rows[limit - 1]["position"]) if len(rows) > limit else None
@@ -481,8 +481,16 @@ def _reply_outcome_columns(source):
         json_extract({source}.body,'$.response_validation.reason') AS response_validation_reason,
         json_extract({source}.body,'$.tool_stop') AS tool_stop,
         json_extract({source}.body,'$.tool_round_limit_reached') AS tool_round_limit_reached,
-        CASE WHEN json_type({source}.body,'$.output_truncated')='true' THEN 1 END AS output_truncated
+        CASE WHEN json_type({source}.body,'$.output_truncated')='true' THEN 1 END AS output_truncated,
+        json_extract({source}.body,'$.required_check') AS required_check
     """
+
+
+def _reply_row(row):
+    reply = dict(row)
+    if check := reply.pop("required_check"):
+        reply["required_check"] = json.loads(check)
+    return reply
 
 
 def select_session(journal, workspace: str, parent: str) -> SessionSelection:
@@ -526,7 +534,7 @@ def recorded_display_turns(journal, workspace: str, parent: str, session_id: str
             turns = [row["turn_id"] for row in rows]
             steering = delivered_steering(db, workspace, turns)
             tool_texts = settled_tool_texts(db, workspace, turns) if include_tool_texts else {}
-            return [{**dict(row), "steering": steering.get(row["turn_id"], ()),
+            return [{**_reply_row(row), "steering": steering.get(row["turn_id"], ()),
                      "tool_texts": tool_texts.get(row["turn_id"], ())} for row in rows]
     except (FileNotFoundError, UninitializedJournal):
         return []
@@ -562,7 +570,7 @@ def recorded_transcript_ranges(journal, workspace: str, parent: str, session_id:
                     AND json_type(attempt.body,'$.fork_boundary')='object'
                 ORDER BY opening.rowid
             """, (workspace, parent, session_id, session_id))
-            ranges = [dict(row) for row in rows]
+            ranges = [_reply_row(row) for row in rows]
             turns = [row["turn_id"] for row in ranges]
             steering = delivered_steering(db, workspace, turns)
             tool_texts = settled_tool_texts(db, workspace, turns)

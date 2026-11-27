@@ -1,17 +1,30 @@
-"""Derive a headless verification outcome from the recorded local shell exit."""
+"""Derive a verification outcome from the recorded local shell exit."""
 
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.tool_outcomes import shell_exit_details
 
 EXIT_REQUIRED_CHECK_FAILED = 9
 REQUIRED_CHECK_TURN_VERSION = 27
+INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 28
 
 
 def valid_check_command(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip()) and "\0" not in value and len(value) <= 8192
 
 
+def required_check_failed(report: dict | None) -> bool:
+    return report is not None and report["status"] != "passed"
+
+
+def required_check_summary(report: dict) -> str:
+    state = report["status"].replace("_", " ")
+    if "exit_code" in report:
+        state += f" (exit {report['exit_code']})"
+    return state
+
+
 def required_check_report(turn, *, pending: bool = False) -> dict | None:
+    from wairu.sessions.tool_outcomes import shell_exit_details
+
     command = turn.opened.get("required_check")
     if command is None:
         return None

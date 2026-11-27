@@ -8,6 +8,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from wairu.sessions.coding_receipts import CodingReceipts, pending_interactive_in
 from wairu.sessions.journal import JournalConflict, UninitializedJournal
+from wairu.sessions.required_check import required_check_failed
 
 ROUNDS_PER_RUN = 4
 MAX_OBJECTIVE_BYTES = 4096
@@ -66,7 +67,8 @@ class ConversationGoal:
             return goal["state"]
         if turn is not None:
             if turn.cancelled or turn.archived or (
-                turn.closed and (turn.closed.get("tool_stop") or turn.closed.get("output_truncated"))
+                turn.closed and (turn.closed.get("tool_stop") or turn.closed.get("output_truncated")
+                                 or required_check_failed(turn.closed.get("required_check")))
             ):
                 return "stopped"
             if turn.closed is None:
@@ -111,7 +113,8 @@ class ConversationGoal:
                 body["state"] = "cancelled"
             elif action == "complete":
                 turn = self._latest(db, previous)
-                if not turn or not turn.closed or turn.closed.get("tool_stop") or turn.closed.get("output_truncated"):
+                if (not turn or not turn.closed or turn.closed.get("tool_stop") or turn.closed.get("output_truncated")
+                        or required_check_failed(turn.closed.get("required_check"))):
                     raise ValueError("Complete the goal after reviewing a settled round.")
                 body["state"] = "completed"
             else:

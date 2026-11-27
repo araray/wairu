@@ -268,6 +268,7 @@ def _read_turn_usage(journal, workspace, parent, turn_id):
                 if "provider_tool_usage" in result:
                     tool, calls = read_tool_usage(result)
                     tools.extend((tool, call) for call in calls)
+            check = snapshot.get("required_check")
             return {
                 "turn_id": turn.id, "through_seq": turn.tail, "phase": describe_recovery_phase(snapshot),
                 "recorded_route": snapshot.get("recorded_route"),
@@ -277,6 +278,7 @@ def _read_turn_usage(journal, workspace, parent, turn_id):
                 "model_request_timing": model_timing, "journal_span_us": journal_span,
                 "wall_timing": wall_timing, "first_stream_text_timing": _first_text_stats(db, turn, request_records),
                 "tool_activity": tool_activity,
+                **({"required_check": check} if check else {}),
                 **({"tool_round_limit_reached": limit} if (limit := turn.tool_round_limit_reached) is not None else {}),
                 "pending_reply": pending_saved_reply(turn, snapshot) if requests.get("unconfirmed") else None,
                 "tools": tools, "budget_id": turn.budget_id, "spending": snapshot.get("spending"),

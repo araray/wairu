@@ -36,7 +36,12 @@ from wairu.sessions.journal import (
 )
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION, compact_mcp_feedback, valid_mcp_inline_output, valid_mcp_output
 from wairu.sessions.mcp_recovery import MCP_OWNER_RESULT, validate_mcp_owner_result
-from wairu.sessions.required_check import REQUIRED_CHECK_TURN_VERSION, required_check_report, valid_check_command
+from wairu.sessions.required_check import (
+    INTERACTIVE_REQUIRED_CHECK_TURN_VERSION,
+    REQUIRED_CHECK_TURN_VERSION,
+    required_check_report,
+    valid_check_command,
+)
 from wairu.sessions.shell_recovery import SHELL_OWNER_RESULT, matches_local_shell, validate_shell_owner_result
 from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
 from wairu.sessions.patch_undo import single_edit_undo_token
@@ -510,8 +515,17 @@ class CodingReceipts(JournalWriter):
                     or not valid_check_command(body.get("required_check"))
                 ):
                     raise ValueError("Invalid recorded headless check")
+            elif version == INTERACTIVE_REQUIRED_CHECK_TURN_VERSION:
+                version = body.get("required_check_profile_version")
+                if (
+                    self.stream_category != "coding" or not body.get("parent_session") or "plan_policy" in body
+                    or version not in (*_INTERACTIVE_VERSIONS, SWARM_INTERACTIVE_RECEIPT_VERSION, PROGRAM_TURN_VERSION,
+                                       ACP_PROGRAM_TURN_VERSION, TASK_TURN_VERSION, STRUCTURED_INTERACTIVE_TURN_VERSION)
+                    or not valid_check_command(body.get("required_check"))
+                ):
+                    raise ValueError("Invalid recorded interactive check")
             elif {"required_check", "required_check_profile_version"} & body.keys():
-                raise ValueError("Unsupported recorded headless check")
+                raise ValueError("Unsupported recorded shell check")
             structured_interactive = version == STRUCTURED_INTERACTIVE_TURN_VERSION
             if structured_interactive:
                 version = body.get("response_schema_profile_version")
@@ -2004,6 +2018,9 @@ class CodingReceipts(JournalWriter):
         if "response_schema" in body:
             body["response_schema_profile_version"] = version
             version = STRUCTURED_INTERACTIVE_TURN_VERSION
+        if "required_check" in body:
+            body["required_check_profile_version"] = version
+            version = INTERACTIVE_REQUIRED_CHECK_TURN_VERSION
 
         followup = submission if isinstance(submission, BackgroundFollowup) else None
         local_followup = submission if isinstance(submission, Followup) else None
@@ -2106,7 +2123,8 @@ class CodingReceipts(JournalWriter):
 
     @property
     def session_profile(self) -> int | None:
-        return self.opened.get("response_schema_profile_version", self.opened.get("version"))
+        return self.opened.get("response_schema_profile_version",
+                               self.opened.get("required_check_profile_version", self.opened.get("version")))
 
     @property
     def interactive(self) -> bool:

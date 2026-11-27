@@ -395,8 +395,8 @@ def main_callback(
         raise typer.BadParameter("Place --max-tool-rounds after the run subcommand, or use it with --print.")
 
     if require_check is not None:
-        if print_prompt is None and resume_turn is None:
-            raise typer.BadParameter("--require-check requires --print or --resume-turn.")
+        if ctx.invoked_subcommand is not None:
+            raise typer.BadParameter("Place --require-check after the run subcommand, or use it with --print.")
         record_turn |= print_prompt is not None
 
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
@@ -479,6 +479,7 @@ def main_callback(
             **({"effort": effort} if effort is not None else {}),
             **({"route": route} if route is not None else {}),
             **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
+            **({"required_check": require_check} if require_check is not None else {}),
             **({"continue_session": True} if continue_session else {}),
             **({"resume_session": resume_session} if resume_session is not None else {}),
         )
@@ -797,6 +798,9 @@ def run(
     ),
     resume_turn: str | None = typer.Option(None, "--resume-turn", help="Reopen a recorded interactive turn."),
     response_schema: Path | None = typer.Option(None, "--response-schema", help="Require a JSON Schema for new recorded Lite turns."),
+    require_check: str | None = typer.Option(
+        None, "--require-check", metavar="COMMAND", help="Require this local verifier for new coding turns and enable recording.",
+    ),
     continue_session: bool = typer.Option(
         False, "--continue", help="Reopen the latest recorded conversation in this workspace.",
     ),
@@ -845,6 +849,8 @@ def run(
     early_config = ctx.obj.get("early_config", {}) if ctx.obj else {}
     next_profile = (ctx.obj or {}).get("next_profile", False)
     recording = record_turns_enabled(early_config, record_turns, next_profile=next_profile, engine=engine)
+    if require_check is not None:
+        recording = True
     reopening_conversation = continue_session or resume_session is not None
     if record_turns is False and resume_turn is not None:
         raise typer.BadParameter("--no-record-turns conflicts with --resume-turn.")
@@ -890,6 +896,7 @@ def run(
         **({"route": route} if route is not None else {}),
         **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
         **({"response_schema": schema} if schema is not None else {}),
+        **({"required_check": require_check} if require_check is not None else {}),
         **trace_options,
     )
 
