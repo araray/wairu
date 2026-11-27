@@ -524,11 +524,12 @@ class REPLSession:
                 limit=opening["history"]["count"], before_turn=self._resume_coding_turn.id,
             )
             prompt = opening["display_prompt"]
-            if "background_reply" in opening:
+            background = "background_reply" in opening
+            if background:
                 from wairu.sessions.background_questions import background_answer_text
 
                 prompt = background_answer_text(prompt)
-            self._record_turn("user", prompt)
+            self._record_turn("user", prompt, kind="background_answer" if background else None)
             from wairu.repl.transcript import count_prompts
 
             self._turn_count = count_prompts(self._transcript)
@@ -1762,8 +1763,9 @@ class REPLSession:
                 )
 
                 self._persona_overlay_pending = False
-                shown = background_answer_text(display_prompt) if isinstance(submission, BackgroundFollowup) else display_prompt
-                self._record_turn("user", shown)
+                background = isinstance(submission, BackgroundFollowup)
+                shown = background_answer_text(display_prompt) if background else display_prompt
+                self._record_turn("user", shown, kind="background_answer" if background else None)
                 if self._ui is not None:
                     self._ui.attached_prompt(shown)
             self._recorded_pool = receipts.pool
@@ -3766,14 +3768,16 @@ class REPLSession:
                 return " ".join(row["content"].split())[:100]
         return None
 
-    def _record_turn(self, role: str, content: str) -> None:
+    def _record_turn(self, role: str, content: str, *, kind: str | None = None) -> None:
         """Append a conversation turn to the in-memory transcript."""
+        if isinstance(content, _UnavailableReply):
+            kind = "diagnostic"
         self._transcript.append(
             {
                 "role": role,
                 "content": content,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                **({"kind": "diagnostic"} if isinstance(content, _UnavailableReply) else {}),
+                **({"kind": kind} if kind is not None else {}),
             }
         )
 

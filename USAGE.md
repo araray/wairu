@@ -7681,6 +7681,15 @@ line and column range. A dependency hit also rechecks the imported files.
 Run the search again if any of those sources changed. The quote stays in the
 draft until you send it.
 
+### Recall recent prompts in AVUI
+
+Press `Alt+Up` to recall an earlier prompt. Press `Alt+Down` to move forward
+through prompt history and return to the draft you were editing. Reopening
+a conversation restores its recent saved prompt text for recall. Slash commands,
+steering, and background answers are excluded from this restored history.
+Recalled text enters the composer and waits for Enter. Images can be staged again
+separately.
+
 ### Edit a draft in an external editor
 
 Press `Ctrl+G` in the main AVUI composer on POSIX. The editor opens the current

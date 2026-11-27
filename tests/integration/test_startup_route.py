@@ -95,6 +95,15 @@ def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(
         assert len(closed) == 1 and closed[0]["response"] == "Wairu route verified."
         with Peer([*call, *run_flags, "--continue"], env, tmp_path, 65, tmp_path / "next-reopen.log") as peer:
             peer.terminal(b"Wairu route verified.")
+            if entry_name == "wairu-next" and provider == "deepseek":
+                scratch = b"Keep this unsent follow-up."
+                peer.send(scratch)
+                peer.terminal(scratch)
+                peer.send(b"\x1b[1;3A")
+                peer.terminal(draft)
+                peer.send(b"\x1b[1;3B")
+                peer.terminal(scratch)
+                peer.send(b"\x7f" * len(scratch))
             peer.send(b"/model show\r")
             peer.terminal(f"{provider}:{model}".encode())
             if provider == "deepseek":

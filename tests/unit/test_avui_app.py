@@ -35,6 +35,39 @@ async def wait_for(check):
             await asyncio.sleep(0.01)
 
 
+async def test_reopened_avui_recalls_only_user_prompts_and_restores_the_unsent_draft():
+    class Session(ReviewSession):
+        def get_transcript(self):
+            return [
+                {"role": "user", "content": "Earlier message\nSecond line"},
+                {"role": "assistant", "content": "Provider reply"},
+                {"role": "user", "content": "/provider add fixture"},
+                {"role": "user", "content": "New request"},
+                {"role": "user", "content": "Background answer", "kind": "background_answer"},
+                {"role": "user", "content": "Change direction", "kind": "steering"},
+            ]
+
+        async def _chat(self, prompt):
+            pytest.fail("History recall must leave the text unsent")
+
+    backend = HeadlessBackend()
+    host = WairuAvui(Session(), backend)
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.composer.set_text("An unsent draft")
+        for expected in ("New request", "Earlier message\nSecond line"):
+            assert host.composer.history_previous()
+            assert host.composer.value == expected
+        for expected in ("New request", "An unsent draft"):
+            assert host.composer.history_next()
+            assert host.composer.value == expected
+        assert not host.composer.history_next()
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_shell_recovery_records_the_observation_reviewed_in_avui(tmp_path, monkeypatch):
     from wairu.repl.recovery import TurnRecovery
     from wairu.sessions.coding_receipts import CodingReceipts

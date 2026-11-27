@@ -1,4 +1,4 @@
-"""Edit an unsent AVUI draft with a local terminal editor."""
+"""Edit AVUI drafts and recall prompts from the current conversation."""
 
 import asyncio
 import os
@@ -11,11 +11,14 @@ from threading import current_thread, main_thread
 
 from avui import LifecycleError
 from avui.runtime import RuntimeSessionError
+from avui.text import ControlPolicy, SanitizeOptions, sanitize
 from avui.widgets import DEFAULT_COMPOSER_PASTE_BYTES, AgentComposer, AgentComposerConfig
 
 from wairu.workspace_instructions import read_regular_prefix
 
 _MAX_DRAFT_BYTES = DEFAULT_COMPOSER_PASTE_BYTES
+_RESTORED_PROMPTS = 100
+_RESTORED_PROMPT_BYTES = 1024 * 1024
 
 
 def _editor_argv(command):
@@ -86,6 +89,28 @@ class DraftComposer(AgentComposer):
         self._editor_override = None
         self._editor_task = None
         self._editor_key = None
+
+    def restore_prompt_history(self, transcript):
+        """Seed local recall with bounded, editable text from saved user turns."""
+        recent = []
+        remaining = _RESTORED_PROMPT_BYTES
+        options = SanitizeOptions(control=ControlPolicy.DROP, preserve_tabs=True)
+        for row in reversed(transcript):
+            text = row.get("content")
+            if (row.get("role") != "user" or row.get("kind") is not None or not isinstance(text, str)
+                    or not text.strip() or text.lstrip().startswith("/")):
+                continue
+            size = len(text.encode("utf-8"))
+            if size > _MAX_DRAFT_BYTES or sanitize(text, options) != text:
+                continue
+            if size > remaining:
+                break
+            recent.append(text)
+            remaining -= size
+            if len(recent) == _RESTORED_PROMPTS:
+                break
+        if recent:
+            self.import_history(recent[::-1])
 
     def on_mount(self):
         super().on_mount()

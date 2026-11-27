@@ -4238,7 +4238,9 @@ class WairuAvui:
                     self.notices.announce("Recovered draft is in prompt history. Press Up from an empty prompt.")
 
     async def run(self, *, draft: str = ""):
-        for row in self.session.get_transcript():
+        transcript = self.session.get_transcript()
+        self.composer.restore_prompt_history(transcript)
+        for row in transcript:
             self._append_transcript_row(row)
         self.session.attach_ui(self)
         if self.followups.store is not None:

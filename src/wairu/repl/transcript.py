@@ -38,7 +38,10 @@ def count_prompts(rows) -> int:
 
 def recorded_turn_rows(turn: dict) -> Iterable[dict]:
     prompt = background_answer_text(turn["prompt"]) if turn["background"] else turn["prompt"]
-    yield _row("user", prompt, turn["asked_at"])
+    row = _row("user", prompt, turn["asked_at"])
+    if turn["background"]:
+        row["kind"] = "background_answer"
+    yield row
     for message in turn.get("tool_texts", ()):
         yield tool_text_row(message, turn["turn_id"])
     for message in turn.get("steering", ()):

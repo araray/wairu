@@ -463,7 +463,7 @@ class REPLCommandHandler:
             "[bold]Tips[/bold]",
             "• Just type normally to chat with the assistant",
             "• Use Tab for completion and /help COMMAND for syntax",
-            "• Use ↑/↓ arrows to navigate history",
+            "• Recall input with Alt+Up/Alt+Down in AVUI or ↑/↓ in the classic terminal",
             "• Press Ctrl+D to exit",
         ]
         return "\n".join(lines)
