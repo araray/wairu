@@ -491,6 +491,9 @@ async def test_openrouter_chat_uses_the_catalog_of_its_configured_gateway(tmp_pa
         session = REPLSession(config_path=config, provider="gateway", model="gateway/chat", enable_tui=False)
         await session.initialize()
         try:
+            with pytest.raises(ValueError, match="effort offered"):
+                await apply_route(session, provider="gateway", model="gateway/chat", effort="high")
+            assert not catalogs
             assert await session._run_cognitive_cycle("Use the configured gateway.") == "Wairu route verified."
         finally:
             await session.cleanup()
@@ -685,6 +688,7 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
     model = "team/model-without-a-bundled-card"
     levels = ["high", "none", "other-vendor-setting"]
     catalog_requests = []
+    reject_catalog = True
     fake = Script(use_tool=True)
     if backend == "sdk":
         original_completion = replacement.completion
@@ -704,6 +708,9 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
             assert self.path.startswith("/v1/models?")
             assert self.headers.get("Authorization") is None
             catalog_requests.append(self.path)
+            if reject_catalog:
+                self.send(503, "application/json", '{"error":"fixture catalog unavailable"}')
+                return False
             body = {"data": [{"id": model, "reasoning": {"supported_efforts": levels}}] if levels else []}
             self.send(200, "application/json", json.dumps(body))
             return False
@@ -729,16 +736,33 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
             real_sdk = sdk.OpenRouter
             monkeypatch.setattr(sdk, "OpenRouter", lambda **kwargs: real_sdk(**kwargs, server_url=f"{base}/v1"))
         (tmp_path / "source.txt").write_text("Evidence from the source file.\n")
-        session = REPLSession(config_path=config, provider="openrouter", model="fixture-default", enable_tui=False,
+        startup_provider = "openrouter" if record else "offline-startup"
+        session = REPLSession(config_path=config, provider=startup_provider, model="fixture-default", enable_tui=False,
                               record_turns=record)
         await session.initialize()
         try:
-            assert session._llmcore.get_provider("openrouter")._backend == backend
+            previous_client = session._llmcore
+            assert (previous_client is not None) is record
             assert effort_choices(session, "openrouter", model) == ("default",)
-            await session.process_input("/provider refresh openrouter")
+            command = f"/model openrouter:{model} --effort"
+            await session.process_input(f"{command} invalid")
+            assert "effort offered" in capsys.readouterr().out
+            assert not catalog_requests
+            await session.process_input(f"{command} high")
+            assert "Could not load models from the configured provider" in capsys.readouterr().out
+            assert session._llmcore is previous_client and session.model == "fixture-default"
+            assert len(catalog_requests) == 1 and not fake.requests
+            reject_catalog = False
+            await session.process_input(f"{command} high")
+            assert "Route selected" in capsys.readouterr().out
+            assert session._llmcore.get_provider("openrouter")._backend == backend
+            assert session.model == model and session.reasoning_effort == "high" and session.listed_effort_required
             assert effort_choices(session, "openrouter", model) == ("default", "none", "high")
+            assert len(catalog_requests) == 2 and not fake.requests
+            await apply_route(session, model="fixture-default", effort="default")
             with pytest.raises(ValueError, match="effort offered"):
                 await apply_route(session, model=model, effort="max")
+            assert len(catalog_requests) == 2
             assert session.model == "fixture-default"
             replies = iter(("openrouter", model, "high"))
 

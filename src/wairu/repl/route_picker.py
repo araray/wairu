@@ -20,6 +20,7 @@ from wairu.repl.model_catalog import (
     discovered_models,
     format_catalog_status,
     has_current_catalog,
+    native_openrouter_catalog_settings,
     provider_config_scope,
     refresh_catalogs,
     session_provider_scope,
@@ -447,6 +448,20 @@ async def check_selected_effort(session) -> bool:
     return session.listed_effort_required
 
 
+async def discover_selected_effort(session, llm, provider: str, model: str, effort: str | None) -> None:
+    """Consult OpenRouter once when an explicit level needs a live catalog."""
+    if effort not in EFFORTS or has_current_catalog(session, provider, llm):
+        return
+    _, instance = _provider(llm, provider)
+    if (_adapter(instance) != "openrouter" or native_openrouter_catalog_settings(instance) is None
+            or effort in model_effort_choices(llm, provider, model)
+            or "reasoning_effort" not in instance.get_supported_parameters(model)):
+        return
+    [listing] = await refresh_catalogs(session, provider, client=llm)
+    if listing.problem:
+        raise ValueError(listing.problem)
+
+
 def model_effort_choices(llm, provider: str, model: str, *, advertised=None) -> tuple[str, ...]:
     _, instance = _provider(llm, provider)
     describe = getattr(instance, "get_supported_parameters", None)
@@ -572,6 +587,9 @@ async def apply_route(session, *, provider: str | None = None, model: str | None
                 from wairu.repl.startup_route import preferred_provider_model
 
                 model = await preferred_provider_model(session, llm, provider)
+            if effort in EFFORTS:
+                route = _validate_route(session, llm, previous, provider, model, "default")
+                await discover_selected_effort(session, llm, route.provider, route.model, effort)
             choice = _validate_route(session, llm, previous, provider, model, effort)
         else:
             from wairu.repl.startup_route import validate_launch_route
@@ -648,12 +666,7 @@ async def apply_worker_route(session, provider: str | None, model: str | None, e
     if provider is None or model is None or not _INSTANCE.fullmatch(provider) or not MODEL_ID.fullmatch(model):
         raise ValueError("Use /secondary-model INSTANCE:MODEL with a configured provider instance.")
     await prepare_provider_selection(session, provider)
-    if (effort != "default" and _adapter(llm.get_provider(provider)) == "openrouter"
-            and not has_current_catalog(session, provider, llm)
-            and effort not in model_effort_choices(llm, provider, model)):
-        [listing] = await refresh_catalogs(session, provider, client=llm)
-        if listing.problem:
-            raise ValueError(listing.problem)
+    await discover_selected_effort(session, llm, provider, model, effort)
     route = detached_route_choice(session, provider, model, effort=effort)
     grant = worker_grant(route.provider, route.model, route.effort)
     pinned = await asyncio.to_thread(swarm.prepare_worker_default, grant)

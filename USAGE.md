@@ -5171,7 +5171,9 @@ provider destination changed, Wairu stops before resending. Use `wairu turn
 show ID` to see the saved selection.
 
 These switches apply to the current conversation. `/model ... --effort LEVEL`
-selects an explicit supported effort in Lite. Wairu remembers explicit route
+selects an explicit supported effort in Lite. When the requested OpenRouter
+level needs live metadata, Wairu checks the model listing before changing routes.
+Wairu remembers explicit route
 choices and the `/model auto` setting for that conversation in the same
 workspace and config profile. Reopen with `wairu run --session ID`, `--resume`,
 `--continue` or `/sessions` to use that preference for new prompts. Explicit

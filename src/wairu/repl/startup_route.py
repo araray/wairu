@@ -24,13 +24,13 @@ from wairu.repl.route_picker import (
     _INSTANCE,
     EFFORTS,
     RouteChoice,
-    _adapter,
     _effort_unavailable,
     _validate_route,
     apply_route,
     close_provider_draft,
     current_route,
     detached_route_choice,
+    discover_selected_effort,
     effort_choices,
     prepare_provider_selection,
     route_request,
@@ -458,13 +458,10 @@ async def validate_launch_route(
         return route, False
     model = route.model
     if scope is None:
-        instance = client.get_provider(provider)
-        if (_adapter(instance) == "openrouter" and "reasoning_effort" in instance.get_supported_parameters(model)
-                and effort not in effort_choices(session, provider, model, draft_client=client)):
-            [result] = await refresh_catalogs(session, provider, client=client)
-            if result.problem:
-                raise ValueError(result.problem)
-            listed_effort = effort in (discovered_efforts(session, provider, model, client) or ())
+        await discover_selected_effort(session, client, provider, model, effort)
+        listed_effort = effort in effort_choices(session, provider, model, draft_client=client) and effort in (
+            discovered_efforts(session, provider, model, client) or ()
+        )
     if listed_effort:
         route_request(client, provider, model, effort, listed_effort=True)
         if verify_listed_effort:
