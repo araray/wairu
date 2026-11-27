@@ -1119,12 +1119,17 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
 
 @pytest.mark.parametrize("mode", ["explicit", "saved", "preset"])
 def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_path, monkeypatch, mode):
+    from wairu.sessions.swarm_roles import WORKTREE_ROLE, worker_catalog
+
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
+
+    roles = [role["id"] for role in worker_catalog(None) if role["output"] != WORKTREE_ROLE]
+    role_position = roles.index(ROLE) + 2  # The picker starts with Use launch role and No role.
 
     class Review(Script):
         def __init__(self, assignment):
@@ -1251,7 +1256,7 @@ def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_pa
                         peer.terminal(chosen)
                 peer.send(b"\x1bOR")  # F3
                 peer.terminal(b"Choose role for worker 1")
-                peer.send(b"\x1b[B\x1b[B\r")
+                peer.send(b"\x1b[B" * role_position + b"\r")
             peer.terminal(b"Review swarm workers")
             peer.send(b"\x1b")
             peer.terminal(b"1 with worker choices")
@@ -1287,7 +1292,7 @@ def test_avui_guided_swarm_picks_each_workers_route_and_role_in_the_draft(tmp_pa
             first, second = roster["members"]
             assert first["requested_route"]["instance"] == "deepseek"
             assert second["requested_route"]["instance"] == "review-backend"
-            assert first["role"]["id"] in {ROLE, "wairu/subagents/roles/recovery"}
+            assert first["role"]["id"] == ("wairu/subagents/roles/recovery" if mode == "preset" else ROLE)
             assert len(first["role"]["sha256"]) == 64 and "role" not in second
             assert all(member["state"] == "completed" for member in roster["members"])
             if mode == "saved":
