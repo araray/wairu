@@ -78,9 +78,9 @@ from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory,
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_REDRAFT_POLICY,
-    REPEATABLE_READ_TOOLS, REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
+    ORDERED_READ_CYCLE_POLICY, REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
-    TOOL_REJECTED, TOOL_STALLED, UNCHANGED_READ_TOOL_FAILURE_POLICY,
+    TOOL_REJECTED, TOOL_STALLED, UNCHANGED_READ_TOOL_FAILURE_POLICY, local_read_round, repeated_local_reads,
     TOOL_SYNTHESIS_EMPTY, compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
     output_limited_answer, shell_result_summary, stalled_tool_response, tool_error_summary, tool_failure, tool_outcome_ok,
 )
@@ -1323,11 +1323,15 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("The model request did not bind a reviewer notice cursor")
             self.steps[body["step"]] = body
             self.step_sequences[body["step"]] = sequence
-            if self.opened.get("repeated_tool_failure") == REPEATED_TOOL_FAILURE_POLICY and body["calls"]:
-                self._read_cycle_context[body["step"]] = (
+            loop_policy = self.opened.get("repeated_tool_failure")
+            if loop_policy in (ORDERED_READ_CYCLE_POLICY, REPEATED_TOOL_FAILURE_POLICY) and body["calls"]:
+                read_context = (
                     self.instruction_sequence, contract_digest(self.active_handoff),
                     (self.context_retry or {}).get("sequence"),
                 )
+                if loop_policy == REPEATED_TOOL_FAILURE_POLICY:
+                    read_context += (body.get("tool_route"), body.get("runtime"))
+                self._read_cycle_context[body["step"]] = read_context
             self.inflight = None
         elif kind == "approval.decided":
             key = self.call_key(body.get("step"), body["call_id"])
@@ -1807,19 +1811,16 @@ class CodingReceipts(JournalWriter):
         policy = self.opened.get("repeated_tool_failure", REPEATED_TOOL_FAILURE_POLICY)
         return failed_tool_round(calls, results, policy=policy)
 
-    def _unchanged_read_round(self, step: int) -> str | None:
+    def _unchanged_read_round(self, step: int, *, order_independent=False) -> str | None:
         calls = self.steps.get(step, {}).get("calls", ())
-        entries = []
+        results = []
         for call in calls:
             key = self.call_key(step, call["id"])
             saved = self.results.get(key, {})
-            result = saved.get("result", {})
-            if (call["name"] not in REPEATABLE_READ_TOOLS or saved.get("executed") is not True
-                    or self.effects.get(key, {}).get("proof") != {"local_read": True}
-                    or not tool_outcome_ok(call["name"], result)):
+            if saved.get("executed") is not True or self.effects.get(key, {}).get("proof") != {"local_read": True}:
                 return None
-            entries.append({"name": call["name"], "arguments": call["arguments"], "result": result["result"]})
-        return contract_digest({"reads": entries}) if entries else None
+            results.append(saved["result"])
+        return local_read_round(calls, results, order_independent=order_independent)
 
     def tool_stall_evidence(self, step: int) -> dict | None:
         """Prove a stop from settled results, preserving each turn's admitted policy."""
@@ -1828,6 +1829,18 @@ class CodingReceipts(JournalWriter):
             return None
         if (failure := self.failed_tool_round(step)) and failure == self.failed_tool_round(step - 1):
             return {"step": step, "sha256": failure}
+        if policy == REPEATED_TOOL_FAILURE_POLICY and self.repeatable_file_reads:
+            context = self._read_cycle_context.get(step)
+            rounds = []
+            for number in range(step, max(-1, step - 6), -1):
+                if context is None or self._read_cycle_context.get(number) != context:
+                    break
+                if not (digest := self._unchanged_read_round(number, order_independent=True)):
+                    break
+                rounds.append(digest)
+                if self.has_step_input(number) or "review_notice_cursor" in self.steps[number]:
+                    break
+            return repeated_local_reads(step, rounds[::-1])
         if (policy < UNCHANGED_READ_TOOL_FAILURE_POLICY or self.stream_category != "coding"
                 or not self.repeatable_file_reads or step < 2 or self.has_step_input(step - 1)
                 or any("review_notice_cursor" in self.steps.get(number, {}) for number in (step - 1, step))):
@@ -1835,7 +1848,7 @@ class CodingReceipts(JournalWriter):
         read = self._unchanged_read_round(step)
         if read and read == self._unchanged_read_round(step - 1) == self._unchanged_read_round(step - 2):
             return {"step": step, "sha256": read, "reason": TOOL_READ_STALLED}
-        if policy == REPEATED_TOOL_FAILURE_POLICY:
+        if policy == ORDERED_READ_CYCLE_POLICY:
             return self._read_cycle_evidence(step)
         return None
 

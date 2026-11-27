@@ -332,6 +332,20 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         feedback = [m for m in context if m.role == "tool"]
         if repeat_read_case is not None:
             assert [row.tool_call_id for row in feedback] == [f"read-{index}" for index in range(len(feedback))]
+            if repeat_read_case == "reordered":
+                if len(feedback) < 6:
+                    assert any(tool.name == "read_file_lines" for tool in tools)
+                    paths = ["answer.py", "alternate.py"]
+                    if len(feedback) == 2:
+                        paths.reverse()
+                    return {"message": {"role": "assistant", "content": "", "tool_calls": [
+                        {"id": f"read-{index}", "type": "function", "function": {
+                            "name": "read_file_lines", "arguments": json.dumps({"path": target, "limit": 1}),
+                        }} for index, target in enumerate(paths, len(feedback))
+                    ]}}
+                assert all("value = 1" in row.content for row in feedback)
+                assert not tools and context[-1].content.startswith("Three consecutive tool rounds returned")
+                return {"message": {"role": "assistant", "content": "Two files confirmed."}}
             cycle = repeat_read_case.startswith("cycle-")
             paths = ("answer.py",)
             if cycle:
@@ -976,6 +990,21 @@ def test_repeated_local_read_cycles_stop_and_replay_with_the_original_policy(wor
         assert result["response"] == expected
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * (length * 2)
     assert (workspace / "requests").read_text().splitlines() == ["request"] * (length * 2 + 1)
+
+
+@pytest.mark.parametrize(("case", "recorded", "rounds", "reads", "reason"), [
+    ("reordered", False, 3, 6, "repeated_unchanged_reads"),
+    ("reordered", True, 3, 6, "repeated_unchanged_reads"),
+    ("cycle-2", False, 4, 4, "repeated_read_cycle"),
+    ("cycle-changed", False, 4, 4, None),
+])
+def test_local_read_loop_uses_completed_results_in_live_and_recorded_turns(workspace, case, recorded, rounds, reads, reason):
+    (workspace / "repeat-read").write_text(case)
+    (workspace / "alternate.py").write_text("value = 1\n")
+    code, result, stderr = run_host(workspace, [*(["--record-turn"] if recorded else []), "-p", PROMPT])
+    assert (code, result.get("tool_stop")) == (6 if reason else 0, reason), (result, stderr)
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * reads
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * (rounds + 1)
 
 
 @pytest.mark.parametrize("case", ["malformed", "schema", "again"])

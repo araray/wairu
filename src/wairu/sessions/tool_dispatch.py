@@ -197,7 +197,9 @@ from wairu.sessions.tool_outcomes import (
     empty_tool_synthesis,
     failed_tool_round,
     final_redraft_prompt,
+    local_read_round,
     output_limited_answer,
+    repeated_local_reads,
     shell_detached,
     shell_exit_details,
     stalled_tool_response,
@@ -2860,6 +2862,8 @@ class ToolDispatcher:
             receipts.opened.get("repeated_tool_failure") in REPEATED_TOOL_FAILURE_POLICIES)
         tool_stall = receipts.tool_stall if receipts else None
         previous_failure = None
+        recent_reads = []
+        read_context = None
         structured_output = None
         tool_rejection = None
         repaired_tool_proposal = bool(receipts and any(
@@ -3194,6 +3198,7 @@ class ToolDispatcher:
                     if tool_calls and getattr(saved, "stream_finish_reason", None) and response_text:
                         await self._emit_token(response_text)
             if not tool_calls:
+                recent_reads.clear()
                 if tool_rejection:
                     if tool_rejection["repair"]:
                         previous_failure = None
@@ -3295,6 +3300,19 @@ class ToolDispatcher:
                     if failure and failure == previous_failure and not input_changed:
                         tool_stall = {"step": _round, "sha256": failure}
                     previous_failure = failure
+                    context = (tool_route, tuple(tool.name for tool in llmcore_tools or ()))
+                    if input_changed or context != read_context:
+                        recent_reads.clear()
+                    read_context = context
+                    if all(self._local_read_eligible(*self._resolve_tool(call["name"], tool_entries)) for call in tool_calls):
+                        read = local_read_round(tool_calls, round_results, order_independent=True)
+                    else:
+                        read = None
+                    if read:
+                        recent_reads = [*recent_reads[-5:], read]
+                        tool_stall = repeated_local_reads(_round, recent_reads)
+                    else:
+                        recent_reads.clear()
 
             # The legacy profile reserves feedback for the answer. A coding
             # turn can take dependent steps until its last execution round.

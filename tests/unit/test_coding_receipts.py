@@ -13,6 +13,7 @@ from wairu.plugins.builtin.shell import ShellPlugin
 from wairu.plugins.text_edits import byte_revision
 from wairu.sessions.coding_archive import _archive_outcomes, _prefix
 from wairu.sessions.coding_receipts import (
+    CODING_RECEIPT_VERSION,
     CodingReceipts,
     UnsettledTurn,
     decide_interactive_approval,
@@ -43,29 +44,40 @@ def test_shell_repeat_signature_requires_complete_output_and_keeps_legacy_policy
 
 
 def test_read_cycle_requires_local_read_proof_and_respects_new_input(tmp_path):
-    from wairu.sessions.tool_outcomes import TOOL_READ_CYCLE_STALLED
+    from wairu.sessions.tool_outcomes import (
+        ORDERED_READ_CYCLE_POLICY, REPEATED_TOOL_FAILURE_POLICY, TOOL_READ_CYCLE_STALLED,
+    )
 
     turn = CodingReceipts(SessionJournal(tmp_path / "journal"), str(tmp_path))
+    turn.opened = {"version": CODING_RECEIPT_VERSION, "repeated_tool_failure": ORDERED_READ_CYCLE_POLICY}
+    keys = []
     for step in range(4):
         call_id = f"read-{step}"
+        key = turn.call_key(step, call_id)
+        keys.append(key)
         turn.steps[step] = {"calls": [{
             "id": call_id, "name": "read_file_lines", "arguments": {"path": f"{step % 2}.py"},
         }]}
-        turn.results[call_id] = {"executed": True, "result": {"success": True, "result": {"revision": "same"}}}
-        turn.effects[call_id] = {"proof": {"local_read": True}}
+        turn.results[key] = {"executed": True, "result": {
+            "call_id": call_id, "success": True, "result": {"revision": "same"},
+        }}
+        turn.effects[key] = {"proof": {"local_read": True}}
         turn._read_cycle_context[step] = (None, None, None)
-    assert turn._read_cycle_evidence(3)["reason"] == TOOL_READ_CYCLE_STALLED
+    assert turn.tool_stall_evidence(3)["reason"] == TOOL_READ_CYCLE_STALLED
+    turn.opened["repeated_tool_failure"] = REPEATED_TOOL_FAILURE_POLICY
+    turn._read_cycle_context = {step: (None, None, None, "first:model", "runtime") for step in range(4)}
+    assert turn.tool_stall_evidence(3)["reason"] == TOOL_READ_CYCLE_STALLED
     turn.steering_steps[2] = [{"command_id": "steer"}]
-    assert turn._read_cycle_evidence(3) is None
+    assert turn.tool_stall_evidence(3) is None
     turn.steering_steps.clear()
     turn.steps[1]["review_notice_cursor"] = 5
-    assert turn._read_cycle_evidence(3) is None
+    assert turn.tool_stall_evidence(3) is None
     del turn.steps[1]["review_notice_cursor"]
-    turn._read_cycle_context[2] = (10, None, None)
-    assert turn._read_cycle_evidence(3) is None
+    turn._read_cycle_context[2] = (None, None, None, "second:model", "runtime")
+    assert turn.tool_stall_evidence(3) is None
     turn._read_cycle_context[2] = turn._read_cycle_context[0]
-    del turn.effects["read-2"]
-    assert turn._read_cycle_evidence(3) is None
+    del turn.effects[keys[2]]
+    assert turn.tool_stall_evidence(3) is None
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires the local job supervisor")

@@ -10,10 +10,11 @@ from wairu.sessions.required_check import required_check_summary
 LEGACY_REPEATED_TOOL_FAILURE_POLICY = 1
 ARTIFACT_TOOL_FAILURE_POLICY = 2
 UNCHANGED_READ_TOOL_FAILURE_POLICY = 3
-REPEATED_TOOL_FAILURE_POLICY = 4
+ORDERED_READ_CYCLE_POLICY = 4
+REPEATED_TOOL_FAILURE_POLICY = 5
 REPEATED_TOOL_FAILURE_POLICIES = (
     LEGACY_REPEATED_TOOL_FAILURE_POLICY, ARTIFACT_TOOL_FAILURE_POLICY, UNCHANGED_READ_TOOL_FAILURE_POLICY,
-    REPEATED_TOOL_FAILURE_POLICY,
+    ORDERED_READ_CYCLE_POLICY, REPEATED_TOOL_FAILURE_POLICY,
 )
 LEGACY_HOST_TOOL_VALIDATION_POLICY = 1
 TYPED_HOST_TOOL_VALIDATION_POLICY = 2
@@ -215,6 +216,35 @@ def failed_tool_round(
             entry["shell_output"] = streams
         entries.append(entry)
     return contract_digest({"failures": entries})
+
+
+def local_read_round(calls, results, *, order_independent=False) -> str | None:
+    """Fingerprint a group whose handlers have already been verified as local readers."""
+    if not calls or len(calls) != len(results):
+        return None
+    entries = []
+    for call, result in zip(calls, results, strict=True):
+        name = call["name"]
+        if name not in REPEATABLE_READ_TOOLS or not tool_outcome_ok(name, result):
+            return None
+        entries.append({"name": name, "arguments": call["arguments"], "result": result["result"]})
+    if order_independent:
+        entries.sort(key=contract_digest)
+    return contract_digest({"reads": entries})
+
+
+def repeated_local_reads(step: int, rounds: list[str]) -> dict | None:
+    """Compare consecutive reads made with the same route and instructions."""
+    if len(rounds) >= 3 and rounds[-1] == rounds[-2] == rounds[-3]:
+        return {"step": step, "sha256": rounds[-1], "reason": TOOL_READ_STALLED}
+    for length in (2, 3):
+        if len(rounds) < length * 2:
+            continue
+        pattern = rounds[-length:]
+        if len(set(pattern)) > 1 and pattern == rounds[-2 * length:-length]:
+            return {"step": step, "sha256": contract_digest({"read_cycle": pattern}),
+                    "reason": TOOL_READ_CYCLE_STALLED, "cycle_length": length}
+    return None
 
 
 def shell_detached(tool_name: str, execution: dict) -> bool:

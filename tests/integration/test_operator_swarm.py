@@ -72,6 +72,56 @@ class DirectReviews:
         return f"Verified {name}. GOAL_COMPLETE"
 
 
+def test_recorded_swarm_halts_only_the_worker_rereading_the_same_sources(tmp_path):
+    pytest.importorskip("openai")
+    from benchmarks import replacement
+
+    from wairu.sessions.tool_outcomes import TOOL_READ_CYCLE_MESSAGE, TOOL_READ_CYCLE_STALLED
+
+    class Reviews(DirectReviews):
+        def answer(self, body):
+            messages = body["messages"]
+            assignment = next(row["content"] for row in messages if row["role"] == "user")
+            if "check once" in assignment:
+                return "Independent review complete. GOAL_COMPLETE"
+            feedback = [row for row in messages if row["role"] == "tool"]
+            assert [row["tool_call_id"] for row in feedback] == [f"read-{i}" for i in range(len(feedback))]
+            if len(feedback) < 4:
+                path = ("alpha.txt", "beta.txt")[len(feedback) % 2]
+                assert any(tool["function"]["name"] == "read_file_lines" for tool in body.get("tools", []))
+                return f"read-{len(feedback)}", "read_file_lines", {"path": path, "limit": 1}
+            assert len(feedback) == 4 and not body.get("tools")
+            assert messages[-1]["content"].startswith("The same sequence of local reads")
+            return "Both sources contained the same settings."
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    for name in ("alpha.txt", "beta.txt"):
+        (workspace / name).write_text("enabled = true\n")
+    manifest = workspace / "reviews.json"
+    manifest.write_text(json.dumps({
+        "description": "Review local reads", "prompt_template": "Review {{item}}",
+        "items": ["alternating sources", "check once"], "model": f"deepseek:{replacement.MODEL}",
+    }))
+    script = Reviews(False)
+    with replacement.serve(script) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        code, expired, output, stderr = replacement.invoke(
+            Path(sys.executable).with_name("wairu"), ["--config", str(tmp_path / "wairu.toml"),
+                                                     "swarm", "run", "--manifest", str(manifest)],
+            env, workspace, 45,
+        )
+    assert code == 0 and not expired and not script.failures, (stderr, script.failures)
+    looping, sibling = json.loads(output)["members"]
+    assert looping["state"] == "failed" and looping["result"]["error"] == TOOL_READ_CYCLE_STALLED
+    assert TOOL_READ_CYCLE_MESSAGE in looping["result"]["summary"]
+    assert sibling["state"] == "completed" and len(script.requests) == 6
+    journal = SessionJournal(tmp_path / "home/.local/share/wairu/journal")
+    [stop] = [row["body"] for stream in journal.streams(str(workspace), "swarm-turn")
+              for row in journal.replay(str(workspace), "swarm-turn", stream["id"]) if row["kind"] == "tools.stalled"]
+    assert stop["cycle_length"] == 2 and stop["step"] == 3 and stop["reason"] == TOOL_READ_CYCLE_STALLED
+
+
 def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
     pytest.importorskip("openai")
     from benchmarks import replacement

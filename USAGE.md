@@ -8062,21 +8062,22 @@ For a failed shell command with output saved to disk, Wairu compares the
 digests of the complete stdout or stderr it retained. Output retained only
 in part cannot establish a repeated failure.
 
-Recorded Lite coding turns also stop after three consecutive rounds of
-unchanged local reads. Wairu compares the exact read arguments and results,
-including file revisions where available. New evidence or steering breaks the
-streak. It asks for a final answer with tools disabled and keeps the model's
-summary alongside the stall notice. The receipt records
-`tool_stop: repeated_unchanged_reads`, and reopening the turn reuses its saved
-reads and outcome.
+Lite coding stops after three consecutive rounds of unchanged local reads,
+or after two passes through the same two- or three-round read sequence.
+It compares exact arguments and results, including available file revisions.
+Reordering independent reads within one round still counts as the same group.
+New evidence, steering, reviewer updates, or a changed route, instruction or
+history handoff start a fresh comparison. Wairu asks for a final summary with
+tools disabled and keeps it alongside the stall notice.
 
-When the same two- or three-round sequence of local reads repeats with the
-same results, a newly recorded Lite turn stops after the second pass.
-New read evidence, steering, reviewer updates or a changed instruction or
-history handoff break the cycle. Wairu summarizes the settled results with
-tools disabled. JSONL reports `tools.stalled` with `cycle_length`, and the
-result uses `tool_stop: repeated_read_cycle` and exit code 6. Use
-`/trace loops` or `wairu trace loops --turn TURN_ID` to see where it stopped.
+New recorded Lite turns and recorded read-only swarm workers use these same
+rules. A stalled worker retains its summary and stop reason in the batch
+result while other workers continue. Headless coding returns
+`tool_stop: repeated_unchanged_reads` or `tool_stop: repeated_read_cycle` and
+exit code 6. A recorded stop adds `tools.stalled` and includes `cycle_length`
+for a cycle. Reopening a recorded turn uses its saved reads and admitted
+policy. Inspect a recorded coding stop with `/trace loops` or
+`wairu trace loops --turn TURN_ID`.
 
 With a compatible llmcore, Lite rejects a malformed native tool group and
 can ask for one corrected proposal within the turn's remaining tool rounds.
