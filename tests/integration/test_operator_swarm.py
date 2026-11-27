@@ -72,11 +72,13 @@ class DirectReviews:
         return f"Verified {name}. GOAL_COMPLETE"
 
 
-def test_recorded_swarm_halts_only_the_worker_rereading_the_same_sources(tmp_path):
+def test_recorded_swarm_follows_a_stalled_worker_from_its_verified_reads(tmp_path):
     pytest.importorskip("openai")
     from benchmarks import replacement
 
     from wairu.sessions.tool_outcomes import TOOL_READ_CYCLE_MESSAGE, TOOL_READ_CYCLE_STALLED
+
+    instruction = "Summarize the two saved findings and finish the review."
 
     class Reviews(DirectReviews):
         def answer(self, body):
@@ -86,6 +88,10 @@ def test_recorded_swarm_halts_only_the_worker_rereading_the_same_sources(tmp_pat
                 return "Independent review complete. GOAL_COMPLETE"
             feedback = [row for row in messages if row["role"] == "tool"]
             assert [row["tool_call_id"] for row in feedback] == [f"read-{i}" for i in range(len(feedback))]
+            if messages[-1]["content"].endswith(instruction):
+                assert len(feedback) == 4 and all("enabled = true" in row["content"] for row in feedback)
+                assert any(row["content"] == "Both sources contained the same settings." for row in messages[:-1])
+                return "The two saved findings agree. GOAL_COMPLETE"
             if len(feedback) < 4:
                 path = ("alpha.txt", "beta.txt")[len(feedback) % 2]
                 assert any(tool["function"]["name"] == "read_file_lines" for tool in body.get("tools", []))
@@ -106,20 +112,49 @@ def test_recorded_swarm_halts_only_the_worker_rereading_the_same_sources(tmp_pat
     script = Reviews(False)
     with replacement.serve(script) as endpoint:
         env, _ = replacement.configure("wairu", tmp_path, endpoint)
-        code, expired, output, stderr = replacement.invoke(
-            Path(sys.executable).with_name("wairu"), ["--config", str(tmp_path / "wairu.toml"),
-                                                     "swarm", "run", "--manifest", str(manifest)],
-            env, workspace, 45,
-        )
-    assert code == 0 and not expired and not script.failures, (stderr, script.failures)
-    looping, sibling = json.loads(output)["members"]
-    assert looping["state"] == "failed" and looping["result"]["error"] == TOOL_READ_CYCLE_STALLED
-    assert TOOL_READ_CYCLE_MESSAGE in looping["result"]["summary"]
-    assert sibling["state"] == "completed" and len(script.requests) == 6
-    journal = SessionJournal(tmp_path / "home/.local/share/wairu/journal")
-    [stop] = [row["body"] for stream in journal.streams(str(workspace), "swarm-turn")
-              for row in journal.replay(str(workspace), "swarm-turn", stream["id"]) if row["kind"] == "tools.stalled"]
-    assert stop["cycle_length"] == 2 and stop["step"] == 3 and stop["reason"] == TOOL_READ_CYCLE_STALLED
+        entry = Path(sys.executable).with_name("wairu")
+        opts = ["--config", str(tmp_path / "wairu.toml"), "swarm"]
+
+        def cli(*args):
+            code, expired, output, stderr = replacement.invoke(entry, [*opts, *args], env, workspace, 45)
+            assert not expired and not script.failures, (stderr, script.failures)
+            return code, output, stderr
+
+        code, output, stderr = cli("run", "--manifest", str(manifest))
+        assert code == 0, stderr
+        first = json.loads(output)
+        looping, sibling = first["members"]
+        assert looping["state"] == "failed" and looping["result"]["error"] == TOOL_READ_CYCLE_STALLED
+        assert TOOL_READ_CYCLE_MESSAGE in looping["result"]["summary"]
+        transcript = looping["result"]["transcript"]
+        assert transcript["session_id"] == looping["result"]["session_id"]
+        assert sibling["state"] == "completed" and len(script.requests) == 6
+        journal = SessionJournal(tmp_path / "home/.local/share/wairu/journal")
+        [stop] = [row["body"] for stream in journal.streams(str(workspace), "swarm-turn")
+                  for row in journal.replay(str(workspace), "swarm-turn", stream["id"]) if row["kind"] == "tools.stalled"]
+        assert stop["cycle_length"] == 2 and stop["step"] == 3 and stop["reason"] == TOOL_READ_CYCLE_STALLED
+
+        path = tmp_path / "sessions" / f"{transcript['session_id']}.json"
+        original = path.read_bytes()
+        edited = json.loads(original)
+        next(row for row in edited["messages"] if row["role"] == "tool")["content"] = "Changed earlier evidence."
+        path.write_text(json.dumps(edited))
+        follow = ("follow", looping["agent_id"], instruction)
+        refused, _, stderr = cli(*follow)
+        assert refused != 0 and b"conversation changed" in stderr, stderr
+        assert len(script.requests) == 6
+        path.write_bytes(original)
+
+        code, output, stderr = cli(*follow, "--request-id", FOLLOW_ID)
+        assert code == 0, stderr
+        second = json.loads(output)
+        [continued] = second["members"]
+        assert second["batch_id"] != first["batch_id"] and continued["agent_id"] == looping["agent_id"]
+        assert continued["state"] == "completed" and continued["result"]["summary"] == "The two saved findings agree."
+        assert len(script.requests) == 7
+        replayed, output, stderr = cli(*follow, "--request-id", FOLLOW_ID)
+        assert replayed == 0 and json.loads(output) == {**second, "submission_reused": True}, stderr
+        assert len(script.requests) == 7
 
 
 def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):

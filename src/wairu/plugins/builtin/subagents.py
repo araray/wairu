@@ -397,9 +397,9 @@ class SubagentsPlugin(WairuPlugin):
         instance = target.instance if hasattr(ChatUsage, "configured_instance") else None
         return MemberRoute(grant, target.provider, instance, listed_effort=listed_effort)
 
-    async def review_transcript(self, result: dict) -> dict:
+    async def review_transcript(self, result: dict, *, output_pin=None) -> dict:
         from wairu.sessions.swarm_history import review_transcript
-        return await review_transcript(self._llmcore, result)
+        return await review_transcript(self._llmcore, result, output_pin=output_pin)
 
     async def verify_review_prefix(self, history: dict) -> None:
         from wairu.sessions.swarm_history import verify_review_prefix

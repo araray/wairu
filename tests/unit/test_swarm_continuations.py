@@ -1,11 +1,42 @@
 import asyncio
 import sqlite3
+from dataclasses import asdict
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.swarm_continuations import current_member, successors
 from wairu.sessions.swarm_receipts import SwarmReceipts
+
+
+async def test_fixed_stall_notice_requires_the_exact_recorded_session_head():
+    from llmcore.models import ChatSession, Role
+    from llmcore.sessions.input_pin import SessionInputPin
+
+    from wairu.sessions.swarm_history import review_transcript
+    from wairu.sessions.tool_outcomes import TOOL_STALLED, TOOL_STALL_MESSAGE
+
+    service = {"provider": "deepseek", "model": "deepseek-flash", "configured_instance": "review"}
+    session = ChatSession(id="worker", name="Review")
+    session.add_message("Review the project.", Role.SYSTEM)
+    session.add_message("Find the defect.", Role.USER)
+    final = session.add_message("The same command failed twice.", Role.ASSISTANT, metadata=service)
+    client = SimpleNamespace(get_session=AsyncMock(return_value=session))
+    output_pin = asdict(SessionInputPin.from_session(session.id, session))
+    result = {"session_id": session.id, "ok": False, "error": TOOL_STALLED,
+              "summary": TOOL_STALL_MESSAGE, "last_service": service}
+
+    with pytest.raises(ValueError, match="no verified saved conversation"):
+        await review_transcript(client, result)
+    transcript = await review_transcript(client, result, output_pin=output_pin)
+    assert await review_transcript(client, {**result, "transcript": transcript}) == transcript
+    final.content = "An unrelated answer with the same host diagnostic."
+    with pytest.raises(ValueError, match="changed after its tool stop"):
+        await review_transcript(client, result, output_pin=output_pin)
+    with pytest.raises(ValueError, match="changed after its terminal receipt"):
+        await review_transcript(client, {**result, "transcript": transcript})
 
 
 async def test_atomic_competing_joins_and_source_retry_fence(tmp_path):

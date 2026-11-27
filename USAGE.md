@@ -1893,7 +1893,10 @@ from the roster and run this from the same workspace.
 wairu swarm follow "$agent_id" "Recheck the regression against the latest test output."
 ```
 
-The worker keeps its saved history, role, route, and existing budget. Use
+The worker keeps its saved history, role, route, and existing budget. You can
+also give a new assignment to a recorded reviewer that stalled on repeated
+reads or failures once Wairu has verified and saved its conversation. Wairu
+checks the full saved conversation again before sending the follow-up. Use
 `--request-id UUID` to reopen the same follow-up receipt on a repeated invocation.
 Use `/swarm follow` to list saved reviewers or page back with
 `/swarm follow --before CURSOR`. In either terminal,

@@ -1019,10 +1019,6 @@ class LocalSwarm:
                     raise ValueError("Continue this reviewer under its original spending budget")
                 await asyncio.to_thread(self._require_background_destinations, [resolved], destinations)
             prefix = await self.plugin.review_transcript(result)
-            if "transcript" in result and any(
-                prefix.get(k) != v for k, v in result["transcript"].items()
-            ):
-                raise ValueError("Source worker conversation changed after its terminal receipt")
             packet = archived[ordinal - 1] if archived else None
             if packet and prefix.get("instruction_digest") != contract_digest({"system": packet["system"]}):
                 raise ValueError("Source worker instruction differs from its archived Grimoire role")
@@ -2307,7 +2303,7 @@ class LocalSwarm:
                 and (result.last_service or {}).get("configured_instance")
             ):
                 try:
-                    result.transcript = await self.plugin.review_transcript(result.to_dict())
+                    result.transcript = await self.plugin.review_transcript(result.to_dict(), output_pin=result.stall_output_pin)
                 except (ValueError, OSError) as exc:
                     logging.getLogger(__name__).debug(
                         "No closed worker history: %s", type(exc).__name__

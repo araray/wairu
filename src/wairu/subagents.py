@@ -160,6 +160,7 @@ class SubagentResult:
     cancelled: bool = False
     recovery_state: str | None = None
     timed_out: bool = False
+    stall_output_pin: dict | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Render as the JSON-friendly tool-result payload."""
@@ -663,6 +664,10 @@ class SubagentRunner:
             if turn.tool_stop:
                 result.summary = text
                 result.error = turn.tool_stop
+                from wairu.sessions.tool_outcomes import TOOL_STALL_CONTINUATIONS
+
+                if turn.tool_stop in TOOL_STALL_CONTINUATIONS:
+                    result.stall_output_pin = worker_output
                 break
             if self._recorded_worker and (_COMPLETE_RE.search(text) or _ESCALATE_RE.search(text)):
                 if self._recorded_worker.steering and await asyncio.to_thread(self._recorded_worker.turn(turns).started):

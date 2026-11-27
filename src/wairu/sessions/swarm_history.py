@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import inspect
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
 
 from wairu.sessions.journal import contract_digest
@@ -128,10 +128,11 @@ def _worker_instruction(session: Any) -> str:
     return systems[0]
 
 
-async def review_transcript(client: Any, result: dict) -> dict:
+async def review_transcript(client: Any, result: dict, *, output_pin: dict | None = None) -> dict:
     """Identify a closed worker prefix by its actual messages and its terminal receipt."""
     from llmcore.context.messages import sanitize_tool_message_pairs
     from wairu.sessions.signals import GOAL_COMPLETE, token_regex
+    from wairu.sessions.tool_outcomes import TOOL_STALL_CONTINUATIONS, stalled_tool_response
 
     session_id = result.get("session_id")
     if not isinstance(session_id, str) or not session_id:
@@ -149,9 +150,22 @@ async def review_transcript(client: Any, result: dict) -> dict:
         raise ValueError("Worker conversation has an incomplete turn or unstaged context")
     final = messages[-1]
     text = (final.content or "").strip()
-    if not text or (
-        token_regex(GOAL_COMPLETE).sub("", text).strip() if result["ok"] else text
-    ) != result.get("summary", ""):
+    stall = result.get("error")
+    saved = result.get("transcript")
+    if not result["ok"] and isinstance(stall, str) and stall in TOOL_STALL_CONTINUATIONS:
+        if output_pin is not None:
+            from llmcore.sessions.input_pin import SessionInputPin
+
+            if asdict(SessionInputPin.from_session(session_id, session)) != output_pin:
+                raise ValueError("The recorded worker conversation changed after its tool stop")
+        elif not saved:
+            raise ValueError("The worker's tool stop has no verified saved conversation")
+        text = stalled_tool_response(stall, text)
+    elif not text:
+        raise ValueError("The saved worker answer is empty")
+    elif result["ok"]:
+        text = token_regex(GOAL_COMPLETE).sub("", text).strip()
+    if text != result.get("summary", ""):
         raise ValueError("Saved worker answer differs from its terminal receipt")
     service = result.get("last_service") or {}
     metadata = final.metadata or {}
@@ -164,12 +178,15 @@ async def review_transcript(client: Any, result: dict) -> dict:
         )
     ):
         raise ValueError("Worker conversation lacks matching evidence for its serving instance")
-    return {
+    prefix = {
         "session_id": session_id,
         "digest": content_digest(messages),
         "messages": len(messages),
         "instruction_digest": contract_digest({"system": instruction}),
     }
+    if saved and any(prefix.get(key) != value for key, value in saved.items()):
+        raise ValueError("Source worker conversation changed after its terminal receipt")
+    return prefix
 
 
 async def read_review_prefix(client: Any, history: dict) -> tuple[str, list[Any]]:
