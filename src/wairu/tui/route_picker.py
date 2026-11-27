@@ -17,6 +17,7 @@ from wairu.repl.model_catalog import (
     MODEL_ID,
     catalog_status,
     format_catalog_status,
+    last_catalog_refresh,
     refresh_catalogs,
 )
 from wairu.repl.route_picker import (
@@ -442,7 +443,7 @@ class RoutePicker:
         )
         status = catalog_status(self.session, provider, self.draft_client)
         self._show_filter("Filter models", query)
-        self.model_page = (provider, models, labels, status)
+        self.model_page = (provider, models, labels, status, last_catalog_refresh(self.session, provider, self.draft_client))
         self._render_model_matches(query, notice)
 
     def _show_filter(self, placeholder, query):
@@ -465,7 +466,7 @@ class RoutePicker:
             self._render_local_matches(query)
 
     def _render_model_matches(self, query, notice=""):
-        provider, models, labels, status = self.model_page
+        provider, models, labels, status, refresh = self.model_page
         query = query.strip()
         special = query.startswith("=") or query == ":refresh"
         matches = matching_model_capabilities(models, "" if special else query, models.__getitem__)
@@ -481,6 +482,12 @@ class RoutePicker:
             title += f" · {count} models"
         self.title.set_text(title)
         self._options(choices, back=self.providers)
+        changes = refresh.changes(limit=1, show_overflow=False) if refresh else ()
+        if refresh and refresh.note:
+            changes = (*changes, f"At refresh · {refresh.note}")
+        for index, label in enumerate(self.details):
+            label.set_text(changes[index] if index < len(changes) else "")
+        self._set_tracks(len(changes), 0, 1)
         self.hint.set_text(notice or "Filter by name or has:vision · ↑↓ Choose · :refresh lists · =MODEL enters an ID")
 
     def _submit_search(self, query):

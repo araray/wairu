@@ -1222,7 +1222,7 @@ class REPLCommandHandler:
     @command(
         "provider",
         aliases=("providers",),
-        options=("add", "check", "default", "edit", "list", "pick", "refresh", "remove"),
+        options=("add", "changes", "check", "default", "edit", "list", "pick", "refresh", "remove"),
         help=(
             "Choose a provider, with key setup for missing credentials\n"
             "/provider [pick]      Open the provider picker\n"
@@ -1235,6 +1235,7 @@ class REPLCommandHandler:
             "    --effort LEVEL selects reasoning effort for either probe.\n"
             "    --profile tests on-disk settings.\n"
             "/provider refresh [INSTANCE]    Fetch one provider's model list or all ready lists\n"
+            "/provider changes [INSTANCE]    Show changes from the last successful refresh in this run\n"
             "/provider add                  Open guided endpoint setup\n"
             "/provider add NAME BASE_URL MODEL [--protocol openai-chat|openai-responses]\n"
             "    [--key-env VARIABLE | --no-key] [--context TOKENS]\n"
@@ -1247,7 +1248,7 @@ class REPLCommandHandler:
         ),
     )
     async def _cmd_provider(self, args: str) -> bool:
-        from wairu.repl.model_catalog import refresh_catalogs
+        from wairu.repl.model_catalog import last_catalog_refresh, refresh_catalogs
         from wairu.repl.route_picker import apply_route, choose_route, current_route, model_catalog_rows, provider_choices
 
         try:
@@ -1285,7 +1286,13 @@ class REPLCommandHandler:
                     raise ValueError("Use /provider refresh [INSTANCE].")
                 results = await refresh_catalogs(self.session, parts[1] if len(parts) == 2 else None)
                 for result in results:
-                    console.print(Text(str(result), style="yellow" if result.problem else None))
+                    console.print(Text(result.report(), style="yellow" if result.problem else None))
+            elif parts and parts[0].casefold() == "changes":
+                if len(parts) > 2:
+                    raise ValueError("Use /provider changes [INSTANCE].")
+                provider = parts[1].lower() if len(parts) == 2 else current_route(self.session).provider
+                result = last_catalog_refresh(self.session, provider)
+                console.print(Text(result.report() if result else f"No successful refresh observed for {provider} in this run."))
             elif len(parts) > 1 and parts[0].casefold() == "list":
                 rows = await asyncio.to_thread(model_catalog_rows, self.session, parts[1:])
                 console.print(Text("\n".join(rows)))

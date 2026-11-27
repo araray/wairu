@@ -206,9 +206,9 @@ def route_argument_completions(session, command, suffix):
         if len(arguments) <= 1 and all(not word.startswith("--") for word in arguments):
             options.extend((flag, hint) for flag, hint in check_flags.items() if flag not in context)
     elif ((command in {"provider", "login", "logout"} and not context)
-            or (command == "provider" and len(context) == 1 and context[0].casefold() in {"default", "list", "refresh"})
+            or (command == "provider" and len(context) == 1 and context[0].casefold() in {"changes", "default", "list", "refresh"})
             or (command == "auth" and len(context) == 1 and context[0] in AUTH_PROVIDER_OPERATIONS)):
-        reserved = {"add", "check", "default", "edit", "list", "pick", "refresh", "remove"} if command == "provider" and not context else set()
+        reserved = {"add", "changes", "check", "default", "edit", "list", "pick", "refresh", "remove"} if command == "provider" and not context else set()
         options = ((name, "Provider client loaded" if name in loaded else "Configured provider")
                    for name in providers if name not in reserved)
     elif (command == "provider" and len(context) == 2 and context[0].casefold() == "default"

@@ -10,7 +10,7 @@ import re
 import time
 from collections.abc import Mapping
 from contextlib import AsyncExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 
 from wairu.repl.catalog_cache import (
@@ -42,6 +42,7 @@ _SCOPE_ENV = {
 }
 _DISCOVERY_TIMEOUT = 20
 _PARALLEL_DISCOVERIES = 4
+_CHANGE_SAMPLE = 12
 
 
 @dataclass(frozen=True)
@@ -51,22 +52,84 @@ class ModelCatalog:
     observed_at: int | None = None
     saved: bool = False
     details: dict[str, CatalogModelDetails] = field(default_factory=dict)
+    refresh: CatalogRefresh | None = None
 
 
 @dataclass(frozen=True)
 class CatalogRefresh:
     provider: str
     count: int = 0
-    added: int = 0
-    removed: int = 0
+    added_models: tuple[str, ...] = ()
+    removed_models: tuple[str, ...] = ()
+    revised_models: tuple[tuple[str, tuple[str, ...]], ...] = ()
     problem: str = ""
     note: str = ""
 
     def __str__(self) -> str:
         if self.problem:
             return f"{self.provider} · {self.problem}"
-        return (f"{self.provider} · {self.count} listed by provider · "
-                f"{self.added} added, {self.removed} removed" + (f" · {self.note}" if self.note else ""))
+        summary = (f"{self.provider} · {self.count} listed by provider · "
+                   f"{len(self.added_models)} added, {len(self.removed_models)} removed")
+        if self.revised_models:
+            summary += f", {len(self.revised_models)} updated"
+        return summary + (f" · {self.note}" if self.note else "")
+
+    def changes(self, *, limit=_CHANGE_SAMPLE, show_overflow=True) -> tuple[str, ...]:
+        lines = []
+        for label, rows in (("Added", self.added_models), ("Removed", self.removed_models), ("Updated", self.revised_models)):
+            for row in rows[:limit]:
+                model, detail = row if isinstance(row, tuple) else (row, ())
+                lines.append(" · ".join((f"{label} {model}", *detail)))
+            if show_overflow and len(rows) > limit:
+                lines.append(f"{len(rows) - limit} more {label.lower()}")
+        return tuple(lines)
+
+    def report(self) -> str:
+        return "\n".join((str(self), *self.changes()))
+
+
+def _revised_model(model, previous, models, details):
+    baseline = previous.details.get(model) or CatalogModelDetails((), None, None)
+    observed = details.get(model) or CatalogModelDetails((), None, None)
+    changes = []
+    for label, before, after in (
+        ("context", baseline.context_tokens, observed.context_tokens),
+        ("output", baseline.output_tokens, observed.output_tokens),
+    ):
+        if before != after:
+            changes.append(f"{label} {_token_limit(before)} → {_token_limit(after)}")
+    if observed.capabilities != baseline.capabilities:
+        changes.append(f"capabilities {_advertised(baseline.capabilities)} → {_advertised(observed.capabilities)}")
+    before, after = previous.models[model], models[model]
+    if not previous.saved and before != after:
+        changes.append(f"effort {_advertised(before)} → {_advertised(after)}")
+    return tuple(changes)
+
+
+def _token_limit(tokens):
+    return f"{tokens:,} tokens" if tokens is not None else "unlisted"
+
+
+def _advertised(values):
+    if values is None:
+        return "unlisted"
+    return ", ".join(values) or "none advertised"
+
+
+def _active_catalog_notice(session, provider, client, removed, revised, models):
+    if client is not getattr(session, "_llmcore", None) or provider != getattr(session, "provider", None):
+        return ""
+    model = getattr(session, "model", None)
+    if model in removed:
+        return f"Selected model {model} was removed from the listing. Use /model to choose another route."
+    effort = getattr(session, "reasoning_effort", None)
+    allowed = models.get(model)
+    if (effort is not None and getattr(session, "listed_effort_required", False) is True
+            and allowed is not None and effort not in allowed):
+        return f"Selected effort {effort} was removed for {model}. Use /effort to review choices."
+    if any(model == identifier for identifier, _ in revised):
+        return f"Listing metadata changed for the selected model {model}."
+    return ""
 
 
 def _configured(config):
@@ -134,6 +197,11 @@ def catalog_status(session, name, client=None) -> dict | None:
     return {"source": "saved listing" if snapshot.saved else "listed by provider", "count": len(snapshot.models),
             "observed_at": (datetime.fromtimestamp(snapshot.observed_at, timezone.utc).isoformat()
                             if snapshot.observed_at is not None else None)}
+
+
+def last_catalog_refresh(session, name, client=None) -> CatalogRefresh | None:
+    snapshot = _current_catalog(session, name, client)
+    return snapshot.refresh if snapshot is not None else None
 
 
 def format_catalog_status(status: dict) -> str:
@@ -412,17 +480,27 @@ async def refresh_catalogs(session, name: str | None = None, *, client=None) -> 
         if starts[provider] != started_ns:
             return superseded
         previous = catalogs.get(provider)
-        old_models = previous.models.keys() if previous is not None and previous.scope == scope else set()
+        if previous is not None and previous.scope != scope:
+            previous = None
+        old_models = previous.models.keys() if previous is not None else set()
+        added = tuple(sorted(models.keys() - old_models))
+        removed = tuple(sorted(old_models - models.keys()))
+        revised = tuple((model, changes) for model in sorted(models.keys() & old_models)
+                        if (changes := _revised_model(model, previous, models, details)))
         observed_at = int(time.time())
-        catalogs[provider] = ModelCatalog(scope, models, observed_at, details=details)
-        note = ""
+        snapshot = catalogs[provider] = ModelCatalog(scope, models, observed_at, details=details)
+        notes = []
         if profile and states.get(provider) != "session key":
             saved = SavedCatalog(scope, observed_at, tuple(models), details)
             if not await asyncio.to_thread(write_saved_catalog, profile, provider, started_ns, saved):
-                note = "Listing available for this run"
+                notes.append("Listing available for this run")
             if starts[provider] != started_ns:
                 return superseded
-        return CatalogRefresh(provider, len(models), len(models.keys() - old_models), len(old_models - models.keys()), note=note)
+        if notice := _active_catalog_notice(session, provider, client, removed, revised, models):
+            notes.append(notice)
+        result = CatalogRefresh(provider, len(models), added, removed, revised, note=" · ".join(notes))
+        catalogs[provider] = replace(snapshot, refresh=result)
+        return result
 
     names = candidates if name is not None else [
         provider for provider in candidates

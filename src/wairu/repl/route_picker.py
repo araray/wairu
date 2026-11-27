@@ -909,7 +909,7 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
 
         async def refresh():
             result, = await refresh_catalogs(session, provider, client=draft_client)
-            return (*models(), str(result))
+            return (*models(), result.report())
 
         def preview(model):
             return "\n".join((f"{provider}:{model}", *model_preview(session, provider, model, draft_client=draft_client)))

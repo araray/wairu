@@ -739,6 +739,7 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
         listed.append("research-team/renderer")
     requests = []
     status = 200
+    context_limit = 65536
 
     class Handler(replacement.BaseHTTPRequestHandler):
         def parse_request(self):
@@ -750,7 +751,7 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
             if status == 200:
                 body = {"data": [
                     {"id": item, "object": "model", "owned_by": "fixture",
-                     "context_length": 65536, "top_provider": {"max_completion_tokens": 4096},
+                     "context_length": context_limit, "top_provider": {"max_completion_tokens": 4096},
                      "supported_parameters": ["tools"],
                      "reasoning": {"supported_efforts": ["low"]},
                      "architecture": {"input_modalities": ["text", "image"],
@@ -801,6 +802,7 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
         await session.process_input("/provider refresh openrouter")
         first = capsys.readouterr().out
         assert "1 listed by provider" in first and "1 added, 0 removed" in first
+        assert "Added research-team/new-chat" in first
         assert session.provider == "offline-startup" and session._llmcore is None
         await session.process_input("/provider list openrouter new research")
         inventory = capsys.readouterr().out
@@ -824,12 +826,23 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
             failure = capsys.readouterr().out
             assert "listing was rejected" in failure and key not in failure
             assert "research-team/new-chat" in discovered_models(session, "openrouter", draft)
+            await session.process_input("/provider changes openrouter")
+            assert "Added research-team/new-chat" in capsys.readouterr().out and len(requests) == 2
 
             status = 200
+            if public:
+                context_limit = 32768
+                await session.process_input("/provider refresh openrouter")
+                revised = capsys.readouterr().out
+                assert "0 added, 0 removed, 1 updated" in revised
+                assert "Updated research-team/new-chat · context 65,536 tokens → 32,768 tokens" in revised
+
+            context_limit = 65536
             listed[:] = ["research-team/replacement"]
             await session.process_input("/provider refresh openrouter")
             update = capsys.readouterr().out
             assert "1 added, 1 removed" in update
+            assert "Added research-team/replacement" in update and "Removed research-team/new-chat" in update
             choices = route_candidates(session, "openrouter", draft_client=draft)
             assert choices[:2] == ["fixture-default", "research-team/replacement"]
             assert "research-team/new-chat" not in choices
@@ -869,7 +882,7 @@ async def test_catalog_refresh_uses_the_bound_provider_and_retains_failed_invent
             finally:
                 await client.close()
     if public:
-        assert requests == [("/v1/models?output_modalities=all&limit=1000&offset=0", None)] * 3
+        assert requests == [("/v1/models?output_modalities=all&limit=1000&offset=0", None)] * 4
     else:
         assert requests == [("/v1/models", f"Bearer {key}")] * 3
 
@@ -996,6 +1009,9 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
 
             levels[:] = ["low"]
             await session.process_input("/provider refresh openrouter")
+            updated = " ".join(capsys.readouterr().out.split())
+            assert f"Selected effort high was removed for {model}." in updated
+            assert f"Updated {model} · effort none, high → low" in updated
             assert effort_choices(session, "openrouter", model) == ("default", "low")
             assert session.reasoning_effort == "high"
             assert not await session._chat("Wait for an explicit new effort selection.")
@@ -1052,6 +1068,8 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
 
                 levels.clear()
                 await reopened.process_input("/provider refresh openrouter")
+                update = " ".join(capsys.readouterr().out.split())
+                assert f"Selected model {model} was removed from the listing." in update
                 assert not await reopened._chat("The provider no longer lists this model.")
                 assert "catalog changed the available effort" in capsys.readouterr().out
                 assert len(fake.requests) == 4
@@ -1897,7 +1915,8 @@ async def test_bulk_refresh_and_classic_picker_limit_requests_to_eligible_provid
 
     route = await choose_route(session, pick)
     assert route.model == "team/new" and route.provider == "openrouter"
-    assert "team/new · listed by provider" in prompts[-1] and "team/previous" not in prompts[-1]
+    assert "team/new · listed by provider" in prompts[-1] and "team/previous · listed by provider" not in prompts[-1]
+    assert "Added team/new" in prompts[-1] and "Removed team/previous" in prompts[-1]
     assert "1 added, 1 removed" in prompts[-1] and fetch.await_count == 2
 
 
@@ -2369,7 +2388,16 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         assert session.model == "thinkingmachines/inkling-2-mini" and session.reasoning_effort == "high"
 
         fetch.return_value = {session.model: ("low",)}, {}
-        await model_catalog.refresh_catalogs(session, "openrouter")
+        host.composer.set_text("/model pick openrouter")
+        assert host.composer.submit()
+        await until(lambda: host.route_picker is not None and not host.route_picker.pending
+                    and "Choose a model on openrouter" in backend.plain_text())
+        search = host.route_picker.route_search
+        search.set_value(":refresh")
+        assert search.submit()
+        await until(lambda: f"Updated {model}" in backend.plain_text())
+        keypress("Esc")
+        await until(lambda: host.route_picker is None)
         session._chat = AsyncMock(return_value=True)
         draft = "Keep this draft after the catalog changes."
         host.composer.set_text(draft)

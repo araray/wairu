@@ -5185,7 +5185,11 @@ it checks the current direct route. The check reports missing credentials,
 rejected authentication, rate limits, and endpoint failures when observed.
 It leaves the selected route and saved catalog untouched. A public listing
 can answer even when a key is unusable for chat. Use `/provider refresh`
-when you want to update the picker from the listing.
+when you want to update the picker from the listing. Refresh reports added
+and removed model IDs and changes to advertised limits, capabilities or
+reasoning effort. It flags changes that affect the selected route. Use
+`/provider changes INSTANCE` to reopen the last successful comparison in
+this run without another provider request.
 The report identifies which settings it used. Add `--profile` to check saved
 edits before reloading. That probe uses the profile's default model unless
 you provide an exact `INSTANCE:MODEL` and keeps the active conversation route.
