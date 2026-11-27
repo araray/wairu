@@ -1288,6 +1288,9 @@ or held before dispatch. The roster shows the affected route and when its
 cooldown ends. Use the arrow keys and Enter for worker details,
 `o` for a saved result, and Esc or F2 to return to your draft. Press `c` to
 stop the highlighted worker, or use Space to mark several workers first.
+In a saved result, press `t` to open the worker timeline at that result's
+exact journal receipt. Esc restores the same result page. This also works
+on a read-only shared host with timeline support.
 When the batch supports steering, highlight one queued or running worker and
 press `m`, type a follow-up instruction, and press Enter to queue it for that
 worker's current generation.

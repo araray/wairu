@@ -139,13 +139,15 @@ class _InspectorSurface(Stack):
 
 
 class _WorkerResultView(Stack):
-    def __init__(self, page, refs, *, edits=False, predecessor=False, stage=False, review=False, follow=False):
+    def __init__(self, page, refs, *, edits=False, predecessor=False, stage=False, review=False, follow=False,
+                 timeline=False):
         self.refs = refs
         self.edits = edits
         self.predecessor = predecessor
         self.stage = stage
         self.review = review
         self.follow = follow
+        self.timeline = timeline
         self.title = Label("")
         self.text = TextView(
             WidgetConfig("swarm-result-text", focusable=True),
@@ -174,6 +176,7 @@ class _WorkerResultView(Stack):
                  "a Draft page" if completed and self.stage else "",
                  "v Council" if completed and self.review else "",
                  "f Follow up" if self.can_follow else "",
+                 "t Timeline" if self.timeline else "",
                  "b Compare predecessor" if self.predecessor else "", "Esc roster"]
         self.hint.set_text(" · ".join(filter(None, hints)))
 
@@ -605,40 +608,50 @@ class SwarmInspector(AgentTaskActionService):
 
         return await asyncio.to_thread(read_archived_inbox_text, self.journal, self.workspace, batch, event, receipt)
 
-    async def _open_inspection(self, method, done, member):
+    async def _open_inspection(self, method, done, member, *, result=None):
+        from wairu.sessions.swarm_timeline import inspect_swarm_timeline, swarm_result_event_index
+
+        page = result.page if result is not None else None
         try:
             if method == _TREE:
                 report = await self._read_tree(self.batch)
             elif self.connection is not None:
                 report = await self._action(_TIMELINE, {"batch_id": self.batch, "member": member})
             else:
-                from wairu.sessions.swarm_timeline import inspect_swarm_timeline
-
                 report = await asyncio.to_thread(inspect_swarm_timeline, self.journal, self.workspace, self.batch, member)
+            tree = self.surface.tree
+            if tree is None or (result is not None and (self.result_view is not result or result.page is not page)):
+                return
+            if result is None and self.result_view is not None:
+                raise ValueError("Close the current worker result first")
+            if self.tree_view is not None or self.diff_view is not None or self.comparison_view is not None:
+                return
+            selected = swarm_result_event_index(report, page.ref) if page is not None else None
             view = TraceTimelineView(
-                report, self._close_tree, return_label="Return to roster",
+                report, self._close_tree, selected=selected,
+                return_label="Return to result" if result is not None else "Return to roster",
                 tree_loader=self._read_tree if method == _TREE else None,
                 inbox_reader=self._read_archived_inbox if self._permits(_ARCHIVED_INBOX) else None,
             )
-            tree = self.surface.tree
-            if tree is None:
-                return
-            if self.result_view is not None:
-                raise ValueError("Close the current worker result first")
             tree.mount(self.surface, view)
-            self.surface.set_tracks([Length.cells(0), Length.fill()])
-            self.root.set_visibility(Visibility.HIDDEN)
+            previous = result if result is not None else self.root
+            previous.set_visibility(Visibility.HIDDEN)
+            self.surface.set_tracks([Length.cells(0)] * (2 if result is not None else 1) + [Length.fill()])
             self.tree_view = view
         except (OSError, ValueError, KeyError, TypeError) as exc:
-            self._reject(done, str(exc))
+            if self.result_view is result and result is not None:
+                result.show_hint(f"Cannot open timeline · {exc}")
+            if done is not None:
+                self._reject(done, str(exc))
         else:
-            done(True, "")
+            if done is not None:
+                done(True, "")
             tree.focus_manager.request_focus(view.selection, "swarm-inspection")
         finally:
             self.pending.pop(method, None)
 
     def _close_tree(self):
-        asyncio.get_running_loop().call_soon(self._restore_roster)
+        asyncio.get_running_loop().call_soon(self._restore_inspection_parent)
 
     async def _open_usage(self, scope, done):
         try:
@@ -683,17 +696,19 @@ class SwarmInspector(AgentTaskActionService):
         tree.unmount(panel.identifier)
         self.surface.set_tracks([Length.fill()])
 
-    def _restore_roster(self):
+    def _restore_inspection_parent(self):
         tree, view = self.surface.tree, self.tree_view
         if tree is not None and view is not None:
-            self.root.set_visibility(Visibility.VISIBLE)
-            tree.focus_manager.request_focus(self.composer, "swarm-roster")
+            result = self.result_view
+            previous = result if result is not None else self.root
+            previous.set_visibility(Visibility.VISIBLE)
+            tree.focus_manager.request_focus(result.text if result is not None else self.composer, "swarm-inspection-close")
             tree.unmount(view.identifier)
-            self.surface.set_tracks([Length.fill()])
+            self.surface.set_tracks([Length.cells(0), Length.fill()] if result is not None else [Length.fill()])
             self.tree_view = None
 
     def _graph_key(self, context):
-        if self.diff_view is not None or self.comparison_view is not None:
+        if self.tree_view is not None or self.diff_view is not None or self.comparison_view is not None:
             return
         event = context.event
         key = event.payload.get("text" if event.type == "input.text" else "key")
@@ -724,6 +739,11 @@ class SwarmInspector(AgentTaskActionService):
                 self._request_diff(view.page.ref)
             elif key == "b" and view.predecessor:
                 self._request_comparison()
+            elif key == "t" and view.timeline:
+                if not self.pending.keys() & {_TREE, _TIMELINE, SWARM_RESULT_READ, SWARM_DIFF_READ, "swarm.compare"}:
+                    self.pending[_TIMELINE] = asyncio.create_task(
+                        self._open_inspection(_TIMELINE, None, view.page.ref.ordinal, result=view),
+                    )
             else:
                 return
         elif (self.embedded_close is not None and key in ("Esc", "Escape") and self.tree_view is None
@@ -977,7 +997,8 @@ class SwarmInspector(AgentTaskActionService):
             view = _WorkerResultView(result, sorted(refs, key=lambda item: item.generation),
                                      edits=self._permits(SWARM_DIFF_READ) and self._has_edits(ref),
                                      predecessor=predecessor, stage=self.stage_result is not None,
-                                     review=self.review_result is not None, follow=self.follow_result is not None)
+                                     review=self.review_result is not None, follow=self.follow_result is not None,
+                                     timeline=self._permits(_TIMELINE))
             self.result_return_focus = tree.focused_widget
             tree.mount(self.surface, view)
             self.surface.set_tracks([Length.cells(0), Length.fill()])

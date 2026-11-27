@@ -2151,7 +2151,7 @@ class WairuAvui:
 
     def _roster_result_is_open(self, roster, result):
         return (self.swarm_roster is roster and roster.result_view is not None and roster.result_view.page is result
-                and roster.diff_view is None and roster.comparison_view is None)
+                and roster.diff_view is None and roster.comparison_view is None and roster.tree_view is None)
 
     def _follow_roster_result(self, store, roster, result):
         if (not self._closing and self._roster_result_is_open(roster, result) and self.swarm_launch_view is None
@@ -2912,7 +2912,7 @@ class WairuAvui:
                     return
                 if from_result is not None or from_batch:
                     if (from_tasks.result_page is not from_result or from_tasks.worker_diff is not None
-                            or from_tasks.comparison is not None or from_tasks.swarm_tree_view is not None
+                            or from_tasks.comparison is not None or from_tasks.swarm_inspection is not None
                             or from_tasks.message_target is not None or from_tasks.inbox_position is not None):
                         return
                     focus = from_tasks.detail if from_result is not None else from_tasks.selection

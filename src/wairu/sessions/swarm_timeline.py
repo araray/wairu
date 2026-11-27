@@ -388,6 +388,19 @@ def inspect_local_swarm_timeline(batch: str, member: int | None = None, *, captu
     return inspect_swarm_timeline(default_journal(), str(Path.cwd().resolve()), batch, member, captures=captures)
 
 
+def swarm_result_event_index(report, ref):
+    """Locate the exact result in the timeline's display order, including any captures."""
+    if (report.get("schema") != "wairu.swarm.timeline.v1" or report.get("batch_id") != ref.batch
+            or report.get("member") != ref.ordinal):
+        raise ValueError("Timeline scope differs from the worker result")
+    for index, row in enumerate(report["batch_events"], start=len(report["captures"])):
+        if (row["kind"], row["sequence"], row["generation"], row.get("member")) == (
+            "member.result", ref.receipt, ref.generation, ref.ordinal,
+        ):
+            return index
+    raise ValueError("The exact worker result is unavailable in the timeline")
+
+
 def inspect_swarm_timeline_command(args: str) -> dict:
     usage = "Usage: /swarm timeline BATCH [--member N] [--capture FILE ...]"
     parts = shlex.split(args)

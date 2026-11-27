@@ -414,6 +414,7 @@ async def test_socket_swarm_keeps_the_selected_result_across_host_restart(tmp_pa
     })
     first = "First sealed finding.\n"
     report = first.ljust(1800, "x") + "Older report tail."
+    await batch.member_event(1, None)
     await batch.member_event(1, SubagentResult(summary=report, error="Verifier stopped."))
     ref = WorkerResultRef(batch.id, 1, 1, batch.tail)
     await batch.record("close", "batch.closed", {"state": "partial"})
@@ -453,6 +454,8 @@ async def test_socket_swarm_keeps_the_selected_result_across_host_restart(tmp_pa
                 (b"First sealed finding.", disconnect),
                 (b"Cannot read result page", restart),
                 (b"Shared host reconnected", b"\x1bOC"),
+                (b"Older report tail.", b"t"),
+                ((b"Swarm timeline", b"Member start \xc2\xb7 batch #2"), b"\x1b"),
                 (b"Older report tail.", b"\x1b"),
                 (b"o Result", b"o"),
                 (b"New generation finding.", b"["),

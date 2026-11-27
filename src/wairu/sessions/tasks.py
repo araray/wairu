@@ -243,6 +243,12 @@ class ConversationTasks:
         self._batch_parent(ref.batch)
         return read_worker_result_page(self.journal, self.workspace, ref, page)
 
+    def worker_timeline(self, ref: WorkerResultRef):
+        from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+
+        self._batch_parent(ref.batch)
+        return inspect_swarm_timeline(self.journal, self.workspace, ref.batch, ref.ordinal)
+
     def worker_assignment(self, batch: str, ordinal: int):
         from wairu.sessions.swarm_assignments import read_worker_assignment
 

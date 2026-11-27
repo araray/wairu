@@ -40,7 +40,7 @@ class TaskBrowser(Stack):
         self.draft_findings = draft_findings
         self.draft_assignment = draft_assignment
         self.batch = self.worker = self.output = self.operation = None
-        self.swarm_tree_view = self.tree_root = None
+        self.swarm_inspection = self.tree_root = None
         self.has_review_tree = False
         self.watch = None
         self.output_scroll = 0
@@ -120,7 +120,7 @@ class TaskBrowser(Stack):
 
     def _key(self, context):
         if (self.live.is_open or self.comparison is not None or self.worker_diff is not None
-                or self.assignment_view is not None or self.swarm_tree_view is not None):
+                or self.assignment_view is not None or self.swarm_inspection is not None):
             return
         payload = context.event.payload
         key = payload.get("text") if context.event.type == "input.text" else payload.get("key")
@@ -134,6 +134,8 @@ class TaskBrowser(Stack):
                 self._compare_result(self.result_page.ref)
             elif key == "p":
                 self._request_worker_diff(self.result_page.ref)
+            elif key == "t":
+                self._start(self._open_worker_timeline, self.result_page)
             elif key == "x":
                 ref = self.result_page.ref
                 self._start(self._open_worker_assignment, ref.batch, ref.ordinal)
@@ -598,7 +600,7 @@ class TaskBrowser(Stack):
     async def _follow_swarm(self, batch):
         while self.batch == batch:
             await asyncio.sleep(1)
-            if (self.batch == batch and self.swarm_tree_view is None
+            if (self.batch == batch and self.swarm_inspection is None
                     and self.message_target is None and self.retry_review is None
                     and self.result_page is None and self.comparison is None and self.worker_diff is None
                     and self.assignment_view is None):
@@ -612,27 +614,46 @@ class TaskBrowser(Stack):
 
         report = await self._load_swarm_tree(self.batch)
         view = TraceTimelineView(
-            report, lambda: asyncio.get_running_loop().call_soon(self._close_swarm_tree),
+            report, self._return_from_swarm_inspection,
             return_label="Return to roster", tree_loader=self._load_swarm_tree,
             open_roster=lambda batch: self._start(self._enter_tree_roster, batch, report["root_batch"]),
         )
+        self._show_swarm_inspection(view)
+
+    async def _open_worker_timeline(self, result):
+        from wairu.sessions.swarm_timeline import swarm_result_event_index
+        from wairu.tui.trace_timeline_view import TraceTimelineView
+
+        report = await asyncio.to_thread(self.store.worker_timeline, result.ref)
+        if self.tree is None or self.result_page is not result:
+            return
+        view = TraceTimelineView(
+            report, self._return_from_swarm_inspection,
+            selected=swarm_result_event_index(report, result.ref), return_label="Return to result",
+        )
+        self._show_swarm_inspection(view)
+
+    def _show_swarm_inspection(self, view):
         self.tree.mount(self, view)
-        self.swarm_tree_view = view
+        self.swarm_inspection = view
         self.set_tracks([Length.cells(0), Length.fill()])
         self.panel.set_visibility(Visibility.HIDDEN)
         self._focus(view.selection)
 
-    def _close_swarm_tree(self):
-        view = self.swarm_tree_view
+    def _return_from_swarm_inspection(self):
+        asyncio.get_running_loop().call_soon(self._close_swarm_inspection)
+
+    def _close_swarm_inspection(self):
+        view = self.swarm_inspection
         if view is not None and self.tree is not None:
-            self.swarm_tree_view = None
+            self.swarm_inspection = None
             self.panel.set_visibility(Visibility.VISIBLE)
             self.tree.unmount(view.identifier)
             self.set_tracks([Length.fill()])
-            self._focus(self.selection)
+            self._focus(self.detail if self.result_page is not None else self.selection)
 
     async def _enter_tree_roster(self, batch, root):
-        self._close_swarm_tree()
+        self._close_swarm_inspection()
         await self._refresh_swarm(batch, tree_root=root if batch != root else None)
 
     async def _open_worker_result(self, refs, ref, page):
@@ -649,7 +670,7 @@ class TaskBrowser(Stack):
         edits = " · p edits" if ref in self.edit_targets.get(self.worker, ()) else ""
         council = " · v council" if self.review_result is not None and result.state == "completed" else ""
         draft = " · a draft" if self.draft_findings is not None and result.state == "completed" else ""
-        self.hint.set_text(f"{pages} · x assignment · d compare{edits}{council}{draft} · Esc roster")
+        self.hint.set_text(f"{pages} · x assignment · d compare · t timeline{edits}{council}{draft} · Esc roster")
         self._focus(self.detail)
 
     def _step_worker_result(self, key):
