@@ -141,7 +141,7 @@ async def test_ecmascript_graph_cites_cross_language_workspace_edges(project, tm
         "const example = \"import './data-store.mts'\";\n"
         "import('./data-store.mts');\n"
         "require('./data-store.mts');\n"
-        "import './data-store';\n"
+        "import './missing-data-store';\n"
         "import './data-store.mts/';\n"
     )
     (package / "broken.js").write_text("import './data-store.mts';\nexport const =\n")
@@ -161,7 +161,7 @@ async def test_ecmascript_graph_cites_cross_language_workspace_edges(project, tm
     assert report["strategy_selected"] == "dependency"
     assert report["retrieval_components"] == ["ecmascript_import_graph"]
     assert report["dependency"]["language"] == "typescript"
-    assert report["dependency"]["resolution"] == "explicit_relative_paths"
+    assert report["dependency"]["resolution"] == "workspace_relative_paths"
     assert report["dependency"]["resolved_file"] == "src/acme/data-store.mts"
     assert report["degradation"] == ["partial_dependency_graph"]
     assert report["skipped"] == {"unparseable_ecmascript": 1, "unresolved_relative_import": 2}
@@ -184,6 +184,66 @@ async def test_ecmascript_graph_cites_cross_language_workspace_edges(project, tm
     stale = verify_code_search_receipt(receipt, source_root=workspace)
     assert stale["status"] == "source_mismatch"
     assert stale["source_checks"][0]["imported_sources"] == [{"path": "src/acme/data-store.mts", "status": "stale"}]
+
+
+async def test_relative_resolution_rechecks_new_competing_modules_in_receipts_and_quotes(project, tmp_path):
+    pytest.importorskip("tree_sitter_javascript")
+    pytest.importorskip("tree_sitter_typescript")
+    pytest.importorskip("avui")
+    from wairu.repl.code_search import format_workspace_search
+    from wairu.tui.file_picker import DraftFiles
+
+    workspace, package = project
+    (package / "entry.ts").write_text(
+        "import './contracts.js';\n"
+        "import './feature';\n"
+        "import './view';\n"
+        "import './ambig';\n"
+        "import './canonical.js';\n"
+    )
+    (package / "feature").mkdir()
+    for name in ("contracts.ts", "feature/index.ts", "view.tsx", "ambig.ts", "ambig.js", "canonical.js", "canonical.ts"):
+        (package / name).write_text("export const value = 1;\n")
+    plugin = SemantiscanPlugin(workspace_semantiscan_config({
+        "files": {"allowed_dirs": [str(package)]}, "semantiscan": {"target_path": str(package)},
+    }))
+    await plugin.initialize()
+    report = await plugin.search_code("what does entry.ts import?")
+    assert report["skipped"]["ambiguous_relative_import"] == 1
+    assert report["degradation"] == ["ambiguous_relative_import", "partial_dependency_graph"]
+    hits = {hit["relationships"][0]["imported"]: hit for hit in report["results"]}
+    assert set(hits) == {f"src/acme/{path}" for path in ("contracts.ts", "feature/index.ts", "view.tsx", "canonical.js")}
+    from_ts = hits["src/acme/contracts.ts"]["relationships"][0]
+    assert from_ts["resolution"] == {"policy": "ecmascript-relative-v1", "specifier": "./contracts.js"}
+    assert "resolution" not in hits["src/acme/canonical.js"]["relationships"][0]
+    assert "Imports src/acme/feature/index.ts · 1 hop" in format_workspace_search(report)
+
+    selected = hits["src/acme/feature/index.ts"]
+    draft = DraftFiles(workspace, [str(package)])
+    assert "import './feature';" in draft.quote_search_hit(selected)
+    receipt = tmp_path / "resolution.json"
+    saved = save_code_search_receipt(receipt, workspace, report, elapsed_ms=8)
+    assert saved["schema"] == "wairu.code-search-receipt.v3"
+    assert verify_code_search_receipt(receipt, expect=saved["sha256"], source_root=workspace)["source_verified"]
+
+    # A new compatible source makes the prior choice ambiguous even when both saved files still match.
+    (package / "feature.ts").write_text("export const other = 1;\n")
+    checked = verify_code_search_receipt(receipt, source_root=workspace)
+    assert checked["status"] == "source_mismatch"
+    assert {edge["path"]: edge["status"] for check in checked["source_checks"] for edge in check["imported_sources"]} == {
+        key: "resolution_changed" if key == "src/acme/feature/index.ts" else "current" for key in hits
+    }
+    with pytest.raises(ValueError, match="Import resolution changed"):
+        draft.quote_search_hit(selected)
+    refreshed = await plugin.search_code("what does entry.ts import?")
+    assert refreshed["count"] == 3 and refreshed["skipped"]["ambiguous_relative_import"] == 2
+
+    # Parser or ignore filtering does not erase a possible competing file from the filesystem.
+    (package / ".gitignore").write_text("feature.ts\n")
+    ignored = await plugin.search_code("what does entry.ts import?")
+    assert ignored["count"] == 3
+    assert ignored["withheld"] == [{"file_path": "src/acme/entry.ts", "status": "unverifiable",
+                                    "reason": "dependency_resolution_changed"}]
 
 
 async def test_unavailable_ecmascript_parser_has_explicit_degradation(project, monkeypatch):

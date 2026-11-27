@@ -13,9 +13,12 @@ from pathlib import Path, PurePosixPath
 from wairu.plugins.ecmascript_imports import (
     ECMASCRIPT_EXTENSIONS,
     JAVASCRIPT_EXTENSIONS,
+    RELATIVE_RESOLUTION,
     EcmascriptImport,
     build_ecmascript_graph,
     extract_ecmascript_imports,
+    relative_candidates,
+    relative_resolution_is_current,
 )
 from wairu.plugins.lexical_search import (
     SearchBudget,
@@ -175,13 +178,16 @@ def find_dependencies(
 
     budget.check()
     if ecmascript:
-        graph, edge_sites, unresolved = build_ecmascript_graph(checkout, modules, budget)
+        graph, edge_sites, unresolved, ambiguous = build_ecmascript_graph(checkout, modules, budget)
         component = "ecmascript_import_graph"
         language = "javascript" if suffix in JAVASCRIPT_EXTENSIONS else "typescript"
         if skipped["ecmascript_parser_unavailable"]:
             degraded.append("ecmascript_parser_unavailable")
         if unresolved:
             skipped["unresolved_relative_import"] = unresolved
+        if ambiguous:
+            skipped["ambiguous_relative_import"] = ambiguous
+            degraded.append("ambiguous_relative_import")
     else:
         graph = build_dependency_graph(project)
         component = "python_import_graph"
@@ -189,7 +195,7 @@ def find_dependencies(
     if any(reason in skipped for reason in (
         "unparseable_python", "unparseable_ecmascript", "unreadable_source", "search_root_changed",
         "unsupported_encoding", "unsupported_line_endings", "changed_during_search", "too_large",
-        "unavailable_directory", "ecmascript_parser_unavailable", "unresolved_relative_import",
+        "unavailable_directory", "ecmascript_parser_unavailable", "unresolved_relative_import", "ambiguous_relative_import",
     )):
         degraded.append("partial_dependency_graph")
     detail = {
@@ -197,7 +203,7 @@ def find_dependencies(
         "language": language, "files_parsed": len(revisions),
     }
     if ecmascript:
-        detail["resolution"] = "explicit_relative_paths"
+        detail["resolution"] = "workspace_relative_paths"
     report = {
         "status": "success",
         "dependency": detail,
@@ -298,6 +304,20 @@ def find_dependencies(
                         report["withheld"].append({"file_path": path, "status": status})
                 continue
             site = sites[0]
+            relationship = {
+                "kind": "imports", "importer": origin_path, "imported": destination_path,
+                "imported_revision": revisions[imported], "depth": distance + 1,
+            }
+            if ecmascript:
+                exact = next((item for item in sites if relative_candidates(Path(importer), item.source)[0] == Path(imported)), None)
+                if exact is not None:
+                    site = exact
+                else:
+                    relationship["resolution"] = {"policy": RELATIVE_RESOLUTION, "specifier": site.source}
+                    if not relative_resolution_is_current(checkout, relationship, roots):
+                        report["withheld"].append({"file_path": origin_path, "status": "unverifiable",
+                                                   "reason": "dependency_resolution_changed"})
+                        continue
             if not 1 <= site.start_line <= site.end_line <= len(lines):
                 report["withheld"].append({"file_path": origin_path, "status": "unverifiable", "reason": "invalid_span"})
                 continue
@@ -323,15 +343,14 @@ def find_dependencies(
                     "relationships": [],
                     **({"excerpt_truncated": True} if end < site.end_line or excerpt != preview else {}),
                 }
-            results[key]["relationships"].append({
-                "kind": "imports", "importer": origin_path, "imported": destination_path,
-                "imported_revision": revisions[imported], "depth": distance + 1,
-            })
+            results[key]["relationships"].append(relationship)
             confirmed += 1
             if (other, direction) not in visited:
                 visited.add((other, direction))
                 queue.append((other, distance + 1, direction))
     if report["withheld"]:
         degraded.append("dependency_sources_changed")
+    if any(row.get("reason") == "dependency_resolution_changed" for row in report["withheld"]):
+        degraded.append("dependency_resolution_unverified")
     report["results"] = list(results.values())
     return report

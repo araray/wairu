@@ -10,7 +10,7 @@ from avui.widgets import Label, Stack, TextBuffer, TextInput, TextView, TextWrap
 
 from wairu.exceptions import ConfigurationError
 from wairu.host.job_access import plain_output
-from wairu.repl.code_search import search_hit_label, search_summary
+from wairu.repl.code_search import search_hit_label, search_hit_relationships, search_summary
 from wairu.tui.trace_browser import TraceEntryList
 
 
@@ -217,6 +217,8 @@ class CodeSearchView(Stack):
     def _inspect(self, index):
         hit = self.hits[index]
         detail = f"{search_hit_label(hit)}\nRevision {hit['file_revision']}\n\n{hit['content']}"
+        if relationships := search_hit_relationships(hit):
+            detail += "\n\n" + "\n".join(relationships)
         if self.coverage:
             detail += "\n\n" + self.coverage
         self.detail.set_text(plain_output(detail))

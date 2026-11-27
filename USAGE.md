@@ -7822,6 +7822,12 @@ unobserved.
 In AVUI, Enter inspects a match and Space adds its exact excerpt to the draft.
 Wairu rechecks the file revision and the exact excerpt against its recorded
 line and column range. A dependency hit also rechecks the imported files.
+Use `/search what imports src/server.ts?` to inspect local ECMAScript imports.
+Relative `import` and `export … from` declarations can resolve an extensionless
+file or an `index` file. A TypeScript importer can also resolve the source
+corresponding to an emitted JavaScript extension. Wairu reports ambiguous
+choices and rechecks inferred paths before quoting a result or verifying its
+saved search receipt. An existing exact source path in scope takes precedence.
 Run the search again if any of those sources changed. The quote stays in the
 draft until you send it.
 

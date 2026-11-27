@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from threading import Event
 
 from wairu.plugins.code_index import LOCAL_STALE_OVERLAY
+from wairu.plugins.ecmascript_imports import recorded_relative_candidates, relative_resolution_is_current
 from wairu.plugins.lexical_search import SearchSkip, display_lines, indexed_lines, snapshot_text
 from wairu.plugins.text_edits import byte_revision
 from wairu.plugins.workspace import write_new_private_file
@@ -19,6 +20,7 @@ from wairu.sessions.journal import contract_bytes
 
 SCHEMA = "wairu.code-search-receipt.v1"
 MIXED_SCHEMA = "wairu.code-search-receipt.v2"
+RESOLUTION_SCHEMA = "wairu.code-search-receipt.v3"
 _MAX_BYTES = 128 * 1024
 MAX_SEARCH_SOURCE_BYTES = 5_000_000
 _MAX_HITS = 50
@@ -119,12 +121,12 @@ def _hit(row: dict, rank: int, *, indexed: bool, source: str) -> dict:
         }
     if "relationships" in row:
         result["relationships"] = [{key: edge[key] for key in (
-            "kind", "importer", "imported", "imported_revision", "depth",
-        )} for edge in row["relationships"]]
+            "kind", "importer", "imported", "imported_revision", "depth", "resolution",
+        ) if key in edge} for edge in row["relationships"]]
     return result
 
 
-def _validate_hit(hit, rank: int, source: PurePosixPath, *, indexed: bool, mixed: bool = False) -> None:
+def _validate_hit(hit, rank: int, source: PurePosixPath, *, indexed: bool, mixed: bool = False, resolved=False) -> None:
     _check(_fields(
         hit, {"rank", "path", "file_revision", "excerpt_revision", "locator", "excerpt", "score", "strategy"},
         frozenset({"chunk_id", "chunk_id_sha256", "candidate_rank", "excerpt_truncated", "match_columns", "symbol", "relationships"}),
@@ -175,18 +177,24 @@ def _validate_hit(hit, rank: int, source: PurePosixPath, *, indexed: bool, mixed
         _check(hit["strategy"] == "dependency" and isinstance(edges, list) and 1 <= len(edges) <= _MAX_HITS,
                "Invalid receipt relationships")
         for edge in edges:
-            _check(_fields(edge, {"kind", "importer", "imported", "imported_revision", "depth"})
+            _check(_fields(edge, {"kind", "importer", "imported", "imported_revision", "depth"},
+                           frozenset({"resolution"}) if resolved else frozenset())
                    and edge["kind"] == "imports" and edge["importer"] == hit["path"]
                    and _path(edge["imported"]).is_relative_to(source)
                    and _matches(edge["imported_revision"], _REVISION) and _integer(edge["depth"], 1),
                    "Invalid receipt relationship")
+            if "resolution" in edge:
+                candidates = recorded_relative_candidates(Path(hit["path"]), Path(edge["imported"]), edge["resolution"])
+                _check(bool(candidates) and all(".." not in path.parts and path.is_relative_to(Path(source))
+                                               for path in candidates), "Invalid receipt import resolution")
 
 
 def _validate(payload: dict) -> None:
     _check(_fields(payload, {"schema", "scope", "search", "hits", "sha256"})
-           and payload["schema"] in (SCHEMA, MIXED_SCHEMA),
+           and payload["schema"] in (SCHEMA, MIXED_SCHEMA, RESOLUTION_SCHEMA),
            "Unsupported code search receipt")
     mixed = payload["schema"] == MIXED_SCHEMA
+    resolved = payload["schema"] == RESOLUTION_SCHEMA
     scope, search, hits = payload["scope"], payload["search"], payload["hits"]
     _check(_fields(scope, {"workspace_sha256", "source_root", "collection", "generation"})
            and _matches(scope["workspace_sha256"], _REVISION) and _matches(scope["collection"], _COLLECTION)
@@ -213,13 +221,20 @@ def _validate(payload: dict) -> None:
     normalizations = set()
     for rank, hit in enumerate(hits, 1):
         from_index = ("chunk_id_sha256" in hit if isinstance(hit, dict) else False) if mixed else scope["generation"] is not None
-        _validate_hit(hit, rank, source, indexed=from_index, mixed=mixed)
+        _validate_hit(hit, rank, source, indexed=from_index, mixed=mixed, resolved=resolved)
         normalizations.add(from_index)
     if mixed:
         _check(scope["generation"] is not None and normalizations == {True, False}
                and search["strategy_selected"] == LOCAL_STALE_OVERLAY, "Invalid mixed search provenance")
+    if resolved:
+        _check(scope["generation"] is None and search["strategy_selected"] == "dependency"
+               and _has_relative_resolution(hits), "Invalid dependency resolution receipt")
     checksum = byte_revision(contract_bytes({key: value for key, value in payload.items() if key != "sha256"}))
     _check(payload["sha256"] == checksum, "Code search receipt checksum mismatch")
+
+
+def _has_relative_resolution(hits):
+    return any("resolution" in edge for hit in hits for edge in hit.get("relationships", ()))
 
 
 def save_code_search_receipt(path: Path, workspace: Path, report: dict, *, elapsed_ms: int) -> dict:
@@ -238,6 +253,8 @@ def save_code_search_receipt(path: Path, workspace: Path, report: dict, *, elaps
         "elapsed_ms": elapsed_ms,
     }
     schema = MIXED_SCHEMA if search["strategy_selected"] == LOCAL_STALE_OVERLAY else SCHEMA
+    if _has_relative_resolution(report["results"]):
+        schema = RESOLUTION_SCHEMA
     payload = {
         "schema": schema, "scope": scope, "search": search,
         "hits": [_hit(row, rank, indexed=("chunk_id" in row if schema == MIXED_SCHEMA else scope["generation"] is not None),
@@ -258,7 +275,7 @@ def _unique_fields(pairs) -> dict:
     return fields
 
 
-def _source_checks(root: Path, hits: list[dict]) -> list[dict]:
+def _source_checks(root: Path, hits: list[dict], source: str) -> list[dict]:
     root = root.expanduser().resolve(strict=True)
     _check(root.is_dir(), "Choose a receipt source directory")
     stop = Event()
@@ -293,10 +310,12 @@ def _source_checks(root: Path, hits: list[dict]) -> list[dict]:
                 if excerpt != hit["excerpt"]:
                     row["status"] = "span_mismatch"
         if "relationships" in hit:
-            row["imported_sources"] = [
-                {"path": edge["imported"], "status": check(edge["imported"], edge["imported_revision"])[0]}
-                for edge in hit["relationships"]
-            ]
+            row["imported_sources"] = []
+            for edge in hit["relationships"]:
+                imported, _ = check(edge["imported"], edge["imported_revision"])
+                if imported == "current" and "resolution" in edge and not relative_resolution_is_current(root, edge, [root / source]):
+                    imported = "resolution_changed"
+                row["imported_sources"].append({"path": edge["imported"], "status": imported})
         results.append(row)
     return results
 
@@ -313,7 +332,7 @@ def verify_code_search_receipt(path: Path, *, expect: str = "", source_root: Pat
     if expect:
         _check(_matches(expect, _REVISION), "Use a sha256 receipt digest from an earlier observation")
         _check(payload["sha256"] == expect, "Receipt differs from the expected digest")
-    checks = _source_checks(source_root, payload["hits"]) if source_root is not None else None
+    checks = _source_checks(source_root, payload["hits"], payload["scope"]["source_root"]) if source_root is not None else None
     verified = None if not checks else all(
         row["status"] == "current" and all(edge["status"] == "current" for edge in row.get("imported_sources", []))
         for row in checks

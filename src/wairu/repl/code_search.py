@@ -90,6 +90,13 @@ def search_hit_label(hit):
     return f"{hit['file_path']}:{span} · {hit['strategy']}"
 
 
+def search_hit_relationships(hit):
+    return tuple(
+        f"Imports {edge['imported']} · {edge['depth']} {'hop' if edge['depth'] == 1 else 'hops'}"
+        for edge in hit.get("relationships", ())
+    )
+
+
 def search_summary(report):
     count = len(report.get("results", ()))
     strategy = report.get("strategy_selected") or report.get("strategy_requested", "search")
@@ -119,4 +126,5 @@ def format_workspace_search(report):
         content = " ".join(hit["content"].split())
         preview = content if len(content) <= 140 else content[:139] + "…"
         lines.append(f"{search_hit_label(hit)}\n  {preview}")
+        lines.extend(f"  {line}" for line in search_hit_relationships(hit))
     return "\n".join(lines)

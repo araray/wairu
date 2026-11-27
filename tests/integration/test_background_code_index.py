@@ -38,31 +38,46 @@ def test_cli_finds_new_code_with_no_configured_backend(tmp_path, query, strategy
     assert not (home / ".local/share/wairu/journal").exists()
 
 
-def test_cli_answers_import_questions_without_a_model_or_published_index(tmp_path):
+@pytest.mark.parametrize("typescript", [False, True], ids=["python", "typescript"])
+def test_cli_answers_import_questions_without_a_model_or_published_index(tmp_path, typescript):
     pytest.importorskip("semantiscan.analysis")
+    if typescript:
+        pytest.importorskip("tree_sitter_typescript")
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     home = tmp_path / "home"
     home.mkdir()
     subprocess.run(["git", "init", "--quiet", str(workspace)], check=True)
-    (workspace / "store.py").write_text("class Store: pass\n")
-    (workspace / "service.py").write_text("from store import Store\n")
+    source, consumer, statement, query = (("store.ts", "service.ts", "import './store.js';", "what imports store.ts?")
+                                          if typescript else ("store.py", "service.py", "from store import Store", "what imports store?"))
+    (workspace / source).write_text("export class Store {}\n" if typescript else "class Store: pass\n")
+    (workspace / consumer).write_text(statement + "\n")
     env = {
         key: value
         for key, value in os.environ.items()
         if not key.startswith(("WAIRU_", "LLMCORE_", "SEMANTISCAN_", "XDG_"))
     }
     env["HOME"] = str(home)
-    result = subprocess.run(
-        [sys.executable, "-P", "-m", "wairu.cli.main", "index", "search", "what imports store?"],
-        cwd=workspace, env=env, capture_output=True, text=True, timeout=20,
-    )
+    def cli(*args):
+        return subprocess.run([sys.executable, "-P", "-m", "wairu.cli.main", "index", *args],
+                              cwd=workspace, env=env, capture_output=True, text=True, timeout=20)
+
+    receipt = tmp_path / "imports.json"
+    result = cli("search", query, "--receipt", str(receipt))
     assert result.returncode == 0, (result.stdout, result.stderr)
     report = json.loads(result.stdout)
     assert report["strategy_selected"] == "dependency" and report["generation"] is None
     hit, = report["results"]
-    assert hit["content"] == "from store import Store"
-    assert hit["relationships"][0]["imported"] == "store.py"
+    assert hit["content"] == statement and hit["relationships"][0]["imported"] == source
+    if typescript:
+        (workspace / "store.js").write_text("export class Store {}\n")
+        refused = cli("verify", str(receipt), "--checkout", str(workspace))
+        assert refused.returncode == 1, refused.stderr
+        verification = json.loads(refused.stdout)
+        assert verification["status"] == "source_mismatch"
+        [checked] = verification["source_checks"]
+        assert checked["status"] == "current"
+        assert checked["imported_sources"] == [{"path": source, "status": "resolution_changed"}]
     assert not (home / ".local/share/wairu/journal").exists()
 
 

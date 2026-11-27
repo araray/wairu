@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 from wairu.plugins.lexical_search import SearchBudget, SearchSkip
+from wairu.plugins.workspace import open_canonical_directory
 
 if TYPE_CHECKING:
     from semantiscan.analysis import DependencyGraph
@@ -17,6 +19,9 @@ if TYPE_CHECKING:
 JAVASCRIPT_EXTENSIONS = frozenset({".js", ".jsx", ".mjs", ".cjs"})
 TYPESCRIPT_EXTENSIONS = frozenset({".ts", ".tsx", ".mts", ".cts"})
 ECMASCRIPT_EXTENSIONS = JAVASCRIPT_EXTENSIONS | TYPESCRIPT_EXTENSIONS
+RELATIVE_RESOLUTION = "ecmascript-relative-v1"
+_EMITTED_EXTENSIONS = {".js": (".ts", ".tsx"), ".jsx": (".tsx",), ".mjs": (".mts",), ".cjs": (".cts",)}
+_UNSCANNED = frozenset({".git", ".hg", ".svn", "node_modules"})
 
 
 @dataclass(frozen=True)
@@ -83,11 +88,63 @@ def extract_ecmascript_imports(
     return sites
 
 
+def relative_candidates(importer: Path, specifier: str) -> tuple[Path, ...]:
+    """List local source alternatives without executing a loader or build configuration."""
+    if (not isinstance(specifier, str) or not 1 <= len(specifier) <= 1024
+            or not specifier.startswith(("./", "../")) or specifier.endswith("/")
+            or not specifier.isprintable() or any(char in specifier for char in "\\%?#:")):
+        return ()
+    base = Path(os.path.normpath(importer.parent / specifier))
+    if not base.name or base.name == "..":
+        return ()
+    suffix = PurePosixPath(specifier).suffix
+    if suffix in ECMASCRIPT_EXTENSIONS:
+        extensions = _EMITTED_EXTENSIONS.get(suffix, ()) if importer.suffix in TYPESCRIPT_EXTENSIONS else ()
+        return (base, *(base.with_suffix(extension) for extension in extensions))
+    extensions = sorted(ECMASCRIPT_EXTENSIONS)
+    return (base, *(base.with_name(base.name + extension) for extension in extensions),
+            *(base / ("index" + extension) for extension in extensions))
+
+
+def recorded_relative_candidates(importer: Path, imported: Path, resolution: dict) -> tuple[Path, ...]:
+    if (not isinstance(resolution, dict) or resolution.keys() != {"policy", "specifier"}
+            or resolution["policy"] != RELATIVE_RESOLUTION):
+        return ()
+    candidates = relative_candidates(importer, resolution["specifier"])
+    return candidates if imported in candidates[1:] else ()
+
+
+def relative_resolution_is_current(checkout: Path, edge: dict, roots: list[Path]) -> bool:
+    importer, imported = (checkout / edge[key] for key in ("importer", "imported"))
+    candidates = recorded_relative_candidates(importer, imported, edge["resolution"])
+    if not candidates or any(
+        not path.is_relative_to(checkout) or not any(path.is_relative_to(root) for root in roots)
+        or _UNSCANNED.intersection(path.relative_to(checkout).parts) for path in candidates
+    ):
+        return False
+    base = candidates[0]
+    directory_lookup = PurePosixPath(edge["resolution"]["specifier"]).suffix not in ECMASCRIPT_EXTENSIONS
+    for candidate in candidates:
+        if candidate == imported:
+            continue  # The caller verifies the selected file and its revision.
+        try:
+            with open_canonical_directory(candidate.parent) as parent:
+                mode = (candidate.lstat().st_mode if parent is None else
+                        os.stat(candidate.name, dir_fd=parent, follow_symlinks=False).st_mode)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+        if not (directory_lookup and candidate == base and stat.S_ISDIR(mode)):
+            return False
+    return True
+
+
 def build_ecmascript_graph(
     checkout: Path,
     modules: dict[Path, list[EcmascriptImport]],
     budget: SearchBudget,
-) -> tuple[DependencyGraph, dict[tuple[str, str], list[EcmascriptImport]], int]:
+) -> tuple[DependencyGraph, dict[tuple[str, str], list[EcmascriptImport]], int, int]:
     from semantiscan.analysis import DependencyGraph, ModuleDependency
 
     graph = DependencyGraph()
@@ -96,23 +153,21 @@ def build_ecmascript_graph(
         graph.add_module(ModuleDependency(str(path), module_id))
 
     edge_sites: dict[tuple[str, str], list[EcmascriptImport]] = {}
-    unresolved = 0
+    unresolved = ambiguous = 0
     for path, imports in modules.items():
         importer = module_ids[path]
         for site in imports:
             budget.check()
-            if (
-                not site.source.isprintable() or any(char in site.source for char in "\\%?#")
-                or PurePosixPath(site.source.rsplit("/", 1)[-1]).suffix not in ECMASCRIPT_EXTENSIONS
-            ):
-                unresolved += 1
+            candidates = relative_candidates(path, site.source)
+            exact = module_ids.get(candidates[0]) if candidates else None
+            alternatives = [module_ids[target] for target in candidates[1:] if target in module_ids] if exact is None else []
+            if len(alternatives) > 1:
+                ambiguous += 1
                 continue
-            # Resolve only exact relative specifiers against the already discovered source files.
-            destination = Path(os.path.normpath(path.parent / site.source))
-            imported = module_ids.get(destination)
+            imported = exact or next(iter(alternatives), None)
             if imported is None:
                 unresolved += 1
             elif importer != imported:
                 graph.add_edge(importer, imported)
                 edge_sites.setdefault((importer, imported), []).append(site)
-    return graph, edge_sites, unresolved
+    return graph, edge_sites, unresolved, ambiguous
