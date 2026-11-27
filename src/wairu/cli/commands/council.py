@@ -170,6 +170,37 @@ def saved_swarm_findings(batch: str | None, selectors: list[str]) -> tuple[list[
     return rows, budget
 
 
+def draft_swarm_findings(batch, members, findings):
+    """Choose pinned findings for an interactive brief before building its roster."""
+    from uuid import UUID
+
+    if batch is not None:
+        try:
+            batch = UUID(batch).hex
+        except ValueError:
+            raise ValueError("Use a complete swarm batch ID with --swarm-evidence.") from None
+    if findings:
+        rows, budget = saved_swarm_findings(batch, list(findings))
+        batches = {row["id"].partition("/")[0] for row in rows}
+        if batch is None and len(batches) == 1:
+            batch = next(iter(batches))
+    else:
+        roster = _evidence_roster(batch, include_result_sequences=True)
+        if members:
+            selectors = []
+            for value in members:
+                member, attempt = select_worker_attempt(roster, *parse_worker_result_selector(value))
+                selectors.append(f"{member['ordinal']}@{attempt.get('generation', 1)}")
+        else:
+            selectors = [f"{member['ordinal']}@{member.get('generation', 1)}" for member in roster["members"]
+                         if "result_sequence" in member and completed_finding(swarm_finding(member))]
+        if not selectors:
+            raise ValueError("This swarm has no completed findings to review.")
+        rows = _saved_findings(roster, selectors)
+        budget = roster.get("budget_id")
+    return batch, {row["id"].replace("/", ":", 1): row for row in rows}, budget
+
+
 def read_swarm_evidence(
     batch: str | None, ordinals: list[int], *, blind: bool = False, saved: list[str] | None = None,
 ) -> tuple[dict, str | None]:

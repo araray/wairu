@@ -127,6 +127,9 @@ async def test_registry_drives_help_and_alias_completion(capsys):
     assert [entry.text for entry in completer.get_completions(Document("/council ask --roster-from l"), None)] == [
         "/council ask --roster-from latest",
     ]
+    assert [entry.text for entry in completer.get_completions(Document("/council ask --sw"), None)] == [
+        "/council ask --swarm-evidence",
+    ]
     assert not list(completer.get_completions(Document("/usage l", 4), None))
     assert [entry.text for entry in completer.get_completions(Document("/model default sa"), None)] == [
         "/model default save",
@@ -157,6 +160,14 @@ def test_council_draft_keeps_plain_questions_and_checks_structured_options(tmp_p
     assert parse_council_draft('--question "What next?" --option A --option B --roster-from latest') == (
         CouncilDraft("What next?", ("A", "B"), roster_from="latest")
     )
+    assert parse_council_draft("--question Q --swarm-evidence batch --member 2 --member 1@3") == (
+        CouncilDraft("Q", swarm_evidence="batch", members=("2", "1@3"))
+    )
+    assert parse_council_draft("--question Q --finding a:1@2 --finding b:3@4") == (
+        CouncilDraft("Q", findings=("a:1@2", "b:3@4"))
+    )
+    with pytest.raises(ValueError, match="Use --member with --swarm-evidence"):
+        parse_council_draft("--question Q --member 1")
     with pytest.raises(ValueError, match="either --preset or --roster-from"):
         parse_council_draft("--question Q --preset pair --roster-from latest")
     with pytest.raises(ValueError, match="distinct nonempty"):
@@ -431,6 +442,10 @@ def test_saved_swarm_completions_use_workspace_admissions(tmp_path, monkeypatch)
     assert "Audit readers · 2 workers" in match.display_meta_text
     assert [text for text, _ in complete("/swarm watch ")] == ["/swarm watch history", f"/swarm watch {batch}"]
     assert [text for text, _ in complete("/swarm brief a")] == [f"/swarm brief {batch}"]
+    assert [text for text, _ in complete("/council ask --swarm-evidence a")] == [
+        f"/council ask --swarm-evidence {batch}",
+    ]
+    assert complete("/council ask --swarm-evidence b") == []
     assert [text for text, _ in complete(f"/swarm brief {batch} --f")] == [f"/swarm brief {batch} --focus"]
     assert complete(f"/swarm brief {batch} --member 1 --member ") == [
         (f"/swarm brief {batch} --member 1 --member 2", "Review the tests"),

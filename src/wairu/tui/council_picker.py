@@ -1061,7 +1061,9 @@ class CouncilPicker:
                 if observed != self.findings:
                     raise CouncilEvidenceChanged("A selected swarm finding changed. Review it again under Blind swarm findings.")
                 swarm, blind = freeze_blind_swarm(selected)
-                args.extend(("--swarm-evidence", self.finding_batch, "--blind-swarm"))
+                if self.finding_batch is not None:
+                    args.extend(("--swarm-evidence", self.finding_batch))
+                args.append("--blind-swarm")
                 for selector in selected_workers:
                     args.extend(("--finding" if self.saved_findings else "--member", str(selector)))
             elif self.worker_edit:
@@ -1177,7 +1179,7 @@ class CouncilPicker:
                     lines.append(f"Blind swarm findings · {source['batch_id']} through #{source['through_seq']}")
                 for row in blind["members"]:
                     batch = row["id"].partition("/")[0]
-                    worker = row["id"].rsplit("/", 1)[-1]
+                    worker = row["id"].rsplit("/", 1)[-1].partition("@")[0]
                     if "sources" in blind:
                         worker += f" · batch {batch[:8]}"
                     lines.append(f"{row['finding_id']} · worker {worker} · generation {row['generation']}"
@@ -1197,16 +1199,15 @@ class CouncilPicker:
                         path = json.dumps(row["source"], ensure_ascii=True)
                         lines.append(f"{seat} · {path} · bytes [{row['start']}, {row['end']})")
             command = shlex.join(args)
-            self.menu(
-                "Review council",
-                [
-                    ("Edit brief", self.brief),
-                    ("Start recorded vote with changed destinations" if changed else "Start recorded vote",
-                     partial(self.close, command)),
-                    ("Edit run command in chat", partial(self.close, command, draft=True)),
-                ],
-                details="\n".join(lines),
-            )
+            choices = [
+                ("Edit brief", self.brief),
+                ("Start recorded vote with changed destinations" if changed else "Start recorded vote",
+                 partial(self.close, command)),
+                ("Edit run command in chat", partial(self.close, command, draft=True)),
+            ]
+            if blind:
+                choices.insert(2, ("Inspect selected findings", self.choose_findings))
+            self.menu("Review council", choices, details="\n".join(lines))
         except Exception as exc:
             self.brief()
             self.hint.set_text(str(exc))

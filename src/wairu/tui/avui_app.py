@@ -2573,7 +2573,7 @@ class WairuAvui:
         try:
             batch = source_ref = None
             source_workspace = False
-            review_recorded_roster = False
+            preview_draft = False
             if prior is not None:
                 batch, source_ref = prior.read_batch, prior.source_ref
                 source_workspace = prior.source_workspace
@@ -2597,6 +2597,19 @@ class WairuAvui:
                 council_presets_for_profile, self.session.config_path, config.get("wairu", {}).get("council", {}),
             )
             saved_findings = None
+            initial = None
+            if draft_args is not None:
+                from wairu.repl.council_draft import parse_council_draft
+
+                initial = await asyncio.to_thread(parse_council_draft, draft_args)
+                if initial.swarm_evidence is not None or initial.findings:
+                    from wairu.cli.commands.council import draft_swarm_findings
+                    from wairu.sessions.council_blind import bind_swarm_budget
+
+                    batch, saved_findings, finding_budget = await asyncio.to_thread(
+                        draft_swarm_findings, initial.swarm_evidence, initial.members, initial.findings,
+                    )
+                    bind_swarm_budget(initial.budget, finding_budget)
             worker_edit = None
             if from_edit is not None:
                 from wairu.cli.commands.council import read_swarm_edit_evidence
@@ -2638,14 +2651,12 @@ class WairuAvui:
             )
             if prior is not None:
                 picker.restore(prior, reason)
-            elif draft_args is not None:
-                from wairu.repl.council_draft import parse_council_draft
-
-                initial = await asyncio.to_thread(parse_council_draft, draft_args)
+            elif initial is not None:
                 picker.question, picker.options = initial.question, list(initial.options)
                 picker.budget = initial.budget
                 if initial.preset is not None:
                     picker.use_preset(initial.preset)
+                    preview_draft = bool(saved_findings) and len(initial.options) >= 2
                 elif initial.roster_from is not None:
                     from wairu.sessions.council_history import read_recorded_council_roster
 
@@ -2654,7 +2665,7 @@ class WairuAvui:
                         conversation=self.session.session_id,
                     )
                     picker.use_recorded_roster(roster)
-                    review_recorded_roster = len(initial.options) >= 2
+                    preview_draft = len(initial.options) >= 2
             origin = None
             if from_history is not None:
                 from wairu.sessions.council_history import read_recorded_council_roster
@@ -2695,7 +2706,7 @@ class WairuAvui:
             self._mount_view(picker.root, picker.list, covered=origin[0] if origin is not None else None)
             self.picker = picker
             self._council_origin = origin
-            if review_recorded_roster:
+            if preview_draft:
                 picker.start_preview()
         except Exception as exc:
             message = f"Could not open council picker. {exc}"

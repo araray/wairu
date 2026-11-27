@@ -12,6 +12,7 @@ from wairu.workspace_instructions import read_regular_prefix
 _MAX_BRIEF_BYTES = 24 * 1024
 _USAGE = ('Use /council ask QUESTION or /council ask --question TEXT [--option TEXT ...] '
           '[--preset NAME | --roster-from ID|latest] '
+          '[--swarm-evidence BATCH [--member N[@GENERATION] ...] | --finding BATCH:N@GENERATION ...] '
           '[--budget ID]. Use --question-file PATH for a written brief.')
 
 DRAFT_OPTIONS = {
@@ -20,6 +21,9 @@ DRAFT_OPTIONS = {
     "--option": (1, True, "Add one alternative"),
     "--preset": (1, False, "Choose a saved council roster"),
     "--roster-from": (1, False, "Reuse the roster of a closed council"),
+    "--swarm-evidence": (1, False, "Select completed findings from a saved swarm"),
+    "--member": (1, True, "Choose a worker or a saved generation in the selected swarm"),
+    "--finding": (1, True, "Select a saved finding as BATCH:MEMBER@GENERATION"),
     "--budget": (1, False, "Use a shared workspace budget"),
 }
 
@@ -31,11 +35,15 @@ class CouncilDraft:
     preset: str | None = None
     budget: str | None = None
     roster_from: str | None = None
+    swarm_evidence: str | None = None
+    members: tuple[str, ...] = ()
+    findings: tuple[str, ...] = ()
 
 
 def parse_council_draft(text: str) -> CouncilDraft:
     question = text.strip()
     options, preset, budget, roster_from = (), None, None, None
+    batch, members, findings = None, (), ()
     if question.startswith("--"):
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
         for flag, (_, repeat, _) in DRAFT_OPTIONS.items():
@@ -48,6 +56,9 @@ def parse_council_draft(text: str) -> CouncilDraft:
             raise ValueError(_USAGE)
         if args.preset is not None and args.roster_from is not None:
             raise ValueError("Choose either --preset or --roster-from for this council.")
+        batch, members, findings = args.swarm_evidence, tuple(args.member or ()), tuple(args.finding or ())
+        if members and (batch is None or findings):
+            raise ValueError("Use --member with --swarm-evidence and select --finding separately.")
         if args.question_file is not None:
             path = Path(args.question_file).expanduser().resolve(strict=True)
             try:
@@ -71,4 +82,4 @@ def parse_council_draft(text: str) -> CouncilDraft:
         raise ValueError("Council questions and options must contain plain text.")
     if len(question.encode("utf-8")) > _MAX_BRIEF_BYTES:
         raise ValueError("A council brief can be at most 24 KiB.")
-    return CouncilDraft(question, options, preset, budget, roster_from)
+    return CouncilDraft(question, options, preset, budget, roster_from, batch, members, findings)

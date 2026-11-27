@@ -4618,6 +4618,21 @@ facilitator reserve against the balance left by the workers, including any
 unconfirmed holds. A source swarm without a budget lets you choose a council
 budget as usual.
 
+To go from a swarm to a vote preview in one command, use a preset or
+`--roster-from latest` with your question, options and evidence.
+
+```text
+/council ask --question "Which rollout should we use?" --option staged --option immediate --roster-from latest --swarm-evidence BATCH --member 1 --member 3
+```
+
+Omit `--member` to select all completed findings visible when the draft opens.
+Use `--member N@GENERATION` for a historical result, or repeat
+`--finding BATCH:N@GENERATION` to select results across swarms.
+The draft pins the selected result receipts. A later worker retry leaves those
+selections intact. The preview shows the pinned receipts and inherited budget
+before you start the vote. Choose **Inspect selected findings** to read the
+saved summaries.
+
 In the AVUI `/council` picker, select **Blind swarm findings** in the brief.
 Choose a batch, open a worker's completed summary, and select **Add finding**.
 Repeat for the findings the voters should see. The final preview shows their

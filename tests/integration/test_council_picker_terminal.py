@@ -345,6 +345,7 @@ def test_terminal_stages_one_council_retry_and_fences_a_changed_cursor(tmp_path,
     ("picker", "none"), ("picker", "before-preview"), ("picker", "after-preview"),
     ("tasks", "none"), ("tasks", "before-preview"), ("tasks", "sibling-after-preview"), ("tasks", "budget"),
     ("batch", "saved-after-preview"), ("watch", "saved-after-preview"), ("search", "saved-after-preview"),
+    ("ask", "saved-after-preview"), ("ask", "budget"),
 ])
 def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp_path, council_http, source, drift):
     pytest.importorskip("avui")
@@ -382,10 +383,15 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
     append("batch.opened", {"version": 1, "session_id": "worker-parent", "description": "Check records",
                             "items": items,
                             "prompt_template": "Review {{item}}", **({"budget_id": budget} if budget else {})})
+    choose_all = source == "ask" and drift == "budget"
     complete(1, "Original rollback finding.")
-    complete(2, "Compatibility finding.")
+    complete(2, "   " if choose_all else "Compatibility finding.")
     if drift != "sibling-after-preview":
-        complete(3, "Third completed finding." if source in {"batch", "watch"} else "Unselected finding.")
+        if choose_all:
+            append("member.started", {"ordinal": 3})
+            append("member.result", {"ordinal": 3, "result": {"ok": False, "error": "Private failure detail."}})
+        else:
+            complete(3, "Third completed finding." if source in {"batch", "watch"} else "Unselected finding.")
         if source in {"batch", "watch"}:
             append("member.started", {"ordinal": 4})
             append("member.result", {"ordinal": 4, "result": {"ok": False, "error": "Private failure detail."}})
@@ -414,7 +420,11 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
             append("batch.closed", {"state": "completed"})
         return down + enter
 
-    if source == "tasks":
+    if source == "ask":
+        command = (f'/council ask --question "Which path should we pick?" --option A --option B --preset pair '
+                   f'--swarm-evidence {batch}' + ("" if choose_all else " --member 1"))
+        actions = [(b"Enter sends", command.encode() + enter)]
+    elif source == "tasks":
         actions = [
             (b"Enter sends", b"/tasks\r"), (b"Esc chat", enter), (b"v council", down + enter),
             (b"Original rollback finding.", b"v"),
@@ -437,11 +447,12 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
         ]
     else:
         actions = [(b"Enter sends", b"/council\r")]
-    actions.extend([
-        (b"Preset", enter), (b"enter question", enter),
-        (b"Decision question", b"Which path should we pick?\r"), (b"Council brief", down + enter),
-        (b"Decision option", b"A\r"), (b"Council brief", down * 2 + enter), (b"Decision option", b"B\r"),
-    ])
+    if source != "ask":
+        actions.extend([
+            (b"Preset", enter), (b"enter question", enter),
+            (b"Decision question", b"Which path should we pick?\r"), (b"Council brief", down + enter),
+            (b"Decision option", b"A\r"), (b"Council brief", down * 2 + enter), (b"Decision option", b"B\r"),
+        ])
     if source == "picker":
         actions.extend([
             (b"Blind swarm findings", down * 8 + enter), (batch.encode(), enter),
@@ -449,7 +460,8 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
             (b"Worker 1", down + enter), (b"Compatibility finding.", enter), (b"Remove", down * 2 + enter),
         ])
     selected_count = {"picker": b"2 selected", "batch": b"3 selected", "watch": b"3 selected"}.get(source, b"1 selected")
-    actions.append((f"Budget · swarm {budget}".encode() if budget else selected_count, preview))
+    if source != "ask":
+        actions.append((f"Budget · swarm {budget}".encode() if budget else selected_count, preview))
     if drift != "before-preview":
         actions.append((f"Swarm budget {budget}".encode() if budget else b"Start recorded vote", vote))
     if drift in {"before-preview", "after-preview"}:
@@ -485,7 +497,7 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
         generations.extend((1, 1))
         expected_findings.update(("Compatibility finding.", "Third completed finding."))
         result_sequences = initial_sequences
-    elif source == "search":
+    elif source in {"search", "ask"}:
         result_sequences = initial_sequences
     assert memo["blind_swarm"]["through_seq"] == max(result_sequences[i] for i in range(1, len(generations) + 1))
     assert [row["generation"] for row in memo["blind_swarm"]["members"]] == generations
@@ -509,7 +521,7 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
         assert all(value not in brief for value in hidden)
 
 
-@pytest.mark.parametrize("selection", ["single", "comparison"])
+@pytest.mark.parametrize("selection", ["single", "comparison", "cross-batch"])
 def test_terminal_council_pins_saved_generations_after_another_retry(tmp_path, council_http, selection):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case
@@ -543,6 +555,18 @@ def test_terminal_council_pins_saved_generations_after_another_retry(tmp_path, c
     expected_receipts = [settle(1, older), settle(2, newer)]
     latest = "This report arrived after the comparison."
     down, enter = b"\x1b[B", b"\r"
+    second_batch = "e" * 32
+    if selection == "cross-batch":
+        for sequence, (kind, body) in enumerate((
+            ("batch.opened", {"version": 1, "session_id": "worker-parent", "description": "Another review",
+                              "items": ["Private parallel assignment"]}),
+            ("member.started", {"ordinal": 1}),
+            ("member.result", {"ordinal": 1, "result": {"ok": True, "summary": newer}}),
+            ("batch.closed", {"state": "completed"}),
+        )):
+            journal.append(**{**scope, "stream": second_batch}, expected_tail=sequence, command=str(sequence),
+                           kind=kind, body=body)
+        expected_receipts[1] = 3
 
     def vote():
         assert not council_http.calls and not council_http.estimates
@@ -573,6 +597,18 @@ def test_terminal_council_pins_saved_generations_after_another_retry(tmp_path, c
         (b"Decision option", b"B\r"), (f"{len(expected_receipts)} selected".encode(), down * 5 + enter),
         (b"Start recorded vote", vote), (b"Recommendation", b"/quit\r"),
     ])
+    if selection == "cross-batch":
+        command = (f'/council ask --question "Which rollout should we use?" --option A --option B --preset pair '
+                   f'--finding {batch}:1@1 --finding {second_batch}:1@1')
+        actions = [
+            (b"Enter sends", command.encode() + enter),
+            (b"Inspect selected findings", down * 2 + enter),
+            (b"Clear selected findings", enter),
+            (older.encode(), down * 2 + enter),
+            (b"Council brief", down * 5 + enter),
+            (b"Start recorded vote", vote),
+            (b"Recommendation", b"/quit\r"),
+        ]
     run_terminal_case(
         [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite",
          "--provider", "aa-kimi", "--model", "moonshot-v1-8k", "--session", "worker-parent"],
@@ -582,14 +618,23 @@ def test_terminal_council_pins_saved_generations_after_another_retry(tmp_path, c
     [record] = council_http.cli("council", "list")
     memo = council_http.cli("council", "show", record["id"])
     blind = memo["blind_swarm"]
-    assert blind["through_seq"] == expected_receipts[-1]
+    if selection == "cross-batch":
+        assert blind["sources"] == [{"batch_id": source, "through_seq": sequence}
+                                    for source, sequence in zip((batch, second_batch), expected_receipts, strict=True)]
+        positions = [(batch, 1), (second_batch, 1)]
+    else:
+        assert blind["through_seq"] == expected_receipts[-1]
+        positions = [(batch, generation) for generation in range(1, len(expected_receipts) + 1)]
     assert [(row["id"], row["generation"], row["result_sequence"]) for row in blind["members"]] == [
-        (f"{batch}/1@{generation}", generation, sequence) for generation, sequence in enumerate(expected_receipts, 1)
+        (f"{source}/1@{generation}", generation, sequence)
+        for (source, generation), sequence in zip(positions, expected_receipts, strict=True)
     ]
     assert len(council_http.calls) == 2
     for _, wire in council_http.calls:
         text = wire["messages"][-1]["content"]
-        assert all(value not in text for value in (batch, latest, "Private reviewer assignment"))
+        assert all(value not in text for value in (
+            batch, second_batch, latest, "Private reviewer assignment", "Private parallel assignment",
+        ))
         findings = json.loads(text)["review_evidence"]["findings"]
         assert {row["summary"] for row in findings} == ({older} if selection == "single" else {older, newer})
         assert {row["id"] for row in findings} == {row["finding_id"] for row in blind["members"]}
