@@ -638,10 +638,8 @@ def format_timeline_capture(capture):
 def format_timeline_entry(entry):
     label = _LABELS[entry["kind"]]
     if rejected := entry.get("tool_rejection"):
-        if rejected["reason"] == HOST_TOOL_REJECTION:
-            label = "Host rejected tool proposal · turn stopped"
-        else:
-            label = "Tool proposal rejected · correction scheduled" if rejected["repair"] else "Tool proposal rejected · turn stopped"
+        label = "Host rejected tool proposal" if rejected["reason"] == HOST_TOOL_REJECTION else "Tool proposal rejected"
+        label += " · correction scheduled" if rejected["repair"] else " · turn stopped"
     if entry["kind"] == "attempt.context_rejected" and entry.get("request_not_sent") is True:
         label = "Native image limit before send"
     title = f"Journal #{entry['sequence']} · {label}"

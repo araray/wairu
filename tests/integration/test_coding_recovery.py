@@ -208,6 +208,13 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     noisy_case = noisy.read_text() if noisy.exists() else None
     reject = workspace / "proposal-repair"
     reject_case = reject.read_text() if reject.exists() else None
+    host_proposal = workspace / "host-proposal"
+    host_rejection_case = host_proposal.read_text() if host_proposal.exists() else None
+    if host_rejection_case == "legacy" and crash:
+        from wairu.cli.commands import print_cmd
+        from wairu.sessions.tool_outcomes import TYPED_HOST_TOOL_VALIDATION_POLICY
+
+        print_cmd.HOST_TOOL_VALIDATION_POLICY = TYPED_HOST_TOOL_VALIDATION_POLICY
     handler_fixture = workspace / "handler-failure"
     handler_case = handler_fixture.read_text() if handler_fixture.exists() else None
     structured_result = {"stdout": ["first", "second"], "stderr": {"warnings": []}, "content": "summary"}
@@ -378,8 +385,19 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 "id": wire_id, "type": "function",
                 "function": {"name": "read_file_lines", "arguments": '{"path":"answer.py"}'},
             }]}}
-        if (workspace / "host-proposal").exists():
+        if host_rejection_case is not None:
             assert not feedback and tools
+            request = context[-1].content
+            if request.startswith("=== read_file_lines executed successfully ==="):
+                return {"message": {"role": "assistant", "content": "Read the corrected target."}}
+            if request.startswith("Your last native tool proposal was rejected"):
+                assert "a tool call requires a native function envelope" in request
+                assert all(not row.tool_calls for row in context)
+                if host_rejection_case == "fixed":
+                    return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "fixed", "type": "function",
+                        "function": {"name": "read_file_lines", "arguments": '{"path":"answer.py"}'},
+                    }]}}
             return {"message": {"role": "assistant", "content": "Unverified proposal", "tool_calls": [
                 {"id": "edit", "type": "function", "function": {
                     "name": "patch_file", "arguments": '{"path":"answer.py","old_string":"1","new_string":"2"}',
@@ -960,24 +978,35 @@ def test_unrecorded_lite_also_repairs_a_rejected_group(workspace):
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
 
 
-def test_recorded_host_rejection_survives_restart_after_settlement(workspace):
-    (workspace / "host-proposal").touch()
+@pytest.mark.parametrize("case", ["fixed", "again", "legacy", "last-round"])
+def test_recorded_host_rejection_survives_restart_after_settlement(workspace, case):
+    (workspace / "host-proposal").write_text(case)
     with (workspace / "fixture.toml").open("a") as config:
         config.write('\n[wairu.protocol]\ntool_role="off"\n')
+        if case == "last-round":
+            config.write("max_tool_rounds = 1\n")
     turn = interrupted(workspace, "attempt.settled")
-    assert turn.steps[0]["tool_rejection"] == {"reason": "host_validation", "repair": False}
+    repaired = case in {"fixed", "again"}
+    assert turn.steps[0]["tool_rejection"] == {"reason": "host_validation", "repair": repaired}
     assert turn.steps[0]["calls"] == [] and not turn.approvals and not turn.effects
     capture = workspace / "host-rejection.jsonl"
     code, payload, _ = run_host(workspace, ["--resume-turn", turn.id, "--trace-file", str(capture)])
-    assert code == 7 and payload["tool_stop"] == "invalid_tool_proposal"
-    assert payload["response"].startswith("Tool round rejected:") and "Unverified proposal" not in payload["response"]
+    if case == "fixed":
+        assert code == 0 and payload["response"] == "Read the corrected target."
+        assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
+    else:
+        assert code == 7 and payload["tool_stop"] == "invalid_tool_proposal"
+        assert payload["response"].startswith("Tool round rejected:") and "Unverified proposal" not in payload["response"]
+        assert not (workspace / "handlers").exists()
     timeline = inspect_timeline([capture], journal=turn.journal, workspace=turn.workspace)
-    [rejection] = [row["tool_rejection"] for row in timeline["events"] if "tool_rejection" in row]
-    assert rejection == {"reason": "host_validation", "repair": False}
-    assert "Host rejected tool proposal" in format_timeline(timeline)
-    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (7, payload)
-    assert (workspace / "requests").read_text().splitlines() == ["request"]
-    assert not (workspace / "handlers").exists()
+    rejections = [row["tool_rejection"] for row in timeline["events"] if "tool_rejection" in row]
+    assert rejections == [{"reason": "host_validation", "repair": repaired}] + (
+        [{"reason": "host_validation", "repair": False}] if case == "again" else []
+    )
+    boundary = "correction scheduled" if repaired else "turn stopped"
+    assert f"Host rejected tool proposal · {boundary}" in format_timeline(timeline)
+    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, payload)
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * {"fixed": 3, "again": 2}.get(case, 1)
     assert (workspace / "answer.py").read_text() == "value = 1\n"
 
 

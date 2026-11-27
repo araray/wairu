@@ -70,7 +70,7 @@ from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, read_artifact
 from wairu.sessions.tool_outcomes import (
-    DEFAULT_TOOL_ROUNDS, HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICY, LEGACY_HOST_TOOL_VALIDATION_POLICY,
+    DEFAULT_TOOL_ROUNDS, HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_REJECTED, TOOL_STALLED, TOOL_STALL_MESSAGE,
@@ -496,7 +496,7 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Unsupported repeated tool failure policy")
             if "host_tool_validation" in body and (
                 type(body["host_tool_validation"]) is not int
-                or body["host_tool_validation"] not in (LEGACY_HOST_TOOL_VALIDATION_POLICY, HOST_TOOL_VALIDATION_POLICY)
+                or body["host_tool_validation"] not in HOST_TOOL_VALIDATION_POLICIES
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = body.get("version")
@@ -1202,17 +1202,22 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Unexpected structured response repair marker")
             if "tool_rejection" in body:
                 rejected = body["tool_rejection"]
+                step = body["step"]
                 prior = any(step.get("tool_rejection", {}).get("repair") for step in self.steps.values())
                 if (not isinstance(rejected, dict) or set(rejected) != {"reason", "repair"}
                         or rejected["reason"] not in ("malformed", "rejected", HOST_TOOL_REJECTION)
                         or type(rejected["repair"]) is not bool
-                        or (rejected["reason"] == HOST_TOOL_REJECTION and (
-                            not self.opened.get("host_tool_validation") or rejected["repair"]
-                        ))
                         or (prior and rejected["repair"]) or body["calls"] or not _valid_digest(body.get("history"))
                         or body.get("tool_round_rejected") is not True
-                        or body["step"] != self.inflight):
+                        or type(step) is not int or step != self.inflight):
                     raise ValueError("Invalid rejected tool proposal receipt")
+                if rejected["reason"] == HOST_TOOL_REJECTION:
+                    policy = self.opened.get("host_tool_validation")
+                    limit = self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
+                    if not policy or (rejected["repair"] and (
+                        policy != HOST_TOOL_VALIDATION_POLICY or step + 1 >= limit
+                    )):
+                        raise ValueError("Invalid host tool rejection receipt")
             if "swarm_service" in body:
                 service = body["swarm_service"]
                 if (not self.opened.get("swarm_scope", {}).get("allow_fork") or not isinstance(service, dict)

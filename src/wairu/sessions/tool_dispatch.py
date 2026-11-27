@@ -187,6 +187,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_STALLED,
     TOOL_STALL_MESSAGE,
     TOOL_STALL_SYNTHESIS,
+    TYPED_HOST_TOOL_VALIDATION_POLICY,
     compact_search_feedback,
     failed_tool_round,
     output_limited_answer,
@@ -2654,7 +2655,9 @@ class ToolDispatcher:
             and getattr(self._llmcore, "supports_tool_proposal_validation", False) is True
         )
         host_validation_policy = receipts.opened.get("host_tool_validation") if receipts else HOST_TOOL_VALIDATION_POLICY
-        include_error_code = host_validation_policy == HOST_TOOL_VALIDATION_POLICY
+        include_error_code = host_validation_policy in (TYPED_HOST_TOOL_VALIDATION_POLICY, HOST_TOOL_VALIDATION_POLICY)
+        repair_flat_proposal = (self.coding_loop and host_validation_policy == HOST_TOOL_VALIDATION_POLICY
+                                and not self._tool_role_supported())
         start = 0
         output_redraft = bool(receipts and receipts.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY)
         if receipts:
@@ -3045,7 +3048,8 @@ class ToolDispatcher:
                     tool_calls = []
                     rejected_round = True
                     if strict and host_validation_policy:
-                        tool_rejection = {"reason": HOST_TOOL_REJECTION, "repair": False}
+                        repair = repair_flat_proposal and not repaired_tool_proposal and _round + 1 < max_tool_rounds
+                        tool_rejection = {"reason": HOST_TOOL_REJECTION, "repair": repair}
             tool_route = None
             if tool_calls:
                 if cached and "tool_route" in cached:
@@ -3153,6 +3157,8 @@ class ToolDispatcher:
                         previous_failure = None
                         repaired_tool_proposal = True
                         request_text, request_options = _TOOL_REPAIR_PROMPT, {}
+                        if tool_rejection["reason"] == HOST_TOOL_REJECTION:
+                            request_text += f"\n{response_text}"
                         continue
                     if response_schema:
                         structured_output = response_schema.result(AnswerCheck("tool_proposal_rejected"), repair_step is not None)

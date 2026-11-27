@@ -784,7 +784,7 @@ class TestToolDispatcher:
         first = _tool_call_raw("read_evidence", {})["message"]["tool_calls"][0]
         second = _tool_call_raw("inspect_value", proposed)["message"]["tool_calls"][0]
         llm = FakeLLMCore(
-            chat_texts=["", "Verified."],
+            chat_texts=["", "The argument schema rejected the request." if forbidden else "Verified."],
             raw_seq=[{"message": {"tool_calls": [first, second]}}, None],
         )
         dispatcher = ToolDispatcher(
@@ -799,7 +799,11 @@ class TestToolDispatcher:
         advertised = {tool.name: tool.parameters for tool in llm.chat_calls[0]["tools"]}
         assert advertised["inspect_value"] == schema
         if forbidden:
-            assert result.response_text.startswith("Tool round rejected: call 2")
+            assert result.response_text == "The argument schema rejected the request."
+            correction = llm.chat_calls[1]
+            assert "Tool round rejected: call 2" in correction["message"]
+            assert "must be rejected" not in correction["message"]
+            assert correction["tools"] == llm.chat_calls[0]["tools"]
             assert not result.tools_executed
             approve.assert_not_awaited()
             reader.assert_not_awaited()
