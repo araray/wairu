@@ -843,6 +843,7 @@ class REPLSession:
             self._tool_dispatcher.editor_document_reader = read_buffer
             self._tool_dispatcher.editor_handoff = getattr(ui, "confirm_editor_edit", None)
             self._tool_dispatcher.program_editor = ui if getattr(ui, "approve_program", None) else None
+            self._tool_dispatcher.start_shell_output = getattr(ui, "start_shell_output", None)
         if self._plugin_registry is not None and (lsp := self._plugin_registry.get("lsp")) is not None:
             lsp.read_buffer = read_buffer
 

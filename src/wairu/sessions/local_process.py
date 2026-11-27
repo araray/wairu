@@ -21,6 +21,31 @@ class ShellOutputSink(Protocol):
 shell_output_sink: ContextVar[ShellOutputSink | None] = ContextVar("shell_output_sink", default=None)
 
 
+class LiveShellOutput:
+    """An in-process tail of each pipe for one approved foreground command."""
+
+    TAIL_BYTES = 16 * 1024
+
+    def __init__(self, turn_id: str, step: int, effect_sequence: int) -> None:
+        self.turn_id = turn_id
+        self.step = step
+        self.effect_sequence = effect_sequence
+        self.finished = False
+        self._tails = {1: bytearray(), 2: bytearray()}
+        self._observed = {1: 0, 2: 0}
+
+    def append(self, descriptor: int, data: bytes) -> None:
+        tail = self._tails[descriptor]
+        tail.extend(data[-self.TAIL_BYTES:])
+        del tail[:-self.TAIL_BYTES]
+        self._observed[descriptor] += len(data)
+
+    def snapshot(self, stream: str) -> tuple[bytes, int]:
+        descriptor = 1 if stream == "stdout" else 2
+        tail = self._tails[descriptor]
+        return bytes(tail), self._observed[descriptor] - len(tail)
+
+
 class _OutputPreview:
     """Keep bounded UTF-8 text while draining the entire pipe."""
 

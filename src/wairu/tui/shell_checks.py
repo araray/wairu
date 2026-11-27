@@ -4,11 +4,82 @@ import asyncio
 
 from avui.layout import Length
 from avui.widget import WidgetConfig
-from avui.widgets import Label, Stack, TextView, TextWrap
+from avui.widgets import Label, Stack, TextBuffer, TextBufferConfig, TextView, TextWrap
 
 from wairu.host.artifact_access import visible_artifact_text
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.tui.trace_browser import TraceEntryList
+
+
+class LiveShellOutputView(Stack):
+    def __init__(self, capture, stream, close):
+        self.capture, self.stream, self.close = capture, stream, close
+        self.title = Label("")
+        self.body = TextView(WidgetConfig("live-shell-body", focusable=True),
+                             TextBuffer(TextBufferConfig(max_lines=8192, max_line_bytes=32 * 1024)))
+        self.body.set_wrap(TextWrap.CHAR)
+        self.body.set_selectable(True)
+        self.hint = Label("")
+        super().__init__(self.title, self.body, self.hint, id="live-shell-output")
+        self.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
+        self.watch = self.router = self.handler = self.shown = None
+
+    def on_mount(self):
+        super().on_mount()
+        self.router = self.tree.router
+        self.handler = self.router.add_handler(self, "input.key.pressed", self._key, capture=True)
+        self.watch = asyncio.create_task(self._follow())
+
+    def on_unmount(self):
+        if self.watch is not None:
+            self.watch.cancel()
+        if self.handler is not None:
+            self.router.remove_handler(self.handler)
+        super().on_unmount()
+
+    async def shutdown(self):
+        if self.watch is not None:
+            self.watch.cancel()
+            await asyncio.gather(self.watch, return_exceptions=True)
+
+    def _key(self, context):
+        key = context.event.payload.get("key")
+        if key == "Esc":
+            asyncio.get_running_loop().call_soon(self.close)
+        elif key in {"Left", "Right"}:
+            self.stream = "stdout" if key == "Left" else "stderr"
+            self._refresh()
+        else:
+            return
+        context.mark_handled()
+        context.prevent_default()
+        context.stop_propagation()
+
+    def _refresh(self):
+        data, omitted = self.capture.snapshot(self.stream)
+        key = (self.stream, data, omitted, self.capture.finished)
+        if key == self.shown:
+            return
+        self.shown = key
+        title = (f"Live shell {self.stream} · turn {self.capture.turn_id[:8]} · step {self.capture.step + 1} "
+                 f"· effect #{self.capture.effect_sequence}")
+        if omitted:
+            title += f" · {omitted:,} earlier bytes omitted"
+        self.title.set_text(title)
+        text = visible_artifact_text(redact_known_secrets(data.decode("utf-8", errors="replace")))
+        if not data:
+            text = f"No {self.stream} received yet."
+        self.body.set_text(text)
+        self.body.scroll_to_line(max(0, text.count("\n") - 1))
+        stage = "Preview ended · /tools checks for the recorded result" if self.capture.finished else "Command running"
+        self.hint.set_text(f"{stage} · ← stdout · → stderr · Esc chat")
+
+    async def _follow(self):
+        while True:
+            self._refresh()
+            if self.capture.finished:
+                return
+            await asyncio.sleep(0.2)
 
 
 class ShellCheckBrowser(Stack):

@@ -2773,7 +2773,7 @@ class REPLCommandHandler:
 
     @command(
         "tools",
-        options=("all", "checks", "checks pick", "explain", "limit", "limit default", "output", "receipt", "saved",
+        options=("all", "checks", "checks pick", "explain", "limit", "limit default", "live", "output", "receipt", "saved",
                  "search", "sources"),
         help=(
             "Inspect the session tool catalog and explain availability\n"
@@ -2782,6 +2782,7 @@ class REPLCommandHandler:
             "/tools checks pick [TURN]             Browse exact shell results and retained output in AVUI\n"
             "/tools explain TOOL    Show origin, exposure, and approval policy\n"
             "/tools limit [N|default]    Set the tool-round limit for new Lite turns. Zero disables tools.\n"
+            "/tools live [stdout|stderr]    Follow the approved local shell command in AVUI\n"
             "/tools output [TURN [ARTIFACT [OFFSET]]]    Browse or read verified retained output\n"
             "/tools receipt NUMBER [--turn TURN_ID] [--output]    Open one exact result and its timings\n"
             "/tools saved [TURN [ATTEMPT_SEQUENCE]]    Reopen a tool inventory and provider outcomes\n"
@@ -2796,6 +2797,8 @@ class REPLCommandHandler:
             parts = args.split(maxsplit=1)
             if parts and parts[0].casefold() == "limit":
                 report = self._tool_limit_report(parts[1].strip() if len(parts) == 2 else "")
+            elif parts and parts[0].casefold() == "live":
+                raise ValueError("Use /tools live in AVUI during an approved local shell command.")
             elif parts and parts[0].casefold() == "output":
                 from wairu.sessions.turn_checks import tool_output_report
 

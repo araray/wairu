@@ -204,6 +204,8 @@ class WairuAvui:
         self.trace_browser = None
         self.attempt_history = None
         self.shell_checks = None
+        self.live_shell_output = None
+        self._shell_capture = None
         self.turn_diff_view = None
         self.tower_batches = None
         self.question_inbox = None
@@ -330,6 +332,15 @@ class WairuAvui:
         owner = asyncio.current_task()
         if owner is not None and owner is self.turn:
             self._recorded_turn = _RecordedTurn(owner, receipts, asyncio.get_running_loop().create_future())
+
+    def start_shell_output(self, receipts, step, effect_sequence):
+        from wairu.sessions.local_process import LiveShellOutput
+
+        target = self._active_recorded_turn()
+        if target is None or target.receipts is not receipts:
+            return None
+        self._shell_capture = LiveShellOutput(receipts.id, step, effect_sequence)
+        return self._shell_capture
 
     async def recorded_turn_started(self, receipts):
         owner = asyncio.current_task()
@@ -1632,6 +1643,7 @@ class WairuAvui:
         return any(view is not None for view in (self.picker, self.file_picker, self.code_search, self.lsp_results,
                                                 self.skill_picker, self.evidence,
                                                 self.trace_browser, self.attempt_history, self.shell_checks,
+                                                self.live_shell_output,
                                                 self.turn_diff_view, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
@@ -3640,6 +3652,8 @@ class WairuAvui:
             label = "Waiting for a question answer"
         elif self.foreground_job_id is not None:
             label = f"Waiting for shell job {self.foreground_job_id}"
+        elif self._shell_capture is not None and not self._shell_capture.finished:
+            label = "Running shell command · /tools live"
         elif self.streaming_block is not None:
             label = "Receiving a response"
         elif tools:
@@ -3838,6 +3852,9 @@ class WairuAvui:
 
         try:
             fields = args.split()
+            if fields and fields[0].casefold() == "live":
+                self._open_live_shell_output(fields[1:])
+                return
             if [field.casefold() for field in fields[:2]] == ["checks", "pick"]:
                 if len(fields) > 3:
                     raise ValueError("Use /tools checks pick [TURN].")
@@ -3923,6 +3940,26 @@ class WairuAvui:
                     self.artifact_library = view
         except (OSError, ValueError, sqlite3.Error) as exc:
             self._show_report(_escape_terminal_controls(str(exc)), TranscriptStatus.FAILED)
+
+    def _open_live_shell_output(self, streams):
+        from wairu.tui.shell_checks import LiveShellOutputView
+
+        if len(streams) > 1 or (streams and streams[0].casefold() not in {"stdout", "stderr"}):
+            raise ValueError("Use /tools live [stdout|stderr].")
+        if self._inspection_open():
+            raise ValueError("Close the current inspection before opening live shell output.")
+        capture = self._shell_capture
+        if capture is None or capture.finished:
+            hint = f" Use /jobs follow {self.foreground_job_id} for this shell job." if self.foreground_job_id else " Use /tools checks for recorded results."
+            raise ValueError("No approved local shell command is running in this terminal." + hint)
+        view = LiveShellOutputView(capture, streams[0].casefold() if streams else "stdout", self._close_live_shell_output)
+        self._mount_view(view, view.body)
+        self.live_shell_output = view
+
+    def _close_live_shell_output(self):
+        if self.live_shell_output is not None and self.surface.tree is not None:
+            self._unmount_view(self.live_shell_output)
+            self.live_shell_output = None
 
     def _close_artifact_library(self, view):
         asyncio.get_running_loop().call_soon(self._finish_artifact_library, view)
@@ -4475,6 +4512,7 @@ class WairuAvui:
             and self.artifact_browser is None
             and self.artifact_library is None
             and self.shell_checks is None
+            and self.live_shell_output is None
             and self.file_picker is None
             and self.route_picker is None
             and self.question_inbox is None
@@ -4759,6 +4797,8 @@ class WairuAvui:
                 self._close_swarm_roster(self.swarm_roster)
             if self.job_output is not None:
                 await self.job_output.shutdown()
+            if self.live_shell_output is not None:
+                await self.live_shell_output.shutdown()
             if self.managed_jobs is not None:
                 await self.managed_jobs.shutdown()
             if self.task_browser is not None:

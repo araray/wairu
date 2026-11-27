@@ -1651,6 +1651,7 @@ class ToolDispatcher:
         self._on_stream_preview = on_stream_preview
         self._on_tool_activity = on_tool_activity
         self._on_provider_wait = on_provider_wait
+        self.start_shell_output = None
         self.editor_buffer_check = None
         self.editor_document_reader = None
         self.editor_handoff = None
@@ -5661,6 +5662,11 @@ class ToolDispatcher:
         minimum = MODEL_SPILL_MINIMUM if receipts.output_reader_enabled else None
         quota = WorkspaceOutputQuota(receipts.journal, receipts.workspace)
         async with ShellOutputSpill(receipts.output_directory, minimum=minimum, quota=quota).open() as spill:
+            preview = None
+            if eligible and self.start_shell_output is not None and (sequence := receipts.effect_sequences.get(key)):
+                preview = self.start_shell_output(receipts, step, sequence)
+                if preview is not None:
+                    spill.observe = preview.append
             token = shell_output_sink.set(spill)
             exit_token = shell_exit_receipt.set(record_exit if eligible else None)
             excerpt_token = shell_output_excerpt.set(receipts.shell_output_excerpt)
@@ -5670,6 +5676,8 @@ class ToolDispatcher:
                 shell_output_excerpt.reset(excerpt_token)
                 shell_exit_receipt.reset(exit_token)
                 shell_output_sink.reset(token)
+                if preview is not None:
+                    preview.finished = True
         if saw_exit:
             if key not in receipts.results:
                 raise UnsettledTurn("outcome_unknown", "Could not commit the observed shell exit for this call")

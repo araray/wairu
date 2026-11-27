@@ -9240,6 +9240,12 @@ In AVUI it opens a paged viewer inside chat. In the classic terminal, the
 catalog lists IDs for `/tools output TURN ARTIFACT [OFFSET]` and gives the byte
 offset for the next page. Supply `/tools output TURN` to inspect an earlier turn.
 
+While an approved local shell tool runs in a recorded AVUI turn, `/tools live`
+follows the latest 16 KiB of stdout. Use `/tools live stderr` or the right arrow
+for stderr. The viewer shows omitted byte counts and stays on the same command
+through exit. **Esc** returns to chat while the command continues. Use
+`/tools checks` for the recorded exit or `/jobs follow` for a managed job.
+
 ### Reopen a recorded tool inventory
 
 `/tools saved` opens the first model attempt in this conversation's latest

@@ -290,6 +290,7 @@ class ShellOutputSpill:
         self.reserved = False
         self.streams = {1: _SpillStream(), 2: _SpillStream()}
         self.remaining = 0
+        self.observe = None
 
     def __enter__(self) -> ShellOutputSpill:
         try:
@@ -320,6 +321,8 @@ class ShellOutputSpill:
         return self
 
     def append(self, descriptor: int, data: bytes) -> None:
+        if self.observe is not None:
+            self.observe(descriptor, data)
         self.remaining -= self.streams[descriptor].append(data, self.remaining)
 
     def publish(self, truncated: tuple[bool, bool]) -> dict:

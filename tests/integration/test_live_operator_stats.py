@@ -1,6 +1,7 @@
 """Inspect a live budgeted turn through its installed AVUI terminal."""
 
 import json
+import shlex
 import signal
 import sys
 import time
@@ -242,6 +243,70 @@ def test_next_reports_failed_verification_through_the_repair_and_reports_the_pas
 
     assert len(model.requests) == 5 and not model.failures
     assert verifier.read_text() == before and counter.read_text() == "verified\n"
+
+
+def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    release = tmp_path / "release"
+    script = tmp_path / "check.py"
+    private = "fixture-secret-in-check-output"
+    script.write_text(
+        "import sys, time\nfrom pathlib import Path\n"
+        "print('x' * 17_000)\nprint('Live check stdout ready.', flush=True)\n"
+        f"print('Live check stderr token={private}', file=sys.stderr, flush=True)\n"
+        f"while not Path({str(release)!r}).exists():\n    time.sleep(0.02)\n"
+        "print('Check finished.', flush=True)\n",
+    )
+    command = shlex.join([sys.executable, str(script)])
+
+    class Model(fixture.CodingScript):
+        def answer(self, body):
+            if len(self.requests) == 1:
+                return "check", "run_command", {"command": command, "timeout": 45}
+            exchange = fixture.native_feedback(body["messages"], "check")
+            assert exchange[0] == ("call", "run_command")
+            assert "Check finished." in exchange[1][1]
+            return "The approved check completed."
+
+    model = Model("wairu", tmp_path)
+    log = tmp_path / "live-shell.log"
+    with fixture.serve(model) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        launch = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--session", "owner"]
+        with Peer(launch, env, tmp_path, 55, log) as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Run this approved check.\r")
+            peer.terminal(b"/allow 1")
+            peer.send(b"/tools live\r")
+            peer.terminal(b"No approved local shell command is running")
+            try:
+                peer.send(b"/allow 1\r")
+                peer.terminal(b"shell command")
+                peer.send(b"/tools live\r")
+                peer.terminal(b"Live shell stdout")
+                peer.terminal(b"earlier bytes omitted")
+                peer.terminal(b"Live check stdout ready")
+                peer.send(b"\x1b[C")
+                peer.terminal(b"token=[REDACTED")
+                assert len(model.requests) == 1 and not release.exists()
+            finally:
+                release.touch()
+            peer.terminal(b"Preview ended")
+            peer.send(b"\x1b")
+            peer.terminal(b"The approved check completed")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+    assert len(model.requests) == 2 and not model.failures
+    assert private.encode() not in log.read_bytes()
 
 
 def test_avui_quit_waits_for_a_final_answer_being_recorded(tmp_path, monkeypatch):
