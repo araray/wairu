@@ -8063,6 +8063,14 @@ summary alongside the stall notice. The receipt records
 `tool_stop: repeated_unchanged_reads`, and reopening the turn reuses its saved
 reads and outcome.
 
+When the same two- or three-round sequence of local reads repeats with the
+same results, a newly recorded Lite turn stops after the second pass.
+New read evidence, steering, reviewer updates or a changed instruction or
+history handoff break the cycle. Wairu summarizes the settled results with
+tools disabled. JSONL reports `tools.stalled` with `cycle_length`, and the
+result uses `tool_stop: repeated_read_cycle` and exit code 6. Use
+`/trace loops` or `wairu trace loops --turn TURN_ID` to see where it stopped.
+
 With a compatible llmcore, Lite rejects a malformed native tool group and
 can ask for one corrected proposal within the turn's remaining tool rounds.
 Recorded JSONL shows `tools.rejected` and whether a correction is scheduled.
@@ -8781,7 +8789,7 @@ approved" tool result and still produces a final answer.
 | 0 | Success |
 | 1 | Fatal error (bad flags, empty prompt, turn failure) |
 | 3 | Provider / llmcore unavailable |
-| 6 | Coding loop stopped after identical failed tool rounds or unchanged local reads |
+| 6 | Coding loop stopped after identical failed tool rounds, unchanged reads, or a repeated read cycle |
 | 7 | Coding loop stopped on an invalid native tool proposal |
 | 8 | The saved response is incomplete after reaching an output limit or returning blank at the tool round limit |
 | 9 | A required local shell check lacks a qualifying successful exit |

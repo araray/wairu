@@ -139,7 +139,8 @@ class HeadlessJsonl:
             self.emit("program.admitted", available=profile is not None, bindings=profile["bindings"] if profile else [],
                       **origin)
         elif kind == "tools.stalled":
-            self.emit(kind, step=body["step"], **origin, **({"reason": body["reason"]} if "reason" in body else {}))
+            self.emit(kind, step=body["step"], **origin,
+                      **{key: body[key] for key in ("reason", "cycle_length") if key in body})
         elif kind == "response.repair_requested":
             self.emit(kind, step=body["step"], reason=body["reason"], **origin)
         elif kind == "attempt.started":

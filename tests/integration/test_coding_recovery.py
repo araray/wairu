@@ -206,6 +206,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     repeat_case = repeat.read_text() if repeat.exists() else None
     repeat_read = workspace / "repeat-read"
     repeat_read_case = repeat_read.read_text() if repeat_read.exists() else None
+    if repeat_read_case == "cycle-legacy" and crash:
+        from wairu.cli.commands import print_cmd
+        from wairu.sessions.tool_outcomes import UNCHANGED_READ_TOOL_FAILURE_POLICY
+
+        print_cmd.REPEATED_TOOL_FAILURE_POLICY = UNCHANGED_READ_TOOL_FAILURE_POLICY
     noisy = workspace / "repeat-shell-output"
     noisy_case = noisy.read_text() if noisy.exists() else None
     reject = workspace / "proposal-repair"
@@ -327,18 +332,29 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         feedback = [m for m in context if m.role == "tool"]
         if repeat_read_case is not None:
             assert [row.tool_call_id for row in feedback] == [f"read-{index}" for index in range(len(feedback))]
-            if len(feedback) < 3:
+            cycle = repeat_read_case.startswith("cycle-")
+            paths = ("answer.py",)
+            if cycle:
+                paths += ("alternate.py", "detail.py") if repeat_read_case == "cycle-3" else ("alternate.py",)
+            count = 2 * len(paths) if cycle else 3
+            changed = repeat_read_case in {"changed", "cycle-changed"}
+            if len(feedback) < count:
                 assert any(tool.name == "read_file_lines" for tool in tools)
-                if len(feedback) == 2 and repeat_read_case == "changed":
-                    Path("answer.py").write_text("value = 2\n")
+                target = paths[len(feedback) % len(paths)]
+                if len(feedback) == count - 1 and changed:
+                    Path(target).write_text("value = 2\n")
                 return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                     "id": f"read-{len(feedback)}", "type": "function",
-                    "function": {"name": "read_file_lines", "arguments": '{"path":"answer.py","limit":1}'},
+                    "function": {"name": "read_file_lines", "arguments": json.dumps({"path": target, "limit": 1})},
                 }]}}
-            if repeat_read_case == "changed":
+            if changed:
                 assert tools and "value = 2" in feedback[-1].content
+            elif repeat_read_case == "cycle-legacy":
+                assert tools
             else:
-                assert not tools and context[-1].content.startswith("Three consecutive tool rounds returned the same local evidence.")
+                start = ("The same sequence of local reads returned unchanged evidence twice." if cycle else
+                         "Three consecutive tool rounds returned the same local evidence.")
+                assert not tools and context[-1].content.startswith(start)
                 assert all("value = 1" in row.content for row in feedback)
             return {"message": {"role": "assistant", "content": "I found the setting in answer.py."}}
         if noisy_case is not None:
@@ -660,7 +676,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "attempt.reconciled",
         "response.repair_requested", "attempt.settled", "tool.result",
         "tools.stalled", "turn.closed",
-        "before-tool-stall", "before-read-stall",
+        "before-tool-stall", "before-read-stall", "before-read-cycle",
     } or saved_step is not None:
         add = CodingReceipts.add
 
@@ -689,7 +705,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 stored["metadata"]["out_of_band"] = True
                 session_file.write_text(json.dumps(stored))
                 feedback_race.unlink()
-            stall_step = {"before-tool-stall": 1, "before-read-stall": 2}.get(crash)
+            stall_step = {"before-tool-stall": 1, "before-read-stall": 2, "before-read-cycle": 3}.get(crash)
             if kind == crash or (stall_step is not None and kind == "tool.result" and kwargs.get("step") == stall_step):
                 reached.set()
                 await asyncio.Event().wait()
@@ -917,6 +933,49 @@ def test_repeated_successful_reads_stop_only_without_new_evidence(workspace, cas
 
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * 3
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+
+
+@pytest.mark.parametrize(("case", "cut", "length"), [
+    ("cycle-2", "before-read-cycle", 2), ("cycle-3", "tools.stalled", 3),
+    ("cycle-changed", None, 2), ("cycle-legacy", "before-read-cycle", 2),
+])
+def test_repeated_local_read_cycles_stop_and_replay_with_the_original_policy(workspace, monkeypatch, case, cut, length):
+    from wairu.sessions.tool_outcomes import EXIT_TOOL_STALLED, TOOL_READ_CYCLE_MESSAGE, TOOL_READ_CYCLE_STALLED
+    from wairu.sessions.trace_loops import format_trace_loops, inspect_trace_loops
+    from wairu.sessions.trace_timeline import format_timeline, inspect_local_timeline
+
+    (workspace / "repeat-read").write_text(case)
+    for name in ("alternate.py", "detail.py"):
+        (workspace / name).write_text("value = 1\n")
+    options = ("--max-tool-rounds", "8") if length == 3 else ()
+    stopped = case in {"cycle-2", "cycle-3"}
+    if cut:
+        turn = interrupted(workspace, cut, launch_options=options)
+        assert len(turn.results) == length * 2
+        assert (turn.tool_stall is not None) is (cut == "tools.stalled")
+        code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    else:
+        code, result, stderr = run_host(workspace, ["--record-turn", "-p", PROMPT])
+    expected = "I found the setting in answer.py."
+    if stopped:
+        assert code == EXIT_TOOL_STALLED and result["tool_stop"] == TOOL_READ_CYCLE_STALLED, (result, stderr)
+        assert result["response"] == f"{TOOL_READ_CYCLE_MESSAGE}\n\n{expected}"
+        turn.load()
+        assert turn.tool_stall["cycle_length"] == length and turn.tool_stall["step"] == 2 * length - 1
+        with monkeypatch.context() as local:
+            local.chdir(workspace)
+            local.setenv("HOME", str(workspace))
+            report = inspect_trace_loops(turn_id=turn.id)
+            timeline = format_timeline(inspect_local_timeline([], turn_id=turn.id))
+        assert f"repeated {length}-round cycle" in format_trace_loops(report)
+        assert f"Repeated {length}-round read cycle stopped the loop" in timeline
+        replayed, replay, _ = run_host(workspace, ["--resume-turn", turn.id])
+        assert (replayed, replay) == (code, result)
+    else:
+        assert code == 0 and "tool_stop" not in result, (result, stderr)
+        assert result["response"] == expected
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * (length * 2)
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * (length * 2 + 1)
 
 
 @pytest.mark.parametrize("case", ["malformed", "schema", "again"])

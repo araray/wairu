@@ -9,9 +9,11 @@ from wairu.sessions.required_check import required_check_summary
 
 LEGACY_REPEATED_TOOL_FAILURE_POLICY = 1
 ARTIFACT_TOOL_FAILURE_POLICY = 2
-REPEATED_TOOL_FAILURE_POLICY = 3
+UNCHANGED_READ_TOOL_FAILURE_POLICY = 3
+REPEATED_TOOL_FAILURE_POLICY = 4
 REPEATED_TOOL_FAILURE_POLICIES = (
-    LEGACY_REPEATED_TOOL_FAILURE_POLICY, ARTIFACT_TOOL_FAILURE_POLICY, REPEATED_TOOL_FAILURE_POLICY,
+    LEGACY_REPEATED_TOOL_FAILURE_POLICY, ARTIFACT_TOOL_FAILURE_POLICY, UNCHANGED_READ_TOOL_FAILURE_POLICY,
+    REPEATED_TOOL_FAILURE_POLICY,
 )
 LEGACY_HOST_TOOL_VALIDATION_POLICY = 1
 TYPED_HOST_TOOL_VALIDATION_POLICY = 2
@@ -29,6 +31,7 @@ EXIT_TOOL_REJECTED = 7
 EXIT_OUTPUT_TRUNCATED = 8
 TOOL_STALLED = "repeated_tool_failure"
 TOOL_READ_STALLED = "repeated_unchanged_reads"
+TOOL_READ_CYCLE_STALLED = "repeated_read_cycle"
 TOOL_REJECTED = "invalid_tool_proposal"
 TOOL_SYNTHESIS_EMPTY = "empty_tool_synthesis"
 TOOL_STALL_MESSAGE = "Tool loop stopped after two identical failed rounds."
@@ -41,6 +44,16 @@ TOOL_READ_STALL_SYNTHESIS = (
     "Three consecutive tool rounds returned the same local evidence. Tools are disabled for this answer. "
     "Answer from the saved results. Say what remains unfinished or unverified."
 )
+TOOL_READ_CYCLE_MESSAGE = "Tool loop stopped after repeating a cycle of unchanged local reads."
+TOOL_STALL_CONTINUATIONS = {
+    TOOL_STALLED: TOOL_STALL_SYNTHESIS,
+    TOOL_READ_STALLED: TOOL_READ_STALL_SYNTHESIS,
+    TOOL_READ_CYCLE_STALLED: (
+        "The same sequence of local reads returned unchanged evidence twice. Tools are disabled for this answer. "
+        "Summarize the verified findings and identify what remains unfinished or unverified."
+    ),
+}
+TOOL_STOP_DIAGNOSTICS = (*TOOL_STALL_CONTINUATIONS, TOOL_REJECTED, TOOL_SYNTHESIS_EMPTY)
 REPEATABLE_READ_TOOLS = frozenset({"read_file_lines", "glob", "grep", "list_dir"})
 TOOL_LIMIT_SYNTHESIS = (
     "This turn reached its tool round limit. Tools are disabled for this answer. "
@@ -77,9 +90,13 @@ def tool_limit_notice(limit: int) -> str:
 
 
 def stalled_tool_response(reason: str, text: str) -> str:
-    if reason == TOOL_READ_STALLED:
-        return f"{TOOL_READ_STALL_MESSAGE}\n\n{text.strip()}" if text.strip() else TOOL_READ_STALL_MESSAGE
-    return TOOL_STALL_MESSAGE
+    notice = {
+        TOOL_READ_STALLED: TOOL_READ_STALL_MESSAGE,
+        TOOL_READ_CYCLE_STALLED: TOOL_READ_CYCLE_MESSAGE,
+    }.get(reason)
+    if notice is None:
+        return TOOL_STALL_MESSAGE
+    return f"{notice}\n\n{text.strip()}" if text.strip() else notice
 
 
 def recorded_reply_notices(result: dict):

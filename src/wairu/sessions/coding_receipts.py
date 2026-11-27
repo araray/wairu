@@ -79,7 +79,8 @@ from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     REPEATABLE_READ_TOOLS, REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
-    TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_READ_STALLED, TOOL_REJECTED, TOOL_STALLED,
+    TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
+    TOOL_REJECTED, TOOL_STALLED, UNCHANGED_READ_TOOL_FAILURE_POLICY,
     TOOL_SYNTHESIS_EMPTY, compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
     output_limited_answer, shell_result_summary, stalled_tool_response, tool_error_summary, tool_failure, tool_outcome_ok,
 )
@@ -446,6 +447,7 @@ class CodingReceipts(JournalWriter):
         self.program_admission: dict[str, Any] | None = None
         self.steps: dict[int, dict[str, Any]] = {}
         self.step_sequences: dict[int, int] = {}
+        self._read_cycle_context: dict[int, tuple] = {}
         self.results: dict[str, dict[str, Any]] = {}
         self.result_sequences: dict[str, int] = {}
         self.approvals: dict[str, dict[str, Any]] = {}
@@ -1321,6 +1323,11 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("The model request did not bind a reviewer notice cursor")
             self.steps[body["step"]] = body
             self.step_sequences[body["step"]] = sequence
+            if self.opened.get("repeated_tool_failure") == REPEATED_TOOL_FAILURE_POLICY and body["calls"]:
+                self._read_cycle_context[body["step"]] = (
+                    self.instruction_sequence, contract_digest(self.active_handoff),
+                    (self.context_retry or {}).get("sequence"),
+                )
             self.inflight = None
         elif kind == "approval.decided":
             key = self.call_key(body.get("step"), body["call_id"])
@@ -1718,6 +1725,7 @@ class CodingReceipts(JournalWriter):
             step = body.get("step")
             if (type(step) is not int or step < 1 or self.tool_stall
                     or self.inflight is not None or step != max(self.steps, default=-1)
+                    or ("cycle_length" in body and type(body["cycle_length"]) is not int)
                     or self.tool_stall_evidence(step) != body):
                 raise ValueError("Invalid repeated tool round receipt")
             self.tool_stall = {**body, "sequence": sequence}
@@ -1820,13 +1828,36 @@ class CodingReceipts(JournalWriter):
             return None
         if (failure := self.failed_tool_round(step)) and failure == self.failed_tool_round(step - 1):
             return {"step": step, "sha256": failure}
-        if (policy != REPEATED_TOOL_FAILURE_POLICY or self.stream_category != "coding"
+        if (policy < UNCHANGED_READ_TOOL_FAILURE_POLICY or self.stream_category != "coding"
                 or not self.repeatable_file_reads or step < 2 or self.has_step_input(step - 1)
                 or any("review_notice_cursor" in self.steps.get(number, {}) for number in (step - 1, step))):
             return None
         read = self._unchanged_read_round(step)
         if read and read == self._unchanged_read_round(step - 1) == self._unchanged_read_round(step - 2):
             return {"step": step, "sha256": read, "reason": TOOL_READ_STALLED}
+        if policy == REPEATED_TOOL_FAILURE_POLICY:
+            return self._read_cycle_evidence(step)
+        return None
+
+    def _read_cycle_evidence(self, step: int) -> dict | None:
+        context = self._read_cycle_context.get(step)
+        if context is None:
+            return None
+        for length in (2, 3):
+            first = step + 1 - 2 * length
+            if first < 0 or self._read_cycle_context.get(first) != context:
+                continue
+            if any(
+                self.has_step_input(number) or "review_notice_cursor" in self.steps.get(number, {})
+                or self._read_cycle_context.get(number) != context
+                for number in range(first + 1, step + 1)
+            ):
+                continue
+            rounds = [self._unchanged_read_round(number) for number in range(first, step + 1)]
+            cycle = rounds[:length]
+            if None not in rounds and len(set(cycle)) > 1 and cycle == rounds[length:]:
+                return {"step": step, "sha256": contract_digest({"read_cycle": cycle}),
+                        "reason": TOOL_READ_CYCLE_STALLED, "cycle_length": length}
         return None
 
     def _check_structured_result(self, body):

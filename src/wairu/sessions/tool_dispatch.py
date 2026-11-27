@@ -188,11 +188,9 @@ from wairu.sessions.tool_outcomes import (
     TOOL_LIMIT_SYNTHESIS,
     TOOL_LIMIT_SYNTHESIS_POLICIES,
     TOOL_LIMIT_SYNTHESIS_POLICY,
-    TOOL_READ_STALLED,
-    TOOL_READ_STALL_SYNTHESIS,
     TOOL_REJECTED,
     TOOL_STALLED,
-    TOOL_STALL_SYNTHESIS,
+    TOOL_STALL_CONTINUATIONS,
     TOOL_SYNTHESIS_EMPTY,
     TYPED_HOST_TOOL_VALIDATION_POLICY,
     compact_search_feedback,
@@ -3335,7 +3333,7 @@ class ToolDispatcher:
                 )
             continuation = self._continuation
             if tool_stall:
-                continuation = TOOL_READ_STALL_SYNTHESIS if tool_stall.get("reason") == TOOL_READ_STALLED else TOOL_STALL_SYNTHESIS
+                continuation = TOOL_STALL_CONTINUATIONS[tool_stall.get("reason", TOOL_STALLED)]
             elif limit_reached:
                 continuation = TOOL_LIMIT_SYNTHESIS
             results_text = format_tool_results_as_message(

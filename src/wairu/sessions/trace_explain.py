@@ -165,8 +165,16 @@ def _journal_call(report, proposition, links, *, journal, workspace):
     turn_state = next((entry["kind"] for entry in reversed(entries.values()) if entry["kind"] in (
         "turn.cancelled", "turn.closed", "turn.archived", "archive.requested", "recovery.blocked",
     )), "turn.open")
-    stalls = [entry["sequence"] for entry in entries.values() if entry["kind"] == "tools.stalled"
-              and "step" in entry and 0 <= entry["step"] - proposal["step"] <= (2 if entry.get("stall_reason") else 1)]
+    stalls = []
+    for entry in entries.values():
+        if entry["kind"] != "tools.stalled" or "step" not in entry:
+            continue
+        if length := entry.get("cycle_length"):
+            distance = 2 * length - 1
+        else:
+            distance = 2 if entry.get("stall_reason") else 1
+        if 0 <= entry["step"] - proposal["step"] <= distance:
+            stalls.append(entry["sequence"])
     return {"state": "verified", "proposal": proposal, "events": events, "disposition": _disposition(events),
             "journal_tail": tail, "turn_state": turn_state, "related_stall_sequences": stalls}
 
