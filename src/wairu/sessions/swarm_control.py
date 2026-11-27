@@ -1,9 +1,10 @@
-"""Generation-bound operator stop requests, shared by the CLI and live coordinator."""
+"""Generation-bound operator controls shared by terminal clients and the coordinator."""
 
 from __future__ import annotations
 
 import json
 import time
+from uuid import UUID
 
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.swarm_continuations import WorkerAddress, member_ref, stable_worker_head
@@ -22,6 +23,55 @@ def ensure_stop_table(db) -> None:
         batch TEXT NOT NULL REFERENCES streams(id), generation INTEGER NOT NULL,
         member INTEGER NOT NULL, requested_at REAL NOT NULL,
         PRIMARY KEY(batch,generation,member))""")
+
+
+def ensure_dispatch_control(db) -> None:
+    db.execute("""CREATE TABLE IF NOT EXISTS swarm_dispatch_control (
+        batch TEXT PRIMARY KEY REFERENCES streams(id), generation INTEGER NOT NULL, paused_at REAL)""")
+
+
+def dispatch_hold_in(db, batch) -> float | None:
+    row = db.execute("SELECT paused_at FROM swarm_dispatch_control WHERE batch=?", (batch,)).fetchone()
+    return row["paused_at"] if row else None
+
+
+def read_dispatch_hold(journal, batch) -> float | None:
+    with journal.transaction() as db:
+        if _has_dispatch_control(db):
+            return dispatch_hold_in(db, batch)
+    return None
+
+
+def _has_dispatch_control(db) -> bool:
+    return db.execute("SELECT 1 FROM sqlite_master WHERE name='swarm_dispatch_control' AND type='table'").fetchone() is not None
+
+
+def set_dispatch_hold(journal, workspace, batch, generation, *, pause: bool) -> dict:
+    """Commit a dispatch hold and update the generation's queued tickets atomically."""
+    if type(generation) is not int or generation < 1:
+        raise ValueError("Use the generation displayed in the swarm roster")
+    batch = UUID(batch).hex
+    with journal.transaction(write=True) as db:
+        _, body = _current_admission(db, workspace, batch, generation)
+        row = db.execute(
+            "SELECT generation,paused_at FROM swarm_dispatch_control WHERE batch=?", (batch,),
+        ).fetchone() if _has_dispatch_control(db) else None
+        if row is None or row["generation"] != generation:
+            raise ValueError("This swarm generation has no dispatch pause control")
+        if pause and db.execute(
+            "SELECT 1 FROM events WHERE stream=? AND command=?", (batch, f"{generation}:close"),
+        ).fetchone():
+            raise ValueError("This swarm generation already finished")
+        paused_at = row["paused_at"]
+        if pause != (paused_at is not None):
+            paused_at = time.time() if pause else None
+            db.execute("UPDATE swarm_dispatch_control SET paused_at=? WHERE batch=?", (paused_at, batch))
+            source, target = ("queued", "held") if pause else ("held", "queued")
+            db.execute(
+                "UPDATE swarm_slots SET state=? WHERE batch=? AND generation=? AND state=?",
+                (target, batch, generation, source),
+            )
+        return {"batch_id": batch, "generation": body["generation"], "paused_at": paused_at}
 
 
 def request_member_stop(
@@ -92,7 +142,7 @@ def request_worker_stop(journal: SessionJournal, workspace: str, parent: str, ta
     return {**receipt, "worker_id": target.worker_id, "target": target.position}
 
 
-def _stop_admission(db, workspace, batch, generation):
+def _current_admission(db, workspace, batch, generation):
     admission = db.execute(
         """SELECT e.kind,e.body FROM events e JOIN streams s ON s.id=e.stream
         WHERE s.workspace=? AND s.category='swarm' AND s.id=?
@@ -107,14 +157,19 @@ def _stop_admission(db, workspace, batch, generation):
         raise JournalConflict(
             f"Stale generation {generation}. This swarm is on generation {current}"
         )
+    return admission["kind"], body
+
+
+def _stop_admission(db, workspace, batch, generation):
+    kind, body = _current_admission(db, workspace, batch, generation)
     if body.get("member_control") != 1:
         raise ValueError("This generation does not support selected-member stops")
     members = (
         body["ordinals"]
-        if admission["kind"] == "batch.resumed"
+        if kind == "batch.resumed"
         else range(1, len(body["items"]) + 1)
     )
-    return current, members, body.get("steering") == 1
+    return body["generation"], members, body.get("steering") == 1
 
 
 def _stop_one(db, workspace, batch, member, generation):

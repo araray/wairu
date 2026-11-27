@@ -2537,6 +2537,23 @@ Revoke future sends with `wairu swarm revoke-peer-group GROUP --parent PARENT`,
 `/swarm revoke-peer-group GROUP` in the parent, or `/revoke-peer-group GROUP`
 in the attached composer. Accepted observations keep their delivery receipts.
 
+### Pause provider dispatch for a swarm
+
+Enter `/swarm pause` while your conversation is running a swarm, then
+`/swarm continue` when you want to release the held requests. For a
+background batch, pass its ID and the generation shown in the roster.
+
+```sh
+wairu swarm pause BATCH_ID --generation 1
+wairu swarm continue BATCH_ID --generation 1
+```
+
+Already-admitted requests can finish and save their findings. Held requests
+leave room for other batches. The hold survives coordinator loss and
+generation changes. Generation and member deadlines continue to apply. To
+recover interrupted work, clear the hold against the generation in
+`wairu swarm status BATCH_ID`, then use the batch's usual recovery command.
+
 <a id="stop-one-swarm-member-while-the-others-finish"></a>
 
 ### Stop selected swarm members or the current batch

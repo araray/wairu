@@ -11,6 +11,9 @@ from dataclasses import replace
 import pytest
 
 from wairu.sessions.journal import JournalWriter, SessionJournal
+from wairu.sessions.swarm_control import (
+    StopBeforeDispatch, read_dispatch_hold, request_member_stop, set_dispatch_hold,
+)
 from wairu.sessions.swarm_scheduling import (
     RECOVERY_SECONDS,
     RouteScheduler,
@@ -42,6 +45,58 @@ def test_fifo_capacity_and_independent_routes(tmp_path):
         assert scheduler.poll("later", a, "account", "slow") == 0
         slow = next(r for r in scheduler.snapshot(a.batch, 1) if r["model"] == "slow")
         assert slow["active"] == 3 and slow["capacity"] == 3
+
+
+def test_dispatch_pause_honors_inflight_requests_and_releases_fifo_and_account_capacity(tmp_path):
+    journal = SessionJournal(tmp_path)
+    scheduler = RouteScheduler(journal, "repo", clock=lambda: 1000)
+    scheduler.set_capacity("account", 1, ["primary", "backup"], account=True)
+    batch = JournalWriter(journal, "repo", "parent", "swarm")
+    sibling = JournalWriter(journal, "repo", "another-parent", "swarm")
+
+    def publish(generation, *, first):
+        body = {"generation": generation, "member_control": 1, "items": ["parser", "cache"], "ordinals": [1, 2]}
+        journal.append(
+            workspace="repo", parent="parent", category="swarm", stream=batch.id, expected_tail=generation - 1,
+            command=f"{generation}:open", kind="batch.opened" if first else "batch.resumed", body=body,
+        )
+
+    def change(generation, pause):
+        return set_dispatch_hold(journal, "repo", batch.id, generation, pause=pause)
+
+    with batch.claim(), sibling.claim():
+        publish(1, first=True)
+        scheduler.start_generation(batch.id, 1, dispatch_control=True)
+        lead = scheduler.bind(batch.id, 1, 1, 1200)
+        queued = scheduler.bind(batch.id, 1, 2, 1200)
+        other = scheduler.bind(sibling.id, 1, 1, 1200)
+        assert scheduler.poll("first", lead, "primary", "chat") == 0
+        assert scheduler.poll("queued", queued, "primary", "chat") > 0
+        pause = change(1, True)
+        assert change(1, True) == pause
+        assert scheduler.snapshot(batch.id, 1)[0]["held_members"] == [2]
+        assert scheduler.poll("sibling", other, "backup", "chat") > 0
+        scheduler.finish("first", "completed")
+        assert scheduler.poll("queued", queued, "primary", "chat") > 0
+        assert scheduler.poll("sibling", other, "backup", "chat") == 0
+        scheduler.finish("sibling", "completed")
+        assert read_dispatch_hold(SessionJournal(tmp_path), batch.id) == pause["paused_at"]
+        request_member_stop(journal, "repo", batch.id, 2, 1)
+        with pytest.raises(StopBeforeDispatch):
+            scheduler.poll("queued", queued, "primary", "chat")
+        scheduler.finish("queued", "cancelled")
+
+        publish(2, first=False)
+        scheduler.start_generation(batch.id, 2, dispatch_control=True)
+        with pytest.raises(ValueError, match="Stale generation"):
+            change(1, False)
+        recovered = scheduler.bind(batch.id, 2, 1, 1200)
+        assert scheduler.poll("recovered", recovered, "primary", "chat") > 0
+        with journal.transaction() as db:
+            assert queued_before_dispatch(db, "repo", batch.id, 2)
+        assert change(2, False)["paused_at"] is None
+        assert scheduler.poll("recovered", recovered, "primary", "chat") == 0
+        scheduler.finish("recovered", "completed")
 
 
 def test_persisted_cooldown_and_gradual_successful_probes(tmp_path):

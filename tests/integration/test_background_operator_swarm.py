@@ -122,6 +122,8 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
 
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
     entered = [threading.Event() for _ in range(members)]
     release = threading.Event()
     assignments = ("Review the parser boundaries", "Review the formatter boundaries")[:members]
@@ -156,6 +158,8 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
             f'api_key="{replacement.KEY}"', 'api_key_env_var="FIXTURE_SWARM_TOKEN"',
         ))
         journal = SessionJournal(tmp_path / "home/.local/share/wairu/journal")
+        if members == 2:
+            RouteScheduler(journal, str(tmp_path)).set_capacity("review", 1, ["deepseek"])
         with Peer([str(entry), "--config", str(profile)], env, tmp_path, 60,
                   tmp_path / "swarm-dashboard.log") as peer:
             try:
@@ -181,13 +185,39 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
                     peer.terminal(b"Launch review swarm")
                 peer.send(b"\r")
                 peer.terminal(b"new swarm")
-                assert all(event.wait(10) for event in entered)
+                if members == 2:
+                    while True:
+                        assert time.monotonic() < peer.deadline
+                        if batches := journal.streams(str(tmp_path), "swarm"):
+                            [batch] = batches
+                            snapshot = read_swarm(journal, str(tmp_path), batch["id"])
+                            if sum(route["queued"] for route in snapshot.get("routes", ())) == 1:
+                                break
+                        time.sleep(0.03)
+                else:
+                    assert entered[0].wait(10)
                 peer.send(b"\x1b")
                 peer.terminal(b"Enter sends")
+                if members == 2:
+                    batch_id = batch["id"]
+                    peer.send(f"/swarm pause {batch_id} --generation 1\r".encode())
+                    peer.terminal(b"Admitted model requests can finish.")
+                    assert sum(event.is_set() for event in entered) == 1
+                    release.set()
                 peer.send(b"Check the foreground route.\r")
                 peer.terminal(b"Owner can still chat.")
-                release.set()
-                peer.terminal(b"Reviewer 1 completed")
+                if members == 2:
+                    paused = read_swarm(journal, str(tmp_path), batch_id)
+                    assert "dispatch_paused_at" in paused and sum(route["held"] for route in paused["routes"]) == 1
+                    assert sum(event.is_set() for event in entered) == 1
+                    continued = subprocess.check_output(
+                        [str(entry), "swarm", "continue", batch_id, "--generation", "1"],
+                        cwd=tmp_path, env=env, timeout=10,
+                    )
+                    assert json.loads(continued)["paused_at"] is None
+                else:
+                    release.set()
+                    peer.terminal(b"Reviewer 1 completed")
                 while True:
                     [batch] = journal.streams(str(tmp_path), "swarm")
                     roster = read_swarm(journal, str(tmp_path), batch["id"], include_result_sequences=True)
@@ -195,6 +225,7 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
                         break
                     assert peer.process.poll() is None and time.monotonic() < peer.deadline
                     time.sleep(0.02)
+                assert roster["generation"] == 1 and "dispatch_paused_at" not in roster
                 for member, row in enumerate(roster["members"], 1):
                     coordinates = (f"batch {batch['id']} · member {member} · generation 1 "
                                    f"· receipt {row['result_sequence']} · page 1/1")
@@ -235,6 +266,7 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
     [parent] = [row["body"]["model"] for row in script.requests
                 if row["body"]["messages"][-1]["content"] == "Check the foreground route."]
     assert worker_models == {"deepseek-v4-pro"} and worker_efforts == {"high"}
+    assert len([row for row in script.requests if row["body"]["messages"][-1]["content"].startswith("Task: ")]) == members
     assert parent == replacement.MODEL and not script.failures
     assert len(script.requests) == members + 2
 

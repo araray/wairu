@@ -30,7 +30,9 @@ from wairu.sessions.swarm_continuations import (
     current_member,
     member_ref,
 )
-from wairu.sessions.swarm_control import member_stops, request_member_stop, request_members_stop
+from wairu.sessions.swarm_control import (
+    member_stops, read_dispatch_hold, request_member_stop, request_members_stop, set_dispatch_hold,
+)
 from wairu.sessions.swarm_history import ParentHistory
 from wairu.sessions.swarm_index import bind_review_index, parse_review_index, reviewed_index
 from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
@@ -550,6 +552,8 @@ class LocalSwarm:
             counts = Counter(member["state"] for member in roster["members"])
             summary = ", ".join(f"{n} {state}" for state, n in sorted(counts.items()))
             lines.append(f"Batch {receipt.id}, generation {roster['generation']}: {summary}.")
+            if "dispatch_paused_at" in roster:
+                lines.append("Dispatch paused. Use /swarm continue to release held requests.")
             if roster.get("worker_transport") == GUARDED_WORKER_TRANSPORT:
                 lines.append("Active batch uses guarded native streaming.")
             pending = [
@@ -622,6 +626,13 @@ class LocalSwarm:
         receipt, _ = self._active_batch
         return asyncio.to_thread(request_members_stop, self.journal, receipt.workspace, receipt.id,
                                  receipt.generation, ordinals)
+
+    def hold_active_dispatch(self, *, pause: bool) -> Awaitable[dict]:
+        if self._active_batch is None:
+            raise ValueError("No active swarm in this session. Select a batch and generation from /swarm watch.")
+        receipt, _ = self._active_batch
+        return asyncio.to_thread(set_dispatch_hold, self.journal, receipt.workspace, receipt.id,
+                                 receipt.generation, pause=pause)
 
     def _require_active_roster(self, batch: str, generation: int) -> None:
         if self._active_batch is None:
@@ -1593,6 +1604,10 @@ class LocalSwarm:
                     raise ValueError(
                         f"Stale generation {generation}. This swarm is on generation {roster['generation']}"
                     )
+                if "dispatch_paused_at" in roster:
+                    raise ValueError(
+                        f"Dispatch is paused. Use /swarm continue {batch} --generation {roster['generation']} before recovery."
+                    )
                 reviewed_at = retry_request["reviewed_at"] if retry_request is not None else reviewed_at
                 if reviewed_at is not None and reviewed_at != roster["through_seq"]:
                     raise ValueError("The reviewed roster has changed")
@@ -2307,7 +2322,8 @@ class LocalSwarm:
             if schedule:
                 scheduler = RouteScheduler(self.journal, receipt.workspace)
                 await asyncio.to_thread(
-                    scheduler.start_generation, receipt.id, receipt.generation, recover_existing=recover_existing,
+                    scheduler.start_generation, receipt.id, receipt.generation,
+                    recover_existing=recover_existing, dispatch_control=True,
                 )
                 schedules = [
                     scheduler.bind(
@@ -2402,12 +2418,16 @@ class LocalSwarm:
             return result
         except TimeoutError:
             state = "timed_out"
+            held = schedule and await asyncio.to_thread(read_dispatch_hold, self.journal, receipt.id) is not None
             result = {
                 "batch_id": receipt.id,
                 "ok": False,
-                "error": "Swarm reached its generation deadline.",
+                "error": (
+                    "Swarm reached its generation deadline while dispatch was paused. Clear the hold before recovery."
+                    if held else "Swarm reached its generation deadline."
+                ),
             }
-            if recorded_parent and receipt.generation == 1 and receipt.goal_at is None:
+            if recorded_parent and receipt.generation == 1 and receipt.goal_at is None and not held:
                 parent_result = {**result, "generation": receipt.generation}
             return result
         except asyncio.CancelledError:

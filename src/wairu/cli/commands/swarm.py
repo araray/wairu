@@ -22,7 +22,7 @@ from wairu.sessions.swarm_addresses import (
 )
 from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
 from wairu.sessions.swarm_continuations import WorkerAddress
-from wairu.sessions.swarm_control import request_member_stop, request_members_stop, request_worker_stop
+from wairu.sessions.swarm_control import request_member_stop, request_members_stop, request_worker_stop, set_dispatch_hold
 from wairu.sessions.swarm_follow_up import (
     bind_operator_follow,
     follow_arguments,
@@ -774,6 +774,26 @@ def retry_status(request_id: str, parent: str = typer.Option(...)) -> None:
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(receipt))
+
+
+def _dispatch_hold(batch: str, generation: int, *, pause: bool) -> None:
+    try:
+        receipt = set_dispatch_hold(default_journal(), str(Path.cwd().resolve()), batch, generation, pause=pause)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt))
+
+
+@app.command("pause")
+def pause_dispatch(batch: str, generation: int = typer.Option(..., min=1, help="Generation from swarm status.")) -> None:
+    """Hold new provider requests while admitted work finishes."""
+    _dispatch_hold(batch, generation, pause=True)
+
+
+@app.command("continue")
+def continue_dispatch(batch: str, generation: int = typer.Option(..., min=1, help="Generation from swarm status.")) -> None:
+    """Release a swarm's dispatch hold."""
+    _dispatch_hold(batch, generation, pause=False)
 
 
 @app.command("stop")

@@ -12,7 +12,7 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import WORKER_REPEATABLE_READS
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
 from wairu.sessions.swarm_continuations import claim_sources, continuation_records, successors
-from wairu.sessions.swarm_control import ensure_stop_table, member_stops
+from wairu.sessions.swarm_control import ensure_stop_table, member_stops, read_dispatch_hold
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
 from wairu.sessions.swarm_index import reviewed_index
 from wairu.sessions.swarm_nested import (
@@ -703,7 +703,9 @@ def read_swarm(
                 )
     effect = opened.get("parent_effect") or {}
     workflow = effect.get("workflow")
+    dispatch_paused_at = read_dispatch_hold(journal, batch) if opened.get("route_schedule") == 1 else None
     return {
+        **({"dispatch_paused_at": dispatch_paused_at} if dispatch_paused_at is not None else {}),
         **({"code_index_grant": index} if index else {}),
         **({"submission": "tower" if operator.get("tower") else "operator"} if operator else {}),
         **({"worker_preset": opened["worker_preset"]} if profiles else {}),

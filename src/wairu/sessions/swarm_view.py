@@ -106,6 +106,8 @@ def format_swarm_progress(roster: dict) -> str:
         states[state] += 1
     title = "Swarm" if generation == 1 else f"Swarm g{generation}"
     parts = [title, f"{states['completed']}/{len(members)} completed"]
+    if "dispatch_paused_at" in roster:
+        parts.append("dispatch paused")
     for count, label in (
         (states["started"], "running"),
         (states["queued"] + states["saved tool request"], "queued"),
@@ -520,6 +522,8 @@ def swarm_batch_report(action: str, arguments: str) -> str:
     if action == "status":
         roster = read_swarm(journal, workspace, batch)
         rows = [f"Swarm {batch} · generation {roster['generation']} · {roster['state']}"]
+        if "dispatch_paused_at" in roster:
+            rows.append("Dispatch paused · admitted model requests can finish")
         interrupted = roster["state"] == "open" and not JournalWriter(
             journal, workspace, roster["session_id"], "swarm", batch,
         ).claimed()
@@ -631,7 +635,8 @@ def _batch_detail(batch, roster, requests):
 
 
 def format_route_capacity(route):
-    return "".join(
+    held = f" · {route['held']} held" if route.get("held") else ""
+    return held + "".join(
         f" · {group['name']} {label} {group['active']}/{group['limit']} active"
         for field, label in (("shared_capacity", "shared"), ("account_capacity", "account"))
         if (group := route.get(field))
@@ -647,12 +652,13 @@ def project_swarm_view(batch, roster):
         and not any(key in roster for key in ("delegated_by", "goal", "workflow", "coding_result_sealed"))
         and not any(r["state"] == "queued" and r["generation"] == generation for r in requests)
     )
-    nodes = [_node(batch, f"Generation {generation} · {roster['description'][:140]}",
-                   roster["state"], _batch_detail(batch, roster, requests))]
+    pause = " · dispatch paused" if "dispatch_paused_at" in roster else ""
+    title = f"Generation {generation}{pause} · {roster['description'][:140]}"
+    nodes = [_node(batch, title, roster["state"], _batch_detail(batch, roster, requests))]
     routes, eligible, retryable = {}, {}, {}
     for route in roster.get("routes", []):
-        for field, phase in (("queued_members", "waiting for"), ("active_members", "using")):
-            for ordinal in route[field]:
+        for field, phase in (("queued_members", "waiting for"), ("held_members", "paused before"), ("active_members", "using")):
+            for ordinal in route.get(field, ()):
                 routes[ordinal] = f"{phase} {route['provider']}/{route['model']}"
 
     for member in roster["members"]:

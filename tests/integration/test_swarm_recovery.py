@@ -3,6 +3,7 @@
 import asyncio
 import multiprocessing
 import os
+import time
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ from wairu.plugins.builtin.subagents import SubagentsPlugin
 from wairu.plugins.swarm import LocalSwarm
 from wairu.repl.commands import REPLCommandHandler
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict, SessionJournal
-from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.tool_dispatch import ToolDispatcher
 
@@ -41,6 +42,37 @@ async def make_swarm(root, parent="parent", *, started=None, roots=None):
     swarm = LocalSwarm(dispatcher, plugin, journal=SessionJournal(root / "journal"))
     swarm.set_enabled(True)
     return swarm
+
+
+async def test_deadline_while_dispatch_is_paused_keeps_the_parent_result_open(tmp_path, monkeypatch):
+    from wairu.sessions.swarm_control import set_dispatch_hold
+
+    monkeypatch.chdir(tmp_path)
+    swarm = await make_swarm(tmp_path)
+    workspace = str(tmp_path)
+    receipt = SwarmReceipts(swarm.journal, workspace, "parent")
+    with receipt.claim():
+        await receipt.record("open", "batch.opened", {
+            "version": 1, "session_id": "parent", "generation": 1, "description": "Review",
+            "items": ["parser"], "route_schedule": 1,
+        })
+
+        async def pause_before_deadline(*_args, **_kwargs):
+            await asyncio.to_thread(set_dispatch_hold, swarm.journal, workspace, receipt.id, 1, pause=True)
+            raise TimeoutError
+
+        monkeypatch.setattr(swarm.plugin, "review_items", pause_before_deadline)
+        result = await swarm._launch(
+            receipt, "Review", ["parser"], ["Review parser"], [], [1],
+            deadline=time.time() + 30, controls=False, schedule=True, recorded_parent=True,
+        )
+
+    assert "deadline while dispatch was paused" in result["error"]
+    closing = swarm.journal.events(workspace, "swarm", receipt.id)[-1]
+    assert closing["kind"] == "batch.closed" and closing["body"] == {"state": "timed_out", "generation": 1}
+    assert "Dispatch is paused" in (await swarm.resume(receipt.id, generation=1))["error"]
+    continued = set_dispatch_hold(swarm.journal, workspace, receipt.id, 1, pause=False)
+    assert continued["paused_at"] is None
 
 
 def start_coordinator(root, started):

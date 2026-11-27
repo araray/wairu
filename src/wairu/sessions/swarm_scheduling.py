@@ -22,7 +22,9 @@ from wairu.sessions.swarm_capacity import (
     remove_capacity,
     replace_capacity,
 )
-from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch, ensure_stop_table
+from wairu.sessions.swarm_control import (
+    MEMBER_STOP, StopBeforeDispatch, dispatch_hold_in, ensure_dispatch_control, ensure_stop_table,
+)
 
 MAX_ROUTE_CALLS = 3
 RECOVERY_SECONDS = 180
@@ -39,6 +41,7 @@ class SchedulePaused(ValueError):
 
 
 def _ensure_scheduling(db: Connection) -> None:
+    ensure_dispatch_control(db)
     db.execute("""CREATE TABLE IF NOT EXISTS swarm_routes (
         workspace TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
         capacity INTEGER NOT NULL, strikes INTEGER NOT NULL DEFAULT 0,
@@ -62,7 +65,7 @@ def queued_before_dispatch(db: Connection, workspace: str, turn: str, attempt: i
         return False
     row = db.execute(
         """SELECT count(started_at) AS admitted,
-        SUM(state IN ('queued','abandoned','cancelled')) AS waited FROM swarm_slots
+        SUM(state IN ('queued','held','abandoned','cancelled')) AS waited FROM swarm_slots
         WHERE workspace=? AND batch=? AND generation=?""",
         (workspace, turn, attempt),
     ).fetchone()
@@ -75,14 +78,22 @@ class RouteScheduler:
         self.workspace = workspace
         self.clock = clock
 
-    def start_generation(self, batch: str, generation: int, *, recover_existing: bool = False) -> None:
+    def start_generation(
+        self, batch: str, generation: int, *, recover_existing: bool = False, dispatch_control: bool = False,
+    ) -> None:
         """Retire abandoned tickets under the batch lease before enqueue."""
         with self.journal.transaction(write=True) as db:
             ensure_stop_table(db)
             _ensure_scheduling(db)
+            if dispatch_control:
+                db.execute(
+                    """INSERT INTO swarm_dispatch_control(batch,generation) VALUES(?,?)
+                    ON CONFLICT(batch) DO UPDATE SET generation=excluded.generation""",
+                    (batch, generation),
+                )
             db.execute(
                 """UPDATE swarm_slots SET state='abandoned', ended_at=?
-                WHERE workspace=? AND batch=? AND generation<=? AND state IN ('queued','active')""",
+                WHERE workspace=? AND batch=? AND generation<=? AND state IN ('queued','held','active')""",
                 (self.clock(), self.workspace, batch, generation if recover_existing else generation - 1),
             )
 
@@ -154,7 +165,7 @@ class RouteScheduler:
                 with writer.claim():
                     db.execute(
                         """UPDATE swarm_slots SET state='abandoned', ended_at=?
-                        WHERE workspace=? AND batch=? AND state IN ('queued','active')""",
+                        WHERE workspace=? AND batch=? AND state IN ('queued','held','active')""",
                         (now, workspace, batch),
                     )
             except CoordinatorBusy:
@@ -189,17 +200,26 @@ class RouteScheduler:
                         (now, token),
                     )
                 return 0.0
+            if db.execute(
+                """SELECT 1 FROM swarm_member_stops WHERE batch=? AND member=?
+                AND generation<=? LIMIT 1""",
+                (owner.batch, owner.member, owner.generation),
+            ).fetchone():
+                raise StopBeforeDispatch
             db.execute(
                 """INSERT INTO swarm_routes(workspace,provider,model,capacity)
                 VALUES(?,?,?,?) ON CONFLICT DO NOTHING""",
                 (*key, MAX_ROUTE_CALLS),
             )
+            held = dispatch_hold_in(db, owner.batch) is not None
             db.execute(
                 """INSERT INTO swarm_slots(id,workspace,provider,model,batch,generation,member,state,queued_at)
-                VALUES(?,?,?,?,?,?,?,'queued',?) ON CONFLICT(id) DO NOTHING""",
-                (token, *key, owner.batch, owner.generation, owner.member, now),
+                VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+                (token, *key, owner.batch, owner.generation, owner.member, "held" if held else "queued", now),
             )
             ticket = db.execute("SELECT seq,state FROM swarm_slots WHERE id=?", (token,)).fetchone()
+            if held and ticket["state"] == "held":
+                return min(1.0, owner.deadline - now)
             if ticket["state"] != "queued":
                 raise ValueError("Swarm request is no longer queued")
             route = db.execute(
@@ -229,12 +249,6 @@ class RouteScheduler:
                     return min(POLL_SECONDS, owner.deadline - now)
             # Compare the stop with the grant in the same write transaction.
             # A busy coordinator's polling interval cannot let a stopped waiter send.
-            if db.execute(
-                """SELECT 1 FROM swarm_member_stops WHERE batch=? AND member=?
-                AND generation<=? LIMIT 1""",
-                (owner.batch, owner.member, owner.generation),
-            ).fetchone():
-                raise StopBeforeDispatch
             db.execute(
                 "UPDATE swarm_slots SET state='active', started_at=? WHERE id=?", (now, token)
             )
@@ -246,7 +260,7 @@ class RouteScheduler:
             ticket = db.execute(
                 "SELECT * FROM swarm_slots WHERE id=? AND workspace=?", (token, self.workspace)
             ).fetchone()
-            if not ticket or ticket["state"] not in {"active", "queued"}:
+            if not ticket or ticket["state"] not in {"active", "queued", "held"}:
                 return
             db.execute("UPDATE swarm_slots SET state=?,ended_at=? WHERE id=?", (state, now, token))
             if ticket["state"] != "active" or state not in {"throttled", "completed"}:
@@ -307,10 +321,12 @@ class RouteScheduler:
             rows = db.execute(
                 """SELECT s.provider,s.model,r.capacity,r.blocked_until,
                 SUM(s.state='active') AS active,SUM(s.state='queued') AS queued,
+                SUM(s.state='held') AS held,
                 SUM(s.state='throttled') AS throttled,SUM(s.state='abandoned') AS abandoned,
                 COUNT(*) AS requests,
                 GROUP_CONCAT(CASE WHEN s.state='active' THEN s.member END) AS active_members,
-                GROUP_CONCAT(CASE WHEN s.state='queued' THEN s.member END) AS queued_members
+                GROUP_CONCAT(CASE WHEN s.state='queued' THEN s.member END) AS queued_members,
+                GROUP_CONCAT(CASE WHEN s.state='held' THEN s.member END) AS held_members
                 FROM swarm_slots s JOIN swarm_routes r USING(workspace,provider,model)
                 WHERE s.workspace=? AND s.batch=? AND s.generation=?
                 GROUP BY s.provider,s.model ORDER BY s.provider,s.model""",
@@ -326,7 +342,7 @@ class RouteScheduler:
                     if capacity := capacity_by_instance.get(route["provider"]):
                         route[field] = capacity
             for route in result:
-                for field in ("active_members", "queued_members"):
+                for field in ("active_members", "queued_members", "held_members"):
                     csv = route[field]
                     route[field] = sorted(map(int, csv.split(","))) if csv else []
             return result

@@ -2204,6 +2204,7 @@ class REPLCommandHandler:
             "/swarm presets [NAME] | roles [ID]\n"
             '/swarm launch [--task "PROMPT"] [--continue-worker WORKER "INSTRUCTION"] [--draft]\n'
             "/swarm stop MEMBER [MEMBER …] | stop all | steer MEMBER TEXT | broadcast TEXT | address WORKER\n"
+            "/swarm pause|continue [BATCH --generation G]    Hold or release provider dispatch\n"
             "/swarm steer-worker WORKER TARGET GENERATION TEXT | wake-worker WORKER TARGET GENERATION TEXT\n"
             "/swarm revoke-peers GENERATION | revoke-peer-group ID | revoke-peer-wake GROUP GRANT\n"
             "/swarm accept REQUEST | activate REQUEST\n"
@@ -2219,15 +2220,23 @@ class REPLCommandHandler:
             "/swarm commit BATCH MEMBER [--generation N] [--receipt SEQ] [--apply DIGEST]\n"
             "Use MEMBER or MEMBER@GENERATION for each saved report."
         ),
-        options=("address", "assignment", "brief", "broadcast", "commit", "compare", "diff", "find", "follow", "launch", "lineage", "off", "on", "presets", "recover", "result", "resume",
-                 "retry", "roles", "status", "steer", "stop", "task", "timeline", "tree", "usage", "watch"),
+        options=(
+            "address", "assignment", "brief", "broadcast", "commit", "compare", "continue", "diff", "find", "follow",
+            "launch", "lineage", "off", "on", "pause", "presets", "recover", "result", "resume", "retry", "roles",
+            "status", "steer", "stop", "task", "timeline", "tree", "usage", "watch",
+        ),
     )
     async def _cmd_swarm(self, args: str) -> bool:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
         fields = args.strip().split(maxsplit=1)
-        if fields and (fields[0].lower() in {"assignment", "brief", "commit", "compare", "diff", "find", "launch", "follow", "retry", "result"}
-                       or (len(fields) == 2 and fields[0].lower() == "status")):
+        if fields and (
+            fields[0].lower() in {
+                "assignment", "brief", "commit", "compare", "continue", "diff", "find",
+                "launch", "follow", "pause", "retry", "result",
+            }
+            or (len(fields) == 2 and fields[0].lower() == "status")
+        ):
             from wairu.repl.swarm_launch import operator_swarm_command
 
             try:
