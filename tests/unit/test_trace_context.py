@@ -1,11 +1,13 @@
 """Compare private manifest evidence without mistaking omitted blocks for edits."""
 
 import json
+import shlex
 
 import pytest
+from typer.testing import CliRunner
 
 from wairu.sessions import trace
-from wairu.sessions.trace import inspect_trace
+from wairu.sessions.trace import inspect_trace, inspect_trace_command
 from wairu.sessions.trace_ancestry import inspect_ancestry
 from wairu.sessions.trace_context import compare_contexts, format_context_diff, validate_manifest
 
@@ -134,7 +136,7 @@ def test_compare_equal_messages_with_different_assembly_sources():
         validate_manifest(after)
 
 
-def write_context_trace(path, *, preparation=False):
+def write_context_trace(path, *, preparation=False, run="f" * 32):
     """Emit a minimal two-attempt file for reader and terminal tests."""
     first = manifest(
         [[1, "assistant", "1" * 32, "a" * 32, None],
@@ -163,7 +165,7 @@ def write_context_trace(path, *, preparation=False):
         })
     records.append({"kind": "run.closed", "dropped": 0})
     path.write_text("".join(
-        json.dumps({"schema": "wairu.trace.v3", "run": "f" * 32, "seq": n, **row}) + "\n"
+        json.dumps({"schema": "wairu.trace.v3", "run": run, "seq": n, **row}) + "\n"
         for n, row in enumerate(records, 1)
     ))
 
@@ -182,6 +184,34 @@ def test_default_inspection_omits_fingerprints_and_rejects_unrequested_capture(t
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     with pytest.raises(ValueError, match="opted-in provider trace"):
         inspect_trace(path)
+
+
+def test_cross_capture_diff_reports_observations_without_claiming_equality(tmp_path):
+    from wairu.cli.main import app
+
+    first, second = tmp_path / "before run.jsonl", tmp_path / "after run.jsonl"
+    write_context_trace(first, preparation=True)
+    write_context_trace(second, preparation=True, run="e" * 32)
+    runner = CliRunner()
+    command = ["diff", str(first), "1", "2", "--against", str(second)]
+    result = runner.invoke(app, ["trace", *command])
+    assert result.exit_code == 0, result.output
+    comparison = json.loads(result.stdout)
+    assert comparison["comparison"] == "cross_capture_structure"
+    assert (comparison["before"]["capture_run"], comparison["after"]["capture_run"]) == ("f" * 32, "e" * 32)
+    assert comparison["messages"]["before"]["labels"] == {"assistant": 1, "tool": 1}
+    assert comparison["messages"]["before"]["native_pairs_observed"] == 1
+    assert comparison["messages"]["after"]["labels"] == {}
+    assert comparison["tools"]["before"]["labels"] == comparison["tools"]["after"]["labels"] == {"read_file": 1}
+    assert "changes" not in comparison["tools"] and "unchanged_matches" not in comparison["messages"]
+    assert comparison["estimated_budget_changes"]["max_tokens_for_model"]["delta"] == -4096
+    assert "c" * 32 not in result.stdout and "d" * 32 not in result.stdout
+
+    tree = runner.invoke(app, ["trace", *command, "--tree"])
+    assert tree.exit_code == 0, tree.output
+    assert tree.stdout.strip() == inspect_trace_command(shlex.join(command))
+    assert "content and schema equality unavailable" in tree.stdout
+    assert "Omitted by history budget" in tree.stdout
 
 
 def test_bounded_writer_keeps_base_evidence_when_handoff_preparation_is_too_large(tmp_path, monkeypatch):

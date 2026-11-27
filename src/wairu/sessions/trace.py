@@ -951,6 +951,12 @@ def inspect_trace(
     return projection.snapshot()
 
 
+def inspect_context_diff(path: Path, left: str, right: str, *, against: Path | None = None) -> dict:
+    report = inspect_trace(path, include_context=True)
+    other = inspect_trace(against, include_context=True) if against is not None else None
+    return compare_contexts(report, left, right, against=other)
+
+
 def format_trace(summary: dict) -> str:
     state = "closed" if summary["closed"] else "open or interrupted"
     lines = [f"Trace {state} · {summary['missing_events']} missing file events"]
@@ -1088,9 +1094,15 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
         from wairu.sessions.trace_timeline import format_timeline, inspect_trace_timeline_command
 
         return format_timeline(inspect_trace_timeline_command(parts[1:], conversation=conversation))
-    if len(parts) == 4 and parts[0] == "diff":
-        _, path, left, right = parts
-        return format_context_diff(compare_contexts(inspect_trace(Path(path).expanduser(), include_context=True), left, right))
+    if parts[:1] == ["diff"]:
+        match parts:
+            case [_, path, left, right]:
+                against = None
+            case [_, path, left, right, "--against", target]:
+                against = Path(target).expanduser()
+            case _:
+                raise ValueError("Use /trace diff FILE LEFT RIGHT [--against OTHER_FILE]")
+        return format_context_diff(inspect_context_diff(Path(path).expanduser(), left, right, against=against))
     if parts[:1] == ["tools"]:
         from wairu.sessions.trace_tools import format_tool_surfaces, inspect_tool_surfaces
 
@@ -1123,7 +1135,8 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
         size = f" · {result['retained']} retained bytes" if "retained" in result else ""
         return f"HTTP {direction} body · attempt {result['attempt']} · exchange {exchange} · {state}{size}"
     if len(parts) != 1:
-        raise ValueError("Usage: /trace FILE, /trace timing FILE, /trace diff FILE LEFT RIGHT, /trace tools FILE [ATTEMPT], "
+        raise ValueError("Usage: /trace FILE, /trace timing FILE, /trace diff FILE LEFT RIGHT [--against OTHER_FILE], "
+                         "/trace tools FILE [ATTEMPT], "
                          "/trace {ancestry,inputs,http} FILE ATTEMPT, "
                          "/trace effect FILE JOURNAL_SEQUENCE, /trace timeline FILE [FILE ...], "
                          "or /trace body FILE ATTEMPT EXCHANGE DIRECTION")

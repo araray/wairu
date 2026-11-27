@@ -354,22 +354,27 @@ def _origins(manifest):
     return None
 
 
-def compare_contexts(report, left, right):
-    attempts = report.get("provider_attempts", ())
-    a_number, a = _select_attempt(attempts, left)
-    b_number, b = _select_attempt(attempts, right)
-    before, after = a.get("context_manifest"), b.get("context_manifest")
-    if not report.get("context_comparison") or before is None or after is None:
-        raise ValueError("Both attempts need context manifests in the same trace")
+def _observed_labels(collection, *, messages):
+    labels = Counter(row[1] for row in collection["blocks"] if row[1] is not None)
     return {
+        **_coverage(collection),
+        "labels": dict(sorted(labels.items())),
+        **({"native_pairs_observed": sum(row[4] is not None for row in collection["blocks"])} if messages
+           else {"unlabelled": len(collection["blocks"]) - sum(labels.values())}),
+    }
+
+
+def compare_contexts(report, left, right, *, against=None):
+    other = report if against is None else against
+    a_number, a = _select_attempt(report.get("provider_attempts", ()), left)
+    b_number, b = _select_attempt(other.get("provider_attempts", ()), right)
+    before, after = a.get("context_manifest"), b.get("context_manifest")
+    if not report.get("context_comparison") or not other.get("context_comparison") or before is None or after is None:
+        raise ValueError("Both attempts need context manifests. Record with --trace-context.")
+    result = {
         "boundary": "normalized_adapter_input",
         "before": {"number": a_number, **{k: a[k] for k in ("provider_attempt", "configured_instance", "model")}},
         "after": {"number": b_number, **{k: b[k] for k in ("provider_attempt", "configured_instance", "model")}},
-        "messages": _compare_blocks(
-            before["messages"], after["messages"], messages=True,
-            before_sources=_origins(before), after_sources=_origins(after),
-        ),
-        "tools": _compare_blocks(before["tools"], after["tools"], messages=False),
         "estimated_budget_changes": {
             key: {"before": old, "after": new, "delta": new - old if old is not None and new is not None else None}
             for key in _BUDGET_LABELS
@@ -383,6 +388,24 @@ def compare_contexts(report, left, right):
             if "preparation" in before or "preparation" in after else {}
         ),
     }
+    if against is None:
+        result["messages"] = _compare_blocks(
+            before["messages"], after["messages"], messages=True,
+            before_sources=_origins(before), after_sources=_origins(after),
+        )
+        result["tools"] = _compare_blocks(before["tools"], after["tools"], messages=False)
+    else:
+        # Fingerprints and identities are keyed per capture. Even matching
+        # bytes here would not establish equality of the observed contents.
+        result["comparison"] = "cross_capture_structure"
+        for side, capture in (("before", report), ("after", other)):
+            result[side].update(capture_run=capture.get("run"), capture_closed=capture.get("closed"))
+        for kind in _CAP:
+            result[kind] = {
+                side: _observed_labels(manifest[kind], messages=kind == "messages")
+                for side, manifest in (("before", before), ("after", after))
+            }
+    return result
 
 
 def format_preparation_changes(preparation):
@@ -395,17 +418,33 @@ def format_preparation_changes(preparation):
 def format_context_diff(report):
     a, b = report["before"], report["after"]
     lines = [f"Prepared context · attempt {a['number']} → {b['number']}"]
+    structural = report.get("comparison") == "cross_capture_structure"
+    if structural:
+        lines.append("Across captures · content and schema equality unavailable")
+        for side, attempt in (("Before", a), ("After", b)):
+            route = " / ".join(value for key in ("configured_instance", "model") if (value := attempt[key]))
+            partial = " · capture has no closing record" if attempt["capture_closed"] is False else ""
+            lines.append(f"  {side} · {route or 'route unavailable'}{partial}")
     for kind in ("messages", "tools"):
         entry = report[kind]
         before, after = entry["before"], entry["after"]
         old_total = before["total"] if before["total"] is not None else "unknown"
         new_total = after["total"] if after["total"] is not None else "unknown"
-        lines.append(f"{kind.capitalize()} · {old_total} → {new_total} · "
-                     f"{entry['unchanged_matches']} unchanged matches")
+        counts = f"{before['observed']} → {after['observed']} observed" if structural else (
+            f"{entry['unchanged_matches']} unchanged matches"
+        )
+        lines.append(f"{kind.capitalize()} · {old_total} → {new_total} · {counts}")
         for boundary, coverage in (("before", before), ("after", after)):
             if gap := coverage["omitted"]:
                 lines.append(f"  {boundary} positions {gap[0]}–{gap[1]} omitted")
-        for row in entry["changes"]:
+        if structural:
+            for label in sorted(before["labels"].keys() | after["labels"].keys()):
+                lines.append(f"  {label} · {before['labels'].get(label, 0)} → {after['labels'].get(label, 0)} observed")
+            field, label = ("native_pairs_observed", "Native request/result links") if kind == "messages" else (
+                "unlabelled", "Unlabelled tools"
+            )
+            lines.append(f"  {label} · {before[field]} → {after[field]} observed")
+        for row in entry.get("changes", ()):
             old, new = row["before"] or "—", row["after"] or "—"
             label = row["label"] or kind.removesuffix("s")
             changes = ", ".join(item.replace("_", " ") for item in row["changes"])

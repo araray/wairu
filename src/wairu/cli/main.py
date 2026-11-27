@@ -531,6 +531,9 @@ def trace(
     offset: int | None = typer.Option(None, "--offset", min=0, help="Body byte offset or number of trace matches to skip."),
     limit: int | None = typer.Option(None, "--limit", min=1, max=16384, help="Maximum body bytes or trace matches to show."),
     captures: list[Path] = typer.Option(None, "--capture", help="Additional capture for trace timeline or find. Repeat to add more."),
+    against: Path | None = typer.Option(
+        None, "--against", exists=True, dir_okay=False, help="Read the right-hand attempt for trace diff from this capture.",
+    ),
     turn_id: str | None = typer.Option(None, "--turn", help="Recorded coding turn to inspect with trace timeline or loops."),
     where: list[str] = typer.Option(None, "--where", help="Trace filter or preset. Repeat to require every condition."),
     save: str | None = typer.Option(None, "--save", help="Save the filters of trace find under a workspace name."),
@@ -545,10 +548,10 @@ def trace(
     import json
     import sqlite3
 
-    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace import inspect_context_diff, inspect_trace
     from wairu.sessions.trace_ancestry import format_ancestry, inspect_ancestry
     from wairu.sessions.trace_bodies import inspect_http_body, prune_http_bodies
-    from wairu.sessions.trace_context import compare_contexts, format_context_diff
+    from wairu.sessions.trace_context import format_context_diff
     from wairu.sessions.trace_council_inputs import (
         format_council_inputs,
         inspect_council_inputs,
@@ -571,6 +574,8 @@ def trace(
     from wairu.sessions.trace_tools import format_tool_surfaces, inspect_tool_surfaces
 
     try:
+        if against is not None and (action != "diff" or left is None or right is None):
+            raise ValueError("Use --against with trace diff FILE LEFT RIGHT.")
         if sources and action != "inputs":
             raise ValueError("Use --sources with trace inputs.")
         if (captures or more) and action not in ("timeline", "find"):
@@ -640,7 +645,7 @@ def trace(
             loops = inspect_trace_loops(path=path, turn_id=turn_id)
             typer.echo(format_trace_loops(loops) if tree else json.dumps(loops, indent=2))
         elif action == "diff" and left is not None and right is not None:
-            comparison = compare_contexts(inspect_trace(path, include_context=True), left, right)
+            comparison = inspect_context_diff(path, left, right, against=against)
             typer.echo(format_context_diff(comparison) if tree else json.dumps(comparison, indent=2))
         elif action == "tools" and right is None:
             surfaces = inspect_tool_surfaces(read_trace_report(path, include_context=True), left)

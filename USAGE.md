@@ -3556,9 +3556,9 @@ wairu trace diff compare.jsonl 1 2 --tree
 ```
 
 `wairu trace diff` emits JSON by default. In either terminal composer, use
-`/trace diff FILE LEFT RIGHT`. Both attempts must have reached the adapter
-in the same capture. The report compares ordered message roles, native tool
-request/result links, tool declarations and estimated context budgets.
+`/trace diff FILE LEFT RIGHT`. With one capture, the report compares ordered
+message roles, native tool request/result links, tool declarations and estimated
+context budgets.
 Fingerprints are private to one file. Prompt and result bodies, schema text,
 tool arguments and raw message or tool-call IDs stay outside the trace.
 Only allowlisted built-in tool names appear. Incomplete capture is shown
@@ -3568,6 +3568,18 @@ With preparation provenance available, the private report shows message sources
 and where history policy, context budgets, item limits or tool repairs changed
 the input. A native assistant request and its contiguous results are counted as
 separate messages in one budget unit.
+
+Compare captures from different runs with `--against`. The left attempt is
+selected from the first file and the right attempt from the second.
+
+```sh
+wairu trace diff before.jsonl 1 1 --against after.jsonl --tree
+```
+
+The cross-capture view shows routes, observed message roles and tool labels,
+recorded request/result links, preparation sources, and estimated token budgets.
+Each capture uses its own comparison key, so content and schema equality are
+unavailable across captures. Both attempts need `--trace-context` evidence.
 
 ### Audit tool declarations across provider attempts
 

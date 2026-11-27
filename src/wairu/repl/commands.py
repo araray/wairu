@@ -1961,7 +1961,7 @@ class REPLCommandHandler:
               "/trace recent                      List captures for this conversation\n"
               "/trace latest                      Open the most recent capture\n"
               "/trace open CAPTURE_ID             Open a capture from the list\n"
-              "/trace diff FILE LEFT RIGHT         Compare prepared inputs\n"
+              "/trace diff FILE LEFT RIGHT [--against OTHER_FILE]    Compare prepared inputs\n"
               "/trace explain FILE [CALL]                     Follow a tool call and its receipts\n"
               "/trace loops [FILE | --turn ID]     Inspect repeated tools and saved stalls\n"
               "/trace find FILE [FILE ...] --where CONDITION   Search captured attempts\n"

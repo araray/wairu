@@ -1926,6 +1926,7 @@ async def test_tool_audit_during_stream_keeps_the_last_assistant_block(tmp_path)
     ('tools "provider trace.jsonl" 2', "Declaration changed"),
     ('explain "provider trace.jsonl" 1', "Tool lookup failed"),
     ('diff "preparation trace.jsonl" 1 2', "Omitted by history budget"),
+    ('diff "preparation trace.jsonl" 1 2 --against "second trace.jsonl"', "content and schema equality unavailable"),
     ('"exported trace.jsonl"', "Shareable trace"),
 ])
 def test_real_terminal_inspects_a_provider_trace(tmp_path, subcommand, expected):
@@ -1939,6 +1940,8 @@ def test_real_terminal_inspects_a_provider_trace(tmp_path, subcommand, expected)
     path = tmp_path / "provider trace.jsonl"
     if "preparation trace" in subcommand:
         write_context_trace(tmp_path / "preparation trace.jsonl", preparation=True)
+        if "--against" in subcommand:
+            write_context_trace(tmp_path / "second trace.jsonl", preparation=True, run="e" * 32)
     elif subcommand.startswith(("diff ", "tools ")):
         write_context_trace(path)
     elif subcommand.startswith("explain "):
