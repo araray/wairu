@@ -188,6 +188,10 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         action = args.split(maxsplit=1)[0].casefold()
         if action in {"attempts", "latency"}:
             return await _provider_attempt_history(session, args, summarize=action == "latency")
+        if action == "routes":
+            from wairu.repl.routing_status import route_status_rows
+
+            return route_status_rows(session, args.split()[1:])
         from wairu.provider_status import (
             provider_status,
             provider_status_args,
@@ -348,6 +352,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     if recovery_action:
         rows.append(recovery_action)
     rows.append(("Provider details", "/status providers"))
+    rows.append(("Route health", "/status routes"))
     rows.append(("Usage details", "/usage"))
     return rows
 
@@ -358,6 +363,8 @@ def status_title(args: str) -> str:
         return "Provider Attempt History"
     if fields and fields[0].casefold() == "latency":
         return "Provider Latency"
+    if fields and fields[0].casefold() == "routes":
+        return "Route Health"
     return "Provider Status" if fields else "Session Status"
 
 

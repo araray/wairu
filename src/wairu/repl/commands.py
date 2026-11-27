@@ -593,10 +593,11 @@ class REPLCommandHandler:
             console.print("[yellow]Goal manager not available[/yellow]")
 
     @command(
-        "status", aliases=("s",), options=("attempts", "latency", "providers"),
+        "status", aliases=("s",), options=("attempts", "latency", "providers", "routes"),
         help=(
             "Show session status, provider setup or recent route outcomes\n"
             "/status providers [INSTANCE]\n"
+            "/status routes [pool:NAME|lane:NAME|TARGET]    Current llmcore router health and configured destinations\n"
             "/status attempts [INSTANCE] [--limit N]\n"
             "/status attempts --turn TURN_ID [--before RECEIPT] [--limit N]\n"
             "/status latency [INSTANCE] [--limit N]    Timing and outcome counts by provider route"
@@ -1038,7 +1039,7 @@ class REPLCommandHandler:
         "model",
         aliases=("models",),
         options=("auto", "back", "default", "default show", "default save", "default clear", "find", "forget", "pick",
-                 "recent", "save", "saved", "show", "use"),
+                 "recent", "reset-health", "save", "saved", "show", "use"),
         help=(
             "Choose a provider, model and reasoning effort\n"
             "/model [pick [INSTANCE]]                     Open the picker\n"
@@ -1046,6 +1047,7 @@ class REPLCommandHandler:
             "                                             Filters: has:tools, has:vision, has:schemas, has:reasoning\n"
             "/model recent                               Choose a previously selected route in this conversation\n"
             "/model back                                 Switch to the most recent other route\n"
+            "/model reset-health TARGET                  Clear one target's llmcore health from /status routes\n"
             "/model show                                 Show the active route\n"
             "/model MODEL or /model INSTANCE:MODEL        Set the exact route\n"
             "Add --effort LEVEL to set a supported reasoning level.\n"
@@ -1068,6 +1070,14 @@ class REPLCommandHandler:
 
         args = args.strip()
         words = args.lower().split()
+        if words[:1] == ["reset-health"]:
+            from wairu.repl.routing_status import reset_route_health
+
+            try:
+                console.print(Text(await reset_route_health(self.session, args.split()[1:])))
+            except ValueError as exc:
+                console.print(Text(str(exc), style="yellow"))
+            return True
         if words and words[0] in {"default", "forget", "save", "saved", "use"}:
             from wairu.repl.startup_route import named_route_command, startup_route_command
 

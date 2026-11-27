@@ -705,8 +705,9 @@ async def test_throttled_swarm_restarts_behind_queued_peer_while_another_route_c
 
 
 async def test_unguarded_pool_failover_takes_a_separate_slot_on_the_serving_peer(
-    routes, monkeypatch
+    routes, monkeypatch, capsys
 ):
+    from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
     from llmcore.api import LLMCore
@@ -716,6 +717,9 @@ async def test_unguarded_pool_failover_takes_a_separate_slot_on_the_serving_peer
     from llmcore.memory.manager import MemoryManager
     from llmcore.providers.kimi_provider import KimiProvider
 
+    from wairu.repl.commands import REPLCommandHandler
+    from wairu.repl.route_picker import model_preview
+    from wairu.repl.usage_stats import status_rows
     from wairu.sessions.journal import JournalWriter
     from wairu.sessions.swarm_scheduling import RouteScheduler
 
@@ -723,6 +727,7 @@ async def test_unguarded_pool_failover_takes_a_separate_slot_on_the_serving_peer
     with config.open("a") as f:
         f.write(
             '\n[routing.pools.review]\ntargets=["deepseek:deepseek-fixture", "kimi:kimi-fixture"]\nstrategy="priority"\n'
+            '[routing.lanes]\nreviewer="pool:review"\n'
         )
     # Keep ordinary context introspection offline. Generation uses the real SDKs.
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=8192))
@@ -745,6 +750,35 @@ async def test_unguarded_pool_failover_takes_a_separate_slot_on_the_serving_peer
         slow, healthy = scheduler.snapshot(writer.id, 1)
         assert slow["throttled"] == 1 and slow["blocked_until"] > time.time()
         assert healthy["throttled"] == 0 and healthy["active"] == 0
+        session = SimpleNamespace(_llmcore=client, config_path=config, get_session_info=lambda: {})
+        handler = REPLCommandHandler(session)
+        rows = dict(await status_rows(session, "routes lane:reviewer"))
+        primary, fallback = "deepseek:deepseek-fixture", "kimi:kimi-fixture"
+        assert rows["lane:reviewer"] == "pool:review"
+        assert rows["pool:review"] == f"{primary}, {fallback}"
+        assert rows[primary].startswith("Cooldown") and "1 failed" in rows[primary]
+        assert "1 succeeded" in rows[fallback]
+        assert any(item.startswith("llmcore router · Cooldown")
+                   for item in model_preview(session, "deepseek", "deepseek-fixture"))
+        assert len(calls) == 2
+
+        assert handler.registry.complete("/status routes pool:r") == [
+            ("/status routes pool:review", "Configured pool"),
+        ]
+        assert handler.registry.complete("/model reset-health deep") == [
+            (f"/model reset-health {primary}", "Observed route"),
+        ]
+        await handler.handle(f"/model reset-health {primary}")
+        assert "Cleared llmcore health" in capsys.readouterr().out
+        refreshed = dict(await status_rows(session, "routes pool:review"))
+        assert "No health observations" in refreshed[primary]
+        assert refreshed[fallback] == rows[fallback]
+        assert not any(item.startswith("llmcore router ·")
+                       for item in model_preview(session, "deepseek", "deepseek-fixture"))
+        assert len(calls) == 2 and scheduler.snapshot(writer.id, 1)[0]["throttled"] == 1
+        _, followup = await client.chat_with_usage("Check the repaired route", pool="review", max_tokens=25)
+        assert followup.provider == "deepseek"
+        assert [body["model"] for _, body in calls] == ["deepseek-fixture", "kimi-fixture", "deepseek-fixture"]
     finally:
         await client.close()
 

@@ -116,16 +116,20 @@ def _listing_preview(session, provider, model, llm) -> tuple[str, ...]:
 
 def model_preview(session, provider: str, model: str, *, draft_client=None) -> tuple[str, ...]:
     """Describe the model card for this route using local metadata only."""
+    from wairu.repl.routing_status import route_health_warning
+
     if not MODEL_ID.fullmatch(model) or not model.isprintable():
         raise ValueError("Enter a model ID, for example team/chat-model.")
     llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
     _, instance = _provider(llm, provider)
     card = _card(llm, instance, model)
     listing = _listing_preview(session, provider, model, llm)
+    health = route_health_warning(session, f"{provider}:{model}", draft_client=draft_client)
+    warning = (health,) if health else ()
     if card is None:
-        return (*listing, "No model card · base rates unknown") if listing else (
-            "No model card · token limits, capabilities and rates unknown",
-        )
+        description = ("No model card · base rates unknown" if listing
+                       else "No model card · token limits, capabilities and rates unknown")
+        return (*listing, description, *warning)
 
     source = _CARD_LABELS.get(card.source, "model card")
     if card.context and card.context.max_input_tokens > 0:
@@ -145,7 +149,7 @@ def model_preview(session, provider: str, model: str, *, draft_client=None) -> t
         price = f"Card base {currency}/1M tokens · {rates.input:g} in · {rates.output:g} out"
         if pricing.context_tiers:
             price += " · context tiers apply"
-    return (f"{limits} · {source}", capabilities, price, *listing)
+    return (f"{limits} · {source}", capabilities, price, *listing, *warning)
 
 
 def route_candidates(

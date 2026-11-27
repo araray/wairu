@@ -5320,6 +5320,14 @@ outcomes and shows how many returns had a timing sample. Percentiles use
 observed time from route resolution to finish for returned attempts. Current
 process observations and journaled conversation observations have their own rows.
 
+`/status routes` shows the current llmcore client's lanes, pools and per-route
+health. Filter by `pool:NAME`, `lane:NAME` or the exact displayed target. The
+view includes cooldown time, completed and failed requests, and smoothed
+latency when observed. The model picker also shows an observed cooldown or
+disabled route in its model details. Use `/model reset-health TARGET` after fixing a provider
+to clear that target's client-local health. Journaled attempts and workspace
+scheduler cooldowns retain their own history and limits.
+
 For one recorded turn, use `/status attempts --turn TURN_ID` in that
 conversation, or `wairu turn attempts TURN_ID [--json]` from the same
 workspace. This shows requests refused before sending and requests still

@@ -11,6 +11,38 @@ from wairu.sessions.recorded_provider import _record, conversation_provider_atte
 from wairu.sessions.usage import UsageRoute, UsageTally
 
 
+async def test_route_status_hides_provider_errors_and_only_resets_one_idle_key():
+    from unittest.mock import AsyncMock
+
+    from wairu.repl.routing_status import reset_route_health
+
+    target = "reviewer:team/model:tag"
+    record = {
+        "available": False, "unusable": True, "in_flight": 1, "failures": 2,
+        "last_error": "credential bytes must never be reported",
+    }
+    routing = SimpleNamespace(
+        health=lambda: {target: record},
+        pools=lambda: {"review": ["openrouter:team/model:tag#reviewer?effort=high&private=fixture-value"]},
+        lanes=lambda: {},
+        clear_health=AsyncMock(),
+    )
+    session = SimpleNamespace(_llmcore=SimpleNamespace(routing=routing))
+    rows = dict(await status_rows(session, "routes pool:review"))
+    assert rows["pool:review"] == f"{target} (effort high)"
+    assert rows[target] == "Disabled for this client · 2 failed · 1 in flight"
+    assert all("credential bytes" not in value and "fixture-value" not in value for value in rows.values())
+
+    with pytest.raises(ValueError, match="in-flight"):
+        await reset_route_health(session, [target])
+    with pytest.raises(ValueError, match="exact target"):
+        await reset_route_health(session, ["openrouter:team/model:tag"])
+    routing.clear_health.assert_not_called()
+    record["in_flight"] = 0
+    await reset_route_health(session, [target])
+    routing.clear_health.assert_awaited_once_with(target)
+
+
 class StoredUsage:
     def __init__(self, chat=None, darwin=None, context=None):
         self.sessions = {"attached": chat, "repl-darwin-owner": darwin}

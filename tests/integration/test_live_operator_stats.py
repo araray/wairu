@@ -54,7 +54,10 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
     with fixture.serve(model) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
-        launch = ["--config", str(tmp_path / "wairu.toml")]
+        profile = tmp_path / "wairu.toml"
+        with profile.open("a") as settings:
+            settings.write(f'\n[routing.pools.diagnostics]\ntargets=["deepseek:{fixture.MODEL}"]\n')
+        launch = ["--config", str(profile)]
         code, expired, output, error = fixture.invoke(
             entry, [*launch, "budget", "create", "--usd", "1", "--max-output-tokens", "768"], env, workspace, 20,
         )
@@ -78,6 +81,9 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
             peer.send(b"Please make the test change to quote.py.\r")
             try:
                 assert entered.wait(20)
+                peer.send(b"/status routes pool:diagnostics\r")
+                peer.terminal(b"Route Health")
+                peer.terminal(f"pool:diagnostics · deepseek:{fixture.MODEL}".encode())
                 peer.send(b"/status attempts deepseek\r")
                 peer.terminal(b"Current provider attempt")
                 peer.terminal(b"No observed outcomes for deepseek", b"outcome unconfirmed")

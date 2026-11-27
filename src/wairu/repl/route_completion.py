@@ -13,7 +13,7 @@ from wairu.repl.route_picker import (
 )
 
 _ROUTE_COMMANDS = {"auth", "effort", "login", "logout", "model", "provider", "secondary-model", "status"}
-_MODEL_ACTIONS = {"auto", "default", "find", "forget", "pick", "save", "saved", "show", "use"}
+_MODEL_ACTIONS = {"auto", "default", "find", "forget", "pick", "reset-health", "save", "saved", "show", "use"}
 
 
 def _model_token(value):
@@ -153,10 +153,18 @@ def worker_route_completions(session, fragment):
 
 def route_argument_completions(session, command, suffix):
     """Use only public provider definitions and already-loaded model metadata."""
-    if command not in _ROUTE_COMMANDS or not callable(getattr(session, "get_session_info", None)):
+    if command not in _ROUTE_COMMANDS:
         return []
     stem, space, fragment = suffix.rpartition(" ")
     context = stem.split()
+    if len(context) == 1 and (command, context[0].casefold()) in {("status", "routes"), ("model", "reset-health")}:
+        from wairu.repl.routing_status import route_health_completions
+
+        return [(f"{stem}{space}{value}", hint)
+                for value, hint in route_health_completions(session, observed_only=command == "model")
+                if value.casefold().startswith(fragment.casefold())]
+    if not callable(getattr(session, "get_session_info", None)):
+        return []
     client, configured, providers = _inventory(session)
     loaded = set(client.get_available_providers()) if client is not None else set()
     if command == "provider" and context and context[0].casefold() == "add":
