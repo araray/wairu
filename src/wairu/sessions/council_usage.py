@@ -243,10 +243,8 @@ def read_council_usage(journal, workspace: str, council_id: str, *, number=None,
         ).fetchone()
         if council is None:
             raise ValueError("Unknown council in this workspace")
-        if budget := council["budget"]:
-            rows = _ledger_activity(db, journal, workspace, budget, council_id)
-        else:
-            rows = _observations(db, council_id)
+        budget = council["budget"]
+        rows = council_attempts_in(db, journal, workspace, council_id, budget)
         usage = _summarize(rows, budget, number=number, details=details)
     return {
         "council_id": council_id, "through_seq": council["tail"],
@@ -258,23 +256,30 @@ def read_council_usage(journal, workspace: str, council_id: str, *, number=None,
 
 def read_conversation_council_usage(journal, workspace: str, parent: str) -> dict | None:
     """Project council observations and bills admitted by the conversation."""
-    billed, observed = [], []
+    rows = []
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
             councils = conversation_councils_in(db, workspace, parent)
             for council in councils:
-                if budget := council["budget"]:
-                    billed.extend(_ledger_activity(db, journal, workspace, budget, council["id"]))
-                else:
-                    observed.extend(_observations(db, council["id"]))
+                rows.extend(council_attempts_in(db, journal, workspace, council["id"], council["budget"]))
     except (FileNotFoundError, UninitializedJournal):
         return None
     if not councils:
         return None
-    rows = [*billed, *observed]
+    return {"councils": len(councils), **summarize_council_attempts(rows)}
+
+
+def council_attempts_in(db, journal, workspace, council_id, budget):
+    if budget:
+        return list(_ledger_activity(db, journal, workspace, budget, council_id))
+    return _observations(db, council_id)
+
+
+def summarize_council_attempts(rows):
+    billed = [row for row in rows if "id" in row]
     return {
-        "councils": len(councils), "usage_entries": len(rows), **_total(rows, False),
+        "usage_entries": len(rows), **_total(rows, False),
         "spending": _total(billed, True) if billed else None,
         "routes": _totals_by_route(rows, metered=False),
     }

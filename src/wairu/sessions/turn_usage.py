@@ -203,8 +203,9 @@ def read_recorded_conversation_usage(journal, workspace, parent):
 
 
 def read_recorded_workspace_usage(journal, workspace, *, since=None, before=None, limit=WORKSPACE_USAGE_LIMIT):
-    """Collect interactive and headless coding usage by UTC admission date."""
+    """Collect coding and coordination usage by UTC admission date."""
     from wairu.sessions.session_history import _day
+    from wairu.sessions.workspace_usage import coordination_usage_in
 
     if not 1 <= limit <= WORKSPACE_USAGE_MAX:
         raise ValueError(f"Workspace usage limit must be between 1 and {WORKSPACE_USAGE_MAX}.")
@@ -226,12 +227,15 @@ def read_recorded_workspace_usage(journal, workspace, *, since=None, before=None
                 (*parameters, limit),
             )
             report, kinds = _recorded_turn_set(db, journal, workspace, ids)
+            workloads = coordination_usage_in(db, journal, workspace, start, end, limit)
     except (FileNotFoundError, UninitializedJournal):
         matching = 0
         report, kinds = _recorded_turn_set(None, journal, workspace, ())
+        workloads = {}
     return {
         **report, "matching_turns": matching, "verified_turn_kinds": kinds,
         "since": since, "before": before, "limit": limit,
+        "workloads": workloads,
     }
 
 

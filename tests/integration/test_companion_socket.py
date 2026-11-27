@@ -133,16 +133,24 @@ def test_socket_refuses_to_replace_an_unrelated_path(tmp_path):
         assert endpoint.read_text() == "existing file"
 
 
-async def test_workspace_usage_counts_local_coding_turns_and_reports_date_and_limit_coverage(tmp_path, monkeypatch):
+async def test_workspace_usage_counts_each_local_workload_with_its_own_date_and_limit_coverage(tmp_path, monkeypatch):
+    from llmcore.routing.reservations import SpendQuote
+
     from wairu.repl.usage_stats import usage_rows
     from wairu.sessions.coding_receipts import CodingReceipts
-    from wairu.sessions.journal import default_journal
+    from wairu.sessions.darwin_attempts import DARWIN_ATTEMPTS, save_darwin_attempt
+    from wairu.sessions.journal import JournalWriter, default_journal
+    from wairu.sessions.spending import BudgetLedger
 
     workspace = tmp_path / "project"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
     monkeypatch.setenv("HOME", str(tmp_path))
     journal = default_journal()
+
+    def set_opening_day(stream, day):
+        with journal.transaction(write=True) as db:
+            db.execute("UPDATE events SET at=? WHERE stream=? AND seq=1", (day + "T00:00:00+00:00", stream))
 
     async def record(day, directory, tokens, parent=""):
         turn = CodingReceipts(journal, str(directory), parent=parent)
@@ -158,14 +166,45 @@ async def test_workspace_usage_counts_local_coding_turns_and_reports_date_and_li
             "version": 1, "source": "provider-reported", "fields": fields,
         })
         await turn.add("turn.closed", "", response="Private fixture answer")
-        with journal.transaction(write=True) as db:
-            db.execute("UPDATE events SET at=? WHERE stream=? AND seq=1", (day + "T00:00:00+00:00", turn.id))
+        set_opening_day(turn.id, day)
 
     await record("2026-11-24", workspace, 2, parent="owner")
     await record("2026-11-25", workspace, 100, parent="neighbor")
     await record("2026-11-26", workspace, 5)
     await record("2026-11-27", workspace, 1000)
     await record("2026-11-26", tmp_path, 10000)
+
+    for day, directory, tokens in (
+        ("2026-11-24", workspace, 50), ("2026-11-25", workspace, 7),
+        ("2026-11-26", workspace, 9), ("2026-11-26", tmp_path, 1000), ("2026-11-27", workspace, 1000),
+    ):
+        batch = JournalWriter(journal, str(directory), "owner", "swarm")
+        await batch.record("open", "batch.opened", {"version": 1, "items": ["Private fixture task"]})
+        await batch.record("result", "member.result", {"ordinal": 1, "result": {
+            "ok": True, "usage": {"input_tokens": tokens, "output_tokens": 2},
+        }})
+        set_opening_day(batch.id, day)
+
+    ledger = BudgetLedger(journal, str(workspace))
+    budget = ledger.create(10_000, 5)
+    council = JournalWriter(journal, str(workspace), "owner", "council")
+    await council.record("open", "council.opened", {"budget_id": budget})
+    set_opening_day(council.id, "2026-11-26")
+    quote = SpendQuote("openrouter", "team/chat-model", "price", 10, 5, 2, 3, "relay")
+    owner = f"council/{council.id}/round/1/seat/reader"
+    ledger.reserve(budget, owner, "reader", quote, dispatch=True)
+    ledger.finish(budget, owner, "reader", {"prompt_tokens": 5, "completion_tokens": 3}, quote.model)
+    ledger.reserve(budget, "unrelated", "other", quote, dispatch=True)
+    ledger.finish(budget, "unrelated", "other", {"prompt_tokens": 5, "completion_tokens": 3}, quote.model)
+
+    darwin = JournalWriter(journal, str(workspace), "owner", DARWIN_ATTEMPTS)
+    await save_darwin_attempt(darwin, 1, {"provider": "openrouter", "model": "team/chat-model", "outcome": "interrupted"})
+    await save_darwin_attempt(darwin, 2, {
+        "provider": "openrouter", "model": "team/chat-model", "outcome": "completed",
+        "prompt_tokens": 11, "completion_tokens": 7, "cost": 0.0004,
+    })
+    set_opening_day(darwin.id, "2026-11-26")
+
     filters = ["--since", "2026-11-24", "--before", "2026-11-27", "--limit", "2"]
     result = json.loads(await asyncio.to_thread(
         subprocess.check_output,
@@ -181,11 +220,23 @@ async def test_workspace_usage_counts_local_coding_turns_and_reports_date_and_li
     assert result["model_steps"]["reported_fees_usd"] == 0.0
     assert result["model_steps"]["fee_coverage"] == 1
     assert result["routes"][0]["model"] == "team/chat-model"
+    swarms, councils, darwin_usage = (result["workloads"][key] for key in ("swarms", "councils", "darwin"))
+    assert (swarms["inspected"], swarms["matching"], swarms["input_tokens"]) == (2, 3, 16)
+    assert swarms["assignments"] == {"completed": 2}
+    assert councils["spending"]["settled"] == 19
+    assert councils["spending_unit"] == "nanoUSD"
+    assert councils["routes"][0]["instance"] == "relay"
+    assert (darwin_usage["usage_entries"], darwin_usage["usage_samples"], darwin_usage["input_tokens"]) == (2, 1, 11)
+    assert darwin_usage["estimated_cost_usd"] == 0.0004
+    assert darwin_usage["spending"] is None
     assert "Private fixture" not in json.dumps(result)
 
     rows = dict(await usage_rows(None, "workspace " + " ".join(filters)))
     assert "2 newest of 3 matching" in rows["Turn coverage"]
     assert "exclusive end" in rows["Journaled workspace"]
+    assert "16 in / 4 out" in rows["Workspace swarms"]
+    assert "settled" in rows["Workspace councils spending · USD"]
+    assert "1/2 priced" in rows["Workspace Darwin estimate"]
     with pytest.raises(ValueError, match="must precede"):
         await usage_rows(None, "workspace --since 2026-11-27 --before 2026-11-26")
 

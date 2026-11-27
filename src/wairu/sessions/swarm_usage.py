@@ -309,6 +309,10 @@ def _batch_usage_in(db, receipt, member=None, generation=None, *, provider_reque
     }, rows
 
 
+def swarm_attempts_in(db, journal, workspace, batch):
+    return _batch_usage_in(db, swarm_reader(journal, db, workspace, batch))
+
+
 def read_swarm_usage(journal, workspace: str, batch: str, *, member=None, generation=None, details=False) -> dict:
     batch = UUID(batch).hex
     provider_requests = [] if details else None
@@ -447,6 +451,14 @@ def read_conversation_swarm_usage(
         return None
     if not batches and not review_jobs:
         return None
+    return {
+        "batches": len(batches), "background_batches": background_batches, **summarize_swarm_attempts(rows),
+        "assignments": dict(assignments),
+        **({"roots": list(dict.fromkeys(batches.values())), "jobs": review_jobs} if turn_id is not None else {}),
+    }
+
+
+def summarize_swarm_attempts(rows):
     by_route = defaultdict(list)
     ledger = []
     for row in rows:
@@ -455,11 +467,9 @@ def read_conversation_swarm_usage(
         if row["source"] == "ledger":
             ledger.append(row)
     return {
-        "batches": len(batches), "background_batches": background_batches, **_totals(rows, False),
-        "assignments": dict(assignments),
+        **_totals(rows, False),
         "spending": _totals(ledger, True) if ledger else None,
         "routes": {route: _totals(attempts, False) for route, attempts in by_route.items()},
-        **({"roots": list(dict.fromkeys(batches.values())), "jobs": review_jobs} if turn_id is not None else {}),
     }
 
 

@@ -59,3 +59,8 @@ def read_darwin_attempt_page(journal, workspace, parent, turn_id=None, *, before
         return None
     records = [(row["seq"], _attempt_fields(json.loads(row["body"]))) for row in rows[:limit]]
     return selected["id"], count, records, records[-1][0] if len(rows) > limit else None
+
+
+def darwin_attempts_in(db, turn_id):
+    rows = db.execute("SELECT body FROM events WHERE stream=? AND kind=? ORDER BY seq", (turn_id, _ATTEMPT))
+    return [_attempt_fields(json.loads(row["body"])) for row in rows]

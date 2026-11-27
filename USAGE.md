@@ -5470,13 +5470,15 @@ ANCHOR_TURN_ID --socket PATH`. In `wairu turn attach --conversation`, enter
 `/usage` to inspect the latest journal snapshot while the owner keeps working.
 
 Use `/usage workspace` or `wairu session usage --workspace` to inspect journaled
-model requests, tokens and fee coverage across interactive and headless coding
-turns in the current checkout. Both accept `--since YYYY-MM-DD` (inclusive) and
-`--before YYYY-MM-DD` (exclusive) based on when the turn opened in UTC. The
-report covers the newest 50 matching turns by default. Use `--limit N` to
-change that cap up to 200. The report shows the number of matching turns so you
-can tell when the cap applies. Older headless turns may have incomplete usage.
-For swarm and council spend, use `/usage budget`.
+model requests, tokens and cost coverage in the current checkout. The report
+shows coding turns, swarm batches, councils and interactive Darwin attempts
+separately. `--since YYYY-MM-DD` (inclusive) and `--before YYYY-MM-DD`
+(exclusive) use UTC opening dates. For Darwin, the date is the first saved
+attempt in the turn. The report shows the newest 50 matching records per
+workload and the total number that matched. Use `--limit N` to change the cap
+up to 200. Older turns may have incomplete usage. Darwin costs are estimates.
+Swarm and council sections show recorded model usage and applicable ledger
+spend. `/usage budget` shows the full budget ledger.
 
 `/usage session` reports recorded provider-tool calls alongside chat and swarm
 usage. Vision and native search show input and output when the adapter supplies

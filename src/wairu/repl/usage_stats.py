@@ -1365,6 +1365,8 @@ def recorded_conversation_usage_rows(report, *, client=None) -> Rows:
 
 
 def _recorded_workspace_usage_rows(report, *, client=None) -> Rows:
+    from wairu.sessions.swarm_usage import format_assignment_outcomes
+
     since, before = report["since"], report["before"]
     dates = f" · UTC admission dates {since or 'earliest'} to {before or 'latest'}" if since or before else ""
     if before:
@@ -1372,12 +1374,25 @@ def _recorded_workspace_usage_rows(report, *, client=None) -> Rows:
     count, matching = report["turns"], report["matching_turns"]
     verified = count - report["unavailable_turns"]
     kinds = report["verified_turn_kinds"]
-    return [
+    rows = [
         ("Journaled workspace", f"{verified:,}/{count:,} coding turns verified{dates}"),
         ("Turn coverage", f"{count:,} newest of {matching:,} matching · "
          f"{kinds['interactive']:,} verified interactive · {kinds['headless']:,} verified headless"),
         *_recorded_usage_rows(report, client),
     ]
+    for workload, group in report["workloads"].items():
+        label = f"Workspace {workload if workload != 'darwin' else 'Darwin'}"
+        inspected, unavailable = group["inspected"], group["unavailable"]
+        scope = f"{inspected - unavailable:,} verified · {inspected:,} newest of {group['matching']:,} matching"
+        rows.extend(_saved_coordination_rows(label, scope, group))
+        if unavailable:
+            rows.append((f"{label} unavailable", f"{unavailable:,} could not be verified"))
+        if assignments := format_assignment_outcomes(group.get("assignments", {})):
+            rows.append((f"{label} assignments", assignments))
+        if (estimate := group.get("estimated_cost_usd")) is not None:
+            rows.append((f"{label} estimate", f"{_money(estimate)} USD · "
+                         f"{group['priced_attempts']:,}/{group['usage_entries']:,} priced"))
+    return rows
 
 
 def _recorded_usage_rows(report, client) -> Rows:
@@ -1394,10 +1409,23 @@ def _recorded_usage_rows(report, client) -> Rows:
 
 def recorded_workspace_usage_json(report):
     fields = ("matching_turns", "verified_turn_kinds", "since", "before", "limit")
+    workloads = {}
+    for name, group in report["workloads"].items():
+        routes = group["routes"]
+        workloads[name] = {
+            **group,
+            **({"spending_unit": "nanoUSD"} if group["spending"] is not None else {}),
+            "routes": [
+                {"route": label, "provider": route.provider if route else None,
+                 "model": route.model if route else None, "instance": route.instance if route else None, **routes[route]}
+                for label, route in _route_labels(routes)
+            ],
+        }
     return {
         **recorded_conversation_usage_json(report),
         **{key: report[key] for key in fields},
         "schema": "wairu.workspace.usage.v1",
+        "workloads": workloads,
     }
 
 

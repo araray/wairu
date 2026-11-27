@@ -63,15 +63,15 @@ def show(
 def session_usage(
     session_id: str | None = typer.Argument(None, help="Conversation ID, or an anchor turn ID with --socket."),
     socket_path: Path | None = typer.Option(None, "--socket", help="Read usage from this shared local Wairu host."),
-    workspace: bool = typer.Option(False, "--workspace", help="Summarize local interactive and headless coding turns."),
-    since: str | None = typer.Option(None, help="Include workspace turns opened on or after this UTC date."),
-    before: str | None = typer.Option(None, help="Include workspace turns opened before this UTC date."),
+    workspace: bool = typer.Option(False, "--workspace", help="Include coding, swarm, council and interactive Darwin usage."),
+    since: str | None = typer.Option(None, help="Include workspace records opened on or after this UTC date."),
+    before: str | None = typer.Option(None, help="Include workspace records opened before this UTC date."),
     limit: int | None = typer.Option(
         None, min=1, max=WORKSPACE_USAGE_MAX,
-        help=f"Count up to this many matching workspace turns. Default {WORKSPACE_USAGE_LIMIT}.",
+        help=f"Count up to this many records per workspace workload. Default {WORKSPACE_USAGE_LIMIT}.",
     ),
 ) -> None:
-    """Summarize journaled coding usage for a conversation or this checkout."""
+    """Summarize journaled model usage for a conversation or this checkout."""
     if workspace:
         if session_id is not None or socket_path is not None:
             raise typer.BadParameter("--workspace reads the local checkout without a conversation ID or --socket")
