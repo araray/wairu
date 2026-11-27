@@ -1,7 +1,8 @@
-"""Browse bounded catalog and byte ranges from settled artifacts."""
+"""Browse verified artifact previews and byte ranges."""
 
 import asyncio
 import sqlite3
+from io import StringIO
 
 from avui import Application
 from avui.backend import ColorLevel
@@ -19,6 +20,8 @@ from avui.widgets import (
     TextView,
     TextWrap,
 )
+from rich.console import Console
+from rich.markdown import Markdown
 
 from wairu.host.artifact_access import format_artifact_page, is_text_artifact, visible_artifact_text
 from wairu.repl.artifact_commands import catalog_label
@@ -30,9 +33,34 @@ from wairu.tui.artifact_images import (
 )
 from wairu.tui.trace_browser import TraceEntryList
 
+MARKDOWN_TYPE = "text/markdown"
+MARKDOWN_PREVIEW_BYTES = 128 * 1024
+MARKDOWN_PREVIEW_LINES = 8_000
+
 
 def _label(record):
     return visible_artifact_text(record.get("label") or f"Step {record.get('step', '?')} · {record.get('stream', 'output')}")
+
+
+def _preview_label(record):
+    media_type = record.get("media_type")
+    if media_type == MARKDOWN_TYPE and record["retained_bytes"] <= MARKDOWN_PREVIEW_BYTES:
+        return "Markdown"
+    if media_type in IMAGE_FORMATS:
+        return "image"
+    return None
+
+
+def _render_markdown(data, width):
+    source = visible_artifact_text(data.decode("utf-8", errors="replace"))
+    output = StringIO()
+    console = Console(file=output, width=width, color_system=None, force_terminal=False)
+    console.print(Markdown(source, hyperlinks=False))
+    lines = output.getvalue().splitlines()
+    preview = "\n".join(line.rstrip() for line in lines[:MARKDOWN_PREVIEW_LINES]).strip("\n")
+    if len(lines) > MARKDOWN_PREVIEW_LINES:
+        preview += "\n\nPreview limit reached. Select View verified bytes for the full report."
+    return preview
 
 
 class _ArtifactQuery(TextInput):
@@ -98,7 +126,7 @@ class ArtifactBrowser(Stack):
                 self._close_query()
             else:
                 self.close()
-        elif key == "Ctrl+F" and self.lookup is None and is_text_artifact(self.selected):
+        elif key == "Ctrl+F" and self.lookup is None and self.offsets and is_text_artifact(self.selected):
             if self.query.visibility is Visibility.HIDDEN:
                 self.query.set_value(self.search_literal or "")
                 self.query.set_visibility(Visibility.VISIBLE)
@@ -118,7 +146,7 @@ class ArtifactBrowser(Stack):
         self._byte_controls()
 
     def _byte_controls(self):
-        find = " · Ctrl+F Find" if is_text_artifact(self.selected) else ""
+        find = " · Ctrl+F Find" if self.offsets and is_text_artifact(self.selected) else ""
         self.status.set_text(f"↑↓ Select · Enter Open{find} · Tab Scroll text · Esc Close")
 
     def _rows(self, rows):
@@ -183,8 +211,8 @@ class ArtifactBrowser(Stack):
             elif key in ("previous-page", "next-page"):
                 offsets = self.offsets[:-1] if key == "previous-page" else [*self.offsets, self.next_offset]
                 self.lookup = asyncio.create_task(self._load_bytes(self.selected, offsets))
-            elif key == "preview-image":
-                self.lookup = asyncio.create_task(self._load_image(self.selected))
+            elif key == "preview":
+                self.lookup = asyncio.create_task(self._load_preview(self.selected, _preview_label(self.selected)))
             elif key == "view-bytes":
                 self.lookup = asyncio.create_task(self._load_bytes(self.selected, [0]))
             elif key == "return-bytes":
@@ -194,7 +222,8 @@ class ArtifactBrowser(Stack):
                 self.lookup = asyncio.create_task(self._load_search(self.search_literal, starts))
             else:
                 record = next(item for item in self.catalog["artifacts"] if item["artifact_id"] == key)
-                operation = self._load_image(record) if record.get("media_type") in IMAGE_FORMATS else self._load_bytes(record, [0])
+                label = _preview_label(record)
+                operation = self._load_preview(record, label) if label else self._load_bytes(record, [0])
                 self.lookup = asyncio.create_task(operation)
 
     async def _load_catalog(self, starts):
@@ -207,32 +236,43 @@ class ArtifactBrowser(Stack):
         finally:
             self.lookup = None
 
-    async def _load_image(self, record):
+    async def _load_preview(self, record, label):
         self.selected, self.offsets, self.next_offset = record, [], None
+        self.search_literal = None
         self._rows([
             {"id": "view-bytes", "label": "View verified bytes"},
             {"id": "catalog", "label": "Return to artifact list"},
         ])
-        self.title.set_text(f"{_label(record)} · image preview")
-        self.status.set_text("Verifying retained image…")
+        self.title.set_text(f"{_label(record)} · {label} preview")
+        self.status.set_text("Verifying retained artifact…")
         self._text("")
+        media_type = record["media_type"]
+        markdown = media_type == MARKDOWN_TYPE
         try:
-            if record["retained_bytes"] > IMAGE_PREVIEW_BYTES:
+            if not markdown and record["retained_bytes"] > IMAGE_PREVIEW_BYTES:
                 raise ValueError("Image preview supports retained images up to 20 MiB")
             metadata, data = await self.access.read_full(
-                record["artifact_id"], expected=record["sha256"], max_bytes=IMAGE_PREVIEW_BYTES,
+                record["artifact_id"], expected=record["sha256"],
+                max_bytes=MARKDOWN_PREVIEW_BYTES if markdown else IMAGE_PREVIEW_BYTES,
             )
-            media_type = record["media_type"]
             if metadata.get("media_type") != media_type:
                 raise ValueError("The retained media type differs from the reviewed catalog row")
-            thumbnail = await asyncio.to_thread(decode_artifact_image, data, media_type)
+            if markdown:
+                width = min(120, max(20, self.detail.content_rect.size.width))
+                preview = await asyncio.to_thread(_render_markdown, data, width)
+                self.title.set_text(f"{_label(metadata)} · verified Markdown preview")
+                self._text(preview or "(empty artifact)")
+            else:
+                thumbnail = await asyncio.to_thread(decode_artifact_image, data, media_type)
+                self.title.set_text(f"{_label(metadata)} · {thumbnail.width}x{thumbnail.height} · verified image")
+                self._image(thumbnail)
         except (OSError, ValueError) as exc:
             self._text(visible_artifact_text(str(exc)))
-        else:
-            self.title.set_text(f"{_label(metadata)} · {thumbnail.width}x{thumbnail.height} · verified image")
-            self._image(thumbnail)
         finally:
-            self.status.set_text("↑↓ Select · Enter Open · Esc Close")
+            if markdown:
+                self._byte_controls()
+            else:
+                self.status.set_text("↑↓ Select · Enter Open · Esc Close")
             self.lookup = None
 
     async def _load_bytes(self, record, offsets):
@@ -252,8 +292,8 @@ class ArtifactBrowser(Stack):
                 rows.append({"id": "next-page", "label": "Next bytes"})
             if len(offsets) > 1:
                 rows.append({"id": "previous-page", "label": "Previous bytes"})
-            if metadata.get("media_type") in IMAGE_FORMATS:
-                rows.append({"id": "preview-image", "label": "Preview image"})
+            if label := _preview_label(metadata):
+                rows.append({"id": "preview", "label": f"Preview {label}"})
             rows.append({"id": "catalog", "label": "Return to artifact list"})
             self._rows(rows)
             self.title.set_text(f"{_label(metadata)} · verified bytes [{page['start']}, {display_end})")

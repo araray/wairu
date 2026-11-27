@@ -308,15 +308,26 @@ async def test_artifact_export_recovers_multichunk_binary_from_companion(tmp_pat
             assert not list(root.glob(".wairu-*"))
 
 
-async def test_avui_opens_a_verified_image_on_a_companion_socket(tmp_path):
-    from tests.unit.test_artifact_images import picture_bytes
-
+@pytest.mark.parametrize("kind", ["media", "research"])
+async def test_avui_opens_a_verified_preview_on_a_companion_socket(tmp_path, kind):
     workspace, home, viewer = (tmp_path / name for name in ("workspace", "owner", "viewer"))
     for directory in (workspace, home, viewer):
         directory.mkdir()
+    if kind == "media":
+        from tests.unit.test_artifact_images import picture_bytes
+
+        media_type, data = "image/png", picture_bytes()
+        checkpoints = [(b"verified image", b"\r"), (b"SHA-256", b"\x1b")]
+    else:
+        media_type = "text/markdown"
+        data = b"# Verified heading\n\n**Deployment findings**\n\n- Cited source\n"
+        checkpoints = [
+            ((b"View verified bytes", "• Cited source".encode()), b"\r"),
+            (b"**Deployment findings**", b"\x1b"),
+        ]
     catalog, _ = publish_artifact_batch(
-        SessionJournal(home / ".local/share/wairu/journal"), str(workspace), "image-fixture", kind="media",
-        outputs=(ProducedArtifact("Preview fixture", "image/png", picture_bytes()),),
+        SessionJournal(home / ".local/share/wairu/journal"), str(workspace), "preview-fixture", kind=kind,
+        outputs=(ProducedArtifact("Preview fixture", media_type, data),),
     )
     env = {**os.environ, "HOME": str(viewer), "TERM": "xterm-256color", "COLORTERM": "truecolor"}
     with TemporaryDirectory(prefix="wairu-sock-") as directory:
@@ -326,8 +337,8 @@ async def test_avui_opens_a_verified_image_on_a_companion_socket(tmp_path):
                 pass
             await asyncio.to_thread(
                 run_terminal_case,
-                [*CLI, "artifact", "list", "media", catalog, "--socket", str(endpoint), "--tui"],
-                env, [(b"Preview fixture", b"\r"), (b"verified image", b"\r"), (b"SHA-256", b"\x1b")],
+                [*CLI, "artifact", "list", kind, catalog, "--socket", str(endpoint), "--tui"],
+                env, [(b"Preview fixture", b"\r"), *checkpoints],
                 cwd=workspace, dimensions=(24, 90), line_input=False,
             )
 
