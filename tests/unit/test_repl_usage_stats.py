@@ -228,9 +228,9 @@ async def test_saved_usage_prices_each_serving_route_and_reports_cache_coverage_
     assert rows["Recorded cache write"] == "5 tokens · 1/4 records"
     assert rows["Model-card estimate"].startswith("$0.3400 USD · 2/4 priced")
     assert rows["Recorded interaction span"] == "1m 5s · 2/4 timestamped"
-    assert rows["office/same"] == "1 record · 120 in / 20 out · 1 provider-reported · Estimate $0.0600 USD · 1/1 priced"
-    assert rows["beta/same"] == "1 record · 110 in / 30 out · 1 locally estimated · Estimate $0.2800 USD · 1/1 priced"
-    assert rows["broken/partial"] == "1 record · 10 in / unknown out · 1 incomplete · Estimate Unavailable"
+    assert rows["office:same"] == "1 record · 120 in / 20 out · 1 provider-reported · Estimate $0.0600 USD · 1/1 priced"
+    assert rows["beta:same"] == "1 record · 110 in / 30 out · 1 locally estimated · Estimate $0.2800 USD · 1/1 priced"
+    assert rows["broken:partial"] == "1 record · 10 in / unknown out · 1 incomplete · Estimate Unavailable"
     assert rows["Provider quota"] == "Unavailable in local usage"
     assert "private body" not in str(rows)
     assert client.price_checks[0]["cache_write_tokens"] == 5
@@ -257,7 +257,7 @@ async def test_provider_receipt_overrides_estimates_and_distinguishes_reported_f
     assert rows["Recorded input / output"] == "203 / 31 tokens · 234 total"
     assert rows["Provider-reported subtotal"] == "230 tokens"
     assert rows["Provider-reported fees"] == "$0.150000 USD · 1/3 reported"
-    assert rows["alpha/cache"] == (
+    assert rows["alpha:cache"] == (
         "3 records · 203 in / 31 out · 1 locally estimated, 2 provider-reported · "
         "Estimate $0.0540 USD · 2/3 priced · Provider fees $0.150000 USD · 1/3 reported"
     )
@@ -294,13 +294,13 @@ async def test_saved_tool_costs_are_attributed_by_tool_and_serving_route(tmp_pat
     assert rows["Saved provider tool tokens"] == "14 in / 2 out · 1/5 complete"
     assert rows["Saved provider tool estimate"] == "$0.0070 USD · 1/5 priced"
     assert rows["Saved provider tool fees"] == "$0.030000 USD · 3/5 reported"
-    assert rows["Saved provider tools · search_code · project/org/model"] == (
+    assert rows["Saved provider tools · search_code · project:org/model"] == (
         "5 in / 2 out · 1/2 complete · Estimate $0.0070 USD · 1/2 priced · Provider fees $0.010000 USD · 1/2 reported"
     )
-    assert rows["Saved provider tools · search_code · other/org/model"] == (
+    assert rows["Saved provider tools · search_code · other:org/model"] == (
         "6 in / unknown out · 0/1 complete · Estimate Unavailable · Provider fees $0.000000 USD · 1/1 reported"
     )
-    assert rows["Saved provider tools · get_context · project/org/model"] == "3 in / unknown out · 0/1 complete · Estimate Unavailable"
+    assert rows["Saved provider tools · get_context · project:org/model"] == "3 in / unknown out · 0/1 complete · Estimate Unavailable"
     assert rows["Saved provider tools · generate_image · Serving route unavailable"] == (
         "Tokens unavailable · 0/1 complete · Estimate Unavailable · Provider fees $0.020000 USD · 1/1 reported"
     )
@@ -342,9 +342,9 @@ async def test_saved_usage_uses_the_serving_instance_tariff_and_reasoning_covera
     assert rows["Recorded input / output"] == "32 / 14 tokens · 46 total"
     assert rows["Recorded reasoning output"] == "5 tokens within output · 1/4 records"
     assert rows["Model-card estimate"].startswith("$0.1500 USD · 2/4 priced")
-    assert rows["office/same"].endswith("$0.1200 USD · 1/1 priced")
-    assert rows["default-card/same"].endswith("$0.0300 USD · 1/1 priced")
-    assert rows["unpriced/same"].endswith("Unavailable") and rows["foreign/same"].endswith("Unavailable")
+    assert rows["office:same"].endswith("$0.1200 USD · 1/1 priced")
+    assert rows["default-card:same"].endswith("$0.0300 USD · 1/1 priced")
+    assert rows["unpriced:same"].endswith("Unavailable") and rows["foreign:same"].endswith("Unavailable")
     assert [row["provider_name"] for row in client.price_checks] == ["office", "alpha", "unpriced", "foreign"]
     assert client.price_checks[0]["reasoning_tokens"] == 5 and "reasoning_tokens" not in client.price_checks[1]
 
@@ -385,15 +385,15 @@ async def test_live_route_coverage_uses_served_usage_and_keeps_child_charges_out
     owner = session(client, tally=tally)
     run = dict(await usage_rows(owner, "run"))
     assert run["This run · input / output"] == "158 / 26 tokens"
-    assert run["This run · served/working"].startswith("2 (+1 unmetered) calls · 1 partial · 112 in / 20 out · $0.0500")
-    assert run["This run · beta/worker"].startswith("1 calls · 40 in / 5 out · Unavailable")
+    assert run["This run · served:working"].startswith("2 (+1 unmetered) calls · 1 partial · 112 in / 20 out · $0.0500")
+    assert run["This run · beta:worker"].startswith("1 calls · 40 in / 5 out · Unavailable")
     assert run["This run · serving route coverage"] == "4/5 calls"
     assert run["This run · token coverage"] == "1/5 calls have only one token count"
     assert run["This run · cache read"] == "10 tokens · 1/5 calls · 25.0% of input where known"
     assert run["This run · cache write"] == "0 tokens · 1/5 calls"
     assert "This run · reasoning output" not in run
     assert run["This run · provider-reported fees"] == "$0.017500 USD · 3/5 reported"
-    assert run["This run · beta/worker"].endswith("Provider fees $0.012500 USD · 1/1 reported")
+    assert run["This run · beta:worker"].endswith("Provider fees $0.012500 USD · 1/1 reported")
     assert dict(await status_rows(owner))["This run · provider-reported fees"] == run["This run · provider-reported fees"]
     assert len(client.price_checks) == 1
 
@@ -401,16 +401,16 @@ async def test_live_route_coverage_uses_served_usage_and_keeps_child_charges_out
     assert last["Last turn · serving route coverage"] == "3/4 calls"
     assert last["Last turn · cache write"] == "0 tokens · 1/4 calls"
     assert "Last turn · cache read" not in last
-    assert "1/3 priced · before cache adjustments" in last["Last turn · served/working"]
+    assert "1/3 priced · before cache adjustments" in last["Last turn · served:working"]
     assert last["Last turn · provider-reported fees"] == "$0.005000 USD · 2/4 reported"
-    assert last["Last turn · served/working"].endswith("Provider fees $0.005000 USD · 2/3 reported")
-    assert "beta/worker" not in str(last) and "requested" not in str(last)
+    assert last["Last turn · served:working"].endswith("Provider fees $0.005000 USD · 2/3 reported")
+    assert "beta:worker" not in str(last) and "requested" not in str(last)
 
     tally.begin_turn()
-    assert "Last turn · served/working" not in dict(await usage_rows(owner, "last"))
+    assert "Last turn · served:working" not in dict(await usage_rows(owner, "last"))
     assert "Last turn · provider-reported fees" not in dict(await usage_rows(owner, "last"))
     assert "Last turn · cache write" not in dict(await usage_rows(owner, "last"))
-    assert "This run · served/working" in dict(await usage_rows(owner, "run"))
+    assert "This run · served:working" in dict(await usage_rows(owner, "run"))
 
 
 @pytest.mark.asyncio
@@ -474,7 +474,7 @@ async def test_saved_swarm_usage_is_visible_after_reopen_beside_chat_usage(tmp_p
     assert rows["Saved swarm cache read"] == "4 tokens · 2/3 records"
     assert rows["Saved swarm reasoning"] == "3 tokens · 1/3 records"
     assert rows["Saved swarm provider-reported fees"] == "$0.000000 USD · 1/3 reported"
-    assert rows["Saved swarm · lab/worker"] == "40 in / 10 out · 2/3 records · Provider fees $0.000000 USD · 1/3 reported"
+    assert rows["Saved swarm · lab:worker"] == "40 in / 10 out · 2/3 records · Provider fees $0.000000 USD · 1/3 reported"
     assert rows["Saved swarm unresolved"] == "1 record"
     assert rows["Saved swarm spending · USD"] == "$0.001 settled · $0.003 held ($0.002 unconfirmed)"
     assert "Saved swarm" not in dict(await usage_rows(current, "run"))
@@ -532,7 +532,7 @@ async def test_saved_swarm_usage_checks_background_job_bindings_and_counts_ledge
     rows = dict(await usage_rows(current, "session"))
     assert rows["Saved swarm"] == "1 batch (1 background) · 5 in / 2 out · 1/2 records"
     assert rows["Saved swarm assignments"] == "2 started without result"
-    assert rows["Saved swarm · review-account/review-model"] == "5 in / 2 out · 1/2 records · 1 from spending receipts"
+    assert rows["Saved swarm · review-account:review-model"] == "5 in / 2 out · 1/2 records · 1 from spending receipts"
     assert rows["Saved swarm token sources"] == "1 from spending receipts"
     assert rows["Saved swarm unresolved"] == "1 record"
     assert rows["Saved swarm spending · USD"] == "$0.009 settled · $0.04 held ($0.04 unconfirmed)"
@@ -1086,7 +1086,7 @@ async def test_usage_keeps_the_live_slice_and_context_identity_when_storage_yiel
     rows = dict(await usage_rows(current, activity=TerminalActivity("Working on a turn", True)))
     assert rows["Current turn · Lite"] == "in 16 / out 4 · 1 calls"
     assert rows["This run · input / output"] == "16 / 4 tokens"
-    assert rows["Last context"] == "20/100 tokens (20%) · local estimate · alpha/a"
+    assert rows["Last context"] == "20/100 tokens (20%) · local estimate · alpha:a"
 
 
 async def test_side_questions_contribute_to_run_totals_and_keep_main_turn_usage_intact():
@@ -1104,7 +1104,7 @@ async def test_side_questions_contribute_to_run_totals_and_keep_main_turn_usage_
     assert run["This run · side questions"] == "10 tokens · 1 (+1 unmetered) calls"
     assert run["This run · input / output"] == "24 / 6 tokens"
     assert run["This run · estimate"].startswith("$0.0040 USD · 2/3 priced")
-    assert "This run · alpha/side" in run
+    assert "This run · alpha:side" in run
     assert run["This run · serving route coverage"] == "2/3 calls"
     assert not current._llmcore.session_reads
 
@@ -1144,8 +1144,8 @@ async def test_status_shows_selected_and_saved_served_routes_and_recorded_runtim
     assert rows["Wairu"]
     assert rows["Tool rounds per new turn"] == "9"
     assert rows["Workspace"] == str(tmp_path)
-    assert rows["Model route"] == "next/choice"
-    assert rows["Last saved chat route"] == "fallback/known · reported as known-2026�[test]"
+    assert rows["Model route"] == "next:choice"
+    assert rows["Last saved chat route"] == "fallback:known · reported as known-2026�[test]"
     assert rows["Reasoning effort"] == "high"
     assert rows["Recorded turns"] == "On"
     assert rows["Attached conversation"] == "attached"
@@ -1153,7 +1153,7 @@ async def test_status_shows_selected_and_saved_served_routes_and_recorded_runtim
     assert rows["Swarm"] == "On"
     assert rows["Spending budget"] == "budget-1"
     assert rows["Pending recorded turn"] == "turn-42"
-    assert rows["Last context"] == "240/800 tokens (30%) · local estimate · beta/known"
+    assert rows["Last context"] == "240/800 tokens (30%) · local estimate · beta:known"
 
 
 @pytest.mark.asyncio
@@ -1233,7 +1233,7 @@ async def test_saved_context_is_bound_to_the_current_conversation_and_its_histor
 
     current = session(StoredUsage())
     for rows in (await status_rows(current), await usage_rows(current, "session")):
-        assert dict(rows)["Last context"] == "240/800 tokens (30%) · recorded estimate · desk/org/model"
+        assert dict(rows)["Last context"] == "240/800 tokens (30%) · recorded estimate · desk:org/model"
 
 
 @pytest.mark.asyncio
@@ -1309,16 +1309,16 @@ async def test_darwin_attempt_usage_pages_failures_and_keeps_serving_instance(tm
     instance = REPLSession(session_id="owner", engine="darwin", enable_tui=False)
     assert await instance._run_darwin_turn("work", object()) == "settled"
     first = dict(await usage_rows(instance, "last --attempts --limit 1"))
-    assert "desk/deepseek-v4-flash · THINK · completed" in first["#2"]
+    assert "desk:deepseek-v4-flash · THINK · completed" in first["#2"]
     assert "11 in / 3 out" in first["#2"]
     assert "#1" not in first
     second = dict(await usage_rows(instance, first["Older attempts"].removeprefix("/usage ")))
-    assert "desk/deepseek-v4-flash · THINK · failed" in second["#1"]
+    assert "desk:deepseek-v4-flash · THINK · failed" in second["#1"]
     assert "120.0 ms" in second["#1"] and "usage unavailable" in second["#1"]
     assert "Model request timed out" in second["#1"] and "private transport diagnostics" not in second["#1"]
     run = dict(await usage_rows(instance, "run"))
     assert "1 (+1 unmetered)" in run["This run · Darwin attempts"]
-    assert "11 in / 3 out" in run["This run · Darwin · desk/deepseek-v4-flash"]
+    assert "11 in / 3 out" in run["This run · Darwin · desk:deepseek-v4-flash"]
     reopened = REPLSession(session_id="owner", engine="darwin", enable_tui=False)
     saved = dict(await usage_rows(reopened, "last --attempts --limit 1"))
     assert saved["#2"] == first["#2"]

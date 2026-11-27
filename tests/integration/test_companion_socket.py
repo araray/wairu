@@ -362,7 +362,7 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
                 attached = format_attached_conversation_usage(current)
                 assert "Provider tools · Calls 1 · Complete token samples 0" in attached
                 assert "Output tokens · Unavailable · 0/1 observed" in attached
-                assert "web_search · search/team/search-model · 8 in / Unavailable out" in attached
+                assert "web_search · search:team/search-model · 8 in / Unavailable out" in attached
                 assert "Private fixture" not in json.dumps(current)
                 local, remote = await asyncio.gather(
                     asyncio.to_thread(read_cli, "session", "usage", "owner", user_home=home),

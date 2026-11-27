@@ -5193,6 +5193,8 @@ Start the local build with `/av/venvs/wairu/bin/wairu-next` for the AVUI
 pickers. If the startup route is unavailable, use `/model INSTANCE:MODEL`
 to select a route with an exported key, or `/provider` to set up a key.
 `/status providers INSTANCE` shows the local configuration and key source.
+Copy a route such as `openrouter:google/gemini-3.5-flash` from `/status` or
+`/usage` into `/model` to use it again.
 Use `/provider check INSTANCE[:MODEL]` to test reachability and see whether
 the exact model appears in the endpoint's text catalog. Without an argument,
 it checks the current direct route. The check reports missing credentials,

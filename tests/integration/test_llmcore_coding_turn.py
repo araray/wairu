@@ -650,7 +650,7 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
                 peer.terminal(b"Private trace", reply.encode())
                 peer.terminal(b"tokens:", b"turn 1")
                 peer.send(b"/usage last --attempts\r")
-                peer.terminal(b"Darwin", b"desk/gpt-4.1-mini", b"completed")
+                peer.terminal(b"Darwin", b"desk:gpt-4.1-mini", b"completed")
                 peer.send(b"/trace http latest\r")
                 peer.terminal(b"HTTP exchanges", b"HTTP 200")
                 peer.send(b"/quit\r")
@@ -659,7 +659,7 @@ def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch
             with Peer([*interactive, "--engine", "darwin"], env, workspace, 40, tmp_path / "reopened.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(b"/usage last --attempts\r")
-                peer.terminal(b"saved turn", b"desk/gpt-4.1-mini", b"completed")
+                peer.terminal(b"saved turn", b"desk:gpt-4.1-mini", b"completed")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
             assert len(script.requests) == count

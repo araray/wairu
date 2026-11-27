@@ -206,10 +206,10 @@ async def test_model_switch_prices_live_and_reopened_usage_on_the_actual_instanc
         for instance, rate in (("deepseek-lab", 10), ("deepseek-alt", 30)):
             usage = totals[instance]
             assert usage.cost_usd == pytest.approx((usage.input_tokens + usage.output_tokens) * rate / 1_000_000)
-            assert run[f"This run · {instance}/usage-fixture"].endswith("1/1 priced · before cache adjustments")
+            assert run[f"This run · {instance}:usage-fixture"].endswith("1/1 priced · before cache adjustments")
         last = dict(await usage_rows(active, "last"))
-        assert "Last turn · deepseek-alt/usage-fixture" in last
-        assert "Last turn · deepseek-lab/usage-fixture" not in last
+        assert "Last turn · deepseek-alt:usage-fixture" in last
+        assert "Last turn · deepseek-lab:usage-fixture" not in last
     finally:
         await client.close()
 
@@ -219,8 +219,8 @@ async def test_model_switch_prices_live_and_reopened_usage_on_the_actual_instanc
         rows = dict(await usage_rows(resumed, "session"))
         assert rows["Saved conversation"] == "2 records · 2 provider-reported"
         assert rows["Model-card estimate"].startswith("$0.0036 USD · 2/2 priced")
-        assert rows["deepseek-lab/usage-fixture"].endswith("$0.0009 USD · 1/1 priced")
-        assert rows["deepseek-alt/usage-fixture"].endswith("$0.0027 USD · 1/1 priced")
+        assert rows["deepseek-lab:usage-fixture"].endswith("$0.0009 USD · 1/1 priced")
+        assert rows["deepseek-alt:usage-fixture"].endswith("$0.0027 USD · 1/1 priced")
         assert requests == before
     finally:
         await reopened.close()

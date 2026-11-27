@@ -120,7 +120,8 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
     pytest.importorskip("avui")
     if backend == "native":
         pytest.importorskip("openrouter")
-    entry = Path(sys.executable).with_name("wairu")
+    use_picker = backend == "openai" and fault is None
+    entry = Path(sys.executable).with_name("wairu-next" if use_picker else "wairu")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -143,8 +144,18 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
         launch = [*argv, "run", "--session", "owner", "--trace-dir", str(captures), "--trace-http"]
         with Peer(launch, env, workspace, 90, tmp_path / "before.log") as peer:
             peer.terminal(b"Enter sends")
-            selection = f"/model {provider}:{MODEL}" + (f" --effort {effort}" if effort else "")
-            peer.send((selection + "\r").encode())
+            if use_picker:
+                peer.send(b"/model\r")
+                peer.terminal(b"Choose a provider")
+                peer.send(b"openrouter\r")
+                peer.terminal(b"Choose a model on openrouter")
+                peer.send((MODEL + "\r").encode())
+                peer.terminal(b"Choose effort")
+                # Effort choices are default, none, minimal, low, medium, high.
+                peer.send(b"\x1b[B" * 5 + b"\r")
+            else:
+                selection = f"/model {provider}:{MODEL}" + (f" --effort {effort}" if effort else "")
+                peer.send((selection + "\r").encode())
             peer.terminal(b"Route selected")
             peer.send(replacement.PROMPT.encode() + b"\r")
             if fault:
@@ -152,12 +163,14 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
             else:
-                peer.terminal(b"/allow 1")
+                assert peer.terminal(b"/allow 1", b"The request to the model failed") == b"/allow 1", script.failures
                 peer.send(b"/usage last\r")
                 peer.terminal("Provider-reported fees · $0.000025 USD · 2/2 reported".encode())
                 peer.send(b"/status\r")
+                peer.terminal(f"Model route · {provider}:{MODEL}".encode())
                 peer.terminal("This run · cache read · 24 tokens · 2/2 calls · 60.0% of input where known".encode())
-                peer.terminal("This run · reasoning output · 4 tokens within output · 2/2 calls".encode())
+                # AVUI can reuse the existing cells at the end of a line on redraw.
+                peer.terminal("This run · reasoning output · 4 tokens within output · 2/2".encode())
                 peer.terminal("This run · provider-reported fees · $0.000025 USD · 2/2 reported".encode())
                 peer.kill()
             assert (workspace / "quote.py").read_text() == replacement.ORIGINAL and not executions.exists()
@@ -180,7 +193,7 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                 peer.terminal(b"48 tokens")
                 peer.terminal(b"8 tokens within output")
                 peer.terminal(b"$0.000050 USD")
-                peer.terminal(f"{provider}/{MODEL} · 4 records".encode())
+                peer.terminal(f"{provider}:{MODEL} · 4 records".encode())
                 peer.terminal(b"$0.000050 USD")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0

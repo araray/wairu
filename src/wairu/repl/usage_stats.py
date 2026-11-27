@@ -890,7 +890,7 @@ def _display(value, default="Unavailable") -> str:
 
 
 def _route(provider, model, *, pool=False) -> str:
-    return f"pool:{_display(model)}" if pool else f"{_display(provider)}/{_display(model)}"
+    return f"pool:{_display(model)}" if pool else f"{_display(provider)}:{_display(model)}"
 
 
 def _nonnegative_int(value) -> int | None:
@@ -1527,7 +1527,7 @@ def recorded_workspace_usage_json(report):
             "routes": [
                 {"route": label, "provider": route.provider if route else None,
                  "model": route.model if route else None, "instance": route.instance if route else None, **routes[route]}
-                for label, route in _route_labels(routes)
+                for label, route in _route_labels(routes, json_v1=True)
             ],
         }
     return {
@@ -1557,7 +1557,7 @@ def recorded_conversation_usage_json(report):
         "routes": [
             {"route": label, "provider": route.provider if route else None,
              "model": route.model if route else None, "instance": route.instance if route else None, **counts(routes[route])}
-            for label, route in _route_labels(routes)
+            for label, route in _route_labels(routes, json_v1=True)
         ],
         **({"provider_tools": _provider_tool_usage_json(tools)} if (tools := report.get("tools")) else {}),
     }
@@ -1593,7 +1593,7 @@ def _provider_tool_usage_json(observations) -> dict:
             {"tool": tool, "route": label, "provider": route.provider if route else None,
              "model": route.model if route else None, "instance": route.instance if route else None,
              **counts(routes[route])}
-            for tool, routes in sorted(by_tool.items()) for label, route in _route_labels(routes)
+            for tool, routes in sorted(by_tool.items()) for label, route in _route_labels(routes, json_v1=True)
         ],
     }
 
@@ -1620,7 +1620,8 @@ def format_attached_conversation_usage(report) -> str:
         lines.append(f"Provider-reported fees · {fees}")
     routes = report["routes"]
     for route in routes[:12]:
-        lines.append(f"{_display(route['route'])[:96]} · {_tokens(route['input_tokens'])} in / "
+        label = _display(route['route']).replace('/', ':', 1)
+        lines.append(f"{label[:96]} · {_tokens(route['input_tokens'])} in / "
                      f"{_tokens(route['output_tokens'])} out · {route['steps']:,} steps")
     if len(routes) > 12:
         lines.append(f"{len(routes) - 12:,} more routes · use wairu session usage with --socket for JSON")
@@ -1633,7 +1634,8 @@ def format_attached_conversation_usage(report) -> str:
         if fees := format_reported_fees(tools["reported_fees_usd"], tools["fee_coverage"], calls):
             lines.append(f"  Provider-reported fees · {fees}")
         for route in tools["routes"][:12]:
-            label = f"{_display(route['tool'])} · {_display(route['route'])[:96]}"
+            display_route = _display(route['route']).replace('/', ':', 1)
+            label = f"{_display(route['tool'])} · {display_route[:96]}"
             detail = f"{_tokens(route['input_tokens'])} in / {_tokens(route['output_tokens'])} out"
             if fees := format_reported_fees(route["reported_fees_usd"], route["fee_coverage"], route["calls"]):
                 detail += f" · Provider fees {fees}"
@@ -1785,9 +1787,11 @@ def _saved_coordination_rows(label: str, scope: str, report: dict, *, details: b
     return rows
 
 
-def _route_labels(routes):
-    labels = {route: _route(route.instance or route.provider, route.model) if route else "Serving route unavailable"
-              for route in routes}
+def _route_labels(routes, *, json_v1=False):
+    # Preserve the serialized label used by existing CLI and socket clients.
+    separator = "/" if json_v1 else ":"
+    labels = {route: f"{_display(route.instance or route.provider)}{separator}{_display(route.model)}"
+              if route else "Serving route unavailable" for route in routes}
     counts = Counter(labels.values())
     return sorted(
         ((label if counts[label] == 1 else f"{label} ({_display(route.provider)})", route)
