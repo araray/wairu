@@ -235,6 +235,18 @@ class CouncilPicker:
             self.guarded_stream = True
         self.brief()
 
+    def use_recorded_roster(self, roster):
+        self.seats = list(roster.seats)
+        self.moderator = roster.facilitator
+        self.roles = dict(roster.roles)
+        self.rounds, self.method = roster.rounds, roster.method
+        self.order, self.knowledge = roster.order, roster.knowledge
+        self.pause_rounds, self.guarded_stream = roster.pause_rounds, roster.guarded_stream
+        if roster.quorum is not None:
+            self.minimum_votes = roster.quorum["minimum_votes"]
+            self.required_seats = set(roster.quorum["required_seats"])
+        self.brief()
+
     def custom(self):
         self.selected = None
         choices = [

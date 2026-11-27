@@ -2544,6 +2544,7 @@ class WairuAvui:
     async def _open_picker(
         self, prior=None, reason=None, *, read_args="", draft_args=None, findings=None, finding_budget=None,
         from_tasks=None, from_comparison=None, from_edit=None, from_result=None, from_batch=(), from_roster=None,
+        from_history=None,
     ) -> None:
         from wairu.cli.main import _load_toml_config
         from wairu.sessions.council_presets import council_presets_for_profile
@@ -2611,7 +2612,8 @@ class WairuAvui:
                 self.session, section, self._close_picker, read_batch=batch, source_ref=source_ref,
                 source_workspace=source_workspace, findings=findings, finding_budget=finding_budget,
                 saved_findings=saved_findings, worker_edit=worker_edit,
-                return_to="saved result" if from_result is not None else "swarm roster" if from_batch else "chat",
+                return_to=("council memo" if from_history is not None else "saved result" if from_result is not None
+                           else "swarm roster" if from_batch else "chat"),
             )
             if prior is not None:
                 picker.restore(prior, reason)
@@ -2624,7 +2626,18 @@ class WairuAvui:
                 if initial.preset is not None:
                     picker.use_preset(initial.preset)
             origin = None
-            if from_tasks is not None:
+            if from_history is not None:
+                from wairu.sessions.council_history import read_recorded_council_roster
+
+                view, memo = from_history
+                roster = await asyncio.to_thread(
+                    read_recorded_council_roster, default_journal(), str(Path.cwd().resolve()), memo["source"],
+                )
+                if self._closing or self.council_history is not view or view.memo is not memo:
+                    return
+                picker.use_recorded_roster(roster)
+                origin = view, view.selection, partial(self._close_council_history, view, None)
+            elif from_tasks is not None:
                 if self._closing or self.task_browser is not from_tasks or from_tasks.batch != batch:
                     return
                 if from_result is not None or from_batch:
@@ -2654,7 +2667,11 @@ class WairuAvui:
             self._council_origin = origin
         except Exception as exc:
             message = f"Could not open council picker. {exc}"
-            if from_comparison is not None and self._comparison_is_open(from_comparison, from_tasks, from_roster):
+            if from_history is not None:
+                view, memo = from_history
+                if self.council_history is view and view.memo is memo:
+                    view.hint.set_text(plain_output(str(exc)))
+            elif from_comparison is not None and self._comparison_is_open(from_comparison, from_tasks, from_roster):
                 from_comparison.hint.set_text(plain_output(message))
             elif from_result is not None and from_roster is not None and self._roster_result_is_open(from_roster, from_result):
                 from_roster.result_view.show_hint(plain_output(message))
@@ -2674,6 +2691,10 @@ class WairuAvui:
 
     def _finish_picker(self, picker, command, draft) -> None:
         if self.picker is not picker or self.surface.tree is None:
+            return
+        if (draft and self._council_origin is not None and self._council_origin[0] is self.council_history
+                and self.composer.value):
+            picker.hint.set_text("Chat has an unsent draft. Start the vote here or return to keep editing it.")
             return
         self.picker = None
         picker.cancel()
@@ -3877,6 +3898,12 @@ class WairuAvui:
         def close(view, memo=None):
             asyncio.get_running_loop().call_soon(self._close_council_history, view, memo)
 
+        def reuse_roster(view, memo):
+            if self.turn is not None and not self.turn.done():
+                view.hint.set_text("Finish the current turn before reusing a council roster.")
+            elif self.inspection is None or self.inspection.done():
+                self.inspection = asyncio.create_task(self._open_picker(from_history=(view, memo)))
+
         try:
             page = await read_page(None)
             if not self._closing:
@@ -3885,6 +3912,7 @@ class WairuAvui:
                     read_page=read_page, read_memo=read_memo, compare=compare, add_to_draft=close, close=close,
                     preview_plan=preview_plan if can_plan else None,
                     stage_plan=stage_plan if can_plan else None, accept_plan=accept_plan if can_plan else None,
+                    reuse_roster=reuse_roster,
                 )
                 self._mount_view(view, view.selection)
                 self.council_history = view

@@ -715,6 +715,54 @@ def test_terminal_browses_council_memos_and_adds_one_to_an_existing_draft(tmp_pa
     assert council_http.calls == []
 
 
+def test_terminal_reuses_a_recorded_roster_with_a_fresh_brief(tmp_path, council_http):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+
+    council_http.cli(
+        "council", "run", "--record", "--question", "Old rollout question",
+        "--option", "A", "--option", "B", "--option", "C", "--order", "fixed", "--knowledge", "latest",
+        "--seat", "critic=ab-deep:deepseek-chat", "--seat", "reader=aa-kimi:moonshot-v1-8k",
+    )
+    [old] = council_http.cli("council", "list")
+    council_http.calls.clear()
+    down, enter = b"\x1b[B", b"\r"
+
+    def start():
+        assert not council_http.calls
+        assert council_http.cli("council", "list") == [old]
+        return down + enter
+
+    run_terminal_case(
+        [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite",
+         "--provider", "aa-kimi", "--model", "moonshot-v1-8k"],
+        council_http.env,
+        [
+            (b"Enter sends", b"/council history --workspace\r"),
+            (b"Old rollout question", enter),
+            (b"roster for a new question", down + enter),
+            (b"enter question", enter),
+            (b"Decision question", b"New rollout question\r"),
+            (b"Council brief", down + enter),
+            (b"Decision option", b"B\r"),
+            (b"Council brief", down * 2 + enter),
+            (b"Decision option", b"A\r"),
+            (b"Council brief", down * 5 + enter),
+            ((b"Review council", b"Start recorded vote"), start),
+            (b"Recommendation", b"/quit\r"),
+        ],
+        cwd=tmp_path, dimensions=(32, 120), line_input=False,
+    )
+    assert [path for path, _ in council_http.calls] == ["/west/v1/chat/completions", "/east/v1/chat/completions"]
+    for _, wire in council_http.calls:
+        brief = json.loads(wire["messages"][-1]["content"])
+        assert brief["question"] == "New rollout question" and brief["options"] == ["B", "A"]
+    [new, original] = council_http.cli("council", "list")
+    assert original == old
+    memo = council_http.cli("council", "show", new["id"])
+    assert (memo["order"], memo["knowledge"]) == ("fixed", "latest")
+
+
 def test_terminal_turns_a_split_council_memo_into_an_exact_reviewed_plan(tmp_path, council_http):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case

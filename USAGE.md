@@ -4165,6 +4165,12 @@ Enter when ready to send. ACP returns the prepared text for the editor.
 To print the same draft from the shell, use
 `wairu council discuss latest --session SESSION`.
 
+Choose **Reuse roster for a new question** in an AVUI memo to open a fresh
+brief with the recorded seats, routes, pinned Grimoire roles, and voting
+settings. Enter a new question, options, and any budget. The new brief starts
+without evidence from the old vote. **Preview council** checks today's routes
+and shows them for review before you start a recorded vote.
+
 ### Turn a council memo into a session plan
 
 In recorded Lite with AVUI, open a memo from `/council history` and choose

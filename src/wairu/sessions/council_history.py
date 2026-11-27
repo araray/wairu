@@ -1,11 +1,75 @@
 """Find recorded decisions and their conversation owners without a provider client."""
 
 import json
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
-from wairu.sessions.journal import UninitializedJournal
+from wairu.sessions.journal import UninitializedJournal, contract_digest
+
+if TYPE_CHECKING:
+    from wairu.sessions.council import Seat
 
 COUNCIL_DECISION_PAGE_SIZE = 24
+
+
+@dataclass(frozen=True)
+class RecordedCouncilRoster:
+    seats: tuple["Seat", ...]
+    facilitator: "Seat | None"
+    roles: dict[str, str]
+    rounds: int
+    method: str | None
+    order: str
+    knowledge: str
+    quorum: dict | None
+    pause_rounds: bool
+    guarded_stream: bool
+
+
+def read_recorded_council_roster(journal, workspace: str, source: dict) -> RecordedCouncilRoster:
+    """Read the roster behind an observed memo in the current workspace."""
+    from wairu.sessions.council import Seat, council_knowledge, council_order, parse_seats
+    from wairu.sessions.council_decision import council_quorum, method_rounds
+    from wairu.sessions.council_memo import closed_council_row_in
+    from wairu.sessions.council_roles import seat_roles
+
+    identifier = source["id"]
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        closed = closed_council_row_in(db, workspace, identifier)
+        if (closed is None or closed["seq"] != source["memo_seq"]
+                or contract_digest(json.loads(closed["body"])) != source["memo_sha256"]):
+            raise ValueError("Council memo changed. Reopen it to reuse its roster.")
+        opening = db.execute(
+            "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='council.opened'", (identifier,),
+        ).fetchone()
+
+    try:
+        data = json.loads(opening["body"]) if opening else {}
+        seats = parse_seats([f"{row['seat']}={row['target']}" for row in data["roster"]], minimum=1)
+        target = data.get("facilitator")
+        facilitator = Seat.from_spec(f"facilitator={target}") if target else None
+        rounds = data["round_limit"]
+        method = data.get("decision_method")
+        if type(rounds) is not int or not 1 <= rounds <= 3:
+            raise ValueError("Invalid round count")
+        if method is not None and method_rounds(method, len(seats), facilitator is not None) != rounds:
+            raise ValueError("Round count does not match decision method")
+        order = council_order(data.get("order", "concurrent"), facilitator, rounds)
+        knowledge = council_knowledge(data.get("knowledge", "previous-round"), order)
+        roles = seat_roles([
+            f"{name}={role['id']}@{role['sha256']}" for name, role in data.get("voter_roles", {}).items()
+        ], seats)
+        quorum = data.get("quorum") or (data.get("roster_preview") or {}).get("quorum")
+        if quorum is not None:
+            quorum = council_quorum(quorum, [seat.name for seat in seats])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise ValueError("This council does not have a reusable roster.") from None
+    return RecordedCouncilRoster(
+        tuple(seats), facilitator, roles, rounds, method, order, knowledge, quorum,
+        data.get("pause_between_rounds") is True, bool(data.get("transport")),
+    )
 
 
 def conversation_councils_in(db, workspace: str, parent: str):
