@@ -64,8 +64,10 @@ from wairu.sessions.swarm_retry import (
     select_retry_members,
 )
 from wairu.sessions.swarm_roles import (
-    bind_role_readers,
+    WORKTREE_ROLE,
+    admit_member_role,
     bind_worker,
+    check_role_assignment,
     freeze_readers,
     freeze_roles,
     manifest_roles,
@@ -73,11 +75,13 @@ from wairu.sessions.swarm_roles import (
     reader_catalog,
     role_packet,
     worker_info,
+    worktree_instructions,
 )
 from wairu.sessions.swarm_routes import (
     OPERATOR_REPLAY_SCOPE,
     SWARM_POOL_VERSION,
     SWARM_SCOPED_ROLES_VERSION,
+    SWARM_WRITER_ROLES_VERSION,
     MemberRoute,
     WorkerRoute,
     canonical_worker_route,
@@ -368,6 +372,8 @@ class LocalSwarm:
         pins = {}
         for selector in roles or []:
             bound = bind_worker(self.runtime, selector)
+            if bound.descriptor.output == WORKTREE_ROLE and not worktree_grants:
+                raise ValueError("Grant a managed worktree before enabling a coding role")
             pins[bound.descriptor.id] = f"{bound.descriptor.id}@{bound.sha256}"
         preset_pins = {}
         if profiles:
@@ -495,7 +501,11 @@ class LocalSwarm:
 
     def inspect_roles(self, selector=None):
         scoped, _ = self.plugin.review_scope()
-        return worker_info(self.runtime, selector, scoped=scoped)
+        try:
+            writer_tools, _ = self.plugin.worktree_scope()
+        except ValueError:
+            writer_tools = ()
+        return worker_info(self.runtime, selector, scoped=scoped, writer_tools=writer_tools)
 
     async def board_status_text(self, board: str) -> str:
         from wairu.sessions.swarm_tasks import format_board, read_board
@@ -1286,6 +1296,10 @@ class LocalSwarm:
             selected_roles = await asyncio.to_thread(
                 self._fresh_roles, role, member_roles, len(items), len(requests)
             )
+            fresh_checkouts = member_worktrees if assignments else [None] * len(items)
+            for ordinal, (bound, assignment) in enumerate(zip(selected_roles, fresh_checkouts, strict=True), len(requests) + 1):
+                if bound:
+                    check_role_assignment(bound.descriptor.output, assignment, ordinal)
             receipt = SwarmReceipts(
                 self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id,
                 _operator_submission.batch if _operator_submission else _parent_effect["batch"] if _parent_effect else None,
@@ -1370,12 +1384,22 @@ class LocalSwarm:
                     from wairu.subagents import subagent_system_prompt
 
                     base = subagent_system_prompt()
-                    packets.extend(role_packet(bound, base) if bound else None for bound in selected_roles)
+                    for ordinal, bound in enumerate(selected_roles, len(packets) + 1):
+                        checkout = checkout_mounts.get(ordinal)
+                        if bound and checkout:
+                            instruction = worktree_instructions(worktree_manifest["worktree_system"], checkout.binding)
+                            packet = role_packet(bound, instruction)
+                            packet["worktree_assignment"] = checkout.binding["assignment"]
+                            packets.append(packet)
+                        else:
+                            packets.append(role_packet(bound, base) if bound else None)
                     for ordinal, packet in enumerate(packets, 1):
                         if packet:
-                            if ordinal in checkout_mounts:
-                                raise ValueError("Read-only review roles cannot be assigned to worktree writers")
-                            packets[ordinal - 1] = bind_role_readers(packet, scoped, ordinal)
+                            checkout = checkout_mounts.get(ordinal)
+                            packets[ordinal - 1] = admit_member_role(
+                                packet, scoped, ordinal, checkout=checkout.binding if checkout else None,
+                                writer_tools=worktree_scope[0] if worktree_scope else (),
+                            )
                     role_manifest = freeze_roles(packets, base, scoped)
                 worker_checkpoint = None
                 if worker_store:
@@ -1494,7 +1518,9 @@ class LocalSwarm:
                     "member_profiles": [None] * len(sources) + worker_names,
                     "worker_preset_routes": [route.record() for route in self._preset_routes.values()],
                 } if self.worker_preset else {}
-                if any(packet and "reader_tools" in packet for packet in packets):
+                if any(packet and packet["output"] == WORKTREE_ROLE for packet in packets):
+                    version = SWARM_WRITER_ROLES_VERSION
+                elif any(packet and "reader_tools" in packet for packet in packets):
                     version = SWARM_SCOPED_ROLES_VERSION
                 else:
                     version = SWARM_POOL_VERSION if pooled else 4 if role_manifest else 3 if sources else 2 if routes else 1
@@ -1806,7 +1832,11 @@ class LocalSwarm:
                 packets = [archived[n - 1] for n in ordinals] if archived else None
                 for member, packet in zip(ordinals, packets or []):
                     if packet:
-                        bind_role_readers(packet, scoped, member)
+                        checkout = checkouts.get(member)
+                        admit_member_role(
+                            packet, scoped, member, checkout=checkout.binding if checkout else None,
+                            writer_tools=worktree_scope[0] if worktree_scope else (),
+                        )
                 routes = []
                 sources = continuation_records(manifest)
                 selected_sources = [sources[n - 1] if n <= len(sources) else None for n in ordinals]
@@ -2419,8 +2449,7 @@ class LocalSwarm:
                     systems.append(None)  # A continuation verifies its stored system.
                 elif checkouts and ordinals[pos] in checkouts:
                     checkout = checkouts[ordinals[pos]]
-                    paths = checkout.binding["owned_paths"]
-                    systems.append(f"{worktree_system}\nYour editable paths are {paths!r}.")
+                    systems.append(worktree_instructions(worktree_system, checkout.binding))
                 else:
                     systems.append(default_system)
             if workflow_review:

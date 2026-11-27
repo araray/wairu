@@ -572,6 +572,11 @@ class OperatorSwarmLaunch:
             submission = OperatorSubmission.bind(jobs.workspace, self.request, args, budget)
 
         def preflight():
+            if args.get("role") or any(args.get("member_roles", ())):
+                from wairu.sessions.swarm_roles import checked_launch_roles
+
+                _, runtime = _preset_inputs(self.config_path, self.workspace)
+                checked_launch_roles(runtime, args)
             if expected_destinations:
                 self._check_reused_destinations(expected_destinations)
             if route_scopes:

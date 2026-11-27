@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 from wairu.sessions.journal import contract_digest
-from wairu.sessions.swarm_roles import bind_worker
+from wairu.sessions.swarm_roles import WORKTREE_ROLE, bind_worker
 from wairu.sessions.swarm_routes import canonical_worker_route, pinned_route, pool_grant, read_member_route, split_worker_route
 
 _NAME = re.compile(r"[\w.-]{1,64}")
@@ -43,6 +43,8 @@ def resolve_swarm_preset(section, runtime, selector):
         route, role = canonical_worker_route(options.get("route")), options.get("role")
         if role is not None:
             bound = bind_worker(runtime, role)
+            if bound.descriptor.output == WORKTREE_ROLE:
+                raise ValueError("Swarm presets use read-only roles. Assign a coding role with an explicit worktree.")
             role = f"{bound.descriptor.id}@{bound.sha256}"
         workers.append({"name": worker, "route": route, "role": role})
     default = entry.get("default", workers[0]["name"])

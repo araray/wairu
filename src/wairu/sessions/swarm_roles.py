@@ -1,4 +1,4 @@
-"""Operator-selected Grimoire roles for read-only review workers."""
+"""Operator-selected Grimoire roles for review and assigned worktree workers."""
 
 from __future__ import annotations
 
@@ -11,7 +11,8 @@ from wairu.sessions.journal import contract_digest
 
 REVIEW = "wairu.swarm.review.v1"
 SCOPED_REVIEW = "wairu.swarm.review.v2"
-REVIEW_OUTPUTS = (REVIEW, SCOPED_REVIEW)
+WORKTREE_ROLE = "wairu.swarm.worktree.v1"
+WORKER_ROLE_OUTPUTS = (REVIEW, SCOPED_REVIEW, WORKTREE_ROLE)
 
 
 def _book(runtime):
@@ -26,19 +27,21 @@ def _book(runtime):
 
 
 def _compatible(descriptor):
+    effects = set(descriptor.effects)
     return (
-        descriptor.output in REVIEW_OUTPUTS
-        and set(descriptor.effects) <= {"read_fs"}
+        descriptor.output in WORKER_ROLE_OUTPUTS
+        and effects <= {"read_fs", "write_fs"}
+        and ("write_fs" in effects) == (descriptor.output == WORKTREE_ROLE)
         and descriptor.output_contract_sha256 is None
         and descriptor.rune_export_sha256 is None
-        and (descriptor.output == REVIEW or bool(descriptor.required_runes or descriptor.suggested_runes))
+        and (descriptor.output != SCOPED_REVIEW or bool(descriptor.required_runes or descriptor.suggested_runes))
     )
 
 
 def worker_catalog(runtime):
     book = _book(runtime)
     return sorted(
-        (asdict(d) for output in REVIEW_OUTPUTS for d in book.list_roles(output=output) if _compatible(d)),
+        (asdict(d) for output in WORKER_ROLE_OUTPUTS for d in book.list_roles(output=output) if _compatible(d)),
         key=lambda row: row["id"],
     )
 
@@ -56,11 +59,13 @@ def bind_worker(runtime, selector):
     except (GrimoireError, ValueError) as exc:
         raise ValueError(f"Cannot bind worker role {role_id!r}: {exc}") from exc
     if not _compatible(bound.descriptor):
-        raise ValueError(f"{role_id} must use the host review protocol and read-only effects")
+        if bound.descriptor.output in (REVIEW, SCOPED_REVIEW):
+            raise ValueError(f"{role_id} must use the host review protocol and read-only effects")
+        raise ValueError(f"{role_id} must use a supported review or worktree role contract")
     return bound
 
 
-def worker_info(runtime, selector=None, *, scoped=None):
+def worker_info(runtime, selector=None, *, scoped=None, writer_tools=()):
     from wairu.subagents import subagent_system_prompt
 
     rows = (
@@ -69,14 +74,35 @@ def worker_info(runtime, selector=None, *, scoped=None):
         else worker_catalog(runtime)
     )
     if scoped is not None:
-        available = _reader_runes(scoped)
         for row in rows:
-            missing = sorted(set(row["required_runes"]) - available)
-            readers = _role_readers(row, scoped)
+            permitted = writer_tools if row["output"] == WORKTREE_ROLE else scoped
+            missing = sorted(set(row["required_runes"]) - _reader_runes(permitted))
+            readers = _role_readers(row, permitted)
             row.update(available=bool(readers) and not missing, missing_runes=missing)
             if row["output"] == SCOPED_REVIEW:
                 row["reader_tools"] = [td.name for td, _ in readers]
     return rows[0] if selector else rows
+
+
+def check_role_assignment(output, assignment, ordinal):
+    if output == WORKTREE_ROLE and not assignment:
+        raise ValueError(f"Member {ordinal} needs a managed worktree for its coding role")
+    if output != WORKTREE_ROLE and assignment:
+        raise ValueError(f"Member {ordinal} has a worktree. Review roles apply to read-only positions.")
+
+
+def checked_launch_roles(runtime, arguments):
+    """Check roles against the fresh positions before queuing a launch."""
+    size = len(arguments.get("items", ()))
+    roles = arguments.get("member_roles", [arguments.get("role")] * size)
+    worktrees = arguments.get("member_worktrees", [None] * size)
+    bindings = {}
+    for ordinal, (selector, assignment) in enumerate(zip(roles, worktrees, strict=True), 1):
+        if selector is not None:
+            if selector not in bindings:
+                bindings[selector] = bind_worker(runtime, selector)
+            check_role_assignment(bindings[selector].descriptor.output, assignment, ordinal)
+    return bindings
 
 
 def check_readers(packet, scoped, ordinal):
@@ -111,6 +137,16 @@ def bind_role_readers(packet, scoped, ordinal):
     return {**packet, "reader_tools": names}
 
 
+def admit_member_role(packet, scoped, ordinal, *, checkout=None, writer_tools=()):
+    check_role_assignment(packet["output"], checkout, ordinal)
+    if checkout is None:
+        return bind_role_readers(packet, scoped, ordinal)
+    if packet.get("worktree_assignment") != checkout["assignment"]:
+        raise ValueError(f"Member {ordinal} has a different worktree than its coding role")
+    check_readers(packet, writer_tools, ordinal)
+    return packet
+
+
 def role_packet(bound, base):
     system = base + "\n\n" + bound.instructions
     return {
@@ -119,6 +155,10 @@ def role_packet(bound, base):
         "system_sha256": hashlib.sha256(system.encode()).hexdigest(),
         "system": system,
     }
+
+
+def worktree_instructions(base, binding):
+    return f"{base}\nYour editable paths are {binding['owned_paths']!r}."
 
 
 def public_role(packet):
@@ -157,13 +197,18 @@ def freeze_roles(packets, base, scoped):
 
 
 def manifest_roles(opened):
-    from wairu.sessions.swarm_routes import SWARM_POOL_VERSION, SWARM_SCOPED_ROLES_VERSION
+    from wairu.sessions.swarm_routes import (
+        SWARM_POOL_VERSION,
+        SWARM_ROLE_VERSIONS,
+        SWARM_SCOPED_ROLES_VERSION,
+        SWARM_WRITER_ROLES_VERSION,
+    )
 
     fields = {"member_roles", "role_bindings", "default_system", "reader_catalog"}
     version = opened.get("version")
     if version == SWARM_POOL_VERSION and not fields.intersection(opened):
         return []
-    if version not in (4, SWARM_POOL_VERSION, SWARM_SCOPED_ROLES_VERSION):
+    if version not in SWARM_ROLE_VERSIONS:
         if fields.intersection(opened):
             raise ValueError("Worker roles require receipt version 4")
         return []
@@ -203,6 +248,28 @@ def manifest_roles(opened):
                 raise ValueError("Invalid archived worker reader tools")
         elif "reader_tools" in packet:
             raise ValueError("Archived reader tools require a scoped worker role")
-    if scoped_roles != (version == SWARM_SCOPED_ROLES_VERSION):
+    if (version == SWARM_SCOPED_ROLES_VERSION and not scoped_roles
+            or scoped_roles and version not in (SWARM_SCOPED_ROLES_VERSION, SWARM_WRITER_ROLES_VERSION)):
         raise ValueError("Scoped worker roles require receipt version 6")
-    return [bindings.get(key) for key in keys]
+    packets = [bindings.get(key) for key in keys]
+    if any(packet and packet.get("output") == WORKTREE_ROLE for packet in packets) != (version == SWARM_WRITER_ROLES_VERSION):
+        raise ValueError("Worktree roles require receipt version 7")
+    if version == SWARM_WRITER_ROLES_VERSION:
+        from wairu.sessions.swarm_worktrees import member_worktrees
+
+        worktrees = member_worktrees(opened) or [None] * len(keys)
+        continued = len(opened.get("continuations", ()))
+        for ordinal, (packet, checkout) in enumerate(zip(packets, worktrees, strict=True), 1):
+            if packet:
+                output = packet.get("output")
+                if output not in WORKER_ROLE_OUTPUTS:
+                    raise ValueError("Unsupported archived worker role contract")
+                check_role_assignment(output, checkout, ordinal)
+                if checkout:
+                    prefix = worktree_instructions(opened["worktree_system"], checkout) + "\n\n"
+                    if (packet.get("worktree_assignment") != checkout["assignment"]
+                            or (ordinal > continued and not packet["system"].startswith(prefix))):
+                        raise ValueError("The archived coding role differs from its assigned worktree")
+                elif "worktree_assignment" in packet:
+                    raise ValueError("The archived role names an unassigned worktree")
+    return packets

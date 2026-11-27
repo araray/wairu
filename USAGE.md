@@ -6985,15 +6985,19 @@ same schedules and share the occurrence receipts.
 In AVUI, run `/swarm launch` and enter the assignments. Press **F2**, select
 the worker, then press **F4** to choose a clean unassigned managed checkout.
 The picker shows the checkout and its owned paths. Choose **Read-only** to
-remove the worktree grant. Press **Esc** to return to the draft and **Enter**
-to launch. Wairu checks the selected checkout again before queueing the job.
+remove the worktree grant. With the checkout selected, press **F3** to choose
+**Worktree coder**. Press **Esc** to return to the draft and **Enter** to
+launch. Wairu checks the selected checkout again before queueing the job.
 
 To launch writers directly, create managed assignments with `wairu worktree
 create`, then put their IDs in `member_worktrees` in the JSON manifest. Use
 one entry per fresh item. For example, `"member_worktrees": [null, "ASSIGNMENT_ID"]`
 keeps the first worker read-only in the origin and gives the second its own
 checkout. The Files plugin's configured roots must cover that checkout. A
-read-only Grimoire role can still be assigned to the reviewer.
+matching `"member_roles": [null, "wairu/subagents/roles/worktree-coder"]`
+selects the coder for the second worker. For a typed launch, pair
+`--member-role 2=wairu/subagents/roles/worktree-coder` with
+`--worktree 2=ASSIGNMENT_ID`.
 
 Run `wairu swarm run --manifest reviews.json` or `/swarm launch --manifest
 reviews.json` in the owner terminal. Use `wairu swarm resume BATCH --generation
@@ -7008,6 +7012,13 @@ REPL or AVUI session.
 ```text
 /swarm on --worktree ASSIGNMENT_A --worktree ASSIGNMENT_B
 ```
+
+Add `--role wairu/subagents/roles/worktree-coder` to let the parent select the
+coder for a writable position. The coding role supplies instructions.
+The approved checkout, owned paths, built-in edit tools, and recovery
+receipts govern its access. Retries and follow-ups retain the admitted
+instructions and assignment. Custom Grimoire coding roles use
+`output: wairu.swarm.worktree.v1` with `write_fs` and optional `read_fs`.
 
 Ask the parent to use one grant per fresh item. The native `agent_swarm`
 proposal uses `member_worktrees` in fresh-item order. A `null` entry keeps that

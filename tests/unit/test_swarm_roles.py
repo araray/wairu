@@ -45,6 +45,26 @@ def test_scoped_role_pins_the_parent_intersection_and_requires_a_new_receipt():
         manifest_roles({**manifest, "reader_catalog": manifest["reader_catalog"][:-1]})
 
 
+def test_worktree_role_requires_a_paired_position_and_remains_bound_to_it():
+    from wairu.sessions.swarm_roles import admit_member_role, checked_launch_roles, worktree_instructions
+
+    coder = "wairu/subagents/roles/worktree-coder"
+    reviewer = "wairu/subagents/roles/regression"
+    binding = {"assignment": "a" * 32, "owned_paths": ["src/module.py"]}
+    selection = {"items": ["read", "edit"], "member_roles": [reviewer, coder]}
+    with pytest.raises(ValueError, match="managed worktree"):
+        checked_launch_roles(None, selection)
+    with pytest.raises(ValueError, match="read-only positions"):
+        checked_launch_roles(None, {**selection, "member_worktrees": [binding["assignment"], None]})
+    bound = checked_launch_roles(None, {**selection, "member_worktrees": [None, binding["assignment"]]})
+    packet = role_packet(bound[coder], worktree_instructions("Worktree sandbox", binding))
+    packet["worktree_assignment"] = binding["assignment"]
+    checkout_tool = ToolDefinition("read_file_lines", "Read", {}, lambda **kw: kw)
+    assert admit_member_role(packet, [], 2, checkout=binding, writer_tools=[(checkout_tool, None)]) == packet
+    with pytest.raises(ValueError, match="different worktree"):
+        admit_member_role(packet, [], 2, checkout={**binding, "assignment": "b" * 32})
+
+
 def test_worker_catalog_isolated_and_receipt_rejects_damaged_instructions():
     role = role_packet(bind_worker(None, "wairu/subagents/roles/recovery"), "Host review protocol")
     td = ToolDefinition("read", "Read", {"path": {"type": "string"}}, lambda **kw: kw)

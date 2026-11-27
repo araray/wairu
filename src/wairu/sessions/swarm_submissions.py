@@ -207,10 +207,6 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
               or any(not (isinstance(value, str) and value.strip()) and not (common == "role" and value is None)
                      for value in args[per_member])):
             raise ValueError(f"Supply one {common} per fresh item in {per_member}")
-    if assignments := args.get("member_worktrees"):
-        roles = args.get("member_roles", [args.get("role")] * len(items))
-        if any(worktree and role for worktree, role in zip(assignments, roles, strict=True)):
-            raise ValueError("Read-only Grimoire roles apply to reviewers. Use --member-role on read-only positions.")
     if "model" in args:
         args["model"] = canonical_worker_route(args["model"])
     if "member_models" in args and not compare:
@@ -486,7 +482,7 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
                 reader = copy(plugin)
                 reader.allowed_dirs = granted
                 tool = replace(tool, handler=getattr(reader, tool.name))
-            tools.append(tool)
+            tools.append(replace(tool, rune_id=f"wairu/plugins/{name}/{tool.name}"))
     allowed = None
     if worktrees or code_index:
         from wairu.personas import default_persona_name, resolve_persona

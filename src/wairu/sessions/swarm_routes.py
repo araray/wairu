@@ -14,6 +14,8 @@ from wairu.sessions.journal import contract_digest
 
 SWARM_POOL_VERSION = 5
 SWARM_SCOPED_ROLES_VERSION = 6
+SWARM_WRITER_ROLES_VERSION = 7
+SWARM_ROLE_VERSIONS = (4, SWARM_POOL_VERSION, SWARM_SCOPED_ROLES_VERSION, SWARM_WRITER_ROLES_VERSION)
 OPERATOR_REPLAY_SCOPE = 1
 _POOL_NAME = re.compile(r"[\w.-]+")
 
@@ -173,19 +175,17 @@ def pinned_route(route: WorkerRoute | None) -> bool:
 
 def manifest_routes(opened: dict) -> list[WorkerRoute | None]:
     version = opened.get("version")
-    pool_versions = (SWARM_POOL_VERSION, SWARM_SCOPED_ROLES_VERSION)
-    role_versions = (4, SWARM_SCOPED_ROLES_VERSION)
-    if type(version) is not int or version not in (1, 2, 3, 4, *pool_versions):
+    if type(version) is not int or version not in (1, 2, 3, *SWARM_ROLE_VERSIONS):
         raise ValueError("Unsupported swarm receipt version")
-    if version not in pool_versions and "pool_binding" in opened:
+    if version < SWARM_POOL_VERSION and "pool_binding" in opened:
         raise ValueError("Swarm pool binding requires a pool-capable roster")
     pooled = version == SWARM_POOL_VERSION or "pool_binding" in opened
-    if (not pooled and (version == 1 or (version in role_versions and "continuations" not in opened))
+    if (not pooled and (version == 1 or (version in SWARM_ROLE_VERSIONS and "continuations" not in opened))
             and "member_routes" not in opened):
         return []
     records = opened.get("member_routes")
     if (
-        version not in (2, 3, 4, *pool_versions)
+        version not in (2, 3, *SWARM_ROLE_VERSIONS)
         or not isinstance(records, list)
         or not isinstance(opened.get("items"), list)
         or len(records) != len(opened["items"])

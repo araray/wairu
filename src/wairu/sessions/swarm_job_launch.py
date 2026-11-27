@@ -103,13 +103,12 @@ def _review_runtime(config):
         raise ValueError("The configured Grimoire review runtime could not be loaded") from exc
 
 
-def _pin_roles(config, selectors):
-    from wairu.sessions.swarm_roles import bind_worker
+def _pin_roles(config, manifest):
+    from wairu.sessions.swarm_roles import checked_launch_roles
 
     runtime = _review_runtime(config)
     pins = {}
-    for selector in sorted(selectors):
-        bound = bind_worker(runtime, selector)
+    for selector, bound in checked_launch_roles(runtime, manifest).items():
         if bound.descriptor.required_runes:
             raise ValueError(f"{bound.descriptor.id} requires reader runes unavailable in detached review jobs")
         pins[selector] = f"{bound.descriptor.id}@{bound.sha256}"
@@ -305,7 +304,7 @@ def prepare_review_launch(turn, step, call, client, service, readers, jobs, *, c
             raise ValueError("The original background reviewer destination changed")
         sealed[grant] = route.record()
     selectors = _role_selectors(manifest)
-    role_pins = _pin_roles(effective, selectors) if selectors else {}
+    role_pins = _pin_roles(effective, manifest) if selectors else {}
     return ReviewLaunch(
         turn.workspace, turn.id, step, recorded_job_id(turn.id, step, call["id"]),
         {"manifest": manifest, "reader_roots": roots,

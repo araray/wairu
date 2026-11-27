@@ -990,6 +990,12 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
 
     session = Session()
     session._swarm = SimpleNamespace(enabled=True, budget_id="inherited-budget")
+    from wairu.sessions.swarm_roles import REVIEW
+
+    monkeypatch.setattr("wairu.sessions.swarm_roles.bind_worker",
+                        lambda _, role: SimpleNamespace(
+                            descriptor=SimpleNamespace(id=role.partition("@")[0], output=REVIEW), sha256="1" * 64,
+                        ))
     if worker_choices:
         from wairu.tui import route_picker
 
@@ -1009,9 +1015,8 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
         monkeypatch.setattr(route_picker, "worker_effort_choices", lambda *_args, **_kwargs: ("default", "high"))
         monkeypatch.setattr(route_picker, "detached_route_choice",
                             lambda _session, provider, model, *, effort, **_: RouteChoice(provider, model, effort))
-        monkeypatch.setattr("wairu.sessions.swarm_roles.worker_catalog", lambda _: [{"id": "pack/roles/reviewer"}])
-        monkeypatch.setattr("wairu.sessions.swarm_roles.bind_worker",
-                            lambda _, role: SimpleNamespace(descriptor=SimpleNamespace(id=role), sha256="1" * 64))
+        monkeypatch.setattr("wairu.sessions.swarm_roles.worker_catalog",
+                            lambda _: [{"id": "pack/roles/reviewer", "output": REVIEW}])
     backend = HeadlessBackend(HeadlessConfig(Size(100, 24)))
     host = WairuAvui(session, backend)
     run = asyncio.create_task(host.run())

@@ -86,6 +86,7 @@ main()
 def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, launch_form):
     from benchmarks import replacement as fixture
 
+    coder = "wairu/subagents/roles/worktree-coder"
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     (origin / "source.txt").write_text("original\n")
@@ -112,6 +113,10 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
                     return "Read-only reviewer verified. GOAL_COMPLETE"
                 return "outside", "read_file_lines", {"path": str(checkout / "source.txt")}
             assert "patch_file" in names
+            instruction = next(message["content"] for message in messages if message["role"] == "system")
+            assert "Read the assigned source before editing" in instruction
+            assert "Your editable paths are ['source.txt']" in instruction
+            assert names <= {"read_file_lines", "patch_file", "edit_file", "patch_files"}
             if any("Inspect your saved checkout" in user for user in users):
                 if pair := fixture.native_feedback(messages, "follow-read"):
                     assert "writer output" in pair[-1][1]
@@ -147,11 +152,13 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
             "description": "Operator review", "prompt_template": "{{item}}",
             "items": ["Review the origin", "Edit your assigned source"],
             "model": f"deepseek:{fixture.MODEL}", "member_worktrees": [None, assignment],
+            "member_roles": [None, coder],
         }))
         run = ["swarm", "run", "--request-id", uuid.uuid4().hex]
         forms = {"manifest": ["--manifest", str(manifest)],
                  "typed": ["--task", "Review the origin", "--task", "Edit your assigned source",
-                           "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"2={assignment}"]}
+                           "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"2={assignment}",
+                           "--member-role", f"2={coder}"]}
         command([*run, *forms[launch_form]], cut=True)
         assert (checkout / "source.txt").read_text() == "writer output\n"
         assert (origin / "source.txt").read_text() == "original\n"
@@ -161,6 +168,7 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
         reader, writer = roster["members"]
         assert reader.get("generation", 1) == 1 and writer["generation"] == 2
         assert writer["worktree"]["assignment"] == assignment and writer["state"] == "completed"
+        assert writer["role"]["id"] == coder and writer["role"]["worktree_assignment"] == assignment
         requests = len(script.requests)
         equivalent = forms["manifest" if launch_form == "typed" else "typed"]
         replay = command([*run, *equivalent])
@@ -169,6 +177,7 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
         [continued] = follow["members"]
         assert continued["agent_id"] == writer["agent_id"] and continued["worktree"]["assignment"] == assignment
         assert continued["state"] == "completed"
+        assert continued["role"] == writer["role"]
 
     assert not script.failures
 

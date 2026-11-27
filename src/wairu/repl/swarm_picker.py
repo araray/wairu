@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 
 from wairu.sessions.swarm_presets import browse_swarm_presets
+from wairu.sessions.swarm_roles import WORKTREE_ROLE
 
 
 @dataclass(frozen=True)
@@ -53,13 +54,17 @@ def inspect_swarm_choices(session, args: str) -> tuple[tuple[SwarmChoice, ...], 
             continue
         missing = role["missing_runes"]
         problem = ""
+        writer = role["output"] == WORKTREE_ROLE
         if not role["available"]:
             problem = ("Required reader runes · " + ", ".join(missing) if missing else
                        "This session grants none of this role's workspace readers.")
+        elif writer and "--worktree" not in options:
+            problem = "Use /swarm pick --worktree ASSIGNMENT_ID to grant a checkout for this coding role."
         label = f"Role · {role['name']} · {role_id}"
         detail = [f"{role_id} · version {role['version']} · {role['layer']}",
                   f"Role revision {role['sha256']}",
-                  "Allow the parent to choose this role for fresh read-only assignments."]
+                  ("Allow the parent to choose this role for fresh worktree assignments." if writer else
+                   "Allow the parent to choose this role for fresh read-only assignments.")]
         if "reader_tools" in role:
             detail.insert(1, "Readers · " + (", ".join(role["reader_tools"]) or "none"))
         if problem:

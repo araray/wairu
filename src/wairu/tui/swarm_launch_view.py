@@ -244,6 +244,8 @@ class SwarmLaunchView(Stack):
             role = self.role_overrides.get(task, self.launch.flags.role)
             if checkout := self.worktree_overrides.get(task):
                 detail = f"Writer · {Path(checkout['path']).name}"
+                if assigned_role := self.role_overrides.get(task):
+                    detail += f" · {assigned_role.partition('@')[0]}"
             else:
                 detail = role.split("@", 1)[0] if role else "Read-only"
             labels.append(f"{route or 'Choose model'} · {detail}")
@@ -613,21 +615,21 @@ class SwarmLaunchView(Stack):
         self.selection.set_text(self._selection_text())
 
     def _open_roles(self, index):
-        from wairu.sessions.swarm_roles import worker_catalog
+        from wairu.sessions.swarm_roles import WORKTREE_ROLE, worker_catalog
 
-        if self.worker_tasks[index] in self.worktree_overrides:
-            self.roster_hint.set_text("Choose Read-only with F4 before assigning a review role.")
-            return
         runtime = getattr(self.launch.session, "_grimoire_runtime", None)
+        writing = self.worker_tasks[index] in self.worktree_overrides
         try:
-            roles = worker_catalog(runtime)
+            roles = [row for row in worker_catalog(runtime) if (row["output"] == WORKTREE_ROLE) == writing]
         except ValueError as exc:
             self.roster_hint.set_text(plain_output(str(exc)))
             return
         self.choice_worker = index
-        self.choice_values = [None, None, *(role["id"] for role in roles)]
+        defaults = ["Standard writer"] if writing else ["Use launch role", "No role"]
+        role_ids = [role["id"] for role in roles]
+        self.choice_values = [None] * len(defaults) + role_ids
         self._show_options(f"Choose role for worker {index + 1}", "Enter selects role · Esc worker list",
-                           ["Use launch role", "No role", *self.choice_values[2:]])
+                           [*defaults, *role_ids])
 
     def _open_profiles(self, index):
         profiles = self.launch.reviewed_preset["workers"]
@@ -885,7 +887,7 @@ class SwarmLaunchView(Stack):
                 if any(worktrees):
                     options["reviewed_worktrees"] = worktrees
                 if any(worktrees) or any(task in self.role_overrides for task in tasks):
-                    options["member_roles"] = [None if checkout else self.role_overrides.get(task, self.launch.flags.role)
+                    options["member_roles"] = [self.role_overrides.get(task, None if checkout else self.launch.flags.role)
                                                for task, checkout in zip(tasks, worktrees, strict=True)]
             receipt = await asyncio.to_thread(self.launch.submit, tasks, **options)
         except (OSError, ValueError, sqlite3.Error) as exc:

@@ -508,6 +508,7 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
     from replacement_interactive import Peer
 
     origin, checkout = tmp_path / "origin", tmp_path / "writer-checkout"
+    coder = "wairu/subagents/roles/worktree-coder"
     origin.mkdir()
     (origin / "source.txt").write_text("before\n")
     replacement.git(origin, "init", "-q", "-b", "main")
@@ -531,6 +532,7 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
                 assert "patch_file" not in tools
                 return "Verified read-only scope. GOAL_COMPLETE"
             assert "patch_file" in tools
+            assert "Read the assigned source before editing" in messages[0]["content"]
             if replacement.native_feedback(messages, "apply"):
                 return "Edited my checkout. GOAL_COMPLETE"
             if pair := replacement.native_feedback(messages, "read"):
@@ -571,6 +573,10 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
             peer.terminal(b"writer-checkout")
             peer.send(b"\x1b[B\r")
             peer.terminal(b"Writer \xc2\xb7 writer-checkout")
+            peer.send(b"\x1bOR")  # F3
+            peer.terminal(coder.encode())
+            peer.send(b"\x1b[B\r")
+            peer.terminal(b"Writer \xc2\xb7 writer-checkout")
             peer.send(b"\x1b")
             peer.terminal(b"1 with worker choices")
 
@@ -589,6 +595,7 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
             assert finished["returncode"] == 0, jobs.read(job["id"], "stderr", 0, 4096)
             writer, reviewer = read_swarm(journal, jobs.workspace, job["swarm_batch"])["members"]
             assert writer["worktree"]["assignment"] == assignment and writer["state"] == "completed"
+            assert writer["role"]["id"] == coder
             assert "worktree" not in reviewer and reviewer["state"] == "completed"
             assert (checkout / "source.txt").read_text() == "after\n"
             (checkout / "source.txt").write_text("later owner edit\n")
