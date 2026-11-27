@@ -5301,6 +5301,24 @@ under its original budget, with a separate subtotal for its workers. During
 streaming, the report appears in a scrollable pane. Press Escape to hide it and
 keep reading the live response.
 
+#### Compare two recorded turns
+
+`/usage compare` compares the two most recently closed turns in the current
+conversation. Use `/usage compare LEFT_TURN RIGHT_TURN` to select a pair,
+including a turn with work still pending. From the shell,
+`wairu turn compare LEFT_TURN RIGHT_TURN --json` also supports comparisons
+across conversations and headless runs in the same workspace.
+
+The report reads both turns at one journal snapshot and shows their receipt
+cursors. It includes admitted and serving routes, model request and tool
+outcomes, required checks, recorded wall time, first streamed text, provider
+token counts, and spending. Provider fees and local ledger values have
+separate rows. Token totals and peak input include provider-reported samples.
+The coverage beside each metric shows measured and possible observations.
+Wairu computes right-minus-left changes for closed turns with full coverage
+for that metric. Journal timing can include time spent offline during recovery.
+The comparison works without connecting to a model provider.
+
 #### Ask a side question
 
 `/btw [QUESTION]` opens a temporary conversation from a snapshot of the main

@@ -152,6 +152,25 @@ def turn_usage(
         typer.echo("\n".join(f"{label}: {value}" for label, value in rows))
 
 
+@app.command("compare")
+def turn_compare(
+    left: str = typer.Argument(..., metavar="LEFT_TURN"),
+    right: str = typer.Argument(..., metavar="RIGHT_TURN"),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Compare timing, tokens, and spending for two recorded turns in this workspace."""
+    from wairu.sessions.turn_comparison import read_turn_comparison, turn_comparison_rows
+
+    try:
+        report = read_turn_comparison(default_journal(), str(Path.cwd().resolve()), (left, right))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if json_output:
+        typer.echo(json.dumps(report, ensure_ascii=False))
+    else:
+        typer.echo("\n".join(f"{label}: {value}" for label, value in turn_comparison_rows(report)))
+
+
 @app.command("tools")
 def turn_tools(
     turn_id: str,

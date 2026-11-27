@@ -2636,12 +2636,13 @@ class REPLCommandHandler:
 
     @command(
         "usage",
-        options=("session", "recorded", "run", "last", "turn", "budget", "budget list", "account"),
+        options=("session", "recorded", "run", "last", "turn", "compare", "budget", "budget list", "account"),
         help=(
             "Show token, caching, context and cost coverage\n"
             "/usage [session|run|last]    Saved conversation, process, or latest turn\n"
             "/usage recorded           Read this conversation's journaled model steps\n"
             "/usage turn TURN_ID        Inspect a recorded turn in this conversation\n"
+            "/usage compare [LEFT RIGHT]   Compare two turns in this conversation, newest two by default\n"
             "/usage {last|turn TURN_ID} --attempts [--before RECEIPT] [--limit N]   Usage by model request\n"
             "/usage budget [BUDGET_ID|list]   Inspect workspace spending by workload\n"
             "/usage account [INSTANCE]  Query the provider for an account balance"

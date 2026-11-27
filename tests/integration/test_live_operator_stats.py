@@ -165,6 +165,7 @@ def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatc
             peer.terminal(b"Enter sends")
             peer.send(b"Reply with the fixture answer.\r")
             peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"turn 1")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
         with Peer(command, env, tmp_path, 45, tmp_path / "latency.log") as peer:
@@ -179,12 +180,27 @@ def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatc
             peer.send(b"/usage last --attempts\r")
             peer.terminal(b"First streamed text")
             peer.terminal(b"from dispatch")
+            peer.send(b"/model deepseek:deepseek-v4-pro\r")
+            peer.terminal(b"Route selected")
+            peer.send(b"Repeat the fixture answer on the new route.\r")
+            peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"turn 2")
+            peer.send(b"/usage compare\r")
+            peer.terminal(b"Left turn")
+            peer.terminal(b"Right serving routes")
+            peer.terminal(b"deepseek:deepseek-v4-pro")
+            peer.terminal(b"First streamed text p50")
+            peer.terminal(b"Peak input per request")
+            peer.terminal(b"20 (1/1)")
+            assert len(model.requests) == 2
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
-    [capture] = captures.glob("*.jsonl")
-    timing = inspect_trace_timing(capture)["categories"]
-    assert 0 < timing["first_stream_text"]["wall_ns"] <= timing["model_request"]["wall_ns"]
-    assert len(model.requests) == 1 and not model.failures
+    captured = list(captures.glob("*.jsonl"))
+    assert len(captured) == 2
+    for capture in captured:
+        timing = inspect_trace_timing(capture)["categories"]
+        assert 0 < timing["first_stream_text"]["wall_ns"] <= timing["model_request"]["wall_ns"]
+    assert len(model.requests) == 2 and not model.failures
 
 
 def test_avui_usage_keeps_an_interrupted_spending_hold_after_switching_budgets(tmp_path, monkeypatch):

@@ -231,60 +231,67 @@ def _first_text_stats(db, turn, requests):
 
 
 def _read_turn_usage(journal, workspace, parent, turn_id):
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            return turn_usage_in(db, journal, workspace, parent, turn_id)
+    except (FileNotFoundError, UninitializedJournal):
+        return None
+
+
+def turn_usage_in(db, journal, workspace, parent, turn_id):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.tool_inventory_receipts import recorded_tool_activity_in
     from wairu.sessions.turn_recovery import describe_recovery_phase, turn_recovery_in
 
-    try:
-        with journal.transaction() as db:
-            db.execute("BEGIN")
-            if parent is None:
-                row = db.execute(
-                    "SELECT id, parent FROM streams WHERE workspace=? AND category='coding' AND id=?",
-                    (workspace, turn_id),
-                ).fetchone()
-            else:
-                row = conversation_turn(db, workspace, parent, turn_id)
-            if row is None:
-                return None
-            turn = CodingReceipts(journal, workspace, row["id"], parent=row["parent"])
-            turn.load_in(db)
-            snapshot = turn_recovery_in(db, turn, live=turn.claimed())
-            request_records = model_request_records(db, turn, snapshot, include_timing=True)
-            requests = Counter(record["state"] for record in request_records)
-            model_timing = summarize_intervals(
-                record.get("receipt_elapsed_us") for record in request_records if "boundary_sequence" in record
-            )
-            stamps = dict(db.execute("SELECT seq, at FROM events WHERE stream=? AND seq<=?", (turn.id, turn.tail)))
-            journal_span = journal_elapsed_us(stamps.get(1), stamps.get(turn.tail)) if turn.tail > 1 else None
-            tool_activity, tool_windows = recorded_tool_activity_in(db, turn, live=snapshot["coordinator_active"], stamps=stamps)
-            wall_timing = covered_turn_timing(stamps, turn.tail, {
-                "model_request": [(row["request_sequence"], row.get("boundary_sequence")) for row in request_records],
-                "approval_wait": tool_windows["approval_wait_us"],
-                "effect_to_result": tool_windows["effect_to_result_us"],
-            })
-            tools = []
-            for result in turn.results.values():
-                if "provider_tool_usage" in result:
-                    tool, calls = read_tool_usage(result)
-                    tools.extend((tool, call) for call in calls)
-            check = snapshot.get("required_check")
-            return {
-                "turn_id": turn.id, "through_seq": turn.tail, "phase": describe_recovery_phase(snapshot),
-                "recorded_route": snapshot.get("recorded_route"),
-                "session_id": turn.opened.get("llmcore_session_id"), "parent_session": row["parent"],
-                "steps": list(_model_steps(db, turn)),
-                "model_requests": requests,
-                "model_request_timing": model_timing, "journal_span_us": journal_span,
-                "wall_timing": wall_timing, "first_stream_text_timing": _first_text_stats(db, turn, request_records),
-                "tool_activity": tool_activity,
-                **({"required_check": check} if check else {}),
-                **({"tool_round_limit_reached": limit} if (limit := turn.tool_round_limit_reached) is not None else {}),
-                "pending_reply": pending_saved_reply(turn, snapshot) if requests.get("unconfirmed") else None,
-                "tools": tools, "budget_id": turn.budget_id, "spending": snapshot.get("spending"),
-            }
-    except (FileNotFoundError, UninitializedJournal):
+    if parent is None:
+        row = db.execute(
+            "SELECT id, parent FROM streams WHERE workspace=? AND category='coding' AND id=?",
+            (workspace, turn_id),
+        ).fetchone()
+    else:
+        row = conversation_turn(db, workspace, parent, turn_id)
+    if row is None:
         return None
+    turn = CodingReceipts(journal, workspace, row["id"], parent=row["parent"])
+    turn.load_in(db)
+    snapshot = turn_recovery_in(db, turn, live=turn.claimed())
+    request_records = model_request_records(db, turn, snapshot, include_timing=True)
+    requests = Counter(record["state"] for record in request_records)
+    model_timing = summarize_intervals(
+        record.get("receipt_elapsed_us") for record in request_records if "boundary_sequence" in record
+    )
+    stamps = dict(db.execute("SELECT seq, at FROM events WHERE stream=? AND seq<=?", (turn.id, turn.tail)))
+    journal_span = journal_elapsed_us(stamps.get(1), stamps.get(turn.tail)) if turn.tail > 1 else None
+    tool_activity, tool_windows = recorded_tool_activity_in(db, turn, live=snapshot["coordinator_active"], stamps=stamps)
+    wall_timing = covered_turn_timing(stamps, turn.tail, {
+        "model_request": [(row["request_sequence"], row.get("boundary_sequence")) for row in request_records],
+        "approval_wait": tool_windows["approval_wait_us"],
+        "effect_to_result": tool_windows["effect_to_result_us"],
+    })
+    tools = []
+    for result in turn.results.values():
+        if "provider_tool_usage" in result:
+            tool, calls = read_tool_usage(result)
+            tools.extend((tool, call) for call in calls)
+    check = snapshot.get("required_check")
+    closing = turn.closed or {}
+    return {
+        "turn_id": turn.id, "through_seq": turn.tail, "phase": describe_recovery_phase(snapshot),
+        "closed": turn.closed is not None, "tool_stop": closing.get("tool_stop"),
+        "output_truncated": closing.get("output_truncated", False),
+        "recorded_route": snapshot.get("recorded_route"),
+        "session_id": turn.opened.get("llmcore_session_id"), "parent_session": row["parent"],
+        "steps": list(_model_steps(db, turn)),
+        "model_requests": requests,
+        "model_request_timing": model_timing, "journal_span_us": journal_span,
+        "wall_timing": wall_timing, "first_stream_text_timing": _first_text_stats(db, turn, request_records),
+        "tool_activity": tool_activity,
+        **({"required_check": check} if check else {}),
+        **({"tool_round_limit_reached": limit} if (limit := turn.tool_round_limit_reached) is not None else {}),
+        "pending_reply": pending_saved_reply(turn, snapshot) if requests.get("unconfirmed") else None,
+        "tools": tools, "budget_id": turn.budget_id, "spending": snapshot.get("spending"),
+    }
 
 
 def _verify_reply_boundary(journal, workspace, parent, candidate, reply):

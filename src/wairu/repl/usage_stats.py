@@ -38,6 +38,20 @@ class TerminalActivity:
 async def usage_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
     """Load independent saved-history and live dispatch counters."""
     fields = args.split()
+    if fields and fields[0].casefold() == "compare":
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.turn_comparison import read_turn_comparison, turn_comparison_rows
+
+        parent = _text(session.get_session_info().get("session_id"))
+        if not parent or len(fields) not in (1, 3):
+            raise ValueError("Use /usage compare [LEFT_TURN RIGHT_TURN] in a recorded conversation.")
+        try:
+            report = await asyncio.to_thread(
+                read_turn_comparison, default_journal(), str(Path.cwd().resolve()), fields[1:], parent=parent,
+            )
+        except (OSError, sqlite3.Error):
+            raise ValueError("Could not read the local turn comparison.") from None
+        return turn_comparison_rows(report)
     if fields and fields[0].lower() == "account":
         from wairu.repl.account_balance import account_balance_rows
 
@@ -64,7 +78,7 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
     scope = args.strip().lower()
     if scope not in {"", "session", "run", "last", "recorded"}:
         raise ValueError("Use /usage [session|run|last|recorded], /usage {last|turn TURN_ID} [--attempts], "
-                         "/usage budget [BUDGET_ID|list], or /usage account [INSTANCE].")
+                         "/usage compare [LEFT RIGHT], /usage budget [BUDGET_ID|list], or /usage account [INSTANCE].")
 
     if scope == "recorded":
         client = getattr(session, "_llmcore", None)

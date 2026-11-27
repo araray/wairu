@@ -689,6 +689,80 @@ def test_wall_time_counts_shared_windows_once():
     assert timing["categories"]["effect_to_result"]["open"] == 1
 
 
+async def test_turn_comparison_compares_exact_receipts_and_marks_partial_samples(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from wairu.cli.commands.turn import app
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.turn_comparison import read_turn_comparison
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+    monkeypatch.setattr("wairu.cli.commands.turn.default_journal", lambda: journal)
+
+    async def add(route, offsets, *, source="provider-reported", state="closed", parent="owner", directory=workspace):
+        turn = CodingReceipts(journal, directory, parent=parent)
+        await turn.open_interactive(llmcore_session_id=parent, display_prompt="fixture-private-question",
+                                    provider="deepseek", model=route)
+        await turn.add("attempt.started", "0", step=0)
+        if state == "closed":
+            await turn.add("attempt.settled", "0", step=0, text="fixture-private-answer", calls=[], model_usage={
+                "version": 1, "source": source, "fields": {
+                    "provider": "deepseek", "configured_instance": "review", "model": route,
+                    "prompt_tokens": offsets[2] * 10, "completion_tokens": 5,
+                    "reported_cost_usd": offsets[2] * .001,
+                },
+            })
+            await turn.add("turn.closed", "", response="fixture-private-answer")
+        with journal.transaction(write=True) as db:
+            db.executemany("UPDATE events SET at=? WHERE stream=? AND seq=?", [
+                (f"2026-11-26T12:00:{second:02}+00:00", turn.id, sequence)
+                for sequence, second in enumerate(offsets, 1)
+            ])
+        return turn.id
+
+    left = await add("model-a", (0, 1, 2, 4))
+    right = await add("model-b", (0, 1, 4, 5))
+    other = await add("other-session", (0, 2, 3, 4), parent="neighbor")
+    far = await add("other-workspace", (0, 2, 3, 4), directory="/another-checkout")
+    compare = read_turn_comparison(journal, workspace, parent="owner")
+    assert (compare["left"]["turn_id"], compare["right"]["turn_id"]) == (left, right)
+    assert compare["deltas"]["journal_span_us"] == 1_000_000
+    assert compare["deltas"]["request_wall_us"] == 2_000_000
+    assert compare["deltas"]["provider_input_tokens"] == 20
+    assert compare["deltas"]["peak_provider_input_tokens"] == 20
+    assert compare["deltas"]["reported_fees_usd"] == pytest.approx(.002)
+    assert "provider_cache_read_tokens" not in compare["deltas"] and "first_text_p50_ns" not in compare["deltas"]
+    assert compare["right"]["serving_routes"] == [
+        {"instance": "review", "model": "model-b", "reported_model": None, "steps": 1},
+    ]
+
+    client = StoredUsage()
+    rows = dict(await usage_rows(session(client, _record_coding_turns=True), "compare"))
+    assert rows["Provider input tokens"] == "20 (1/1) → 40 (1/1) · +20"
+    assert rows["Journal span"] == "4.00 s (1/1) → 5.00 s (1/1) · +1.00 s"
+    assert not client.session_reads and not client.price_checks
+    cli = await asyncio.to_thread(CliRunner().invoke, app, ["compare", left, right, "--json"])
+    assert cli.exit_code == 0, cli.output
+    assert json.loads(cli.output) == compare and "fixture-private" not in cli.output
+    estimate = await add("estimate", (0, 1, 3, 5), source="locally estimated")
+    known = read_turn_comparison(journal, workspace, (right, estimate), parent="owner")
+    assert known["right"]["usage_sources"] == {"locally estimated": 1}
+    assert known["right"]["metrics"]["provider_input_tokens"] == {"value": None, "measured": 0, "possible": 1}
+    assert "provider_input_tokens" not in known["deltas"]
+    pending = await add("model-c", (0, 3), state="pending")
+    partial = read_turn_comparison(journal, workspace, (left, pending), parent="owner")
+    assert partial["right"]["metrics"]["request_wall_us"] == {"value": None, "measured": 0, "possible": 1}
+    assert partial["right"]["model_requests"] == {"unconfirmed": 1} and partial["deltas"] == {}
+    assert read_turn_comparison(journal, workspace, parent="owner")["right"]["turn_id"] == estimate
+    with pytest.raises(ValueError, match="belong to this conversation"):
+        await usage_rows(session(), f"compare {right} {other}")
+    with pytest.raises(ValueError, match="belong to this workspace"):
+        read_turn_comparison(journal, workspace, (right, far))
+    assert read_turn_comparison(journal, workspace, (left, other))["right"]["turn_id"] == other
+
+
 async def test_recorded_conversation_usage_survives_missing_store_and_route_switch(tmp_path, monkeypatch):
     from typer.testing import CliRunner
 
