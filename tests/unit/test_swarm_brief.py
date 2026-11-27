@@ -7,6 +7,7 @@ from wairu.cli.commands.swarm import app
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_brief import read_swarm_brief, swarm_brief_command
 from wairu.sessions.swarm_receipts import SwarmReceipts
+from wairu.sessions.swarm_view import WorkerResultRef
 from wairu.subagents import SubagentResult
 
 
@@ -48,6 +49,13 @@ async def test_swarm_brief_includes_failed_and_pending_workers_without_reusing_o
     assert "> Check the old parsing rule." in result.output
     assert "Storage" not in result.output
     assert len(journal.events(workspace, "swarm", batch.id)) == 7
+
+    reviewed = read_swarm_brief(journal, workspace, batch.id, refs=(WorkerResultRef(batch.id, 1, 1, 2),))
+    assert "> Check the old parsing rule." in reviewed and "Storage" not in reviewed
+    with pytest.raises(ValueError, match="selected report has changed"):
+        read_swarm_brief(journal, workspace, batch.id, refs=(WorkerResultRef(batch.id, 1, 1, 3),))
+    with pytest.raises(ValueError, match="Choose saved reports"):
+        read_swarm_brief(journal, workspace, batch.id, refs=())
 
     with pytest.raises(ValueError, match="Choose each member generation once"):
         read_swarm_brief(journal, workspace, batch.id, ["2", "2@1"])

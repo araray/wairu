@@ -3464,19 +3464,19 @@ class WairuAvui:
             self._leave_roster_for_chat(roster)
             self.notices.announce("Swarm finding added to draft · Enter sends")
 
-    def _request_roster_brief(self, roster):
+    def _request_roster_brief(self, roster, refs):
         if self._closing or self.swarm_roster is not roster:
             return
         if self.inspection is not None and not self.inspection.done():
             roster.status.set_text("Inspection in progress")
             return
-        self.inspection = asyncio.create_task(self._stage_roster_brief(roster, self.composer.value))
+        self.inspection = asyncio.create_task(self._stage_roster_brief(roster, self.composer.value, refs))
 
-    async def _stage_roster_brief(self, roster, draft):
+    async def _stage_roster_brief(self, roster, draft, refs):
         from wairu.sessions.swarm_brief import SYNTHESIS_INSTRUCTION, read_swarm_brief
 
         try:
-            brief = await asyncio.to_thread(read_swarm_brief, roster.journal, roster.workspace, roster.batch)
+            brief = await asyncio.to_thread(read_swarm_brief, roster.journal, roster.workspace, roster.batch, refs=refs)
         except (OSError, ValueError, sqlite3.Error) as exc:
             roster.status.set_text(plain_output(str(exc)))
             return

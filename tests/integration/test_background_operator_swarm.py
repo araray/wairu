@@ -409,10 +409,15 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
             if prompt == f"Task: {assignment}":
                 assert "Trace the changed behavior" in body["messages"][0]["content"]
                 return findings[self.index] + " GOAL_COMPLETE"
-            assert self.index == 0 and all(prompt.count(f"> {finding}") == 1 for finding in findings)
+            assert self.index == 0
+            if git_review:
+                assert all(prompt.count(f"> {finding}") == 1 for finding in findings)
+            else:
+                assert findings[0] not in prompt and prompt.count(f"> {findings[1]}") == 1
+                assert f"Member 2 · generation 1 · completed · receipt #{read['members'][1]['result_sequence']}" in prompt
             if staged:
                 assert "Focus · Which regression should block release?" in prompt
-            return "Both routed findings reached chat."
+            return "The reviewed findings reached chat."
 
     primary, alternative = Review(0), Review(1)
     with replacement.serve(primary) as base, replacement.serve(alternative) as alternate_base:
@@ -474,12 +479,15 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
             else:
                 peer.send(f"/swarm watch {batch}\r".encode())
                 peer.terminal(b"a Brief to chat")
+                # Mark the second worker, then focus the first before staging.
+                peer.send(b"\x1b[B\x1b[B \x1b[A")
+                peer.read("the marked reviewer")
             if not staged:
                 peer.send(b"a")
             peer.terminal(f"> {findings[-1]}".encode())
             assert len(primary.requests) == len(alternative.requests) == 1
             peer.send(b"\r")
-            peer.terminal(b"Both routed findings reached chat.")
+            peer.terminal(b"The reviewed findings reached chat.")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
     assert len(primary.requests) == 2 and len(alternative.requests) == 1

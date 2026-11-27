@@ -1862,10 +1862,12 @@ Each quote includes its batch, member, generation, receipt and page. Press
 `F7` from the chat composer to browse tasks while keeping the current draft.
 Edit the draft as needed and press Enter to send it.
 
-To synthesize an entire review, press **a** in `/swarm watch BATCH` or run
-`/swarm brief BATCH`. AVUI stages a chat draft with an excerpt from each saved
-report, its worker generation and result receipt, and the state of workers
-whose reports are still pending. Add `--focus "Which issues block release?"`
+To synthesize an entire review, select the batch in `/swarm watch BATCH` and
+press **a**, or run `/swarm brief BATCH`. In the roster, focus one worker or
+mark several with Space to stage just their saved reports. The draft includes
+an excerpt, worker generation and result receipt for each saved report. A
+whole-batch brief also shows which workers are still pending. Add `--focus
+"Which issues block release?"`
 to set the review question. Repeat `--member N[@GENERATION]` to compare selected
 workers or earlier results. `wairu swarm brief BATCH` prints the same prompt
 for use outside AVUI. The brief uses the local journal. In AVUI, edit it before

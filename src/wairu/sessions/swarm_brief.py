@@ -9,6 +9,7 @@ from uuid import UUID
 from wairu.sessions.journal import default_journal
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_view import (
+    WorkerResultRef,
     clip_swarm_text,
     parse_worker_result_selector,
     select_worker_attempt,
@@ -23,17 +24,26 @@ SYNTHESIS_INSTRUCTION = (
 )
 
 
-def read_swarm_brief(journal, workspace, batch: str, members=()) -> str:
+def read_swarm_brief(journal, workspace, batch: str, members=(), *,
+                     refs: tuple[WorkerResultRef, ...] | None = None) -> str:
     """Include the selected generations and give each saved report room in the draft."""
     try:
         batch = UUID(batch).hex
     except ValueError:
         raise ValueError("Use a complete swarm batch ID.") from None
-    if len(members) > 128:
+    if len(members) > 128 or (refs is not None and len(refs) > 128):
         raise ValueError("Choose at most 128 member generations.")
     roster = read_swarm(journal, workspace, batch, include_result_sequences=True)
-    selected = [select_worker_attempt(roster, *parse_worker_result_selector(member)) for member in members]
-    if not selected:
+    if refs is not None:
+        if not refs or members or any(ref.batch != batch for ref in refs):
+            raise ValueError("Choose saved reports from this swarm.")
+        selected = [select_worker_attempt(roster, ref.ordinal, ref.generation) for ref in refs]
+        if any(worker_result_ref(batch, member["ordinal"], attempt) != ref
+               for ref, (member, attempt) in zip(refs, selected, strict=True)):
+            raise ValueError("A selected report has changed. Inspect its receipt again.")
+    elif members:
+        selected = [select_worker_attempt(roster, *parse_worker_result_selector(member)) for member in members]
+    else:
         selected = [(member, member) for member in roster["members"]]
     positions = [(member["ordinal"], attempt.get("generation", 1)) for member, attempt in selected]
     if len(set(positions)) != len(positions):

@@ -750,7 +750,12 @@ class SwarmInspector(AgentTaskActionService):
             self._queue_dispatch(action, lambda *_: None)
         elif (self.stage_brief is not None and key == "a" and self.tree_view is None
               and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}):
-            asyncio.get_running_loop().call_soon(self.stage_brief, self)
+            try:
+                refs = self.brief_refs()
+            except ValueError as exc:
+                self.status.set_text(str(exc))
+            else:
+                asyncio.get_running_loop().call_soon(self.stage_brief, self, refs)
         elif (key == "R" and self._can_reuse(self.last_roster) and self.tree_view is None
               and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}):
             asyncio.get_running_loop().call_soon(self.reuse_roster, self)
@@ -887,6 +892,21 @@ class SwarmInspector(AgentTaskActionService):
     def _selected_result(self, node_id):
         node = next((item for item in self.last_roster["nodes"] if item["id"] == node_id), None)
         return self._result_ref(node) if node else None
+
+    def brief_refs(self):
+        """Capture the report receipts shown for the marked workers or focused node."""
+        focused = self.graph.selected_node
+        if self.last_roster is None or focused is None:
+            raise ValueError("Choose the swarm or a worker with a saved report.")
+        marked = set(self.graph.selected_task_ids)
+        if not marked and focused.task_id == self.batch:
+            return None
+        selected = marked or {focused.task_id}
+        refs = tuple(ref for node in self.last_roster["nodes"] if node["id"] in selected
+                     and (ref := self._result_ref(node)) is not None)
+        if len(refs) != len(selected):
+            raise ValueError("Select only workers with saved reports.")
+        return refs
 
     def _open_council_findings(self):
         target = self.graph.selected_node
@@ -1502,7 +1522,7 @@ class SwarmInspector(AgentTaskActionService):
         if _DISPATCH in optional and (action := view.get("dispatch_action")):
             shortcuts.insert(0, f"P {action.capitalize()} dispatch")
         if self.stage_brief is not None:
-            shortcuts.append("a Brief to chat")
+            shortcuts.append("a Brief to chat (selection)")
         if self._can_reuse(view):
             shortcuts.insert(0, "R Reuse assignments")
         if view.get("council_receipts"):
