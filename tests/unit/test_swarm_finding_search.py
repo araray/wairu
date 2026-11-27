@@ -40,7 +40,10 @@ async def test_find_saved_worker_preserves_scope_page_and_receipt_after_retry(tm
     await batch.record("close", "batch.closed", {"state": "partial"})
     batch.generation = 2
     await batch.record("resume", "batch.resumed", {"ordinals": [1]})
-    await batch.member_event(1, SubagentResult(ok=True, summary="Ação concluída na segunda revisão."))
+    journal.append(stream=batch.id, workspace=workspace, parent=batch.parent, category="swarm",
+                   expected_tail=batch.tail, command="legacy-result", kind="member.result", body={
+                       "ordinal": 1, "result": {"ok": True, "summary": "Ação concluída na segunda revisão."},
+                   })
 
     older = search_swarm_findings(journal, workspace, first.query, before=first.next_before)
     [hit] = older.hits

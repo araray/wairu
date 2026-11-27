@@ -74,7 +74,13 @@ def search_swarm_findings(journal, workspace, query, *, batch=None, before=None)
             rows = db.execute("""
                 SELECT e.rowid AS position, e.stream AS batch, e.seq AS receipt,
                        json_extract(e.body,'$.ordinal') AS ordinal,
-                       coalesce(json_extract(e.body,'$.generation'),1) AS generation,
+                       coalesce(json_extract(e.body,'$.generation'), (
+                           SELECT json_extract(retry.body,'$.generation')
+                           FROM events retry JOIN json_each(retry.body,'$.ordinals') selected
+                           WHERE retry.stream=e.stream AND retry.seq<e.seq AND retry.kind='batch.resumed'
+                               AND selected.value=json_extract(e.body,'$.ordinal')
+                           ORDER BY retry.seq DESC LIMIT 1
+                       ), 1) AS generation,
                        json_extract(e.body,'$.result.summary') AS summary
                 FROM events e JOIN streams s ON s.id=e.stream
                 JOIN events opening ON opening.stream=s.id AND opening.seq=1 AND opening.kind='batch.opened'
