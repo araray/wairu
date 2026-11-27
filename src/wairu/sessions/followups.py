@@ -24,6 +24,20 @@ class Followup:
     image_count: int = 0
 
 
+@dataclass(frozen=True)
+class FollowupSnapshot:
+    entries: tuple[Followup, ...] = ()
+    held: bool = False
+
+    @property
+    def paused(self):
+        return self.held or bool(self.entries and self.entries[0].state == "paused")
+
+    def require(self, expected):
+        if self != expected:
+            raise JournalConflict("The follow-up queue changed. Review the current list and try again.")
+
+
 class StaleFollowup(JournalConflict):
     """The selected entry can no longer start as reviewed."""
 
@@ -113,7 +127,7 @@ def parse_queue_command(arguments):
             raise ValueError("Use /queue add TEXT to add a follow-up.")
         return "add", "", head[1]
     parts = arguments.split(maxsplit=2)
-    if len(parts) == 1 and action in {"list", "pause", "resume"}:
+    if len(parts) == 1 and action in {"list", "manage", "pause", "resume"}:
         return action, "", None
     if len(parts) == 2 and action == "remove":
         return action, parts[1], None
@@ -125,7 +139,7 @@ def parse_queue_command(arguments):
                 and 1 <= int(position) <= MAX_FOLLOWUPS):
             raise ValueError(f"Use a queue position from 1 to {MAX_FOLLOWUPS}.")
         return action, parts[1], int(position)
-    raise ValueError("Use /queue [list|add TEXT|pause|resume|remove ID|move ID POSITION|edit ID [TEXT]]")
+    raise ValueError("Use /queue [list|manage|add TEXT|pause|resume|remove ID|move ID POSITION|edit ID [TEXT]]")
 
 
 def validate_followup_prompt(text):
@@ -184,6 +198,15 @@ class ConversationFollowups:
         except (FileNotFoundError, UninitializedJournal):
             return False
 
+    def snapshot(self):
+        try:
+            with self.journal.transaction() as db:
+                db.execute("BEGIN")
+                entries = tuple(_entries(db, *self.scope)) if _exists(db) else ()
+                return FollowupSnapshot(entries, _held(db, *self.scope))
+        except (FileNotFoundError, UninitializedJournal):
+            return FollowupSnapshot()
+
     def add(self, turn_id, text, images=()):
         turn_id = UUID(turn_id).hex
         validate_followup_prompt(text)
@@ -226,6 +249,9 @@ class ConversationFollowups:
         return images
 
     def edit(self, selected, text):
+        return list(self.edit_snapshot(selected, text).entries)
+
+    def edit_snapshot(self, selected, text):
         with self.journal.transaction(write=True) as db:
             entries = _entries(db, *self.scope) if _exists(db) else []
             entry = edited_followup(entries, selected, text)
@@ -233,15 +259,17 @@ class ConversationFollowups:
             _verify_submission(db, entry, entry.text, images)
             digest = contract_digest(_submission(text, images))
             db.execute("UPDATE coding_followups SET text=?,digest=? WHERE turn_id=?", (text, digest, entry.turn_id))
-            return _entries(db, *self.scope)
+            return FollowupSnapshot(tuple(_entries(db, *self.scope)), _held(db, *self.scope))
 
-    def update(self, action, identifier="", value=None, *, hold=True):
+    def update(self, action, identifier="", value=None, *, hold=True, expected=None):
         if action == "list":
             return self.entries()
         if action == "edit":
             return self.edit(identifier, value)
         with self.journal.transaction(write=True) as db:
             entries = _entries(db, *self.scope) if _exists(db) else []
+            if expected is not None:
+                FollowupSnapshot(tuple(entries), _held(db, *self.scope)).require(expected)
             if action == "remove":
                 selected = select_followup(entries, identifier)
                 db.execute("UPDATE coding_followups SET state='removed',text=NULL WHERE turn_id=?", (selected.turn_id,))

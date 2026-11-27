@@ -8046,7 +8046,7 @@ message to the agent.
 | `/archive-review` | | Inspect the pre-turn prefix and any unconfirmed effects |
 | `/archive CURSOR` | | Continue from the reviewed pre-turn prefix |
 | `/tools` | `all`, `checks [TURN [CALL_NUMBER]]`, `explain TOOL`, `search TERMS`, `sources [SOURCE]`, `saved [TURN [SEQUENCE]]` | Inspect shell results, tool inventories, and integration readiness |
-| `/queue [list\|add TEXT\|pause\|resume\|remove ID\|move ID POSITION\|edit ID [TEXT]]` | | Manage next-turn prompts in AVUI or recorded Lite |
+| `/queue [list\|manage\|add TEXT\|pause\|resume\|remove ID\|move ID POSITION\|edit ID [TEXT]]` | | Manage next-turn prompts in AVUI or recorded Lite |
 | `/cancel` | | Stop the active AVUI turn and pause waiting follow-ups |
 | `/editor [COMMAND\|auto]` | | Show or choose the external editor for this AVUI terminal |
 | `/attach PATH [PATH ...]` | | Stage image files and add workspace references to an AVUI draft |
@@ -8298,6 +8298,10 @@ route and tool permissions. An unsent draft stays in the composer. The queue
 holds up to 16 prompts of at most 32 KiB of UTF-8 text each.
 
 - `/queue` lists the pending prompts and their short IDs.
+- **Alt+Q** or `/queue manage` opens the queue in AVUI. Use the arrow keys to
+  browse, Enter to edit, Alt+Up or Alt+Down to reorder, and Delete to remove
+  the selected prompt. Space pauses or resumes the queue, F5 refreshes it,
+  and Esc returns to the draft. Follow-ups start after you close the panel.
 - `/queue add TEXT` queues a prompt and any staged images. Use `/queue pause`
   first to build a batch while idle, then `/queue resume` to send it in order.
 - `/queue edit ID` opens a waiting prompt in the AVUI editor. Enter saves it

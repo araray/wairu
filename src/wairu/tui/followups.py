@@ -6,6 +6,7 @@ from dataclasses import replace
 from wairu.sessions.followups import (
     MAX_FOLLOWUPS,
     Followup,
+    FollowupSnapshot,
     edited_followup,
     move_followup,
     select_followup,
@@ -49,19 +50,34 @@ class TerminalFollowups:
     async def edit(self, selected, text):
         async with self._lock:
             if self.store is not None:
-                self._refresh(await asyncio.to_thread(self.store.edit, selected, text))
+                saved = await asyncio.to_thread(self.store.edit_snapshot, selected, text)
+                self._refresh(saved.entries)
+                return replace(saved, entries=tuple(self.entries))
             else:
                 current = edited_followup(self.entries, selected, text)
                 self.entries[self.entries.index(current)] = replace(current, text=text)
+                return FollowupSnapshot(tuple(self.entries), self._held)
 
-    async def update(self, action, identifier="", value=None, *, hold=True):
+    async def snapshot(self):
+        async with self._lock:
+            if self.store is None:
+                return FollowupSnapshot(tuple(self.entries), self._held)
+            saved = await asyncio.to_thread(self.store.snapshot)
+            self._refresh(saved.entries)
+            return FollowupSnapshot(tuple(self.entries), saved.held)
+
+    async def update(self, action, identifier="", value=None, *, hold=True, expected=None):
         if action == "edit":
             await self.edit(identifier, value)
             return
         async with self._lock:
             if self.store is not None:
-                self._refresh(await asyncio.to_thread(self.store.update, action, identifier, value, hold=hold))
-            elif action == "remove":
+                options = {"expected": expected} if expected is not None else {}
+                self._refresh(await asyncio.to_thread(self.store.update, action, identifier, value, hold=hold, **options))
+                return
+            if expected is not None:
+                FollowupSnapshot(tuple(self.entries), self._held).require(expected)
+            if action == "remove":
                 entry = select_followup(self.entries, identifier)
                 self.entries.remove(entry)
                 self._live_images.pop(entry.turn_id, None)

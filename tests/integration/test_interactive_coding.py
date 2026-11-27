@@ -3169,14 +3169,18 @@ def test_avui_local_followups_survive_process_death_before_and_after_native_admi
             time.sleep(0.02)
         if edit_queued_image:
             _, image_prompt = queue.entries()
-            peer.send(f"/queue edit {image_prompt.turn_id[:8]} {LOCAL_DRAFT}\r".encode())
-            peer.terminal(b"Follow-ups")
-            assert queue.entries()[1].text == LOCAL_DRAFT
-            move = f"/queue move {image_prompt.turn_id[:8]} 1".encode()
-            peer.send(move)
-            peer.terminal(move)
-            peer.send(b"\r")
-            peer.terminal(f"{image_prompt.turn_id[:8]}  {LOCAL_DRAFT}".encode())
+            peer.send(b"\x1bq")
+            peer.terminal("Follow-ups · 2 waiting".encode())
+            peer.send(b"\x1b[B\r")
+            peer.terminal(f"Edit queued prompt {image_prompt.turn_id[:8]}".encode())
+            peer.send(b"\x01" + LOCAL_DRAFT.encode() + b"\r")
+            peer.terminal(f"2. {LOCAL_DRAFT}".encode())
+            peer.send(b"\x1b[1;3A")
+            while queue.entries()[0].turn_id != image_prompt.turn_id:
+                assert peer.process.poll() is None and time.monotonic() < peer.deadline
+                time.sleep(0.02)
+            peer.send(b"\x1b")
+            peer.terminal(b"/allow 1")
         first, second = queue.entries()
         assert (first.text, second.text) == (LOCAL_DRAFT, FRESH_ATTACHED)
         assert (first.image_count, second.image_count) == (int(with_image), 0)

@@ -2258,9 +2258,9 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("queue", options=("add", "list", "pause", "resume", "remove", "move", "edit"),
-             help="Manage waiting follow-ups. /queue [list|add TEXT|pause|resume|remove ID|move ID POSITION|edit ID [TEXT]]. "
-                  "Omit TEXT in AVUI to open the editor.")
+    @command("queue", options=("add", "edit", "list", "manage", "move", "pause", "remove", "resume"),
+             help="Manage waiting follow-ups. /queue [list|manage|add TEXT|pause|resume|remove ID|move ID POSITION|edit ID [TEXT]]. "
+                  "In AVUI, /queue manage opens the queue and /queue edit ID opens the editor.")
     async def _cmd_queue(self, args: str) -> bool:
         from uuid import uuid4
 
@@ -2268,6 +2268,8 @@ class REPLCommandHandler:
 
         try:
             action, identifier, value = parse_queue_command(args)
+            if action == "manage":
+                raise ValueError("Use /queue manage in AVUI.")
             queue = self.session.recorded_followup_queue()
             if queue is None:
                 raise ValueError("Reopen this conversation in recorded Lite to run saved follow-ups.")

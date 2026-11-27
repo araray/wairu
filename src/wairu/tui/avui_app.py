@@ -62,7 +62,7 @@ from wairu.repl.usage_stats import (
 )
 from wairu.sessions.followups import StaleFollowup, format_followups, parse_queue_command, select_followup
 from wairu.sessions.handoff_images import VisionRouteUnavailable
-from wairu.sessions.journal import default_journal
+from wairu.sessions.journal import JournalConflict, default_journal
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.swarm_broadcast import format_broadcast
@@ -215,6 +215,7 @@ class WairuAvui:
         self.job_output = None
         self.managed_jobs = None
         self.followup_editor = None
+        self.followup_manager = None
         self.goal_queue = None
         self.task_browser = None
         self.swarm_comparison = None
@@ -1232,6 +1233,13 @@ class WairuAvui:
         if self.approval_view is not None:
             asyncio.get_running_loop().call_soon(self.approval_view.back)
             return True
+        if self.followup_editor is not None:
+            if not self._queue_busy():
+                asyncio.get_running_loop().call_soon(self._close_followup_editor, self.followup_editor)
+            return True
+        if self.followup_manager is not None:
+            asyncio.get_running_loop().call_soon(self.followup_manager.back)
+            return True
         if self.file_picker is not None:
             asyncio.get_running_loop().call_soon(self.file_picker.close, self.file_picker, None)
             return True
@@ -1494,6 +1502,9 @@ class WairuAvui:
 
     async def _queue_command(self, args):
         action, identifier, value = parse_queue_command(args)
+        if action == "manage":
+            await self._open_followup_manager()
+            return
         if action == "edit" and value is None:
             await self._open_followup_editor(identifier)
             return
@@ -1506,14 +1517,48 @@ class WairuAvui:
         entries = self.followups.entries
         self._show_report(format_followups(entries, held=not entries and await self.followups.held()))
 
-    async def _open_followup_editor(self, identifier):
-        from avui.widgets import AgentComposer, AgentComposerConfig
+    async def _open_followup_manager(self):
+        from wairu.tui.followup_queue import FollowupQueue
 
         if self._inspection_open():
+            raise ValueError("Close the current view before opening the follow-up queue.")
+        snapshot = await self.followups.snapshot()
+        if self._closing or self.surface.tree is None:
+            return
+        view = FollowupQueue(snapshot, self._update_followup_manager, self._edit_managed_followup,
+                             self._close_followup_manager)
+        self._mount_view(view, view.choices)
+        self.followup_manager = view
+
+    async def _update_followup_manager(self, action, identifier, value, expected):
+        if action != "list":
+            await self.followups.update(action, identifier, value, expected=expected)
+        snapshot = await self.followups.snapshot()
+        if action == "resume" or not snapshot.entries:
+            self.followup_blocked = False
+        if self.surface.tree is not None:
+            self._show_followups()
+        return snapshot
+
+    def _close_followup_manager(self, view):
+        if self.followup_manager is view and self.followup_editor is None and self.surface.tree is not None:
+            self.followup_manager = None
+            self._unmount_view(view)
+
+    async def _edit_managed_followup(self, view, entry):
+        await self._open_followup_editor(entry.turn_id, manager=view, expected=entry)
+
+    async def _open_followup_editor(self, identifier, *, manager=None, expected=None):
+        from avui.widgets import AgentComposer, AgentComposerConfig
+
+        if (self._inspection_open() if manager is None else
+                self.followup_manager is not manager or self.followup_editor is not None):
             raise ValueError("Close the current view before editing a queued prompt.")
         await self.followups.update("list")
+        if expected is not None and expected not in self.followups.entries:
+            raise JournalConflict("The queued prompt changed. Review the current list and try again.")
         selected = select_followup(self.followups.entries, identifier)
-        if self._closing:
+        if self._closing or self.surface.tree is None:
             return
         title = f"Edit queued prompt {selected.turn_id[:8]}"
         if selected.image_count:
@@ -1535,20 +1580,29 @@ class WairuAvui:
             self._start_queue_action(self._save_followup_edit, complete, view, selected, text)
 
         editor.set_submission_handler(submit)
-        self._mount_view(view, editor)
+        self._mount_view(view, editor, covered=manager)
         self.followup_editor = view
 
     async def _save_followup_edit(self, view, selected, text):
         if self.followup_editor is not view:
             raise ValueError("Open the queued prompt again to edit it.")
-        await self.followups.edit(selected, text)
-        self._show_report(format_followups(self.followups.entries))
+        snapshot = await self.followups.edit(selected, text)
+        if self.followup_manager is not None:
+            self.followup_manager.show_snapshot(snapshot)
+        else:
+            self._show_report(format_followups(self.followups.entries))
         asyncio.get_running_loop().call_soon(self._close_followup_editor, view)
 
     def _close_followup_editor(self, view):
         if self.followup_editor is view and self.surface.tree is not None:
             self.followup_editor = None
-            self._unmount_view(view)
+            if (manager := self.followup_manager) is None:
+                self._unmount_view(view)
+            else:
+                self.surface.tree.unmount(view.identifier)
+                self._show_top_view()
+                manager.set_visibility(Visibility.VISIBLE)
+                self.surface.tree.focus_manager.request_focus(manager.choices, "return-to-followups")
 
     async def _control_conversation_goal(self, action):
         self._show_report(await self.session.conversation_goal_command(action))
@@ -1584,7 +1638,7 @@ class WairuAvui:
     def _show_followups(self):
         count = len(self.followups.entries)
         state = "waiting" if self._ready_followup() else "paused"
-        self.followup_status.set_text(f"{count} {state} · /queue" if count else "")
+        self.followup_status.set_text(f"{count} {state} · /queue · Alt+Q" if count else "")
         images = len(self._staged_images())
         self.image_status.set_text(f"{images} staged {'image' if images == 1 else 'images'} · /image" if images else "")
         self._layout_chat()
@@ -1722,7 +1776,7 @@ class WairuAvui:
                                                 self.council_retry_view, self.rewind_view,
                                                 self.swarm_launch_view, self.swarm_comparison, self.swarm_assignment, self.swarm_history,
                                                 self.swarm_roster, self.council_history, self.artifact_browser,
-                                                self.artifact_library, self.followup_editor, self.goal_queue,
+                                                self.artifact_library, self.followup_editor, self.followup_manager, self.goal_queue,
                                                 self.approval_view))
 
     def _draft_files(self):
@@ -2620,6 +2674,13 @@ class WairuAvui:
             asyncio.get_running_loop().call_soon(self._close_side_chat)
             return
         if self.side_chat is not None:
+            return
+        if key == "Alt+Q" and self.surface.tree.focused_widget is self.composer:
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            if not (context.event.payload.get("repeat") or self.composer.submission_pending or self.composer.editor_active):
+                self._start_queue_action(self._open_followup_manager, self._interrupt_result)
             return
         if key == "F2":
             if self.code_search is not None and self.code_search.indexes is not None:
@@ -4721,6 +4782,7 @@ class WairuAvui:
             and self.session_browser is None
             and self.rewind_view is None
             and self.goal_queue is None
+            and self.followup_manager is None
             and not self.composer.editor_active
             and not self._ready_followup()
             and not self._queue_busy()
@@ -4969,6 +5031,8 @@ class WairuAvui:
                                  return_exceptions=True)
             if self.followup_action is not None:
                 await asyncio.gather(self.followup_action, return_exceptions=True)
+            if self.followup_manager is not None and self.followup_manager.task is not None:
+                await asyncio.gather(self.followup_manager.task, return_exceptions=True)
             if self.picker is not None:
                 await self.picker.shutdown()
             if self.route_picker is not None:

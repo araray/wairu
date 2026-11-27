@@ -32,6 +32,27 @@ def test_explicit_pause_survives_an_empty_queue_and_a_restart(tmp_path):
     assert resumed.turn_id == second.turn_id and resumed.state == "queued" and not reopened.held()
 
 
+def test_followup_snapshot_fences_changes_from_another_terminal(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    queue = ConversationFollowups(journal, str(tmp_path), "owner")
+    peer = ConversationFollowups(SessionJournal(journal.path.parent), str(tmp_path), "owner")
+    empty = queue.snapshot()
+    peer.update("pause")
+    with pytest.raises(JournalConflict, match="queue changed"):
+        queue.update("resume", expected=empty)
+    assert queue.snapshot().paused
+    peer.update("resume")
+    queue.add(uuid4().hex, "Review the original diff")
+    first, second = queue.add(uuid4().hex, "Run the verifier")
+    reviewed = queue.snapshot()
+    assert reviewed.entries == (first, second) and not reviewed.paused
+    peer.update("move", second.turn_id, 1)
+    with pytest.raises(JournalConflict, match="queue changed"):
+        queue.update("remove", first.turn_id, expected=reviewed)
+    assert queue.entries() == [second, first]
+    assert queue.update("remove", first.turn_id, expected=queue.snapshot()) == [second]
+
+
 async def test_followups_claim_the_exact_fifo_head_at_native_admission(tmp_path):
     journal = SessionJournal(tmp_path / "journal")
     workspace = str(tmp_path)

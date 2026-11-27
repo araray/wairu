@@ -795,6 +795,8 @@ async def test_live_image_followup_waits_for_vision_and_preserves_the_next_draft
 
 
 async def test_composer_queues_only_submitted_prompts_and_can_remove_and_resume_them():
+    from avui.runtime import EventEmitter, VirtualClock
+
     active = asyncio.Event()
     sent = []
 
@@ -810,6 +812,10 @@ async def test_composer_queues_only_submitted_prompts_and_can_remove_and_resume_
     backend = HeadlessBackend(HeadlessConfig(Size(80, 24)))
     host = WairuAvui(Session(), backend)
     run = asyncio.create_task(host.run())
+    emitter = EventEmitter(lambda: 1, VirtualClock(), "followup-queue-test")
+
+    def press(key):
+        backend.push_event(emitter.emit("input.key.pressed", {"key": key, "repeat": False}))
 
     async def submit(text):
         host.composer.set_text(text)
@@ -827,24 +833,46 @@ async def test_composer_queues_only_submitted_prompts_and_can_remove_and_resume_
         await submit("/queue add Remove this follow-up")
         await submit("Keep this later follow-up")
         await wait_for(lambda: "3 paused" in backend.plain_text())
-        removed = host.followups.entries[1]
-        await submit(f"/queue remove {removed.turn_id[:8]}")
-        later = host.followups.entries[1]
-        await submit(f"/queue edit {later.turn_id[:8]}")
+        _, removed, later = host.followups.entries
+        pending = host.pending
+        host.composer.set_text("An unsent draft")
+        caret = host.composer.cursor
+        press("Alt+Q")
+        await wait_for(lambda: host.followup_manager is not None)
+        manager = host.followup_manager
+        await wait_for(lambda: manager.router is not None and host.surface.tree.focused_widget is manager.choices)
+        press("Down")
+        await wait_for(lambda: manager.choices.cursor_key == removed.turn_id)
+        press("Delete")
+        await wait_for(lambda: manager.choices.cursor_key == later.turn_id and manager.task is None)
+        press("Enter")
         await wait_for(lambda: host.followup_editor is not None)
         editor = host.followup_editor.children[1]
+        await wait_for(lambda: host.surface.tree.focused_widget is editor and "Enter saves" in backend.plain_text())
         assert editor.value == "Keep this later follow-up"
         edited = "Run this FIRST\nCompare the result"
         editor.set_text(edited)
         assert editor.submit()
-        await wait_for(lambda: host.followup_editor is None)
+        await wait_for(lambda: host.followup_editor is None and manager.task is None)
         assert host.followups.entries[1].turn_id == later.turn_id
-        await submit(f"/queue move {later.turn_id[:8]} 1")
-        await wait_for(lambda: "2 paused" in backend.plain_text())
+        press("Alt+Up")
+        await wait_for(lambda: manager.task is None and manager.snapshot.entries[0].turn_id == later.turn_id)
+        press("Esc")
+        await wait_for(lambda: host.followup_manager is None)
+        assert host.pending is pending and not pending.done()
+        assert host.composer.value == "An unsent draft" and host.composer.cursor == caret
         await submit("/allow 1")
         await wait_for(lambda: host.turn.done())
         assert sent == ["First turn"]
-        await submit("/queue resume")
+        await submit("/queue manage")
+        await wait_for(lambda: host.followup_manager is not None)
+        manager = host.followup_manager
+        await wait_for(lambda: manager.router is not None and host.surface.tree.focused_widget is manager.choices)
+        press("Space")
+        await wait_for(lambda: not manager.snapshot.paused and manager.task is None)
+        assert sent == ["First turn"]
+        press("Esc")
+        await wait_for(lambda: host.followup_manager is None)
         host.composer.set_text("An unsent draft")
         await wait_for(lambda: "Finished Keep this follow-up" in backend.plain_text())
         assert sent == ["First turn", edited, "Keep this follow-up"]
