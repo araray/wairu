@@ -122,6 +122,8 @@ def format_landing(result):
                           "Apply to approve and integrate this exact commit."))
         else:
             lines.append(f"Review #{result['review']}")
+        if result.get("publication_confirmed"):
+            lines.insert(0, "Git published the reviewed commit. Finish recording the integration.")
         return "\n".join([*lines, "", integration_command(result, result["digest"])])
     if result["state"] == "aborted":
         if reason := result.get("reason"):
@@ -135,7 +137,7 @@ def format_landing(result):
 def land_worktree_diff(workspace, assignment, candidate, *, preview=None):
     from wairu.sessions.journal import default_journal
     from wairu.sessions.tower import Tower
-    from wairu.sessions.tower_landing import apply_landing, landing_progress, preview_landing
+    from wairu.sessions.tower_landing import apply_landing, describe_landing_preview, landing_progress, preview_landing
     from wairu.sessions.tower_reviewed_landing import HANDOFF_REVIEW
     from wairu.sessions.worktrees import Worktrees
 
@@ -144,26 +146,27 @@ def land_worktree_diff(workspace, assignment, candidate, *, preview=None):
     if preview is not None:
         return apply_landing(tower, assignment, preview["review"], preview["digest"],
                              standalone=preview.get("scope") == "worktree")
-    _, members = tower._snapshot()
-    standalone = assignment not in members
-    assignment_state = manager.show(assignment)
-    reviews = assignment_state["reviews"]
-    latest = reviews[-1] if reviews else None
-    approved = latest and latest["decision"] == "approve" and (latest["base"], latest["head"]) == candidate
     pending = landing_progress(tower, assignment=assignment).get(assignment, {})
-    if (pending.get("state") == "pending" and (pending["base"], pending["head"]) == candidate
-            and (pending.get("scope") == "worktree") == standalone):
+    if pending.get("state") == "pending" and "artifact" not in pending and (pending["base"], pending["head"]) == candidate:
         review = pending["review"]
-    elif approved and (standalone or any(row["review_seq"] == latest["seq"] for row in assignment_state["prepared"])):
-        review = latest["seq"]
-    elif not standalone:
-        review = HANDOFF_REVIEW
+        standalone = pending.get("scope") == "worktree"
     else:
-        raise ValueError("Approve the displayed commit pair with /worktree review before integrating it.")
+        _, members = tower._snapshot()
+        standalone = assignment not in members
+        assignment_state = manager.show(assignment)
+        reviews = assignment_state["reviews"]
+        latest = reviews[-1] if reviews else None
+        approved = latest and latest["decision"] == "approve" and (latest["base"], latest["head"]) == candidate
+        if approved and (standalone or any(row["review_seq"] == latest["seq"] for row in assignment_state["prepared"])):
+            review = latest["seq"]
+        elif not standalone:
+            review = HANDOFF_REVIEW
+        else:
+            raise ValueError("Approve the displayed commit pair with /worktree review before integrating it.")
     plan, digest = preview_landing(tower, assignment, review, standalone=standalone)
     if (plan["base"], plan["head"]) != candidate:
         raise ValueError("The integration candidate changed. Reopen /worktree diff to review it.")
-    return {**plan, "state": "preview", "digest": digest}
+    return describe_landing_preview(tower, plan, digest)
 
 
 def _review(manager, terms):

@@ -324,12 +324,13 @@ def test_tower_rebase_recovers_the_exact_staged_checkout(tmp_path, monkeypatch, 
             assert result["head"] == recorded_head and git(mission, "rev-parse", "HEAD") != recorded_head
 
 
-@pytest.mark.parametrize(("standalone", "direct"), [(False, False), (True, False), (True, True)],
-                         ids=["tower", "worktree", "worktree-diff"])
-def test_installed_avui_lands_the_prepared_commit_without_a_model_call(tmp_path, monkeypatch, standalone, direct):
+@pytest.mark.parametrize(("standalone", "direct", "published"), [
+    (False, False, False), (True, False, False), (True, True, False), (False, False, True), (True, True, True),
+], ids=["tower", "worktree", "worktree-diff", "tower-published", "worktree-published"])
+def test_installed_avui_lands_the_prepared_commit_without_a_model_call(tmp_path, monkeypatch, standalone, direct, published):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
-    entry = Path(sys.executable).with_name("wairu-next" if direct else "wairu")
+    entry = Path(sys.executable).with_name("wairu-next" if direct or published else "wairu")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -367,10 +368,29 @@ def test_installed_avui_lands_the_prepared_commit_without_a_model_call(tmp_path,
                 tower.worktrees.land(assignment, review)
         command = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--engine", "lite",
                    "--provider", "deepseek", "--model", fixture.MODEL, "--tui-backend", "avui"]
+        later_edit = "an owner's edit after publication\n"
+        if published:
+            interrupt_landing(tower, assignment, review, digest, "published", standalone=standalone)
+            assert git(origin, "rev-parse", "HEAD") == head
+            assert not git(origin, "diff", "HEAD", head)
+            assert landing_progress(tower)[assignment]["state"] == "pending"
+            (origin / "left.txt").write_text(later_edit)
+            (tmp_path / "candidate" / "left.txt").write_text("a newer edit in the assignment\n")
         with Peer(command, env, origin, 55, tmp_path / "land.log") as peer:
             peer.terminal(b"Enter sends")
-            uses_diff = direct or not standalone
-            if uses_diff:
+            uses_diff = direct or not standalone or published
+            if published:
+                path_filter = " --path right.txt" if standalone else ""
+                peer.send(f"/worktree diff {assignment}{path_filter}\r".encode())
+                peer.terminal(b"Saved worktree candidate")
+                peer.terminal(b"No changes in the selected paths" if standalone else b"+landed through AVUI")
+                peer.terminal(b"l integrate")
+                peer.send(b"l")
+                peer.terminal(b"Git published the reviewed commit")
+                peer.terminal(b"a records the completed integration")
+                assert landing_progress(tower)[assignment]["state"] == "pending"
+                peer.send(b"a")
+            elif uses_diff:
                 peer.send(f"/worktree diff {assignment}\r".encode())
                 peer.terminal(b"l integrate")
                 peer.send(b"l")
@@ -404,4 +424,5 @@ def test_installed_avui_lands_the_prepared_commit_without_a_model_call(tmp_path,
     if direct:
         assert not tower.worktrees.show(assignment)["prepared"]
     assert git(origin, "rev-parse", "HEAD") == head
-    assert (origin / "left.txt").read_text() == "landed through AVUI\n"
+    assert landing_progress(tower)[assignment]["state"] == "integrated"
+    assert (origin / "left.txt").read_text() == (later_edit if published else "landed through AVUI\n")

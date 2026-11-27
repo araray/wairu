@@ -862,7 +862,7 @@ def _plan_findings(plan):
 
 def _land_command(tower, args, stop):
     from wairu.repl.worktree_commands import format_landing
-    from wairu.sessions.tower_landing import apply_landing, preview_landing
+    from wairu.sessions.tower_landing import apply_landing, describe_landing_preview, preview_landing
     from wairu.sessions.tower_reviewed_landing import HANDOFF_REVIEW
 
     usage = "Use /tower land ASSIGNMENT [REVIEW] [--apply DIGEST | --abort DIGEST]"
@@ -877,7 +877,7 @@ def _land_command(tower, args, stop):
         review = int(sequence)
     if not action:
         plan, digest = preview_landing(tower, assignment, review)
-        return format_landing({**plan, "state": "preview", "digest": digest})
+        return format_landing(describe_landing_preview(tower, plan, digest))
     if len(action) != 2 or action[0] not in {"--apply", "--abort"}:
         raise ValueError(usage)
     flag, digest = action

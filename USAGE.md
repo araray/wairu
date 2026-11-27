@@ -7820,6 +7820,11 @@ have changed, abort releases the pending operation and reports the checkout
 for inspection. Tower keeps the applied commit in its receipts and reports a
 later assignment tip separately.
 
+In AVUI, `/worktree diff ASSIGNMENT` opens the saved candidate while a Tower
+or standalone integration is pending. Press **l** to reopen the landing.
+If Git already published the commit, **a** records completion and preserves
+any edits made after publication.
+
 #### Rebase a Tower assignment after the target advances
 
 Commit the assignment's files after its worker finishes. Sibling missions can

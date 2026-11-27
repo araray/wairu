@@ -39,7 +39,8 @@ class TurnDiffView(Stack):
             "id": str(row["operation"]), "label": self._label(row),
         } for row in report["operations"]])
         self.list.move_cursor_edge(False)
-        self.list.move_cursor(report["selected"]["operation"] - 1)
+        if report["selected"] is not None:
+            self.list.move_cursor(report["selected"]["operation"] - 1)
         self._render(report)
 
     def _label(self, row):
@@ -97,8 +98,7 @@ class TurnDiffView(Stack):
             if self.landing["state"] == "preview" and not self._busy():
                 self.hint.set_text("Integrating reviewed changes…")
                 self.pending = asyncio.create_task(self._load_landing(self.landing))
-        elif key in {"Left", "Right"} and not self._preview_open():
-            current = self.report["selected"]
+        elif key in {"Left", "Right"} and not self._preview_open() and (current := self.report["selected"]):
             page = current["page"] + (1 if key == "Right" else -1)
             if 1 <= page <= current["page_count"]:
                 self._start(current["operation"], page)
@@ -136,11 +136,12 @@ class TurnDiffView(Stack):
 
     def _undo_available(self):
         selected = self.report["selected"]
-        return (self.undo is not None and (selected["recorded_patch"] or selected["single_file_undo"])
+        return (self.undo is not None and selected is not None and (selected["recorded_patch"] or selected["single_file_undo"])
                 and selected["result_sequence"] is not None)
 
     def _review_available(self):
-        return self.review is not None and not self._preview_open() and bool(self.report["selected"]["reviewed_diff"])
+        selected = self.report["selected"]
+        return self.review is not None and not self._preview_open() and selected is not None and bool(selected["reviewed_diff"])
 
     async def _load_landing(self, preview=None):
         from wairu.repl.worktree_commands import format_landing
@@ -153,7 +154,11 @@ class TurnDiffView(Stack):
             self.landing = report
             self.detail.set_text(plain_output(format_landing(report)))
             self.detail.scroll_to_line(0)
-            self.hint.set_text("a integrates the reviewed changes · Esc diff" if report["state"] == "preview" else "Esc diff")
+            if report.get("publication_confirmed"):
+                hint = "a records the completed integration · Esc diff"
+            else:
+                hint = "a integrates the reviewed changes · Esc diff" if report["state"] == "preview" else "Esc diff"
+            self.hint.set_text(hint)
             self.tree.focus_manager.request_focus(self.detail, "worktree-integration")
 
     async def _load_commit(self, expected=None):

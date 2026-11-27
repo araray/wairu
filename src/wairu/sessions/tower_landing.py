@@ -233,6 +233,18 @@ def _stream_id(tower, digest):
     return uuid5(NAMESPACE_URL, f"wairu:tower-land:{tower.coordinator.id}:{digest}").hex
 
 
+def _landing_ref(assignment, digest):
+    return f"refs/wairu/worktrees/{assignment}/landed/{digest}"
+
+
+def describe_landing_preview(tower, plan, digest):
+    publication = tower.worktrees._ref(_landing_ref(plan["assignment"], digest))
+    if publication is not None and publication != plan["head"]:
+        raise ValueError("The integration proof ref changed")
+    return {**plan, "state": "preview", "digest": digest,
+            **({"publication_confirmed": True} if publication else {})}
+
+
 def preview_artifact(tower, assignment, digest=None):
     if digest is not None and not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError("Use the digest from an artifact preview")
@@ -329,7 +341,7 @@ def apply_landing(tower, assignment, review, digest, *, abort=False, stop=None, 
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
         raise ValueError("Use the exact digest from the integration preview")
     stream = _stream_id(tower, digest)
-    marker = f"refs/wairu/worktrees/{assignment}/landed/{digest}"
+    marker = _landing_ref(assignment, digest)
     worktrees = tower.worktrees
 
     def record(tail, kind, body):

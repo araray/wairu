@@ -4028,13 +4028,13 @@ class WairuAvui:
                 view_options = {"undo": partial(undo, report["turn_id"])} if callable(undo) else {}
             if self._closing:
                 return
-            if (report["selected"] is None or self.streaming_block is not None
+            if ((report["selected"] is None and not report.get("landing_pending")) or self.streaming_block is not None
                     or (self.turn is not None and not self.turn.done())
                     or (self.pending is not None and not self.pending.done())):
                 self._show_report(formatter(report))
                 return
             view = TurnDiffView(report, workspace, read, self._close_turn_diff, formatter=formatter, **view_options)
-            self._mount_view(view, view.list)
+            self._mount_view(view, view.list if report["selected"] is not None else view.detail)
             self.turn_diff_view = view
         except (OSError, ValueError, sqlite3.Error) as exc:
             self._show_report(str(exc), TranscriptStatus.FAILED)

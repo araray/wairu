@@ -1194,14 +1194,14 @@ class Worktrees:
     def land(self, assignment, review, digest=None, abort=False, *, stop=None):
         """Preview, apply or abort integration of one approved worktree review."""
         from wairu.sessions.tower import Tower
-        from wairu.sessions.tower_landing import apply_landing, preview_landing
+        from wairu.sessions.tower_landing import apply_landing, describe_landing_preview, preview_landing
 
         if type(review) is not int or review < 1:
             raise ValueError("Choose a positive worktree review sequence")
         tower = Tower(self)
         if digest is None and not abort:
             plan, observed = preview_landing(tower, assignment, review, standalone=True)
-            return {**plan, "state": "preview", "digest": observed}
+            return describe_landing_preview(tower, plan, observed)
         return apply_landing(tower, assignment, review, digest, abort=abort, stop=stop, standalone=True)
 
     def rebase(self, assignment, digest=None, abort=False):

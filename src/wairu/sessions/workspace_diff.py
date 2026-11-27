@@ -73,6 +73,8 @@ def _diff_options(parser, arguments, usage):
 async def worktree_diff_command(arguments):
     """Read the candidate and pin both commit IDs for subsequent pages."""
     from wairu.sessions.journal import default_journal
+    from wairu.sessions.tower import Tower
+    from wairu.sessions.tower_landing import landing_progress
     from wairu.sessions.worktrees import Worktrees
 
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
@@ -84,14 +86,21 @@ async def worktree_diff_command(arguments):
     if not options.assignment or (options.base is None) != (options.head is None):
         raise ValueError(usage)
     manager = await asyncio.to_thread(Worktrees, default_journal(), Path.cwd())
-    candidate = await asyncio.to_thread(manager.show, options.assignment)
-    base, head = candidate["target_head"], candidate["head"]
-    if candidate["state"] != "ready" or not base or not head:
-        raise ValueError("The assignment needs a ready checkout and a local target branch.")
-    if options.base is not None and (base, head) != (options.base, options.head):
-        raise ValueError("The worktree or target commit changed. Open /worktree diff again for the new pair.")
-    if candidate["dirty"]:
-        raise ValueError("Commit the worktree changes before reviewing the candidate.")
+    progress = await asyncio.to_thread(landing_progress, Tower(manager), assignment=options.assignment)
+    pending = progress.get(options.assignment, {})
+    recovery = (pending.get("state") == "pending" and "artifact" not in pending
+                and (options.base is None or (options.base, options.head) == (pending["base"], pending["head"])))
+    if recovery:
+        base, head = pending["base"], pending["head"]
+    else:
+        candidate = await asyncio.to_thread(manager.show, options.assignment)
+        base, head = candidate["target_head"], candidate["head"]
+        if candidate["state"] != "ready" or not base or not head:
+            raise ValueError("The assignment needs a ready checkout and a local target branch.")
+        if options.base is not None and (base, head) != (options.base, options.head):
+            raise ValueError("The worktree or target commit changed. Open /worktree diff again for the new pair.")
+        if candidate["dirty"]:
+            raise ValueError("Commit the worktree changes before reviewing the candidate.")
     command = ["/worktree", "diff", options.assignment, "--base", base, "--head", head]
     command.extend(f"--path={path}" for path in options.path)
     try:
@@ -101,7 +110,7 @@ async def worktree_diff_command(arguments):
     label = f"{base[:12]} → {head[:12]}"
     sections = [({"operation": 1, "state": "committed", "label": label}, _section_text(data, files_only=False))] if data else []
     read = partial(_workspace_diff_page, sections, shlex.join(command), candidate=(base, head),
-                   assignment=options.assignment)
+                   assignment=options.assignment, landing_pending=recovery)
     return read(operation=options.operation, page=options.page), read
 
 
@@ -113,18 +122,25 @@ def _section_text(data, *, files_only):
     return "".join(char if char.isprintable() or char in "\n\t" else f"\\u{ord(char):04x}" for char in text)
 
 
-def _workspace_diff_page(sections, command, *, operation=None, page=1, candidate=None, assignment=None):
+def _workspace_diff_page(sections, command, *, operation=None, page=1, candidate=None, assignment=None, landing_pending=False):
     selection = 1 if operation is None and sections else operation
     selected = select_edit_page(sections, selection, page)
     return {"operations": [meta for meta, _ in sections], "selected": selected, "command": command,
-            **({"candidate": candidate, "assignment": assignment} if candidate is not None else {})}
+            **({"candidate": candidate, "assignment": assignment} if candidate is not None else {}),
+            **({"landing_pending": True} if landing_pending else {})}
 
 
 def format_workspace_diff(report, *, inventory=True):
     candidate = report.get("candidate")
+    if report.get("landing_pending"):
+        title = "Saved worktree candidate · integration pending"
+    else:
+        title = "Committed worktree diff" if candidate else "Workspace Git changes"
     if (selected := report["selected"]) is None:
+        if report.get("landing_pending"):
+            return f"{title}\nBase {candidate[0]}\nHead {candidate[1]}\nNo changes in the selected paths."
         return "No changes between the selected commits." if candidate else "No Git changes in the selected workspace scope."
-    lines = ["Committed worktree diff" if candidate else "Workspace Git changes"]
+    lines = [title]
     if candidate:
         lines.extend((f"Base {candidate[0]}", f"Head {candidate[1]}"))
     if inventory:
