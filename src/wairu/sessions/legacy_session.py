@@ -95,6 +95,18 @@ def _display(rows):
     return project_transcript([Message(**row) for row in rows], (), storage=None, continuations={continuation})
 
 
+async def _publish_history(writer, child, scope, *, source_title=None):
+    marker, rows = await asyncio.to_thread(_verified_copy, child, scope)
+    history = rows if "harness" in scope else await asyncio.to_thread(_display, rows)
+    title = source_title or next((row["content"][:500] for row in history if row["role"] == "user"),
+                                "Migrated conversation")
+    preview = next((row["content"][:900] for row in reversed(history) if row["role"] == "assistant"), "")
+    await writer.record("import", _EVENT, {
+        **marker, "session_id": child.id, "history": history, "title": title, "preview": preview,
+    })
+    return marker
+
+
 async def validate_legacy_session(client, journal, workspace, ident):
     from llmcore.exceptions import SessionNotFoundError
 
@@ -157,14 +169,50 @@ async def migrate_legacy_session(client, journal, workspace, source):
                     new_name="Migrated Wairu conversation",
                 )
                 child = await client.get_session(ident)
-            marker, rows = await asyncio.to_thread(_verified_copy, child, scope)
-            history = await asyncio.to_thread(_display, rows)
-            title = next((row["content"][:500] for row in history if row["role"] == "user"), "Migrated conversation")
-            preview = next((row["content"][:900] for row in reversed(history) if row["role"] == "assistant"), "")
-            await writer.record("import", _EVENT, {
-                **marker, "session_id": ident, "history": history, "title": title, "preview": preview,
-            })
+            marker = await _publish_history(writer, child, scope)
     return {"session_id": ident, "reused": reused, **{
         key: marker[key] for key in ("source_session", "messages", "legacy_counters", "unsettled_messages_omitted",
                                      "historical_effects")
     }}
+
+
+async def import_foreign_history(client, journal, workspace, transcript):
+    """Admit a projected transcript using the same workspace and prefix fence as a legacy copy."""
+    from llmcore.exceptions import SessionNotFoundError
+
+    _require_producer(client)
+    scope = {
+        "source": transcript.source, "harness": transcript.harness, "format": transcript.format,
+        "snapshot": contract_digest({
+            "rows": transcript.rows, "title": transcript.title,
+            "unsettled_messages_omitted": transcript.unsettled,
+        }),
+        "workspace": workspace, "journal": str(journal.path.resolve()), "store": storage_binding(client),
+    }
+    ident = str(uuid5(NAMESPACE_URL, contract_digest({"kind": LEGACY_CATEGORY, **scope})))
+    writer = JournalWriter(journal, workspace, ident, LEGACY_CATEGORY, ident)
+    with writer.claim(wait_seconds=5):
+        receipt = await validate_legacy_session(client, journal, workspace, ident)
+        if receipt is None:
+            try:
+                child = await client.get_session(ident)
+            except SessionNotFoundError:
+                child = None
+            reused = child is not None
+            if child is None:
+                marker = {
+                    "version": 1, "scope": scope, "messages": len(transcript.rows),
+                    "prefix": contract_digest(transcript.rows), "source_session": transcript.source,
+                    "legacy_counters": {}, "unsettled_messages_omitted": transcript.unsettled,
+                    "historical_effects": "unverified",
+                }
+                await client.import_session(
+                    {"llmcore_export_version": "1.0", "messages": transcript.rows}, format="dict",
+                    destination_id=ident, destination_metadata={_MARKER: marker},
+                    new_name=transcript.title or f"Imported {transcript.harness} conversation",
+                )
+                child = await client.get_session(ident)
+            await _publish_history(writer, child, scope, source_title=transcript.title)
+        else:
+            reused = True
+    return {"session_id": ident, "reused": reused, **transcript.describe()}

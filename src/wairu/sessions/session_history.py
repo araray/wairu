@@ -448,6 +448,8 @@ def show_session(journal, workspace: str, parent: str, *, limit: int = 8, cursor
                         key: imported[key] for key in ("source_session", "messages", "legacy_counters",
                                                       "unsettled_messages_omitted", "historical_effects")
                     }
+                    if harness := imported["scope"].get("harness"):
+                        result["legacy"].update(source_harness=harness, source_format=imported["scope"]["format"])
                     if limit and next_cursor is None:
                         result["legacy_history"] = [
                             {**row, "content": row["content"][:4000]} for row in imported["history"][-(limit * 2):]

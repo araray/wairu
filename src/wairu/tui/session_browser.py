@@ -310,7 +310,9 @@ class SessionBrowser(Stack):
         self.heading.set_text(f"Transcript · {page['title']} · page {index + 1}")
         blocks = [self._turn_text(turn) for turn in page["turns"]]
         if history := page.get("legacy_history"):
-            blocks.insert(0, "Migrated history\n" + "\n\n".join(
+            source = page.get("legacy", {}).get("source_harness")
+            heading = f"Imported from {source}" if source else "Migrated history"
+            blocks.insert(0, heading + "\n" + "\n\n".join(
                 f"{row['role'].capitalize()}\n{row['content']}" for row in history
             ))
         if index == 0 and (match := self.transcript_match):

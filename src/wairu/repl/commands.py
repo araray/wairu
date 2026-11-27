@@ -1609,6 +1609,36 @@ class REPLCommandHandler:
         console.print("Use /resume SESSION_ID to reopen.", style="dim")
         return True
 
+    @command("import-sessions", options=("kimi", "deepseek"),
+             help="Import settled conversation text with /import-sessions kimi|deepseek PATH")
+    async def _cmd_import_sessions(self, args: str) -> bool:
+        from llmcore.exceptions import LLMCoreError
+
+        from wairu.sessions.foreign_transcript import read_foreign_session
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.legacy_session import import_foreign_history
+
+        try:
+            tokens = shlex.split(args)
+            if len(tokens) != 2:
+                raise ValueError("Use /import-sessions kimi|deepseek PATH.")
+            if self.session._llmcore is None:
+                raise ValueError("The session store is unavailable. Use wairu session import --from kimi|deepseek PATH.")
+            transcript = await asyncio.to_thread(read_foreign_session, tokens[0], Path(tokens[1]).expanduser())
+            result = await import_foreign_history(
+                self.session._llmcore, default_journal(), str(Path.cwd().resolve()), transcript,
+            )
+        except LLMCoreError:
+            console.print(Text("Could not access the configured llmcore session store.", style="yellow"))
+            return True
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(str(exc), style="yellow"))
+            return True
+        action = "Found" if result["reused"] else "Imported"
+        console.print(Text(f"{action} {transcript.harness} history · {result['messages']} messages. "
+                           f"Open it with /resume {result['session_id']}."))
+        return True
+
     @command(
         "resume",
         options=("legacy",),

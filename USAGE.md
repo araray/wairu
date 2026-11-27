@@ -319,6 +319,33 @@ instructions, model settings and approvals. The archive can contain sensitive
 conversation and tool result text. The transfer requires an llmcore build with
 reserved archive imports.
 
+#### Continue a Kimi Code or DeepSeek Harness conversation
+
+Run these commands from the destination checkout. Pass the Kimi Code session
+directory containing `state.json` and `agents/main/wire.jsonl`, or pass a
+DeepSeek Harness session export ZIP or its root `session.v4.jsonl`.
+
+```sh
+wairu session inspect --from kimi "/path/to/kimi/session"
+wairu session import --from kimi "/path/to/kimi/session"
+wairu session import --from deepseek "./deepseek-session.zip"
+wairu-next --resume SESSION_ID
+```
+
+In an idle terminal, use `/import-sessions kimi PATH` or
+`/import-sessions deepseek PATH` and then `/resume SESSION_ID`. The copy is
+searchable in `/sessions` immediately and uses the destination profile and
+checkout. Import keeps human prompts and final text from completed turns,
+along with the source title when available. It skips tool history, hidden
+reasoning, attachments, worker sessions and unfinished exchanges. Source
+effects remain unverified. The same transcript snapshot in the same checkout
+and store reuses its session ID. Inspecting or importing uses local data and
+sends zero model requests.
+
+The readers accept Kimi wire protocol 1.5 and DeepSeek session format v4.
+Logs are limited to 16 MiB and ZIPs to 64 MiB. A larger DeepSeek export
+can be imported from the root JSONL file within the log limit.
+
 #### Export a redacted transcript
 
 Use the recorded conversation ID from `wairu session list` in the current checkout.

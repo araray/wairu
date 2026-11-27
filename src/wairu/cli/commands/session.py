@@ -122,6 +122,15 @@ def _read(path: Path) -> dict:
         raise typer.BadParameter(str(exc)) from exc
 
 
+def _read_foreign(source: str, path: Path):
+    from wairu.sessions.foreign_transcript import read_foreign_session
+
+    try:
+        return read_foreign_session(source, path)
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 @app.command("export")
 def export(
     ctx: typer.Context, session_id: str, output: Path,
@@ -148,9 +157,13 @@ def fork(ctx: typer.Context, turn_id: str, name: str | None = typer.Option(None,
 
 
 @app.command("inspect")
-def inspect(archive: Path) -> None:
+def inspect(
+    archive: Path,
+    source: str | None = typer.Option(None, "--from", help="Read a kimi or deepseek transcript source."),
+) -> None:
     """Validate an archive and show its provenance and message counts."""
-    typer.echo(json.dumps(describe_archive(_read(archive))))
+    result = _read_foreign(source, archive).describe() if source is not None else describe_archive(_read(archive))
+    typer.echo(json.dumps(result, ensure_ascii=False))
 
 
 @app.command("migrate")
@@ -163,7 +176,17 @@ def migrate(ctx: typer.Context, legacy_session_id: str) -> None:
 
 
 @app.command("import")
-def import_(ctx: typer.Context, archive: Path) -> None:
-    """Import history into a new session and print its ID for wairu run --session."""
-    result = _run(ctx, import_archive, _read(archive), Path.cwd().resolve())
-    typer.echo(json.dumps(result))
+def import_(
+    ctx: typer.Context, archive: Path,
+    source: str | None = typer.Option(None, "--from", help="Import settled text from kimi or deepseek."),
+) -> None:
+    """Import history into a new session and print its ID."""
+    workspace = Path.cwd().resolve()
+    if source is not None:
+        from wairu.sessions.legacy_session import import_foreign_history
+
+        transcript = _read_foreign(source, archive)
+        result = _run(ctx, import_foreign_history, default_journal(), str(workspace), transcript)
+    else:
+        result = _run(ctx, import_archive, _read(archive), workspace)
+    typer.echo(json.dumps(result, ensure_ascii=False))
