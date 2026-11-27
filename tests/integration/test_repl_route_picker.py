@@ -78,6 +78,7 @@ async def test_selecting_explicit_openai_model_recovers_from_unavailable_startup
         session = REPLSession(config_path=config, provider="unavailable-startup", enable_tui=False)
         await session.initialize()
         assert session._llmcore is None
+        assert "Provider instance unavailable-startup is missing from this profile" in session.startup_route_notice
         try:
             assert parse_model_reference(session, "openai:gpt-6-luna") == ("openai", "gpt-6-luna")
             with monkeypatch.context() as fault:
@@ -85,6 +86,8 @@ async def test_selecting_explicit_openai_model_recovers_from_unavailable_startup
                 with pytest.raises(ValueError, match="/status providers openai") as failure:
                     await apply_route(session, provider="openai", model="gpt-6-luna")
                 assert "private failure" not in str(failure.value)
+                assert "key source: environment" in str(failure.value)
+                assert "test-openai-key-loopback-only" not in str(failure.value)
                 assert session._llmcore is None and current_route(session).provider == "unavailable-startup"
             await session.process_input("/model openai:gpt-6-luna")
             assert session._tool_dispatcher is not None
@@ -97,6 +100,24 @@ async def test_selecting_explicit_openai_model_recovers_from_unavailable_startup
     [request] = fake.requests
     assert request["body"]["model"] == "gpt-6-luna"
     assert fake.failures == []
+
+
+async def test_startup_with_a_missing_key_names_the_provider_and_environment_variable(tmp_path, monkeypatch):
+    from wairu.repl.usage_stats import status_rows
+
+    config = setup_workspace(tmp_path, monkeypatch, "http://127.0.0.1:1", startup="openai", name="openai",
+                             adapter="openai", model="gpt-4.1-mini")
+    monkeypatch.delenv("WAIRU_PICKER_FIXTURE_KEY")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    session = REPLSession(config_path=config, provider="openai", enable_tui=False)
+    await session.initialize()
+    try:
+        assert session.needs_model_selection
+        assert "openai needs a usable API key" in session.startup_route_notice
+        assert "Use /auth add openai or export WAIRU_PICKER_FIXTURE_KEY" in session.startup_route_notice
+        assert dict(await status_rows(session))["Model availability"] == session.startup_route_notice
+    finally:
+        await session.cleanup()
 
 
 @pytest.mark.parametrize("use_draft", [False, True])
@@ -1363,6 +1384,7 @@ def test_installed_repl_switches_from_offline_startup_with_exported_key(
         transcript = tmp_path / "terminal.log"
         args = [str(entry)] if next_profile else [str(entry), "run", "--engine", "lite"]
         with Peer(args, env, tmp_path, 30, transcript) as peer:
+            peer.terminal(b"Provider instance offline-startup is missing from this profile")
             peer.terminal(b"No active model. Use /model")
             peer.terminal(b"Enter sends" if next_profile else b"wairu [")
             if provider == "openrouter":

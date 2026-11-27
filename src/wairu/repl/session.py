@@ -3992,12 +3992,17 @@ class REPLSession:
             self._llmcore = await self._build_route_client(bootstrap["provider"], bootstrap["model"])
             logger.info("LLMCore initialized with configuration")
 
-        except ImportError as e:
-            logger.warning(f"llmcore not available: {e}")
+        except ImportError:
+            logger.warning("llmcore or one of its dependencies is unavailable")
+            self.startup_route_notice = "Could not load llmcore. Check the Wairu installation."
             self._llmcore = None
         except Exception as e:
-            logger.warning(f"Failed to initialize LLMCore: {e}")
+            from wairu.provider_status import provider_startup_issue
+
+            logger.warning("Failed to initialize LLMCore (%s)", type(e).__name__)
             self._llmcore = None
+            issue = await asyncio.to_thread(provider_startup_issue, self, bootstrap["provider"])
+            self.startup_route_notice = " ".join(filter(None, (self.startup_route_notice, issue)))
 
     async def _apply_session_route(self) -> bool:
         from wairu.repl.startup_route import apply_startup_route, read_session_route

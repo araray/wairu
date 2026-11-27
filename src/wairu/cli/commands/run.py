@@ -559,8 +559,8 @@ async def _run_interactive(
             repl_session._session_start_hook_fired = True
         # Initialize session (loads config, creates agent)
         await repl_session.initialize()
+        startup_notice = repl_session.startup_route_notice or startup_notice
         if display_after_initialize:
-            startup_notice = repl_session.startup_route_notice or startup_notice
             if not (launch_textual or launch_avui):
                 info = repl_session.get_session_info()
                 display_welcome(

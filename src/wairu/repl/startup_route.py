@@ -483,7 +483,9 @@ async def apply_exact_launch_route(
     try:
         client = await session._build_route_client(provider, model)
     except Exception:
-        return "The selected provider could not initialize. Check /auth or choose another route."
+        from wairu.provider_status import provider_startup_issue
+
+        return await asyncio.to_thread(provider_startup_issue, session, provider)
     try:
         route, listed_effort = await validate_launch_route(
             session, client, provider, model, effort, scope=scope, listed_effort=listed_effort,

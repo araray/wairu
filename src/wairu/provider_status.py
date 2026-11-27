@@ -5,7 +5,13 @@ from __future__ import annotations
 from collections.abc import Mapping
 from types import SimpleNamespace
 
-from wairu.credentials import CredentialError, provider_instance_name, provider_inventory
+from wairu.credentials import (
+    NEEDS_PROVIDER_KEY,
+    CredentialError,
+    provider_credential_env,
+    provider_instance_name,
+    provider_inventory,
+)
 from wairu.repl.model_catalog import MODEL_ID, catalog_status, format_catalog_status
 
 
@@ -19,6 +25,32 @@ def _model_id(value):
 def _route(provider, model):
     provider = provider_instance_name(provider)
     return {"provider": provider, "model": _model_id(model)} if provider else None
+
+
+def provider_startup_issue(session, provider: str | None) -> str:
+    """Explain a local bootstrap failure using configuration metadata only."""
+    try:
+        from llmcore.providers.manager import PROVIDER_MAP
+    except ImportError:
+        return "Could not load llmcore. Check the Wairu installation."
+
+    if (name := provider_instance_name(provider)) is None:
+        return "Could not start the configured provider. Use /status providers or choose a route with /model."
+    status_hint = f"Use /status providers {name} to check its configuration and key source."
+    try:
+        settings = provider_inventory(session, instance=name).get(name)
+    except CredentialError:
+        return f"Could not read the configuration for {name}. {status_hint}"
+    if settings is None:
+        return f"Provider instance {name} is missing from this profile. Use /provider to choose one."
+    if settings["adapter"] not in PROVIDER_MAP:
+        return f"Provider instance {name} uses an unsupported adapter. {status_hint}"
+    source = settings["credential"]
+    if source in NEEDS_PROVIDER_KEY:
+        variable = provider_credential_env(session, name)
+        export = f" or export {variable} before starting Wairu" if variable else ""
+        return f"{name} needs a usable API key. Use /auth add {name}{export}."
+    return f"Could not start {name} (key source: {source or 'unknown'}). {status_hint}"
 
 
 def _loaded_providers(session):

@@ -239,6 +239,9 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         ("Tool permission", _text(getattr(session, "tool_permission", None)) or "ask"),
         ("Turn count", _tokens(info.get("turn_count"))),
     ]
+    if getattr(session, "needs_model_selection", False) is True:
+        issue = _text(getattr(session, "startup_route_notice", None))
+        rows.append(("Model availability", issue or "Choose a model with /model or check key sources with /auth."))
     if recorded and callable(trace_status := getattr(session, "trace_capture_status", None)):
         rows.append(("Trace capture", trace_status()))
     if activity:
