@@ -111,6 +111,7 @@ from wairu.sessions.journal import CoordinatorBusy, JournalConflict, contract_di
 from wairu.sessions.live_response import (
     live_response_supported,
     publish_live_response,
+    publish_mcp_progress,
     record_live_text,
 )
 from wairu.sessions.batch_patch import PATCH_FILES, PATCH_OBSERVED, BatchPatch, bound_patch
@@ -5498,15 +5499,19 @@ class ToolDispatcher:
                     exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
                 finally:
                     file_reference_dirs.reset(token)
-            elif tool_source is None or isinstance(tool_source, MCPToolSource):
-                tracking = nullcontext()
-                if isinstance(tool_source, MCPToolSource) and self._on_tool_activity is not None:
-                    effect_at = receipts.effect_sequences.get(receipts.call_key(step, call["id"])) if receipts else None
-                    tracking = observe_mcp_progress(
-                        partial(self._emit_mcp_progress, call["name"], step, call["id"], effect_at)
-                    )
-                with tracking:
-                    exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
+            elif isinstance(tool_source, MCPToolSource):
+                effect_at = receipts.effect_sequences.get(receipts.call_key(step, call["id"])) if receipts else None
+                live = (
+                    publish_mcp_progress(receipts.journal.path, receipts.id, effect_at, call["name"])
+                    if effect_at is not None and receipts.category == "coding" and live_response_supported()
+                    else nullcontext()
+                )
+                async with live as publish:
+                    observer = partial(self._emit_mcp_progress, call["name"], step, call["id"], effect_at, publish)
+                    with observe_mcp_progress(observer) if publish or self._on_tool_activity else nullcontext():
+                        exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
+            elif tool_source is None:
+                exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
             elif isinstance(tool_source, PeerMessenger):
                 # Bind the caller to the original provider message and wire call at dispatch.
                 send_peer = partial(
@@ -6549,7 +6554,9 @@ class ToolDispatcher:
             logger.debug("on_token callback failed: %s", e)
 
     async def _emit_mcp_progress(self, tool_name: str, step: int, call_id: str, effect_at: int | None,
-                                 progress: float, total: float | None) -> None:
+                                 publish, progress: float, total: float | None) -> None:
+        if publish is not None:
+            publish(progress, total)
         fields = {"step": step, "call_id": call_id, "progress": progress, "total": total}
         if effect_at is not None:
             fields["effect_at"] = effect_at

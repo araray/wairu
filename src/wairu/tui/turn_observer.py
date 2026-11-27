@@ -38,6 +38,7 @@ from wairu.sessions.user_questions import (
 from wairu.tui.draft_editor import DraftComposer
 from wairu.tui.interrupt import InterruptSurface
 from wairu.tui.notices import ActivityNotices
+from wairu.tui.tool_activity import tool_activity_label
 
 _SYSTEM_ROWS = {
     "turn.cancelled": "Turn cancelled. Recorded effects remain available.",
@@ -93,6 +94,7 @@ class TurnObserver:
         self.live_text = ""
         self.live_offset = 0
         self.live_visible = False
+        self.live_progress = None
         self.artifact_browser = None
         self.job_output = None
         self.attempt_view = None
@@ -131,12 +133,15 @@ class TurnObserver:
 
     def _layout_live(self, visible):
         self.root.set_tracks([
-            Length.fill(), Length.cells(1 if visible else 0), Length.cells(5 if visible else 0),
+            Length.fill(), Length.cells(1 if visible or self.live_progress else 0), Length.cells(5 if visible else 0),
             Length.cells(11 if self.question_form else 0), Length.cells(1), Length.cells(1), Length.cells(3),
         ])
 
     def _show_live(self, snapshot=None, *, disconnected=False):
         state = snapshot["state"] if snapshot else "idle"
+        progress = snapshot.get("tool_progress") if snapshot else None
+        progress_changed = bool(progress) != bool(self.live_progress)
+        self.live_progress = progress
         if not disconnected:
             key = (snapshot["turn_id"], snapshot["attempt_seq"]) if state != "idle" else None
             if key != self.live_key:
@@ -154,7 +159,7 @@ class TurnObserver:
                         self.live_body.set_text(self.live_text)
                     self.live_offset = snapshot["offset"]
         visible = bool(self.live_text)
-        if visible != self.live_visible:
+        if visible != self.live_visible or progress_changed:
             self.live_visible = visible
             self._layout_live(visible)
         if visible:
@@ -162,6 +167,8 @@ class TurnObserver:
             if self.live_offset:
                 heading += " · earlier text clipped"
             self.live_heading.set_text(heading)
+        elif progress:
+            self.live_heading.set_text(tool_activity_label(progress["name"], progress, "progress"))
 
     def _record(self, row):
         kind, position = row["kind"], row.get("position", row["seq"])

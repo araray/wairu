@@ -43,7 +43,9 @@ from wairu.sessions.journal import (
     UninitializedJournal,
     contract_digest,
 )
-from wairu.sessions.live_response import LIVE_BOUNDARY, live_response_supported, read_live_snapshot
+from wairu.sessions.live_response import (
+    LIVE_BOUNDARY, LIVE_MCP_EFFECT, live_response_supported, read_live_snapshot, read_mcp_progress,
+)
 from wairu.sessions.process_jobs import (
     COMPLETION_LIMIT,
     PAGE_BYTES,
@@ -853,8 +855,15 @@ class HostService:
                 self._scope_in(db, "coding", target)
                 turn = target
             row = db.execute(LIVE_BOUNDARY, (turn,)).fetchone() if turn is not None else None
+            effect = (
+                db.execute(LIVE_MCP_EFFECT, (turn, row["seq"])).fetchone()
+                if row is not None and row["kind"] in ("attempt.settled", "attempt.reconciled") else None
+            )
         if row is None or row["kind"] != "attempt.started" or row["streaming"] != 1:
-            return {"turn_id": turn, "attempt_seq": None, "state": "idle"}
+            idle = {"turn_id": turn, "attempt_seq": None, "state": "idle"}
+            if effect is not None and (progress := read_mcp_progress(self.journal.path, turn, effect["seq"])):
+                idle["tool_progress"] = {"effect_at": effect["seq"], **progress}
+            return idle
         attempt = row["seq"]
         result = {"turn_id": turn, "attempt_seq": attempt}
         snapshot = read_live_snapshot(self.journal.path, turn, attempt)

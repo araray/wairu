@@ -8974,7 +8974,9 @@ wairu turn attach TURN_ID --socket /path/to/host.sock
 ```
 
 The transcript follows committed prompts, approval decisions, tool outcomes
-and the saved final response. Use `/review` for the only pending approval, or
+and the saved final response. On Linux socket hosts, an MCP tool's latest numeric
+progress appears above the composer while the call runs.
+Use `/review` for the only pending approval, or
 `/review SEQUENCE` to choose one. After reading the arguments and any patch
 preview, enter `/allow SEQUENCE` or `/deny SEQUENCE`. A read-only host permits
 review and refuses decisions. If the decision reply is lost, the terminal

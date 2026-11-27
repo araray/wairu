@@ -1,4 +1,4 @@
-"""Volatile previews of admitted model streams, served by the producing process."""
+"""Volatile previews of admitted model streams and tool effects."""
 
 from __future__ import annotations
 
@@ -27,7 +27,20 @@ LIVE_BOUNDARY = """
         'recovery.blocked','turn.closed','turn.cancelled','archive.requested','turn.archived'
     ) ORDER BY seq DESC LIMIT 1
 """
+LIVE_MCP_EFFECT = """
+    SELECT started.seq FROM events AS started
+    WHERE started.stream=? AND started.seq>? AND started.kind='effect.started'
+      AND json_type(started.body,'$.proof.mcp_contract')='text'
+      AND NOT EXISTS (
+          SELECT 1 FROM events AS settled
+          WHERE settled.stream=started.stream AND settled.seq>started.seq AND settled.kind='tool.result'
+            AND json_extract(settled.body,'$.step') IS json_extract(started.body,'$.step')
+            AND json_extract(settled.body,'$.result.call_id')=json_extract(started.body,'$.call_id')
+      )
+    ORDER BY started.seq DESC LIMIT 1
+"""
 _LOCAL_FRAME = 2 * MAX_LIVE_TEXT + 1024
+_TOOL_FRAME = 1024
 _READ_TIME = 0.25
 _TAGS = ("<think>", "<thinking>", "</think>", "</thinking>")
 _SIGNALS = (signals.GOAL_COMPLETE.lower(), signals.NEEDS_ESCALATION.lower(), signals.NEEDS_CLARIFICATION.lower())
@@ -87,11 +100,11 @@ class VisibleResponse:
         return "".join(visible).translate(_CONTROLS)
 
 
-def _address(journal_path, turn_id, attempt_seq):
+def _address(journal_path, turn_id, sequence, *, label="live"):
     namespace = os.fsencode(journal_path.resolve())
-    name = f"{os.geteuid()}/{turn_id}/{attempt_seq}".encode("ascii")
+    name = f"{os.geteuid()}/{turn_id}/{sequence}".encode("ascii")
     digest = hashlib.sha256(namespace + b"\x00" + name).hexdigest()
-    return f"\x00wairu-live-{digest}"
+    return f"\x00wairu-{label}-{digest}"
 
 
 class _Publisher:
@@ -108,16 +121,27 @@ class _Publisher:
             self.offset += len(combined) - len(suffix)
             self.text = suffix
 
-    def reply(self, _reader, writer):
+    def snapshot(self):
+        return {"text": self.text.decode("utf-8"), "offset": self.offset}
+
+
+@asynccontextmanager
+async def _serve_snapshot(address, read):
+    def reply(_reader, writer):
         try:
             if is_owner(writer.get_extra_info("socket")):
-                data = json.dumps(
-                    {"text": self.text.decode("utf-8"), "offset": self.offset},
-                    ensure_ascii=False, separators=(",", ":"),
-                ).encode()
-                writer.write(data)
+                writer.write(json.dumps(read(), ensure_ascii=False, separators=(",", ":")).encode())
         finally:
             writer.close()
+
+    try:
+        server = await asyncio.start_unix_server(reply, path=address, backlog=8)
+    except OSError:
+        # A preview failure cannot change dispatch or settlement.
+        yield False
+        return
+    async with server:
+        yield True
 
 
 _active: ContextVar[_Publisher | None] = ContextVar("wairu_live_response", default=None)
@@ -127,15 +151,10 @@ _active: ContextVar[_Publisher | None] = ContextVar("wairu_live_response", defau
 async def publish_live_response(journal_path, turn_id, attempt_seq):
     """Offer a bounded in-memory snapshot to same-UID companion hosts."""
     publisher = _Publisher()
-    try:
-        server = await asyncio.start_unix_server(
-            publisher.reply, path=_address(journal_path, turn_id, attempt_seq), backlog=8,
-        )
-    except OSError:
-        # A preview failure cannot change provider dispatch or settlement.
-        yield
-        return
-    async with server:
+    async with _serve_snapshot(_address(journal_path, turn_id, attempt_seq), publisher.snapshot) as serving:
+        if not serving:
+            yield
+            return
         token = _active.set(publisher)
         try:
             yield
@@ -148,34 +167,68 @@ def record_live_text(fragment):
         publisher.add(fragment)
 
 
-def read_live_snapshot(journal_path, turn_id, attempt_seq):
-    """Return a snapshot, or None when the admitted producer cannot be reached."""
+@asynccontextmanager
+async def publish_mcp_progress(journal_path, turn_id, effect_at, name):
+    """Expose only the latest numeric update during the exact admitted effect."""
+    snapshot = {}
+
+    def update(progress, total):
+        snapshot.update(name=name, progress=progress, total=total)
+
+    address = _address(journal_path, turn_id, effect_at, label="mcp")
+    async with _serve_snapshot(address, snapshot.copy) as serving:
+        yield update if serving else None
+
+
+def valid_mcp_progress(snapshot):
+    if not isinstance(snapshot, dict) or snapshot.keys() != {"name", "progress", "total"}:
+        return False
+    name, progress, total = snapshot["name"], snapshot["progress"], snapshot["total"]
+    return (
+        isinstance(name, str) and 0 < len(name) <= 128 and name.isprintable()
+        and type(progress) in (int, float) and 0 <= progress <= sys.float_info.max
+        and (total is None or (type(total) in (int, float) and 0 < total <= sys.float_info.max and progress <= total))
+    )
+
+
+def _read_snapshot(address, limit):
     deadline = monotonic() + _READ_TIME
     data = bytearray()
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
             peer.settimeout(_READ_TIME)
-            peer.connect(_address(journal_path, turn_id, attempt_seq))
+            peer.connect(address)
             if not is_owner(peer):
                 return None
-            while len(data) <= _LOCAL_FRAME:
+            while len(data) <= limit:
                 remaining = deadline - monotonic()
                 if remaining <= 0:
                     return None
                 peer.settimeout(remaining)
-                chunk = peer.recv(min(8192, _LOCAL_FRAME + 1 - len(data)))
+                chunk = peer.recv(min(8192, limit + 1 - len(data)))
                 if not chunk:
                     break
                 data.extend(chunk)
-        if len(data) > _LOCAL_FRAME:
-            return None
-        snapshot = json.loads(data)
+        return json.loads(data) if len(data) <= limit else None
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def read_live_snapshot(journal_path, turn_id, attempt_seq):
+    """Return a snapshot, or None when the admitted producer cannot be reached."""
+    snapshot = _read_snapshot(_address(journal_path, turn_id, attempt_seq), _LOCAL_FRAME)
+    try:
         if (
             isinstance(snapshot, dict) and snapshot.keys() == {"text", "offset"}
             and isinstance(snapshot["text"], str) and len(snapshot["text"].encode()) <= MAX_LIVE_TEXT
             and type(snapshot["offset"]) is int and 0 <= snapshot["offset"] <= 2**63 - 1
         ):
             return snapshot
-    except (OSError, ValueError, RecursionError):
+    except UnicodeError:
         pass
     return None
+
+
+def read_mcp_progress(journal_path, turn_id, effect_at):
+    snapshot = _read_snapshot(_address(journal_path, turn_id, effect_at, label="mcp"), _TOOL_FRAME)
+    return snapshot if valid_mcp_progress(snapshot) else None

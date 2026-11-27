@@ -34,6 +34,7 @@ from wairu.host.protocol import (
     HostError,
 )
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.live_response import valid_mcp_progress
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, COMPLETION_LIMIT, STREAMS
 from wairu.sessions.swarm_job_notices import valid_review_completion
 from wairu.sessions.swarm_usage import SWARM_USAGE, valid_swarm_provider_requests
@@ -367,7 +368,7 @@ class HostClient:
         return usage
 
     async def read_live_response(self, turn_id: str, *, conversation: bool = False) -> dict[str, Any]:
-        """Inspect a transient snapshot separately from the committed cursor."""
+        """Inspect transient response text or tool progress separately from the committed cursor."""
         identity = "anchor_turn_id" if conversation else "turn_id"
         turn = UUID(turn_id).hex
         reply = await self.call("session.live", **{identity: turn})
@@ -384,6 +385,14 @@ class HostClient:
             ))
         ):
             raise HostConnectionError("Invalid live response snapshot")
+        if "tool_progress" in reply:
+            progress = reply["tool_progress"]
+            if (
+                state != "idle" or source is None or not isinstance(progress, dict)
+                or type(progress.get("effect_at")) is not int or progress["effect_at"] < 1
+                or not valid_mcp_progress({key: value for key, value in progress.items() if key != "effect_at"})
+            ):
+                raise HostConnectionError("Invalid live tool progress snapshot")
         return reply
 
     async def artifacts(self, kind, stream_id, *, after=0, through=None, limit=CATALOG_LIMIT):

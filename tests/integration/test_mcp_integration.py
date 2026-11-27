@@ -18,8 +18,11 @@ import os
 import signal
 import sys
 import time
+from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib.util import find_spec
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Thread
 from types import SimpleNamespace
 from typing import Any
@@ -970,7 +973,9 @@ main()
         from mcp.client.session import ClientSession
 
         from benchmarks import replacement
+        from tests.integration.test_companion_socket import local_host, ready_socket
         from tests.integration.test_repl_route_picker import Script
+        from wairu.sessions.live_response import live_response_supported
 
         if "progress_callback" not in signature(ClientSession.call_tool).parameters:
             pytest.skip("Requires the MCP SDK progress callback")
@@ -1022,8 +1027,41 @@ main()
                     assert "effect_at" not in progress and "turn_id" not in progress
                     assert any(frame["type"] == "tool.activity" and frame["status"] == "start" for frame in prefix)
                 assert all(frame["type"] not in {"tool.settled", "result"} for frame in prefix)
-                calls.with_suffix(".release").touch()
-                stdout, stderr = await asyncio.wait_for(child.communicate(), 20)
+                with ExitStack() as local:
+                    observer = None
+                    if recorded and live_response_supported():
+                        directory = local.enter_context(TemporaryDirectory(prefix="wairu-mcp-"))
+                        socket = Path(directory) / "host.sock"
+                        observer = local.enter_context(local_host(tmp_path, Path(env["HOME"]), socket, "--read-only"))
+                        async with ready_socket(observer, socket, tmp_path) as peer:
+                            assert await peer.read_live_response(progress["turn_id"]) == {
+                                "state": "idle", "attempt_seq": None, "turn_id": progress["turn_id"],
+                                "tool_progress": {"effect_at": progress["effect_at"], "name": "dynamic__progress",
+                                                  "progress": 2.0, "total": 5.0},
+                            }
+                        if find_spec("avui") is not None:
+                            from tests.unit.test_avui_app import run_terminal_case
+
+                            viewer_home = Path(directory) / "viewer"
+                            viewer_home.mkdir()
+
+                            def release():
+                                calls.with_suffix(".release").touch()
+                                return b""
+
+                            await asyncio.to_thread(
+                                run_terminal_case,
+                                [str(entry), "turn", "attach", progress["turn_id"], "--socket", str(socket)],
+                                {**env, "HOME": str(viewer_home), "TERM": "xterm-256color"},
+                                [(b"MCP progress 2/5", release), (b"The remote tool completed.", b"\x11")],
+                                cwd=tmp_path, line_input=False,
+                            )
+                            assert not (viewer_home / ".local/share/wairu/journal").exists()
+                    calls.with_suffix(".release").touch()
+                    stdout, stderr = await asyncio.wait_for(child.communicate(), 20)
+                    if observer is not None:
+                        async with ready_socket(observer, socket, tmp_path) as peer:
+                            assert "tool_progress" not in await peer.read_live_response(progress["turn_id"])
                 suffix = [json.loads(line) for line in stdout.splitlines()]
                 assert child.returncode == 0, stderr.decode()
             finally:
