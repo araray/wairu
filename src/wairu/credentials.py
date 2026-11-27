@@ -841,12 +841,15 @@ async def _register_session_key(session, binding: _Binding, settings) -> tuple[b
 
 
 async def register_provider_credential(
-    session: Any, instance: str, *, allow_session: bool = False, session_only: bool = False, active_config=None,
+    session: Any, instance: str, *, allow_session: bool = False, session_only: bool = False,
+    active_config=None, expected_binding: _Binding | None = None,
 ) -> tuple[bool, str]:
     """Register a key through the host's private reader and return an operator-safe result."""
     try:
         providers = await asyncio.to_thread(_provider_settings, session)
         binding, settings = _require_binding(providers, instance)
+        if expected_binding is not None and binding != expected_binding:
+            raise CredentialError("The provider destination changed. Open the key menu again.")
         if active_config is not None:
             current, _ = _require_binding(_provider_entries(active_config), instance)
             if current != binding:
@@ -897,20 +900,29 @@ async def register_provider_credential(
         return False, str(exc)
 
 
-async def _remove_provider_credentials(session: Any, instance: str) -> str:
+async def _remove_provider_credentials(session: Any, instance: str, *, expected_binding: _Binding | None = None) -> str:
     from wairu.repl.model_catalog import invalidate_catalog
 
     instance = instance.lower()
+    selected = None
+    if expected_binding is not None:
+        try:
+            selected = _require_binding(await asyncio.to_thread(_provider_settings, session), instance)
+        except CredentialError as exc:
+            return str(exc)
+        if selected[0] != expected_binding:
+            return "The provider destination changed. Open the key menu again."
     keys = getattr(session, "_session_provider_keys", None)
     messages = []
     active = _private_provider_binding(session, instance)
-    removed_session_key = keys is not None and keys.remove(instance)
+    removed_session_key = (keys is not None and (expected_binding is None or keys.has(expected_binding))
+                           and keys.remove(instance))
     if removed_session_key:
         await invalidate_catalog(session, instance)
         messages.append(f"Removed the session key for {instance}.")
     binding = None
     try:
-        binding, settings = _require_binding(await asyncio.to_thread(_provider_settings, session), instance)
+        binding, settings = selected or _require_binding(await asyncio.to_thread(_provider_settings, session), instance)
         if await asyncio.to_thread(SecretServiceKeyring().remove, binding):
             await invalidate_catalog(session, instance)
             messages.append(f"Removed the saved credential for {instance}.")
@@ -941,12 +953,14 @@ async def _remove_provider_credentials(session: Any, instance: str) -> str:
     return " ".join(messages)
 
 
-async def _save_session_provider_credential(session: Any, instance: str) -> str:
+async def _save_session_provider_credential(session: Any, instance: str, *, expected_binding: _Binding | None = None) -> str:
     from wairu.repl.model_catalog import invalidate_catalog
 
     keys = getattr(session, "_session_provider_keys", None)
     try:
         binding, settings = _require_binding(await asyncio.to_thread(_provider_settings, session), instance)
+        if expected_binding is not None and binding != expected_binding:
+            raise CredentialError("The provider destination changed. Open the key menu again.")
         if source := _existing_source(binding, settings):
             raise CredentialError(f"The {source} credential for {binding.instance} takes precedence.")
         key = keys.lookup(binding) if keys is not None else None
@@ -984,6 +998,81 @@ async def _save_session_provider_credential(session: Any, instance: str) -> str:
         return message + await _refresh_private_provider(session, current, settings)
     except CredentialError as exc:
         return str(exc)
+
+
+@dataclass(frozen=True)
+class ProviderKeyMenu:
+    instance: str
+    source: str
+    binding: _Binding | None
+    environment: str | None
+    problem: str = ""
+
+    def details(self) -> tuple[str, ...]:
+        return (
+            f"Credential source · {self.source}",
+            *((f"Destination · {self.binding.destination}",) if self.binding else ()),
+            *((f"Environment variable · {self.environment}",) if self.environment else ()),
+            *((self.problem,) if self.problem else ()),
+        )
+
+    def actions(self) -> dict[str, str]:
+        if self.binding is None or self.problem or self.source in {"environment", "configured key"}:
+            return {}
+        if self.source == "session key":
+            return {
+                "save": "Save session key in the keyring",
+                "session": "Replace this session key",
+                "add": "Enter a replacement key in the keyring",
+                "remove": "Remove Wairu keys for this destination",
+            }
+        actions = {"session": "Enter a key for this session"}
+        if self.source != _AMBIGUOUS:
+            actions["add"] = "Replace key in the keyring" if self.source == "saved" else "Enter a key for the keyring"
+        if self.source in {"saved", "locked"}:
+            actions["remove"] = "Remove Wairu keys for this destination"
+        return actions
+
+
+def provider_key_menu(session: Any, instance: str) -> ProviderKeyMenu:
+    """Read credential status and the exact binding the operator can manage."""
+    instance = instance.lower()
+    if not _INSTANCE.fullmatch(instance):
+        raise CredentialError("Specify a configured provider instance.")
+    settings = _provider_settings(session).get(instance)
+    if settings is None:
+        raise CredentialError("Unknown provider instance. Use /provider list.")
+    rows, _ = _credential_rows({instance: settings}, SecretServiceKeyring(),
+                               getattr(session, "_session_provider_keys", None))
+    source, binding = rows[instance]
+    env_names = binding.env_names if binding else (settings.get("api_key_env_var"),)
+    names = [name for name in env_names if isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name)]
+    env = next((name for name in names if os.getenv(name)), names[0] if names else None)
+    problem = ""
+    active = getattr(getattr(session, "_llmcore", None), "config", None)
+    if binding is not None and active is not None:
+        try:
+            current, _ = _require_binding(_provider_entries(active), instance)
+        except CredentialError:
+            current = None
+        if current != binding:
+            problem = "Provider settings changed on disk. Use /reload before managing this key."
+    return ProviderKeyMenu(instance, source, binding, env, problem)
+
+
+async def apply_provider_key_action(session: Any, menu: ProviderKeyMenu, action: str) -> str:
+    current = await asyncio.to_thread(provider_key_menu, session, menu.instance)
+    if menu.binding != current.binding or menu.source != current.source or action not in current.actions():
+        raise CredentialError("The credential source or destination changed. Open the key menu again.")
+    if action == "remove":
+        return await _remove_provider_credentials(session, current.instance, expected_binding=current.binding)
+    if action == "save":
+        return await _save_session_provider_credential(session, current.instance, expected_binding=current.binding)
+    _, message = await register_provider_credential(
+        session, current.instance, session_only=action == "session", expected_binding=current.binding,
+        active_config=getattr(getattr(session, "_llmcore", None), "config", None),
+    )
+    return message
 
 
 async def handle_credentials(session: Any, args: str) -> str:

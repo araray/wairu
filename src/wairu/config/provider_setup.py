@@ -19,7 +19,7 @@ from wairu.repl.model_catalog import MODEL_ID
 
 _NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
 _ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-_PROVIDER_ACTIONS = {"add", "changes", "check", "default", "edit", "list", "pick", "refresh", "remove"}
+_PROVIDER_ACTIONS = {"add", "changes", "check", "credentials", "default", "edit", "list", "pick", "refresh", "remove"}
 PROVIDER_PROTOCOLS = {"openai-chat": "OpenAI Chat Completions", "openai-responses": "OpenAI Responses"}
 _ADD_USAGE = ("Use /provider add NAME BASE_URL MODEL [--protocol openai-chat|openai-responses] "
               "[--key-env VARIABLE | --no-key] [--context TOKENS].")

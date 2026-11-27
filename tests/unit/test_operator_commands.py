@@ -266,6 +266,7 @@ async def test_malformed_credential_command_never_reaches_the_auth_handler(capsy
     assert await handler.handle("/auth add openai " + marker)
     assert await handler.handle("/login openai " + marker)
     assert await handler.handle("//logout openai " + marker)
+    assert await handler.handle('/provider "credentials" openai ' + marker)
     printed = capsys.readouterr().out
     assert "hidden prompt" in printed and marker not in printed
 
@@ -472,6 +473,7 @@ def test_file_history_ignores_potential_secret_input(tmp_path):
     history.append_string("  /LoGin openai accidental-entry")
     history.append_string('/providers "add" lab https://example.org/v1?key=accidental-entry model')
     history.append_string('/providers "edit" lab --url https://example.org/v1?key=accidental-entry')
+    history.append_string('/provider "credentials" lab accidental-entry')
     history.append_string("/btw private side question")
     history.append_string("/auth list")
     assert "accidental-entry" not in path.read_text()

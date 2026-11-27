@@ -1607,13 +1607,25 @@ def test_provider_key_storage_and_hidden_input_in_terminal(tmp_path, monkeypatch
                 assert result["executed"] is False and result["result"]["error_code"] == "unavailable"
                 assert all(event["kind"] not in {"approval.requested", "effect.started"} for event in events)
                 assert jobs.list() == [] and len(authorization) == 5
-                submit_after_reply(b"/auth save openai", b"Saved the session key for openai")
+                submit_after_reply(b"/provider credentials openai", b"Save session key in the keyring")
+                peer.send(b"\r")
+                peer.terminal(b"Saved the session key for openai")
+                peer.send(b"\x1b")
+                peer.terminal(b"The proposed reviewers need a saved key.")
                 peer.send(b"/auth\r")
                 peer.terminal(b"openai \xc2\xb7 saved")
                 peer.send(b"Check the saved provider key.\r")
                 peer.terminal(b"The saved provider key works.")
 
-            submit_after_reply(b"/logout openai", b"Released the active openai client")
+            if backend == "classic":
+                peer.send(b"/provider credentials openai\r")
+                peer.terminal(b"Replace key in the keyring")
+                peer.send(b"remove\r")
+                peer.terminal(b"Remove keys for openai?")
+                peer.send(b"remove\r")
+                peer.terminal(b"Released the active openai client")
+            else:
+                submit_after_reply(b"/logout openai", b"Released the active openai client")
             before_repair = len(fake.requests)
             draft = b"Keep this draft after logout."
             peer.send(draft + b"\r")

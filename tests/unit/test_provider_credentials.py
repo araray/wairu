@@ -443,6 +443,49 @@ async def test_keyring_write_rejects_a_destination_change_during_entry(vault, se
     assert not vault.keys
 
 
+async def test_key_menu_adds_and_rotates_credentials_without_selecting_a_route(vault, session, monkeypatch):
+    session._session_provider_keys = credentials.SessionProviderKeys()
+    prompt = session._ui.prompt_provider_secret
+    missing = credentials.provider_key_menu(session, "kimi")
+    assert missing.source == "missing" and set(missing.actions()) == {"session", "add"}
+    assert "Destination · https://api.moonshot.ai" in missing.details()
+    assert "interactive session" in await credentials.apply_provider_key_action(session, missing, "session")
+    temporary = credentials.provider_key_menu(session, "kimi")
+    assert temporary.source == "session key" and "save" in temporary.actions()
+    assert "Saved the session key" in await credentials.apply_provider_key_action(session, temporary, "save")
+    saved = credentials.provider_key_menu(session, "kimi")
+    assert saved.source == "saved" and prompt.await_count == 1
+    prompt.return_value = "sample-replacement-key"
+    message = await credentials.apply_provider_key_action(session, saved, "add")
+    assert "Saved the credential" in message and prompt.await_count == 2
+    assert "sample-" not in message
+    session._ensure_provider_ready.assert_not_awaited()
+    monkeypatch.setenv("MOONSHOT_API_KEY", "sample-environment-key")
+    env = credentials.provider_key_menu(session, "kimi")
+    assert env.source == "environment" and env.environment == "MOONSHOT_API_KEY" and not env.actions()
+    with pytest.raises(credentials.CredentialError, match="source or destination changed"):
+        await credentials.apply_provider_key_action(session, saved, "remove")
+    assert list(vault.keys.values()) == ["sample-replacement-key"]
+
+
+async def test_key_menu_rejects_removal_after_the_destination_changed(vault, session, monkeypatch):
+    settings = {"kimi": {"type": "kimi", "base_url": "https://first.example/v1"}}
+    monkeypatch.setattr(credentials, "_provider_settings", lambda _: settings)
+    first = credentials._binding("kimi", "kimi", settings["kimi"])
+    vault.put(first, "first-key")
+    menu = credentials.provider_key_menu(session, "kimi")
+    settings["kimi"]["base_url"] = "https://second.example/v1"
+    second = credentials._binding("kimi", "kimi", settings["kimi"])
+    vault.put(second, "second-key")
+    with pytest.raises(credentials.CredentialError, match="source or destination changed"):
+        await credentials.apply_provider_key_action(session, menu, "remove")
+    assert set(vault.keys.values()) == {"first-key", "second-key"}
+    assert "Removed" in await credentials.apply_provider_key_action(
+        session, credentials.provider_key_menu(session, "kimi"), "remove",
+    )
+    assert list(vault.keys.values()) == ["first-key"]
+
+
 def test_secret_tool_uses_only_stdin_for_key(monkeypatch):
     from subprocess import CompletedProcess
 

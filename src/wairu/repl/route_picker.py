@@ -799,9 +799,9 @@ def matching_model_ids(models, query: str) -> list[str]:
 async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, provider_only: bool = False,
                        worker: bool = False, provider: str | None = None,
                        effort_model: str | None = None, model_query: str | None = None,
-                       recent: bool = False, vision_required: bool = False) -> RouteChoice | None:
+                       recent: bool = False, vision_required: bool = False, key_menu: bool = False) -> RouteChoice | None:
     """Select a route with a numbered picker on a prompt-toolkit terminal."""
-    if not worker and getattr(session, "recorded_pool_name", None):
+    if not worker and not key_menu and getattr(session, "recorded_pool_name", None):
         raise ValueError("Start a new run to change the route of a guarded model pool.")
     async def choose(title: str, choices: Collection[str], *, labels=None, refresh=None, preview=None, notice="",
                      query="", match=matching_model_ids) -> str | None:
@@ -853,8 +853,40 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
             matches = match(choices, query)
             offset = 0
 
+    async def manage_keys(instance):
+        from rich.text import Text
+
+        from wairu.credentials import CredentialError, apply_provider_key_action, provider_key_menu
+        from wairu.repl.commands import console
+
+        if instance is None:
+            providers = {row.name: str(row) for row in await provider_choices(session)}
+            if not providers:
+                raise ValueError("No provider instances are configured.")
+            instance = await choose("Manage provider keys", providers, labels=providers)
+        if instance is None:
+            return
+        try:
+            menu = await asyncio.to_thread(provider_key_menu, session, instance)
+            details = "\n".join((f"Provider keys · {menu.instance}", *menu.details()))
+            actions = menu.actions()
+            if not actions:
+                console.print(Text(details))
+                return
+            action = await choose(details, actions, labels=actions, notice="Enter keys only at the hidden prompt.")
+            if action == "remove":
+                action = await choose(f"Remove keys for {menu.instance}?", ["remove"], labels={"remove": actions[action]},
+                                      notice=f"Destination · {menu.binding.destination}")
+            if action is not None:
+                console.print(Text(await apply_provider_key_action(session, menu, action)))
+        except CredentialError as exc:
+            console.print(Text(str(exc)))
+
     draft_client = None
     try:
+        if key_menu:
+            await manage_keys(provider)
+            return None
         if recent:
             from wairu.repl.startup_route import apply_named_route, recent_route_choices
 
@@ -886,11 +918,17 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
             if not worker:
                 providers[":add"] = "Add OpenAI-compatible endpoint (:add)"
                 notice = "Type :add to configure an endpoint."
+            if provider_only:
+                providers[":keys"] = "Manage provider keys (:keys)"
+                notice += " Type :keys to manage credentials."
             if not providers:
                 raise ValueError("No provider instances are configured. Check llmcore configuration and /auth.")
             provider = await choose("Choose a worker provider" if worker else "Choose a provider", list(providers),
                                     labels=providers, notice=notice)
             if provider is None:
+                return None
+            if provider == ":keys":
+                await manage_keys(None)
                 return None
             if provider == ":add":
                 from wairu.config.provider_setup import add_provider, prompt_provider_setup

@@ -994,6 +994,11 @@ class WairuAvui:
             asyncio.get_running_loop().call_soon(open_picker)
         elif token in {"provider", "providers"} and command.casefold().split()[1:] in ([], ["pick"]):
             asyncio.get_running_loop().call_soon(self._open_route_picker, True)
+        elif token in {"provider", "providers"} and command.casefold().split(maxsplit=2)[1:2] == ["credentials"]:
+            parts = shlex.split(command)
+            provider = parts[2] if len(parts) == 3 else None
+            open_keys = partial(self._open_route_picker, provider_only=True, provider=provider, key_menu=True)
+            asyncio.get_running_loop().call_soon(open_keys)
         elif command.casefold().split() in (["/provider", "add"], ["/providers", "add"]):
             asyncio.get_running_loop().call_soon(self._open_route_picker, True, False, True)
         elif command.casefold().split() in (["/secondary-model"], ["/secondary-model", "pick"]):
@@ -1876,17 +1881,17 @@ class WairuAvui:
         cleanup.add_done_callback(self.member_actions.discard)
 
     def _open_route_picker(self, provider_only=False, worker=False, start_add=False, *, provider=None, route_group=None,
-                           effort_model=None, model_query=None, vision_required=False, draft=None):
+                           effort_model=None, model_query=None, vision_required=False, draft=None, key_menu=False):
         from wairu.tui.route_picker import RoutePicker
 
-        if not worker and (pool := getattr(self.session, "recorded_pool_name", None)):
+        if not (worker or key_menu) and (pool := getattr(self.session, "recorded_pool_name", None)):
             self.system(f"Guarded model pool · {pool}")
             return
         try:
             picker = RoutePicker(
                 self.session, self._close_route_picker, provider_only=provider_only, worker=worker, start_add=start_add,
                 provider=provider, route_group=route_group, effort_model=effort_model, model_query=model_query,
-                vision_required=vision_required, draft=draft,
+                vision_required=vision_required, draft=draft, key_menu=key_menu,
             )
             self._mount_view(picker.root, picker.search if start_add else picker.list)
         except ValueError as exc:

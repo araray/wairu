@@ -26,20 +26,24 @@ def command_token(line: str) -> str:
     return parts[0].lstrip("/").lower() if parts and parts[0].startswith("/") else ""
 
 
+def _provider_key_action(line: str) -> str:
+    parts = line.split(maxsplit=1)
+    if len(parts) != 2:
+        return ""
+    try:
+        action = shlex.shlex(parts[1], posix=True)
+        action.whitespace_split = True
+        return (action.get_token() or "").casefold()
+    except ValueError:
+        text = parts[1].lstrip("\"'").casefold()
+        return next((action for action in ("add", "edit", "credentials") if text.startswith(action)), "")
+
+
 def is_credential_command(line: str) -> bool:
     token = command_token(line)
-    if token in CREDENTIAL_COMMANDS:
-        return True
-    if token in {"provider", "providers"}:
-        parts = line.split(maxsplit=1)
-        if len(parts) == 2:
-            try:
-                action = shlex.shlex(parts[1], posix=True)
-                action.whitespace_split = True
-                return (action.get_token() or "").casefold() in {"add", "edit"}
-            except ValueError:
-                return parts[1].lstrip("\"'").casefold().startswith(("add", "edit"))
-    return False
+    return token in CREDENTIAL_COMMANDS or (
+        token in {"provider", "providers"} and _provider_key_action(line) in {"add", "credentials", "edit"}
+    )
 
 
 def credential_command_has_extra_input(line: str) -> bool:
@@ -51,6 +55,11 @@ def credential_command_has_extra_input(line: str) -> bool:
         return not (not args or args == ["list"] or (
             len(args) == 2 and args[0] in AUTH_PROVIDER_OPERATIONS
         ))
+    if token in {"provider", "providers"} and _provider_key_action(line) == "credentials":
+        try:
+            return len(shlex.split(line)) > 3
+        except ValueError:
+            return True
     return token in CREDENTIAL_COMMANDS and len(parts) > 2
 
 

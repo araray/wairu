@@ -5227,6 +5227,11 @@ lets you choose session-only or keyring storage. In AVUI, type to filter by
 provider name or key status, such as `openr`, `environment`, or `missing`.
 Use the arrow keys and Enter to choose a match. Type `/provider list` to
 inspect the same entries, or `/provider openai` to select one directly.
+Choose **Manage provider keys** inside `/provider`, or open
+`/provider credentials INSTANCE` directly. The menu shows the key source and
+destination. For a Wairu-managed key, use it for this session, save it to the
+system keyring, replace it, or remove it. Removal asks you to confirm the
+destination. The menu leaves the conversation's route selected.
 
 Add an OpenAI-compatible endpoint to the active TOML profile with
 `/provider add NAME BASE_URL MODEL`. Supply an HTTPS address or an HTTP

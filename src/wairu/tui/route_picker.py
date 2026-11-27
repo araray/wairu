@@ -12,6 +12,7 @@ from avui.render import Attr, Style
 from avui.widget import WidgetConfig
 from avui.widgets import AgentComposer, AgentComposerConfig, Label, ListView, Stack, TextInput
 
+from wairu.credentials import CredentialError, apply_provider_key_action, provider_key_menu
 from wairu.host.job_access import plain_output
 from wairu.repl.model_catalog import (
     MODEL_ID,
@@ -121,10 +122,11 @@ class _RouteSearch(TextInput):
 class RoutePicker:
     def __init__(self, session, close, *, provider_only=False, worker=False, start_add=False, provider=None,
                  assignment=False, route_group=None, effort_model=None, model_query=None, pools=(), preview_pool=None,
-                 vision_required=False, draft=None):
+                 vision_required=False, draft=None, key_menu=False):
         self.session = session
         self.close = close
         self.provider_only = provider_only
+        self.key_menu = key_menu
         self.worker = worker
         self.assignment = assignment
         self.vision_required = vision_required
@@ -148,7 +150,9 @@ class RoutePicker:
         )
         self.root = Stack(self.title, *self.details, self.list, self.hint, self.search, self.route_search,
                           id="route-picker")
-        if start_add:
+        if key_menu and provider is not None:
+            self.show_keys(provider)
+        elif start_add:
             self.add_endpoint()
         elif route_group:
             self.saved_routes(recent=route_group == "recent")
@@ -230,6 +234,12 @@ class RoutePicker:
         title, rows = self.provider_page
         terms = query.casefold().split()
         visible = [row for row in rows if all(term in f"{row.name} {row.credential}".casefold() for term in terms)]
+        if self.key_menu:
+            self.matches = len(visible)
+            self.title.set_text("Manage provider keys")
+            self._options([(str(row), partial(self.show_keys, row.name)) for row in visible], back=self.route_providers)
+            self.hint.set_text("Filter by name or key source · Enter manages keys · Esc returns to chat")
+            return
         pools = [name for name in self.pools if all(term in f"pool:{name}".casefold() for term in terms)]
         routes = []
         if not self.worker and not self.provider_only and not self.vision_required:
@@ -239,18 +249,22 @@ class RoutePicker:
                 routes.append(("Saved routes", self.saved_routes))
         setup_label = "Add OpenAI-compatible endpoint"
         show_setup = not (self.worker or self.assignment) and all(term in setup_label.casefold() for term in terms)
-        self.matches = len(visible) + len(pools) + (len(routes) + show_setup if terms else 0)
+        key_label = "Manage provider keys"
+        show_keys = self.provider_only and all(term in key_label.casefold() for term in terms)
+        self.matches = len(visible) + len(pools) + (len(routes) + show_setup + show_keys if terms else 0)
         choices = [(str(row), partial(self.select_provider, row.name)) for row in visible]
         choices.extend((f"pool:{name} · guarded provider pool", partial(self._select_pool, name)) for name in pools)
         subdued = {i for i, row in enumerate(visible) if row.needs_key or row.credential == "external setup"
                    or (self.assignment and row.credential == "session key")}
         if show_setup:
             choices.append((setup_label, self.add_endpoint))
+        if show_keys:
+            choices.append((key_label, self.key_providers))
         choices.extend(routes)
         if not (self.worker or self.assignment or self.provider_only):
             choices.append(("Find models across providers", self.find_models))
         if terms:
-            kind = "option" if show_setup else "route" if pools or routes else "provider"
+            kind = "option" if show_setup or show_keys else "route" if pools or routes else "provider"
             title = f"{self.matches} matching {kind}{'' if self.matches == 1 else 's'} · {title}"
         elif not choices:
             title = "No configured providers · Check /auth"
@@ -258,6 +272,57 @@ class RoutePicker:
         self._options(choices, subdued=subdued)
         filters = "name, key status or pool" if self.pools else "name or key status"
         self.hint.set_text(f"Type to filter by {filters} · ↑↓ Choose · Enter selects · Esc cancels")
+
+    def route_providers(self):
+        self.key_menu = False
+        self.providers()
+
+    def key_providers(self):
+        self.key_menu = True
+        self.providers()
+
+    def show_keys(self, provider):
+        self._menu("Reading provider key status…", [], back=self.key_providers)
+        self.pending = asyncio.create_task(self._read_keys(provider))
+
+    async def _read_keys(self, provider):
+        try:
+            self._key_actions(await asyncio.to_thread(provider_key_menu, self.session, provider))
+        except (CredentialError, ValueError) as exc:
+            self.hint.set_text(plain_output(str(exc)))
+        finally:
+            self.pending = None
+
+    def _key_actions(self, menu):
+        choices = [
+            (label, partial(self._confirm_key_removal, menu) if action == "remove"
+             else partial(self._start_key_action, menu, action))
+            for action, label in menu.actions().items()
+        ]
+        self._menu(f"Provider keys · {menu.instance}", choices, back=self.key_providers, details=menu.details())
+        if choices:
+            self.hint.set_text("Enter keys only at the hidden prompt · Esc returns to chat")
+
+    def _confirm_key_removal(self, menu):
+        self._menu(f"Remove Wairu keys for {menu.instance}?",
+                   [("Confirm removal", partial(self._start_key_action, menu, "remove"))],
+                   back=partial(self._key_actions, menu), details=menu.details())
+
+    def _start_key_action(self, menu, action):
+        self.pending = asyncio.create_task(self._key_action(menu, action))
+
+    async def _key_action(self, menu, action):
+        try:
+            message = await apply_provider_key_action(self.session, menu, action)
+            updated = await asyncio.to_thread(provider_key_menu, self.session, menu.instance)
+        except (CredentialError, ValueError) as exc:
+            self._key_actions(menu)
+            self.hint.set_text(plain_output(str(exc)))
+        else:
+            self._key_actions(updated)
+            self.hint.set_text(plain_output(message))
+        finally:
+            self.pending = None
 
     def _select_pool(self, name):
         self.hint.set_text("Reading local pool and budget…")

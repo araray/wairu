@@ -1222,11 +1222,12 @@ class REPLCommandHandler:
     @command(
         "provider",
         aliases=("providers",),
-        options=("add", "changes", "check", "default", "edit", "list", "pick", "refresh", "remove"),
+        options=("add", "changes", "check", "credentials", "default", "edit", "list", "pick", "refresh", "remove"),
         help=(
             "Choose a provider, with key setup for missing credentials\n"
             "/provider [pick]      Open the provider picker\n"
             "/provider INSTANCE    Select that provider's preferred or configured model\n"
+            "/provider credentials [INSTANCE]    Open key management without switching the model\n"
             "/provider list        List configured providers\n"
             "/provider list INSTANCE [QUERY]    Filter local models by name or a capability such as has:vision\n"
             "/provider default [INSTANCE [MODEL|--clear]]    Show, save or clear a preferred model\n"
@@ -1263,6 +1264,16 @@ class REPLCommandHandler:
 
                 report = await check_provider_command(self.session, parts[1:])
                 console.print(Text(format_provider_check(report)))
+            elif parts and parts[0].casefold() == "credentials":
+                if len(parts) > 2:
+                    raise ValueError("Use /provider credentials [INSTANCE].")
+                if getattr(self.session, "_ui", None) is not None or not getattr(self.session, "_prompt_session", None):
+                    console.print(Text("Open /provider credentials in the local terminal to manage keys."))
+                else:
+                    from prompt_toolkit import PromptSession
+
+                    provider = parts[1] if len(parts) == 2 else None
+                    await choose_route(self.session, PromptSession().prompt_async, provider=provider, key_menu=True)
             elif parts and parts[0].casefold() in {"edit", "remove"}:
                 from wairu.config.provider_setup import edit_provider, remove_provider
 
