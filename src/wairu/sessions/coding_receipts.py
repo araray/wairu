@@ -36,9 +36,12 @@ from wairu.sessions.journal import (
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION, compact_mcp_feedback, valid_mcp_inline_output, valid_mcp_output
 from wairu.sessions.mcp_recovery import MCP_OWNER_RESULT, validate_mcp_owner_result
 from wairu.sessions.required_check import (
+    CHECK_REMINDER_VERSIONS,
     HEADLESS_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECK_TURN_VERSIONS,
     INTERACTIVE_REQUIRED_CHECK_TURN_VERSION,
+    check_reminder_needed,
+    matches_verifier_call,
     required_check_report,
     valid_check_command,
 )
@@ -439,6 +442,7 @@ class CodingReceipts(JournalWriter):
         self.tail = 0
         self.response_schema: ResponseSchema | None = None
         self.response_repair: dict[str, Any] | None = None
+        self.check_reminder_step: int | None = None
         self.opened: dict[str, Any] = {}
         self.program_admission: dict[str, Any] | None = None
         self.steps: dict[int, dict[str, Any]] = {}
@@ -915,6 +919,18 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded structured response repair")
             self.response_repair = body
+        elif kind == "check.reminder":
+            step = body.get("step")
+            previous = self.steps.get(max(self.steps, default=-1))
+            if (
+                self.opened.get("version") not in CHECK_REMINDER_VERSIONS or set(body) != {"step"}
+                or self.check_reminder_step is not None or self.inflight is not None or self.closed or self.tool_stall
+                or type(step) is not int or not 1 <= step < self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
+                or not previous or step != previous["step"] + 1 or previous["calls"]
+                or previous.get("tool_round_rejected") or not check_reminder_needed(self)
+            ):
+                raise ValueError("Invalid recorded required-check reminder")
+            self.check_reminder_step = step
         elif kind == "attempt.started":
             if self.headless_program and self.program_admission is None:
                 raise ValueError("The headless program capability has no admission receipt")
@@ -1204,6 +1220,10 @@ class CodingReceipts(JournalWriter):
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             if self.tool_stall and body["calls"]:
                 raise ValueError("A stalled coding turn cannot admit more tools")
+            if self.check_reminder_step is not None and body["step"] >= self.check_reminder_step and body["calls"]:
+                [call, *rest] = body["calls"]
+                if body["step"] != self.check_reminder_step or rest or not matches_verifier_call(call, self.opened["required_check"]):
+                    raise ValueError("A required-check reminder can only admit its exact verifier")
             if (("max_tool_rounds" in self.opened or self.opened.get("tool_limit_synthesis"))
                     and body["calls"] and body["step"] >= self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)):
                 raise ValueError("A coding turn cannot admit tools beyond its recorded round limit")
@@ -1243,7 +1263,8 @@ class CodingReceipts(JournalWriter):
                 if (not isinstance(rejected, dict) or set(rejected) != {"reason", "repair"}
                         or rejected["reason"] not in ("malformed", "rejected", HOST_TOOL_REJECTION)
                         or type(rejected["repair"]) is not bool
-                        or (prior and rejected["repair"]) or body["calls"] or not _valid_digest(body.get("history"))
+                        or ((prior or step == self.check_reminder_step) and rejected["repair"])
+                        or body["calls"] or not _valid_digest(body.get("history"))
                         or body.get("tool_round_rejected") is not True
                         or type(step) is not int or step != self.inflight):
                     raise ValueError("Invalid rejected tool proposal receipt")
@@ -1732,6 +1753,8 @@ class CodingReceipts(JournalWriter):
         elif kind == "turn.closed":
             if self.cancelled:
                 raise ValueError("A cancelled turn cannot settle a final response")
+            if self.check_reminder_step is not None and self.check_reminder_step not in self.steps:
+                raise ValueError("The required-check reminder has no settled reply")
             self._check_question_boundary(body)
             if self.response_schema:
                 self._check_structured_result(body)
@@ -2557,6 +2580,7 @@ class CodingReceipts(JournalWriter):
             return bool(self.initial_input and not self.steps)
         if previous and not previous["calls"]:
             return bool((self.is_response_repair(self.inflight) or self.is_final_redraft(self.inflight)
+                         or self.inflight == self.check_reminder_step
                          or previous.get("tool_rejection", {}).get("repair"))
                         and previous.get("history")) or bool(
                 self.steering_enabled and self.steering_steps.get(self.inflight)

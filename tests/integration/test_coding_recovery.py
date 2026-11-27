@@ -201,6 +201,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     reader_case = reader_config.read_text() if reader_config.exists() else ""
     after_check = workspace / "after-check"
     check_followup = after_check.read_text() if after_check.exists() else None
+    reminder = workspace / "check-reminder"
+    reminder_case = reminder.read_text() if reminder.exists() else None
     foreign_id = (workspace / "foreign-id").read_text() if reader_case == "foreign" else None
     file_config = workspace / "file-case"
     file_case = file_config.read_text() if file_config.exists() else ""
@@ -572,6 +574,14 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                         reached.set()
                         await asyncio.Event().wait()
                 name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
+                if reminder_case:
+                    if not context[-1].content.startswith("The required check has no current passing result."):
+                        return {"message": {"role": "assistant", "content": "The change is ready."}}
+                    [verifier_tool] = tools
+                    assert verifier_tool.name == "run_command"
+                    assert verifier_tool.parameters["properties"]["command"]["enum"] == [args["command"]]
+                    if reminder_case == "wrong":
+                        args["command"] += " --wrong"
                 if search_version is not None:
                     name, args = "grep", {"pattern": "value", "include": "*.py", "max_results": 1}
                 if Path("shell-timeout").exists():
@@ -743,6 +753,16 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
     from wairu.cli.main import app
 
     install_coding_provider(workspace, crash, reached, legacy_feedback=legacy_feedback)
+    if crash == "check-reminder":
+        original_add = CodingReceipts.add
+
+        async def stop_after_reminder(self, kind, *args, **kwargs):
+            await original_add(self, kind, *args, **kwargs)
+            if kind == "check.reminder":
+                reached.set()
+                await asyncio.Event().wait()
+
+        CodingReceipts.add = stop_after_reminder
     if (workspace / "legacy-check-profile").exists():
         from wairu.cli.commands import print_cmd
 
@@ -1740,6 +1760,24 @@ def test_required_shell_check_distinguishes_later_reads_and_edits(workspace, fol
     (workspace / "legacy-check-profile").unlink(missing_ok=True)
     assert run_host(workspace, ["--resume-turn", result["turn_id"]])[:2] == (code, result)
     assert (workspace / "checks").read_text() == "file checked\n"
+
+
+@pytest.mark.parametrize("case", ["resume", "wrong"])
+def test_required_check_reminds_once_with_the_exact_verifier(workspace, case):
+    (workspace / "check-reminder").write_text(case)
+    verifier = f"{shlex.quote(sys.executable)} verify.py"
+    flags = ["--require-check", verifier]
+    if case == "resume":
+        turn = interrupted(workspace, "check-reminder", launch_options=flags)
+        assert turn.check_reminder_step == 3 and not (workspace / "checks").exists()
+        code, result, diagnostics = run_host(workspace, ["--resume-turn", turn.id])
+        assert code == 0 and result["required_check"]["status"] == "passed", (result, diagnostics)
+        turn.load()
+        assert len(turn.steps) == 5 and (workspace / "checks").read_text() == "file checked\n"
+    else:
+        code, result, diagnostics = run_host(workspace, [*flags, "-p", PROMPT])
+        assert code != 0 and result["required_check"]["status"] == "missing", (result, diagnostics)
+        assert not (workspace / "checks").exists()
 
 
 @pytest.mark.parametrize("exit_code", [0, 7])

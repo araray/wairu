@@ -6,10 +6,15 @@ from uuid import NAMESPACE_URL, uuid5
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 
 EXIT_REQUIRED_CHECK_FAILED = 9
-REQUIRED_CHECK_TURN_VERSION = 29
-INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 30
-HEADLESS_CHECK_TURN_VERSIONS = (27, REQUIRED_CHECK_TURN_VERSION)
-INTERACTIVE_CHECK_TURN_VERSIONS = (28, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION)
+REQUIRED_CHECK_TURN_VERSION = 31
+INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
+HEADLESS_CHECK_TURN_VERSIONS = (27, 29, REQUIRED_CHECK_TURN_VERSION)
+INTERACTIVE_CHECK_TURN_VERSIONS = (28, 30, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION)
+CHECK_REMINDER_VERSIONS = (REQUIRED_CHECK_TURN_VERSION, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION)
+CHECK_REMINDER_PROMPT = (
+    "The required check has no current passing result. Call run_command once with the exact command "
+    "in its schema, then report the actual verification outcome. If you cannot run it, explain why."
+)
 _WORKSPACE_CHECK = "workspace-required-check"
 
 
@@ -104,10 +109,19 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     elif "exit_code" in outcome and outcome["exit_code"] != 0:
         report["status"] = "failed"
     elif outcome.get("exit_code") == 0:
-        allow_local_reads = turn.opened.get("version") in (REQUIRED_CHECK_TURN_VERSION, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION)
+        allow_local_reads = turn.opened.get("version") in (29, 30, *CHECK_REMINDER_VERSIONS)
         later_effect = any(
             seq > sequence and not (allow_local_reads and turn.effects.get(key, {}).get("proof") == {"local_read": True})
             for key, seq in turn.effect_sequences.items()
         )
         report["status"] = "superseded" if later_effect else "passed"
     return report
+
+
+def check_reminder_needed(turn) -> bool:
+    report = required_check_report(turn)
+    return report is not None and report["status"] in {"missing", "superseded"}
+
+
+def matches_verifier_call(call, command: str) -> bool:
+    return call["name"] == "run_command" and call["arguments"] == {"command": command}
