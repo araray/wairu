@@ -5176,8 +5176,9 @@ to save the default for recorded Lite sessions in this working directory,
 including ACP. `--require-check` overrides that default for the terminal.
 Use `/verify default` to reload it, or `/verify off` to disable the check for
 this terminal. Saving while it is off clears the default.
-`/status` shows whether verification is enabled and whether the current turn
-has a pending check. `/usage last` shows the latest recorded outcome.
+`/status` and `/usage last` show the latest recorded verifier outcome during
+a turn, including a failed check while the model is working on a repair.
+A passing check becomes superseded if a later tool may change the workspace.
 
 #### Generate workspace instructions
 

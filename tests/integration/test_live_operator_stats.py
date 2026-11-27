@@ -147,6 +147,103 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
     assert source.read_text() == fixture.EXPECTED and not model.failures and len(model.requests) == 2
 
 
+def test_next_reports_failed_verification_through_the_repair_and_reports_the_passing_retry(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    workspace = tmp_path / "checkout"
+    counter = tmp_path / "verifier-successes"
+    fixture.seed(workspace, verifier_counter=counter)
+    message = "fixture discount still incorrect"
+    verifier = workspace / "verify.py"
+    before = verifier.read_text().replace("assert quote(12, 3, 2) == 30", f"assert quote(12, 3, 2) == 30, {message!r}")
+    verifier.write_text(before)
+    finish, release = Event(), Event()
+    read, edit, verify = fixture.tool_steps("wairu")
+    calls = [("check-before", *verify), ("read-source", *read), ("repair", *edit), ("check-after", *verify)]
+
+    class Model(fixture.CodingScript):
+        def answer(self, body):
+            index = len(self.requests) - 1
+            if index > len(calls):
+                raise ValueError("Unexpected request after the successful verifier")
+            if index:
+                previous, tool, _ = calls[index - 1]
+                feedback = fixture.native_feedback(body["messages"], previous)
+                if len(feedback) != 2 or feedback[0] != ("call", tool) or feedback[1][0] != "reply":
+                    raise ValueError("Missing native feedback for the preceding tool")
+                evidence = json.dumps(feedback[1][1])
+                if index == 1 and message not in evidence:
+                    raise ValueError("The repair did not receive the actual failed verifier output")
+                if index == 2 and fixture.OLD not in evidence:
+                    raise ValueError("The repair did not receive the original source")
+                if index == 3 and (workspace / "quote.py").read_text() != fixture.EXPECTED:
+                    raise ValueError("The retry started before the repair was applied")
+                if index == 4 and fixture.VERIFIED not in evidence:
+                    raise ValueError("The final answer did not receive the passing verifier output")
+            if index < len(calls):
+                return calls[index]
+
+            def answer_after_status():
+                finish.set()
+                if not release.wait(20):
+                    raise ValueError("The operator did not inspect the passing retry")
+                return fixture.FINAL
+
+            return answer_after_status
+
+    model = Model("wairu", workspace)
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        command = [str(entry), *flags[:2], "run", "--session", "owner", "--require-check", verify[1]["command"]]
+        with Peer(command, env, workspace, 60, tmp_path / "repair.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(fixture.PROMPT.encode() + b"\r")
+            peer.terminal(b"/allow 1")
+            [stream] = journal.streams(str(workspace), "coding")
+            turn = CodingReceipts(journal, str(workspace), stream["id"], parent="owner")
+            turn.load()
+            assert turn.status()["required_check"]["status"] == "pending"
+            peer.send(b"/allow 1\r")
+            peer.terminal(b"/allow 2")
+            peer.send(b"/status\r")
+            peer.terminal("Required shell check · failed (exit 1)".encode())
+            peer.send(b"/allow 2\r")
+            peer.terminal(b"/allow 3")
+            peer.send(b"/usage last\r")
+            peer.terminal(b"failed (exit 1)")
+            peer.terminal("4 recorded · 1 awaiting approval · 1 failed".encode())
+            peer.send(b"/allow 3\r")
+            try:
+                peer.terminal(b"exit 0")
+                assert finish.wait(10), (len(model.requests), model.failures)
+                peer.send(b"/usage last\r")
+                peer.terminal(b"passed (exit 0)")
+                turn.load()
+                live = turn.status()["required_check"]
+                assert turn.closed is None and live["step"] == 3 and live["exit_code"] == 0
+            finally:
+                release.set()
+            peer.terminal(fixture.FINAL.encode())
+            peer.terminal(b"passed (exit 0).")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        turn.load()
+        assert turn.closed["required_check"] == live
+
+    assert len(model.requests) == 5 and not model.failures
+    assert verifier.read_text() == before and counter.read_text() == "verified\n"
+
+
 def test_avui_quit_waits_for_a_final_answer_being_recorded(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))

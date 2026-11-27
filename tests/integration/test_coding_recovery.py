@@ -1726,7 +1726,8 @@ def test_required_shell_check_controls_the_headless_exit(workspace, case):
     flags = ["--require-check", command]
     if case == "passed":
         turn = interrupted(workspace, "run_command", launch_options=flags)
-        assert turn.status()["required_check"]["status"] == "pending"
+        check = turn.status()["required_check"]
+        assert check["status"] == "passed" and check["exit_code"] == 0
         resume = ["--resume-turn", turn.id]
         wrong_code, wrong, _ = run_host(workspace, [*resume, "--require-check", "different"])
         assert wrong_code == 1 and wrong["state"] == "contract_changed"

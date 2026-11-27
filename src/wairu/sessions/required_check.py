@@ -84,16 +84,18 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     if command is None:
         return None
     report = {"command_sha256": contract_digest({"command": command}), "status": "pending" if pending else "missing"}
-    if pending:
-        return report
-    latest = next((
-        (step, call) for step in sorted(turn.steps, reverse=True) for call in reversed(turn.steps[step]["calls"])
+    matches = (
+        (step, turn.call_key(step, call["id"]))
+        for step in sorted(turn.steps, reverse=True) for call in reversed(turn.steps[step]["calls"])
         if call["name"] == "run_command" and call["arguments"].get("command") == command
+    )
+    latest = next((
+        (step, key) for step, key in matches
+        if not pending or (key in turn.results and turn.results[key].get("pending") is None)
     ), None)
     if latest is None:
         return report
-    step, call = latest
-    key = turn.call_key(step, call["id"])
+    step, key = latest
     report.update(step=step, status="unconfirmed")
     if turn.approvals.get(key, {}).get("approved") is False:
         return {**report, "status": "denied"}
