@@ -2166,7 +2166,7 @@ class REPLCommandHandler:
             action, identifier, value = parse_queue_command(args)
             queue = self.session.recorded_followup_queue()
             if queue is None:
-                raise ValueError("Follow-ups run in AVUI. Reopen the same recorded Lite session to run saved prompts.")
+                raise ValueError("Reopen this conversation in recorded Lite to run saved follow-ups.")
             if action == "edit" and value is None:
                 raise ValueError("Use /queue edit ID TEXT here, or open the editor in AVUI.")
             message = format_followups(await asyncio.to_thread(queue.update, action, identifier, value))

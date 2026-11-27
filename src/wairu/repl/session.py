@@ -604,10 +604,23 @@ class REPLSession:
             console.print("[dim]Draft restored.[/dim]")
 
         attempted_followup = None
+        attempted_local = None
         retained_draft = draft
         interactive = sys.stdin.isatty() and sys.stdout.isatty()
+        queue = self.recorded_followup_queue() if interactive else None
         while self._running:
             try:
+                if (queue is not None and not retained_draft and not self.staged_images
+                        and not self.needs_model_selection and self._tool_dispatcher is not None):
+                    try:
+                        entries = await asyncio.to_thread(queue.entries)
+                        if (entries and entries[0].state == "queued" and entries[0] != attempted_local
+                                and not await self._pending_recorded_turn()):
+                            attempted_local = entries[0]
+                            if await self._run_classic_followup(queue, attempted_local):
+                                continue
+                    except (OSError, ValueError, sqlite3.Error):
+                        display_error("Could not inspect the saved follow-up queue. Use /queue to retry.")
                 if self.accepts_background_replies and not retained_draft:
                     followup = await self.next_background_reply()
                     if followup and followup.turn_id != attempted_followup:
@@ -657,6 +670,8 @@ class REPLSession:
                         continue
                     retained_draft = ""
                 await self.process_input(user_input)
+                if draft.casefold().split(maxsplit=2) == ["/queue", "resume"]:
+                    attempted_local = None
                 if self._next_prompt_draft is not None:
                     retained_draft, self._next_prompt_draft = self._next_prompt_draft, None
                 if (retained_draft and (selection := self.session_selection) is not None
@@ -1273,6 +1288,27 @@ class REPLSession:
             return False
         images = await asyncio.to_thread(queue.images_for, request)
         return await self._chat(request.text, submission=request, draft_images=images)
+
+    async def _run_classic_followup(self, queue, request) -> bool:
+        try:
+            if await self.run_recorded_followup(request):
+                return True
+        except StaleFollowup:
+            return True
+        except (KeyboardInterrupt, asyncio.CancelledError):
+            await self._pause_classic_followups(queue)
+            raise
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            display_error(f"Could not run the queued prompt. {exc}")
+        await self._pause_classic_followups(queue)
+        return False
+
+    async def _pause_classic_followups(self, queue) -> None:
+        try:
+            if await asyncio.to_thread(queue.update, "pause"):
+                self._recorded_notice("Follow-ups paused. Use /queue resume when ready.")
+        except (OSError, ValueError, sqlite3.Error):
+            display_error("Could not persist the paused queue. Inspect it with /queue.")
 
     def _require_draft_image_route(self, route):
         if self.active_engine != "lite" or self._tool_dispatcher is None or self._recorded_budget is not None:

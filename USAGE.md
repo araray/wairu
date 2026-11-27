@@ -7956,7 +7956,10 @@ continues from the verified conversation before that turn. If Wairu exits
 before the archive finishes, reopen the turn with `--resume-turn TURN_ID`.
 
 With `--record-turns` on Lite, the queue belongs to the workspace and session.
-Reopen the original AVUI conversation to continue it. If the last turn was
+Reopen the original conversation in AVUI or the classic REPL to continue it.
+Use `/queue resume` to release a paused queue. An unsent restored draft or
+staged images take precedence over automatic queue dispatch in the classic REPL.
+If the last turn was
 interrupted, reopen it using `--resume-turn TURN_ID` before the waiting prompts
 can run. Each queued ID becomes the native turn ID at admission, so recovery
 can resume an admitted prompt in place. In an unrecorded session the queue

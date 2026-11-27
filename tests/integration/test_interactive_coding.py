@@ -63,7 +63,7 @@ PROVIDER_TOOL_PROMPT = "Look up the fixture using the provider search tool."
 PROVIDER_TOOL_FINAL = "The provider search returned the fixture."
 
 
-def _interactive_host(root, command, crash, reached, output, initial, *, terminal=False):
+def _interactive_host(root, command, crash, reached, output, initial, *, terminal=False, mock_prompt=True):
     from llmcore.api import LLMCore
 
     from wairu.cli.main import app
@@ -466,7 +466,8 @@ def _interactive_host(root, command, crash, reached, output, initial, *, termina
                 return initial if isinstance(initial, str) else PROMPT
             return "/quit"
 
-    session.PromptSession = Prompt
+    if mock_prompt:
+        session.PromptSession = Prompt
     if terminal:
         from wairu.cli.main import main
 
@@ -2655,17 +2656,19 @@ def _recorded_avui_terminal(workspace, monkeypatch):
     monkeypatch.syspath_prepend(str(repo / "benchmarks"))
     from replacement_interactive import Peer
 
-    env = {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace),
+    env = {**os.environ, "TERM": "xterm-256color", "HOME": str(workspace), "PROMPT_TOOLKIT_NO_CPR": "1",
            "XDG_DATA_HOME": str(workspace / ".local/share"),
            "PYTHONPATH": os.pathsep.join(filter(None, (str(repo), os.environ.get("PYTHONPATH"))))}
     program = (
         "import sys; from pathlib import Path; from threading import Event;"
         "from tests.integration.test_interactive_coding import _interactive_host;"
-        "_interactive_host(Path.cwd(), sys.argv[2:], sys.argv[1], Event(), None, False, terminal=True)"
+        "_interactive_host(Path.cwd(), sys.argv[3:], sys.argv[2], Event(), None, False, "
+        "terminal=True, mock_prompt=(sys.argv[1] == 'avui'))"
     )
 
-    def terminal(log, *session, fault=""):
-        command = [sys.executable, "-B", "-c", program, fault, "run", "--engine", "lite", "--tui-backend", "avui", *session]
+    def terminal(log, *session, fault="", backend="avui"):
+        interface = ["--tui-backend", "avui"] if backend == "avui" else ["--no-tui"]
+        command = [sys.executable, "-B", "-c", program, backend, fault, "run", "--engine", "lite", *interface, *session]
         return Peer(command, env, workspace, 40, workspace / log)
 
     return terminal
@@ -3063,17 +3066,19 @@ def test_avui_tool_stall_pauses_followups_at_turn_settlement(workspace, monkeypa
     assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT]
 
 
-@pytest.mark.parametrize("image_source", [
-    pytest.param(None, id="text"),
-    pytest.param("file", id="image"),
-    pytest.param("clipboard", marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux desktop clipboard")),
-    pytest.param("clipboard-command",
+@pytest.mark.parametrize("image_source,reopen_backend", [
+    pytest.param(None, "avui", id="text"),
+    pytest.param(None, "classic", id="classic"),
+    pytest.param("file", "avui", id="image"),
+    pytest.param("clipboard", "avui", id="clipboard",
                  marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux desktop clipboard")),
-    pytest.param("clipboard-file-list",
+    pytest.param("clipboard-command", "avui", id="clipboard-command",
+                 marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux desktop clipboard")),
+    pytest.param("clipboard-file-list", "avui", id="clipboard-file-list",
                  marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux desktop clipboard")),
 ])
 def test_avui_local_followups_survive_process_death_before_and_after_native_admission(
-    workspace, monkeypatch, image_source,
+    workspace, monkeypatch, image_source, reopen_backend,
 ):
     from wairu.sessions.followups import ConversationFollowups
 
@@ -3180,10 +3185,18 @@ def test_avui_local_followups_survive_process_death_before_and_after_native_admi
     assert pending_interactive(journal, str(workspace), "owner") == first.turn_id
     assert not (workspace / "owner-prompts").exists()
 
-    with terminal("queue-recovered.log", "--resume-turn", first.turn_id) as peer:
+    classic = reopen_backend == "classic"
+    if classic:
+        queue.update("pause")
+    with terminal("queue-recovered.log", "--resume-turn", first.turn_id, backend=reopen_backend) as peer:
         peer.terminal(b"Local draft completed.")
+        if classic:
+            peer.terminal(b"wairu [owner]")
+            assert [entry.state for entry in queue.entries()] == ["paused"]
+            assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT]
+            peer.send(b"/queue resume\r")
         peer.terminal(b"Fresh attached prompt completed.")
-        peer.terminal(b"turn 3")
+        peer.terminal(b"wairu [owner]" if classic else b"turn 3")
         peer.send(b"/quit\r")
         assert peer.process.wait(timeout=10) == 0
 
