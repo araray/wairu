@@ -11,6 +11,7 @@ import time
 from argparse import Namespace
 from collections import deque
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import partial
@@ -1935,6 +1936,24 @@ class WairuAvui:
         return (self.swarm_roster is roster and roster.result_view is not None and roster.result_view.page is result
                 and roster.diff_view is None and roster.comparison_view is None)
 
+    def _follow_roster_result(self, store, roster, result):
+        if (not self._closing and self._roster_result_is_open(roster, result) and self.swarm_launch_view is None
+                and (self.inspection is None or self.inspection.done())):
+            self.inspection = asyncio.create_task(self._open_roster_follow_up(store, roster, result))
+
+    async def _open_roster_follow_up(self, store, roster, result):
+        from wairu.repl.swarm_launch import OperatorSwarmLaunch
+
+        try:
+            reviewer = await asyncio.to_thread(store.reviewer_at, result.ref)
+            if (not self._closing and self._roster_result_is_open(roster, result)
+                    and roster.surface.visibility is Visibility.VISIBLE):
+                launch = OperatorSwarmLaunch.for_session(self.session, "")
+                self._open_swarm_launch(launch, from_roster=roster, reviewer=reviewer)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if not self._closing and self._roster_result_is_open(roster, result):
+                roster.result_view.hint.set_text(plain_output(str(exc)))
+
     def _review_roster_result(self, roster, result):
         if self._roster_result_is_open(roster, result) and self._can_open_swarm_council(roster.result_view.hint):
             self.turn = asyncio.create_task(self._open_picker(
@@ -2836,6 +2855,7 @@ class WairuAvui:
 
     async def _open_swarm_roster(self, args="", *, scope=None, history=None, finding=None):
         from wairu.repl.commands import _escape_terminal_controls
+        from wairu.sessions.tasks import ConversationTasks
         from wairu.tui.swarm_inspector import SwarmInspector
 
         try:
@@ -2854,12 +2874,19 @@ class WairuAvui:
             if scope is None:
                 scope = active
             owner = self.session._swarm if scope == active else None
+            follow = None
+            if owner is None:
+                store = ConversationTasks.for_session(self.session)
+                with suppress(OSError, sqlite3.Error):
+                    if await asyncio.to_thread(store.owns_background_swarm, scope[2]):
+                        follow = partial(self._follow_roster_result, store)
             view = SwarmInspector(*scope, close=self._close_swarm_roster, owner=owner,
                                   close_label="Esc history" if history is not None else "Esc chat",
                                   stage_comparison=self._stage_roster_comparison,
                                   review_comparison=self._review_swarm_comparison,
                                   stage_result=self._stage_roster_result, review_result=self._review_roster_result,
-                                  stage_brief=self._request_roster_brief, review_findings=self._review_roster_findings)
+                                  stage_brief=self._request_roster_brief, review_findings=self._review_roster_findings,
+                                  follow_result=follow)
             await view._update()
             if self._closing or (history is not None and self.swarm_history is not history):
                 return
@@ -3111,20 +3138,32 @@ class WairuAvui:
             except ValueError as exc:
                 browser.hint.set_text(plain_output(str(exc)))
 
-    def _open_swarm_launch(self, launch, *, from_tasks=None):
+    def _open_swarm_launch(self, launch, *, from_tasks=None, from_roster=None, reviewer=None):
         from wairu.tui.swarm_launch_view import SwarmLaunchView
 
         if self._closing:
             return
-        view = SwarmLaunchView(launch, partial(self._close_swarm_launch, from_tasks=from_tasks))
-        self._mount_view(view, view.editor, covered=from_tasks)
+        view = SwarmLaunchView(launch, partial(self._close_swarm_launch, from_tasks=from_tasks, from_roster=from_roster))
+        covered = from_roster.surface if from_roster is not None else from_tasks
+        self._mount_view(view, view.editor, covered=covered)
         self.swarm_launch_view = view
+        if reviewer is not None:
+            view.start_follow_up(reviewer)
 
-    def _close_swarm_launch(self, view, receipt=None, *, from_tasks=None):
+    def _close_swarm_launch(self, view, receipt=None, *, from_tasks=None, from_roster=None):
         if self._closing or self.swarm_launch_view is not view or self.surface.tree is None:
             return
         self.swarm_launch_view = None
-        if from_tasks is None:
+        if from_roster is not None:
+            tree = self.surface.tree
+            tree.unmount(view.identifier)
+            self._show_top_view()
+            from_roster.surface.set_visibility(Visibility.VISIBLE)
+            result_view = from_roster.result_view
+            tree.focus_manager.request_focus(result_view.text, "swarm-follow-up-return")
+            if receipt:
+                result_view.show_hint(f"Follow-up queued · {receipt.batch}")
+        elif from_tasks is None:
             self._unmount_view(view)
         else:
             tree = self.surface.tree

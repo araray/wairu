@@ -34,6 +34,13 @@ def can_follow_review(row):
             and all(message["state"] == "delivered" for message in row.get("messages", ())))
 
 
+def saved_reviewer(member) -> SavedReviewer:
+    result = member["result"]
+    pin = source_pin(member["agent_id"], member["id"], member.get("generation", 1), result["transcript"])
+    route = (member.get("requested_route") or {}).get("grant", "")
+    return SavedReviewer(pin, member["item"], result.get("summary", ""), route)
+
+
 def saved_reviewer_page(jobs, *, before=None, limit=20):
     """Find this conversation's current reusable heads among one page of saved results."""
     from wairu.sessions.swarm_job_notices import review_history
@@ -55,10 +62,7 @@ def saved_reviewer_page(jobs, *, before=None, limit=20):
         member = members[row["member"] - 1]
         if member.get("result_sequence") != row["receipt"] or not can_follow_review(member):
             continue
-        result = member["result"]
-        pin = source_pin(member["agent_id"], member["id"], member.get("generation", 1), result["transcript"])
-        route = (member.get("requested_route") or {}).get("grant", "")
-        reviewers.append(SavedReviewer(pin, member["item"], result.get("summary", ""), route))
+        reviewers.append(saved_reviewer(member))
     return {"reviewers": reviewers, "next_before": page["next_before"]}
 
 

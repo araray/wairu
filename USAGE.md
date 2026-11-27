@@ -1564,6 +1564,11 @@ For a continued worker, use `/swarm compare BATCH 1 previous` to compare its
 result with the exact predecessor receipt that supplied its history. In a
 local AVUI swarm roster, open the continued worker's saved result with **o**
 and press **b** for the same comparison. **Esc** returns to the saved result.
+For a saved background reviewer owned by this conversation, press **f** in
+the `/swarm watch` result to write a follow-up. Enter adds that reviewer to
+the next swarm draft. Add fresh assignments or other saved reviewers, then
+press Enter in the draft to launch. The follow-up binds to the result you
+opened and asks you to reopen the current result if the reviewer advances.
 In chat, press **a** in either comparison to add both displayed completed
 findings to the draft. Each quote carries its batch, member, generation and
 receipt.

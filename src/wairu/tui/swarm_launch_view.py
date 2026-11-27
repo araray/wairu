@@ -341,7 +341,13 @@ class SwarmLaunchView(Stack):
             self.task = None
 
     def _saved_reviewer(self, worker):
-        return self.saved_reviewers.get(worker) or self.saved_selected_reviewers.get(worker)
+        return (self.saved_reviewers or {}).get(worker) or self.saved_selected_reviewers.get(worker)
+
+    def start_follow_up(self, reviewer):
+        worker = reviewer.pin["agent_id"]
+        self.saved_rows = [worker]
+        self.saved_selected_reviewers[worker] = reviewer
+        self._open_follow_editor(0)
 
     def _show_saved_reviewers(self, selected=0):
         self.saved_index = None
@@ -380,7 +386,8 @@ class SwarmLaunchView(Stack):
         self.follow_summary.set_text(plain_output(reviewer.summary or "No summary was recorded."))
         self.follow_summary.scroll_to_line(0)
         self.follow_editor.set_text(self.launch.continued.get(worker, ""))
-        self.follow_status.set_text("Enter adds to batch · Tab scrolls finding · Esc reviewers")
+        back = "Esc result" if self.saved_reviewers is None else "Esc reviewers"
+        self.follow_status.set_text(f"Enter adds to batch · Tab scrolls finding · {back}")
         self._show_page(self.follow_panel, self.follow_editor)
 
     def _submit_follow(self, draft, done):
@@ -405,7 +412,10 @@ class SwarmLaunchView(Stack):
             self.saved_selected_reviewers[reviewer.pin["agent_id"]] = reviewer
             done(True, "")
             self._update_sources()
-            self._show_saved_reviewers(self.saved_index)
+            if self.saved_reviewers is None:
+                self._return_to_editor()
+            else:
+                self._show_saved_reviewers(self.saved_index)
         finally:
             self.task = None
 
@@ -666,7 +676,8 @@ class SwarmLaunchView(Stack):
             elif self.preset_choices is not None or self.budget_choices is not None or self.index_choices is not None:
                 action = self._return_to_editor
             elif self.saved_index is not None:
-                action = partial(self._show_saved_reviewers, self.saved_index)
+                action = (partial(self.close, self) if self.saved_reviewers is None
+                          else partial(self._show_saved_reviewers, self.saved_index))
             elif self.saved_reviewers is not None:
                 action = self._return_to_editor
             elif self.choice_worker is not None:
@@ -677,6 +688,8 @@ class SwarmLaunchView(Stack):
                 action = partial(self.close, self)
         elif (self.patch_preview is not None or self.model_picker is not None or self.preset_choices is not None
               or self.budget_choices is not None or self.index_choices is not None):
+            return
+        elif self.saved_index is not None:
             return
         elif self.saved_reviewers is not None:
             if (key == "Delete" and self.task is None and self.saved_index is None

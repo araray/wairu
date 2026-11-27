@@ -21,7 +21,7 @@ from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
 from wairu.sessions.swarm_addresses import submit_worker_message
 from wairu.sessions.swarm_continuations import WorkerAddress, member_ref
 from wairu.sessions.swarm_control import request_worker_stop
-from wairu.sessions.swarm_follow_up import can_follow_review
+from wairu.sessions.swarm_follow_up import can_follow_review, saved_reviewer
 from wairu.sessions.swarm_inbox import read_message
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import request_retry
@@ -31,6 +31,7 @@ from wairu.sessions.swarm_view import (
     project_swarm_view,
     read_swarm_roster,
     read_worker_result_page,
+    select_worker_attempt,
     worker_result_ref,
 )
 
@@ -93,7 +94,7 @@ class ConversationTasks:
         except (FileNotFoundError, UninitializedJournal):
             return []
 
-    def _owns_background_swarm(self, batch, *, job_id=None):
+    def owns_background_swarm(self, batch, *, job_id=None):
         try:
             opening = operator_manifest(self.journal, self.workspace, batch)
         except ValueError:
@@ -107,7 +108,7 @@ class ConversationTasks:
     def _batch_parent(self, batch):
         if self._swarms(batch):
             return self.parent
-        if self._owns_background_swarm(batch):
+        if self.owns_background_swarm(batch):
             return operator_parent(self.workspace)
         raise ValueError("No matching swarm in this conversation")
 
@@ -139,7 +140,7 @@ class ConversationTasks:
         if self.jobs.swarm_review(job_id)["batch"] != batch:
             raise ValueError("This job started a different swarm review.")
         job = self.jobs.inspect(job_id)
-        if self._owns_background_swarm(batch, job_id=job_id):
+        if self.owns_background_swarm(batch, job_id=job_id):
             return None
         return self._launch_row(batch, job)
 
@@ -151,7 +152,7 @@ class ConversationTasks:
                 continue
             if batch and batch not in reviews:
                 try:
-                    if self._owns_background_swarm(batch, job_id=job["id"]):
+                    if self.owns_background_swarm(batch, job_id=job["id"]):
                         rows.append(self._batch_row(batch, job["created"], job_id=job["id"]))
                     else:
                         rows.append(self._launch_row(batch, job))
@@ -307,7 +308,7 @@ class ConversationTasks:
             raise ValueError("Review all retry workers at the same roster cursor and generation")
         members = [item.ordinal for item in targets]
         unknown = any(item.unknown for item in targets)
-        if self._owns_background_swarm(target.batch):
+        if self.owns_background_swarm(target.batch):
             return queue_swarm_retry(
                 self.jobs, target.batch, target.generation, members, unknown, request_id,
                 config_path=self.config_path, cursor=target.cursor, credential_session=self.credential_session,
@@ -319,8 +320,19 @@ class ConversationTasks:
             members, unknown, request_id,
         )
 
+    def reviewer_at(self, ref: WorkerResultRef):
+        if not self.owns_background_swarm(ref.batch):
+            raise ValueError("Use a saved background reviewer from this conversation")
+        roster = read_swarm(self.journal, self.workspace, ref.batch, include_result_sequences=True)
+        member, _ = select_worker_attempt(roster, ref.ordinal, None)
+        if worker_result_ref(ref.batch, ref.ordinal, member) != ref:
+            raise ValueError("Open the current result before following up with this reviewer")
+        if not can_follow_review(member):
+            raise ValueError("This result is no longer available for follow-up. Open the latest saved reviewer.")
+        return saved_reviewer(member)
+
     def follow_worker(self, target: WorkerAddress, request_id: str, text: str) -> dict:
-        if not self._owns_background_swarm(member_ref(target.position)[0]):
+        if not self.owns_background_swarm(member_ref(target.position)[0]):
             raise ValueError("Use a saved background reviewer from this conversation")
         return queue_swarm_follow(self.jobs, target.worker_id, text, request_id, config_path=self.config_path,
                                   expected=target, credential_session=self.credential_session)
