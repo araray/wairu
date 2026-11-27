@@ -747,11 +747,12 @@ async def test_invalid_host_envelope_never_admits_a_partial_tool_group(case):
         del second["function"]["arguments"]
     else:
         second["function"]["arguments"] = '[' * 2000 + ']' * 2000
-    llm = LegacyLLMCore(["No actions yet."], [raw])
+    llm = LegacyLLMCore(["No actions yet.", "Still no actions."], [raw, raw])
     dispatcher = ToolDispatcher(llm, "sid", tools=[tool], coding_loop=True, approval_callback=approve)
     result = await dispatcher.run_turn("Inspect the tool response.", "SYS")
     assert result.tool_stop == "invalid_tool_proposal" and result.response_text.startswith("Tool round rejected:")
-    assert len(llm.chat_calls) == 1 and result.tools_executed == []
+    assert len(llm.chat_calls) == 2 and result.tools_executed == []
+    assert "rejected before any call was executed" in llm.chat_calls[1]["message"]
     handler.assert_not_awaited()
     approve.assert_not_awaited()
 
