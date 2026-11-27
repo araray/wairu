@@ -68,6 +68,7 @@ class HeadlessJsonl:
         self.visible = VisibleResponse()
         self._legacy_steps = {}
         self._request_starts = {}
+        self._worker_requests = {}
 
     def emit(self, kind, **fields):
         if self.broken:
@@ -137,6 +138,61 @@ class HeadlessJsonl:
     def tool_outcome(self, outcome):
         self.emit("tool.activity", status=tool_outcome_status(outcome), **outcome)
 
+    def swarm_receipt(self, batch_id, kind, body, at):
+        origin = {"batch_id": batch_id, "at": at, "generation": body["generation"], "replayed": False}
+        if kind == "batch.opened":
+            self.emit("swarm.batch.opened", members=len(body["items"]), **origin)
+        elif kind == "batch.resumed":
+            self.emit("swarm.batch.resumed", ordinals=body["ordinals"], **origin)
+        elif kind == "batch.closed":
+            self.emit("swarm.batch.closed", state=body["state"], **origin)
+        elif kind == "member.started":
+            self.emit("swarm.member.started", ordinal=body["ordinal"], stream_origin=body.get("stream_origin"), **origin)
+        elif kind == "member.result":
+            result = body["result"]
+            self.emit("swarm.member.settled", ordinal=body["ordinal"], ok=result["ok"],
+                      cancelled=result.get("cancelled", False), timed_out=result.get("timed_out", False),
+                      iterations=result["iterations"], usage=result["usage"], **origin)
+
+    def worker_receipt(self, worker, iteration, turn_id, kind, body, at):
+        origin = {
+            "batch_id": worker.batch, "ordinal": worker.member, "generation": worker.generation,
+            "stream_origin": worker.origin, "worker_turn_id": turn_id, "iteration": iteration,
+            "at": at, "replayed": False,
+        }
+        step = body.get("step")
+        key = (turn_id, step)
+        attempt_at = body.get("attempt_sequence") or self._worker_requests.get(key)
+        if kind == "turn.opened":
+            self.emit("swarm.turn.opened", **origin)
+        elif kind == "attempt.started":
+            self._worker_requests[key] = at
+            self.emit("swarm.model.started", step=step, **origin)
+        elif kind == "attempt.not_sent":
+            self.emit("swarm.model.preflight_refused", step=step, attempt_at=attempt_at, **origin, **{
+                name: body[name] for name in ("required_input_tokens", "available_input_tokens", "context_source")
+                if name in body
+            })
+        elif kind in {"attempt.settled", "attempt.reconciled"}:
+            self.emit("swarm.model.settled", step=step, attempt_at=attempt_at, recovered=kind == "attempt.reconciled",
+                      **origin, **self._observations(body, "worker_context_observation"))
+            for call in body["calls"]:
+                self.emit("swarm.tool.proposed", step=step, call_id=call["id"], name=call["name"], **origin)
+        elif kind == "feedback.compacted":
+            self.emit("swarm.context.feedback_compacted", step=step, projected_results=len(body["feedback"]), **origin)
+        elif kind == "effect.started":
+            self.emit("swarm.tool.started", step=step, call_id=body["call_id"], **origin)
+        elif kind == "tool.result":
+            result = body["result"]
+            self.emit("swarm.tool.settled", step=step, call_id=result["call_id"], name=result["tool_name"],
+                      executed=body["executed"], ok=tool_outcome_ok(result["tool_name"], result), **origin)
+
+    @staticmethod
+    def _observations(body, context_field):
+        return {output: body[receipt] for output, receipt in (
+            ("finish_reason", "stream_finish_reason"), ("usage", "model_usage"), ("context", context_field),
+        ) if receipt in body}
+
     def receipt(self, turn_id, kind, body, at, *, replayed=False):
         self.turn_id = turn_id
         origin = {"at": at, "replayed": replayed}
@@ -180,14 +236,8 @@ class HeadlessJsonl:
                       request_not_sent=body["not_sent"], **origin)
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             step = body["step"]
-            observations = {
-                output: body[receipt] for output, receipt in (
-                    ("finish_reason", "stream_finish_reason"), ("usage", "model_usage"),
-                    ("context", "headless_context_observation"),
-                ) if receipt in body
-            }
             self.emit("model.settled", step=step, recovered=kind == "attempt.reconciled",
-                      **origin, **self._request_link(body), **observations)
+                      **origin, **self._request_link(body), **self._observations(body, "headless_context_observation"))
             if rejected := body.get("tool_rejection"):
                 self.emit("tools.rejected", step=step, **rejected, **origin)
             for call in body["calls"]:

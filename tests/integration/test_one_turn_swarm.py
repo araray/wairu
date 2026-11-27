@@ -3,6 +3,7 @@
 import json
 import shlex
 import signal
+import stat
 import sys
 import time
 from pathlib import Path
@@ -89,6 +90,9 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
         start = [*options, *route, "--swarm", "-p", PROMPT]
         if budget:
             start.extend(("--budget", budget))
+        parent_trace = tmp_path / "parent.jsonl"
+        if profile == "guarded":
+            start.extend(("--trace-file", str(parent_trace), "--trace-context", "--trace-worker-http-bodies", "10"))
 
         def run(command, arguments, expected=0):
             code, expired, stdout, stderr = fixture.invoke(command, arguments, env, workspace, 45)
@@ -105,9 +109,13 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
             assert frames[-1]["result"]["response"] == "Swarm approval denied."
             assert len(script.requests) == 2 and not script.failures
             assert not journal.streams(str(workspace), "swarm")
+            assert not any(row["type"].startswith("swarm.") for row in frames)
             return
         [effect] = [frame for frame in frames if frame["type"] == "tool.started" and "batch_id" in frame]
         batch, turn = effect["batch_id"], effect["turn_id"]
+        [opening] = [row for row in frames if row["type"] == "swarm.batch.opened"]
+        assert opening["members"] == 3 and opening["generation"] == 1
+        assert opening["batch_id"] == batch and opening["turn_id"] == turn and effect["seq"] < opening["seq"]
         if cut:
             assert len(script.requests) == (1 if cut == "open" else 7)
             recovery = read_swarm_recovery(journal, str(workspace), batch)
@@ -127,11 +135,68 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
         assert roster["generation"] == (2 if cut == "open" else 1)
         assert [row["state"] for row in roster["members"]] == ["completed"] * 3
         assert script.aggregate["finding_order"] == list(ITEMS)
+        progress = [row for row in frames if row["type"].startswith("swarm.")]
+        if cut == "sealed":
+            assert not progress
+        else:
+            generation = roster["generation"]
+            assert all(row["batch_id"] == batch and row["turn_id"] == turn
+                       and row["generation"] == generation and not row["replayed"] for row in progress)
+            assert all(secret not in json.dumps(progress) for secret in (*ITEMS, *ITEMS.values()))
+            [closed] = [row for row in progress if row["type"] == "swarm.batch.closed"]
+            [feedback] = [row for row in frames if row["type"] == "tool.settled" and row["name"] == "agent_swarm"]
+            assert closed["state"] == "completed" and closed["seq"] < feedback["seq"]
+            if cut == "open":
+                [resumed] = [row for row in progress if row["type"] == "swarm.batch.resumed"]
+                assert resumed["ordinals"] == [1, 2, 3]
+            for ordinal in (1, 2, 3):
+                member = [row for row in progress if row.get("ordinal") == ordinal]
+                kinds = [row["type"] for row in member]
+                assert kinds[0] == "swarm.member.started" and kinds[-1] == "swarm.member.settled"
+                assert member[-1]["ok"]
+                starts = [row for row in member if row["type"] == "swarm.model.started"]
+                settles = [row for row in member if row["type"] == "swarm.model.settled"]
+                assert len(starts) == len(settles) == 2
+                for start, settle in zip(starts, settles, strict=True):
+                    assert start["at"] == settle["attempt_at"] and start["seq"] < settle["seq"]
+                    assert start["worker_turn_id"] == settle["worker_turn_id"] != turn
+                    assert settle["usage"]["source"] == "provider-reported"
+                    assert settle["context"]["final_token_count"] > 0
+                [proposed] = [row for row in member if row["type"] == "swarm.tool.proposed"]
+                [executed] = [row for row in member if row["type"] == "swarm.tool.settled"]
+                assert executed["ok"] and executed["executed"] and executed["name"] == fixture.TOOLS["wairu"][0]
+                assert proposed["call_id"] == executed["call_id"] and proposed["seq"] < executed["seq"]
         if budget:
             spending = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)
             assert roster["budget_id"] == budget
             assert spending["held"] == 0 and len(spending["attempts"]) == len(script.requests)
             assert all(attempt["state"] == "settled" for attempt in spending["attempts"])
+        if profile == "guarded":
+            from wairu.sessions.trace import inspect_trace
+
+            directory = parent_trace.with_name(parent_trace.name + ".workers")
+            assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+            assert "http_bodies" not in inspect_trace(parent_trace)
+            worker_paths = sorted(directory.glob("*.jsonl"))
+            assert len(worker_paths) == 3
+            for ordinal, path in enumerate(worker_paths, 1):
+                assert stat.S_IMODE(path.stat().st_mode) == 0o600
+                trace = inspect_trace(path, include_context=True)
+                assert trace["closed"] and trace["context_comparison"] and trace["http_bodies"]
+                assert (trace["worker"]["batch"], trace["worker"]["member"]) == (batch, ordinal)
+                [public] = [row for row in progress if row["type"] == "swarm.turn.opened" and row["ordinal"] == ordinal]
+                assert trace["turn_id"] == public["worker_turn_id"]
+                assert len(trace["provider_attempts"]) == 2
+            body_file = tmp_path / "worker-request.json"
+            code, expired, stdout, stderr = fixture.invoke(
+                entry, [*flags[:2], "trace", "body", str(worker_paths[0]), "1", "1",
+                        "--direction", "request", "--output", str(body_file)], env, workspace, 30,
+            )
+            assert code == 0 and not expired, stderr.decode(errors="replace")
+            assert json.loads(stdout)["state"] == "complete"
+            request = json.loads(body_file.read_bytes())
+            assert request in [row["body"] for row in script.requests]
+            assert next(iter(ITEMS)) in json.dumps(request) and any(row["role"] == "system" for row in request["messages"])
 
 
 @pytest.mark.parametrize("profile", ["unrecorded", "buffered", "guarded"])

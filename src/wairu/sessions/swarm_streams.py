@@ -8,6 +8,7 @@ import time
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid5
@@ -81,6 +82,7 @@ class RecordedWorker:
     nested_peer_wakes: int | None = None
     scoped_replay: bool = False
     role_reader_tools: tuple[str, ...] | None = None
+    on_receipt: Callable[[RecordedWorker, int, str, str, dict, int], None] | None = None
 
     @property
     def review_depth(self) -> int:
@@ -224,7 +226,10 @@ class RecordedWorkerTurn(CodingReceipts):
     def __init__(self, worker: RecordedWorker, iteration: int) -> None:
         self.worker = worker
         self.iteration = iteration
-        super().__init__(worker.journal, worker.workspace, worker.turn_id(iteration), parent=worker.parent)
+        observer = partial(worker.on_receipt, worker, iteration) if worker.on_receipt is not None else None
+        super().__init__(
+            worker.journal, worker.workspace, worker.turn_id(iteration), parent=worker.parent, on_receipt=observer,
+        )
 
     def _reset_projection(self) -> None:
         super()._reset_projection()

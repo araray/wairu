@@ -71,11 +71,12 @@ if TYPE_CHECKING:
 class SwarmReceipts(JournalWriter):
     def __init__(
         self, journal: SessionJournal, workspace: str, parent: str, batch: str | None = None,
-        *, goal_at: int | None = None,
+        *, goal_at: int | None = None, on_receipt=None,
     ) -> None:
         super().__init__(journal, workspace, parent, "swarm", batch)
         self.generation = 1
         self.goal_at = goal_at
+        self._on_receipt = on_receipt
 
     async def record(
         self, command: str, kind: str, body: dict[str, Any], *, retry_request=None,
@@ -285,14 +286,17 @@ class SwarmReceipts(JournalWriter):
                     ordinals=body["ordinals"], retry_unknown=body.get("retry_unknown", False),
                 )
 
-        await super().record(
+        event = {**body, "generation": self.generation}
+        sequence = await super().record(
             f"{self.generation}:{command}",
             kind,
-            {**body, "generation": self.generation},
+            event,
             before_insert=admit if kind in {"batch.opened", "batch.resumed"} or (
                 kind == "batch.closed" and body.get("coding_result") is not None
             ) else None,
         )
+        if self._on_receipt is not None:
+            self._on_receipt(self.id, kind, event, sequence)
 
     async def member_event(self, ordinal: int, result: SubagentResult | None, *, stream_origin=None, deadline=None) -> None:
         if result is None:
@@ -315,15 +319,14 @@ class SwarmReceipts(JournalWriter):
             require_parent_effect(db, self, effect)
             supersede_queued_retries(db, self.id)
 
-        await super().record(
-            f"{self.generation}:parent-seal", "batch.closed",
-            {
-                "generation": self.generation,
-                "state": "completed" if result["ok"] else "partial",
-                "coding_result": result,
-            },
-            before_insert=verify,
-        )
+        event = {
+            "generation": self.generation,
+            "state": "completed" if result["ok"] else "partial",
+            "coding_result": result,
+        }
+        sequence = await super().record(f"{self.generation}:parent-seal", "batch.closed", event, before_insert=verify)
+        if self._on_receipt is not None:
+            self._on_receipt(self.id, "batch.closed", event, sequence)
 
 
 def _install_checkpoint_resume_guard(db):

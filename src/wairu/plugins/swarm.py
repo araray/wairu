@@ -199,9 +199,13 @@ class LocalSwarm:
         worker_capture=None,
         worker_compaction_config=None,
         worktree_catalog_digest=None,
+        on_batch_receipt=None,
+        on_worker_receipt=None,
     ) -> None:
         self.runtime = runtime
         self.worker_capture = worker_capture
+        self._on_batch_receipt = on_batch_receipt
+        self._on_worker_receipt = on_worker_receipt
         self._worker_compaction_config = worker_compaction_config or {}
         self._worktree_catalog_digest = worktree_catalog_digest
         self.worker_compaction = None
@@ -1334,7 +1338,7 @@ class LocalSwarm:
             receipt = SwarmReceipts(
                 self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id,
                 _operator_submission.batch if _operator_submission else _parent_effect["batch"] if _parent_effect else None,
-                goal_at=_goal_at,
+                goal_at=_goal_at, on_receipt=self._on_batch_receipt,
             )
             async with AsyncExitStack() as batch_scope:
                 batch_scope.enter_context(receipt.claim())
@@ -1659,7 +1663,10 @@ class LocalSwarm:
 
     async def reconcile_recorded_parent(self, effect, *, generation=None):
         """Seal settled or owner-stopped members without opening a worker generation."""
-        receipt = SwarmReceipts(self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, effect["batch"])
+        receipt = SwarmReceipts(
+            self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, effect["batch"],
+            on_receipt=self._on_batch_receipt,
+        )
         try:
             with receipt.claim():
                 admitted, sealed = await asyncio.to_thread(
@@ -1710,7 +1717,8 @@ class LocalSwarm:
         self._running = True
         try:
             receipt = SwarmReceipts(
-                self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, batch, goal_at=goal_at,
+                self.journal, str(Path.cwd().resolve()), self.dispatcher.session_id, batch,
+                goal_at=goal_at, on_receipt=self._on_batch_receipt,
             )
             first = await asyncio.to_thread(
                 self.journal.events, receipt.workspace, "swarm", receipt.id, limit=1
@@ -2471,6 +2479,7 @@ class LocalSwarm:
                     nested_peer_wakes=nested_peer_wakes,
                     scoped_replay=scoped_replay,
                     role_reader_tools=reader_tools[index],
+                    on_receipt=self._on_worker_receipt,
                 )
                 for index, (ordinal, route, prefix) in enumerate(zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,

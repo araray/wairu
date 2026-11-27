@@ -8614,9 +8614,29 @@ wairu-next --swarm --allowed-tools agent_swarm --output-format jsonl \
 ```
 
 Use the `batch_id` from `tool.started` to follow the batch with `wairu swarm
-status`, `wairu swarm attach`, or `wairu swarm usage`. A budgeted swarm uses
-the same budget as the parent and the selected route or pool. Use a profile
-without pre-tool or post-tool hooks for a headless swarm.
+status`, `wairu swarm attach`, `wairu swarm timeline`, or `wairu swarm usage`.
+The invoking JSONL stream also shows live `swarm.batch.*`, `swarm.member.*`,
+`swarm.model.*`, and `swarm.tool.*` frames as receipts commit. `turn_id` is the
+parent turn. Join worker events by `worker_turn_id` and `at`, with `attempt_at`
+linking a settlement to its request. `generation` identifies the coordinator
+invocation, and `stream_origin` identifies the original worker stream when a
+later generation resumes it. Worker model settlements include provider usage
+and aggregate context measurements when available. Tool activity shows names,
+call IDs, and outcome flags. Use `wairu swarm timeline BATCH` for earlier
+generations after resuming a parent turn.
+
+A budgeted swarm uses the same budget as the parent and the selected route or
+pool. Use a profile without pre-tool or post-tool hooks for a headless swarm.
+
+Add `--trace-file review.jsonl --trace-workers --trace-context --trace-http`
+to capture each worker's prepared inputs, tool interactions, and provider
+exchanges. Worker captures are private files in `review.jsonl.workers/`. Use
+`wairu swarm timeline BATCH --member N --capture FILE --tree` to join a capture
+to the worker journal. Add `--trace-worker-http-bodies MINUTES` to retain
+exact supported worker requests and replies for that duration. Inspect an
+exchange with `wairu trace body FILE ATTEMPT EXCHANGE --direction request`.
+Use `--output PATH` to write its exact body to a private file. The parent
+uses its own `--trace-http-bodies` setting.
 
 Resume with the original configuration and approval policy. A sealed batch
 replays its saved result. For an unfinished batch, `wairu swarm recovery BATCH`

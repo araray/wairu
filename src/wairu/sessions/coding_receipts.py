@@ -1284,6 +1284,11 @@ class CodingReceipts(JournalWriter):
                 or not valid_context_observation(body["headless_context_observation"])
             ):
                 raise ValueError("Invalid settled headless context observation")
+            if "worker_context_observation" in body and (
+                kind != "attempt.settled" or self.stream_category != "swarm-turn" or not self.step_scoped
+                or not valid_context_observation(body["worker_context_observation"])
+            ):
+                raise ValueError("Invalid settled worker context observation")
             if "tool_route" in body and (
                 not body["calls"] or (body["tool_route"] is not None and ToolRoute.from_receipt(body["tool_route"]) is None)
             ):

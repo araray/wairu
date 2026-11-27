@@ -158,6 +158,8 @@ def print_command(
     pool: str | None = None,
     trace_http: bool = False,
     trace_http_bodies: int | None = None,
+    trace_workers: bool = False,
+    trace_worker_http_bodies: int | None = None,
     stream: HeadlessJsonl | None = None,
     response_schema_path: Path | None = None,
     effort: str | None = None,
@@ -415,6 +417,10 @@ def print_command(
     if trace_http_bodies is not None and trace_file is None:
         print("Error: --trace-http-bodies requires --trace-file.", file=sys.stderr)
         return EXIT_FATAL
+    capture_workers = trace_workers or trace_worker_http_bodies is not None
+    if capture_workers and (trace_file is None or (not swarm and resume_turn is None)):
+        print("Error: headless worker tracing requires --trace-file and a recorded swarm.", file=sys.stderr)
+        return EXIT_FATAL
     try:
         response_schema = ResponseSchema.read(response_schema_path) if response_schema_path is not None else None
         workspace_instructions = None
@@ -458,6 +464,8 @@ def print_command(
                 if receipts.interactive:
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
                 swarm_scope = receipts.opened.get("swarm_scope")
+                if capture_workers and not swarm_scope:
+                    raise ValueError("Headless worker tracing requires a recorded swarm")
                 if (swarm_scope and swarm_scope["budget_id"] and not receipts.pool_name
                         and provider_default_model and not effective_model):
                     from wairu.sessions.swarm_routes import split_worker_route
@@ -605,6 +613,16 @@ def print_command(
                         direct_opening = opening, binding_fields
                     else:
                         asyncio.run(_open_headless_turn(receipts, opening))
+            worker_capture = None
+            if capture_workers:
+                from wairu.sessions.tool_artifacts import _private_directory
+                from wairu.sessions.trace_capture import WorkerCapture
+
+                directory = trace_file.with_name(trace_file.name + ".workers")
+                _private_directory(directory, create=True)
+                worker_capture = WorkerCapture(
+                    directory, context=trace_context, http=trace_http, http_bodies=trace_worker_http_bodies,
+                )
             exit_code = asyncio.run(
                 _run_headless(
                     prompt=resolved_prompt,
@@ -623,6 +641,7 @@ def print_command(
                     **({"request_guidance": workspace_instructions["text"]}
                        if not receipts and workspace_instructions and workspace_instructions["text"] else {}),
                     recorder=recorder,
+                    **({"worker_capture": worker_capture} if worker_capture else {}),
                     plugin_config=plugin_config,
                     hooks=hook_runner,
                     moderation=moderation_guard,
@@ -730,6 +749,7 @@ async def _run_headless(
     direct_opening: tuple[dict, dict] | None = None,
     request_guidance: str | None = None,
     swarm_retry: tuple[str, dict] | None = None,
+    worker_capture=None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
@@ -919,7 +939,12 @@ async def _run_headless(
                 if not isinstance(plugin, SubagentsPlugin):
                     raise UnsettledTurn("contract_changed", "The headless swarm reviewer plugin is unavailable")
                 plugin.configure_parent(dispatcher=dispatcher, provider=provider, model=model)
-                swarm_source = LocalSwarm(dispatcher, plugin, journal=receipts.journal, runtime=runtime)
+                swarm_source = LocalSwarm(
+                    dispatcher, plugin, journal=receipts.journal, runtime=runtime,
+                    worker_capture=worker_capture,
+                    on_batch_receipt=stream.swarm_receipt if stream else None,
+                    on_worker_receipt=stream.worker_receipt if stream else None,
+                )
                 await asyncio.to_thread(swarm_source.restore_recorded_scope, scope)
                 dispatcher.add_source(swarm_source)
             if receipts and receipts.headless_program:
