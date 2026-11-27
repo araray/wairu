@@ -1822,7 +1822,8 @@ async def test_preferred_provider_model_survives_reopen_and_stays_bound_to_desti
             assert await choose_route(session, browse, provider=name) is None
             assert current_route(session).model == configured and not fake.requests
 
-            await session.process_input(f"/provider {name}")
+            await session.process_input(f"/provider {name.upper()}")
+            assert current_route(session).provider == name
             assert current_route(session).model == preferred
             assert await session._run_cognitive_cycle("Check the preferred route.") == "Wairu route verified."
             assert [request["body"]["model"] for request in fake.requests] == [preferred]

@@ -1326,7 +1326,10 @@ class REPLCommandHandler:
                     console.print("No configured providers.")
                 console.print("Use /model to choose a route or /auth to inspect key sources.")
             elif len(parts) == 1:
-                route = await apply_route(self.session, provider=parts[0], default_model=True, effort="default")
+                from wairu.credentials import provider_instance_name
+
+                provider = provider_instance_name(parts[0]) or parts[0]
+                route = await apply_route(self.session, provider=provider, default_model=True, effort="default")
                 console.print(f"Route selected · {route}", markup=False)
             else:
                 raise ValueError("Use /provider [INSTANCE].")
