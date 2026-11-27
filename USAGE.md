@@ -4739,6 +4739,12 @@ selections intact. The preview shows the pinned receipts and inherited budget
 before you start the vote. Choose **Inspect selected findings** to read the
 saved summaries.
 
+In `/swarm watch`, press Space to mark completed findings and `v` to send
+that selection to a council. When the parent turn is still running, `v`
+stages a `/council ask` draft addressed to those exact worker generations.
+After the current turn settles, send the draft to write the question and
+review the voters. Unmarked, unfinished workers stay out of the draft.
+
 In the AVUI `/council` picker, select **Blind swarm findings** in the brief.
 Choose a batch, open a worker's completed summary, and select **Add finding**.
 Repeat for the findings the voters should see. The final preview shows their

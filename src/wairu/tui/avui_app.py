@@ -2076,11 +2076,15 @@ class WairuAvui:
         return True
 
     def _tasks_council(self, browser, batch, ordinal, digest, budget):
-        if self.task_browser is not browser or not self._can_open_swarm_council(browser.hint):
+        if self.task_browser is not browser:
             return
-        self.turn = asyncio.create_task(self._open_picker(
-            read_args=batch, findings={ordinal: digest}, finding_budget=budget, from_tasks=browser,
-        ))
+        if (self.turn is not None and not self.turn.done()
+                and (refs := browser.result_targets.get(f"{batch}/{ordinal}"))):
+            self._open_swarm_council(refs[-1:], browser.hint, partial(self._finish_tasks, browser))
+        elif self._can_open_swarm_council(browser.hint):
+            self.turn = asyncio.create_task(self._open_picker(
+                read_args=batch, findings={ordinal: digest}, finding_budget=budget, from_tasks=browser,
+            ))
 
     def _tasks_edit_council(self, browser, view):
         if self.task_browser is browser and browser.worker_diff is view and self._can_open_swarm_council(view.hint):
@@ -2090,10 +2094,11 @@ class WairuAvui:
 
     def _tasks_result_council(self, browser, result):
         if (self.task_browser is browser and browser.result_page is result and browser.worker_diff is None
-                and browser.comparison is None and self._can_open_swarm_council(browser.hint)):
-            self.turn = asyncio.create_task(self._open_picker(
+                and browser.comparison is None):
+            self._open_swarm_council(
+                (result.ref,), browser.hint, partial(self._finish_tasks, browser),
                 read_args=result.ref.batch, from_tasks=browser, from_result=result,
-            ))
+            )
 
     def _roster_result_is_open(self, roster, result):
         return (self.swarm_roster is roster and roster.result_view is not None and roster.result_view.page is result
@@ -2128,26 +2133,55 @@ class WairuAvui:
                 roster.result_view.hint.set_text(plain_output(str(exc)))
 
     def _review_roster_result(self, roster, result):
-        if self._roster_result_is_open(roster, result) and self._can_open_swarm_council(roster.result_view.hint):
-            self.turn = asyncio.create_task(self._open_picker(
+        if self._roster_result_is_open(roster, result):
+            self._open_swarm_council(
+                (result.ref,), roster.result_view.hint, partial(self._leave_roster_for_chat, roster),
                 read_args=result.ref.batch, from_roster=roster, from_result=result,
-            ))
+            )
 
     def _roster_can_stage_council(self, roster):
         return (self.swarm_roster is roster and roster.result_view is None and roster.tree_view is None
                 and roster.diff_view is None and roster.usage_panel is None)
 
     def _review_roster_findings(self, roster, refs):
-        if self._roster_can_stage_council(roster) and self._can_open_swarm_council(roster.status):
-            self.turn = asyncio.create_task(self._open_picker(
+        if self._roster_can_stage_council(roster):
+            self._open_swarm_council(
+                refs, roster.status, partial(self._leave_roster_for_chat, roster),
                 read_args=roster.batch, from_roster=roster, from_batch=refs,
-            ))
+            )
 
     def _tasks_batch_council(self, browser, refs):
-        if self.task_browser is browser and self._can_open_swarm_council(browser.hint):
-            self.turn = asyncio.create_task(self._open_picker(
+        if self.task_browser is browser:
+            self._open_swarm_council(
+                refs, browser.hint, partial(self._finish_tasks, browser),
                 read_args=browser.batch, from_tasks=browser, from_batch=refs,
-            ))
+            )
+
+    def _open_swarm_council(self, refs, hint, leave, **options):
+        if self._closing or not refs:
+            return
+        if self.turn is None or self.turn.done():
+            if self._can_open_swarm_council(hint):
+                self.turn = asyncio.create_task(self._open_picker(**options))
+            return
+        if (self.pending is not None or self.pending_question is not None or self._queue_busy()):
+            hint.set_text("Finish the pending decision before staging a council.")
+            return
+        if (self.composer.value or self.composer.submission_pending or self.composer.editor_active
+                or self._staged_images()):
+            hint.set_text("Save or clear the chat draft before staging a council.")
+            return
+        arguments = ["/council", "ask"]
+        for ref in refs:
+            arguments.extend(("--finding", f"{ref.batch}:{ref.ordinal}@{ref.generation}"))
+        command = shlex.join(arguments)
+        self.composer.set_text(command)
+        if self.composer.value != command:
+            self.composer.set_text("")
+            hint.set_text("The selected findings exceed the draft limit. Select fewer workers.")
+            return
+        leave()
+        self.notices.announce("Council draft staged · Send it after the current turn")
 
     def _can_open_swarm_council(self, hint):
         if self._closing:
@@ -2169,11 +2203,13 @@ class WairuAvui:
         return self.swarm_comparison is view
 
     def _review_swarm_comparison(self, view, *, browser=None, roster=None):
-        if self._comparison_is_open(view, browser, roster) and self._can_open_swarm_council(view.hint):
-            batch = view.reports[0].page.ref.batch
-            self.turn = asyncio.create_task(self._open_picker(
-                read_args=batch, from_tasks=browser, from_comparison=view, from_roster=roster,
-            ))
+        if self._comparison_is_open(view, browser, roster):
+            refs = tuple(report.page.ref for report in view.reports)
+            leave = (partial(self._leave_roster_for_chat, roster) if roster is not None else
+                     partial(self._finish_tasks, browser) if browser is not None else
+                     partial(self._close_swarm_comparison, view))
+            self._open_swarm_council(refs, view.hint, leave, read_args=refs[0].batch, from_tasks=browser,
+                                     from_comparison=view, from_roster=roster)
 
     async def _job_command(self, args):
         from wairu.tui.job_output import open_job_output
@@ -2826,7 +2862,7 @@ class WairuAvui:
             self._mount_view(picker.root, picker.list, covered=origin[0] if origin is not None else None)
             self.picker = picker
             self._council_origin = origin
-            if preview_draft:
+            if preview_draft and picker.question:
                 picker.start_preview()
         except Exception as exc:
             message = f"Could not open council picker. {exc}"

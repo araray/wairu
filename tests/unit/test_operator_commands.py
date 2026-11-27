@@ -166,6 +166,11 @@ def test_council_draft_keeps_plain_questions_and_checks_structured_options(tmp_p
     assert parse_council_draft("--question Q --finding a:1@2 --finding b:3@4") == (
         CouncilDraft("Q", findings=("a:1@2", "b:3@4"))
     )
+    assert parse_council_draft("--finding a:1@2 --finding b:3@4") == (
+        CouncilDraft("", findings=("a:1@2", "b:3@4"))
+    )
+    with pytest.raises(ValueError, match="Use /council ask"):
+        parse_council_draft('--question "" --finding a:1@2')
     with pytest.raises(ValueError, match="Use --member with --swarm-evidence"):
         parse_council_draft("--question Q --member 1")
     with pytest.raises(ValueError, match="either --preset or --roster-from"):

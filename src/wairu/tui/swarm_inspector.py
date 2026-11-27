@@ -894,13 +894,20 @@ class SwarmInspector(AgentTaskActionService):
         target = self.graph.selected_node
         if self.last_roster is None or target is None:
             return
+        marked = set(self.graph.selected_task_ids)
+        nodes = self.last_roster["nodes"]
+        targets = marked or (
+            {node["id"] for node in nodes if node["parent"] == self.batch}
+            if target.task_id == self.batch else {target.task_id}
+        )
         receipts = self.last_roster.get("council_receipts", ())
         refs = tuple(
-            ref for node in self.last_roster["nodes"]
-            if (node["id"] == target.task_id or (target.task_id == self.batch and node["parent"] == self.batch))
+            ref for node in nodes if node["id"] in targets
             and (ref := self._result_ref(node)) and ref.receipt in receipts
         )
-        if refs:
+        if marked and len(refs) != len(marked):
+            self.status.set_text("Mark only workers with completed findings")
+        elif refs:
             asyncio.get_running_loop().call_soon(self.review_findings, self, refs)
         else:
             self.status.set_text("Choose the swarm or a worker with a completed finding")
@@ -1491,6 +1498,8 @@ class SwarmInspector(AgentTaskActionService):
         elif ((self.background_tasks is not None or self.stage_retry is not None) and view["retryable"]
               or self.stage_retry is not None and view.get("restartable")):
             navigation.append("Space Mark")
+        elif self.review_findings is not None and view.get("council_receipts"):
+            navigation.append("Space Mark findings")
         elif not (_DISPATCH in optional and view.get("dispatch_action")) and (
             self.connection is not None or self.embedded_close is not None
         ):
@@ -1554,16 +1563,20 @@ class SwarmInspector(AgentTaskActionService):
                 if item["id"] not in current:
                     self.graph.model.remove_node(item["id"])
         self.eligible = {key: tuple(value) for key, value in view["eligible"].items()}
+        finding_receipts = view.get("council_receipts", ())
+        finding_nodes = {node["id"] for node in view["nodes"]
+                         if node.get("result", {}).get("receipt") in finding_receipts}
         if self.owner is not None and (marked := self.graph.selected_task_ids):
             if previous is not None and view["generation"] != previous["generation"]:
                 self.graph.tree_view.clear_selection()
             else:
-                self.graph.tree_view.replace_selection(tuple(key for key in marked if key in self.eligible))
+                self.graph.tree_view.replace_selection(tuple(key for key in marked if key in self.eligible or key in finding_nodes))
         self.retryable = {key: tuple(value) for key, value in view["retryable"].items()}
-        if (self.background_tasks is not None or self.stage_retry is not None) and self.graph.selected_task_ids and previous is not None and (
-            view["generation"] != previous["generation"] or view["through_seq"] != previous["through_seq"]
-        ):
-            self.graph.tree_view.clear_selection()
+        if (self.background_tasks is not None or self.stage_retry is not None) and previous is not None:
+            if view["generation"] != previous["generation"]:
+                self.graph.tree_view.clear_selection()
+            elif view["through_seq"] != previous["through_seq"] and (marked := self.graph.selected_task_ids):
+                self.graph.tree_view.replace_selection(tuple(key for key in marked if key in finding_nodes))
         self.last_roster = view
         if (notice := view["retry_notice"]) and notice != (previous or {}).get("retry_notice"):
             self.status.set_text(notice)

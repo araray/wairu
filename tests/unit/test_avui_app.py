@@ -3695,6 +3695,106 @@ if __name__ == "__main__":
         asyncio.run(WairuAvui(ReviewSession()).run())
 
 
+async def test_avui_can_stage_marked_swarm_findings_before_the_parent_turn_finishes(tmp_path, monkeypatch):
+    from avui.runtime import Event
+
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.swarm_receipts import SwarmReceipts
+    from wairu.subagents import SubagentResult
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    journal = default_journal()
+    batch = SwarmReceipts(journal, str(tmp_path), "parent")
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": "parent", "description": "Review changes",
+        "items": ["First selected", "Still working", "Third selected"], "member_control": 1,
+    })
+    await batch.member_event(1, SubagentResult(ok=True, summary="First finding."))
+    await batch.member_event(3, SubagentResult(ok=True, summary="Third finding."))
+    release = asyncio.Event()
+
+    class Session(ReviewSession):
+        session_id = "parent"
+        config_path = None
+        _swarm = SimpleNamespace(active_batch_scope=lambda: (journal, str(tmp_path), batch.id))
+
+        async def _chat(self, prompt):
+            assert prompt == "Review the repository."
+            await release.wait()
+            self.ui.assistant_message("Review ready.")
+            return True
+
+    backend = HeadlessBackend(HeadlessConfig(Size(116, 28)))
+    host = WairuAvui(Session(), backend)
+    run = asyncio.create_task(host.run())
+
+    def key(value, kind="key.pressed"):
+        payload = {"text" if kind == "text" else "key": value}
+        backend.push_event(Event(f"input.{kind}", source="test", payload=payload))
+
+    try:
+        await wait_for(lambda: host.composer.mounted)
+        host.composer.set_text("Review the repository.")
+        assert host.composer.submit()
+        await wait_for(lambda: host.turn is not None and not host.turn.done())
+        owner = host.turn
+        await wait_for(lambda: not host.composer.submission_pending)
+        host.composer.set_text(f"/swarm watch {batch.id}")
+        assert host.composer.submit()
+        await wait_for(lambda: host.swarm_roster is not None)
+        view = host.swarm_roster
+        await wait_for(lambda: "Third selected" in backend.plain_text())
+        assert view.graph.selected_node.task_id == batch.id
+        first, second, third = (f"{batch.id}/{number}" for number in (1, 2, 3))
+        key("Down")
+        await wait_for(lambda: view.graph.selected_node.task_id == first)
+        key("Space")
+        await wait_for(lambda: view.graph.selected_task_ids == (first,))
+        key("Down")
+        await wait_for(lambda: view.graph.selected_node.task_id == second)
+        key("Space")
+        await wait_for(lambda: view.graph.selected_task_ids == (first, second))
+        key("v", "text")
+        await wait_for(lambda: "Mark only workers with completed findings" in view.status.text)
+        key("Space")
+        await wait_for(lambda: view.graph.selected_task_ids == (first,))
+        key("Down")
+        await wait_for(lambda: view.graph.selected_node.task_id == third)
+        key("Space")
+        await wait_for(lambda: view.graph.selected_task_ids == (first, third))
+
+        await batch.member_event(2, None)
+        await view._update()
+        assert view.graph.selected_task_ids == (first, third)
+        host.composer.set_text("Keep this unsent draft.")
+        key("v", "text")
+        await wait_for(lambda: "Save or clear the chat draft" in view.status.text)
+        assert host.composer.value == "Keep this unsent draft."
+        host.composer.set_text("")
+        key("v", "text")
+        await wait_for(lambda: host.swarm_roster is None)
+        command = f"/council ask --finding {batch.id}:1@1 --finding {batch.id}:3@1"
+        assert host.composer.value == command
+        assert host.turn is owner and host.picker is None
+        assert host.composer.submit()
+        await wait_for(lambda: not host.composer.submission_pending)
+        assert host.composer.value == command and host.picker is None
+
+        await batch.member_event(2, SubagentResult(ok=True, summary="Late finding excluded."))
+        await batch.record("close", "batch.closed", {"state": "completed"})
+        release.set()
+        await wait_for(owner.done)
+        assert host.composer.submit()
+        await wait_for(lambda: host.picker is not None)
+        assert host.picker.question == ""
+        assert {row["summary"] for row in host.picker.finding_rows.values()} == {"First finding.", "Third finding."}
+    finally:
+        release.set()
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_council_finding_opens_and_grants_reads_from_its_exact_generation(tmp_path, monkeypatch):
     from wairu.plugins.text_edits import file_revision
     from wairu.sessions.council import Seat

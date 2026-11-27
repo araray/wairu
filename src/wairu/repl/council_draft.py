@@ -14,7 +14,8 @@ _MAX_BRIEF_BYTES = 24 * 1024
 _USAGE = ('Use /council ask QUESTION or /council ask --question TEXT [--option TEXT ...] '
           '[--preset NAME | --roster-from ID|latest] '
           '[--swarm-evidence BATCH [--member N[@GENERATION] ...] | --finding BATCH:N@GENERATION ...] '
-          '[--budget ID]. For committed work, use /council ask --worktree ID [--verification SEQ].')
+          '[--budget ID]. To choose findings before writing the question, use /council ask --finding BATCH:MEMBER@GENERATION. '
+          'For committed work, use /council ask --worktree ID [--verification SEQ].')
 
 DRAFT_OPTIONS = {
     "--question": (1, False, "Set the decision question"),
@@ -54,6 +55,7 @@ def parse_council_draft(text: str) -> CouncilDraft:
     options, preset, budget, roster_from = (), None, None, None
     batch, members, findings = None, (), ()
     worktree, base, head, verifications = None, None, None, ()
+    pending_question = False
     if question.startswith("--"):
         parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
         for flag, (_, repeat, _) in DRAFT_OPTIONS.items():
@@ -65,7 +67,8 @@ def parse_council_draft(text: str) -> CouncilDraft:
         worktree, base, head = args.worktree, args.base, args.head
         if rest or (args.question is not None and args.question_file is not None):
             raise ValueError(_USAGE)
-        if args.question is None and args.question_file is None and not worktree:
+        pending_question = args.question is None and args.question_file is None and bool(args.finding)
+        if args.question is None and args.question_file is None and not worktree and not pending_question:
             raise ValueError(_USAGE)
         if args.preset is not None and args.roster_from is not None:
             raise ValueError("Choose either --preset or --roster-from for this council.")
@@ -92,8 +95,10 @@ def parse_council_draft(text: str) -> CouncilDraft:
             question = data.decode("utf-8").strip()
         elif args.question is not None:
             question = args.question.strip()
-        else:
+        elif worktree:
             question = WORKTREE_REVIEW_QUESTION
+        else:
+            question = ""
         options = tuple(option.strip() for option in args.option or ())
         if worktree:
             if options and options != WORKTREE_REVIEW_OPTIONS:
@@ -102,7 +107,7 @@ def parse_council_draft(text: str) -> CouncilDraft:
         if not all(options) or len(set(options)) != len(options):
             raise ValueError("Enter distinct nonempty council options.")
         preset, budget, roster_from = args.preset, args.budget, args.roster_from
-    if not question:
+    if not question and not pending_question:
         raise ValueError(_USAGE)
     question = question.replace("\r\n", "\n").replace("\r", "\n")
     if any(unicodedata.category(char) == "Cc" and char not in "\t\n" for text in (question, *options) for char in text):
