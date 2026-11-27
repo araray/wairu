@@ -332,7 +332,8 @@ def tool_outcome_ok(tool_name: str, execution: dict[str, Any]) -> bool:
     if tool_name == "batch_task" and isinstance(payload.get("results"), list):
         return all(isinstance(member, dict) and member.get("ok") is True for member in payload["results"])
     if tool_name == "run_command":
-        return payload.get("returncode", 0) == 0 and not payload.get("timed_out", False)
+        return (_shell_state(payload) not in {"blocked", "unconfirmed", "cancelled", "failed", "detached"}
+                and payload.get("returncode", 0) == 0 and not payload.get("timed_out", False))
     if tool_name == "edit_file":
         return payload.get("failed", 0) == 0
     return True
@@ -341,3 +342,11 @@ def tool_outcome_ok(tool_name: str, execution: dict[str, Any]) -> bool:
 def tool_effect_ok(tool_name: str, execution: dict) -> bool:
     """A completed detach confirms the handoff, while the command's exit remains pending."""
     return shell_detached(tool_name, execution) or tool_outcome_ok(tool_name, execution)
+
+
+def tool_outcome_status(outcome: dict) -> str:
+    if outcome.get("state") == "detached":
+        return "detached"
+    if not outcome["approved"]:
+        return "denied"
+    return "success" if outcome["ok"] else "error"

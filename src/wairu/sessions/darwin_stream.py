@@ -451,16 +451,23 @@ async def stream_cognitive_updates(
 
 
 def _emit_outcome(
-    on_outcome: Optional[Callable[[str, bool, bool], None]],
+    on_outcome: Optional[Callable[[dict[str, Any]], None]],
     name: str,
     approved: bool,
     ok: bool,
+    execution: Optional[dict[str, Any]] = None,
 ) -> None:
-    """Best-effort per-call outcome telemetry (headless diagnostics)."""
+    """Publish one outcome per invocation without tool arguments or output."""
     if on_outcome is None:
         return
+    from wairu.sessions.tool_outcomes import shell_result_summary, tool_error_summary
+
     try:
-        on_outcome(name, approved, ok)
+        outcome = {"name": name, "approved": approved, "ok": ok}
+        if execution is not None:
+            outcome.update(tool_error_summary(execution))
+            outcome.update(shell_result_summary(name, execution))
+        on_outcome(outcome)
     except Exception as exc:  # pragma: no cover - telemetry must not kill tools
         logger.debug("Darwin tool outcome callback failed: %s", exc)
 
@@ -491,7 +498,7 @@ def build_darwin_tool_handler(
     moderation: Optional[Callable[[], Any]] = None,
     approval: Optional[ApprovalStrategy] = None,
     recorder: Optional[Callable[[str, Any], None]] = None,
-    on_outcome: Optional[Callable[[str, bool, bool], None]] = None,
+    on_outcome: Optional[Callable[[dict[str, Any]], None]] = None,
 ) -> Callable[..., Awaitable[Any]]:
     """Build THE llmcore implementation for one bridged Wairu tool (W4).
 
@@ -533,12 +540,8 @@ def build_darwin_tool_handler(
             preview to bind the writer to its pre-image. A tool that requires
             approval is denied when the host has no approval strategy.
         recorder: Optional F9 raw-result sink ``(tool_name, structured)`` —
-            called on success BEFORE ``post_tool`` so records carry the dict
-            shape source-extraction needs (fly passes
-            ``_record_darwin_tool_result``; headless projects public outcomes here).
-        on_outcome: Optional per-call telemetry ``(tool_name, approved, ok)``
-            — the headless runner keeps its ``tool_calls`` JSON diagnostics
-            through it.
+            called when the handler returns a payload, before ``post_tool``.
+        on_outcome: Optional sink for the redacted outcome of each call.
 
     Returns:
         The async handler registered into llmcore's ToolManager.
@@ -550,6 +553,7 @@ def build_darwin_tool_handler(
         tool_argument_schema,
         validate_tool_arguments,
     )
+    from wairu.sessions.tool_outcomes import shell_exit_label, shell_result_summary, tool_effect_ok, tool_outcome_ok
 
     name = tool_def.name
     implementation = tool_def.handler
@@ -610,7 +614,7 @@ def build_darwin_tool_handler(
             text = f"{name}({json.dumps(arguments, default=str, sort_keys=True)})"
             decision = await guard.check(text, context="output")
             if not decision.allowed:
-                _emit_outcome(on_outcome, name, True, False)
+                _emit_outcome(on_outcome, name, False, False)
                 raise RuntimeError(f"blocked by moderation: {decision.reason}")
 
         # 4. Approval — the final gate on the EXACT call about to execute.
@@ -631,13 +635,14 @@ def build_darwin_tool_handler(
 
         require_authority()
         result = await execute_tool(tool_def, execution_arguments)
-        ok = bool(result.get("success"))
+        returned = bool(result.get("success"))
+        ok = tool_outcome_ok(name, result)
         structured = result.get("result")
 
         # 6. Record the raw structured result (F9) BEFORE the observational
         # post_tool hook — llmcore stringifies/truncates the return value,
         # so this is the one place the dict shape still exists.
-        if ok and recorder is not None:
+        if returned and recorder is not None:
             try:
                 recorder(name, structured)
             except Exception as exc:  # pragma: no cover - telemetry only
@@ -652,15 +657,28 @@ def build_darwin_tool_handler(
                     runner.run_post_tool,
                     name,
                     risk,
-                    build_post_tool_summary(name, result),
+                    build_post_tool_summary(name, {**result, "success": ok}),
                 )
             except Exception as exc:
                 logger.warning("post_tool hook invocation failed: %s — ignored", exc)
 
-        _emit_outcome(on_outcome, name, True, ok)
-        if ok:
+        _emit_outcome(on_outcome, name, True, ok, result)
+        if tool_effect_ok(name, result):
             return structured
-        raise RuntimeError(result.get("error") or f"Tool {name} failed")
+        if not returned:
+            raise RuntimeError(result.get("error") or f"Tool {name} failed")
+        if isinstance(structured, dict) and structured.get("error"):
+            return structured
+
+        # Legacy ToolManager stringifies payloads and treats thrown exceptions
+        # as transport errors. Keep the diagnostic payload in the observation.
+        details = shell_result_summary(name, result)
+        error = f"Tool '{name}' reported failure"
+        if "exit_code" in details:
+            error = f"Command {shell_exit_label(details)}"
+        elif "state" in details:
+            error = f"Command {details['state']}"
+        return {"error": error, "ok": False, **details, "result": structured}
 
     return handler
 

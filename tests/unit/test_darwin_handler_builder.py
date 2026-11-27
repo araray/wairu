@@ -117,17 +117,17 @@ class TestFixedOrder:
             moderation=lambda: guard,
             approval=approval,
             recorder=record,
-            on_outcome=lambda name, approved, ok: outcomes.append((name, approved, ok)),
+            on_outcome=outcomes.append,
         )
         with pytest.raises(ValueError, match=r"argument schema|non-JSON arguments") as rejected:
             await handler(**arguments)
         assert "private-data" not in str(rejected.value)
         assert recorder.events == ["persona"]
-        assert outcomes == [("probe", False, False)]
+        assert outcomes == [{"name": "probe", "approved": False, "ok": False}]
 
         assert await handler(path="target") == {"out": "fine"}
         assert recorder.events[2:] == ["pre_tool", "moderation", "approval", "persona", "execute", "record", "post_tool"]
-        assert outcomes[-1] == ("probe", True, True)
+        assert outcomes[-1] == {"name": "probe", "approved": True, "ok": True}
 
     async def test_gated_tool_without_approval_strategy_is_denied(self):
         recorder = _Recorder()
@@ -381,10 +381,8 @@ class TestFixedOrder:
 
 class TestOutcomeTelemetry:
     async def test_outcomes_match_the_headless_contract(self):
-        outcomes: list[tuple[str, bool, bool]] = []
-
-        def on_outcome(name, approved, ok):
-            outcomes.append((name, approved, ok))
+        outcomes: list[dict[str, Any]] = []
+        on_outcome = outcomes.append
 
         recorder = _Recorder()
         # Success.
@@ -407,7 +405,7 @@ class TestOutcomeTelemetry:
                 approval=deny,
                 on_outcome=on_outcome,
             )()
-        # Moderation block reports approved=True (historical headless shape).
+        # Moderation runs before approval and a blocked call is never approved.
         class BlockingGuard:
             async def check(self, text, *, context):
                 return SimpleNamespace(allowed=False, reason="flagged")
@@ -420,10 +418,10 @@ class TestOutcomeTelemetry:
             )()
 
         assert outcomes == [
-            ("ok_tool", True, True),
-            ("blocked_tool", False, False),
-            ("denied_tool", False, False),
-            ("flagged_tool", True, False),
+            {"name": "ok_tool", "approved": True, "ok": True},
+            {"name": "blocked_tool", "approved": False, "ok": False},
+            {"name": "denied_tool", "approved": False, "ok": False},
+            {"name": "flagged_tool", "approved": False, "ok": False},
         ]
 
 
@@ -534,6 +532,63 @@ class TestFlySurface:
 
 
 class TestHeadlessSurface:
+    @pytest.mark.parametrize(
+        ("payload", "summary", "model_error"),
+        [
+            ({"returncode": 0}, {"exit_code": 0, "timed_out": False}, None),
+            ({"returncode": 1}, {"exit_code": 1, "timed_out": False}, "Command exit 1"),
+            ({"returncode": -9, "timed_out": True}, {"exit_code": -9, "timed_out": True}, "timed out"),
+            ({"status": "unconfirmed", "returncode": -1}, {"state": "unconfirmed"}, "Command unconfirmed"),
+            ({"status": "detached", "returncode": None, "job_id": "local-job"},
+             {"state": "detached", "job_id": "local-job"}, None),
+        ],
+    )
+    async def test_shell_outcome_is_reported_once_and_model_keeps_diagnostics(self, payload, summary, model_error):
+        from llmcore.agents.tools import ToolManager
+        from llmcore.models import ToolCall
+
+        from wairu.sessions.darwin_headless import run_headless_darwin_turn
+
+        tool_manager = ToolManager(memory_manager=None, storage_manager=None)
+        outputs = []
+
+        class Cycle:
+            async def run_streaming(self, agent_state, **kwargs):
+                reply = await tool_manager.execute_tool(
+                    ToolCall(id="shell-result", name="run_command", arguments={})
+                )
+                outputs.append(reply.content)
+                agent_state.final_answer = "Finished."
+                yield SimpleNamespace(iteration=1, is_final=True)
+
+        manager = SimpleNamespace(
+            single_agent=SimpleNamespace(cognitive_cycle=Cycle()),
+            _tool_manager=tool_manager,
+        )
+        llmcore = SimpleNamespace(create_enhanced_agent_manager=lambda: manager)
+        tool = _make_tool(_Recorder(), name="run_command")
+        tool.handler = AsyncMock(return_value={**payload, "stderr": "diagnostic from the tool"})
+        hook_summaries = []
+        hooks = SimpleNamespace(has_pre_tool=False, has_post_tool=True,
+                                run_post_tool=lambda *args: hook_summaries.append(args[-1]))
+        outcomes = []
+
+        result = await run_headless_darwin_turn(
+            llmcore=llmcore, session_id="shell-outcome", prompt="Check something", provider=None, model=None,
+            tools=[tool], approval_callback=None, hooks=hooks, on_tool_outcome=outcomes.append,
+        )
+
+        tool.handler.assert_awaited_once()
+        ok = payload["returncode"] == 0
+        expected = {"name": "run_command", "approved": True, "ok": ok, **summary}
+        assert result.tool_calls == outcomes == [expected]
+        assert hook_summaries[0]["success"] is ok
+        assert "diagnostic from the tool" in outputs[0]
+        if model_error:
+            assert model_error in outputs[0] and "'ok': False" in outputs[0]
+        else:
+            assert "'error':" not in outputs[0]
+
     async def test_headless_gains_persona_allowlist(self):
         """W4: the headless darwin runner enforces [wairu.persona] too."""
         from wairu.sessions.darwin_headless import run_headless_darwin_turn
@@ -606,9 +661,7 @@ class TestHeadlessSurface:
         handler = build_darwin_tool_handler(
             tool,
             approval=strategy,
-            on_outcome=lambda n, a, o: outcomes.append(
-                {"name": n, "approved": a, "ok": o}
-            ),
+            on_outcome=outcomes.append,
         )
         with pytest.raises(PermissionError, match="denied by approval policy"):
             await handler()

@@ -84,6 +84,7 @@ from wairu.sessions.tool_dispatch import (
 )
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS, TOOL_LIMIT_SYNTHESIS_POLICY, max_tool_rounds_from_config, recorded_reply_notices, tool_limit_notice,
+    tool_outcome_status,
 )
 from wairu.sessions.usage import UsageTally
 from wairu.tui.components import (
@@ -3272,12 +3273,16 @@ class REPLSession:
             persona = self._active_persona
             return getattr(persona, "tool_allow", None) if persona is not None else None
 
+        def show_outcome(outcome: dict[str, Any]) -> None:
+            self._on_tool_activity(outcome["name"], outcome, tool_outcome_status(outcome))
+
         return build_darwin_tool_handler(
             tool_def,
             persona_allow=_persona_allow,
             hooks=lambda: self._hook_runner,
             moderation=lambda: self._moderation_guard,
             approval=self._repl_darwin_approval_strategy,
+            on_outcome=show_outcome,
         )
 
     async def _repl_darwin_approval_strategy(

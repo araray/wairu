@@ -36,6 +36,7 @@ from wairu.sessions.tool_dispatch import (
     coding_loop_from_config,
     tool_role_mode_from_config,
 )
+from wairu.sessions.tool_outcomes import tool_effect_ok
 
 logger = logging.getLogger(__name__)
 _EXECUTION_ENGINES = {"lite", "darwin", "auto"}
@@ -2487,6 +2488,7 @@ class AutonomousSession:
                 structured = self._take_darwin_tool_result(str(action))
                 if structured is not None:
                     record["result"] = structured
+                    record["success"] = tool_effect_ok(str(action), record)
                 elif observation:
                     record["result"] = str(observation)
             tools_executed.append(record)
@@ -2701,6 +2703,8 @@ class AutonomousSession:
                 # structured result was buffered for this tool.
                 structured = self._take_darwin_tool_result(tool_name)
                 record["result"] = structured if structured is not None else content
+                if structured is not None:
+                    record["success"] = tool_effect_ok(tool_name, record)
 
             if "truncated" in tool_result:
                 record["truncated"] = bool(tool_result["truncated"])

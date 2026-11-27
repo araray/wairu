@@ -19,6 +19,7 @@ from wairu.sessions.tool_outcomes import (
     shell_result_summary,
     tool_error_summary,
     tool_outcome_ok,
+    tool_outcome_status,
 )
 
 logger = logging.getLogger(__name__)
@@ -126,7 +127,7 @@ class HeadlessJsonl:
         self.emit("tool.activity", name=name, status=status)
 
     def tool_outcome(self, outcome):
-        self.emit("tool.activity", status="success" if outcome["ok"] else "error", **outcome)
+        self.emit("tool.activity", status=tool_outcome_status(outcome), **outcome)
 
     def receipt(self, turn_id, kind, body, at, *, replayed=False):
         self.turn_id = turn_id
