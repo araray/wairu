@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -9,12 +10,17 @@ import uuid
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
+from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, matches_mutation_revision
 from wairu.sessions.tool_outcomes import shell_result_summary, tool_outcome_ok
 
+if TYPE_CHECKING:
+    from wairu.sessions.mutation_preview import MutationPreview
+
 EFFECT_STOP_REASONS = frozenset({"effect_outcome_unknown", "effect_checkpoint_failed"})
+_REVISION = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 def claim_fly_checkpoint(state_manager):
@@ -68,9 +74,12 @@ class DarwinEffectCheckpoint:
             raise ValueError("Invalid recovered Darwin effect checkpoint.")
         self._recovered = {receipt["signature"]: receipt for receipt in recovered}
         if recorded is not None and recorded["state"] in ("started", "unknown"):
-            if skip != recorded["id"]:
+            if skip == recorded["id"]:
+                recorded = {**recorded, "state": "skipped"}
+            elif skip is None and (verified := await self._observe_file_effect(recorded)) is not None:
+                recorded = verified
+            else:
                 raise ValueError(self.review_message(recorded))
-            recorded = {**recorded, "state": "skipped"}
         elif skip is not None:
             raise ValueError("No unresolved Darwin invocation matches --skip-unknown-effect.")
         if recorded is not None:
@@ -80,10 +89,28 @@ class DarwinEffectCheckpoint:
             return ""
         lines = ["Fly recovered the following earlier tool invocations. Continue from their recorded outcomes."]
         for receipt in self._recovered.values():
-            evidence = ", ".join(f"{name}={value}" for name, value in receipt.get("evidence", {}).items())
+            fields = receipt.get("evidence", {})
+            evidence = [f"{name}={value}" for name, value in fields.items() if name != "post_image_observed"]
+            if fields.get("post_image_observed"):
+                evidence.append("approved post-image observed")
+                evidence.append("file=" + json.dumps(receipt["file_edit"]["path"]))
             state = "outcome unknown, skipped during recovery" if receipt["state"] == "skipped" else receipt["state"]
-            lines.append(f"- {receipt['tool']} [{receipt['id']}] {state}" + (f" ({evidence})" if evidence else ""))
+            lines.append(f"- {receipt['tool']} [{receipt['id']}] {state}" + (
+                f" ({', '.join(evidence)})" if evidence else ""
+            ))
         return "\n".join(lines)
+
+    async def _observe_file_effect(self, receipt: dict) -> dict | None:
+        proof = receipt.get("file_edit")
+        if proof is None:
+            return None
+        path = Path(self.workspace, proof["path"])
+        if not await asyncio.to_thread(matches_mutation_revision, path, proof["after"], size=proof["size"]):
+            return None
+        evidence = {"revision": proof["after"], "post_image_observed": True}
+        if "failed_edits" in proof:
+            evidence["failed_edits"] = proof["failed_edits"]
+        return {**receipt, "state": "failed" if proof.get("failed_edits") else "succeeded", "evidence": evidence}
 
     async def initialize(self) -> None:
         await self._save(None)
@@ -98,20 +125,45 @@ class DarwinEffectCheckpoint:
         if (receipt.get("workspace"), receipt.get("session")) != (self.workspace, self.session_id):
             raise ValueError("Resume this Darwin effect checkpoint in its original workspace and session.")
         evidence = receipt.get("evidence", {})
-        if not isinstance(evidence, dict) or evidence.keys() - {"exit_code", "timed_out", "job_id", "revision"}:
+        if not isinstance(evidence, dict) or evidence.keys() - {
+            "exit_code", "timed_out", "job_id", "revision", "post_image_observed", "failed_edits",
+        }:
             raise ValueError("Invalid Darwin effect evidence.")
         if (
             ("exit_code" in evidence and type(evidence["exit_code"]) is not int)
             or ("timed_out" in evidence and type(evidence["timed_out"]) is not bool)
             or ("job_id" in evidence and not re.fullmatch(r"[0-9a-f]{8,64}", str(evidence["job_id"])))
-            or ("revision" in evidence and not re.fullmatch(r"sha256:[0-9a-f]{64}", str(evidence["revision"])))
+            or ("revision" in evidence and not _REVISION.fullmatch(str(evidence["revision"])))
         ):
             raise ValueError("Invalid Darwin effect evidence.")
+        if "file_edit" in receipt:
+            proof = receipt["file_edit"]
+            if (not isinstance(proof, dict) or not {"path", "before", "after", "size"} <= proof.keys()
+                    or proof.keys() - {"path", "before", "after", "size", "failed_edits"}
+                    or receipt["tool"] not in MUTATING_FILE_TOOLS
+                    or not _relative_file_path(proof["path"])
+                    or type(proof["size"]) is not int or proof["size"] < 0
+                    or not _REVISION.fullmatch(str(proof["after"]))
+                    or (proof["before"] != "absent" and not _REVISION.fullmatch(str(proof["before"])))
+                    or proof["before"] == proof["after"]
+                    or (receipt["tool"] == "edit_file") != ("failed_edits" in proof)
+                    or ("failed_edits" in proof and (type(proof["failed_edits"]) is not int or proof["failed_edits"] < 0))):
+                raise ValueError("Invalid Darwin file edit proof.")
+        if {"post_image_observed", "failed_edits"} & evidence.keys():
+            proof = receipt.get("file_edit")
+            if (evidence.get("post_image_observed") is not True or proof is None
+                    or proof["after"] != evidence.get("revision")
+                    or proof.get("failed_edits") != evidence.get("failed_edits")):
+                raise ValueError("Invalid Darwin post-image observation.")
 
     @staticmethod
     def review_message(receipt: dict) -> str:
+        target = "the workspace"
+        proof = receipt.get("file_edit")
+        if isinstance(proof, dict) and _relative_file_path(proof.get("path")):
+            target = json.dumps(proof["path"])
         return (f"Darwin invocation {receipt['id']} ({receipt['tool']}) has an unknown outcome. "
-                f"Inspect the workspace, then use --resume --skip-unknown-effect {receipt['id']} to skip it.")
+                f"Inspect {target}, then use --resume --skip-unknown-effect {receipt['id']} to skip it.")
 
     def check(self, name: str, arguments: dict) -> None:
         if contract_digest({"tool": name, "arguments": arguments}) in self._recovered:
@@ -123,12 +175,21 @@ class DarwinEffectCheckpoint:
         if self._effect is not None and self._effect["state"] in ("started", "unknown"):
             raise DarwinStop("effect_outcome_unknown", self.review_message(self._effect))
 
-    async def begin(self, name: str, arguments: dict) -> dict:
+    async def begin(self, name: str, arguments: dict, review: MutationPreview | None = None) -> dict:
         self.ensure_resolved()
         receipt = {
             "version": 1, "id": uuid.uuid4().hex, "workspace": self.workspace, "session": self.session_id,
             "tool": name, "signature": contract_digest({"tool": name, "arguments": arguments}), "state": "started",
         }
+        if review is not None and review.proposed_text is not None and review.revision != review.proposed_revision:
+            path = Path(review.path)
+            relative = str(path.relative_to(self.workspace)) if path.is_relative_to(self.workspace) else None
+            if _relative_file_path(relative):
+                proof = {"path": relative, "before": review.revision, "after": review.proposed_revision,
+                         "size": len(review.proposed_text.encode("utf-8"))}
+                if review.failed_edits is not None:
+                    proof["failed_edits"] = review.failed_edits
+                receipt["file_edit"] = proof
         self._validate(receipt)
         await self._save(receipt)
         return receipt
@@ -141,7 +202,7 @@ class DarwinEffectCheckpoint:
         evidence = {key: shell[key] for key in ("exit_code", "timed_out") if key in shell}
         if isinstance(job_id := shell.get("job_id"), str) and re.fullmatch(r"[0-9a-f]{8,64}", job_id):
             evidence["job_id"] = job_id
-        if isinstance(payload, dict) and re.fullmatch(r"sha256:[0-9a-f]{64}", str(payload.get("revision", ""))):
+        if isinstance(payload, dict) and _REVISION.fullmatch(str(payload.get("revision", ""))):
             evidence["revision"] = payload["revision"]
         if shell.get("state") == "detached":
             state = "detached"
@@ -169,3 +230,10 @@ class DarwinEffectCheckpoint:
         except Exception as exc:
             raise DarwinStop("effect_checkpoint_failed", "Could not save the Darwin effect checkpoint.") from exc
         self._effect = receipt
+
+
+def _relative_file_path(value: Any) -> bool:
+    if not isinstance(value, str) or not value.isprintable():
+        return False
+    path = Path(value)
+    return not path.is_absolute() and bool(path.parts) and ".." not in path.parts and str(path) == value

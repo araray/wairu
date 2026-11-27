@@ -862,8 +862,8 @@ async def test_fly_darwin_deadline_bounds_provider_wait_and_retries(darwin_provi
     assert result["usage"]["unmetered_attempts"] == 1 and not result["goal_complete"]
 
 
-@pytest.mark.parametrize("settled", [False, True], ids=["during-effect", "after-effect"])
-def test_fly_darwin_recovers_effect_checkpoint_after_process_death(tmp_path, darwin_provider, settled):
+@pytest.mark.parametrize("crash_point", ["during", "after", "post-image"])
+def test_fly_darwin_recovers_effect_checkpoint_after_process_death(tmp_path, darwin_provider, crash_point):
     import os
     import stat
     import subprocess
@@ -880,8 +880,10 @@ import sys
 from pathlib import Path
 from wairu.cli.commands.fly import _create_state_manager
 from wairu.plugins.base import ToolDefinition
+from wairu.plugins.builtin.shell import ShellPlugin
 from wairu.sessions.darwin_effects import DarwinEffectCheckpoint, claim_fly_checkpoint
 from wairu.sessions.darwin_stream import DarwinUsage, build_darwin_tool_handler
+from wairu.sessions.mutation_preview import compute_mutation_preview
 
 async def main():
     state = _create_state_manager(Path(sys.argv[1]))
@@ -895,11 +897,23 @@ async def main():
             os._exit(86)
         return {"written": True, "revision": "sha256:" + "a" * 64}
 
+    async def review(tool, arguments):
+        return compute_mutation_preview(tool.name, arguments, definition=tool)
+
+    async def exit_before_settlement(receipt, execution):
+        assert execution["success"] and execution["result"]["written"]
+        os._exit(86)
+
     with claim_fly_checkpoint(state):
         await effects.initialize()
-        handle = build_darwin_tool_handler(ToolDefinition(
-            name="write_file", description="Write local report", parameters={}, handler=write,
-        ))
+        if sys.argv[2] == "post-image":
+            plugin = ShellPlugin({"allowed_dirs": [str(Path.cwd())]})
+            await plugin.initialize()
+            definition = next(tool for tool in plugin.get_tools() if tool.name == "write_file")
+            effects.settle = exit_before_settlement
+        else:
+            definition = ToolDefinition(name="write_file", description="Write local report", parameters={}, handler=write)
+        handle = build_darwin_tool_handler(definition, approval=review)
         with DarwinUsage(effects=effects).track():
             await handle(path="effect-count", content="private fixture argument")
         os._exit(86)
@@ -907,19 +921,20 @@ async def main():
 asyncio.run(main())
 """
     process = subprocess.run(
-        [sys.executable, "-c", script, str(config), "after" if settled else "during"],
+        [sys.executable, "-c", script, str(config), crash_point],
         env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}, cwd=tmp_path, capture_output=True, timeout=35,
     )
     assert process.returncode == 86, process.stderr.decode()
     saved = json.loads(state.read_text())
     marker = saved["extra"]["darwin_effect"]
-    assert marker["state"] == ("succeeded" if settled else "started")
+    assert marker["state"] == ("succeeded" if crash_point == "after" else "started")
+    assert ("file_edit" in marker) is (crash_point == "post-image")
     assert stat.S_IMODE(state.stat().st_mode) == 0o600
     assert "private fixture argument" not in state.read_text()
 
     command = ["--config", str(config), "fly", "Recover the local report.", "--engine", "darwin",
                "--provider", "fixture", "--model", "review-model", "--max-iterations", "3", "--no-warm-up"]
-    if not settled:
+    if crash_point == "during":
         for flags in ([], ["--resume"], ["--resume", "--skip-unknown-effect", "e" * 32]):
             refused = CliRunner().invoke(app, [*command, *flags])
             assert refused.exit_code != 0 and marker["id"] in refused.output
@@ -942,10 +957,15 @@ asyncio.run(main())
         return {"message": {"role": "assistant", "content": "Final Answer: Recovered the tool evidence."}}
 
     provider.chat_completion.side_effect = respond
-    flags = ["--resume", *([] if settled else ["--skip-unknown-effect", marker["id"]])]
+    flags = ["--resume", *(["--skip-unknown-effect", marker["id"]] if crash_point == "during" else [])]
     recovered = CliRunner().invoke(app, [*command, *flags])
     assert recovered.exit_code == 0, recovered.output
     assert "Recovered the tool evidence." in recovered.output
     assert proposed and any(marker["id"] in message for message in worked_from_receipt)
     assert any("This exact invocation was covered by Darwin recovery." in message for message in worked_from_receipt)
-    assert (tmp_path / "effect-count").read_text() == "one effect\n"
+    target = tmp_path / "effect-count"
+    if crash_point == "post-image":
+        assert target.read_text() == "private fixture argument"
+        assert any("approved post-image observed" in message for message in worked_from_receipt)
+    else:
+        assert target.read_text() == "one effect\n"

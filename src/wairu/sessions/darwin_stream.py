@@ -934,6 +934,7 @@ def build_darwin_tool_handler(
 
         # 4. Approval — the final gate on the EXACT call about to execute.
         execution_arguments = arguments
+        preview = None
         active = _host_tool_outcome.get()
         if active is not None and active.name != name:
             active = None
@@ -960,7 +961,11 @@ def build_darwin_tool_handler(
         require_authority()
         if usage is not None:
             usage.admit()
-        receipt = await effects.begin(name, arguments) if effects is not None else None
+        receipt = None
+        if effects is not None:
+            tool_hooks = runner is not None and (getattr(runner, "has_pre_tool", False)
+                                                or getattr(runner, "has_post_tool", False))
+            receipt = await effects.begin(name, arguments, None if tool_hooks else preview)
         if active is not None:
             active.effect_started = True
             active.event("effect.started")

@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 from wairu.plugins.base import ToolDefinition
-from wairu.plugins.text_edits import file_revision
 from wairu.sessions.coding_program_contract import (
     ACP_PROGRAM_TURN_VERSION,
     HEADLESS_PROGRAM_TURN_VERSION,
@@ -43,7 +42,7 @@ from wairu.sessions.required_check import (
     valid_check_command,
 )
 from wairu.sessions.shell_recovery import SHELL_OWNER_RESULT, matches_local_shell, validate_shell_owner_result
-from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, mutation_target_path
+from wairu.sessions.mutation_preview import MUTATING_FILE_TOOLS, matches_mutation_revision, mutation_target_path
 from wairu.sessions.patch_undo import single_edit_undo_token
 from wairu.sessions.batch_patch import PATCH_FILES, valid_patch_manifest, valid_patch_proof
 from wairu.sessions.managed_jobs import START_MANAGED_JOB, valid_admission, valid_review
@@ -343,11 +342,7 @@ def reconcile_edit(
     target = mutation_target_path(call["name"], call["arguments"], definition=definition)
     if target != proof["path"]:
         raise UnsettledTurn("outcome_unknown", detail + " and its authorized target changed")
-    try:
-        matches = Path(target).is_file() and file_revision(Path(target)) == proof["after"]
-    except OSError:
-        matches = False
-    if not matches:
+    if not matches_mutation_revision(Path(target), proof["after"]):
         raise UnsettledTurn("outcome_unknown", detail + " and its approved post-image is absent")
     observed = {"path": target, "revision": proof["after"], "recovery": "post_image_observed"}
     if call["name"] == "edit_file":

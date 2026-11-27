@@ -380,6 +380,54 @@ class TestFixedOrder:
 
 
 class TestOutcomeTelemetry:
+    @pytest.mark.parametrize("replacement", ["pre-image", "unrelated", "linked-file", "linked-parent", "expected"])
+    async def test_file_recovery_requires_the_exact_post_image_at_the_original_path(self, tmp_path, replacement):
+        from wairu.plugins.builtin.files import FilesPlugin
+        from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
+        from wairu.sessions.mutation_preview import compute_mutation_preview
+
+        directory = tmp_path / "src"
+        directory.mkdir()
+        target = directory / "report.txt"
+        target.write_text("before\n")
+        plugin = FilesPlugin({"allowed_dirs": [str(tmp_path)]})
+        await plugin.initialize()
+        definition = next(tool for tool in plugin.get_tools() if tool.name == "edit_file")
+        arguments = {"path": str(target), "edits": [
+            {"old": "before", "new": "after"},
+            {"old": "missing text", "new": "unused"},
+        ]}
+        preview = compute_mutation_preview(definition.name, arguments, definition=definition)
+        storage = SimpleNamespace(checkpoint=AsyncMock())
+        writer = DarwinEffectCheckpoint(storage, tmp_path, "test-fly")
+        receipt = await writer.begin(definition.name, arguments, preview)
+
+        if replacement in {"expected", "linked-file", "linked-parent"}:
+            target.write_text("after\n")
+        if replacement == "unrelated":
+            target.write_text("other\n")
+        elif replacement == "linked-file":
+            alternate = tmp_path / "other.txt"
+            target.rename(alternate)
+            target.symlink_to(alternate)
+        elif replacement == "linked-parent":
+            alternate = tmp_path / "other-dir"
+            directory.rename(alternate)
+            directory.symlink_to(alternate, target_is_directory=True)
+
+        recovery = DarwinEffectCheckpoint(storage, tmp_path, "test-fly")
+        if replacement == "expected":
+            context = await recovery.restore({"darwin_effect": receipt})
+            assert "approved post-image observed" in context and "failed_edits=1" in context
+            [adopted] = storage.checkpoint.await_args.kwargs["extra"]["darwin_recovered_effects"]
+            assert adopted["state"] == "failed" and adopted["evidence"]["revision"] == preview.proposed_revision
+            with pytest.raises(PermissionError, match="covered by Darwin recovery"):
+                recovery.check(definition.name, arguments)
+        else:
+            with pytest.raises(ValueError, match="unknown outcome"):
+                await recovery.restore({"darwin_effect": receipt})
+            storage.checkpoint.assert_awaited_once()
+
     async def test_checkpoint_failure_blocks_effect_before_invocation(self, tmp_path):
         from wairu.sessions.darwin_effects import DarwinEffectCheckpoint
         from wairu.sessions.darwin_stream import DarwinStop, DarwinUsage

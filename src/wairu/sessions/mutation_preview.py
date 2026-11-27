@@ -19,6 +19,7 @@ truth — a preview is advisory only.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 import logging
 import os
@@ -157,6 +158,39 @@ def mutation_preview_is_current(tool_name: str, arguments: dict, definition: Any
             return len(data) <= _MAX_PREVIEW_BYTES and byte_revision(data) == preview.revision
     except FileNotFoundError:
         return preview.revision == "absent"
+    except OSError:
+        return False
+
+
+def matches_mutation_revision(path: Path, expected: str, *, size: int | None = None) -> bool:
+    """Check a stable regular file through its canonical, non-symlink path."""
+    try:
+        target = path.lstat()
+        if not stat.S_ISREG(target.st_mode):
+            return False
+        with open_canonical_file(path) as source:
+            before = os.fstat(source.fileno())
+            if not os.path.samestat(target, before) or not stat.S_ISREG(before.st_mode):
+                return False
+            if size is not None and before.st_size != size:
+                return False
+            digest = hashlib.sha256()
+            remaining = before.st_size
+            while remaining:
+                chunk = source.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    return False
+                digest.update(chunk)
+                remaining -= len(chunk)
+            if source.read(1):
+                return False
+            revision = "sha256:" + digest.hexdigest()
+            after = os.fstat(source.fileno())
+        with open_canonical_file(path) as current:
+            observed = os.fstat(current.fileno())
+        stamps = {(info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+                  for info in (before, after, observed)}
+        return revision == expected and len(stamps) == 1
     except OSError:
         return False
 
