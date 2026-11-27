@@ -14,6 +14,7 @@ from avui.runtime import RuntimeSessionError
 from avui.text import ControlPolicy, SanitizeOptions, sanitize
 from avui.widgets import DEFAULT_COMPOSER_PASTE_BYTES, AgentComposer, AgentComposerConfig
 
+from wairu.repl.source_quotes import resolve_draft_path
 from wairu.workspace_instructions import read_regular_prefix
 
 _MAX_DRAFT_BYTES = DEFAULT_COMPOSER_PASTE_BYTES
@@ -37,35 +38,12 @@ async def _edit_draft(argv, draft):
     data = draft.encode("utf-8")
     if len(data) > _MAX_DRAFT_BYTES:
         raise ValueError(f"The draft exceeds the {_MAX_DRAFT_BYTES // 1024} KiB composer limit")
-    with TemporaryDirectory(prefix="wairu-draft-") as temporary, ExitStack() as signals:
+    with TemporaryDirectory(prefix="wairu-draft-") as temporary:
         directory = Path(temporary)
         path = directory / "draft.txt"
         path.touch(mode=0o600, exist_ok=False)
         path.write_bytes(data)
-        if os.isatty(0) and current_thread() is main_thread():
-            # The editor inherits the foreground process group. A caught
-            # handler resets on exec, so terminal interrupts reach the editor.
-            for signum in (signal.SIGINT, signal.SIGQUIT):
-                previous = signal.getsignal(signum)
-                if previous is not None:
-                    signal.signal(signum, lambda *_: None)
-                    signals.callback(signal.signal, signum, previous)
-        try:
-            editor = await asyncio.create_subprocess_exec(*argv, str(path))
-        except OSError as exc:
-            raise ValueError("Could not start the editor. Check /editor and the executable on PATH") from exc
-        try:
-            code = await editor.wait()
-        except asyncio.CancelledError:
-            with suppress(ProcessLookupError):
-                editor.terminate()
-            try:
-                await asyncio.wait_for(editor.wait(), timeout=1)
-            except TimeoutError:
-                with suppress(ProcessLookupError):
-                    editor.kill()
-                await editor.wait()
-            raise
+        code = await _run_editor([*argv, str(path)])
         if code:
             raise ValueError(f"The editor exited with status {code}. The original draft is still in the composer")
         try:
@@ -76,6 +54,76 @@ async def _edit_draft(argv, draft):
             raise ValueError(f"The editor output exceeds the {_MAX_DRAFT_BYTES // 1024} KiB composer limit")
         # Some editors remove a recovery or scratch file when closing unsaved.
         return None if saved is None or saved == data else saved.decode("utf-8").replace("\r\n", "\n")
+
+
+async def _run_editor(argv, *, directory=None):
+    with ExitStack() as signals:
+        if os.isatty(0) and current_thread() is main_thread():
+            # The editor inherits the foreground process group. A caught
+            # handler resets on exec, so terminal interrupts reach the editor.
+            for signum in (signal.SIGINT, signal.SIGQUIT):
+                previous = signal.getsignal(signum)
+                if previous is not None:
+                    signal.signal(signum, lambda *_: None)
+                    signals.callback(signal.signal, signum, previous)
+        try:
+            editor = await asyncio.create_subprocess_exec(*argv, cwd=directory)
+        except OSError as exc:
+            raise ValueError("Could not start the editor. Check /editor and the executable on PATH") from exc
+        try:
+            return await editor.wait()
+        except asyncio.CancelledError:
+            with suppress(ProcessLookupError):
+                editor.terminate()
+            try:
+                await asyncio.wait_for(editor.wait(), timeout=1)
+            except TimeoutError:
+                with suppress(ProcessLookupError):
+                    editor.kill()
+                await editor.wait()
+            raise
+
+
+def source_open_args(args):
+    usage = "Use /open PATH [LINE]. Quote a path containing spaces."
+    try:
+        fields = shlex.split(args)
+    except ValueError:
+        raise ValueError(usage) from None
+    if not 1 <= len(fields) <= 2 or not fields[0] or not fields[0].isprintable():
+        raise ValueError(usage)
+    line = None
+    if len(fields) == 2:
+        position = fields[1]
+        if not position.isascii() or not position.isdecimal() or len(position) > 9 or not (line := int(position)):
+            raise ValueError("Choose a positive line number. " + usage)
+    return Path(fields[0]), line
+
+
+def source_editor_argv(argv, path, line):
+    """Return direct editor arguments and whether they include a starting line."""
+    executable = Path(argv[0]).name
+    if line is not None:
+        if executable in {"code", "code-insiders", "codium", "cursor"}:
+            return [*argv, "--goto", f"{path}:{line}"], True
+        if executable in {"vi", "vim", "nvim", "gvim", "nano", "emacs", "emacsclient"}:
+            return [*argv, f"+{line}", str(path)], True
+    return [*argv, str(path)], False
+
+
+async def _edit_source(argv, source, candidate, line):
+    path, label = await asyncio.to_thread(
+        resolve_draft_path, source.workspace, source.directory, source.allowed_dirs, candidate,
+    )
+    if not path.is_file():
+        raise ValueError("Choose an existing regular workspace file.")
+    arguments, positioned = source_editor_argv(argv, path, line)
+    code = await _run_editor(arguments, directory=source.directory)
+    if code:
+        raise ValueError(f"The editor exited with status {code}.")
+    if positioned:
+        return f"Opened {label} at line {line}"
+    return f"Opened {label}" + (" · editor used its default position" if line is not None else "")
 
 
 class DraftComposer(AgentComposer):
@@ -186,6 +234,20 @@ class DraftComposer(AgentComposer):
         except OSError:
             if self.mounted:
                 self._editor_notice("Could not read or write the temporary editor draft.")
+
+    async def open_source(self, source, path, line=None):
+        if self.editor_active:
+            raise ValueError("Close the current editor first.")
+        if self._suspend_editor is None or os.name != "posix":
+            raise ValueError("Opening files needs AVUI terminal handoff on POSIX.")
+        argv, _ = self._selected_editor()
+        if argv is None:
+            raise ValueError("Set $VISUAL or $EDITOR, or use /editor COMMAND.")
+        self._editor_task = asyncio.create_task(self._suspend_editor(lambda: _edit_source(argv, source, path, line)))
+        try:
+            return await self._editor_task
+        except (LifecycleError, RuntimeSessionError):
+            raise ValueError("The terminal is unavailable for the editor right now.") from None
 
     async def shutdown_editor(self):
         if self.editor_active:

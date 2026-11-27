@@ -3076,8 +3076,9 @@ In either interactive terminal, use `/lsp definition src/main.cc 12 8` or
 `/lsp diagnostics src/main.cc`. These commands read saved files and work before
 you choose a model. In AVUI, use the arrow keys to select a result, Enter to
 read its source, Space to add the excerpt to your unsent draft, and Esc to
-return to chat. Wairu checks the file revision again before previewing or
-quoting it.
+return to chat. Press **Ctrl+O** to open a language-server or code-search match
+in your local editor. Wairu checks the file revision before opening or quoting
+the result.
 
 Pass `--expected-revision` to the CLI or slash command, or `expected_revision`
 to the tool if the query comes from an earlier read. The response identifies the text Wairu sent
@@ -7743,6 +7744,12 @@ owning terminal next checks `[wairu.editor].command` in trusted configuration.
 Both the owning and attached terminals then try `$VISUAL` and `$EDITOR` in
 that order. The command can include quoted arguments, such as `code --wait`.
 Use an editor that waits for the draft to close before exiting.
+
+Use `/open "src/my file.py" 42` in the owning AVUI terminal to open an existing
+workspace file. Omit the line to use the editor's default position. Vim, Neovim,
+Nano, Emacs, and VS Code are passed the line when one is given. Other editors
+receive the file path. The same editor setting applies to **Ctrl+O** in search
+and language-server results.
 
 ### Interrupt and quit in AVUI
 

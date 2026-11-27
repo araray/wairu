@@ -1,6 +1,7 @@
 """Exercise the operator search path through both terminal composer's entry points."""
 
 import hashlib
+import json
 import os
 import sys
 from types import SimpleNamespace
@@ -111,22 +112,37 @@ def test_avui_search_revalidates_the_excerpt_and_stages_it_without_sending(tmp_p
     source = tmp_path / "native.py"
     source.write_text("reconcile_receipt = 'ORIGINAL-SEARCH-EVIDENCE'\n")
     submitted = tmp_path / "submitted.txt"
+    opened = tmp_path / "opened.json"
+    editor = tmp_path / "code"
+    editor.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\nfrom pathlib import Path\n"
+        "Path('opened.json').write_text(json.dumps(sys.argv[1:]))\n"
+    )
+    editor.chmod(0o700)
 
     def change_and_select():
         source.write_text("reconcile_receipt = 'UPDATED-SEARCH-EVIDENCE'\n")
-        return b" "
+        return b"\x0f"
 
     def send_staged_draft():
         assert not submitted.exists()
         return b"\r"
 
+    def verify_launch():
+        assert json.loads(opened.read_text()) == ["--goto", f"{source}:1"]
+        assert not submitted.exists()
+        return b" "
+
     command = b"/search reconcile_receipt\r"
-    run_terminal_case([sys.executable, "-B", "-c", _SEARCH_TERMINAL], {**os.environ, "HOME": str(tmp_path), "TERM": "xterm-256color"}, [
+    env = {**os.environ, "HOME": str(tmp_path), "TERM": "xterm-256color", "VISUAL": str(editor)}
+    run_terminal_case([sys.executable, "-B", "-c", _SEARCH_TERMINAL], env, [
         (b"Enter sends", command),
         (b"ORIGINAL-SEARCH-EVIDENCE", change_and_select),
         (b"Source changed since the search", b"\x1b"),
         (b"Enter sends", command),
-        (b"UPDATED-SEARCH-EVIDENCE", b" "),
+        (b"UPDATED-SEARCH-EVIDENCE", b"\x0f"),
+        (b"Opened native.py at line 1", verify_launch),
         (b"Search excerpt added to draft", send_staged_draft),
         (b"Fixture accepted the staged prompt", b"/quit\r"),
     ], cwd=tmp_path, dimensions=(30, 116), line_input=False)

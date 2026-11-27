@@ -424,22 +424,47 @@ def test_installed_avui_lsp_checks_revision_before_staging(tmp_path, monkeypatch
     workspace.mkdir()
     source = workspace / "answer.py"
     source.write_bytes(BUFFER.encode())
+    notes = workspace / "notes file.py"
+    notes.write_text("first\nsecond\n")
+    outside = tmp_path / "outside.py"
+    outside.write_text("outside\n")
+    (workspace / "outside link.py").symlink_to(outside)
+    editor = tmp_path / "nvim"
+    editor.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "with open('editor-arguments.jsonl', 'a') as receipt:\n"
+        "    receipt.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+    )
+    editor.chmod(0o700)
+    env["VISUAL"] = str(editor)
+    launches = workspace / "editor-arguments.jsonl"
     query = b'/lsp definition "answer.py" 1 3\r'
-    with Peer([str(entry), "--config", str(profile)], env, workspace, 30, tmp_path / "lsp.log") as peer:
+    with Peer([str(entry), "--config", str(profile)], env, workspace, 45, tmp_path / "lsp.log") as peer:
         peer.terminal(b"Enter sends", b"Enter opens model picker")
+        peer.send(b'/open "outside link.py" 1\r')
+        peer.terminal(b"Choose a file inside the current workspace")
+        assert not launches.exists()
+        peer.send(b'/open "notes file.py" 2\r')
+        peer.terminal(b"Opened notes file.py at line 2")
         peer.send(query)
         peer.terminal(b"Space adds to draft")
+        peer.send(b"\x0f")  # Ctrl+O
+        peer.terminal(b"Opened answer.py at line 1")
         peer.send(b"\r")
         peer.terminal(b"Language navigation excerpt")
         source.write_bytes(BUFFER.replace("2", "42").encode())
-        peer.send(b" ")
+        peer.send(b"\x0f")
         peer.terminal(b"The source changed")
+        assert [json.loads(row) for row in launches.read_text().splitlines()] == [
+            ["+2", str(notes)], ["+1", str(source)],
+        ]
         peer.send(b"\x1b")
         peer.terminal(b"Enter sends", b"Enter opens model picker")
         peer.send(query)
         peer.terminal(b"Space adds to draft")
         peer.send(b" ")
-        peer.terminal(b"Source excerpt added to draft")
+        peer.terminal(b"value = 42")
 
 
 @pytest.mark.parametrize("changes", [False, True])

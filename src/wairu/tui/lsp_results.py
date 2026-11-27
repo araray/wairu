@@ -12,8 +12,9 @@ from wairu.tui.trace_browser import TraceEntryList
 
 
 class LspResults(Stack):
-    def __init__(self, report, entries, source, close):
+    def __init__(self, report, entries, source, close, *, open_source=None):
         self.entries, self.source, self.close = entries, source, close
+        self.open_source = open_source
         self.pending = self.key_handler = self.router = None
         self.selection = TraceEntryList(self.inspect, self.stage, identifier="lsp-locations")
         self.selection.model.replace_all([
@@ -23,7 +24,8 @@ class LspResults(Stack):
         self.detail = TextView(WidgetConfig("lsp-details", focusable=True, tab_index=2))
         self.detail.set_wrap(TextWrap.WORD)
         self.detail.set_selectable(True)
-        self.hint = "Enter reads source · Space adds to draft · Esc chat"
+        editor = " · Ctrl+O editor" if open_source is not None else ""
+        self.hint = f"Enter reads source · Space adds to draft{editor} · Esc chat"
         title = Label(plain_output(navigation_summary(report)))
         coverage = f"{len(entries)} {'result' if len(entries) == 1 else 'results'}"
         if omitted := report.get("omitted"):
@@ -49,11 +51,26 @@ class LspResults(Stack):
         super().on_unmount()
 
     def _key(self, context):
-        if context.event.payload.get("key") in {"Esc", "Escape"}:
+        key = context.event.payload.get("key")
+        if key in {"Esc", "Escape"}:
             asyncio.get_running_loop().call_soon(self.close, self, None)
-            context.mark_handled()
-            context.prevent_default()
-            context.stop_propagation()
+        elif (key == "Ctrl+O" and self.open_source is not None and self.pending is None
+              and (index := self.selection.cursor_key) is not None):
+            self.pending = asyncio.create_task(self._open_entry(self.entries[index]))
+        else:
+            return
+        context.mark_handled()
+        context.prevent_default()
+        context.stop_propagation()
+
+    async def _open_entry(self, entry):
+        try:
+            target = await asyncio.to_thread(self.source.navigation_editor_target, entry)
+            self.status.set_text(plain_output(await self.open_source(self.source, *target)))
+        except (OSError, ValueError) as exc:
+            self.status.set_text(plain_output(str(exc)))
+        finally:
+            self.pending = None
 
     def inspect(self, index):
         self._read(index, stage=False)

@@ -548,6 +548,12 @@ class WairuAvui:
                 self.notices.waiting(str(exc))
                 done(False, str(exc))
                 return
+        elif token == "open":
+            if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
+                done(False, "Finish the current inspection before opening a file")
+                return
+            parts = command.split(maxsplit=1)
+            self.inspection = asyncio.create_task(self._open_workspace_source(parts[1] if len(parts) == 2 else ""))
         elif token == "quote":
             if (self.inspection is not None and not self.inspection.done()) or self._inspection_open():
                 done(False, "Finish the current inspection before quoting a file")
@@ -1627,6 +1633,17 @@ class WairuAvui:
             done(True, "")
             self.notices.announce("Quote added to draft · Enter sends")
 
+    async def _open_workspace_source(self, args):
+        from wairu.tui.draft_editor import source_open_args
+
+        try:
+            path, line = source_open_args(args)
+            message = await self.composer.open_source(self._draft_files(), path, line)
+        except (OSError, ValueError) as exc:
+            self.notices.waiting(plain_output(str(exc)))
+        else:
+            self.notices.announce(plain_output(message))
+
     async def _stage_context_preset(self, draft, args, done):
         from wairu.repl.context_presets import context_preset_command
 
@@ -1652,7 +1669,8 @@ class WairuAvui:
         try:
             view = CodeSearchView(None, self._draft_files(), self._close_code_search,
                                   search=partial(search_workspace, self.session), add_quote=self._append_code_search_quote,
-                                  indexes=partial(workspace_keyword_indexes, self.session))
+                                  indexes=partial(workspace_keyword_indexes, self.session),
+                                  open_source=self.composer.open_source)
             self._mount_view(view, view.query)
         except (OSError, ValueError) as exc:
             self.notices.waiting(str(exc))
@@ -1668,7 +1686,8 @@ class WairuAvui:
             if not report.get("results"):
                 self._show_report(search_summary(report))
                 return
-            view = CodeSearchView(report, self._draft_files(), self._close_code_search)
+            view = CodeSearchView(report, self._draft_files(), self._close_code_search,
+                                  open_source=self.composer.open_source)
             self._mount_view(view, view.selection)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self._show_report(str(exc), TranscriptStatus.FAILED)
@@ -1700,7 +1719,8 @@ class WairuAvui:
                 return
             if self._closing:
                 return
-            view = LspResults(report, entries, self._draft_files(), self._close_lsp_results)
+            view = LspResults(report, entries, self._draft_files(), self._close_lsp_results,
+                              open_source=self.composer.open_source)
             self._mount_view(view, view.selection)
         except (OSError, ValueError) as exc:
             self._show_report(str(exc), TranscriptStatus.FAILED)

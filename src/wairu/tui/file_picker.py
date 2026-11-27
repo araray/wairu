@@ -175,6 +175,18 @@ class DraftFiles:
 
     def quote_search_hit(self, hit):
         """Stage the observed excerpt after rechecking the exact file revision."""
+        relative, revision, span, excerpt = self._verified_search_hit(hit)
+        label = json.dumps(relative, ensure_ascii=False)
+        locator = f"{label} lines {span['start_line']}-{span['end_line']}"
+        if hit.get("content_offset") or hit.get("excerpt_truncated"):
+            locator += f" from column {span['start_column']} to column {span['end_column']} exclusive"
+        return self._render_quote(f"Search excerpt from {locator} ({revision})", excerpt)
+
+    def search_editor_target(self, hit):
+        _, _, span, _ = self._verified_search_hit(hit)
+        return self.workspace / hit["file_path"], span["start_line"]
+
+    def _verified_search_hit(self, hit):
         if hit.get("status") != "current" or hit.get("source_kind") != "working_tree":
             raise ValueError("Choose a verified working-tree match")
         relative, data = self._search_snapshot(hit["file_path"])
@@ -189,14 +201,22 @@ class DraftFiles:
             _, target = self._search_snapshot(path)
             if byte_revision(target) != expected:
                 raise ValueError("Imported source changed since the search. Run /search again.")
-        label = json.dumps(relative, ensure_ascii=False)
-        locator = f"{label} lines {span['start_line']}-{span['end_line']}"
-        if hit.get("content_offset") or hit.get("excerpt_truncated"):
-            locator += f" from column {span['start_column']} to column {span['end_column']} exclusive"
-        return self._render_quote(f"Search excerpt from {locator} ({revision})", excerpt)
+        return relative, revision, span, excerpt
 
     def quote_navigation(self, entry):
         """Read source lines using the language server's coordinate and revision rules."""
+        _, relative, snapshot = self._verified_navigation(entry)
+        first, last = entry.first, min(entry.first + 19, entry.last)
+        excerpt = "\n".join(f"{number}|{snapshot.lines[number - 1]}" for number in range(first, last + 1))
+        filename = json.dumps(relative, ensure_ascii=False)
+        label = f"Language navigation excerpt from {filename} lines {first}-{last} ({snapshot.revision})"
+        return self._render_quote(label, excerpt)
+
+    def navigation_editor_target(self, entry):
+        path, _, _ = self._verified_navigation(entry)
+        return path, entry.first
+
+    def _verified_navigation(self, entry):
         source = Path(entry.path)
         if source.is_absolute() or ".." in source.parts:
             raise ValueError("Choose a workspace navigation result")
@@ -213,10 +233,7 @@ class DraftFiles:
         first, last = entry.first, min(entry.first + 19, entry.last)
         if not 0 < first <= last <= len(snapshot.lines):
             raise ValueError("The result no longer addresses these source lines.")
-        excerpt = "\n".join(f"{number}|{snapshot.lines[number - 1]}" for number in range(first, last + 1))
-        filename = json.dumps(relative, ensure_ascii=False)
-        label = f"Language navigation excerpt from {filename} lines {first}-{last} ({snapshot.revision})"
-        return self._render_quote(label, excerpt)
+        return path, relative, snapshot
 
     def _search_snapshot(self, filename):
         source = Path(filename)
