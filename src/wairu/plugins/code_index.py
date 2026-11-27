@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from wairu.git_environment import GitOutputLimit, read_git_output
 from wairu.plugins.code_dependencies import find_dependencies, parse_dependency_query
 from wairu.plugins.lexical_search import (
     SearchBudget,
@@ -49,7 +50,9 @@ _CATEGORY = "workspace-code-index"
 _MAX_FILE_BYTES = 4 * 1024 * 1024
 _MAX_EXCERPT_BYTES = 48 * 1024
 _MAX_HITS = 50
-_MAX_STALE_PATHS = 32
+_MAX_CHANGED_PATHS = 32
+_GIT_STATUS_BYTES = 256 * 1024
+_GIT_STATUS_SECONDS = 1.0
 LOCAL_STALE_OVERLAY = "sparse+live-keyword"
 _CANDIDATES_PER_HIT = 3
 _GENERATION = re.compile(r"[a-f0-9]{32}")
@@ -851,36 +854,69 @@ class WorkspaceCodeIndex:
         report["degradation"] = list(dict.fromkeys(report["degradation"]))
         return report
 
-    async def refresh_stale_keywords(self, report: dict, *, top_k: int, files_config: dict) -> None:
-        """Augment current index hits with newly observed keyword matches from stale candidate files."""
+    async def _git_keyword_paths(self, source, grants, notes):
+        if not (self.root / ".git").exists():
+            return ()
+        try:
+            async with asyncio.timeout(_GIT_STATUS_SECONDS):
+                output = await read_git_output(
+                    self.root, "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z",
+                    "--untracked-files=all", "--no-renames", "--ignore-submodules=all",
+                    "--", source.relative_to(self.root).as_posix(), limit=_GIT_STATUS_BYTES,
+                )
+        except (TimeoutError, GitOutputLimit):
+            notes.append("working_tree_status_limit")
+            return ()
+        except ValueError:
+            notes.append("working_tree_status_unavailable")
+            return ()
+        eligible = []
+        for row in output.split(b"\0"):
+            if row[2:3] != b" " or b"D" in row[:2]:
+                continue
+            relative = Path(os.fsdecode(row[3:]))
+            if relative.is_absolute() or not relative.parts or ".." in relative.parts:
+                continue
+            path = self.root / relative
+            if path.is_relative_to(source) and any(path.is_relative_to(grant) for grant in grants):
+                eligible.append(path)
+        return tuple(eligible)
+
+    async def refresh_live_keywords(self, report: dict, *, top_k: int, files_config: dict) -> None:
+        """Blend verified index hits with bounded live matches from changed files."""
         from wairu.plugins.builtin.files import FilesPlugin
         from wairu.plugins.code_keywords import find_keywords, keyword_terms
 
         indexed = report["results"]
         source = self.root / report["source_root"]
         limit = max(1, min(top_k, _MAX_HITS))
-        covered = {row["file_path"] for row in indexed}
-        stale = {
-            row["file_path"]: self.root / row["file_path"] for row in report["withheld"]
-            if row["status"] == "stale" and row["file_path"] not in covered
-            and (self.root / row["file_path"]).is_relative_to(source)
-        }
-        if limit < 2 or not stale or not (terms := keyword_terms(report["query"])):
+        if limit < 2 or not (terms := keyword_terms(report["query"])):
             return
+        covered = {self.root / row["file_path"] for row in indexed}
+        stale = dict.fromkeys(
+            path for row in report["withheld"] if row["status"] == "stale"
+            and (path := self.root / row["file_path"]) not in covered
+            and path.is_relative_to(source) and self._allowed(path)
+        )
         notes = report["degradation"]
-        if len(stale) > _MAX_STALE_PATHS:
-            notes.append("stale_refresh_path_limit")
+        grants = self._live_file_grants()
+        changed = await self._git_keyword_paths(source, grants, notes)
+        git_paths = tuple(path for path in changed if path not in covered and path not in stale)
+        selected = (*stale, *git_paths)
+        if not selected:
+            return
+        if len(selected) > _MAX_CHANGED_PATHS:
+            notes.append("working_tree_refresh_path_limit")
         files = FilesPlugin(files_config)
         await files.initialize()
         budget = SearchBudget(files.search_timeout)
         try:
             async with asyncio.timeout(files.search_timeout):
                 ranked = await asyncio.to_thread(
-                    find_keywords, (), self._live_file_grants(), terms, limit, budget,
-                    selected=tuple(stale.values())[:_MAX_STALE_PATHS],
+                    find_keywords, (), grants, terms, limit, budget, selected=selected[:_MAX_CHANGED_PATHS],
                 )
         except TimeoutError:
-            notes.append("stale_refresh_timeout")
+            notes.append("working_tree_refresh_timeout")
             return
         except SearchPageError as exc:
             notes.append(exc.code)
@@ -888,7 +924,10 @@ class WorkspaceCodeIndex:
         finally:
             budget.stop.set()
 
-        report["retrieval_components"].append("stale_keyword_scan")
+        if stale:
+            report["retrieval_components"].append("stale_keyword_scan")
+        if git_paths and len(stale) < _MAX_CHANGED_PATHS:
+            report["retrieval_components"].append("working_tree_keyword_scan")
         notes.extend(ranked["degradation"])
         if ranked["skipped"]:
             report["skipped"] = dict(Counter(report.get("skipped", {})) + Counter(ranked["skipped"]))

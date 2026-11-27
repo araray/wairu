@@ -500,7 +500,7 @@ class SemantiscanPlugin(WairuPlugin):
                         requested == "local" and generation is None and strategy == "sparse"
                         and report["status"] == "success" and report["results"]
                     ):
-                        await self._workspace_index.refresh_stale_keywords(report, top_k=limit, files_config=files)
+                        await self._workspace_index.refresh_live_keywords(report, top_k=limit, files_config=files)
                     if (generation is None and (automatic or use_keyword_index) and not report["results"]
                             and (report["status"] in {"not_indexed", "success"} or any(
                                 reason in report["degradation"] for reason in ("sparse_unavailable", "vector_unavailable")

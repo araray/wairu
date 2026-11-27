@@ -7675,18 +7675,20 @@ in current files, including unindexed edits. Quote phrases to preserve spacing
 and punctuation.
 Configured language servers can contribute exact declarations. Questions such as
 `/search what imports acme.store?` use the live dependency graph. Other phrases
-use the published keyword index when it has verified matches. If some indexed
-candidates point to changed files, Wairu scans up to 32 of those files and
-interleaves current matches with the verified indexed results. It shows which
-hits came from live search and keeps the original stale candidates in the
-withheld count. In a fresh checkout, or when the index supplies no verified
-hits, Wairu ranks matching lines in current files. It splits snake_case and
+use the published keyword index when it has verified matches. For searches
+returning more than one hit, Wairu scans up to 32 changed files, including stale
+index candidates and modified or new files reported by Git inside the indexed
+directory. It interleaves their live matches with verified indexed results and
+keeps stale index candidates in the withheld count. In a fresh checkout, or when
+the index supplies no verified hits, Wairu ranks matching lines in current files.
+It splits snake_case and
 camelCase identifiers into words and ranks lines matching more query terms first. These defaults work
 without a provider request. Use `--strategy live-keyword` to search current
 files directly, even when a published index exists.
 Select `dense`, `hybrid`, or `auto` when you want to use configured retrieval.
 Dense and hybrid retrieval can call the configured embedding provider.
-Budgeted conversations fall back to the keyword index for embedding searches.
+Budgeted conversations fall back to the keyword index for embedding searches,
+then to live keyword search if the index supplies no verified matches.
 
 Use `/index --keyword-only` or `wairu index build --keyword-only` to build a
 BM25 snapshot with local SQLite FTS5. Add `--foreground` to wait in the shell.

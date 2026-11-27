@@ -47,7 +47,7 @@ async def test_classic_search_reads_live_code_without_opening_a_provider(tmp_pat
     command.session._recorded_budget = "fixture-budget"
     assert await command.handle("/search reconcile_receipt --strategy dense")
     text = capsys.readouterr().out
-    assert "0 matches · sparse" in text and "embedding budget unavailable" in text
+    assert "0 matches · live-keyword" in text and "embedding budget unavailable" in text
 
 
 async def test_default_search_finds_live_imports_and_rechecks_the_dependency_target(tmp_path, monkeypatch):
@@ -65,7 +65,8 @@ async def test_default_search_finds_live_imports_and_rechecks_the_dependency_tar
     (tmp_path / "store.py").write_text("value = 1\n")
     (tmp_path / "service.py").write_text("from store import value\n")
     report = await search_workspace(SimpleNamespace(config_path=None), "what imports store?")
-    assert report["status"] == "success" and report["strategy_requested"] == "dependency"
+    assert report["status"] == "success" and report["strategy_requested"] == "local"
+    assert report["strategy_selected"] == "dependency"
     [hit] = report["results"]
     assert hit["file_path"] == "service.py"
     files = DraftFiles(tmp_path, [tmp_path])

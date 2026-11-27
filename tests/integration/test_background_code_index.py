@@ -84,22 +84,28 @@ async def test_local_search_refreshes_stale_files_alongside_verified_index_hits(
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     for filename in ("parser.py", "store.py", "changed.py", "hidden.py"):
         (workspace / filename).write_text(f"# durable receipt originally indexed in {filename}\n")
+    introduced = workspace / "introduced.py"
+    introduced.write_text("# this file used to contain unrelated source\n")
+    await asyncio.to_thread(subprocess.run, ["git", "add", "."], check=True)
+    await asyncio.to_thread(subprocess.run, [
+        "git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "initial",
+    ], check=True)
 
     async def unexpected_provider(*_args):
         pytest.fail("Local search initialized a provider")
 
     monkeypatch.setattr(code_index_job, "_client", unexpected_provider)
     build = await code_index_job.run_index_build(code_index_job.prepare_index_request(None, keyword_only=True))
-    assert build["chunks_stored"] == 4
+    assert build["chunks_stored"] == 5
     generation = build["generation"]
     changed = workspace / "changed.py"
     changed.write_bytes(b"# inserted line\r\n# durable receipt verified in the current file\r\n")
     (workspace / "hidden.py").write_text("# durable receipt suppressed by a new ignore rule\n")
-    (workspace / ".gitignore").write_text("hidden.py\n")
+    (workspace / ".gitignore").write_text("hidden.py\nignored_new.py\n")
 
     report = await search_workspace(SimpleNamespace(config_path=None), "durable receipt --top 3")
     assert report["strategy_selected"] == LOCAL_STALE_OVERLAY and report["generation"] == generation
-    assert report["retrieval_components"] == ["bm25", "stale_keyword_scan"]
+    assert report["retrieval_components"] == ["bm25", "stale_keyword_scan", "working_tree_keyword_scan"]
     assert {row["file_path"] for row in report["results"]} == {"parser.py", "store.py", "changed.py"}
     assert {row["file_path"] for row in report["withheld"] if row["status"] == "stale"} == {"changed.py", "hidden.py"}
     assert "Live matches from 1 changed file" in search_summary(report)
@@ -109,21 +115,34 @@ async def test_local_search_refreshes_stale_files_alongside_verified_index_hits(
     quote = DraftFiles(workspace, [workspace]).quote_search_hit(current)
     assert "lines 2-2" in quote and current["file_revision"] in quote and current["content"] in quote
 
+    introduced.write_text("# newly introduced durable receipt in a tracked file\n")
+    (workspace / "new review.py").write_text("# durable receipt in a new file\n")
+    (workspace / "ignored_new.py").write_text("# durable receipt in an ignored file\n")
+    report = await search_workspace(SimpleNamespace(config_path=None), "durable receipt --top 5")
+    assert report["strategy_selected"] == LOCAL_STALE_OVERLAY and report["generation"] == generation
+    assert {row["file_path"] for row in report["results"]} == {
+        "parser.py", "store.py", "changed.py", "introduced.py", "new review.py",
+    }
+    for path in ("introduced.py", "new review.py"):
+        hit = next(row for row in report["results"] if row["file_path"] == path)
+        assert hit["strategy"] == "live-keyword" and "chunk_id" not in hit
+        assert (workspace / path).read_text().strip() in DraftFiles(workspace, [workspace]).quote_search_hit(hit)
+
     retained = await code_index_job.run_index_search(None, "durable receipt", generation=generation, top_k=3)
     assert {row["file_path"] for row in retained["results"]} == {"parser.py", "store.py"}
 
     receipt = tmp_path / "mixed.json"
-    saved = await code_index_job.run_index_search(None, "durable receipt", strategy="local", top_k=3, receipt=receipt)
+    saved = await code_index_job.run_index_search(None, "durable receipt", strategy="local", top_k=5, receipt=receipt)
     assert saved["receipt"]["schema"] == MIXED_SCHEMA
     verified = verify_code_search_receipt(receipt, expect=saved["receipt"]["sha256"], source_root=workspace)
     assert verified["source_verified"] is True
     assert [hit["locator"]["normalization"] for hit in verified["hits"]] == [
-        "indexed-lines-v1", "numbered-lines-v1", "indexed-lines-v1",
+        "indexed-lines-v1", "numbered-lines-v1", "indexed-lines-v1", "numbered-lines-v1", "numbered-lines-v1",
     ]
     changed.write_text("# later edit\n")
     checked = verify_code_search_receipt(receipt, source_root=workspace)
     assert checked["status"] == "source_mismatch"
-    assert [row["status"] for row in checked["source_checks"]] == ["current", "stale", "current"]
+    assert [row["status"] for row in checked["source_checks"]] == ["current", "stale", "current", "current", "current"]
 
 
 async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypatch, capsys):
