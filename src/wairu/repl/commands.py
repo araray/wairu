@@ -1134,8 +1134,8 @@ class REPLCommandHandler:
             "    [--key-env VARIABLE | --no-key] [--context TOKENS]\n"
             "    Add an OpenAI-compatible endpoint\n"
             "/provider edit NAME [--url BASE_URL] [--model MODEL] [--protocol openai-chat|openai-responses]\n"
-            "    [--key-env VARIABLE | --prompt-key | --no-key] [--context TOKENS | --clear-context]\n"
-            "    Update a gateway created with /provider add. Use /reload to apply the changes."
+            "    [--key-env VARIABLE | --prompt-key | --no-key] [--context TOKENS | --clear-context] [--apply]\n"
+            "    Update a gateway created with /provider add. --apply reopens this conversation with the changes."
         ),
     )
     async def _cmd_provider(self, args: str) -> bool:
@@ -1156,7 +1156,9 @@ class REPLCommandHandler:
             elif parts and parts[0].casefold() == "edit":
                 from wairu.config.provider_setup import edit_provider
 
-                console.print(Text(await edit_provider(self.session, parts[1:])))
+                message, reloading = await edit_provider(self.session, parts[1:])
+                console.print(Text(message))
+                return not reloading
             elif parts and parts[0].casefold() == "add":
                 from wairu.config.provider_setup import add_provider, prompt_provider_setup
 

@@ -4773,10 +4773,13 @@ the endpoint does not report its model's context window.
 Use `/provider edit NAME` with `--model MODEL`, `--url BASE_URL`,
 `--protocol openai-chat|openai-responses`, or `--context TOKENS` to update
 a gateway created with `/provider add`. Use `--clear-context` to restore the
-default window. When changing an address that uses an environment key,
+default window. Add `--apply` to save the change and reopen the current
+conversation in the same terminal. Wairu checks that the conversation can
+reload before saving. When changing an address that uses an environment key,
 choose the new destination's key source with `--key-env VARIABLE`,
 `--prompt-key` for hidden key entry, or `--no-key`. Use `/reload` between turns
-to apply the edited profile and reopen the same conversation in your terminal.
+to apply edits saved without `--apply`. `/status providers INSTANCE` lists
+gateway fields that differ from the loaded client.
 A saved key belongs to its original destination.
 
 Type `/model` to choose a provider, a chat model and its supported reasoning
@@ -4968,7 +4971,6 @@ If you submit a prompt while the explicitly selected provider still needs a
 key, the terminal keeps the draft and opens model setup.
 Environment and configuration keys retain their precedence. Wairu reports
 an unconfirmed vault deletion separately from releasing the active client.
-If you edit a provider's destination during a launch, reopen Wairu to apply it.
 If a matching entry exists in another keyring collection, Wairu asks you to
 resolve the conflict or enter a session key. Removal targets the default collection.
 

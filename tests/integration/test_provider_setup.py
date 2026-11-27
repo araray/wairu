@@ -112,7 +112,7 @@ def test_installed_status_reports_one_provider_offline(tmp_path):
     assert "deepseek" in result.stdout and "reachability untested" in result.stdout
 
 
-def test_installed_reload_applies_an_edited_gateway_and_keeps_its_conversation(tmp_path, monkeypatch):
+def test_installed_provider_edit_applies_a_gateway_and_keeps_its_conversation(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -131,8 +131,12 @@ def test_installed_reload_applies_an_edited_gateway_and_keeps_its_conversation(t
                 received.append((self.path, self.headers.get("Authorization")))
             return parsed
 
+    class GatewayScript(Script):
+        def answer(self, body):
+            return "Reloaded gateway verified." if len(self.requests) == 2 else super().answer(body)
+
     monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
-    with replacement.serve(script := Script()) as base:
+    with replacement.serve(script := GatewayScript()) as base:
         env, _ = replacement.configure("wairu", tmp_path, base)
         env.update(TERM="xterm-256color", FIRST_GATEWAY_KEY=first_key, SECOND_GATEWAY_KEY=second_key)
         profile = tmp_path / "wairu.toml"
@@ -146,18 +150,25 @@ def test_installed_reload_applies_an_edited_gateway_and_keeps_its_conversation(t
             peer.send(b"Remember the original gateway conversation.\r")
             peer.terminal(b"Wairu route verified.")
             peer.terminal(b"turn 1")
-            peer.send(f"/provider edit lab --url {base}/second/v1 --key-env SECOND_GATEWAY_KEY\r".encode())
+            peer.send(b"/provider edit lab --context 32768\r")
             peer.terminal(b"Use /reload")
-            edited = profile.read_text()
-            profile.write_text(edited.replace('type="json"', 'type="sqlite"'))
-            peer.send(b"/reload\r")
+            peer.send(b"/status providers lab\r")
+            peer.terminal(b"Pending reload")
+            peer.terminal(b"context window")
+            edit = f"/provider edit lab --url {base}/second/v1 --key-env SECOND_GATEWAY_KEY --apply\r"
+            original = profile.read_text()
+            different_store = original.replace('type="json"', 'type="sqlite"')
+            profile.write_text(different_store)
+            peer.send(edit.encode())
             peer.terminal(b"The conversation store changed.")
             assert len(received) == 1
-            profile.write_text(edited)
-            peer.send(b"/reload\r")
+            assert profile.read_text() == different_store
+            profile.write_text(original)
+            peer.send(edit.encode())
             peer.terminal(b"Reloaded profile for this conversation.")
+            peer.terminal(b"Enter sends")
             peer.send(b"Use the conversation after reload.\r")
-            peer.terminal(b"Wairu route verified.")
+            peer.terminal(b"Reloaded gateway verified.")
             peer.terminal(b"turn 2")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0

@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import os
 import re
+import sqlite3
 import stat
 import tomllib
 from collections.abc import Mapping, MutableMapping, Sequence
@@ -25,7 +26,7 @@ _ADD_USAGE = ("Use /provider add NAME BASE_URL MODEL [--protocol openai-chat|ope
               "[--key-env VARIABLE | --no-key] [--context TOKENS].")
 _EDIT_USAGE = ("Use /provider edit NAME [--url BASE_URL] [--model MODEL] "
                "[--protocol openai-chat|openai-responses] [--key-env VARIABLE | --prompt-key | --no-key] "
-               "[--context TOKENS | --clear-context].")
+               "[--context TOKENS | --clear-context] [--apply].")
 
 
 @dataclass(frozen=True)
@@ -178,7 +179,7 @@ def parse_provider_setup(parts) -> ProviderSetup:
     )
 
 
-def parse_provider_edit(parts) -> tuple[str, dict[str, str | int | None]]:
+def parse_provider_edit(parts) -> tuple[str, dict[str, str | int | None], bool]:
     parser = _SetupParser(_EDIT_USAGE)
     parser.add_argument("name")
     parser.add_argument("--url", type=_base_url)
@@ -191,6 +192,7 @@ def parse_provider_edit(parts) -> tuple[str, dict[str, str | int | None]]:
     context = parser.add_mutually_exclusive_group()
     context.add_argument("--context", type=int)
     context.add_argument("--clear-context", action="store_true")
+    parser.add_argument("--apply", action="store_true")
     options = parser.parse_args(parts)
     changes: dict[str, str | int | None] = {}
     if options.url is not None:
@@ -207,7 +209,7 @@ def parse_provider_edit(parts) -> tuple[str, dict[str, str | int | None]]:
         changes["fallback_context_length"] = _context_length(options.context)
     if not changes:
         raise ValueError(_EDIT_USAGE)
-    return _provider_name(options.name), changes
+    return _provider_name(options.name), changes, options.apply
 
 
 def _read(filename):
@@ -338,8 +340,13 @@ def _edit_provider(config_path, name, changes):
     return _write_profile(config_path, edit)
 
 
-async def edit_provider(session, parts: Sequence[str]) -> str:
-    name, changes = parse_provider_edit(parts)
+async def edit_provider(session, parts: Sequence[str]) -> tuple[str, bool]:
+    name, changes, apply = parse_provider_edit(parts)
+    if apply:
+        try:
+            await session.check_profile_reload()
+        except (OSError, sqlite3.Error):
+            raise ValueError("Could not check whether this conversation can reload.") from None
     task = asyncio.create_task(asyncio.to_thread(_edit_provider, session.config_path, name, changes))
     try:
         profile = await asyncio.shield(task)
@@ -349,7 +356,16 @@ async def edit_provider(session, parts: Sequence[str]) -> str:
         raise
     except (OSError, ImportError):
         raise ValueError("Could not write the active TOML config profile.") from None
-    return f"Updated provider {name} in {profile}. Use /reload to apply the settings in this conversation."
+    result = f"Updated provider {name} in {profile}."
+    if not apply:
+        return result + " Use /reload to apply the settings in this conversation.", False
+    try:
+        await session.start_fresh_conversation(reloading=True)
+    except ValueError as exc:
+        return f"{result} {exc}", False
+    except (OSError, sqlite3.Error):
+        return result + " Could not reopen the conversation. Use /reload to retry.", False
+    return result, True
 
 
 async def add_provider(session, source: ProviderSetup | Sequence[str]) -> str:

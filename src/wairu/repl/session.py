@@ -965,17 +965,22 @@ class REPLSession:
         self.check_conversation_switch()
         self.session_selection = selection
 
+    async def check_profile_reload(self) -> None:
+        from wairu.repl.config_reload import check_conversation_reload
+
+        if self._record_coding_turns and await self._pending_recorded_turn():
+            raise ValueError("Settle the pending turn with /recovery before reloading.")
+        self.check_conversation_switch()
+        await asyncio.to_thread(check_conversation_reload, self)
+
     async def start_fresh_conversation(self, *, target_session: str | None = None, reloading: bool = False) -> str | None:
         """Save this conversation and request a new one from the local terminal launcher."""
-        pending = await self._pending_recorded_turn() if self._record_coding_turns else None
+        pending = None
         if reloading:
-            if pending:
-                raise ValueError("Settle the pending turn with /recovery before reloading.")
-            self.check_conversation_switch()
-            from wairu.repl.config_reload import check_conversation_reload
-
-            await asyncio.to_thread(check_conversation_reload, self)
+            await self.check_profile_reload()
             target_session = self.session_id
+        elif self._record_coding_turns:
+            pending = await self._pending_recorded_turn()
         if not await self._save_session():
             raise ValueError("Could not save the current conversation. It is still open.")
         self.fresh_conversation = FreshConversation(

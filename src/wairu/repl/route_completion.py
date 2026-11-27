@@ -115,6 +115,7 @@ def _provider_edit_options(session, context, providers, configured):
         "--protocol": "Change the API protocol", "--key-env": "Use a named environment variable",
         "--prompt-key": "Use hidden key entry", "--no-key": "Use an endpoint without authentication",
         "--context": "Set the input window", "--clear-context": "Restore the default input window",
+        "--apply": "Reopen this conversation with the edited gateway",
     }
     used = {word.partition("=")[0] for word in flags if word.startswith("--")}
     for group in ({"--key-env", "--prompt-key", "--no-key"}, {"--context", "--clear-context"}):

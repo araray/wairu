@@ -408,6 +408,19 @@ def _provider_settings(session: Any, *, config=None) -> dict[str, dict[str, Any]
             if settings["type"] in PROVIDER_MAP}
 
 
+def _pending_gateway_settings(current, saved):
+    if not current or saved.get("wairu_auth") not in {"key", "none"} or saved.get("type") != "vllm":
+        return []
+    fields = {
+        "gateway address": ("base_url",),
+        "API protocol": ("responses_api",),
+        "default model": ("default_model",),
+        "context window": ("fallback_context_length",),
+        "credential source": ("api_key_env_var", "wairu_auth", "api_key"),
+    }
+    return [label for label, keys in fields.items() if any(current.get(key) != saved.get(key) for key in keys)]
+
+
 def provider_inventory(session: Any, *, instance: str | None = None, config=None) -> dict[str, dict[str, Any]]:
     """Read provider definitions and keyring metadata without returning private configuration."""
     from llmcore.providers.manager import PROVIDER_MAP
@@ -416,12 +429,16 @@ def provider_inventory(session: Any, *, instance: str | None = None, config=None
     known = {name: settings for name, settings in entries.items()
              if settings["type"] in PROVIDER_MAP and (instance is None or instance == name)}
     sources, _ = _credential_rows(known, SecretServiceKeyring(), getattr(session, "_session_provider_keys", None))
+    live = getattr(getattr(session, "_llmcore", None), "config", None)
+    active = _provider_entries(live) if live is not None else {}
     return {
         name: {
             "adapter": settings["type"],
             "default_model": model if isinstance(model := settings.get("default_model"), str) else None,
             "credential": sources[name][0] if name in sources else None,
             "responses_api": policy if (policy := settings.get("responses_api")) in ("never", "auto", "always") else None,
+            **({"pending_gateway_settings": changes}
+               if (changes := _pending_gateway_settings(active.get(name), settings)) else {}),
         }
         for name, settings in entries.items()
     }
