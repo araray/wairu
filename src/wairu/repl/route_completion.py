@@ -180,9 +180,12 @@ def route_argument_completions(session, command, suffix):
     elif command == "provider" and context and context[0].casefold() == "check":
         check_flags = {
             "--chat": "Send a short, metered chat probe",
+            "--tools": "Test a native tool call and result with bounded requests",
             "--profile": "Probe settings from the on-disk profile",
         }
-        arguments = [word for word in context[1:] if word not in check_flags]
+        if "--chat" in context or "--tools" in context:
+            check_flags = {"--profile": check_flags["--profile"], "--effort": "Set the probe's reasoning effort"}
+        arguments = [word for word in context[1:] if word not in {"--chat", "--tools", "--profile"}]
         options = []
         if not arguments:
             options = [(name, "Configured provider") for name in providers]

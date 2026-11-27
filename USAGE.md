@@ -5054,6 +5054,17 @@ command or `--check-effort LEVEL` to `wairu status --check-chat`. Wairu checks
 known levels and consults the official OpenRouter catalog for that endpoint
 before sending. A probe leaves the conversation route in place.
 
+Use `/provider check INSTANCE:MODEL --tools` or
+`wairu status --check-provider INSTANCE:MODEL --check-tools --json` to verify
+buffered native tool calling before using a model for coding. Wairu offers a
+single diagnostic tool and checks that the model can call it with valid
+arguments, accept the matching tool result, and return the value from that
+result. The probe uses no workspace tools, files or conversation history.
+It runs up to two inference rounds, requests a 256-token output limit on each,
+and can incur provider charges. The report shows the stage reached and the token counts
+the provider supplied. Choose a lower supported `--effort` or
+`--check-effort` if the model reaches the probe's output limit.
+
 When present, the CLI uses the tokenizer files in the virtual environment’s
 `share/tiktoken` directory. `TIKTOKEN_CACHE_DIR` can select another location.
 

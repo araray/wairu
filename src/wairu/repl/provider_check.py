@@ -1,7 +1,11 @@
-"""Explicit catalog and chat diagnostics for one configured provider instance."""
+"""Explicit catalog and inference diagnostics for one configured provider instance."""
 
 import asyncio
+import json
+from collections.abc import Mapping
 from datetime import datetime, timezone
+from inspect import signature
+from secrets import token_hex
 from time import monotonic
 
 from wairu.credentials import (
@@ -13,9 +17,11 @@ from wairu.repl.model_catalog import (
 )
 from wairu.repl.route_picker import instance_effort_choices, provider_effort_options, split_model_reference
 
-_USAGE = "Use /provider check [INSTANCE[:MODEL]] [--chat [--effort LEVEL]] [--profile]."
+_USAGE = "Use /provider check [INSTANCE[:MODEL]] [--chat | --tools] [--effort LEVEL] [--profile]."
 _CHAT_TIMEOUT = 20
 _CHAT_MAX_TOKENS = 64
+_TOOLS_MAX_TOKENS = 256
+_PROBE_TOOL = "wairu_probe"
 _PROBE_EFFORTS = ("default", *EFFORTS)
 _OUTPUT_CAPS = ("max_tokens", "max_completion_tokens", "max_output_tokens", "num_predict", "max_new_tokens")
 _CHECK_LABELS = {
@@ -45,6 +51,14 @@ _CHAT_LABELS = {
     "timed_out": "The chat probe timed out",
     "failed": "Could not run the chat probe. Check the provider configuration and key source",
 }
+_TOOL_LABELS = {
+    "responded": "Native tool round trip verified",
+    "unsupported": "A bounded tool probe is unavailable for this route",
+    "missing_tool_call": "Model returned no native tool call",
+    "invalid_tool_call": "Model returned a tool call that did not match the probe",
+    "output_limit": "The model reached the probe's output limit",
+    "feedback_not_followed": "The model did not return the value from the native tool result",
+}
 
 
 def _target(session, providers, reference, *, use_profile_default):
@@ -73,9 +87,86 @@ def _target(session, providers, reference, *, use_profile_default):
     return name, model
 
 
-async def _chat_probe(name, model, settings, session_keys, effort):
-    from collections.abc import Mapping
+def _top_choice(response):
+    if isinstance(response, Mapping) and isinstance(choices := response.get("choices"), list):
+        if choices and isinstance(choices[0], Mapping):
+            return choices[0]
+    return {}
 
+
+def _usage_counts(response):
+    if isinstance(response, Mapping) and isinstance(usage := response.get("usage"), Mapping):
+        return {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
+                if type(usage.get(key)) is int and 0 <= usage[key] <= 2**31 - 1}
+    return {}
+
+
+def _chat_failure(exc):
+    status, http_status = listing_failure(exc)
+    return {"status": "route_not_found" if status == "listing_unavailable" else status,
+            **({"http_status": http_status} if http_status is not None else {})}
+
+
+async def _tool_roundtrip(instance, model, options):
+    from llmcore.models import Message, Tool
+
+    from wairu.sessions.tool_dispatch import extract_tool_calls
+
+    tool = Tool(
+        name=_PROBE_TOOL,
+        description="Return a short verification code for this diagnostic.",
+        parameters={"type": "object", "properties": {"operation": {"type": "string", "enum": ["ping"]}},
+                    "required": ["operation"], "additionalProperties": False},
+    )
+    messages = [Message(role="user", content=(
+        f"Call {_PROBE_TOOL} once with operation ping. After receiving the tool result, "
+        "reply with only the value of code from that result, with no punctuation or formatting."
+    ))]
+    request = {"model": model, "stream": False, "tools": [tool], **options}
+    first = await instance.chat_completion(messages, **request)
+    report = {"model": model, "stage": "tool_call", "rounds": [{"stage": "tool_call", "usage": _usage_counts(first)}]}
+    if _top_choice(first).get("finish_reason") == "length":
+        return {**report, "status": "output_limit"}
+    try:
+        calls = extract_tool_calls(first, strict=True)
+    except ValueError:
+        return {**report, "status": "invalid_tool_call"}
+    if not calls:
+        return {**report, "status": "missing_tool_call"}
+    if len(calls) != 1 or calls[0]["name"] != _PROBE_TOOL or calls[0]["arguments"] != {"operation": "ping"}:
+        return {**report, "status": "invalid_tool_call"}
+    call = calls[0]
+    # Round-trip the verified proposal and opaque continuation data through the
+    # adapter. The only tool result is generated in memory by this diagnostic.
+    code = token_hex(4)
+    messages += [
+        Message(
+            role="assistant", content=instance.extract_response_content(first) or "",
+            tool_calls=[{"id": call["id"], "type": "function", "function": {
+                "name": call["name"], "arguments": json.dumps(call["arguments"]),
+            }}],
+            metadata=instance.assistant_replay_metadata(first),
+        ),
+        Message(role="tool", tool_call_id=call["id"], content=json.dumps({"code": code})),
+    ]
+    report.update(stage="tool_feedback", inference="tool_call_received")
+    try:
+        second = await instance.chat_completion(messages, **request)
+    except Exception as exc:
+        return {**report, **_chat_failure(exc)}
+    report["rounds"].append({"stage": "tool_feedback", "usage": _usage_counts(second)})
+    if _top_choice(second).get("finish_reason") == "length":
+        return {**report, "status": "output_limit"}
+    try:
+        repeated = extract_tool_calls(second, strict=True)
+    except ValueError:
+        return {**report, "status": "invalid_tool_call"}
+    if repeated or (instance.extract_response_content(second) or "").strip() != code:
+        return {**report, "status": "feedback_not_followed"}
+    return {**report, "status": "responded", "inference": "tool_feedback_verified"}
+
+
+async def _chat_probe(name, model, settings, session_keys, effort, *, tools=False):
     from llmcore.models import Message
 
     from wairu.credentials import open_provider_instance, require_compatible_provider_key
@@ -83,7 +174,7 @@ async def _chat_probe(name, model, settings, session_keys, effort):
     # Disable transport retries where the adapter exposes this setting. The
     # pinned instance uses its ordinary protocol and model parameter handling.
     settings = {**settings, "max_retries": 0}
-    if effort is not None:
+    if effort is not None or tools:
         settings["param_policy"] = "strict"
     async with asyncio.timeout(_CHAT_TIMEOUT):
         async with open_provider_instance(name, settings, session_keys=session_keys) as instance:
@@ -95,7 +186,9 @@ async def _chat_probe(name, model, settings, session_keys, effort):
             limit = next((key for key in _OUTPUT_CAPS if key in parameters), None)
             if limit is None:
                 return {"status": "unsupported"}
-            options = {limit: _CHAT_MAX_TOKENS}
+            options = {limit: _TOOLS_MAX_TOKENS if tools else _CHAT_MAX_TOKENS}
+            if "disable_sdk_retries" in signature(instance.chat_completion).parameters:
+                options["disable_sdk_retries"] = True
             if effort is not None:
                 from llmcore.model_cards import get_model_card_registry
 
@@ -115,29 +208,32 @@ async def _chat_probe(name, model, settings, session_keys, effort):
                 if effort not in levels:
                     return {"status": "unsupported_effort", "available_efforts": list(levels), "model": effective}
                 options.update(provider_effort_options(instance, effective, effort))
+            if tools:
+                return await _tool_roundtrip(instance, effective, options)
             response = await instance.chat_completion(
                 [Message(role="user", content="Reply with OK.")], model=effective, stream=False, tools=None,
                 **options,
             )
-    if not isinstance(response, Mapping) or not isinstance(choices := response.get("choices"), list) or not choices:
+    if not (top := _top_choice(response)):
         return {"status": "failed"}
-    top = choices[0]
-    message = top.get("message") if isinstance(top, Mapping) else None
+    message = top.get("message")
     content = message.get("content") if isinstance(message, Mapping) else None
     has_text = isinstance(content, str) and bool(content.strip())
     result = {"status": "responded", "inference": "text_received" if has_text else "no_text",
               **({"model": effective} if model is None else {})}
-    if isinstance(usage := response.get("usage"), Mapping):
-        result["usage"] = {key: usage[key] for key in ("prompt_tokens", "completion_tokens", "total_tokens")
-                           if type(usage.get(key)) is int and 0 <= usage[key] <= 2**31 - 1}
+    if isinstance(response.get("usage"), Mapping):
+        result["usage"] = _usage_counts(response)
     return result
 
 
-async def check_provider(session, reference=None, *, chat=False, profile=False, effort=None) -> dict:
+async def check_provider(session, reference=None, *, chat=False, tools=False, profile=False, effort=None) -> dict:
     """Probe the effective provider with an isolated adapter and keep the result local."""
-    if effort is not None and (not chat or effort not in _PROBE_EFFORTS):
-        raise ValueError(f"Use --effort with a chat probe. Choose one of {', '.join(_PROBE_EFFORTS)}.")
-    if chat and (getattr(session, "_recorded_budget", None) or getattr(session, "recorded_pool_name", None)):
+    if chat and tools:
+        raise ValueError("Choose either the chat probe or the native tool probe.")
+    inference = chat or tools
+    if effort is not None and (not inference or effort not in _PROBE_EFFORTS):
+        raise ValueError(f"Use --effort with a chat or tool probe. Choose one of {', '.join(_PROBE_EFFORTS)}.")
+    if inference and (getattr(session, "_recorded_budget", None) or getattr(session, "recorded_pool_name", None)):
         raise ValueError("This conversation uses a spending budget or model pool. Use its regular chat for a metered test.")
     client = getattr(session, "_llmcore", None)
     use_profile = profile or client is None
@@ -161,11 +257,11 @@ async def check_provider(session, reference=None, *, chat=False, profile=False, 
             pass
     if changes := provider.get("pending_gateway_settings"):
         report["pending_gateway_settings"] = changes
-    if chat:
-        report["check"] = "chat"
+    if inference:
+        report["check"] = "tools" if tools else "chat"
         if effort is not None:
             report["requested_effort"] = effort
-    if (not chat and provider["adapter"] not in _LIVE_ADAPTERS) or provider["adapter"] is None:
+    if (not inference and provider["adapter"] not in _LIVE_ADAPTERS) or provider["adapter"] is None:
         return {**report, "status": "unsupported"}
     if provider["credential"] in NEEDS_PROVIDER_KEY:
         return {**report, "status": "missing_credentials"}
@@ -173,24 +269,26 @@ async def check_provider(session, reference=None, *, chat=False, profile=False, 
     started = monotonic()
     try:
         keys = getattr(session, "_session_provider_keys", None)
-        if chat:
-            outcome = await _chat_probe(name, model, settings, keys, None if effort == "default" else effort)
+        if inference:
+            outcome = await _chat_probe(name, model, settings, keys, None if effort == "default" else effort,
+                                        tools=tools)
         else:
             # A refresh can update an active adapter. A probe uses an isolated instance.
             models, _ = await _fetch(name, settings, session_keys=keys)
             listing = "listed" if model in models else "not_listed" if model is not None else "no_model_selected"
             outcome = {"status": "responded", "model_listing": listing, "listed_text_models": len(models)}
     except Exception as exc:
-        status, http_status = listing_failure(exc)
-        if chat and status == "listing_unavailable":
-            status = "route_not_found"
-        outcome = {"status": status, **({"http_status": http_status} if http_status is not None else {})}
+        if inference:
+            outcome = _chat_failure(exc)
+        else:
+            status, http_status = listing_failure(exc)
+            outcome = {"status": status, **({"http_status": http_status} if http_status is not None else {})}
     return {**report, **outcome, "elapsed_ms": round((monotonic() - started) * 1000),
             "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
 
 
 async def check_provider_command(session, fields):
-    flags = {"--chat", "--profile"}
+    flags = {"--chat", "--tools", "--profile"}
     if any(fields.count(flag) > 1 for flag in (*flags, "--effort")):
         raise ValueError(_USAGE)
     effort = None
@@ -205,12 +303,13 @@ async def check_provider_command(session, fields):
     if len(route) > 1 or any(field.startswith("--") for field in route):
         raise ValueError(_USAGE)
     return await check_provider(session, route[0] if route else None, chat="--chat" in fields,
-                                profile="--profile" in fields, effort=effort)
+                                tools="--tools" in fields, profile="--profile" in fields, effort=effort)
 
 
 def format_provider_check(report):
-    chat = report.get("check") == "chat"
-    status = (_CHAT_LABELS.get(report["status"]) if chat else None) or _CHECK_LABELS[report["status"]]
+    check, outcome = report.get("check"), report["status"]
+    status = (_TOOL_LABELS.get(outcome) if check == "tools" else None)
+    status = status or (_CHAT_LABELS.get(outcome) if check else None) or _CHECK_LABELS[outcome]
     if http := report.get("http_status"):
         status += f" · HTTP {http}"
     if "elapsed_ms" in report:
@@ -224,7 +323,7 @@ def format_provider_check(report):
     if changes := report.get("pending_gateway_settings"):
         lines.append("Profile edits pending reload · " + ", ".join(changes))
     if model := report["model"]:
-        classification = "" if chat else " · " + report["model_listing"].replace("_", " ")
+        classification = "" if check else " · " + report["model_listing"].replace("_", " ")
         lines.append(f"Model · {model}{classification}")
     if effort := report.get("requested_effort"):
         lines.append(f"Requested effort · {effort}")
@@ -232,16 +331,26 @@ def format_provider_check(report):
         lines.append(f"Available efforts · {', '.join(levels)}")
     if (count := report.get("listed_text_models")) is not None:
         lines.append(f"{count:,} text models in listing")
-    if chat:
+    if check == "tools":
+        if outcome != "responded" and report.get("stage") == "tool_feedback":
+            lines.append("Native call received · matching tool result sent")
+        for row in report.get("rounds", ()):
+            if counts := row["usage"]:
+                phase = "Tool call" if row["stage"] == "tool_call" else "Tool feedback"
+                lines.append(f"{phase} · provider-reported tokens · {_format_usage(counts)}")
+    elif check == "chat":
         if report["inference"] == "text_received":
             lines.append("Assistant text received")
         elif report["inference"] == "no_text":
             lines.append("The response contained no assistant text.")
         if counts := report.get("usage"):
-            tokens = (f"{counts[key]:,} {label}" for key, label in
-                      (("prompt_tokens", "input"), ("completion_tokens", "output"), ("total_tokens", "total"))
-                      if key in counts)
-            lines.append("Provider-reported tokens · " + " · ".join(tokens))
+            lines.append("Provider-reported tokens · " + _format_usage(counts))
     else:
         lines.append("Inference untested. Model listings may be public.")
     return "\n".join(lines)
+
+
+def _format_usage(counts):
+    return " · ".join(f"{counts[key]:,} {label}" for key, label in
+                      (("prompt_tokens", "input"), ("completion_tokens", "output"), ("total_tokens", "total"))
+                      if key in counts)

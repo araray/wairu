@@ -291,7 +291,7 @@ async def test_provider_chat_probe_checks_the_exact_reasoning_effort(tmp_path, m
         try:
             before = current_route(session)
             await session.process_input(f"/provider check gateway:{model} --effort {effort}")
-            assert "Use --effort with a chat probe" in capsys.readouterr().out
+            assert "Use --effort with a chat or tool probe" in capsys.readouterr().out
             await session.process_input(f"/provider check gateway:unknown-model --chat --effort {effort}")
             assert "Available efforts · default" in capsys.readouterr().out
             assert not fake.requests
@@ -319,6 +319,122 @@ async def test_provider_chat_probe_checks_the_exact_reasoning_effort(tmp_path, m
         assert body["messages"] == [{"role": "user", "content": "Reply with OK."}] and not body.get("tools")
         if adapter == "deepseek":
             assert body["thinking"] == {"type": "enabled"}
+
+
+@pytest.mark.parametrize(("adapter", "model", "protocol"), [
+    ("openai", "team/diagnostic-model", "never"),
+    ("openai", "gpt-6-luna", "always"),
+    ("deepseek", "deepseek-v4-pro", "never"),
+    ("kimi", "kimi-k2.6", "never"),
+])
+async def test_provider_tool_probe_requires_native_feedback(tmp_path, monkeypatch, capsys, adapter, model, protocol):
+    from typer.testing import CliRunner
+
+    from tests.integration.test_openai_responses_recovery import reasoning_item, responses_completion
+    from wairu.cli.main import app
+
+    call_id = "call_probe_fixture"
+    use_responses = protocol == "always"
+    feedback_code = None
+
+    class ToolProbe(Script):
+        mode = "verified"
+
+        def answer(self, body):
+            nonlocal feedback_code
+            assert not body.get("stream") and body["model"] == model
+            [tool] = body["tools"]
+            assert (tool if use_responses else tool["function"])["name"] == "wairu_probe"
+            limit = "max_output_tokens" if use_responses else "max_completion_tokens" if adapter == "kimi" else "max_tokens"
+            assert body[limit] == 256
+            items = body["input" if use_responses else "messages"]
+            if len(items) == 1:
+                if self.mode == "missing":
+                    return "Private first response"
+                if self.mode == "invalid":
+                    return call_id, "wairu_probe", {"operation": "wrong"}
+                return call_id, "wairu_probe", {"operation": "ping"}
+            if use_responses:
+                user, reasoning, call, result = items
+                assert reasoning == reasoning_item(call_id)
+                assert call["type"] == "function_call" and call["call_id"] == result["call_id"] == call_id
+                assert result["type"] == "function_call_output"
+                feedback_code = json.loads(result["output"])["code"]
+            else:
+                user, assistant, result = items
+                [call] = assistant["tool_calls"]
+                assert assistant["role"] == "assistant" and result["role"] == "tool"
+                assert call["id"] == result["tool_call_id"] == call_id
+                feedback_code = json.loads(result["content"])["code"]
+            assert feedback_code not in json.dumps(user)
+            if self.mode == "rejected":
+                return replacement.HttpFailure(400, {"message": "Private tool feedback rejection"})
+            return feedback_code if self.mode == "verified" else "Private second response"
+
+    script = ToolProbe()
+    completion = replacement.completion
+
+    def complete(body, answer):
+        mime, payload = completion(body, answer)
+        if script.mode == "limit":
+            data = json.loads(payload)
+            data["choices"][0]["finish_reason"] = "length"
+            payload = json.dumps(data)
+        return mime, payload
+
+    monkeypatch.setattr(replacement, "completion", complete)
+    with replacement.serve(script, responses=responses_completion) as base:
+        config = setup_workspace(tmp_path, monkeypatch, base, startup="offline-startup", name="gateway",
+                                 adapter=adapter, model=model)
+        if adapter == "openai":
+            config.write_text(config.read_text().replace('thinking="disabled"', f'responses_api="{protocol}"'))
+        session = REPLSession(config_path=config, provider="offline-startup", enable_tui=False)
+        await session.initialize()
+        try:
+            selected = current_route(session)
+            sessions = tmp_path / "sessions"
+            before_sessions = {file.name: file.read_bytes() for file in sessions.glob("*.json")}
+            if use_responses:
+                probe = await asyncio.to_thread(CliRunner().invoke, app, [
+                    "--config", str(config), "status", "--check-provider", f"gateway:{model}", "--check-tools", "--json",
+                ])
+                assert not script.failures, script.failures
+                report = json.loads(probe.output)
+                assert probe.exit_code == 0 and report["check"] == "tools"
+                assert report["inference"] == "tool_feedback_verified"
+                assert [row["usage"]["total_tokens"] for row in report["rounds"]] == [25, 25]
+                assert feedback_code not in probe.output and call_id not in probe.output
+            else:
+                await session.process_input(f"/provider check gateway:{model} --tools")
+                assert not script.failures, script.failures
+                report = capsys.readouterr().out
+                assert "Native tool round trip verified" in report
+                assert "Tool call · provider-reported tokens" in report and "Tool feedback · provider-reported tokens" in report
+                assert feedback_code not in report and call_id not in report
+            assert len(script.requests) == 2 and session._llmcore is None and current_route(session) == selected
+            assert {file.name: file.read_bytes() for file in sessions.glob("*.json")} == before_sessions
+
+            if adapter == "openai" and not use_responses:
+                for mode, expected, count in (
+                    ("missing", "Model returned no native tool call", 1),
+                    ("invalid", "Model returned a tool call that did not match the probe", 1),
+                    ("limit", "The model reached the probe's output limit", 1),
+                    ("ignored", "The model did not return the value from the native tool result", 2),
+                    ("rejected", "HTTP 400", 2),
+                ):
+                    script.mode = mode
+                    before = len(script.requests)
+                    await session.process_input(f"/provider check gateway:{model} --tools")
+                    report = capsys.readouterr().out
+                    assert expected in report and "Private" not in report
+                    assert len(script.requests) == before + count
+                session._recorded_budget = "test-budget"
+                before = len(script.requests)
+                await session.process_input(f"/provider check gateway:{model} --tools")
+                assert "spending budget" in capsys.readouterr().out and len(script.requests) == before
+        finally:
+            await session.cleanup()
+    assert not script.failures
 
 
 async def test_cancelling_route_activation_releases_unpublished_resources(tmp_path, monkeypatch):
