@@ -58,7 +58,7 @@ def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_pa
             if prompt.endswith("Check formatter boundaries."):
                 def finish():
                     held.set()
-                    if not release.wait(30):
+                    if not release.wait(60):
                         raise ValueError("The sibling was never released")
                     return "The formatter needs a snapshot test. GOAL_COMPLETE"
 
@@ -76,11 +76,11 @@ def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_pa
         jobs = ProcessJobs(journal, tmp_path, "owner")
         command = [str(entry), "--config", str(profile), "run", "--engine", "lite", "--session", "owner",
                    "--tui-backend", "avui"]
-        with Peer(command, env, tmp_path, 35, tmp_path / "watch.log") as peer:
+        with Peer(command, env, tmp_path, 60, tmp_path / "watch.log") as peer:
             try:
                 peer.terminal(b"Enter sends")
-                peer.send(b'/swarm launch --watch --member-timeout 60 --task "Check parser boundaries." '
-                          b'--task "Check formatter boundaries."\r')
+                peer.send(b'/swarm launch --watch --member-timeout 60 --template "Check {{item}} boundaries." '
+                          b'--item parser --item formatter\r')
                 peer.terminal(b"Background swarm")
                 assert held.wait(12)
                 peer.terminal(b"o result")

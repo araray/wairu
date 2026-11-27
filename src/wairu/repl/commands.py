@@ -2243,6 +2243,8 @@ class REPLCommandHandler:
             "Add --together to keep the whole patch in one review assignment. /review uses this mode.\n"
             "Add --watch to follow the queued launch and open its roster in AVUI.\n"
             '/swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE]\n'
+            '/swarm launch --template "Review {{item}}" [--item ITEM ...] [--draft]\n'
+            "In AVUI, omit the items to enter them in a draft. F2 then F8 previews the assigned prompt.\n"
             "Use --worktree POSITION=ASSIGNMENT_ID to give a fresh assignment its own managed checkout. Positions start at 1.\n"
             "Use --member-role POSITION=ROLE_ID for individual read-only reviewers. See /swarm roles for IDs.\n"
             "/swarm launch [--model INSTANCE:MODEL ... | --preset NAME]    Open an AVUI assignment draft\n"

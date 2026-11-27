@@ -344,6 +344,8 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     continuation = '/swarm launch --continue-worker first "Recheck --draft"'
     assert [text for text, _ in complete(continuation + " --ta")] == [continuation + " --task"]
     assert not complete('/swarm launch --task "Still typing --mo')
+    template = '/swarm launch --template "Review {{item}}"'
+    assert [text for text, _ in complete(template + " --it")] == [template + " --item"]
     assert not complete(swarm + " --budget workspace --bu")
     assert not complete(continuation + " --code-in")
     assert not complete(continuation + " --bu")

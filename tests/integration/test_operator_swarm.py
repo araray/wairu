@@ -266,14 +266,16 @@ def test_cli_task_binds_requested_routes_role_and_receipt(tmp_path, compare):
     assert len(script.requests) == 2 * len(models) and not script.failures
 
 
-def test_typed_individual_roles_preserve_distinct_grimoire_pins(tmp_path):
+@pytest.mark.parametrize("templated", [False, True], ids=["literal", "template"])
+def test_typed_individual_roles_preserve_distinct_grimoire_pins(tmp_path, templated):
     from benchmarks import replacement
     from wairu.sessions.swarm_roles import bind_worker
 
     recovery = "wairu/subagents/roles/recovery"
     versions = {role: bind_worker(None, role).sha256 for role in (ROLE, recovery)}
-    tasks = {"Check behavior": (ROLE, "Trace the changed behavior"),
-             "Check interruption": (recovery, "Follow one interrupted operation")}
+    items = {"behavior {{item}}": (ROLE, "Trace the changed behavior"),
+             "interruption": (recovery, "Follow one interrupted operation")}
+    tasks = {f"Check {item}": role for item, role in items.items()}
 
     class Reviews:
         def __init__(self):
@@ -293,7 +295,11 @@ def test_typed_individual_roles_preserve_distinct_grimoire_pins(tmp_path):
     with replacement.serve(script := Reviews()) as endpoint:
         env, _ = replacement.configure("wairu", tmp_path, endpoint)
         command = ["--config", str(tmp_path / "wairu.toml"), "swarm", "run", "--request-id", REQUEST_ID,
-                   "--model", f"deepseek:{replacement.MODEL}", *[arg for task in tasks for arg in ("--task", task)]]
+                   "--model", f"deepseek:{replacement.MODEL}"]
+        if templated:
+            command.extend(["--template", "Check {{item}}", *[arg for item in items for arg in ("--item", item)]])
+        else:
+            command.extend(arg for task in tasks for arg in ("--task", task))
         selected = [("--member-role", f"{position}={role}@{versions[role]}")
                     for position, (role, _) in enumerate(tasks.values(), 1)]
         for choices in (selected, list(reversed(selected))):

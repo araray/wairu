@@ -29,6 +29,7 @@ from wairu.sessions.swarm_follow_up import (
 from wairu.sessions.swarm_retry import parse_retry_options
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
+    check_inline_template,
     comparison_routes,
     read_submission,
     role_options,
@@ -123,7 +124,10 @@ def _conversation_route(session) -> str | None:
 
 def _inline_submission(flags, default_route, tasks, continued, *, member_models=None, member_roles=None,
                        reviewed_preset=None, member_workers=None, member_worktrees=None, expected_destinations=None):
-    args = {"description": "Operator review", "prompt_template": "{{item}}", "items": list(tasks)}
+    template = flags.template
+    if template is not None:
+        check_inline_template(template, tasks)
+    args = {"description": "Operator review", "prompt_template": template or "{{item}}", "items": list(tasks)}
     if flags.member_timeout is not None:
         args["member_timeout_seconds"] = flags.member_timeout
     if flags.code_index is not None:
@@ -229,8 +233,8 @@ def retry_operator_swarm(arguments: str, *, owner: str, config_path, credential_
 
 
 _LAUNCH_USAGE = ('Use /swarm launch --task "PROMPT" [--task "PROMPT" ...], '
-                 'add --continue-worker WORKER "INSTRUCTION" to include saved reviewers, '
-                 'or use --manifest PATH or --changes BASE[..HEAD]. In AVUI, use --draft to write assignments '
+                 'use --template "Review {{item}}" [--item ITEM ...], --manifest PATH or --changes BASE[..HEAD]. '
+                 'Add --continue-worker WORKER "INSTRUCTION" to include saved reviewers. In AVUI, use --draft to write assignments '
                  'and --watch to open the roster after launch.')
 
 LAUNCH_OPTIONS = {
@@ -251,6 +255,8 @@ LAUNCH_OPTIONS = {
     "--role": (1, False, "Assign one Grimoire role to the workers"),
     "--member-role": (1, True, "Assign a fresh reviewer a Grimoire role as POSITION=ROLE_ID"),
     "--task": (1, True, "Add a worker assignment"),
+    "--template": (1, False, "Define the shared instruction with a literal {{item}} placeholder"),
+    "--item": (1, True, "Add an item to substitute into the worker template"),
     "--worktree": (1, True, "Assign an existing managed worktree as POSITION=ASSIGNMENT_ID"),
     "--model": (1, True, "Choose a worker route"),
     "--continue-worker": (2, True, "Continue a saved worker with a new assignment"),
@@ -279,14 +285,22 @@ def _launch_flags(arguments):
         raise ValueError(_LAUNCH_USAGE) from exc
     flags.changes = git_review_selector(flags.changes, staged=flags.staged, unstaged=flags.unstaged)
     manifest_selected = flags.manifest is not None
+    templated = flags.template is not None
+    if flags.item and not templated:
+        raise ValueError("--item requires --template with a literal {{item}} placeholder.")
+    if templated:
+        if any((manifest_selected, flags.task, flags.changes is not None, flags.reuse is not None, flags.compare_models)):
+            raise ValueError("Use the worker template as the source of assignments for this swarm.")
+        check_inline_template(flags.template, flags.item or ())
+    explicit = flags.task or (flags.item if not flags.draft else None)
     if flags.reuse is not None and (manifest_selected or flags.task or flags.changes is not None or flags.compare_models
                                     or flags.continue_worker):
         raise ValueError("Use --reuse BATCH as the source of assignments for a fresh draft.")
-    if flags.worktree and (not flags.task or manifest_selected or flags.changes is not None or flags.compare_models):
-        raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments.")
-    if flags.member_role and (not flags.task or manifest_selected or flags.changes is not None
+    if flags.worktree and (not explicit or manifest_selected or flags.changes is not None or flags.compare_models):
+        raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments or explicit --item values.")
+    if flags.member_role and (not explicit or manifest_selected or flags.changes is not None
                               or flags.compare_models or flags.preset is not None or flags.role is not None):
-        raise ValueError("Use --member-role POSITION=ROLE_ID with explicit --task assignments and individual roles.")
+        raise ValueError("Use --member-role POSITION=ROLE_ID with explicit --task or --item assignments and individual roles.")
     if rest or (flags.draft and (manifest_selected or flags.task)) or (manifest_selected and (
         not flags.manifest or flags.task or flags.model or flags.role is not None or flags.continue_worker
     )):
@@ -352,6 +366,8 @@ class OperatorSwarmLaunch:
 
     @property
     def guided(self):
+        if self.flags.template is not None:
+            return self.flags.draft or not self.flags.item
         return (self.flags.manifest is None and self.flags.task is None
                 and (self.flags.draft or not self.flags.continue_worker))
 
@@ -528,7 +544,9 @@ class OperatorSwarmLaunch:
             args = read_submission(path, preset=self.flags.preset, code_index=self.flags.code_index,
                                    member_timeout=self.flags.member_timeout)
         else:
-            tasks = assignments if self.guided else self.flags.task or ()
+            tasks = assignments if self.guided else self.flags.task or self.flags.item or ()
+            if self.flags.template is not None and not tasks:
+                raise ValueError("Supply at least one --item or open the draft in AVUI to enter items.")
             if self.flags.changes is not None:
                 if any(task not in self.change_assignments for task in tasks):
                     raise ValueError("Keep or remove captured Git assignments. Use --review to change their focus.")

@@ -92,6 +92,25 @@ def require_comparison_size(prompt: str, count: int) -> None:
         raise ValueError("The repeated comparison assignment exceeds 1 MiB. Shorten it or choose fewer models.")
 
 
+def check_inline_template(template: str, items) -> None:
+    """Bound the expanded draft before allocating any rendered assignments."""
+    from wairu.plugins.swarm import ITEM, MAX_MEMBERS
+
+    replacements = template.count(ITEM)
+    if not replacements:
+        raise ValueError("Use {{item}} in the worker template.")
+    if len(items) > MAX_MEMBERS:
+        raise ValueError(f"A swarm accepts at most {MAX_MEMBERS} combined members")
+    try:
+        template_bytes = len(template.encode("utf-8"))
+        values_bytes = sum(len(item.encode("utf-8")) for item in items)
+    except UnicodeEncodeError as exc:
+        raise ValueError("A swarm template and its items must contain valid Unicode text.") from exc
+    literal_bytes = template_bytes - replacements * len(ITEM)
+    if template_bytes > _MAX_MANIFEST or len(items) * literal_bytes + replacements * values_bytes > _MAX_MANIFEST:
+        raise ValueError("The expanded worker assignments exceed 1 MiB. Shorten the template or choose fewer items.")
+
+
 def worktree_options(count: int, options: list[str]) -> list[str | None]:
     """Map one-based fresh assignment positions to explicit managed worktrees."""
     return _positioned_options(count, options, "worktree", "--worktree POSITION=ASSIGNMENT_ID with a full managed worktree ID",

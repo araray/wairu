@@ -1445,6 +1445,21 @@ wairu swarm run --task 'Check the retry boundary in src/parser.py' \
   --model deepseek:deepseek-flash --role wairu/subagents/roles/recovery
 ```
 
+Use a shared template when only the target changes. Each `--item` becomes one
+assignment, in the order you supply it. Wairu replaces each literal
+`{{item}}` in the template once and preserves the substituted text.
+
+```sh
+wairu swarm run --template 'Review {{item}} for regressions and cite source lines.' \
+  --item src/parser.py --item src/formatter.py --model deepseek:deepseek-flash
+```
+
+The same arguments work with `/swarm launch`. In AVUI, omit `--item` to enter
+items separated by blank lines, or add `--draft` to edit supplied items.
+Press **F2**, select a worker, then **F8** to see its expanded assignment
+before launch. Use **F2** to choose routes and roles in the draft, or supply
+per-position options in a direct launch.
+
 For a reusable roster, save a manifest as `reviews.json` using configured
 routes and workspace paths. A manifest can contain a single assignment.
 

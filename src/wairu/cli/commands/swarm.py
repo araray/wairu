@@ -45,6 +45,7 @@ from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
     bootstrap_route,
+    check_inline_template,
     continuation_routes,
     fresh_routes,
     operator_manifest,
@@ -209,6 +210,9 @@ def run_swarm(
     manifest: Path | None = typer.Option(None, "--manifest", exists=True, dir_okay=False),
     task: list[str] = typer.Option([], "--task", metavar="ASSIGNMENT",
                                    help="Give one reviewer a literal assignment. Repeat for more reviewers."),
+    template: str | None = typer.Option(None, "--template", metavar="TEMPLATE",
+                                       help="Shared assignment with a literal {{item}} placeholder."),
+    item: list[str] = typer.Option([], "--item", metavar="ITEM", help="Add one input to the template. Repeat for more reviewers."),
     compare_models: bool = typer.Option(False, "--compare-models",
                                         help="Give several explicit model routes the same read-only assignment."),
     budget: str | None = typer.Option(None, "--budget", help="Use this workspace budget with native guarded streaming."),
@@ -226,10 +230,10 @@ def run_swarm(
     model: list[str] = typer.Option([], "--model", metavar="INSTANCE:MODEL",
                                     help="Use a common route, or repeat once per assignment."),
     worktree: list[str] = typer.Option([], "--worktree", metavar="POSITION=ASSIGNMENT_ID",
-                                       help="Give a numbered fresh --task an existing managed worktree. Repeat for more writers."),
-    role: str | None = typer.Option(None, "--role", help="Use one Grimoire role for workers from --task or --changes."),
+                                       help="Give a numbered --task or --item an existing managed worktree."),
+    role: str | None = typer.Option(None, "--role", help="Use one Grimoire role for explicit or Git review assignments."),
     member_role: list[str] = typer.Option([], "--member-role", metavar="POSITION=ROLE_ID",
-                                          help="Give a numbered fresh --task a Grimoire review role. Repeat for other positions."),
+                                          help="Give a numbered --task or --item a Grimoire review role."),
     member_timeout: int | None = typer.Option(None, "--member-timeout", metavar="SECONDS",
                                               help="Maximum running time for each reviewer."),
     expected_submission: str | None = typer.Option(None, "--expected-submission", hidden=True),
@@ -237,22 +241,28 @@ def run_swarm(
     local_job: str | None = typer.Option(None, "--local-job", hidden=True),
     local_owner: str | None = typer.Option(None, "--local-owner", hidden=True),
 ) -> None:
-    """Run literal assignments, a JSON manifest, or tracked Git reviews."""
+    """Run literal or templated assignments, a JSON manifest, or tracked Git reviews."""
     from wairu.sessions.swarm_changes import capture_git_assignments, git_review_selector
 
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         changes = git_review_selector(changes, staged=staged, unstaged=unstaged)
-        if sum((manifest is not None, changes is not None, bool(task))) > 1:
-            raise ValueError("Choose --task, --manifest or --changes.")
+        if sum((manifest is not None, changes is not None, bool(task), template is not None)) > 1:
+            raise ValueError("Choose --task, --template with --item, --manifest or --changes.")
+        if bool(item) != (template is not None):
+            raise ValueError("Use --template with at least one --item.")
+        if template is not None:
+            if compare_models:
+                raise ValueError("Use --task for a model comparison on a single assignment.")
+            check_inline_template(template, item)
         if changes is None and (change_path or review is not None or together):
             raise ValueError("--change-path, --review and --together require --changes.")
-        if worktree and (not task or compare_models):
-            raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments.")
-        if member_role and (not task or compare_models or preset is not None or role is not None):
-            raise ValueError("Use --member-role POSITION=ROLE_ID with explicit --task assignments and individual roles.")
-        if not (changes is not None or task) and (model or role is not None or compare_models):
-            raise ValueError("Use --model, --role and --compare-models with --task or --changes.")
+        if worktree and (not (task or item) or compare_models):
+            raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments or explicit --item values.")
+        if member_role and (not (task or item) or compare_models or preset is not None or role is not None):
+            raise ValueError("Use --member-role POSITION=ROLE_ID with explicit --task or --item assignments and individual roles.")
+        if not (changes is not None or task or item) and (model or role is not None or compare_models):
+            raise ValueError("Use --model, --role and --compare-models with an inline assignment or --changes.")
         submission = None
         route_scopes = None
         if expected_route_scopes is not None:
@@ -267,7 +277,7 @@ def run_swarm(
                 raise ValueError("Invalid saved provider configuration for the inline swarm launch")
         if local_job is not None or local_owner is not None:
             if (manifest is not None or preset is not None or code_index is not None or changes is not None
-                    or member_timeout is not None or task
+                    or member_timeout is not None or task or item
                     or not all((local_job, local_owner, request_id, expected_submission))):
                 raise ValueError("Invalid inline swarm launch")
             batch = OperatorSubmission.bind(workspace, request_id, {}, budget).batch
@@ -282,17 +292,18 @@ def run_swarm(
                 raise ValueError("The inline swarm assignments differ from the original launch")
         elif manifest is not None:
             args = read_submission(manifest, preset=preset, code_index=code_index, member_timeout=member_timeout)
-        elif task or changes is not None:
+        elif task or item or changes is not None:
             description = "Operator review"
+            tasks = item or task
             if changes is not None:
                 assignments = asyncio.run(capture_git_assignments(
                     Path(workspace), changes, paths=change_path, focus=review, together=together,
                     staged=staged, unstaged=unstaged,
                 ))
-                task = list(assignments.values())
+                tasks = list(assignments.values())
                 description = "Git change review"
             args = {"description": "Model comparison" if compare_models else description,
-                    "prompt_template": "{{item}}", "items": task}
+                    "prompt_template": template or "{{item}}", "items": tasks}
             if compare_models:
                 args.update(compare_models=True, member_models=model)
             elif len(model) > 1:
@@ -302,12 +313,12 @@ def run_swarm(
             if role is not None:
                 args["role"] = role
             elif member_role:
-                args["member_roles"] = role_options(len(task), member_role)
+                args["member_roles"] = role_options(len(tasks), member_role)
             if worktree:
-                args["member_worktrees"] = worktree_options(len(task), worktree)
+                args["member_worktrees"] = worktree_options(len(tasks), worktree)
             args = validate_submission(args, preset=preset, code_index=code_index, member_timeout=member_timeout)
         else:
-            raise ValueError("Supply --task ASSIGNMENT, --manifest PATH or --changes BASE[..HEAD].")
+            raise ValueError("Use --task, --template with --item, --manifest or --changes.")
         report = _submit_operator(ctx, journal, workspace, args, budget, request_id,
                                   expected_submission=expected_submission, submission=submission, route_scopes=route_scopes)
     except (ValueError, OSError, sqlite3.Error) as exc:

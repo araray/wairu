@@ -15,7 +15,7 @@ from wairu.exceptions import ConfigurationError
 from wairu.host.job_access import plain_output
 from wairu.repl.startup_route import StartupRoute
 from wairu.sessions.swarm_assignments import display_assignment_text
-from wairu.sessions.swarm_submissions import comparison_routes
+from wairu.sessions.swarm_submissions import check_inline_template, comparison_routes
 from wairu.tui.trace_browser import TraceEntryList
 
 
@@ -60,16 +60,10 @@ class SwarmLaunchView(Stack):
         reused = self.launch.reused
         if changes:
             self.editor.set_text("\n\n".join(changes))
+        elif launch.flags.template is not None and launch.flags.item:
+            self._seed_items(launch.flags.item, "=== next item ===")
         elif reused is not None:
-            divider = "=== next assignment ==="
-            lines = {line for prompt in reused.prompts for line in prompt.splitlines()}
-            while divider in lines:
-                divider += "="
-            self.assignment_divider = f"\n{divider}\n"
-            text = self.assignment_divider.join(reused.prompts)
-            self.editor.set_text(text)
-            if self.editor.value != text:
-                raise ValueError("The saved assignments exceed the terminal draft limits. Reopen the original via its manifest.")
+            self._seed_items(reused.prompts, "=== next assignment ===")
             if not launch.reviewed_preset:
                 if not launch.flags.model:
                     self.model_overrides.update((task, route) for task, route in zip(reused.prompts, reused.routes, strict=True)
@@ -115,6 +109,16 @@ class SwarmLaunchView(Stack):
         super().__init__(self.compose, self.options, self.follow_panel, id="swarm-launch")
         self.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
 
+    def _seed_items(self, items, divider):
+        lines = {line for item in items for line in item.splitlines()}
+        while divider in lines:
+            divider += "="
+        self.assignment_divider = f"\n{divider}\n"
+        text = self.assignment_divider.join(items)
+        self.editor.set_text(text)
+        if self.editor.value != text:
+            raise ValueError("The assignments exceed the terminal draft limits. Use a manifest.")
+
     def _editor_hint(self):
         if self.launch.flags.compare_models:
             return "Enter launches · F3 add model · F2 review models · F7 budget · Esc cancels"
@@ -143,6 +147,10 @@ class SwarmLaunchView(Stack):
             return
         if self.launch.flags.compare_models:
             self.guidance.set_text("One assignment for all selected models · Ctrl+J for newlines")
+            return
+        if self.launch.flags.template is not None:
+            separator = self.assignment_divider.strip() if self.assignment_divider else "a blank line"
+            self.guidance.set_text(f"Worker template · Separate items with {separator} · F2 then F8 previews")
             return
         if self.assignment_divider is not None:
             source = self.launch.reused.batch[:8]
@@ -183,7 +191,7 @@ class SwarmLaunchView(Stack):
         self.tree.focus_manager.request_focus(focus, "swarm-launch")
 
     def _open_workers(self):
-        from wairu.plugins.swarm import MAX_MEMBERS
+        from wairu.plugins.swarm import MAX_MEMBERS, expand_swarm_prompts
 
         tasks = self._draft_assignments(self.editor.value)
         if self.launch.change_assignments and any(task not in self.launch.change_assignments for task in tasks):
@@ -201,6 +209,9 @@ class SwarmLaunchView(Stack):
             self.status.set_text(f"Enter 1 to {maximum} distinct fresh assignments before choosing workers.")
             return
         try:
+            if (template := self.launch.flags.template) is not None:
+                check_inline_template(template, tasks)
+                expand_swarm_prompts("Operator review", template, list(tasks), minimum=1)
             if self.launch.reviewed_preset is None:
                 self.launch.models_for(len(tasks))
         except ValueError as exc:
@@ -248,6 +259,8 @@ class SwarmLaunchView(Stack):
             action += " · F8 patch"
         elif not self.launch.reviewed_preset and not self.launch.flags.compare_models:
             action += " · F4 worktree"
+        if self.launch.flags.template is not None:
+            action += " · F8 expanded assignment"
         if not self.launch.flags.compare_models:
             action += " · Delete resets selection"
         hint = f"{action} · Esc assignments"
@@ -256,14 +269,22 @@ class SwarmLaunchView(Stack):
         self._show_options("Review swarm workers", hint, labels, selected)
         self._show_page(self.options, self.roster)
 
-    def _open_patch(self, index):
-        prompt = display_assignment_text(self.launch.change_assignments[self.worker_tasks[index]])
-        patch = TextView(WidgetConfig("swarm-git-patch-text", focusable=True),
+    def _open_assignment_preview(self, index):
+        item = self.worker_tasks[index]
+        if self.launch.change_assignments:
+            prompt = display_assignment_text(self.launch.change_assignments[item])
+            title, identifier = "Captured Git assignment", "swarm-git-patch"
+        else:
+            from wairu.plugins.swarm import ITEM
+
+            prompt = display_assignment_text(self.launch.flags.template.replace(ITEM, item))
+            title, identifier = "Expanded worker assignment", "swarm-expanded-assignment"
+        patch = TextView(WidgetConfig(f"{identifier}-text", focusable=True),
                          TextBuffer(TextBufferConfig(max_lines=prompt.count("\n") + 1, max_line_bytes=len(prompt.encode()))))
         patch.set_wrap(TextWrap.CHAR)
         patch.set_selectable(True)
         patch.set_text(prompt)
-        panel = Stack(Label("Captured Git assignment"), patch, Label("↑↓ Scroll · Esc workers"), id="swarm-git-patch")
+        panel = Stack(Label(title), patch, Label("↑↓ Scroll · Esc workers"), id=identifier)
         panel.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
         self.tree.mount(self, panel)
         self.patch_preview = panel
@@ -753,8 +774,8 @@ class SwarmLaunchView(Stack):
             elif (key == "F4" and self.launch.reviewed_preset is None and not self.launch.change_assignments
                   and not self.launch.flags.compare_models):
                 action = partial(self._open_worktrees, index)
-            elif key == "F8" and self.launch.change_assignments:
-                action = partial(self._open_patch, index)
+            elif key == "F8" and (self.launch.change_assignments or self.launch.flags.template is not None):
+                action = partial(self._open_assignment_preview, index)
             elif key == "Delete":
                 action = partial(self._reset_worker, index)
             else:
@@ -829,6 +850,8 @@ class SwarmLaunchView(Stack):
             self._reject(done, "Wait for the current draft action.")
         elif self.editor.paste_region and self.editor.paste_region.transport_truncated:
             self._reject(done, "The terminal truncated the paste. Use a smaller draft or --manifest.")
+        elif not tasks and self.launch.flags.template is not None:
+            self._reject(done, "Enter at least one item for the template.")
         elif not tasks and not self.launch.continued:
             self._reject(done, "Enter a fresh assignment.")
         else:

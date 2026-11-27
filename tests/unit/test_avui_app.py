@@ -955,8 +955,12 @@ async def test_tasks_opens_worker_and_live_job_output_during_an_approval(tmp_pat
         await run
 
 
-@pytest.mark.parametrize("worker_choices", [False, True])
-async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_error(tmp_path, monkeypatch, worker_choices):
+@pytest.mark.parametrize(("worker_choices", "templated"), [(False, False), (True, False), (True, True)])
+async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_error(
+    tmp_path, monkeypatch, worker_choices, templated,
+):
+    import shlex
+
     from avui.runtime import Event
 
     from wairu.repl.route_picker import ProviderChoice, RouteChoice
@@ -1015,8 +1019,15 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
 
     try:
         await wait_for(lambda: host.composer.tree is not None)
+        assignments = ("Inspect 'quoted input'.\nCheck the next line too.", "Review 検証 in src/one file.py.")
+        template = "Review this item carefully:\n{{item}}\nFinished with {{item}}." if templated else "{{item}}"
         index = "review@" + "a" * 32
         options = f" --code-index {index}" if worker_choices else ""
+        if templated:
+            assignments = (assignments[0] + "\n\nKeep {{item}} literal.", assignments[1])
+            options += " " + shlex.join(["--draft", "--template", template, *(
+                word for assignment in assignments for word in ("--item", assignment)
+            )])
         host.composer.set_text("/swarm launch --role reviewers/regression" + options)
         assert host.composer.submit()
         await wait_for(lambda: "Workspace budget inherited-budget" in backend.plain_text())
@@ -1029,13 +1040,23 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
         session._swarm.budget_id = "later-swarm-budget"
         session.model = "different-model"
 
-        assignments = ("Inspect 'quoted input'.\nCheck the next line too.", "Review 検証 in src/one file.py.")
-        draft = "\n \n".join(assignments)
-        view.editor.set_text(draft)
+        divider = "\n \n"
+        if templated:
+            divider = view.assignment_divider
+            assert view.editor.value == divider.join(assignments)
+        draft = divider.join(assignments)
+        if not templated:
+            view.editor.set_text(draft)
         expected = {"model": "openrouter/thinkingmachines/inkling-2-mini", "role": "reviewers/regression"}
         if worker_choices:
             key("F2")
             await wait_for(lambda: host.surface.tree.focused_widget is view.roster)
+            if templated:
+                key("F8")
+                await wait_for(lambda: "Expanded worker assignment" in backend.plain_text())
+                assert "Keep {{item}} literal." in backend.plain_text()
+                key("Esc")
+                await wait_for(lambda: host.surface.tree.focused_widget is view.roster)
             key("Enter")
             await wait_for(lambda: "Choose a worker provider" in backend.plain_text())
             key("Enter")
@@ -1054,7 +1075,7 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
             await wait_for(lambda: host.surface.tree.focused_widget is view.editor)
             assert view.editor.value == draft
             assignments = assignments[::-1]
-            draft = "\n \n".join(assignments)
+            draft = divider.join(assignments)
             view.editor.set_text(draft)
             expected = {
                 "code_index": index,
@@ -1071,10 +1092,10 @@ async def test_guided_swarm_launch_keeps_assignments_and_request_after_a_queue_e
         owner, argv, options = calls[0]
         assert owner == session.session_id and "--budget=inherited-budget" in argv
         assert options["swarm_input"] == {
-            "description": "Operator review", "prompt_template": "{{item}}", "items": list(assignments),
+            "description": "Operator review", "prompt_template": template, "items": list(assignments),
             **expected,
         }
-        assert not any("quoted input" in part or "one file.py" in part for part in argv)
+        assert not any("quoted input" in part or "one file.py" in part or "Finished with" in part for part in argv)
     finally:
         host.app.stop(reason="test complete")
         await run
