@@ -17,13 +17,14 @@ from wairu.tui.trace_browser import TraceEntryList
 
 class CouncilHistory(Stack):
     def __init__(self, page, *, scope, read_page, read_memo, compare, add_to_draft, close,
-                 preview_plan=None, stage_plan=None, accept_plan=None, reuse_roster=None):
+                 preview_plan=None, stage_plan=None, accept_plan=None, reuse_roster=None, open_evidence=None):
         self.read_page, self.read_memo = read_page, read_memo
         self.add_to_draft, self.close = add_to_draft, close
         self.scope = scope
         self.compare = compare
         self.preview_plan, self.stage_plan, self.accept_plan = preview_plan, stage_plan, accept_plan
         self.reuse_roster = reuse_roster
+        self.open_evidence = open_evidence
         self.marked = {}
         self.comparing = False
         self.cursors = [None]
@@ -164,6 +165,8 @@ class CouncilHistory(Stack):
             self.add_to_draft(self, self.memo)
         elif key == "reuse-roster":
             self.reuse_roster(self, self.memo)
+        elif isinstance(key, str) and key.startswith("sources:") and self.memo is not None and self.open_evidence:
+            self.open_evidence(self, self.memo, int(key.partition(":")[2]))
         elif key == "preview-plan":
             number = self.memo.get("recommendation")
             recommended = next((option["label"] for option in self.memo["options"] if option["number"] == number), None)
@@ -216,6 +219,11 @@ class CouncilHistory(Stack):
             rows.append({"id": "preview-plan", "label": "Preview as session plan"})
         if self.reuse_roster is not None:
             rows.append({"id": "reuse-roster", "label": "Reuse roster for a new question"})
+        if self.open_evidence is not None:
+            rows.extend(
+                {"id": f"sources:{record['round']}", "label": f"Inspect round {record['round']} sources"}
+                for record in reversed(memo["rounds"]) if any(seat["citations"] for seat in record["seats"])
+            )
         rows.append({"id": "back", "label": "Back to decisions"})
         self._show_details("Council decision memo", self.memo_text, rows, "Tab to scroll memo · Esc goes back")
 

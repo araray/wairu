@@ -84,7 +84,7 @@ class _Passages(Stack):
 
 
 class CouncilEvidence:
-    def __init__(self, snapshot, close, *, draft=None, compare=None, selected_entry=None):
+    def __init__(self, snapshot, close, *, draft=None, compare=None, selected_entry=None, close_label=None):
         self.snapshot = snapshot
         self.compare = compare
         self.rows = snapshot["rows"]
@@ -127,7 +127,7 @@ class CouncilEvidence:
             self.actions.append(
                 ("Draft source refresh", lambda: draft(snapshot["refresh_arguments"]))
             )
-        self.actions.append(("Return to chat" if draft else "Close evidence", close))
+        self.actions.append((close_label or ("Return to chat" if draft else "Close evidence"), close))
         self._populate()
         self.selection.move_cursor_edge(False)
         if pair:

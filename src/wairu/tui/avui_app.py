@@ -2535,7 +2535,7 @@ class WairuAvui:
         if self.pending is None and self.pending_question is None:
             self.status.set_text(message)
 
-    async def _open_evidence(self, args, *, replacing=None, selected_entry=None):
+    async def _open_evidence(self, args, *, replacing=None, selected_entry=None, from_history=None):
         from wairu.cli.commands.council import council_evidence_snapshot
         from wairu.tui.council_evidence import CouncilEvidence
 
@@ -2545,6 +2545,18 @@ class WairuAvui:
             )
             if as_json:
                 self._append(TranscriptRole.SYSTEM, json.dumps(snapshot, ensure_ascii=True, indent=2))
+                return
+            if from_history is not None:
+                history, memo = from_history
+                if self._closing or self.council_history is not history or history.memo is not memo:
+                    return
+
+                def back_to_memo():
+                    asyncio.get_running_loop().call_soon(self._return_from_council_evidence, evidence, history)
+
+                evidence = CouncilEvidence(snapshot, back_to_memo, close_label="Back to decision memo")
+                self._mount_view(evidence.root, evidence.selection, covered=history)
+                self.evidence = evidence
                 return
             evidence = CouncilEvidence(
                 snapshot, self._close_evidence, draft=self._close_evidence,
@@ -2557,7 +2569,11 @@ class WairuAvui:
             self._mount_view(evidence.root, evidence.selection)
             self.evidence = evidence
         except Exception as exc:
-            if replacing is None:
+            if from_history is not None:
+                history, memo = from_history
+                if self.council_history is history and history.memo is memo:
+                    history.hint.set_text(plain_output(str(exc)))
+            elif replacing is None:
                 self._append(TranscriptRole.SYSTEM, f"Could not inspect council evidence. {exc}",
                              TranscriptStatus.FAILED)
             elif self.evidence is replacing:
@@ -2579,6 +2595,15 @@ class WairuAvui:
         self._unmount_view(evidence.root)
         if arguments:
             self.composer.set_text(shlex.join(["/council", *arguments]))
+
+    def _return_from_council_evidence(self, evidence, history):
+        tree = self.surface.tree
+        if tree is not None and self.evidence is evidence and self.council_history is history:
+            self.evidence = None
+            tree.unmount(evidence.root.identifier)
+            self._show_top_view()
+            history.set_visibility(Visibility.VISIBLE)
+            tree.focus_manager.request_focus(history.selection, "return-to-council-memo")
 
     async def _open_picker(
         self, prior=None, reason=None, *, read_args="", draft_args=None, findings=None, finding_budget=None,
@@ -3991,6 +4016,11 @@ class WairuAvui:
             elif self.inspection is None or self.inspection.done():
                 self.inspection = asyncio.create_task(self._open_picker(from_history=(view, memo)))
 
+        def open_evidence(view, memo, number):
+            if self.inspection is None or self.inspection.done():
+                args = shlex.join(["inspect", memo["source"]["id"], "--sealed-sources", "--round", str(number)])
+                self.inspection = asyncio.create_task(self._open_evidence(args, from_history=(view, memo)))
+
         try:
             page = await read_page(None)
             if not self._closing:
@@ -3999,7 +4029,7 @@ class WairuAvui:
                     read_page=read_page, read_memo=read_memo, compare=compare, add_to_draft=close, close=close,
                     preview_plan=preview_plan if can_plan else None,
                     stage_plan=stage_plan if can_plan else None, accept_plan=accept_plan if can_plan else None,
-                    reuse_roster=reuse_roster,
+                    reuse_roster=reuse_roster, open_evidence=open_evidence,
                 )
                 self._mount_view(view, view.selection)
                 self.council_history = view

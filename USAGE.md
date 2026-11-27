@@ -4777,6 +4777,12 @@ Use `--recorded` to reopen the originally delivered bytes with current path
 grants, including after the store has disappeared. This view has no refresh
 command. Index receipts describe observations under Semantiscan's API custody.
 
+From a decision memo in `/council history`, select **Inspect round N sources**
+to open the cited round's archived passages and return to the same memo. Use
+`wairu council inspect ID --sealed-sources --round N --json` to read the same
+evidence from the shell. This uses the round's recorded grants. Add
+`--allow-source` to narrow what you display.
+
 ### Cite a ranked search hit
 
 Search a registered generation with one or more exact workspace-relative

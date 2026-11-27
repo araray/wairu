@@ -334,3 +334,37 @@ def test_avui_stages_the_sealed_council_for_chat_and_keeps_an_existing_draft(com
     assert DISCUSS_FOCUS not in script.discussions[1] and script.discussions[1].startswith(APPEND_FOCUS)
     assert f"Saved council {row['id']} · memo #{row['tail']}" in staged
     assert len(script.requests) == 4
+
+
+def test_inspect_archived_sources_from_the_closed_memo(comparison):
+    pytest.importorskip("avui")
+    script, cli, args, _, _, terminal = comparison
+    saved = cli(*args("single"))
+    council = saved["council_id"]
+    withheld = cli("council", "inspect", council, "--recorded", "--json")
+    assert all("original" not in row for row in withheld["rows"])
+    archive = cli("council", "inspect", council, "--sealed-sources", "--json")
+    [claim] = archive["rows"]
+    assert archive["recorded_only"] and archive["compared_commit"] is None
+    assert claim["quote"]["text"] == EVIDENCE and archive["refresh_arguments"] is None
+    assert "--recorded cannot be combined" in cli(
+        "council", "inspect", council, "--sealed-sources", "--against", "HEAD^", "--json", expect=2,
+    )
+
+    with terminal("--record-turns") as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(b"/council history --workspace\r")
+        peer.terminal(QUESTION.encode())
+        peer.send(b"\r")
+        peer.terminal(b"Inspect round 1 sources")
+        peer.send(b"\x1b[B" * 3 + b"\r")
+        peer.terminal(b"Council evidence", b"Back to decision memo", EVIDENCE.encode())
+        peer.send(b"\x1b[F\r")
+        peer.terminal(b"Council decision memo")
+        peer.send(b"\x1b")
+        peer.terminal(QUESTION.encode())
+        peer.send(b"\x1b")
+        peer.terminal(b"Enter sends")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=15) == 0
+    assert len(script.requests) == 1

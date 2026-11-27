@@ -1720,13 +1720,14 @@ def inspect_evidence(
     number: int | None = typer.Option(None, "--round", min=1),
     json_output: bool = typer.Option(False, "--json", help="Print the same read-only evidence as JSON."),
     recorded_only: bool = typer.Option(False, "--recorded", help="Show the archived passages without opening the source store."),
+    sealed_sources: bool = typer.Option(False, "--sealed-sources", help="Open the archived passages granted to the sealed round."),
     claims: list[str] = typer.Option([], "--claim", help="Select two claim IDs from this sealed round, in display order."),
 ) -> None:
     """Open the sealed round's claim and source comparison in AVUI."""
     try:
         snapshot = inspect_sources(
             council_id, against, allow_source, number, replace, recorded_only=recorded_only,
-            against_index=against_index, config_path=(ctx.obj or {}).get("config_path"),
+            sealed_sources=sealed_sources, against_index=against_index, config_path=(ctx.obj or {}).get("config_path"),
         )
         snapshot = select_claim_pair(snapshot, claims)
         if json_output:

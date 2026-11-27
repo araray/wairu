@@ -739,15 +739,16 @@ def _source_arguments(report, allow_source, replace):
 
 def inspect_sources(
     council_id, against, allow_source, number, replace, *,
-    recorded_only=False, against_index=None, config_path=None, stop=None,
+    recorded_only=False, sealed_sources=False, against_index=None, config_path=None, stop=None,
 ):
     """Project one sealed round, preserving the comparison's disclosure and approval scope."""
     from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
 
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
+    recorded_only = recorded_only or sealed_sources
     report, successor = prepare_comparison(
         council_id, events, against, allow_source, number, replace, recorded_only=recorded_only,
-        against_index=against_index, config_path=config_path, stop=stop,
+        sealed_sources=sealed_sources, against_index=against_index, config_path=config_path, stop=stop,
     )
     packet = packet_at(events, report["seal_seq"])
     passages = _visible_passages(report, packet, successor["packet"])
@@ -1015,7 +1016,7 @@ def _comparison_index_id(packet, against, against_index):
 
 def prepare_comparison(
     council_id, events, against, allow_source, number, replace, *, recorded_only=False,
-    against_index=None, config_path=None, stop=None,
+    sealed_sources=False, against_index=None, config_path=None, stop=None,
 ):
     """Freeze the successor from exactly the source bytes inspected in the comparison."""
     seals = [
@@ -1031,9 +1032,12 @@ def prepare_comparison(
     if not packet:
         raise ValueError("This council has no recorded source passages")
     results = _sealed_ballots(events, number, seal["seq"])
-    grants = _comparison_grants(packet, allow_source)
     if recorded_only and (against != "HEAD" or against_index is not None or replace):
         raise ValueError("--recorded cannot be combined with --against, --against-index or --replace")
+    if sealed_sources and not recorded_only:
+        raise ValueError("Sealed source grants require archived inspection")
+    grants = (_comparison_grants(packet, allow_source) if allow_source or not sealed_sources
+              else {(source_origin(row), row["source"]) for row in packet["entries"].values()})
     replacements = _replacements(replace, packet, grants)
     mixed = mixed_sources(packet)
     workspace = packet["schema"] == WORKSPACE_SCHEMA
