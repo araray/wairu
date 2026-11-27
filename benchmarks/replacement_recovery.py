@@ -105,8 +105,11 @@ def reopen_wairu(command, flags, env, root, script, killed, timeout):
     try:
         config.write_text(original.replace('/v1"', '/changed/v1"'))
         changed = call("changed", resume_flags[:-2])
+        refusal = json.loads(changed[2])
         if (
-            changed[0] != 1 or json.loads(changed[2]).get("state") != "provider_retry_changed"
+            changed[0] != 1 or changed[1] or refusal.get("turn_id") != ident
+            or refusal.get("state") not in {"provider_retry_changed", "contract_changed"}
+            or "provider configuration changed" not in refusal.get("detail", "")
             or len(script.requests) != requests_at_pause
         ):
             raise ValueError("A changed provider configuration did not stop before dispatch")

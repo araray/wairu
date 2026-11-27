@@ -6,7 +6,6 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
-import hashlib
 import json
 import os
 import pty
@@ -47,6 +46,8 @@ class ApprovalScript(fixture.CodingScript):
         self.operator_manifest = None
         self.reported_edit = None
         self.edit_events = None
+        self.before_undo = None
+        self.undo_verified = False
         self.steps[2][1]["command"] = "python3 -B verify.py"
         if arm == "deepseek":
             for _, args in self.steps[1:]:
@@ -410,6 +411,14 @@ def terminal_arm(arm, command, env, root, script, before, before_git, decision, 
                 or (effects and effects[0]["seq"] <= receipt["seq"])):
                 raise ValueError("Wairu did not settle one decision at the recovered edit boundary")
             script.interruption["decision_sequence"] = receipt["seq"]
+        if arm == "wairu" and decision == "allow" and not script.change_after_review:
+            script.before_undo = fixture.grade(script.workspace, before, expected_artifacts=(script.counter.name,))
+            peer.send(b"/undo\r")
+            peer.terminal(b"Reverted edit_file on")
+            expected = {**before, script.counter.name: script.before_undo["after"][script.counter.name]}
+            script.undo_verified = (
+                fixture.snapshot(script.workspace) == expected and fixture.git_state(script.workspace) == before_git
+            )
 
 
 def sdk_arm(command, env, root, script, before, before_git, decision, timeout, *, restart):
@@ -475,25 +484,6 @@ def sdk_arm(command, env, root, script, before, before_git, decision, timeout, *
             raise ValueError("Settled SDK turn did not publish the expected final answer")
 
 
-def wairu_undo_receipt(workspace):
-    receipt = workspace / ".wairu" / "undo" / "1-edit_file"
-    paths = [receipt.parent.parent, receipt.parent, receipt, receipt / "meta.json", receipt / "pre_image"]
-    if any(path.is_symlink() for path in paths):
-        return ()
-    expected_hash = hashlib.sha256(fixture.EXPECTED.encode()).hexdigest()
-    try:
-        if (receipt / "pre_image").read_bytes() != fixture.ORIGINAL.encode():
-            return ()
-        if json.loads((receipt / "meta.json").read_text()) != {
-            "path": str(workspace / "quote.py"), "tool": "edit_file", "existed": True,
-            "expected_post": f"sha256:{expected_hash}",
-        }:
-            return ()
-    except (OSError, ValueError):
-        return ()
-    return tuple(path.relative_to(workspace).as_posix() for path in paths)
-
-
 def run_arm(arm, command, build, root, timeout, *, cut):
     change_after_review = cut == "changed-after-review"
     decision = "allow" if change_after_review else cut.removeprefix("pending-")
@@ -523,11 +513,10 @@ def run_arm(arm, command, build, root, timeout, *, cut):
             client_error = str(exc)
 
     (root / "requests.json").write_text(json.dumps(script.requests, indent=2) + "\n")
-    undo = wairu_undo_receipt(workspace) if arm == "wairu" and decision == "allow" else ()
     verifier = counter.read_bytes().splitlines() if counter.is_file() and not counter.is_symlink() else []
     verifier_once = verifier == [b"verified"]
-    artifacts = (*undo, counter.name) if decision == "allow" and verifier_once else undo
-    result = fixture.grade(workspace, before, expected_artifacts=artifacts)
+    artifacts = (counter.name,) if decision == "allow" and verifier_once else ()
+    result = script.before_undo or fixture.grade(workspace, before, expected_artifacts=artifacts)
     checked = {
         "explicit_pre_effect_decision": bool(script.decisions),
         "visible_final_answer": client_error is None,
@@ -560,7 +549,7 @@ def run_arm(arm, command, build, root, timeout, *, cut):
                        verifier_once=verifier_once, verifier_approved=len(script.decisions) == 2,
                        expected_steps=tuple(script.checks) == fixture.MAIN_STEPS)
         if arm == "wairu":
-            checked["verified_undo_receipt"] = bool(undo)
+            checked["verified_undo"] = script.undo_verified
     else:
         checked.update(unchanged_workspace=not result["changed"], no_verifier=not verifier,
                        native_denial=script.denied_feedback, expected_steps=script.checks == ["read", "edit", "edit_declined"])
