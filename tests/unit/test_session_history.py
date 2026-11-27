@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -47,6 +48,40 @@ def add_turn(journal, parent, prompt, response=None, *, workspace="/repo", archi
         journal.append(**args, expected_tail=tail, command="end", kind="turn.archived" if archived else "turn.closed",
                        body={"response": response, **({"session_id": native_id} if native_id else {})})
     return ident
+
+
+@pytest.mark.asyncio
+async def test_workspace_status_reports_pending_recovery_in_cli_and_chat(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+    from wairu.repl.usage_stats import status_rows
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    runner = CliRunner()
+
+    def cli_status():
+        result = runner.invoke(app, ["status", "--workspace", "--json"])
+        assert result.exit_code == 0, result.output
+        return json.loads(result.stdout)
+
+    assert cli_status()["conversations"] == 0
+    assert not journal.path.exists()
+    workspace = str(tmp_path.resolve())
+    pending = add_turn(journal, "older", "Private pending prompt", workspace=workspace)
+    add_turn(journal, "foreign", "Another checkout", workspace="/elsewhere")
+    add_turn(journal, "newer", "Private settled prompt", "Private answer", workspace=workspace)
+    latest = add_turn(journal, "newer", "Another turn", "Another answer", workspace=workspace)
+    report = cli_status()
+    assert report["conversations"] == 2 and report["pending_conversations"] == 1
+    assert report["latest"]["latest_turn_id"] == latest
+    assert report["latest_pending"]["resume_turn_id"] == pending
+    assert "Private" not in str(report)
+    rows = dict(await status_rows(None, "workspace"))
+    assert rows["Recorded conversations"] == "2"
+    assert rows["Reopen pending turn"] == f"wairu run --resume-turn {pending}"
 
 
 def test_offline_display_reads_settled_prompt_and_reply_before_the_selected_turn(tmp_path):

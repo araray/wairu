@@ -1132,7 +1132,8 @@ def status(
     check_provider: Optional[str] = typer.Option(None, "--check-provider", metavar="INSTANCE[:MODEL]",
                                                 help="Query a configured model catalog without running inference"),
     check_chat: bool = typer.Option(False, "--check-chat", help="Make a bounded chat request with --check-provider"),
-    as_json: bool = typer.Option(False, "--json", help="Print provider diagnostics as JSON"),
+    workspace: bool = typer.Option(False, "--workspace", help="Show recorded conversations and pending work in this checkout"),
+    as_json: bool = typer.Option(False, "--json", help="Print provider or workspace status as JSON"),
 ) -> None:
     """
     Show system status.
@@ -1154,7 +1155,7 @@ def status(
     config_path = ctx.obj.get("config_path") if ctx.obj else None
     try:
         if check_provider is not None:
-            if providers or provider is not None or verbose:
+            if providers or provider is not None or verbose or workspace:
                 raise ValueError("Use --check-provider with optional --check-chat and --json.")
             import asyncio
             import json
@@ -1169,9 +1170,11 @@ def status(
             return
         if check_chat:
             raise ValueError("--check-chat requires --check-provider INSTANCE[:MODEL].")
-        status_command(config=config_path, verbose=verbose, providers_only=providers, provider=provider, as_json=as_json)
+        status_command(config=config_path, verbose=verbose, providers_only=providers, provider=provider,
+                       as_json=as_json, workspace_only=workspace)
     except ValueError as exc:
-        raise typer.BadParameter(str(exc), param_hint="--provider" if check_provider is None else "--check-provider") from exc
+        hint = "--workspace" if workspace else "--provider"
+        raise typer.BadParameter(str(exc), param_hint=hint if check_provider is None else "--check-provider") from exc
 
 
 @app.command(name="goal")

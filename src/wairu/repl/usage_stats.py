@@ -186,6 +186,19 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     recorded = getattr(session, "_record_coding_turns", False) is True
     if args.strip():
         action = args.split(maxsplit=1)[0].casefold()
+        if action == "workspace":
+            from wairu.sessions.journal import default_journal
+            from wairu.sessions.session_history import workspace_conversation_rows, workspace_conversation_status
+
+            if len(args.split()) != 1:
+                raise ValueError("Use /status workspace.")
+            try:
+                report = await asyncio.to_thread(
+                    workspace_conversation_status, default_journal(), str(Path.cwd().resolve()),
+                )
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                raise ValueError("Could not read the local conversation journal.") from exc
+            return workspace_conversation_rows(report)
         if action in {"attempts", "latency"}:
             return await _provider_attempt_history(session, args, summarize=action == "latency")
         if action == "routes":
@@ -365,6 +378,8 @@ def status_title(args: str) -> str:
         return "Provider Latency"
     if fields and fields[0].casefold() == "routes":
         return "Route Health"
+    if fields and fields[0].casefold() == "workspace":
+        return "Workspace Conversations"
     return "Provider Status" if fields else "Session Status"
 
 

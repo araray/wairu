@@ -593,9 +593,10 @@ class REPLCommandHandler:
             console.print("[yellow]Goal manager not available[/yellow]")
 
     @command(
-        "status", aliases=("s",), options=("attempts", "latency", "providers", "routes"),
+        "status", aliases=("s",), options=("attempts", "latency", "providers", "routes", "workspace"),
         help=(
             "Show session status, provider setup or recent route outcomes\n"
+            "/status workspace    Show saved conversations and pending work in this checkout\n"
             "/status providers [INSTANCE]\n"
             "/status routes [pool:NAME|lane:NAME|TARGET]    Current llmcore router health and configured destinations\n"
             "/status attempts [INSTANCE] [--limit N]\n"

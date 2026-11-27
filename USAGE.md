@@ -5622,12 +5622,16 @@ wairu goal clear
 
 ```bash
 wairu status [--verbose/-V]
+wairu status --workspace [--json]
 wairu status --providers
 wairu status --provider openai --json
 wairu status --check-provider openrouter:team/chat-model --json
 ```
 
 The full report includes configuration, providers, storage and sessions.
+Use `wairu status --workspace` or `/status workspace` in the terminal for the
+current checkout's recorded conversation count, pending work and recovery
+command. This view reads the local journal and makes no provider calls.
 `--providers` shows just the provider inventory, `--provider INSTANCE` filters
 it, and `--json` emits that inventory as JSON. Use
 `/status providers [INSTANCE]` in the terminal to include the selected session

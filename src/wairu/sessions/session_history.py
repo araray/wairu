@@ -332,6 +332,52 @@ def session_search_args(arguments: str | None) -> tuple[str | None, bool]:
     return (arguments or "").strip() or None, False
 
 
+def workspace_conversation_status(journal, workspace: str) -> dict:
+    """Summarize resumable conversations from a single local journal snapshot."""
+    statement = _TURNS + """
+        SELECT session_id, latest_turn_id, resume_turn_id, state, updated_at,
+               count(*) OVER () AS conversations,
+               count(CASE WHEN state='pending' THEN 1 END) OVER () AS pending_conversations
+        FROM summaries ORDER BY position DESC
+    """
+    report = {"workspace": workspace, "conversations": 0, "pending_conversations": 0,
+              "latest": None, "latest_pending": None}
+    try:
+        with journal.transaction() as db:
+            rows = db.execute(statement, {"workspace": workspace, "parent": None, "through": 2**63 - 1})
+            first = rows.fetchone()
+            if first is None:
+                return report
+            for key in ("conversations", "pending_conversations"):
+                report[key] = first[key]
+            report["latest"] = _status_conversation(first)
+            if report["pending_conversations"]:
+                pending = first if first["state"] == "pending" else next(row for row in rows if row["state"] == "pending")
+                report["latest_pending"] = _status_conversation(pending)
+    except (FileNotFoundError, UninitializedJournal):
+        pass
+    return report
+
+
+def _status_conversation(row) -> dict:
+    return {key: row[key] for key in ("session_id", "latest_turn_id", "resume_turn_id", "state", "updated_at")}
+
+
+def workspace_conversation_rows(report: dict) -> list[tuple[str, str]]:
+    rows = [
+        ("Workspace", _CONTROL.sub("", report["workspace"])),
+        ("Recorded conversations", str(report["conversations"])),
+        ("Conversations with pending turns", str(report["pending_conversations"])),
+    ]
+    if latest := report["latest"]:
+        rows.append(("Latest conversation", f"{_CONTROL.sub('', latest['session_id'])} · {latest['state']}"))
+    if pending := report["latest_pending"]:
+        turn = _CONTROL.sub("", pending["resume_turn_id"])
+        rows.append(("Turn in latest pending conversation", turn))
+        rows.append(("Reopen pending turn", f"wairu run --resume-turn {turn}"))
+    return rows
+
+
 def browse_sessions(journal, workspace: str, *, query: str | None = None, role: str = "any",
                     since: str | None = None, before: str | None = None, cursor: str | None = None,
                     limit: int = 20, by_turn: bool = False) -> dict:

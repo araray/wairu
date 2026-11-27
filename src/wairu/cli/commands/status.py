@@ -16,6 +16,7 @@ Usage:
 import json
 import logging
 import platform
+import sqlite3
 from pathlib import Path
 from typing import Optional
 
@@ -35,8 +36,14 @@ def status_command(
     providers_only: bool = False,
     provider: str | None = None,
     as_json: bool = False,
+    workspace_only: bool = False,
 ) -> None:
     """Show local system status or inspect the provider inventory."""
+    if workspace_only:
+        if providers_only or provider is not None or verbose:
+            raise ValueError("Use --workspace with optional --json.")
+        _display_session_status(as_json=as_json)
+        return
     from wairu.provider_status import provider_status
 
     view = provider_status(config, instance=provider)
@@ -52,7 +59,7 @@ def status_command(
     _display_config_status(config)
     _display_provider_status(view)
     _display_storage_status(verbose)
-    _display_session_status(verbose)
+    _display_session_status()
     if verbose:
         _display_resource_status()
 
@@ -182,24 +189,28 @@ def _display_storage_status(verbose: bool) -> None:
     console.print()
 
 
-def _display_session_status(verbose: bool) -> None:
-    """Display active session status."""
-    from pathlib import Path
+def _display_session_status(*, as_json: bool = False) -> None:
+    """Display the recorded conversations available to reopen in this checkout."""
+    from rich.text import Text
 
-    table = Table(title="Sessions", box=None)
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.session_history import workspace_conversation_rows, workspace_conversation_status
+
+    try:
+        report = workspace_conversation_status(default_journal(), str(Path.cwd().resolve()))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        if as_json:
+            raise ValueError("Could not read the local conversation journal.") from exc
+        console.print("Could not read the local conversation journal.", style="yellow")
+        return
+    if as_json:
+        print(json.dumps(report))
+        return
+    table = Table(title="Workspace conversations", box=None)
     table.add_column("Property", style="cyan")
-    table.add_column("Value", style="green")
-
-    # Check session directory
-    session_dir = Path.home() / ".local" / "share" / "wairu" / "sessions"
-    if session_dir.exists():
-        sessions = list(session_dir.glob("*.json"))
-        table.add_row("Session directory", str(session_dir))
-        table.add_row("Saved sessions", str(len(sessions)))
-    else:
-        table.add_row("Session directory", "[dim]Not created yet[/dim]")
-        table.add_row("Saved sessions", "0")
-
+    table.add_column("Value")
+    for label, value in workspace_conversation_rows(report):
+        table.add_row(Text(label), Text(value))
     console.print(table)
     console.print()
 
