@@ -2158,7 +2158,19 @@ Recorded turns keep the preset, bound routes and role digests. `wairu swarm
 status` and the attached AVUI graph show the selected profile for each fresh
 worker. A continued worker carries its admitted role and route.
 
+Use `/swarm pick` to enable foreground workers for the conversation. Choose a
+configured preset, one specialist role, or the standard worker. AVUI shows
+the selected roster and routes as you move through the list. Enter applies
+the selection and Esc cancels. The classic terminal uses a numbered list.
+Options such as `/swarm pick --budget BUDGET_ID` apply to the same grant.
+The picker pins the selected preset or role revision before applying it.
+
 ### Give swarm workers different review roles
+
+The bundled **Code explorer** traces entry points and callers.
+The **Implementation planner** reads the current code and proposes an ordered
+change and verification plan. Both use the same scoped readers as the recovery
+and regression reviewers.
 
 Run `wairu swarm roles` to list the installed review roles. In a lite session use
 `/swarm roles` to see which ones its current readers can support. Inspect a single

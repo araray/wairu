@@ -3,6 +3,7 @@
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -11,6 +12,8 @@ from wairu.sessions.journal import SessionJournal
 
 REGRESSION = "wairu/subagents/roles/regression"
 RECOVERY = "wairu/subagents/roles/recovery"
+EXPLORE = "wairu/subagents/roles/explore"
+PLAN = "wairu/subagents/roles/plan"
 
 
 def test_swarm_preset_browser_lists_valid_and_unavailable_options():
@@ -26,6 +29,42 @@ def test_swarm_preset_browser_lists_valid_and_unavailable_options():
     saved = valid[1]
     settings["presets"]["audit"]["workers"]["reviewer"]["route"] = "openrouter:thinkingmachines/inkling-2-mini"
     assert resolve_swarm_preset(settings, None, f"audit@{saved['sha256']}") == saved
+
+
+async def test_classic_swarm_picker_grants_the_exact_explorer_role(monkeypatch, capsys):
+    from wairu.repl.commands import REPLCommandHandler
+    from wairu.repl.swarm_picker import inspect_swarm_choices
+    from wairu.sessions.swarm_roles import bind_worker, worker_info
+
+    def inspect(selector=None):
+        reader = SimpleNamespace(rune_id="wairu/tools/read_file_lines")
+        return worker_info(None, selector, scoped=[(reader, None)])
+
+    swarm = SimpleNamespace(runtime=None, inspect_roles=inspect, enabled=False, budget_id=None, allow_fork=False)
+    applied = []
+
+    def enable(enabled, **options):
+        swarm.enabled = enabled
+        applied.append(options)
+
+    swarm.set_enabled = enable
+    session = SimpleNamespace(
+        _swarm=swarm, active_engine="lite", _wairu_config_section=lambda name: {},
+    )
+    catalog, options = inspect_swarm_choices(session, "--member-timeout 20")
+    number, selected = next((str(index), row) for index, row in enumerate(catalog, 1) if EXPLORE in row.label)
+    assert any(PLAN in row.label and not row.problem for row in catalog)
+    assert "Code explorer" in selected.label and not applied
+
+    async def choose(prompt):
+        return number
+
+    monkeypatch.setattr("prompt_toolkit.PromptSession", lambda: SimpleNamespace(prompt_async=choose))
+    assert await REPLCommandHandler(session).handle("/swarm pick --member-timeout 20")
+    expected = f"{EXPLORE}@{bind_worker(None, EXPLORE).sha256}"
+    assert applied == [{"allow_fork": False, "budget_id": None, "roles": [expected], "member_timeout_seconds": 20}]
+    assert "Local swarm on." in capsys.readouterr().out
+    assert options == ("--member-timeout", "20")
 
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["default-buffered", "mixed-guarded"])
@@ -110,8 +149,13 @@ def test_swarm_preset_pins_role_and_route_through_pending_approval(tmp_path, mon
             options = f" --budget {budget}"
         with tty("initial", *terminal, "--record-turns", "--session", "owner") as peer:
             peer.terminal(b"Enter sends")
-            peer.send(f"/swarm on --preset {selector}{options}\r".encode())
+            peer.send(f"/swarm pick{options}\r".encode())
+            peer.terminal(b"Choose foreground swarm workers")
+            peer.send(b"\x1b[B")
+            peer.terminal(b"regression (default)")
+            peer.send(b"\r")
             peer.terminal(b"Local swarm on.")
+            assert script.requests == []
             peer.send(PROMPT.encode() + b"\r")
             peer.terminal(b"/allow 1")
             assert len(script.requests) == 1 and cli("swarm", "list") == []

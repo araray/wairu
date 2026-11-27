@@ -219,6 +219,7 @@ class WairuAvui:
         self.session_browser = None
         self.rewind_view = None
         self.settings_view = None
+        self.swarm_picker = None
         self.recovery_view = None
         self.council_retry_view = None
         self.council_history = None
@@ -540,6 +541,9 @@ class WairuAvui:
         elif self.swarm_launch_view is not None:
             done(False, "Finish or close the review swarm draft")
             return
+        elif self.swarm_picker is not None:
+            done(False, "Finish or close the swarm picker")
+            return
         elif token == "editor":
             args = command.split(maxsplit=1)
             try:
@@ -707,6 +711,15 @@ class WairuAvui:
             if problem := self._open_questions():
                 done(False, problem)
                 return
+        elif token == "swarm" and command.casefold().split()[1:2] == ["pick"]:
+            if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
+                done(False, "Finish the current inspection before choosing workers")
+                return
+            if self._queue_busy() or (self.turn is not None and not self.turn.done()):
+                done(False, "Finish the current turn before choosing workers")
+                return
+            _, _, *args = command.split(maxsplit=2)
+            self.inspection = asyncio.create_task(self._open_swarm_picker(args[0] if args else ""))
         elif token in {"tasks", "task"} or command.casefold() == "/swarm":
             from wairu.sessions.swarm_job_notices import parse_review_history_args
 
@@ -1129,6 +1142,9 @@ class WairuAvui:
             return True
         if self.settings_view is not None:
             asyncio.get_running_loop().call_soon(self._close_settings)
+            return True
+        if self.swarm_picker is not None:
+            asyncio.get_running_loop().call_soon(self._close_swarm_picker)
             return True
         if self.side_chat is not None:
             task = self.side_chat.task
@@ -1585,7 +1601,8 @@ class WairuAvui:
                                                 self.trace_browser, self.attempt_history, self.turn_diff_view, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
-                                                self.settings_view, self.recovery_view, self.council_retry_view, self.rewind_view,
+                                                self.settings_view, self.swarm_picker, self.recovery_view,
+                                                self.council_retry_view, self.rewind_view,
                                                 self.swarm_launch_view, self.swarm_comparison, self.swarm_assignment, self.swarm_history,
                                                 self.swarm_roster, self.council_history, self.artifact_browser,
                                                 self.artifact_library, self.followup_editor))
@@ -1945,6 +1962,33 @@ class WairuAvui:
     def _close_settings(self):
         if self.settings_view is not None and self.surface.tree is not None:
             view, self.settings_view = self.settings_view, None
+            self._unmount_view(view)
+
+    async def _open_swarm_picker(self, args):
+        from wairu.repl.swarm_picker import inspect_swarm_choices
+        from wairu.tui.swarm_picker import SwarmPicker
+
+        try:
+            choices, options = await asyncio.to_thread(inspect_swarm_choices, self.session, args)
+            if not self._closing:
+                view = SwarmPicker(choices, options, self._enable_swarm_choice)
+                self._mount_view(view, view.selection)
+                self.swarm_picker = view
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self._show_report(plain_output(str(exc)), TranscriptStatus.FAILED)
+
+    def _enable_swarm_choice(self, view, args):
+        if self._closing or self.swarm_picker is not view:
+            return
+        if self._queue_busy() or (self.turn is not None and not self.turn.done()):
+            view.hint.set_text("Finish the current turn before enabling workers")
+            return
+        self._close_swarm_picker()
+        self.turn = asyncio.create_task(self._process(f"/swarm {args}"))
+
+    def _close_swarm_picker(self):
+        if self.swarm_picker is not None and self.surface.tree is not None:
+            view, self.swarm_picker = self.swarm_picker, None
             self._unmount_view(view)
 
     def _job_access(self):
@@ -2353,6 +2397,12 @@ class WairuAvui:
             context.prevent_default()
             context.stop_propagation()
             asyncio.get_running_loop().call_soon(self._close_settings)
+            return
+        if key in ("Esc", "Escape") and self.swarm_picker is not None:
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            asyncio.get_running_loop().call_soon(self._close_swarm_picker)
             return
         if key in ("Esc", "Escape") and self.followup_editor is not None:
             context.mark_handled()

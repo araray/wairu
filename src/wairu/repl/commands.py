@@ -2287,6 +2287,7 @@ class REPLCommandHandler:
             "/swarm on [--preset NAME] [--fork] [--peer-messages] [--peer-group ID] [--board ID] [--accept-retries] "
             "[--accept-wakes] [--budget ID] [--guarded-stream] [--nested-reviewers N] [--nested-depth D] [--member-timeout SECONDS] "
             "[--route INSTANCE:MODEL|pool:NAME] [--role ROLE] [--worktree ASSIGNMENT] [--code-index COLLECTION[@GENERATION]] | off\n"
+            "/swarm pick [ON_OPTIONS]    Choose a foreground worker preset or review role\n"
             "/swarm presets [NAME] | roles [ID]\n"
             '/swarm launch [--task "PROMPT"] [--continue-worker WORKER "INSTRUCTION"] [--draft]\n'
             "/swarm stop MEMBER [MEMBER …] | stop all | steer MEMBER TEXT | broadcast TEXT | address WORKER\n"
@@ -2308,7 +2309,7 @@ class REPLCommandHandler:
         ),
         options=(
             "address", "assignment", "brief", "broadcast", "commit", "compare", "continue", "diff", "find", "follow",
-            "launch", "lineage", "list", "off", "on", "pause", "presets", "recover", "result", "resume", "retry", "roles",
+            "launch", "lineage", "list", "off", "on", "pause", "pick", "presets", "recover", "result", "resume", "retry", "roles",
             "status", "steer", "stop", "task", "timeline", "tree", "usage", "watch",
         ),
     )
@@ -2316,6 +2317,30 @@ class REPLCommandHandler:
         swarm = getattr(self.session, "_swarm", None)
         choice = args.strip().lower()
         fields = args.strip().split(maxsplit=1)
+        if fields and fields[0].casefold() == "pick":
+            from prompt_toolkit import PromptSession
+
+            from wairu.repl.swarm_picker import inspect_swarm_choices
+
+            try:
+                choices, options = await asyncio.to_thread(
+                    inspect_swarm_choices, self.session, fields[1] if len(fields) > 1 else "",
+                )
+                for index, worker in enumerate(choices, 1):
+                    console.print(Text(f"  {index}. {worker.label}" + (" · unavailable" if worker.problem else "")))
+                selection = (await PromptSession().prompt_async("Worker (Enter cancels)> ")).strip()
+                if not selection:
+                    return True
+                if not selection.isascii() or not selection.isdecimal() or len(selection) > 6 or not 1 <= int(selection) <= len(choices):
+                    raise ValueError("Choose a worker by number.")
+                selected = choices[int(selection) - 1]
+                arguments = selected.enable_arguments(options)
+            except (EOFError, KeyboardInterrupt):
+                return True
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                console.print(Text(str(exc), style="yellow"))
+                return True
+            return await self._cmd_swarm(arguments)
         if fields and (
             fields[0].lower() in {
                 "assignment", "brief", "commit", "compare", "continue", "diff", "find",
