@@ -4,9 +4,9 @@ import argparse
 import shlex
 from pathlib import Path
 
-WORKTREE_OPTIONS = ("diff", "list", "prepare", "review", "show", "verification", "verify", "verify-profile")
+WORKTREE_OPTIONS = ("diff", "land", "list", "prepare", "review", "show", "verification", "verify", "verify-profile")
 WORKTREE_HELP = (
-    "Review and prepare committed changes in a managed worktree\n"
+    "Review and integrate committed changes in a managed worktree\n"
     "/worktree [list] | show ID\n"
     "/worktree diff ID [--base SHA --head SHA] [--path PATH] [--operation N] [--page N]\n"
     "/worktree verify ID BASE HEAD [--timeout SECONDS] [--run-id ID] -- COMMAND [ARGS...]\n"
@@ -14,7 +14,8 @@ WORKTREE_HELP = (
     "/worktree verification ID RUN\n"
     "/worktree review ID BASE HEAD approve|changes-requested [--verification N] [--council ID]\n"
     "  Repeat --verification or --check as needed. Optional --reviewer NAME and --council-seat SEAT.\n"
-    "/worktree prepare ID REVIEW_SEQUENCE"
+    "/worktree prepare ID REVIEW_SEQUENCE\n"
+    "/worktree land ID REVIEW_SEQUENCE [--apply DIGEST | --abort DIGEST]"
 )
 
 
@@ -31,7 +32,7 @@ def _options(terms, syntax, **flags):
     return options
 
 
-def worktree_report(arguments):
+def worktree_report(arguments, *, stop=None):
     from wairu.sessions.journal import default_journal
     from wairu.sessions.worktrees import Worktrees
 
@@ -42,7 +43,11 @@ def worktree_report(arguments):
         rows = manager.list()
         return "\n".join(f"{row['assignment']} · {row['state']} · {row['path']}" for row in rows) or "No managed worktrees."
     if action == "show" and len(terms) == 1:
-        return _show(manager.show(terms[0]))
+        from wairu.sessions.tower import Tower
+        from wairu.sessions.tower_landing import landing_progress
+
+        row = manager.show(terms[0])
+        return _show(row, landing_progress(Tower(manager), assignment=terms[0]).get(terms[0]))
     if action == "verification" and len(terms) == 2:
         from wairu.sessions.session_redaction import redact_known_secrets
 
@@ -56,7 +61,13 @@ def worktree_report(arguments):
         assignment, review = terms[0], int(terms[1])
         report = manager.prepare(assignment, review)
         manager.prepared_landing(assignment, review)
-        return _publication(report)
+        from wairu.sessions.tower import Tower
+
+        _, members = Tower(manager)._snapshot()
+        command = "/tower" if assignment in members else "/worktree"
+        return f"{_publication(report)}\nIntegrate · {command} land {assignment} {review}"
+    if action == "land":
+        return _land(manager, terms, stop=stop)
     if action == "review":
         return _review(manager, terms)
     if action == "verify":
@@ -68,6 +79,30 @@ def worktree_report(arguments):
         options = _options(terms[3:], syntax, round_id={})
         return _round(manager.verify_profile(*terms[:3], options.round_id))
     raise ValueError("Use /help worktree for command arguments.")
+
+
+def _land(manager, terms, *, stop):
+    from wairu.sessions.tower_landing import integration_command
+
+    syntax = "Use /worktree land ID REVIEW_SEQUENCE [--apply DIGEST | --abort DIGEST]."
+    if len(terms) not in (2, 4) or not terms[1].isascii() or not terms[1].isdecimal():
+        raise ValueError(syntax)
+    assignment, sequence, *action = terms
+    if action and action[0] not in {"--apply", "--abort"}:
+        raise ValueError(syntax)
+    result = manager.land(assignment, int(sequence), action[1] if action else None,
+                          abort=action[:1] == ["--abort"], stop=stop)
+    if result["state"] == "preview":
+        return "\n".join((f"Worktree integration · {result['target']}", f"Checkout {result['checkout']}",
+                          f"Base {result['base']}", f"Reviewed commit {result['head']}",
+                          f"Changes {', '.join(result['paths'])}", "",
+                          integration_command(result, result["digest"])))
+    if result["state"] == "aborted":
+        if reason := result.get("reason"):
+            return f"Integration released. Inspect the current target checkout.\n{reason}"
+        return "Worktree integration aborted."
+    return (f"Integrated {result['head']} into {result['target']}\n"
+            f"Review #{result['review']} · worktree {assignment}")
 
 
 def _review(manager, terms):
@@ -112,7 +147,7 @@ def _publication(report):
             f"Target {report['target']}\nBase {report['base']}\nHead {report['head']}")
 
 
-def _show(row):
+def _show(row, landing):
     assignment, base, head = row["assignment"], row["target_head"], row["head"]
     dirty = " · uncommitted changes" if row["dirty"] else ""
     lines = [f"Worktree {assignment} · {row['state']}{dirty}", f"Checkout {row['path']}",
@@ -136,4 +171,10 @@ def _show(row):
     if row["prepared"]:
         latest = row["prepared"][-1]
         lines.append(f"Saved publication · {latest['branch']} · review #{latest['review_seq']}")
+    if landing:
+        from wairu.sessions.tower_landing import integration_command
+
+        lines.append(f"Integration · {landing['state']} · {landing['head']}")
+        if landing["state"] == "pending":
+            lines.append(integration_command(landing, landing["digest"]))
     return "\n".join(lines)

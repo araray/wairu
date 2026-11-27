@@ -1,4 +1,4 @@
-"""Fast-forward a checked-out Tower base to an exact reviewed candidate."""
+"""Fast-forward a checked-out target to an exact reviewed candidate."""
 
 from __future__ import annotations
 
@@ -43,11 +43,11 @@ def _entries(origin, base, head):
     for metadata, name in zip(records, records, strict=True):
         old_mode, new_mode, old_oid, new_oid, _ = metadata[1:].decode("ascii").split()
         if {old_mode, new_mode} - {"000000", "100644", "100755", "120000"}:
-            raise ValueError("A reviewed path has a Git type Tower cannot safely fast-forward")
+            raise ValueError("A reviewed path has a Git type Wairu cannot safely fast-forward")
         try:
             path = name.decode("utf-8")
         except UnicodeDecodeError as exc:
-            raise ValueError("Tower integration requires UTF-8 Git paths") from exc
+            raise ValueError("Worktree integration requires UTF-8 Git paths") from exc
         result[path] = {"base": [old_mode, old_oid], "head": [new_mode, new_oid]}
     return result
 
@@ -63,7 +63,7 @@ def _related(paths, affected):
 def _require_target(checkout, target):
     current = _git(checkout, "symbolic-ref", "--quiet", "HEAD", allowed=(0, 1)).stdout.removesuffix(b"\n")
     if current != os.fsencode(target):
-        raise ValueError("Run Tower integration from a checkout on the reviewed target branch")
+        raise ValueError("Run integration from a checkout on the reviewed target branch")
     admin = _git_path(checkout, "--absolute-git-dir")
     for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START", "rebase-apply",
                  "rebase-merge", "sequencer", "index.lock"):
@@ -149,23 +149,29 @@ def _write_phase(checkout, plan, before, after):
         raise ValueError("Git did not stage the intended checkout state")
 
 
-def _plan(tower, assignment, review):
+def _plan(tower, assignment, review, *, standalone):
     state, members = tower._snapshot()
-    if assignment not in members:
-        raise ValueError("Select an enrolled Tower worktree assignment")
-    artifact = artifact_origin(tower, assignment)
-    if artifact:
-        if review != ARTIFACT_REVIEW:
-            raise ValueError(f"Use /tower artifact {artifact[0]} {artifact[1]} to accept this deliverable")
-        candidate = artifact_candidate(tower, assignment, artifact)
-    elif review == ARTIFACT_REVIEW:
-        raise ValueError("Choose a settled Tower artifact assignment")
-    elif review == HANDOFF_REVIEW:
-        candidate = reviewed_candidate(tower, assignment, members[assignment])
-    else:
+    artifact = None
+    if standalone:
+        if assignment in members:
+            raise ValueError("Use /tower land for an enrolled worktree assignment")
         candidate = tower.worktrees.prepared_landing(assignment, review)
-    if candidate["target"] != state["base"]:
-        raise ValueError("Select the assignment's branch as the Tower base before integration")
+    else:
+        if assignment not in members:
+            raise ValueError("Select an enrolled Tower worktree assignment")
+        artifact = artifact_origin(tower, assignment)
+        if artifact:
+            if review != ARTIFACT_REVIEW:
+                raise ValueError(f"Use /tower artifact {artifact[0]} {artifact[1]} to accept this deliverable")
+            candidate = artifact_candidate(tower, assignment, artifact)
+        elif review == ARTIFACT_REVIEW:
+            raise ValueError("Choose a settled Tower artifact assignment")
+        elif review == HANDOFF_REVIEW:
+            candidate = reviewed_candidate(tower, assignment, members[assignment])
+        else:
+            candidate = tower.worktrees.prepared_landing(assignment, review)
+        if candidate["target"] != state["base"]:
+            raise ValueError("Select the assignment's branch as the Tower base before integration")
     path = tower.worktrees.origin
     entries = _entries(path, candidate["base"], candidate["head"])
     if set(entries) != set(candidate["paths"]):
@@ -180,6 +186,7 @@ def _plan(tower, assignment, review):
             AND json_extract(first.body,'$.review')=?""",
             (tower.workspace, _CATEGORY, assignment, _ABORTED, review)).fetchone()
     return {"version": 1, "tower": tower.coordinator.id, "checkout": str(path),
+            **({"scope": "worktree"} if standalone else {}),
             **candidate, "entries": entries, "attempt": aborted + 1}
 
 
@@ -194,7 +201,7 @@ def _require_idle_target(tower, target):
     if row:
         plan = json.loads(row["body"])
         digest = contract_digest(plan)
-        raise ValueError(f"A Tower integration is pending. Use {integration_command(plan, digest)} "
+        raise ValueError(f"An integration is pending. Use {integration_command(plan, digest)} "
                          "or use --abort with that digest.")
 
 
@@ -203,18 +210,20 @@ def integration_command(plan, digest):
         return f"/tower artifact {artifact['batch']} {artifact['member']} --accept {digest}"
     if plan["review"] == HANDOFF_REVIEW:
         return f"/tower land {plan['assignment']} --apply {digest}"
-    return f"/tower land {plan['assignment']} {plan['review']} --apply {digest}"
+    command = "/worktree" if plan.get("scope") == "worktree" else "/tower"
+    return f"{command} land {plan['assignment']} {plan['review']} --apply {digest}"
 
 
-def preview_landing(tower, assignment, review):
+def preview_landing(tower, assignment, review, *, standalone=False):
     with tower.coordinator.claim(), tower.worktrees.coordinator.claim():
-        if review == HANDOFF_REVIEW:
-            pending = landing_progress(tower).get(assignment, {})
-            if (pending.get("review"), pending.get("state")) == (review, "pending"):
+        if standalone or review == HANDOFF_REVIEW:
+            pending = landing_progress(tower, assignment=assignment).get(assignment, {})
+            if ((pending.get("review"), pending.get("state")) == (review, "pending")
+                    and (pending.get("scope") == "worktree") == standalone):
                 digest = pending["digest"]
                 [opening, *_] = _stream_events(tower, _stream_id(tower, digest))
                 return opening["body"], digest
-        plan = _plan(tower, assignment, review)
+        plan = _plan(tower, assignment, review, standalone=standalone)
         _require_idle_target(tower, plan["target"])
         checkout = Path(plan["checkout"])
         _checkout_phase(checkout, plan, started=False)
@@ -230,7 +239,7 @@ def preview_artifact(tower, assignment, digest=None):
         raise ValueError("Use the digest from an artifact preview")
     with tower.coordinator.claim(), tower.worktrees.coordinator.claim():
         events = _stream_events(tower, _stream_id(tower, digest)) if digest else []
-        plan = events[0]["body"] if events else _plan(tower, assignment, ARTIFACT_REVIEW)
+        plan = events[0]["body"] if events else _plan(tower, assignment, ARTIFACT_REVIEW, standalone=False)
         observed = contract_digest(plan)
         if (plan["assignment"], plan["review"]) != (assignment, ARTIFACT_REVIEW) or (digest and digest != observed):
             raise ValueError("The artifact preview changed")
@@ -317,9 +326,9 @@ def _abort_checkout(checkout, plan, *, started, current):
     return result
 
 
-def apply_landing(tower, assignment, review, digest, *, abort=False, stop=None):
-    if not re.fullmatch(r"[0-9a-f]{64}", digest):
-        raise ValueError("Use the exact digest from the Tower integration preview")
+def apply_landing(tower, assignment, review, digest, *, abort=False, stop=None, standalone=False):
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise ValueError("Use the exact digest from the integration preview")
     stream = _stream_id(tower, digest)
     marker = f"refs/wairu/worktrees/{assignment}/landed/{digest}"
     worktrees = tower.worktrees
@@ -336,21 +345,22 @@ def apply_landing(tower, assignment, review, digest, *, abort=False, stop=None):
 
     with tower.coordinator.claim(), worktrees.coordinator.claim():
         if stop is not None and stop.is_set():
-            raise ValueError("Tower integration cancelled before changing the checkout")
+            raise ValueError("Integration cancelled before changing the checkout")
         events = _stream_events(tower, stream)
         tail = len(events)
         if events:
             plan = events[0]["body"]
-            if (plan["assignment"], plan["review"]) != (assignment, review) or contract_digest(plan) != digest:
+            if ((plan["assignment"], plan["review"]) != (assignment, review) or contract_digest(plan) != digest
+                    or (plan.get("scope") == "worktree") != standalone):
                 raise ValueError("The saved integration belongs to a different assignment or review")
             if events[-1]["kind"] in {_SETTLED, _ABORTED}:
                 return events[-1]["body"]
         else:
             if abort:
                 raise ValueError("There is no admitted integration to abort")
-            plan = _plan(tower, assignment, review)
+            plan = _plan(tower, assignment, review, standalone=standalone)
             if contract_digest(plan) != digest:
-                raise ValueError("The Tower integration preview changed")
+                raise ValueError("The integration preview changed")
             if "artifact" in plan and changes_requested(tower, assignment, plan["head"]):
                 raise ValueError("Changes were requested for this artifact commit. Review a revised commit.")
             _require_idle_target(tower, plan["target"])
@@ -373,11 +383,11 @@ def apply_landing(tower, assignment, review, digest, *, abort=False, stop=None):
                 return result
             if current != base:
                 raise ValueError("The target advanced while integration was pending. Release it with --abort and the same digest.")
-            if _plan(tower, assignment, review) != plan:
+            if _plan(tower, assignment, review, standalone=standalone) != plan:
                 raise ValueError("The reviewed worktree changed before integration")
             with _prepared_refs(checkout, target, base, head, plan["pins"], marker):
                 if stop is not None and stop.is_set():
-                    raise ValueError("Tower integration paused before changing the checkout. Reuse the same digest to resume.")
+                    raise ValueError("Integration paused before changing the checkout. Reuse the same digest to resume.")
                 if _checkout_phase(checkout, plan, started=started) == "base":
                     if not started:
                         tail = record(tail, _STARTED, {})
@@ -389,18 +399,20 @@ def apply_landing(tower, assignment, review, digest, *, abort=False, stop=None):
         return result
 
 
-def landing_progress(tower):
+def landing_progress(tower, *, assignment=None):
     progress = {}
     with suppress(FileNotFoundError, UninitializedJournal), tower.journal.transaction() as db:
         for row in db.execute("""SELECT s.parent, first.body AS plan, last.kind FROM streams s
             JOIN events first ON first.stream=s.id AND first.seq=1
             JOIN events last ON last.stream=s.id AND last.seq=s.tail
-            WHERE s.workspace=? AND s.category=? ORDER BY s.created, s.id""", (tower.workspace, _CATEGORY)):
+            WHERE s.workspace=? AND s.category=? AND (? IS NULL OR s.parent=?)
+            ORDER BY s.created, s.id""", (tower.workspace, _CATEGORY, assignment, assignment)):
             plan = json.loads(row["plan"])
             if plan["tower"] == tower.coordinator.id and row["kind"] != _ABORTED:
                 progress[row["parent"]] = {"state": "integrated" if row["kind"] == _SETTLED else "pending",
                                            "assignment": row["parent"], "base": plan["base"], "head": plan["head"],
-                                           "review": plan["review"], "digest": contract_digest(plan)}
+                                           "review": plan["review"], "digest": contract_digest(plan),
+                                           **({"scope": plan["scope"]} if "scope" in plan else {})}
                 if artifact := plan.get("artifact"):
                     progress[row["parent"]]["artifact"] = {key: artifact[key] for key in ("batch", "member")}
     return progress

@@ -153,3 +153,17 @@ def prepare(
 ) -> None:
     """Publish a verified fast-forward branch for the operator to integrate."""
     _run("prepare", assignment, review_seq)
+
+
+@app.command()
+def land(
+    assignment: str,
+    review: Annotated[int, typer.Argument(min=1, help="Sequence of the prepared review.")],
+    apply_digest: Annotated[str | None, typer.Option("--apply", help="Apply the exact integration preview.")] = None,
+    abort_digest: Annotated[str | None, typer.Option("--abort", help="Abort an interrupted integration.")] = None,
+) -> None:
+    """Preview, apply or abort a fast-forward from a prepared worktree review."""
+    if apply_digest is not None and abort_digest is not None:
+        raise typer.BadParameter("Choose --apply or --abort")
+    digest = abort_digest if abort_digest is not None else apply_digest
+    _run("land", assignment, review, digest, abort_digest is not None)

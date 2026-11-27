@@ -6795,13 +6795,13 @@ wairu worktree prepare "$assignment" --review "$review_seq"
 ```
 
 Use the `seq` returned by `review`. `prepare` publishes a named local branch
-and returns the exact base and head in its receipt. In the intended target
-checkout, verify the checked-out branch and its current head against that
-receipt before running `git merge --ff-only "$head"`. If the target has
-advanced, rebase in the assignment worktree, resolve any conflicts there and
-record a fresh review for the new base and head. A `changes-requested` review
-supersedes the previous verdict. The journal retains earlier reviews and
-publication receipts for inspection.
+and returns the exact base and head in its receipt. From the target checkout,
+use `wairu worktree land "$assignment" "$review_seq"` to preview integration.
+Repeat it with `--apply DIGEST` from the preview to fast-forward the reviewed
+paths and branch. If the target has advanced, rebase in the assignment
+worktree, resolve any conflicts there and review the new base and head.
+A `changes-requested` review supersedes the previous verdict. The journal
+retains earlier reviews and publication receipts for inspection.
 
 #### Review a candidate in the terminal
 
@@ -6832,8 +6832,13 @@ explicitly. A changed commit or superseded receipt requires a fresh preview.
 Once the council closes, add `--council COUNCIL_ID` to `/worktree review` with
 the same check receipts to cite its advice.
 
-The prepared receipt gives the branch and commit to
-integrate. It preserves the target checkout until you integrate the change.
+Finish from the checked-out target branch with `/worktree land ID REVIEW_SEQUENCE`.
+The preview shows the exact target, commit, and affected files. Use the displayed
+`--apply DIGEST` command to integrate. Wairu preserves unrelated local changes
+and refuses to overwrite a staged, unstaged, or untracked change in the affected
+paths. `/worktree show ID` shows any pending integration and its resume command.
+Use `--abort DIGEST` to abandon a pending integration. For a Tower assignment,
+use `/tower land`.
 
 #### Require passing verification before handoff
 

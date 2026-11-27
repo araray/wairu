@@ -85,11 +85,14 @@ def require_idle(db, workspace, assignment, expected_owner, *, operation="retire
         raise ValueError(f"Worktree ownership changed during {operation}")
     generation = (_require_settled_owner(db, *expected_owner, require_closed_batch=operation != "rebase")
                   if expected_owner else None)
-    if db.execute("""SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
+    if landing := db.execute("""SELECT json_extract(opening.body, '$.scope') FROM streams s
+        JOIN events e ON e.stream=s.id AND e.seq=s.tail
+        JOIN events opening ON opening.stream=s.id AND opening.seq=1
         WHERE s.workspace=? AND s.category='tower-landing' AND s.parent=?
           AND e.kind IN ('tower.land_admitted', 'tower.land_checkout_started') LIMIT 1""",
         (workspace, assignment)).fetchone():
-        raise ValueError(f"Finish or abort the pending Tower integration before {operation}")
+        label = "worktree" if landing[0] == "worktree" else "Tower"
+        raise ValueError(f"Finish or abort the pending {label} integration before {operation}")
     if db.execute("""SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
         WHERE s.workspace=? AND s.category='worktree-handoff-schedule'
           AND json_extract(e.body, '$.target.assignment')=? AND json_extract(e.body, '$.state')='active'

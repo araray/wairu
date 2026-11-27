@@ -1185,3 +1185,16 @@ class Worktrees:
             raise ValueError("A Git reference for the reviewed candidate changed")
         return {"assignment": assignment, "review": review_seq, "target": manifest["target"],
                 "base": base, "head": head, "pins": pins, "paths": paths}
+
+    def land(self, assignment, review, digest=None, abort=False, *, stop=None):
+        """Preview, apply or abort integration of one ordinary prepared review."""
+        from wairu.sessions.tower import Tower
+        from wairu.sessions.tower_landing import apply_landing, preview_landing
+
+        if type(review) is not int or review < 1:
+            raise ValueError("Choose a positive worktree review sequence")
+        tower = Tower(self)
+        if digest is None and not abort:
+            plan, observed = preview_landing(tower, assignment, review, standalone=True)
+            return {**plan, "state": "preview", "digest": observed}
+        return apply_landing(tower, assignment, review, digest, abort=abort, stop=stop, standalone=True)

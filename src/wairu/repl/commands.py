@@ -57,6 +57,19 @@ def _escape_terminal_controls(text: str) -> str:
     return _CONTROL.sub(lambda match: repr(match[0])[1:-1], text)
 
 
+async def _run_git_operation(operation, *args):
+    from threading import Event
+
+    stop = Event()
+    task = asyncio.create_task(asyncio.to_thread(operation, *args, stop=stop))
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            stop.set()
+    return task.result()
+
+
 def parse_compaction(args: str) -> argparse.Namespace:
     from wairu.sessions.coding_handoff import DEFAULT_KEEP_RECENT
     from wairu.sessions.handoff_summary import validate_summary_focus
@@ -664,8 +677,6 @@ class REPLCommandHandler:
         ),
     )
     async def _cmd_tower(self, args: str) -> bool:
-        from threading import Event
-
         from wairu.repl.tower import is_tower_inspection, is_tower_runner, run_tower, tower_report
 
         try:
@@ -674,14 +685,7 @@ class REPLCommandHandler:
             elif is_tower_inspection(f"/tower {args}"):
                 report = await asyncio.to_thread(tower_report, args)
             else:
-                stop = Event()
-                operation = asyncio.create_task(asyncio.to_thread(tower_report, args, stop=stop))
-                while not operation.done():
-                    try:
-                        await asyncio.shield(operation)
-                    except asyncio.CancelledError:
-                        stop.set()
-                report = operation.result()
+                report = await _run_git_operation(tower_report, args)
         except (ValueError, OSError, sqlite3.Error) as exc:
             console.print(Text(_escape_terminal_controls(str(exc)), style="yellow"))
         else:
@@ -2807,6 +2811,8 @@ class REPLCommandHandler:
             if fields and fields[0].casefold() == "diff":
                 report, _ = await worktree_diff_command(fields[1] if len(fields) == 2 else "")
                 text = format_workspace_diff(report)
+            elif fields and fields[0].casefold() == "land":
+                text = await _run_git_operation(worktree_report, args)
             else:
                 text = await asyncio.to_thread(worktree_report, args)
         except (OSError, ValueError, sqlite3.Error) as exc:
