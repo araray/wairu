@@ -81,6 +81,12 @@ enabled = false
 # route = "deepseek:deepseek-chat"  # Configured instance and exact priced model
 # budget = "<separate workspace budget ID>"
 
+# Optional title for the first settled recorded reply.
+[wairu.session_titles]
+enabled = false
+# route = "deepseek:deepseek-chat"  # Configured instance and exact priced model
+# budget = "<separate workspace budget ID>"
+
 # -----------------------------------------------------------------------------
 # Autonomous Mode (wairu fly)
 # -----------------------------------------------------------------------------

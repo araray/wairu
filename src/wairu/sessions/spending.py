@@ -27,6 +27,7 @@ SPEND_WORKLOAD_LABELS = {
     "handoff": "Compaction",
     "btw": "Side questions",
     "prompt-prediction": "Prompt predictions",
+    "session-title": "Conversation titles",
     "workflow": "Workflows",
     "tower-draft": "Tower drafts",
     "other": "Other attempts",

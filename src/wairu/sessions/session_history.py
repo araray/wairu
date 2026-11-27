@@ -72,7 +72,8 @@ _TURNS = f"""
         WHERE s.workspace=:workspace AND s.category='{FORK_CATEGORY}' AND e.rowid<=:through
           AND (:parent IS NULL OR s.parent=:parent)
     ), titles AS MATERIALIZED (
-        SELECT s.parent,e.rowid AS position,e.at,json_extract(e.body,'$.title') AS title
+        SELECT s.parent,e.rowid AS position,e.at,json_extract(e.body,'$.title') AS title,
+               json_extract(e.body,'$.source') AS title_source
         FROM streams s JOIN events e ON e.stream=s.id AND e.kind='session.title'
         WHERE s.workspace=:workspace AND s.category='{_TITLE_CATEGORY}'
           AND (:parent IS NULL OR s.parent=:parent)
@@ -93,7 +94,7 @@ _TURNS = f"""
                coalesce(titles.title,forks.name,legacy.title,
                         substr(json_extract(first.body,'$.display_prompt'),1,500)) AS title,
                CASE WHEN head.kind='turn.closed' THEN substr(json_extract(head.body,'$.response'),1,900) END AS preview,
-               forks.source_parent,forks.source_turn_id,legacy.position AS legacy_position
+               forks.source_parent,forks.source_turn_id,legacy.position AS legacy_position,titles.title_source
         FROM parents JOIN events head ON head.rowid=parents.latest
         LEFT JOIN events pending ON pending.rowid=parents.pending
         LEFT JOIN events first ON first.rowid=parents.first_settled
@@ -102,12 +103,12 @@ _TURNS = f"""
         LEFT JOIN legacy ON legacy.parent=parents.parent
         UNION ALL
         SELECT forks.parent,NULL,forks.position,forks.at,NULL,'forked',0,coalesce(titles.title,forks.name),
-               NULL,forks.source_parent,forks.source_turn_id,NULL
+               NULL,forks.source_parent,forks.source_turn_id,NULL,titles.title_source
         FROM forks LEFT JOIN titles ON titles.parent=forks.parent
         WHERE NOT EXISTS (SELECT 1 FROM parents WHERE parents.parent=forks.parent)
         UNION ALL
         SELECT legacy.parent,NULL,legacy.position,legacy.at,NULL,'migrated',0,
-               coalesce(titles.title,legacy.title),legacy.preview,NULL,NULL,legacy.position
+               coalesce(titles.title,legacy.title),legacy.preview,NULL,NULL,legacy.position,titles.title_source
         FROM legacy LEFT JOIN titles ON titles.parent=legacy.parent
         WHERE NOT EXISTS (SELECT 1 FROM parents WHERE parents.parent=legacy.parent)
     )
@@ -224,24 +225,84 @@ def read_session_title(journal, workspace: str, parent: str) -> str | None:
         return None
 
 
-def set_session_title(journal, workspace: str, parent: str, title: str) -> str:
-    """Save a title revision alongside history without changing the saved model context."""
+def _validated_title(title: str) -> str:
     title = title.strip()
     if not 1 <= len(title) <= 200 or _CONTROL.search(title) or any(c in title for c in "\t\r\n\u2028\u2029"):
         raise ValueError("A title must be a single line of 1 to 200 characters.")
+    return title
+
+
+def set_session_title(journal, workspace: str, parent: str, title: str) -> str:
+    """Save a title revision alongside history without changing the saved model context."""
+    title = _validated_title(title)
     stream = _title_stream(workspace, parent)
     with journal.transaction(write=True) as db:
         latest = db.execute(
-            """SELECT seq,json_extract(body,'$.title') AS title FROM events
+            """SELECT seq,json_extract(body,'$.title') AS title,json_extract(body,'$.source') AS source FROM events
                WHERE stream=? ORDER BY seq DESC LIMIT 1""", (stream,),
         ).fetchone()
-        if latest is None or latest["title"] != title:
+        if latest is None or latest["title"] != title or latest["source"] == "generated":
             journal.append_in_transaction(
                 db, stream=stream, workspace=workspace, parent=parent, category=_TITLE_CATEGORY,
                 expected_tail=latest["seq"] if latest is not None else 0,
                 command=uuid4().hex, kind="session.title", body={"title": title},
             )
     return title
+
+
+def claim_generated_title(journal, workspace: str, parent: str, turn_id: str) -> str | None:
+    """Reserve a single attempt and return a bounded excerpt of the settled opening prompt."""
+    stream = _title_stream(workspace, parent)
+    with journal.transaction(write=True) as db:
+        if db.execute("SELECT 1 FROM streams WHERE id=?", (stream,)).fetchone() is not None:
+            return None
+        if _has_inherited_title(db, workspace, parent):
+            return None
+        first = db.execute(f"""
+            SELECT s.id,substr(json_extract(opening.body,'$.display_prompt'),1,2048) AS prompt
+            {_SCOPED} AND s.parent=:parent
+              AND EXISTS (
+                  SELECT 1 FROM events e WHERE e.stream=s.id AND e.kind='turn.closed'
+                    AND length(json_extract(e.body,'$.response')) > 0
+                    AND json_extract(e.body,'$.response_validation.reason') IS NULL
+                    AND json_extract(e.body,'$.tool_stop') IS NULL
+                    AND coalesce(json_extract(e.body,'$.output_truncated'),0)=0
+                    AND coalesce(json_extract(e.body,'$.required_check.status'),'passed')='passed'
+              )
+            ORDER BY opening.rowid LIMIT 1
+        """, {"workspace": workspace, "parent": parent}).fetchone()
+        if first is None or first["id"] != turn_id or not first["prompt"] or not first["prompt"].strip():
+            return None
+        journal.append_in_transaction(
+            db, stream=stream, workspace=workspace, parent=parent, category=_TITLE_CATEGORY,
+            expected_tail=0, command="generate", kind="session.title.requested", body={"turn": turn_id},
+        )
+        return first["prompt"].encode("utf-8")[:2048].decode("utf-8", errors="ignore")
+
+
+def _has_inherited_title(db, workspace: str, parent: str) -> bool:
+    return db.execute("""
+        SELECT 1 FROM streams s JOIN events e ON e.stream=s.id
+        WHERE s.workspace=? AND s.parent=? AND (
+            (s.category=? AND e.kind='fork.completed') OR (s.category=? AND e.kind='legacy.imported')
+        ) LIMIT 1
+    """, (workspace, parent, FORK_CATEGORY, LEGACY_CATEGORY)).fetchone() is not None
+
+
+def publish_generated_title(journal, workspace: str, parent: str, turn_id: str, title: str) -> None:
+    title = _validated_title(title)
+    stream = _title_stream(workspace, parent)
+    with journal.transaction(write=True) as db:
+        eligible = db.execute("""
+            SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+            WHERE s.id=? AND s.tail=1 AND e.kind='session.title.requested' AND json_extract(e.body,'$.turn')=?
+        """, (stream, turn_id)).fetchone()
+        if eligible is not None and not _has_inherited_title(db, workspace, parent):
+            journal.append_in_transaction(
+                db, stream=stream, workspace=workspace, parent=parent, category=_TITLE_CATEGORY,
+                expected_tail=1, command="publish", kind="session.title",
+                body={"title": title, "source": "generated", "turn": turn_id},
+            )
 
 
 def _compact(value: str | None, size: int) -> str:
@@ -312,6 +373,8 @@ def _summary(row) -> dict:
     value = dict(row)
     value.pop("position")
     value.pop("sort_position", None)
+    if value.get("title_source") is None:
+        value.pop("title_source", None)
     if value.pop("legacy_position", None) is not None:
         value["migrated"] = True
     for key in ("match_tool_seq", "match_steering_position"):

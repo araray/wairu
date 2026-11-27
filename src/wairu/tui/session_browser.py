@@ -228,6 +228,8 @@ class SessionBrowser(Stack):
                 meta = f"{row['session_id']} · turn {row['match_turn_id']} · {row['role']} · {row['matched_at'][:10]}"
             if row.get("source_parent"):
                 meta += f"\nForked from {row['source_parent']} · {row['source_turn_id'][:8]}"
+            if row.get("title_source") == "generated":
+                meta += "\nModel-generated title"
             self.detail.set_text(f"{meta}\n{excerpt}" if excerpt else meta)
         elif key in {"older", "newer"}:
             self.detail.set_text("Press Enter to load this page.")

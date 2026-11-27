@@ -5748,6 +5748,7 @@ the same workspace budget. Side messages stay in memory until you close the pane
   and other tool effects stay as they are. Use `/undo` to review a file reversal.
 - `/title [TEXT]` shows or sets the workspace-local title. `/rename TEXT`
   also sets it. Recorded session browsing and search use the current title.
+  Use `wairu session rename SESSION "New title"` from a second terminal.
 - `/copy` copies the latest completed assistant reply with its Markdown and
   line breaks. It uses an available desktop clipboard helper or sends a copy
   request through the terminal. Wairu labels terminal delivery unverified.
@@ -8170,6 +8171,26 @@ require a pinned worktree verifier. `/goal set TEXT` retains its legacy behavior
 active memory namespace. The receipt summarizes recall exclusion in MetaStore
 and exact-ID cleanup in the configured vector index. Repeat the command to
 retry incomplete cleanup. MetaStore audit records and session history are kept.
+
+### Name recorded conversations automatically
+
+In interactive recorded Lite sessions, Wairu can generate a short title after
+the first successful reply. Enable it in your profile and use a configured
+instance and exact model with priced, guarded transport. Create a separate
+workspace budget with `wairu budget create --usd 0.25 --max-output-tokens 48`.
+
+```toml
+[wairu.session_titles]
+enabled = true
+route = "deepseek:deepseek-chat"
+budget = "<workspace budget ID>"
+```
+
+The background call sends up to 2 KiB of the displayed opening prompt to
+that route. It has no tools and edits only the workspace title. Manual
+renames always take precedence. Forked and migrated titles are preserved.
+An interrupted or rejected request leaves the opening-prompt preview in place.
+`wairu budget show ID --by-workload` reports the attempt under `session-title`.
 
 ### Suggest the next prompt in AVUI
 

@@ -1706,8 +1706,11 @@ class REPLCommandHandler:
         table.add_column("Turn ID" if by_turn else "State")
         table.add_column("Conversation")
         for row in page["sessions"]:
+            title = Text(row.get("excerpt") or row["title"])
+            if not by_turn and row.get("title_source") == "generated":
+                title.append(" · generated", style="dim")
             table.add_row(Text(row["session_id"]), row["match_turn_id"] if by_turn else row["state"],
-                          Text(row.get("excerpt") or row["title"]))
+                          title)
         console.print(table)
         if by_turn:
             console.print("Read a match with wairu session show SESSION_ID --at-turn TURN_ID.", style="dim")

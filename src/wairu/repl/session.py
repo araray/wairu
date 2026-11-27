@@ -359,6 +359,7 @@ class REPLSession:
         self.worker_route: str | None = None
         self._worker_route_preference: StartupRoute | None = None
         self._goal_driver = None
+        self._title_task: asyncio.Task | None = None
         self.conversation_goal_armed = None
         self._next_prompt_draft: str | None = None
         self._processing_input = False
@@ -2229,7 +2230,25 @@ class REPLSession:
                     self._recorded_notice(notice)
                 if receipts.planning and (await self._session_plan()).get("turn") == receipts.id:
                     self._recorded_notice("Plan ready for review. Use /plan show to inspect the exact revision.")
-                return self._recorded_display_answer(receipts.closed)
+                display_answer = self._recorded_display_answer(receipts.closed)
+                if display_answer and not isinstance(display_answer, _UnavailableReply):
+                    self._start_automatic_title(receipts)
+                return display_answer
+
+    def _start_automatic_title(self, receipts: CodingReceipts) -> None:
+        if self._title_task is not None:
+            return
+        config = self._wairu_config_section("session_titles")
+        if config.get("enabled") is not True:
+            return
+        route, budget = config.get("route"), config.get("budget")
+        if not isinstance(route, str) or not route or not isinstance(budget, str) or not budget or budget == receipts.budget_id:
+            return
+        from wairu.repl.automatic_title import generate_session_title
+
+        self._title_task = asyncio.create_task(generate_session_title(
+            self._llmcore, receipts.journal, receipts.workspace, receipts.parent, receipts.id, route=route, budget=budget,
+        ))
 
     @staticmethod
     def _recorded_display_answer(closing):
@@ -3850,6 +3869,10 @@ class REPLSession:
         """
         logger.info(f"Cleaning up session: {self.session_id}")
 
+        if self._title_task is not None:
+            self._title_task.cancel()
+            await asyncio.gather(self._title_task, return_exceptions=True)
+            self._title_task = None
         if self._goal_driver is not None:
             await self._goal_driver.close()
             self._goal_driver = None

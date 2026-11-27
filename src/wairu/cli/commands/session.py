@@ -10,7 +10,7 @@ import typer
 
 from wairu.sessions.journal import default_journal
 from wairu.sessions.portable import describe_archive, export_archive, export_redacted_archive, import_archive, read_archive
-from wairu.sessions.session_history import browse_sessions, show_session
+from wairu.sessions.session_history import browse_sessions, set_session_title, show_session
 from wairu.sessions.turn_comparison import TURN_HISTORY_MAX
 from wairu.sessions.turn_usage import WORKSPACE_USAGE_LIMIT, WORKSPACE_USAGE_MAX
 
@@ -58,6 +58,16 @@ def show(
 ) -> None:
     """Show settled turns and the resume turn ID at the transcript snapshot."""
     _history(show_session, session_id, limit=limit, cursor=cursor, at_turn=at_turn)
+
+
+@app.command("rename")
+def rename_session(session_id: str, title: str) -> None:
+    """Set the title of a recorded conversation in this checkout."""
+    def rename(journal, workspace):
+        show_session(journal, workspace, session_id, limit=0)
+        return {"session_id": session_id, "title": set_session_title(journal, workspace, session_id, title)}
+
+    _history(rename)
 
 
 @app.command("usage")

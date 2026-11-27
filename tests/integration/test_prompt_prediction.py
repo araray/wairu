@@ -13,6 +13,75 @@ from wairu.repl.session import REPLSession
 routes = sdk_routes
 
 
+@pytest.mark.parametrize("outcome", ["generated", "rename", "denied", "disabled"])
+async def test_recorded_session_title_uses_one_separate_model_request(routes, monkeypatch, outcome):
+    from llmcore.memory.manager import MemoryManager
+
+    from wairu.repl.automatic_title import _QUERY
+
+    config, calls = routes
+    budget = create("0.000000001" if outcome == "denied" else "0.01")
+    coding_budget = create("0.01")
+    enabled = "false" if outcome == "disabled" else "true"
+    with config.open("a") as stream:
+        stream.write(f'\n[wairu.session_titles]\nenabled={enabled}\nroute="kimi:kimi-fixture"\nbudget="{budget}"\n')
+    monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=8192))
+
+    async def reply(payload, message):
+        if payload["model"] == "deepseek-fixture":
+            return {**message, "content": "FOREGROUND-ONLY-REPLY"}
+        assert payload["model"] == "kimi-fixture"
+        assert payload.get("max_completion_tokens", payload.get("max_tokens")) == 25
+        assert not payload.get("tools") and not payload.get("stream")
+        assert [row["role"] for row in payload["messages"]] == ["system", "user"]
+        prompt = payload["messages"][-1]["content"]
+        assert prompt.endswith(_QUERY) and "Inspect the build configuration" in prompt
+        assert "FOREGROUND-ONLY-REPLY" not in prompt
+        return {**message, "content": "Build configuration review"}
+
+    calls.scripted_reply = reply
+    calls.stream_workers = True
+    entered, release = asyncio.Event(), asyncio.Event()
+    if outcome == "rename":
+        calls.pause_on = (_QUERY, entered, release)
+    session = REPLSession(config_path=config, provider="deepseek", model="deepseek-fixture",
+                          engine="lite", record_turns=True, budget=coding_budget, enable_tui=False)
+    await session.initialize()
+    parent = session.session_id
+    show = ["session", "show", parent]
+    try:
+        assert await session._chat("Inspect the build configuration")
+        if outcome == "rename":
+            await asyncio.wait_for(entered.wait(), timeout=4)
+            assert cli(["session", "rename", parent, "My build review"])["title"] == "My build review"
+            release.set()
+        if outcome == "disabled":
+            assert session._title_task is None
+        else:
+            await session._title_task
+        result = cli(show)
+        assert result["title"] == {
+            "generated": "Build configuration review", "rename": "My build review",
+            "denied": "Inspect the build configuration", "disabled": "Inspect the build configuration",
+        }[outcome]
+        assert result.get("title_source") == ("generated" if outcome == "generated" else None)
+        assert [row["response"] for row in result["turns"]] == ["FOREGROUND-ONLY-REPLY"]
+        assert await session._chat("Follow up on the build configuration")
+        if session._title_task is not None:
+            await session._title_task
+        title_calls = [payload for _, payload in calls if payload["model"] == "kimi-fixture"]
+        assert len(title_calls) == (1 if outcome in {"generated", "rename"} else 0)
+        if title_calls:
+            usage = cli(["budget", "show", budget, "--by-workload"])["workloads"]["session-title"]
+            assert usage["attempts"] == 1 and usage["settled"] > 0
+        if outcome == "generated":
+            cli(["session", "rename", parent, result["title"]])
+            assert "title_source" not in cli(show)
+    finally:
+        release.set()
+        await session.cleanup()
+
+
 @pytest.mark.parametrize("outcome", ["accept", "edit", "escape", "expire", "unsafe", "denied", "disabled"])
 async def test_prediction_keeps_provider_and_composer_authority_separate(routes, monkeypatch, outcome):
     pytest.importorskip("avui")
