@@ -2272,7 +2272,7 @@ asyncio.run(WairuAvui(ReviewSession()).run())
         actions.extend([
             ((b"Swarm findings", b"Retry finding.", b"Enter reads result"), b"\r"),
             ((b"page 2/2", b"Retry finding."), b"\x1b"),
-            ((b"Read-only roster", b"Esc history"), b"\x1b"),
+            ((b"Space Mark findings", b"Esc history"), b"\x1b"),
             ((b"Swarm findings", b"Enter reads result"), b"\x1b"),
         ])
     elif action == "watch":
