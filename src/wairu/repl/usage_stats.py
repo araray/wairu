@@ -106,6 +106,10 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         if len(fields) > 2:
             raise ValueError("Use /usage budget [BUDGET_ID|list].")
         return await _budget_usage_rows(session, fields[1] if len(fields) == 2 else None)
+    if fields and fields[0].lower() == "probes":
+        if len(fields) != 1:
+            raise ValueError("Use /usage probes.")
+        return _probe_usage_rows(session) or [("Provider probes", "No diagnostic requests observed in this run")]
     if len(fields) >= 2 and fields[0].lower() == "turn":
         try:
             turn_id = UUID(fields[1]).hex
@@ -130,7 +134,7 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
     if scope not in {"", "session", "run", "last", "recorded"}:
         raise ValueError("Use /usage [session|run|last|recorded|history|workspace|darwin], /usage {last|turn TURN_ID} [--attempts], "
                          "/usage compare [LEFT RIGHT], /usage budget [BUDGET_ID|list], "
-                         "/usage swarm BATCH, or /usage account [INSTANCE].")
+                         "/usage swarm BATCH, /usage probes, or /usage account [INSTANCE].")
 
     if scope == "recorded":
         client = getattr(session, "_llmcore", None)
@@ -192,6 +196,7 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
 async def status_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
     """Show effective runtime state without preparing context or sending a request."""
     from wairu.repl.provider_attempt import current_attempt_row, last_attempt_row
+    from wairu.repl.provider_check import last_provider_probe_row
 
     recorded = getattr(session, "_record_coding_turns", False) is True
     if args.strip():
@@ -237,6 +242,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
                     str(Path.cwd().resolve()), parent, instance=instance, darwin=info.get("engine") == "darwin",
                 ):
                     rows.append(saved)
+        if probe := last_provider_probe_row(session, instance):
+            rows.append(probe)
         return rows
     info = session.get_session_info()
     workspace, parent = str(Path.cwd().resolve()), _text(info.get("session_id"))
@@ -272,6 +279,9 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             usage.append(("This run · provider tools", _provider_tool_counts(run.provider_tools)))
     if side is not None:
         usage.append(("This run · side questions", _usage_summary(side)))
+    usage.extend(_probe_usage_rows(session, compact=True))
+    if probe := last_provider_probe_row(session):
+        usage.append(probe)
     darwin = getattr(session, "_darwin_usage_tally", None)
     if isinstance(darwin, UsageTally) and (calls := darwin.calls + darwin.unmetered_calls):
         usage.append(("This run · Darwin", f"{darwin.total_tokens:,} tokens · "
@@ -1940,6 +1950,8 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
         ])
         rows.extend(_live_token_detail_rows("This run · Darwin", darwin.token_details, calls))
         rows.extend(_live_route_rows("This run · Darwin", darwin.routes, calls, darwin.partial_calls, cache_adjusted=True))
+    if scope != "last":
+        rows.extend(_probe_usage_rows(session))
     if scope != "run":
         if current_turn_meter is not False and (darwin := _latest_darwin_tally(session)) is not None:
             name = "Current turn" if current_turn_meter is not None else "Last turn"
@@ -1977,6 +1989,43 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
     if not rows and scope:
         detail = "No usage recorded for the latest turn" if run is not None else "No live usage in this process"
         rows.append(("Lite dispatcher", detail))
+    return rows
+
+
+def _probe_usage_rows(session, *, compact=False) -> Rows:
+    from wairu.repl.provider_check import ProviderProbeUsage
+
+    meter = getattr(session, "_provider_probe_usage", None)
+    if not isinstance(meter, ProviderProbeUsage) or not (requests := sum(meter.outcomes.values())):
+        return []
+    label = "This run · provider probes"
+    outcomes = " · ".join(f"{meter.outcomes[key]:,} {key}" for key in ("returned", "failed", "interrupted")
+                          if meter.outcomes[key])
+    rows = [(label, f"{requests:,} {'request' if requests == 1 else 'requests'} attempted · {outcomes}")]
+
+    def counts(route, tally, total):
+        parts = []
+        for name, key, value in (("input", "prompt_tokens", tally.input_tokens),
+                                 ("output", "completion_tokens", tally.output_tokens),
+                                 ("total", "total_tokens", meter.reported_totals[route])):
+            samples = meter.samples[route, key]
+            if name == "total" and not samples:
+                continue
+            amount = f"{value:,}" if samples else "unavailable"
+            parts.append(f"{name} {amount} ({samples:,}/{total:,} reported)")
+        return " · ".join(parts)
+
+    tally = meter.tally
+    rows.append((f"{label} · tokens", counts(None, tally, requests)))
+    if compact:
+        return rows
+    rows.append((f"{label} · estimate", _live_cost(tally.cost_usd, tally.priced_calls, requests)))
+    for identity, route in _route_labels(tally.routes):
+        route_usage = tally.routes[route]
+        total = route_usage.calls + route_usage.unmetered_calls
+        detail = counts(route, route_usage, total)
+        estimate = _live_cost(route_usage.cost_usd, route_usage.priced_calls, total)
+        rows.append((f"Probe · {identity}", f"{detail} · {estimate}"))
     return rows
 
 

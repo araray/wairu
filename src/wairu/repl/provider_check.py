@@ -2,8 +2,10 @@
 
 import asyncio
 import json
+from collections import Counter
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from functools import partial
 from inspect import signature
 from secrets import token_hex
 from time import monotonic
@@ -18,6 +20,7 @@ from wairu.repl.model_catalog import (
 from wairu.repl.route_picker import (
     instance_effort_choices, provider_effort_options, split_model_reference, worker_effort_choices,
 )
+from wairu.sessions.usage import UsageRoute, UsageTally, estimate_route_cost
 
 _USAGE = "Use /provider check [INSTANCE[:MODEL]] [--chat | --tools] [--effort LEVEL] [--profile]."
 _CHAT_TIMEOUT = 20
@@ -52,6 +55,7 @@ _CHAT_LABELS = {
     "request_rejected": "The provider rejected the chat request",
     "timed_out": "The chat probe timed out",
     "failed": "Could not run the chat probe. Check the provider configuration and key source",
+    "interrupted": "Probe interrupted",
 }
 _TOOL_LABELS = {
     "responded": "Native tool round trip verified",
@@ -103,13 +107,58 @@ def _usage_counts(response):
     return {}
 
 
+class ProviderProbeUsage:
+    """Process-local metering for explicit diagnostics, independent of chat turns."""
+
+    def __init__(self):
+        self.tally = UsageTally()
+        self.samples = Counter()
+        self.reported_totals = Counter()
+        self.outcomes = Counter()
+        self.latest = {}
+
+    async def request(self, instance, route, client, messages, **options):
+        try:
+            response = await instance.chat_completion(messages, **options)
+        except asyncio.CancelledError:
+            self.outcomes["interrupted"] += 1
+            self.tally.record_unmetered(route=route)
+            raise
+        except Exception:
+            self.outcomes["failed"] += 1
+            self.tally.record_unmetered(route=route)
+            raise
+        self.outcomes["returned"] += 1
+        counts = _usage_counts(response)
+        for key in counts:
+            self.samples[None, key] += 1
+            self.samples[route, key] += 1
+        if "total_tokens" in counts:
+            self.reported_totals[None] += counts["total_tokens"]
+            self.reported_totals[route] += counts["total_tokens"]
+        if counts.keys() & {"prompt_tokens", "completion_tokens"}:
+            prompt, completion = counts.get("prompt_tokens", 0), counts.get("completion_tokens", 0)
+            complete = {"prompt_tokens", "completion_tokens"} <= counts.keys()
+            cost = estimate_route_cost(client, route, prompt, completion) if complete else None
+            self.tally.record_call(prompt, completion, cost_usd=cost, route=route, complete=complete)
+        else:
+            self.tally.record_unmetered(route=route)
+        return response
+
+    def remember(self, report):
+        instance = report["instance"]
+        self.latest.pop(instance, None)
+        self.latest[instance] = {key: report[key] for key in
+                                 ("instance", "model", "status", "check", "http_status") if key in report}
+
+
 def _chat_failure(exc):
     status, http_status = listing_failure(exc)
     return {"status": "route_not_found" if status == "listing_unavailable" else status,
             **({"http_status": http_status} if http_status is not None else {})}
 
 
-async def _tool_roundtrip(instance, model, options):
+async def _tool_roundtrip(instance, model, options, send):
     from llmcore.models import Message, Tool
 
     from wairu.sessions.tool_dispatch import extract_tool_calls
@@ -125,7 +174,7 @@ async def _tool_roundtrip(instance, model, options):
         "reply with only the value of code from that result, with no punctuation or formatting."
     ))]
     request = {"model": model, "stream": False, "tools": [tool], **options}
-    first = await instance.chat_completion(messages, **request)
+    first = await send(messages, **request)
     report = {"model": model, "stage": "tool_call", "rounds": [{"stage": "tool_call", "usage": _usage_counts(first)}]}
     if _top_choice(first).get("finish_reason") == "length":
         return {**report, "status": "output_limit"}
@@ -153,7 +202,7 @@ async def _tool_roundtrip(instance, model, options):
     ]
     report.update(stage="tool_feedback", inference="tool_call_received")
     try:
-        second = await instance.chat_completion(messages, **request)
+        second = await send(messages, **request)
     except Exception as exc:
         return {**report, **_chat_failure(exc)}
     report["rounds"].append({"stage": "tool_feedback", "usage": _usage_counts(second)})
@@ -168,7 +217,7 @@ async def _tool_roundtrip(instance, model, options):
     return {**report, "status": "responded", "inference": "tool_feedback_verified"}
 
 
-async def _chat_probe(name, model, settings, session_keys, effort, *, tools=False):
+async def _chat_probe(name, model, settings, session_keys, effort, *, tools=False, meter, client):
     from llmcore.models import Message
 
     from wairu.credentials import open_provider_instance, require_compatible_provider_key
@@ -210,21 +259,24 @@ async def _chat_probe(name, model, settings, session_keys, effort, *, tools=Fals
                 if effort not in levels:
                     return {"status": "unsupported_effort", "available_efforts": list(levels), "model": effective}
                 options.update(provider_effort_options(instance, effective, effort))
+            route = UsageRoute.observed(settings["type"], effective, name)
+            send = partial(meter.request, instance, route, client)
             if tools:
-                return await _tool_roundtrip(instance, effective, options)
-            response = await instance.chat_completion(
+                return await _tool_roundtrip(instance, effective, options, send)
+            response = await send(
                 [Message(role="user", content="Reply with OK.")], model=effective, stream=False, tools=None,
                 **options,
             )
+    usage = _usage_counts(response)
     if not (top := _top_choice(response)):
-        return {"status": "failed"}
+        return {"status": "failed", **({"usage": usage} if usage else {})}
     message = top.get("message")
     content = message.get("content") if isinstance(message, Mapping) else None
     has_text = isinstance(content, str) and bool(content.strip())
     result = {"status": "responded", "inference": "text_received" if has_text else "no_text",
               **({"model": effective} if model is None else {})}
     if isinstance(response.get("usage"), Mapping):
-        result["usage"] = _usage_counts(response)
+        result["usage"] = usage
     return result
 
 
@@ -275,24 +327,36 @@ async def check_provider(session, reference=None, *, chat=False, tools=False, pr
         return {**report, "status": "missing_credentials"}
 
     started = monotonic()
+    meter = None
+    if inference:
+        meter = getattr(session, "_provider_probe_usage", None)
+        if meter is None:
+            meter = session._provider_probe_usage = ProviderProbeUsage()
     try:
         keys = getattr(session, "_session_provider_keys", None)
         if inference:
             outcome = await _chat_probe(name, model, settings, keys, None if effort == "default" else effort,
-                                        tools=tools)
+                                        tools=tools, meter=meter, client=client)
         else:
             # A refresh can update an active adapter. A probe uses an isolated instance.
             models, _ = await _fetch(name, settings, session_keys=keys)
             listing = "listed" if model in models else "not_listed" if model is not None else "no_model_selected"
             outcome = {"status": "responded", "model_listing": listing, "listed_text_models": len(models)}
+    except asyncio.CancelledError:
+        if meter is not None:
+            meter.remember({**report, "status": "interrupted"})
+        raise
     except Exception as exc:
         if inference:
             outcome = _chat_failure(exc)
         else:
             status, http_status = listing_failure(exc)
             outcome = {"status": status, **({"http_status": http_status} if http_status is not None else {})}
-    return {**report, **outcome, "elapsed_ms": round((monotonic() - started) * 1000),
-            "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    completed = {**report, **outcome, "elapsed_ms": round((monotonic() - started) * 1000),
+                 "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+    if meter is not None:
+        meter.remember(completed)
+    return completed
 
 
 def probe_effort_choices(session, configured, reference, *, profile):
@@ -331,12 +395,29 @@ async def check_provider_command(session, fields):
     return await check_provider(session, route, **options)
 
 
-def format_provider_check(report):
+def provider_check_status(report):
     check, outcome = report.get("check"), report["status"]
     status = (_TOOL_LABELS.get(outcome) if check == "tools" else None)
-    status = status or (_CHAT_LABELS.get(outcome) if check else None) or _CHECK_LABELS[outcome]
+    status = status or (_CHAT_LABELS.get(outcome) if check else None) or _CHECK_LABELS.get(outcome, "Status unavailable")
     if http := report.get("http_status"):
         status += f" · HTTP {http}"
+    return status
+
+
+def last_provider_probe_row(session, instance=None):
+    meter = getattr(session, "_provider_probe_usage", None)
+    if not isinstance(meter, ProviderProbeUsage):
+        return None
+    latest = (meter.latest.get(instance) if instance is not None else next(reversed(meter.latest.values()), None))
+    if latest is None:
+        return None
+    route = latest["instance"] + (f":{latest['model']}" if latest.get("model") else "")
+    return "Last provider probe · this run", f"{route} · {provider_check_status(latest)}"
+
+
+def format_provider_check(report):
+    check, outcome = report.get("check"), report["status"]
+    status = provider_check_status(report)
     if "elapsed_ms" in report:
         status += f" · {report['elapsed_ms']:,} ms"
     lines = [f"Provider check · {report['instance']}", status,

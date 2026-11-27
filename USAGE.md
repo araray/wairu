@@ -5897,7 +5897,10 @@ launching turn as workers finish, and `/usage session` includes manual swarm
 launches and councils for the conversation.
 Unrecorded turns use the terminal process's counters. `/usage run` shows the
 current process's activity and the available, held and settled amounts for the
-workspace budget. `/status` also shows the pending turn's own spending and holds
+workspace budget. `/usage probes` breaks out chat and native-tool tests from
+the model picker and `/provider check`. It shows each route's reported token
+counts and coverage. `/status providers` shows the most recent probe outcome
+from this run. `/status` also shows the pending turn's own spending and holds
 under its original budget, with a separate subtotal for its workers. During
 streaming, the report appears in a scrollable pane. Press Escape to hide it and
 keep reading the live response.

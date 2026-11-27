@@ -2962,10 +2962,11 @@ class REPLCommandHandler:
 
     @command(
         "usage",
-        options=("session", "recorded", "workspace", "run", "last", "turn", "history", "compare", "darwin", "budget", "budget list", "account", "swarm"),
+        options=("session", "recorded", "workspace", "run", "last", "turn", "history", "compare", "darwin", "budget", "budget list", "account", "swarm", "probes"),
         help=(
             "Show token, caching, context and cost coverage\n"
             "/usage [session|run|last]    Saved conversation, process, or latest turn\n"
+            "/usage probes             Provider diagnostic requests and reported token coverage in this run\n"
             "/usage recorded           Read journaled model steps and provider tools for this conversation\n"
             "/usage workspace [--since YYYY-MM-DD] [--before YYYY-MM-DD] [--limit N]   Read checkout-wide usage\n"
             "/usage turn TURN_ID        Inspect a recorded turn in this conversation\n"

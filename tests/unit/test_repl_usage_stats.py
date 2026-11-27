@@ -1243,6 +1243,53 @@ async def test_stats_are_safe_without_live_or_saved_usage():
         await status_rows(current, "extra")
 
 
+async def test_probe_usage_keeps_reported_directional_counts_across_interruption():
+    from wairu.repl.provider_check import ProviderProbeUsage
+
+    usage = ProviderProbeUsage()
+    chat = UsageTally()
+    chat.begin_turn()
+    chat.record_call(100, 20)
+    current = session(tally=chat, _provider_probe_usage=usage)
+    entered = asyncio.Event()
+
+    async def reply(messages, **options):
+        if messages == "feedback":
+            entered.set()
+            await asyncio.Event().wait()
+        if messages == "proposal":
+            return {"usage": {"prompt_tokens": 0, "total_tokens": 9}}
+        return {"usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25}}
+
+    instance = SimpleNamespace(chat_completion=reply)
+    tariff = SimpleNamespace(estimate_cost=lambda **_: SimpleNamespace(
+        pricing_source="model_card", currency="USD", total_cost=0.01,
+    ))
+    route = UsageRoute("openai", "org/tools", "gateway")
+    other = UsageRoute("openai", "org/chat", "gateway")
+    await usage.request(instance, route, tariff, "proposal")
+    feedback = asyncio.create_task(usage.request(instance, route, tariff, "feedback"))
+    await entered.wait()
+    feedback.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await feedback
+    await usage.request(instance, other, tariff, "chat")
+
+    rows = dict(await usage_rows(current, "run"))
+    assert rows["This run · input / output"] == "100 / 20 tokens"
+    assert rows["This run · provider probes"] == "3 requests attempted · 2 returned · 1 interrupted"
+    assert rows["This run · provider probes · tokens"] == (
+        "input 20 (2/3 reported) · output 5 (1/3 reported) · total 34 (2/3 reported)"
+    )
+    assert rows["Probe · gateway:org/tools"] == (
+        "input 0 (1/2 reported) · output unavailable (0/2 reported) · total 9 (1/2 reported) · Unavailable"
+    )
+    assert "$0.01" in rows["This run · provider probes · estimate"]
+    assert "1/3 priced" in rows["This run · provider probes · estimate"]
+    assert not any("probe" in label for label, _ in await usage_rows(current, "last"))
+    assert not any("probe" in label for label, _ in await usage_rows(current, "session"))
+
+
 @pytest.mark.asyncio
 async def test_saved_context_is_bound_to_the_current_conversation_and_its_history(tmp_path, monkeypatch):
     from wairu.sessions.context_observation import context_observation

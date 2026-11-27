@@ -2103,6 +2103,7 @@ async def test_avui_probes_a_route_before_switching_from_a_failed_startup(tmp_pa
     from avui.core import Size
 
     from tests.unit.test_avui_app import wait_for
+    from wairu.repl.usage_stats import status_rows, usage_rows
     from wairu.tui.avui_app import WairuAvui
 
     draft, model, provider = "Preserve my unsent request.", "team/diagnostic-model", "gateway"
@@ -2162,6 +2163,12 @@ async def test_avui_probes_a_route_before_switching_from_a_failed_startup(tmp_pa
             assert len(script.requests) == 3 and not script.failures
             assert session._llmcore is None and host.composer.value == draft
             assert all(draft not in json.dumps(request["body"]) for request in script.requests)
+            probe_usage = dict(await usage_rows(session, "probes"))
+            assert probe_usage["This run · provider probes"] == "3 requests attempted · 2 returned · 1 failed"
+            assert "(2/3 reported)" in probe_usage[f"Probe · {provider}:{model}"]
+            provider_status = dict(await status_rows(session, f"providers {provider}"))
+            assert provider_status["Last provider probe · this run"].endswith("Native tool round trip verified")
+            assert len(script.requests) == 3
 
             assert picker.list.activate_cursor()  # Back from the result.
             assert picker.list.activate_cursor()  # Accept the model and its default effort.
