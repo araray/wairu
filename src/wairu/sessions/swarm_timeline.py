@@ -11,7 +11,7 @@ from functools import partial
 from pathlib import Path
 
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest, default_journal
-from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
+from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in, provider_summary
 from wairu.sessions.swarm_continuations import continuation_records
 from wairu.sessions.swarm_history_inputs import inspect_handoff_inputs
 from wairu.sessions.swarm_member_limits import check_member_timeout
@@ -225,9 +225,7 @@ def _project_worker(rows, starts, ordinal, origin, needed, db, owner, turn, work
     for sequence, start in observed.items():
         entries[sequence].update(generation=start["generation"], batch_start_sequence=start["sequence"])
         if summary := diagnostics.get(sequence):
-            entries[sequence]["provider_diagnostics"] = {
-                key: summary[key] for key in ("observed_routes", "routes")
-            }
+            entries[sequence]["provider_diagnostics"] = provider_summary(summary)
     for sequence, child in children.items():
         entries[sequence]["nested_batch"] = child
     for sequence, evidence in archived.items():

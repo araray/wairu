@@ -581,7 +581,13 @@ def _read_recorded_provider_state(journal, workspace, parent, turn_id):
         if snapshot["phase"] not in {"provider", "ready"}:
             phase = f"{describe_recovery_phase(snapshot)} · /recovery"
         observed = snapshot.get("provider_outcome")
-        route = format_route_outcome(observed["routes"][-1]) if observed else None
+        route = None
+        if observed and observed["routes"]:
+            route = format_route_outcome(observed["routes"][-1])
+        elif observed and (failure := observed.get("failure")):
+            from wairu.sessions.provider_failure import format_provider_failure
+
+            route = format_provider_failure(failure)
         return None, recovery, phase, route, rows, counts, pending_saved_reply(turn, snapshot)
 
 

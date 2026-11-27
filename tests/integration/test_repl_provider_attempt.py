@@ -390,7 +390,7 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
             peer.terminal(b"Enter sends")
             peer.send(b"Check this model access.\r")
             peer.terminal(b"HTTP 403")
-            peer.terminal(b"account permissions and model access")
+            peer.terminal(b"model access.")
             peer.terminal(b"Use /recovery pick")
             peer.send(b"/status\r")
             peer.terminal(b"Last provider attempt")
@@ -404,6 +404,11 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
         data = json.loads(snapshot.stdout)
         observed = data["provider_outcome"]
         [route] = observed["routes"]
+        assert observed["failure"]["kind"] == "permission" and observed["failure"]["status_code"] == 403
+        with journal.transaction() as db:
+            raw = db.execute("SELECT result FROM coding_provider_outcomes WHERE turn_id=? AND attempt_seq=?",
+                             (turn["id"], observed["attempt_sequence"])).fetchone()["result"]
+        assert json.loads(raw) == {key: value for key, value in observed.items() if key != "failure"}
         assert observed["step"] == 0 and observed["attempt_sequence"] == data["recovery"]["attempt_sequence"]
         assert route["duration_ns"] >= 0
         assert {key: route[key] for key in ("instance", "model", "outcome", "status_code")} == {
@@ -447,6 +452,8 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
             peer.send(f"/status attempts --turn {turn['id']}\r".encode())
             peer.terminal(b"Recorded turn")
             peer.terminal(b"unconfirmed")
+            peer.terminal(b"Provider diagnosis")
+            peer.terminal(b"Provider denied access (HTTP 403)")
             peer.terminal(b"Wire #1 HTTP 403")
             peer.terminal(b"Provider phases: route resolved")
             peer.send(b"\r")
@@ -457,6 +464,7 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
             peer.send(b"\x1b")
             peer.terminal(b"Enter sends")
             peer.send(b"/recovery\r")
+            peer.terminal(b"Provider diagnosis")
             peer.terminal(f"observation \u00b7 request #{observed['attempt_sequence']}".encode())
             peer.terminal(b"Wire #1 HTTP 403")
             peer.send(b"/usage last\r")

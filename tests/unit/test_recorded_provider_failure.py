@@ -1,0 +1,68 @@
+"""Provider diagnostics retain the failure category without retaining remote text."""
+
+import json
+from types import SimpleNamespace
+from uuid import uuid4
+
+import pytest
+from httpx import ConnectError, ReadTimeout
+from llmcore.exceptions import NoTargetAvailableError, ProviderError, StreamCompletionUnconfirmed
+
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.provider_failure import provider_failure_metadata
+from wairu.sessions.recorded_provider import (
+    provider_outcomes_in, record_provider_outcomes, turn_attempt_rows, valid_provider_outcome,
+)
+
+PRIVATE = "private provider response and account information"
+
+
+@pytest.mark.parametrize(("error", "kind", "status"), [
+    (ProviderError("fixture", PRIVATE, status_code=429), "rate_limit", 429),
+    (ProviderError("fixture", PRIVATE, status_code=402), "quota", 402),
+    (ProviderError("fixture", PRIVATE, original_exception=ReadTimeout(PRIVATE)), "transport_timeout", None),
+    (ProviderError("fixture", PRIVATE, original_exception=ConnectError(PRIVATE)), "transport_connection", None),
+    (StreamCompletionUnconfirmed(PRIVATE), "stream_unconfirmed", None),
+    (NoTargetAvailableError(PRIVATE, last_error=ProviderError("fixture", PRIVATE, status_code=403)), "routes_exhausted", 403),
+])
+def test_provider_failure_diagnosis_uses_typed_fields(error, kind, status):
+    result = provider_failure_metadata(error)
+    assert result["kind"] == kind and result.get("status_code") == status
+    assert PRIVATE not in json.dumps(result)
+    assert provider_failure_metadata(RuntimeError(PRIVATE)) is None
+
+
+def test_quota_error_uses_known_code_even_with_http_429():
+    sdk_error = RuntimeError(PRIVATE)
+    sdk_error.code = "insufficient_quota"
+    error = ProviderError("fixture", PRIVATE, status_code=429, original_exception=sdk_error)
+    assert provider_failure_metadata(error)["kind"] == "quota"
+    sdk_error.code = PRIVATE
+    assert provider_failure_metadata(error)["kind"] == "rate_limit"
+
+
+async def test_failure_before_route_resolution_has_a_standalone_request_diagnosis(tmp_path):
+    journal, turn = SessionJournal(tmp_path / "journal"), uuid4().hex
+    workspace = str(tmp_path)
+    for sequence, kind, body in ((1, "turn.opened", {}), (2, "attempt.started", {"step": 0})):
+        journal.append(workspace=workspace, parent="owner", stream=turn, category="coding", command=str(sequence),
+                       expected_tail=sequence - 1, kind=kind, body=body)
+    writer = SimpleNamespace(journal=journal, workspace=workspace, id=turn, category="coding")
+    error = NoTargetAvailableError(PRIVATE, candidates=[("endpoint-name", PRIVATE)])
+    with pytest.raises(NoTargetAvailableError) as raised:
+        async with record_provider_outcomes(writer, 0, 2):
+            raise error
+    assert raised.value is error
+    with journal.transaction() as db:
+        result = provider_outcomes_in(db, turn, attempt_sequence=2, step=0)
+    assert result == {"step": 0, "attempt_sequence": 2, "observed_routes": 0, "routes": [],
+                      "failure": {"kind": "routes_exhausted"}}
+    report = {"turn_id": turn, "through_seq": 2, "next_before": None, "requests": [
+        {"step": 0, "request_sequence": 2, "state": "unconfirmed", "provider_outcome": result},
+    ]}
+    rows = dict(turn_attempt_rows(report))
+    assert rows["Provider diagnosis"].startswith("No usable route in the pool")
+    assert rows["Provider route"] == "No saved transport observation"
+    assert rows["Step 1 · request #2"] == "unconfirmed"
+    assert PRIVATE not in json.dumps(rows)
+    assert not valid_provider_outcome({**result, "failure": {"kind": PRIVATE}}, attempt_sequence=2, step=0)

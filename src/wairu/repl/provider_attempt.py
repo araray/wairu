@@ -177,44 +177,19 @@ def current_attempt_row(session, instance: str | None = None, *, model: str | No
 
 def provider_failure(error: Exception, attempt: ProviderAttempt | None, provider: str | None = None) -> str | None:
     """Project error metadata and fixed guidance, keeping remote exception text private."""
-    from llmcore.exceptions import ContextLengthError, NoTargetAvailableError, ProviderError
+    from wairu.sessions.provider_failure import provider_failure_advice, provider_failure_metadata
 
-    status = attempt.status_code if attempt and (attempt.status_code or 0) >= 400 else None
-    known = status is not None or (attempt is not None and attempt.outcome == "failed")
-    context_limit = isinstance(error, ContextLengthError)
-    pool_exhausted = isinstance(error, NoTargetAvailableError)
-    current: BaseException | None = error
-    for _ in range(4):
-        if not isinstance(current, BaseException):
-            break
-        if isinstance(current, ProviderError):
-            known = True
-            if status is None and type(code := current.status_code) is int and 400 <= code <= 599:
-                status = code
-        current = (getattr(current, "last_error", None) or getattr(current, "original_exception", None)
-                   or current.__cause__)
-    if not (known or context_limit or pool_exhausted or isinstance(error, (TimeoutError, ConnectionError))):
+    diagnosis = provider_failure_metadata(error, observed_status=attempt.status_code if attempt else None,
+                                          observed_failure=attempt is not None and attempt.outcome == "failed")
+    if diagnosis is None:
         return None
     instance = provider_instance_name(attempt.instance if attempt else provider)
-    if status == 401:
+    hint = provider_failure_advice(diagnosis)
+    if diagnosis["kind"] == "authentication":
         login = f"/login {instance}" if instance else "/login"
         hint = f"The provider rejected authentication. Check /auth and update the active credential with {login} or its configured source."
-    elif status == 403:
-        hint = "The provider denied access. Check the credential's account permissions and model access."
-    elif status == 404:
-        hint = "The provider could not find the model or endpoint. Check the configured endpoint and exact model ID."
-    elif status == 429:
-        hint = "The provider rate-limited the request. Check the account quota and rate limits before retrying."
-    elif status is not None and status >= 500:
-        hint = "The provider returned a service error. Check its availability."
-    elif context_limit:
-        hint = "The request exceeded the model context limit. Inspect /context and select a larger model or reduce the input."
-    elif pool_exhausted:
-        hint = "No route in the pool was usable. Check its configured routes and /status providers."
-    elif isinstance(error, TimeoutError):
-        hint = "The request timed out. Check provider reachability."
-    else:
-        hint = "Check the selected route and credential source with /status providers."
-    status_label = f" (HTTP {status})" if status is not None else ""
+    elif diagnosis["kind"] == "permission":
+        hint = f"The provider denied access. {hint}"
+    status_label = f" (HTTP {status})" if (status := diagnosis.get("status_code")) is not None else ""
     route = f" · {attempt.route}" if attempt else f" · {instance}" if instance else ""
     return f"The request to the model failed{status_label}{route}. {hint}"

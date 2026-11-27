@@ -18,6 +18,7 @@ from uuid import UUID
 
 from wairu.sessions.conversation_index import conversation_positions, conversation_turn
 from wairu.sessions.journal import UninitializedJournal, format_elapsed_us
+from wairu.sessions.provider_failure import format_provider_failure, provider_failure_metadata, valid_provider_failure
 from wairu.sessions.recorded_http import format_wire, summarize_wire, valid_wire
 from wairu.sessions.trace_http import HttpProjection, http_fields
 from wairu.sessions.trace_provider import _PHASE_ORDER, provider_fields
@@ -257,11 +258,21 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
 
     observation = ProviderObservation(checkpoint, first_text=first_text if start_kind == "attempt.started" else None)
     token = _active.set(observation)
+    failure = None
     try:
         yield observation
+    except Exception as exc:
+        try:
+            failure = provider_failure_metadata(exc)
+        except Exception as unavailable:
+            logger.debug("Provider diagnosis unavailable (%s)", type(unavailable).__name__)
+        raise
     finally:
         _active.reset(token)
-        if summary := observation.summary():
+        summary = observation.summary()
+        if failure is not None:
+            summary = {**(summary or {"observed_routes": 0, "routes": []}), "failure": failure}
+        if summary is not None:
             checkpoint(summary, final=True)
         if task is not None:
             await asyncio.shield(task)
@@ -314,6 +325,8 @@ def read_first_stream_text_in(db, turn_id, sequences):
 
 
 def _record(journal, workspace, turn_id, sequence, result, *, category="coding", start_kind="attempt.started"):
+    failure = result.get("failure")
+    routes = {key: value for key, value in result.items() if key != "failure"} if failure else result
     try:
         # A live update can be superseded by a later boundary. Keep its lock
         # wait short so it cannot delay final persistence under contention.
@@ -327,14 +340,20 @@ def _record(journal, workspace, turn_id, sequence, result, *, category="coding",
                     FOREIGN KEY (turn_id, attempt_seq) REFERENCES events(stream, seq) ON DELETE CASCADE
                 ) WITHOUT ROWID
             """)
-            db.execute("""
+            saved = db.execute("""
                 INSERT INTO coding_provider_outcomes (turn_id, attempt_seq, result)
                 SELECT s.id, a.seq, ? FROM streams s JOIN events a ON a.stream=s.id
                 WHERE s.id=? AND s.workspace=? AND s.category=? AND a.seq=? AND a.kind=?
                 ON CONFLICT(turn_id, attempt_seq) DO UPDATE SET result=excluded.result
                 WHERE CASE WHEN json_valid(coding_provider_outcomes.result)
                     THEN json_type(coding_provider_outcomes.result, '$.capture_open')='true' ELSE 0 END
-            """, (json.dumps(result), turn_id, workspace, category, sequence, start_kind))
+            """, (json.dumps(routes), turn_id, workspace, category, sequence, start_kind))
+            if failure and saved.rowcount:
+                # Store diagnoses alongside the original route payload so previous builds can still read it.
+                if not db.execute("SELECT 1 FROM pragma_table_info('coding_provider_outcomes') WHERE name='failure'").fetchone():
+                    db.execute("ALTER TABLE coding_provider_outcomes ADD COLUMN failure TEXT")
+                db.execute("UPDATE coding_provider_outcomes SET failure=? WHERE turn_id=? AND attempt_seq=?",
+                           (json.dumps(failure), turn_id, sequence))
     except (OSError, sqlite3.Error, ValueError) as exc:
         logger.debug("Recorded provider outcome unavailable (%s)", type(exc).__name__)
 
@@ -348,11 +367,11 @@ def _has_outcomes(db):
 def provider_outcomes_in(db, turn_id, *, attempt_sequence, step):
     if not _has_outcomes(db):
         return None
-    row = db.execute("SELECT result FROM coding_provider_outcomes WHERE turn_id=? AND attempt_seq=?",
+    row = db.execute("SELECT * FROM coding_provider_outcomes WHERE turn_id=? AND attempt_seq=?",
                      (turn_id, attempt_sequence)).fetchone()
     if row is None:
         return None
-    return _decode_outcome(row["result"], attempt_sequence, step)
+    return _read_outcome(row, attempt_sequence, step)
 
 
 def provider_outcomes_for_turn_in(db, turn_id, *, council=False):
@@ -362,24 +381,36 @@ def provider_outcomes_for_turn_in(db, turn_id, *, council=False):
     return {
         row["attempt_seq"]: result
         for row in db.execute("""
-            SELECT o.attempt_seq, o.result,
+            SELECT o.*,
                    CASE a.kind WHEN 'seat.started' THEN json_extract(a.body,'$.round') - 1
                                WHEN 'facilitator.started' THEN json_extract(a.body,'$.for_round') - 1
                                ELSE json_extract(a.body,'$.step') END AS step
             FROM coding_provider_outcomes o JOIN events a ON a.stream=o.turn_id AND a.seq=o.attempt_seq
             WHERE o.turn_id=? AND a.kind IN (?,?)
         """, (turn_id, *kinds))
-        if (result := _decode_outcome(row["result"], row["attempt_seq"], row["step"])) is not None
+        if (result := _read_outcome(row, row["attempt_seq"], row["step"])) is not None
     }
 
 
-def _decode_outcome(raw, attempt_sequence, step):
+def _read_outcome(row, attempt_sequence, step):
+    return _decode_outcome(row["result"], attempt_sequence, step, row["failure"] if "failure" in row.keys() else None)
+
+
+def _decode_outcome(raw, attempt_sequence, step, raw_failure=None):
     try:
         result = json.loads(raw)
     except (TypeError, ValueError):
         return None
-    if isinstance(result, dict) and result.get("capture_open") is True:
-        result.pop("capture_open")
+    if isinstance(result, dict):
+        if result.get("capture_open") is True:
+            result.pop("capture_open")
+        elif raw_failure is not None:
+            try:
+                failure = json.loads(raw_failure)
+            except (TypeError, ValueError):
+                failure = None
+            if valid_provider_failure(failure):
+                result["failure"] = failure
     return result if valid_provider_outcome(result, attempt_sequence=attempt_sequence, step=step) else None
 
 
@@ -410,10 +441,11 @@ def conversation_provider_attempts(journal, workspace, parent, *, instance=None,
                 FROM ({positions}) p JOIN coding_provider_outcomes o ON o.turn_id=p.stream AND o.attempt_seq=p.seq
                 JOIN events a ON a.stream=p.stream AND a.seq=p.seq AND a.kind='attempt.started'
                 {timing_join}
-                WHERE ? IS NULL OR EXISTS (
+                WHERE json_array_length(CASE WHEN json_valid(o.result) THEN o.result ELSE '{{}}' END, '$.routes') > 0
+                AND (? IS NULL OR EXISTS (
                     SELECT 1 FROM json_each(CASE WHEN json_valid(o.result) THEN o.result ELSE '{{}}' END, '$.routes') r
                     WHERE json_extract(CASE WHEN r.type='object' THEN r.value ELSE '{{}}' END, '$.instance')=?
-                )
+                ))
                 ORDER BY p.position DESC LIMIT ?
             """, (*scope, instance, instance, limit))
             for row in rows:
@@ -567,13 +599,15 @@ def turn_attempt_rows(report):
             state += f" · {format_elapsed_us(request['receipt_elapsed_us'])} to receipt"
         rows.append((label, state))
         if outcome := request.get("provider_outcome"):
+            if failure := outcome.get("failure"):
+                rows.append(("Provider diagnosis", format_provider_failure(failure)))
             if outcome["observed_routes"] > len(outcome["routes"]):
                 rows.append(("Retention", f"Showing the latest {len(outcome['routes'])} of {outcome['observed_routes']} routes"))
             for route in outcome["routes"]:
                 rows.append(("Provider route", format_route_outcome(route, transport=True)))
                 if route.get("phases"):
                     rows.append(("Provider phases", _format_route_phases(route)))
-        else:
+        if not outcome or not outcome["routes"]:
             rows.append(("Provider route", "No saved transport observation"))
         if "first_stream_text_ns" in request:
             first_text = request["first_stream_text_ns"]
@@ -606,19 +640,28 @@ def turn_attempt_rows(report):
     return rows
 
 
+def provider_summary(result):
+    """Remove coding request coordinates for other receipt timelines."""
+    return {key: result[key] for key in ("observed_routes", "routes", "failure") if key in result}
+
+
 def valid_provider_outcome(result, *, attempt_sequence, step):
+    required = {"step", "attempt_sequence", "observed_routes", "routes"}
     return (
-        isinstance(result, dict) and result.keys() == {"step", "attempt_sequence", "observed_routes", "routes"}
+        isinstance(result, dict) and required <= result.keys() <= required | {"failure"}
         and type(result["step"]) is int and 0 <= result["step"] == step
         and type(result["attempt_sequence"]) is int and result["attempt_sequence"] == attempt_sequence
-        and valid_provider_summary({key: result[key] for key in ("observed_routes", "routes")})
+        and valid_provider_summary(provider_summary(result))
     )
 
 
 def valid_provider_summary(result):
+    required = {"observed_routes", "routes"}
     return (
-        isinstance(result, dict) and result.keys() == {"observed_routes", "routes"}
-        and isinstance(routes := result["routes"], list) and 0 < len(routes) <= _LIMIT
+        isinstance(result, dict) and required <= result.keys() <= required | {"failure"}
+        and ("failure" not in result or valid_provider_failure(result["failure"]))
+        and isinstance(routes := result["routes"], list) and len(routes) <= _LIMIT
+        and (bool(routes) or "failure" in result)
         and type(count := result["observed_routes"]) is int and len(routes) <= count < 2**63
         and min(count, _LIMIT) == len(routes) and all(map(_valid_route, routes))
     )
@@ -648,6 +691,8 @@ def _format_route_phases(route):
 def provider_outcome_lines(observed):
     count = observed["observed_routes"]
     routes = observed["routes"]
+    if failure := observed.get("failure"):
+        yield f"Provider diagnosis · {format_provider_failure(failure)}"
     if count > len(routes):
         yield f"Showing the latest {len(routes)} of {count} observed routes."
     for route in routes:
@@ -670,3 +715,5 @@ def provider_diagnostic_lines(summary):
             yield f"  Provider phases · {_format_route_phases(route)}"
         if "http" in route:
             yield f"  {format_wire(route['http'])}"
+    if failure := summary.get("failure"):
+        yield f"Provider diagnosis · {format_provider_failure(failure)}"

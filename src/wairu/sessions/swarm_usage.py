@@ -13,7 +13,9 @@ from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.process_jobs import ProcessJobs, job_command_digest
-from wairu.sessions.recorded_provider import provider_diagnostic_lines, provider_outcomes_for_turn_in, valid_provider_outcome
+from wairu.sessions.recorded_provider import (
+    provider_diagnostic_lines, provider_outcomes_for_turn_in, provider_summary, valid_provider_outcome,
+)
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_job_notices import owned_background_batches, review_job_snapshot
 from wairu.sessions.swarm_nested import nested_parent_start
@@ -560,9 +562,7 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
         for row in requests[:row_limit]:
             lines.append(f"  Member {row['member']} · g{row['generation']} · turn {row['turn_id']} "
                          f"· step {row['step'] + 1} · request #{row['attempt_sequence']}")
-            lines.extend(f"    {line}" for line in provider_diagnostic_lines({
-                key: row[key] for key in ("observed_routes", "routes")
-            }))
+            lines.extend(f"    {line}" for line in provider_diagnostic_lines(provider_summary(row)))
     if row_limit is not None and max(len(members), len(attempts), len(requests)) > row_limit:
         lines.append(f"Showing up to {row_limit:,} rows per section. Filter by member or generation for more.")
     return "\n".join(lines)

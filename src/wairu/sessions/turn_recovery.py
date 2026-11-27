@@ -163,8 +163,8 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
     if attempt := turn.provider_attempt:
         if outcome := provider_outcomes_in(db, turn.id, attempt_sequence=attempt["sequence"], step=attempt["step"]):
             snapshot["provider_outcome"] = outcome
-            last = outcome["routes"][-1]
-            if phase == "provider" and not live and last["outcome"] == "failed" and last.get("status_code") == 401:
+            last = outcome["routes"][-1] if outcome["routes"] else {}
+            if phase == "provider" and not live and last.get("outcome") == "failed" and last.get("status_code") == 401:
                 snapshot["credential_rejected"] = {
                     "provider": last["instance"], "model": last["model"], "attempt_sequence": attempt["sequence"],
                 }

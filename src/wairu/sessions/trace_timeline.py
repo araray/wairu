@@ -22,6 +22,7 @@ from wairu.sessions.journal import (
 from wairu.sessions.recorded_provider import (
     provider_diagnostic_lines,
     provider_outcomes_for_turn_in,
+    provider_summary,
 )
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION,
@@ -168,9 +169,7 @@ def _journal_timeline(journal, workspace, stream, category, needed):
                 )
                 for sequence, result in provider_outcomes_for_turn_in(db, stream).items():
                     if sequence in entries:
-                        entries[sequence]["provider_diagnostics"] = {
-                            key: result[key] for key in ("observed_routes", "routes")
-                        }
+                        entries[sequence]["provider_diagnostics"] = provider_summary(result)
             return entries, receipts, tail, None
         from wairu.sessions.council_review import (
             WORKFLOW_COUNCIL_VERSION,
@@ -200,7 +199,7 @@ def _journal_timeline(journal, workspace, stream, category, needed):
                 entry = council.entries.get(sequence)
                 if (entry and entry["kind"] in ("seat.started", "facilitator.started")
                         and entry.get("round") == summary["step"] + 1 and "return_sequence" not in entry):
-                    entry["provider_diagnostics"] = {key: summary[key] for key in ("observed_routes", "routes")}
+                    entry["provider_diagnostics"] = provider_summary(summary)
         return council.entries, {}, tail, workflow
     except (FileNotFoundError, sqlite3.Error) as exc:
         raise ValueError(f"Recorded {category} journal unavailable in this workspace") from exc

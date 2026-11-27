@@ -1018,6 +1018,13 @@ response contents. Use `wairu turn tools TURN_ID --attempt N` to inspect an
 earlier request by its receipt number. Use opt-in trace capture for detailed
 HTTP evidence.
 
+When a recorded request raises a recognized provider error, `/recovery` and
+`/status attempts --turn TURN_ID` show its saved diagnosis. This can distinguish
+an account quota or billing limit from throttling, or an unverified stream
+ending from an HTTP failure. The diagnosis uses fixed text and typed metadata.
+The attempt's saved reply, billing and resend eligibility come from their
+own receipts.
+
 Use `/resume-turn` to reopen the saved turn. If a resend is eligible,
 `/retry-provider CURSOR` authorizes one resend at the reviewed cursor. The
 next `/resume-turn` checks for a saved reply first. The earlier request may
