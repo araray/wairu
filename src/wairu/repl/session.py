@@ -299,6 +299,7 @@ class REPLSession:
         self.listed_effort_required = saved_route.get("listed_effort") is True
         self._startup_route = startup_route
         self._startup_route_is_explicit = startup_route_is_explicit
+        self._unavailable_saved_route: StartupRoute | None = None
         self._launch_effort = launch_effort
         self._restore_session_route = restore_session_route
         self.startup_route_notice = ""
@@ -4131,6 +4132,7 @@ class REPLSession:
                 source = "named launch route" if self._startup_route_is_explicit else "saved startup route"
                 self.route_sources.update(dict.fromkeys(("provider", "model", "effort"), source))
                 return
+            self._unavailable_saved_route = self._startup_route
             if self._startup_route_is_explicit:
                 self.startup_route_notice = f"Could not use the requested launch route. {reason}"
                 return
@@ -4191,6 +4193,7 @@ class REPLSession:
             return False
         problem = await apply_startup_route(self, saved.selected)
         if problem:
+            self._unavailable_saved_route = saved.selected
             route = saved.selected.choice
             self.provider, self.model = route.provider, route.model
             self.route_sources.update(provider="saved conversation route (unavailable)",

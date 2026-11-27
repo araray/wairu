@@ -107,11 +107,29 @@ async def test_initial_key_remedies_unavailable_startup_client(vault, session, m
 
     session._llmcore = None
     session.provider = current_provider
-    apply = AsyncMock(return_value=SimpleNamespace(provider="openai", model="sample-model"))
+    apply = AsyncMock(return_value=route_picker.RouteChoice("openai", "sample-model"))
     monkeypatch.setattr(route_picker, "apply_route", apply)
     text = await credentials.handle_credentials(session, "add openai")
-    assert "Using openai/sample-model" in text
+    assert "Using openai:sample-model" in text
     apply.assert_awaited_once_with(session, provider="openai", default_model=current_provider != "openai")
+
+
+@pytest.mark.asyncio
+async def test_auth_preserves_saved_route_when_the_provider_destination_changed(vault, session, monkeypatch):
+    from wairu.repl import route_picker, startup_route
+
+    session._llmcore = None
+    session.get_session_info = lambda: {"provider": "openai", "model": "sample-model"}
+    session._unavailable_saved_route = startup_route.StartupRoute(
+        route_picker.RouteChoice("openai", "sample-model", "high"), "a" * 64, listed_effort=True,
+    )
+    monkeypatch.setattr(route_picker, "session_provider_scope", lambda *_: "b" * 64)
+
+    report = await credentials.handle_credentials(session, "add openai")
+
+    assert "Saved" in report and "saved provider configuration changed" in report
+    assert session._llmcore is None
+    assert vault.keys
 
 
 @pytest.mark.asyncio

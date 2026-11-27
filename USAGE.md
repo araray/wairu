@@ -251,6 +251,8 @@ If the provider client is unavailable, Wairu can still display and export the
 settled prompts, replies, and delivered steering recorded for the selected
 workspace conversation and history. Restoring a provider with `/auth` or
 `/model` lets later prompts use the saved model history.
+Adding a key with `/auth` or `/login` restores the saved model and effort if
+that route's provider configuration still matches.
 If a recorded reply's model history is missing, has changed, or belongs to
 a different store, Wairu keeps the saved transcript readable and stops before
 sending a new turn. Reopen under the original store to continue that history.

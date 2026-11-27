@@ -20,12 +20,13 @@ def test_installed_avui_reopens_recorded_display_while_provider_is_unavailable(t
     from tests.unit.test_session_history import add_turn
     from wairu.sessions.journal import SessionJournal
 
-    entry = Path(sys.executable).with_name("wairu")
+    entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     key = "offline-transcript-fixture-key"
+    model = "deepseek-v4-flash"
     first, second, third = "ORCHID_ORIGINAL_PROMPT", "ORCHID_FOLLOW_UP_PROMPT", "ORCHID_REJOIN_PROMPT"
     answers = ["Original orchid reply.", "Follow-up orchid reply.", "Orchid conversation continued."]
 
@@ -54,9 +55,11 @@ def test_installed_avui_reopens_recorded_display_while_provider_is_unavailable(t
             f'api_key="{fixture.KEY}"', 'api_key_env_var="OFFLINE_TRANSCRIPT_FIXTURE_KEY"',
         ).replace(f'default_model="{fixture.MODEL}"', 'default_model="another-deepseek-model"'))
         command = [str(entry), "--config", str(profile), "run", "--tui-backend", "avui", "--engine", "lite"]
-        first_launch = [*command, "--record-turns", "--session", "orchid", "--model", fixture.MODEL]
+        first_launch = [*command, "--record-turns", "--session", "orchid", "--model", model]
         with Peer(first_launch, env, workspace, 70, tmp_path / "online.log") as peer:
             peer.terminal(b"Enter sends")
+            peer.send(f"/model deepseek:{model} --effort max\r".encode())
+            peer.terminal(f"Route selected · deepseek:{model} · effort max".encode())
             for prompt, answer in zip((first, second), answers[:2], strict=True):
                 peer.send(prompt.encode() + b"\r")
                 peer.terminal(answer.encode())
@@ -118,7 +121,7 @@ def test_installed_avui_reopens_recorded_display_while_provider_is_unavailable(t
             peer.send(b"/auth session deepseek\r")
             peer.terminal(b"Enter session-only key for deepseek")
             peer.send(key.encode() + b"\r")
-            peer.terminal(f"Using deepseek/{fixture.MODEL}".encode())
+            peer.terminal(f"Restored deepseek:{model}".encode())
             peer.send(third.encode() + b"\r")
             peer.terminal(answers[2].encode())
             peer.terminal(b"COMPLETE]")
@@ -126,7 +129,9 @@ def test_installed_avui_reopens_recorded_display_while_provider_is_unavailable(t
             assert peer.process.wait(timeout=15) == 0
 
     assert script.prompts == [first, second, third] and not script.failures
-    assert script.requests[-1]["body"]["model"] == fixture.MODEL
+    assert {request["body"]["model"] for request in script.requests} == {model}
+    assert {request["body"]["reasoning_effort"] for request in script.requests} == {"max"}
+    assert key.encode() not in (tmp_path / "offline.log").read_bytes()
 
 
 def test_avui_reopens_settled_history_and_pending_approval_in_place(tmp_path, monkeypatch):

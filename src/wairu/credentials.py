@@ -1091,6 +1091,15 @@ async def handle_credentials(session: Any, args: str) -> str:
             return message
         client = getattr(session, "_llmcore", None)
         if client is None:
+            saved_route = getattr(session, "_unavailable_saved_route", None)
+            if saved_route is not None and saved_route.choice.provider == instance:
+                from wairu.repl.startup_route import apply_named_route
+
+                try:
+                    route = await apply_named_route(session, saved_route)
+                except ValueError as exc:
+                    return message + f" The saved route is unavailable. {exc}"
+                return message + f" Restored {route}."
             from wairu.repl.route_picker import apply_route
 
             try:
@@ -1098,7 +1107,7 @@ async def handle_credentials(session: Any, args: str) -> str:
                 route = await apply_route(session, provider=instance, default_model=selecting_new_provider)
             except ValueError:
                 return message + " Use /provider to select it when ready."
-            return message + f" Using {route.provider}/{route.model}."
+            return message + f" Using {route}."
         if active:
             return message
         if await session._ensure_provider_ready(instance):
