@@ -400,8 +400,6 @@ async def close_provider_draft(session, client) -> None:
 def _effort_unavailable(session) -> str | None:
     if getattr(session, "recorded_pool_name", None) or getattr(session, "_recorded_budget", None):
         return "This run uses budget-admitted routes. Select their effort when configuring the route."
-    if getattr(session, "active_engine", "lite") != "lite":
-        return "Explicit reasoning effort requires /engine lite."
     settings = getattr(session, "_wairu_config_section", None)
     if getattr(session, "_record_coding_turns", False) and settings is not None:
         compaction = settings("compaction")

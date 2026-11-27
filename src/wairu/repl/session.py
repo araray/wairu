@@ -2264,7 +2264,13 @@ class REPLSession:
             draft_images = self.staged_images
         if draft_images:
             self._require_draft_image_route(route)
-        darwin_response = None if self._record_coding_turns or draft_images else await self._maybe_run_darwin_turn(task)
+        if listed_effort is None:
+            from wairu.repl.route_picker import check_selected_effort
+
+            listed_effort = await check_selected_effort(self) if route is None else False
+        darwin_response = None
+        if not self._record_coding_turns and not draft_images:
+            darwin_response = await self._maybe_run_darwin_turn(task, route=route, listed_effort=listed_effort)
         if darwin_response is not None:
             if isinstance(darwin_response, _UnavailableReply):
                 return darwin_response
@@ -2273,11 +2279,6 @@ class REPLSession:
         if not self._record_coding_turns and self._llmcore is not None:
             if handoff := await asyncio.to_thread(self._read_history_handoff):
                 handoff_options["history_handoff"] = handoff
-
-        if listed_effort is None:
-            from wairu.repl.route_picker import check_selected_effort
-
-            listed_effort = await check_selected_effort(self) if route is None else False
 
         previous_attempt = self._provider_attempts.latest
         provider = route.provider if route is not None else self.provider
@@ -3026,8 +3027,6 @@ class REPLSession:
                 f"Unknown engine '{engine}'. Choose one of: "
                 f"{', '.join(VALID_ENGINES)}."
             )
-        if normalized != "lite" and self.reasoning_effort is not None:
-            return False, "Use /effort default before switching away from Lite."
         if normalized != "lite" and self.required_check is not None:
             return False, "The required shell check uses recorded Lite."
         # darwin/auto both need a working Darwin manager; lite never does.
@@ -3052,7 +3051,7 @@ class REPLSession:
     # F4: COMPLEX-turn routing to the streaming Darwin engine
     # ------------------------------------------------------------------
 
-    async def _maybe_run_darwin_turn(self, message: str) -> Optional[str]:
+    async def _maybe_run_darwin_turn(self, message: str, *, route=None, listed_effort: bool = False) -> Optional[str]:
         """Route a turn through the streaming Darwin engine per the active engine.
 
         Consults :attr:`active_engine` (task):
@@ -3104,7 +3103,7 @@ class REPLSession:
         manager = await self._ensure_repl_darwin_manager()
         if manager is None:
             return None
-        return await self._run_darwin_turn(message, manager)
+        return await self._run_darwin_turn(message, manager, route=route, listed_effort=listed_effort)
 
     async def _moderate_darwin_input(self, message: str) -> Optional[str]:
         """Pre-flight moderation of a REPL-Darwin turn input (SF-1).
@@ -3168,7 +3167,7 @@ class REPLSession:
             self._darwin_unavailable = True
             return None
 
-    async def _run_darwin_turn(self, message: str, manager: Any) -> Optional[str]:
+    async def _run_darwin_turn(self, message: str, manager: Any, *, route=None, listed_effort: bool = False) -> Optional[str]:
         """Drive one COMPLEX turn through Darwin with live phase updates.
 
         A fresh ``EnhancedAgentState`` is used per turn (each turn is its
@@ -3218,9 +3217,11 @@ class REPLSession:
             session_id=darwin_session_id,
             goal=message,
             max_iterations=max_iterations,
-            provider=self.provider,
-            model=self.model,
+            provider=route.provider if route is not None else self.provider,
+            model=route.model if route is not None else self.model,
             skip_validation=skip_validation,
+            effort=self.reasoning_effort if route is None else None,
+            listed_effort=listed_effort,
         )
         # The legacy cycle can act before its first update. Only pre-cycle
         # setup can establish that switching to Lite is safe.

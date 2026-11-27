@@ -548,11 +548,10 @@ def test_installed_avui_saves_an_exact_route_and_effort_for_fresh_starts(tmp_pat
                 quit_peer(peer)
 
         with terminal("engine", "--engine", "darwin") as peer:
-            peer.terminal(b"Using the configured startup route")
-            peer.terminal(b"Explicit reasoning effort requires /engine lite.")
             peer.terminal(b"wairu [")
             peer.send(b"/model show\r")
-            peer.terminal(f"deepseek:{configured_model}".encode())
+            peer.terminal(f"deepseek:{chosen_model}".encode())
+            peer.terminal(b"max")
             peer.terminal(b"wairu [")
             quit_peer(peer)
 

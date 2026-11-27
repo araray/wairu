@@ -167,7 +167,7 @@ def print_command(
         config: Path to configuration file (same chain as ``wairu run``).
         provider: LLM provider override.
         model: Model override.
-        effort: Reasoning effort for a direct Lite route.
+        effort: Reasoning effort for a direct model route.
         route: Profile-local named provider, model and effort.
         tool_round_limit: Tool-capable steps for a new Lite turn.
         output_format: ``"text"``, ``"json"`` or ``"jsonl"``.
@@ -302,11 +302,11 @@ def print_command(
         if effort not in ("default", *EFFORTS):
             print(f"Error: choose --effort from default, {', '.join(EFFORTS)}", file=sys.stderr)
             return EXIT_FATAL
-        if effective_engine != "lite" or resume_turn is not None or budget is not None:
-            print("Error: --effort requires a new direct Lite route", file=sys.stderr)
+        if resume_turn is not None or budget is not None:
+            print("Error: --effort requires a new direct route", file=sys.stderr)
             return EXIT_FATAL
     direct_route = (
-        resume_turn is None and effective_engine == "lite" and budget is None
+        resume_turn is None and budget is None
         and (qualified or effort is not None or provider_default_model or (record_turn and provider is not None))
     )
 
@@ -773,6 +773,8 @@ async def _run_headless(
                 rune_catalog=rune_catalog,
                 persona_tool_allow=persona_tool_allow,
                 stream=stream,
+                effort=route_options.get("effort"),
+                listed_effort=route_options.get("listed_effort", False),
             )
             if handled:
                 return exit_code
@@ -1030,6 +1032,8 @@ async def _run_headless_darwin(
     rune_catalog: Optional[Any] = None,
     persona_tool_allow: Optional[list[str]] = None,
     stream: HeadlessJsonl | None = None,
+    effort: str | None = None,
+    listed_effort: bool = False,
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
 
@@ -1085,6 +1089,7 @@ async def _run_headless_darwin(
             max_iterations=max_iterations,
             rune_catalog=rune_catalog,
             persona_tool_allow=persona_tool_allow,
+            **({"effort": effort, "listed_effort": listed_effort} if effort is not None else {}),
             **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
         )
     except DarwinUnavailable as e:

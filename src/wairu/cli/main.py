@@ -337,7 +337,7 @@ def main_callback(
         help="Model ID or INSTANCE:MODEL.",
     ),
     effort: str | None = typer.Option(
-        None, "--effort", help="Reasoning effort for a new direct Lite route.",
+        None, "--effort", help="Reasoning effort for a new direct model route.",
     ),
     route: str | None = typer.Option(None, "--route", metavar="NAME", help="Launch with a route saved by /model save NAME."),
     max_tool_rounds: int | None = typer.Option(
@@ -773,7 +773,7 @@ def run(
         "-m",
         help="Model ID or INSTANCE:MODEL. Use 'auto' to enable smart routing.",
     ),
-    effort: str | None = typer.Option(None, "--effort", help="Reasoning effort for a new direct Lite route."),
+    effort: str | None = typer.Option(None, "--effort", help="Reasoning effort for a new direct model route."),
     route: str | None = typer.Option(None, "--route", metavar="NAME", help="Launch with a route saved by /model save NAME."),
     max_tool_rounds: int | None = typer.Option(
         None, "--max-tool-rounds", min=0, metavar="N", help="Limit tool-capable steps for new Lite turns. Zero disables tools.",

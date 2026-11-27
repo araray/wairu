@@ -139,7 +139,7 @@ def run_command(
         config: Path to configuration file
         provider: LLM provider override
         model: Model ID or INSTANCE:MODEL override
-        effort: Explicit reasoning effort for a new direct Lite session
+        effort: Explicit reasoning effort for a new direct session
         route: Profile-local named provider, model and effort
         session: Session ID to resume
         tui: Tri-state interface selector (F2 "Full"). ``True`` (``--tui``)

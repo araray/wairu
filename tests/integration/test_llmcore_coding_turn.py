@@ -462,6 +462,69 @@ def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path
     assert observed.is_error is (not valid)
 
 
+def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, monkeypatch, darwin_provider):
+    from llmcore.api import LLMCore
+    from llmcore.providers.manager import ProviderManager
+
+    from wairu.cli.main import app
+
+    provider, config = darwin_provider
+    config.write_text(
+        config.read_text().replace("skip_validation=true", "skip_validation=false")
+        + '\n[providers.fixture]\ntype="openai"\n'
+    )
+    provider.get_supported_parameters.return_value = {"effort": {"enum": ["high"]}}
+    monkeypatch.setattr(LLMCore, "get_chat_model_card", lambda *args: SimpleNamespace(
+        model_type="chat", capabilities=SimpleNamespace(reasoning=True),
+    ))
+    retry = ProviderManager.chat_completion_with_retry
+    phases = []
+    failures = []
+
+    async def observed_retry(manager, instance, *, operation, **kwargs):
+        phases.append(operation)
+        assert instance is provider
+        try:
+            return await retry(manager, instance, operation=operation, **kwargs)
+        except Exception as exc:
+            failures.append(str(exc))
+            raise
+
+    monkeypatch.setattr(ProviderManager, "chat_completion_with_retry", observed_retry)
+    (tmp_path / "target.txt").write_text("check result\n")
+
+    async def respond(*, model, effort, **kwargs):
+        assert model == "team/reasoner" and effort == "high"
+        assert "temperature" not in kwargs
+        phase = phases[-1]
+        if phase == "cognitive.think":
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "type": "function", "id": "read-once",
+                "function": {"name": "read_file", "arguments": '{"path":"target.txt"}'},
+            }]}}
+        content = {
+            "cognitive.plan": "1. Read target.txt.\n2. Report the result.",
+            "cognitive.validate": "APPROVED: yes\nCONFIDENCE: high",
+            "cognitive.reflect": "STEP_COMPLETED: no\nPROGRESS: 0.3",
+            "cognitive.finalize": "The check result was present.",
+        }[phase]
+        return {"message": {"role": "assistant", "content": content}}
+
+    provider.chat_completion.side_effect = respond
+    result = CliRunner().invoke(app, [
+        "--config", str(config), "-p", "Inspect target.txt, then summarize the result in a short answer.",
+        "--engine", "darwin", "--model", "fixture:team/reasoner", "--effort", "high", "--output-format", "json",
+    ])
+    assert result.exit_code == 0, (result.output, phases, failures)
+    output = json.loads(result.stdout)
+    assert output["engine"] == "darwin" and output["terminal_mode"] == "forced"
+    assert output["response"] == "The check result was present."
+    assert output["tool_calls"] == [{"name": "read_file", "approved": True, "ok": True}]
+    assert phases == [
+        "cognitive.plan", "cognitive.think", "cognitive.validate", "cognitive.reflect", "cognitive.finalize",
+    ]
+
+
 @pytest.fixture
 def darwin_without_tools(darwin_provider, monkeypatch):
     from llmcore.agents.tools import ToolManager

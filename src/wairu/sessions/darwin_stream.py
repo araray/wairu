@@ -42,7 +42,7 @@ import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import aclosing
 from contextvars import ContextVar
-from copy import deepcopy
+from copy import copy, deepcopy
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -99,6 +99,34 @@ def streaming_available(manager: Any) -> bool:
     """Whether ``manager`` exposes the cognitive-cycle streaming surface."""
     cycle = cognitive_cycle_of(manager)
     return cycle is not None and callable(getattr(cycle, "run_streaming", None))
+
+
+class _DarwinEffortRoute:
+    """Bind the cycle's model phases to one validated provider and model."""
+
+    def __init__(self, provider_manager: Any, provider: str, model: str, effort: str, listed_effort: bool):
+        from wairu.repl.route_picker import provider_effort_options
+
+        self._manager = provider_manager
+        self._provider = provider_manager.get_provider(provider)
+        self._model = model
+        self._options = provider_effort_options(self._provider, model, effort, listed_effort=listed_effort)
+        supported = self._provider.get_supported_parameters(model)
+        if not self._options.keys() <= supported.keys():
+            raise ValueError("The selected Darwin route cannot send this reasoning effort.")
+        self._sampling = "temperature" in supported
+
+    def get_provider(self, name: str | None = None) -> Any:
+        if name is not None and self._manager.get_provider(name) is not self._provider:
+            raise ValueError("Darwin attempted to change the selected provider.")
+        return self._provider
+
+    async def chat_completion_with_retry(self, provider: Any, *, model: str | None = None, **kwargs: Any) -> Any:
+        if provider is not self._provider or model != self._model:
+            raise ValueError("Darwin attempted to change the selected model route.")
+        if not self._sampling:
+            kwargs.pop("temperature", None)
+        return await self._manager.chat_completion_with_retry(provider, model=model, **{**kwargs, **self._options})
 
 
 def keep_wairu_tool_catalog(manager: Any) -> None:
@@ -412,6 +440,8 @@ async def stream_cognitive_updates(
     context: str = "",
     persona: Optional[str] = None,
     skip_validation: bool = True,
+    effort: str | None = None,
+    listed_effort: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     """Drive ``cognitive_cycle.run_streaming`` and yield normalized dicts.
 
@@ -435,6 +465,8 @@ async def stream_cognitive_updates(
             REJECTS legitimate tool calls (registry + safety judge), which
             starves the cycle of observations so it never converges.  wairu's
             handler remains the real gate.
+        effort: Validated reasoning effort for the direct provider and model.
+        listed_effort: Use the effort parameter from the provider's live catalog.
 
     Yields:
         One :func:`normalize_streaming_update` dict per Darwin iteration.
@@ -445,6 +477,14 @@ async def stream_cognitive_updates(
     cycle = cognitive_cycle_of(manager)
     if cycle is None or not callable(getattr(cycle, "run_streaming", None)):
         raise RuntimeError("Darwin streaming surface unavailable on this llmcore")
+    if effort is not None:
+        provider_manager = getattr(cycle, "provider_manager", None)
+        if not provider or not model or not callable(getattr(provider_manager, "chat_completion_with_retry", None)):
+            raise ValueError("Darwin reasoning effort requires a direct provider and model.")
+        # The cycle keeps its work on the supplied state. Copy its dependency
+        # references so this turn's route cannot affect another run.
+        cycle = copy(cycle)
+        cycle.provider_manager = _DarwinEffortRoute(provider_manager, provider, model, effort, listed_effort)
 
     single_agent = getattr(manager, "single_agent", None)
     prepare_streaming_state(

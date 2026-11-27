@@ -95,6 +95,8 @@ async def run_headless_darwin_turn(
     rune_catalog: Optional[Any] = None,
     persona_tool_allow: Optional[list[str]] = None,
     on_tool_outcome: Callable[[dict[str, Any]], None] | None = None,
+    effort: str | None = None,
+    listed_effort: bool = False,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
 
@@ -122,6 +124,8 @@ async def run_headless_darwin_turn(
             tool allowlist (W4 — headless GAINS the persona enforcement the
             other surfaces already had); ``None`` = no restriction.
         on_tool_outcome: Optional observer for completed public tool records.
+        effort: Optional validated reasoning effort for the selected route.
+        listed_effort: Use the provider's catalog-specific effort parameter.
 
     Returns:
         A :class:`DarwinHeadlessResult`.
@@ -217,6 +221,8 @@ async def run_headless_darwin_turn(
         provider=provider,
         model=model,
         skip_validation=skip_validation,
+        effort=effort,
+        listed_effort=listed_effort,
     )
     try:
         async with aclosing(updates):
