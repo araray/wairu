@@ -1231,7 +1231,7 @@ class WairuAvui:
         if receipt["state"] in ("queued", "stopped", "archived"):
             self.followup_blocked = True
             try:
-                await self.followups.update("list" if self.followups.store is not None else "pause")
+                await self.followups.update("list" if self.followups.store is not None else "pause", hold=False)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 self.notices.announce(f"Could not refresh follow-ups: {exc}", NotificationSeverity.WARNING)
             else:
@@ -1383,10 +1383,14 @@ class WairuAvui:
         if action == "edit" and value is None:
             await self._open_followup_editor(identifier)
             return
-        await self.followups.update(action, identifier, value)
+        if action == "add":
+            await self._queue_prompt(value)
+        else:
+            await self.followups.update(action, identifier, value)
         if action == "resume" or not self.followups.entries:
             self.followup_blocked = False
-        self._show_report(format_followups(self.followups.entries))
+        entries = self.followups.entries
+        self._show_report(format_followups(entries, held=not entries and await self.followups.held()))
 
     async def _open_followup_editor(self, identifier):
         from avui.widgets import AgentComposer, AgentComposerConfig
@@ -1439,7 +1443,7 @@ class WairuAvui:
         self.followup_blocked = True
         self._show_followups()
         try:
-            await self.followups.update("pause")
+            await self.followups.update("pause", hold=False)
         finally:
             self._cancel_turn(turn)
 
@@ -1471,7 +1475,7 @@ class WairuAvui:
             return
         self.followup_blocked = True
         try:
-            await self.followups.update("pause")
+            await self.followups.update("pause", hold=False)
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.error(f"Could not persist the paused queue: {exc}")
         if not self.followups.entries:

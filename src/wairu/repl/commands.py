@@ -2156,10 +2156,12 @@ class REPLCommandHandler:
         console.print(message, markup=False, highlight=False)
         return True
 
-    @command("queue", options=("list", "pause", "resume", "remove", "move", "edit"),
-             help="Manage waiting follow-ups. /queue [list|pause|resume|remove ID|move ID POSITION|edit ID [TEXT]]. "
+    @command("queue", options=("add", "list", "pause", "resume", "remove", "move", "edit"),
+             help="Manage waiting follow-ups. /queue [list|add TEXT|pause|resume|remove ID|move ID POSITION|edit ID [TEXT]]. "
                   "Omit TEXT in AVUI to open the editor.")
     async def _cmd_queue(self, args: str) -> bool:
+        from uuid import uuid4
+
         from wairu.sessions.followups import format_followups, parse_queue_command
 
         try:
@@ -2169,7 +2171,14 @@ class REPLCommandHandler:
                 raise ValueError("Reopen this conversation in recorded Lite to run saved follow-ups.")
             if action == "edit" and value is None:
                 raise ValueError("Use /queue edit ID TEXT here, or open the editor in AVUI.")
-            message = format_followups(await asyncio.to_thread(queue.update, action, identifier, value))
+            if action == "add":
+                images = self.session.staged_images
+                entries = await asyncio.to_thread(queue.add, uuid4().hex, value, images)
+                if images:
+                    self.session.release_staged_images(images)
+            else:
+                entries = await asyncio.to_thread(queue.update, action, identifier, value)
+            message = format_followups(entries, held=not entries and await asyncio.to_thread(queue.held))
         except (OSError, ValueError, sqlite3.Error) as exc:
             message = str(exc)
         console.print(message, markup=False, highlight=False)

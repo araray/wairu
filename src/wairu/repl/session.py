@@ -1305,7 +1305,7 @@ class REPLSession:
 
     async def _pause_classic_followups(self, queue) -> None:
         try:
-            if await asyncio.to_thread(queue.update, "pause"):
+            if await asyncio.to_thread(queue.update, "pause", hold=False):
                 self._recorded_notice("Follow-ups paused. Use /queue resume when ready.")
         except (OSError, ValueError, sqlite3.Error):
             display_error("Could not persist the paused queue. Inspect it with /queue.")

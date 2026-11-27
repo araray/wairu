@@ -11,6 +11,27 @@ from wairu.sessions.handoff_images import read_draft_image
 from wairu.sessions.journal import JournalConflict, SessionJournal
 
 
+def test_explicit_pause_survives_an_empty_queue_and_a_restart(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    queue = ConversationFollowups(journal, workspace, "owner")
+    assert queue.update("pause", hold=False) == [] and not queue.held()
+    assert queue.update("pause") == [] and queue.held()
+
+    reopened = ConversationFollowups(SessionJournal(journal.path.parent), workspace, "owner")
+    other = ConversationFollowups(journal, workspace, "other")
+    assert reopened.held() and not other.held()
+    with pytest.raises(ValueError, match="Enter a chat prompt"):
+        reopened.add(uuid4().hex, "/quit")
+    [first] = reopened.add(uuid4().hex, "Inspect the checkout")
+    assert first.state == "paused"
+    assert reopened.update("remove", first.turn_id) == [] and reopened.held()
+    [second] = reopened.add(uuid4().hex, "Review the next changes")
+    assert second.state == "paused"
+    [resumed] = queue.update("resume")
+    assert resumed.turn_id == second.turn_id and resumed.state == "queued" and not reopened.held()
+
+
 async def test_followups_claim_the_exact_fifo_head_at_native_admission(tmp_path):
     journal = SessionJournal(tmp_path / "journal")
     workspace = str(tmp_path)

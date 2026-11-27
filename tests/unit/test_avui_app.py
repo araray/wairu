@@ -726,10 +726,12 @@ async def test_composer_queues_only_submitted_prompts_and_can_remove_and_resume_
         await submit("First turn")
         await asyncio.wait_for(active.wait(), 4)
         await wait_for(lambda: "/allow 1" in backend.plain_text())
+        await submit("/queue pause")
+        await wait_for(lambda: "Follow-ups paused · queue is empty" in backend.plain_text())
         await submit("Keep this follow-up")
-        await submit("Remove this follow-up")
+        await submit("/queue add Remove this follow-up")
         await submit("Keep this later follow-up")
-        await wait_for(lambda: "3 waiting" in backend.plain_text())
+        await wait_for(lambda: "3 paused" in backend.plain_text())
         removed = host.followups.entries[1]
         await submit(f"/queue remove {removed.turn_id[:8]}")
         later = host.followups.entries[1]
@@ -743,7 +745,6 @@ async def test_composer_queues_only_submitted_prompts_and_can_remove_and_resume_
         await wait_for(lambda: host.followup_editor is None)
         assert host.followups.entries[1].turn_id == later.turn_id
         await submit(f"/queue move {later.turn_id[:8]} 1")
-        await submit("/queue pause")
         await wait_for(lambda: "2 paused" in backend.plain_text())
         await submit("/allow 1")
         await wait_for(lambda: host.turn.done())

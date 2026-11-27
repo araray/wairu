@@ -38,8 +38,10 @@ def _entries(db, workspace, parent):
     count, join = ("COALESCE(i.count, 0)", "LEFT JOIN coding_followup_images i ON i.turn_id=f.turn_id") if (
         _has_images(db)
     ) else ("0", "")
+    state = """CASE WHEN EXISTS (SELECT 1 FROM coding_followup_holds h WHERE h.workspace=f.workspace AND h.parent=f.parent)
+               THEN 'paused' ELSE f.state END""" if _has_holds(db) else "f.state"
     return [Followup(**dict(row)) for row in db.execute(
-        f"SELECT f.turn_id,f.text,f.state,{count} AS image_count FROM coding_followups f {join} "
+        f"SELECT f.turn_id,f.text,{state} AS state,{count} AS image_count FROM coding_followups f {join} "
         "WHERE f.workspace=? AND f.parent=? AND f.state IN ('queued','paused') ORDER BY f.position",
         (workspace, parent),
     )]
@@ -71,7 +73,22 @@ def _install(db):
         ON coding_followups(workspace,parent,position) WHERE state IN ('queued','paused')""")
 
 
-def pause_followups(db, workspace, parent):
+def _has_holds(db):
+    return db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='coding_followup_holds'").fetchone() is not None
+
+
+def _held(db, workspace, parent):
+    return _has_holds(db) and db.execute(
+        "SELECT 1 FROM coding_followup_holds WHERE workspace=? AND parent=?", (workspace, parent),
+    ).fetchone() is not None
+
+
+def pause_followups(db, workspace, parent, *, hold=False):
+    if hold:
+        db.execute("""CREATE TABLE IF NOT EXISTS coding_followup_holds (
+            workspace TEXT NOT NULL, parent TEXT NOT NULL, PRIMARY KEY(workspace,parent)
+        ) WITHOUT ROWID""")
+        db.execute("INSERT OR IGNORE INTO coding_followup_holds VALUES (?,?)", (workspace, parent))
     if _exists(db):
         db.execute(
             "UPDATE coding_followups SET state='paused' WHERE workspace=? AND parent=? AND state='queued'",
@@ -87,10 +104,15 @@ def select_followup(entries, identifier):
 
 
 def parse_queue_command(arguments):
-    parts = arguments.split(maxsplit=2)
-    if not parts:
+    head = arguments.split(maxsplit=1)
+    if not head:
         return "list", "", None
-    action = parts[0].casefold()
+    action = head[0].casefold()
+    if action == "add":
+        if len(head) == 1:
+            raise ValueError("Use /queue add TEXT to add a follow-up.")
+        return "add", "", head[1]
+    parts = arguments.split(maxsplit=2)
     if len(parts) == 1 and action in {"list", "pause", "resume"}:
         return action, "", None
     if len(parts) == 2 and action == "remove":
@@ -103,13 +125,17 @@ def parse_queue_command(arguments):
                 and 1 <= int(position) <= MAX_FOLLOWUPS):
             raise ValueError(f"Use a queue position from 1 to {MAX_FOLLOWUPS}.")
         return action, parts[1], int(position)
-    raise ValueError("Use /queue [list|pause|resume|remove ID|move ID POSITION|edit ID [TEXT]]")
+    raise ValueError("Use /queue [list|add TEXT|pause|resume|remove ID|move ID POSITION|edit ID [TEXT]]")
 
 
-def edited_followup(entries, selected, text):
+def validate_followup_prompt(text):
     validate_prompt(text)
     if text.lstrip().startswith("/"):
         raise ValueError("Enter a chat prompt for the follow-up.")
+
+
+def edited_followup(entries, selected, text):
+    validate_followup_prompt(text)
     entry = select_followup(entries, selected.turn_id if isinstance(selected, Followup) else selected)
     if isinstance(selected, Followup) and selected != entry:
         raise JournalConflict("The queued prompt changed. Open it again to edit.")
@@ -125,9 +151,9 @@ def move_followup(entries, identifier, position):
     return ordered
 
 
-def format_followups(entries):
+def format_followups(entries, *, held=False):
     if not entries:
-        return "No follow-ups waiting."
+        return "Follow-ups paused · queue is empty." if held else "No follow-ups waiting."
     state = "paused" if entries[0].state == "paused" else "waiting"
     lines = [f"Follow-ups · {state}"]
     for number, entry in enumerate(entries, 1):
@@ -151,9 +177,16 @@ class ConversationFollowups:
         except (FileNotFoundError, UninitializedJournal):
             return []
 
+    def held(self):
+        try:
+            with self.journal.transaction() as db:
+                return _held(db, *self.scope)
+        except (FileNotFoundError, UninitializedJournal):
+            return False
+
     def add(self, turn_id, text, images=()):
         turn_id = UUID(turn_id).hex
-        validate_prompt(text)
+        validate_followup_prompt(text)
         validate_draft_images(images)
         digest = contract_digest(_submission(text, images))
         with self.journal.transaction(write=True) as db:
@@ -168,7 +201,7 @@ class ConversationFollowups:
                 entries = _entries(db, *self.scope)
                 if len(entries) >= MAX_FOLLOWUPS:
                     raise ValueError(f"The queue holds at most {MAX_FOLLOWUPS} follow-ups")
-                state = entries[0].state if entries else "queued"
+                state = entries[0].state if entries else ("paused" if _held(db, *self.scope) else "queued")
                 db.execute(
                     "INSERT INTO coding_followups(workspace,parent,turn_id,digest,text,state) VALUES (?,?,?,?,?,?)",
                     (*self.scope, turn_id, digest, text, state),
@@ -202,7 +235,7 @@ class ConversationFollowups:
             db.execute("UPDATE coding_followups SET text=?,digest=? WHERE turn_id=?", (text, digest, entry.turn_id))
             return _entries(db, *self.scope)
 
-    def update(self, action, identifier="", value=None):
+    def update(self, action, identifier="", value=None, *, hold=True):
         if action == "list":
             return self.entries()
         if action == "edit":
@@ -226,12 +259,15 @@ class ConversationFollowups:
                     db.executemany("UPDATE coding_followups SET position=? WHERE turn_id=?",
                                    ((slot, entry.turn_id) for slot, entry in zip(positions, ordered, strict=True)))
             elif action == "pause":
-                pause_followups(db, *self.scope)
-            elif entries and action == "resume":
-                db.execute(
-                    "UPDATE coding_followups SET state='queued' WHERE workspace=? AND parent=? AND state='paused'",
-                    self.scope,
-                )
+                pause_followups(db, *self.scope, hold=hold)
+            elif action == "resume":
+                if _has_holds(db):
+                    db.execute("DELETE FROM coding_followup_holds WHERE workspace=? AND parent=?", self.scope)
+                if entries:
+                    db.execute(
+                        "UPDATE coding_followups SET state='queued' WHERE workspace=? AND parent=? AND state='paused'",
+                        self.scope,
+                    )
             return _entries(db, *self.scope) if entries else []
 
 

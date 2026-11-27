@@ -3194,6 +3194,13 @@ def test_avui_local_followups_survive_process_death_before_and_after_native_admi
             peer.terminal(b"wairu [owner]")
             assert [entry.state for entry in queue.entries()] == ["paused"]
             assert (workspace / "owner-prompts").read_text().splitlines() == [LOCAL_DRAFT]
+            peer.send(b"/queue add Compare the release notes.\r")
+            peer.terminal("Follow-ups · paused".encode())
+            original, added = queue.entries()
+            assert original.turn_id == second.turn_id
+            assert added.text == "Compare the release notes." and added.state == "paused"
+            peer.send(f"/queue remove {added.turn_id[:8]}\r".encode())
+            peer.terminal("Follow-ups · paused".encode())
             peer.send(b"/queue resume\r")
         peer.terminal(b"Fresh attached prompt completed.")
         peer.terminal(b"wairu [owner]" if classic else b"turn 3")

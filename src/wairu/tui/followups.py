@@ -9,7 +9,7 @@ from wairu.sessions.followups import (
     edited_followup,
     move_followup,
     select_followup,
-    validate_prompt,
+    validate_followup_prompt,
 )
 
 
@@ -19,6 +19,7 @@ class TerminalFollowups:
         self.entries: list[Followup] = []
         self._live_images = {}
         self._admitted = None
+        self._held = False
         self._lock = asyncio.Lock()
 
     @property
@@ -33,14 +34,14 @@ class TerminalFollowups:
         self._refresh(self.entries)
 
     async def add(self, turn_id, text, images=()):
-        validate_prompt(text)
+        validate_followup_prompt(text)
         async with self._lock:
             if self.store is not None:
                 self._refresh(await asyncio.to_thread(self.store.add, turn_id, text, images))
             elif len(self.entries) >= MAX_FOLLOWUPS:
                 raise ValueError(f"The queue holds at most {MAX_FOLLOWUPS} follow-ups")
             else:
-                state = self.entries[0].state if self.entries else "queued"
+                state = self.entries[0].state if self.entries else ("paused" if self._held else "queued")
                 self.entries.append(Followup(turn_id, text, state, len(images)))
                 if images:
                     self._live_images[turn_id] = tuple(images)
@@ -53,13 +54,13 @@ class TerminalFollowups:
                 current = edited_followup(self.entries, selected, text)
                 self.entries[self.entries.index(current)] = replace(current, text=text)
 
-    async def update(self, action, identifier="", value=None):
+    async def update(self, action, identifier="", value=None, *, hold=True):
         if action == "edit":
             await self.edit(identifier, value)
             return
         async with self._lock:
             if self.store is not None:
-                self._refresh(await asyncio.to_thread(self.store.update, action, identifier, value))
+                self._refresh(await asyncio.to_thread(self.store.update, action, identifier, value, hold=hold))
             elif action == "remove":
                 entry = select_followup(self.entries, identifier)
                 self.entries.remove(entry)
@@ -67,8 +68,13 @@ class TerminalFollowups:
             elif action == "move":
                 self.entries = move_followup(self.entries, identifier, value)
             elif action in ("pause", "resume"):
+                if hold or action == "resume":
+                    self._held = action == "pause"
                 state = "paused" if action == "pause" else "queued"
                 self.entries = [replace(entry, state=state) for entry in self.entries]
+
+    async def held(self):
+        return await asyncio.to_thread(self.store.held) if self.store is not None else self._held
 
     async def take(self, selected):
         async with self._lock:
