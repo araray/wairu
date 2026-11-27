@@ -268,6 +268,74 @@ def test_installed_avui_archives_a_refused_route_and_restores_the_draft(tmp_path
     assert len(script.requests) == 3 and not script.failures
 
 
+def test_installed_classic_keeps_an_image_caption_until_a_vision_route_is_selected(tmp_path, monkeypatch):
+    from tests.integration.test_interactive_coding import QUEUED_IMAGE
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    model = "gpt-4.1-mini"
+    prompt = "Describe this screenshot."
+    image = tmp_path / "screen detail.png"
+    image.write_bytes(b64decode(QUEUED_IMAGE))
+
+    class Vision(Script):
+        def answer(self, body):
+            assert body["model"] == model
+            assert body["messages"][-1]["content"] == prompt
+            actual = body["messages"][-2]["content"]
+            assert [part["image_url"]["url"] for part in actual if part["type"] == "image_url"] == [
+                f"data:image/png;base64,{QUEUED_IMAGE}",
+            ]
+            return "The screenshot reached the vision model."
+
+    with replacement.serve(script := Vision()) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        env.update(TERM="xterm-256color", OPENAI_API_KEY="fixture-vision-key",
+                   TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        profile = tmp_path / "wairu.toml"
+        with profile.open("a") as stream:
+            stream.write(f'\n[providers.openai]\nbase_url="{base}/v1"\ndefault_model="{model}"\n')
+        command = [str(entry), "--config", str(profile), "run", "--no-tui", "--session", "owner",
+                   "--provider", "deepseek", "--model", "deepseek-v4-pro"]
+        with Peer(command, env, tmp_path, 45, tmp_path / "classic-vision.log") as peer:
+            peer.terminal(b"wairu [owner]>")
+            peer.send(f'/image "{image.name}" {prompt}\r'.encode())
+            peer.terminal(b"Choose a vision model for the draft")
+            image.unlink()
+            peer.send(b"\r")
+            peer.terminal(b"Images stay staged")
+            peer.terminal(prompt.encode())
+            assert not script.requests
+            peer.send(b"\r")
+            peer.terminal(b"Choose a vision model for the draft")
+            peer.send(f"openai:{model}\r".encode())
+            peer.terminal(b"Choose reasoning effort")
+            peer.send(b"default\r")
+            peer.terminal(b"Draft restored. Press Enter to send")
+            peer.terminal(prompt.encode())
+            assert not script.requests
+            peer.send(b"\r")
+            peer.terminal(b"The screenshot reached the vision model.")
+            peer.send(b"/image\r")
+            peer.terminal(b"No images staged")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+        from wairu.sessions.coding_receipts import CodingReceipts
+
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [stream] = journal.streams(str(tmp_path), "coding")
+        turn = CodingReceipts(journal, str(tmp_path), stream["id"], parent="owner")
+        turn.load()
+        assert turn.closed and turn.opened["display_prompt"] == prompt
+        assert turn.opened["options"]["require_attachments"] is True
+        assert turn.opened["options"]["attachments"] == [{"media_type": "image/png", "data": QUEUED_IMAGE}]
+    assert len(script.requests) == 1 and not script.failures
+
+
 def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")

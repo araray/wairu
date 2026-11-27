@@ -622,7 +622,7 @@ class REPLSession:
                         await self.process_input("/recovery")
                         console.print("[dim]Draft kept. Clear the line and use /recovery pick to choose an action.[/dim]")
                         continue
-                    if self.needs_model_selection:
+                    if self.needs_model_selection and not self.staged_images:
                         retained_draft = user_input
                         console.print("Choose a model to send this draft.")
                         await self.process_input("/model")
@@ -632,7 +632,8 @@ class REPLSession:
                     from wairu.repl.route_picker import check_selected_effort, choose_route
 
                     try:
-                        await check_selected_effort(self)
+                        if not self.needs_model_selection:
+                            await check_selected_effort(self)
                     except ValueError as exc:
                         retained_draft = user_input
                         console.print(str(exc), markup=False)
@@ -710,8 +711,10 @@ class REPLSession:
             FileNotFoundError / ValueError: Propagated from image loading.
         """
         from wairu.plugins.builtin.media import load_inline_image
+        from wairu.sessions.handoff_images import validate_draft_images
 
         image = load_inline_image(path)
+        validate_draft_images((*self.staged_images, image))
         self._pending_attachments.append(image)
         return {
             "path": path,
@@ -831,6 +834,33 @@ class REPLSession:
             self._llmcore, self.provider,
         ) is not None
 
+    def _has_classic_images(self) -> bool:
+        return bool(self.staged_images) and not getattr(self._ui, "manages_draft_images", False)
+
+    async def _prepare_classic_images(self, message: str) -> bool:
+        """Keep the operator's caption and bytes until a vision route can take the draft."""
+        from wairu.repl.route_picker import choose_route
+        from wairu.sessions.handoff_images import VisionRouteUnavailable
+
+        try:
+            self.check_draft_image_route(message)
+        except ValueError as exc:
+            self._recorded_notice(str(exc))
+            if self._running and self._ui is None and sys.stdin.isatty() and sys.stdout.isatty():
+                self._next_prompt_draft = message
+                if (self.active_engine == "lite" and self._recorded_budget is None
+                        and (self.needs_model_selection or isinstance(exc, VisionRouteUnavailable))):
+                    try:
+                        route = await choose_route(self, PromptSession().prompt_async, vision_required=True)
+                    except ValueError as problem:
+                        self._recorded_notice(str(problem))
+                    else:
+                        if route is not None:
+                            self._recorded_notice("Draft restored. Press Enter to send with the staged images.")
+                self._recorded_notice("Images stay staged. Use /image to inspect them or /image clear to remove them.")
+            return False
+        return True
+
     async def _chat(self, message: str, *, submission=None, selected_skill=None, swarm_task=False,
                     draft_images=None, model_prompt: str | None = None) -> bool:
         """
@@ -856,6 +886,9 @@ class REPLSession:
         except ValueError as exc:
             self._recorded_notice(str(exc))
             return False
+        if not draft_images and submission is None and self._has_classic_images():
+            if not await self._prepare_classic_images(message):
+                return False
         if self._record_coding_turns and (self.active_engine != "lite" or self._tool_dispatcher is None):
             if self.needs_model_selection:
                 self._recorded_notice(
@@ -1564,6 +1597,7 @@ class REPLSession:
 
     async def _open_recorded_turn(
         self, display_prompt, prompt, system_prompt, options, *, submission=None, memory_recall=None, swarm_task=False,
+        staged_images=(),
     ):
         from wairu.sessions.automatic_compaction import compaction_policy
         from wairu.sessions.coding_receipts import EDITOR_HANDOFF_VERSION
@@ -1713,6 +1747,8 @@ class REPLSession:
                 **({"task_policy": task_policy} if task_policy else {}),
                 **({"memory_recall": observation} if observation is not None else {}),
             )
+            if staged_images:
+                self.release_staged_images(staged_images)
             self._last_memory_recall = observation
             if submission is not None:
                 from wairu.sessions.background_questions import (
@@ -2124,6 +2160,9 @@ class REPLSession:
                 "and the current tool and approval policy.\n"
                 + json.dumps(selected_skill, ensure_ascii=False)
             )
+        classic_images = not draft_images and submission is None and self._has_classic_images()
+        if classic_images:
+            draft_images = self.staged_images
         if draft_images:
             self._require_draft_image_route(route)
         darwin_response = None if self._record_coding_turns or draft_images else await self._maybe_run_darwin_turn(task)
@@ -2183,10 +2222,7 @@ class REPLSession:
                     if submission is None:
                         self._persona_overlay_pending = False
                 system_prompt = self._build_repl_system_prompt(memory_block=memory_block)
-                # F12: attach any images staged by /image to THIS turn only,
-                # then clear (a failed turn does not re-send them).  The kwarg
-                # is added ONLY when images are queued, so the text-only path
-                # calls run_turn byte-identically to before.
+                # Pin the chosen image payload before dispatch.
                 run_kwargs: dict[str, Any] = {
                     "provider": route.provider if route is not None else self.provider if self.manual_route else None,
                     "model": route.model if route is not None else self.model if self.manual_route else None,
@@ -2197,9 +2233,7 @@ class REPLSession:
                         run_kwargs["effort"] = self.reasoning_effort
                         if listed_effort:
                             run_kwargs["listed_effort"] = True
-                legacy_images = (not draft_images and submission is None and self._pending_attachments
-                                 and not getattr(self._ui, "manages_draft_images", False))
-                images = draft_images or (self._pending_attachments if legacy_images else ())
+                images = draft_images or ()
                 if images:
                     if any("saved_ref" in image for image in images):
                         from wairu.sessions.handoff_images import require_vision_route
@@ -2210,10 +2244,7 @@ class REPLSession:
                                              run_kwargs["model"] or self.model)
                         run_kwargs["attachment_references"] = True
                     run_kwargs["attachments"] = list(images)
-                    if draft_images:
-                        run_kwargs["require_attachments"] = True
-                    if legacy_images:
-                        self._pending_attachments = []
+                    run_kwargs["require_attachments"] = True
                 if self._swarm is not None and self._swarm.enabled and self._swarm.allow_fork:
                     await self._swarm.prepare_parent_turn(run_kwargs["provider"], run_kwargs["model"])
                 recall = (observation, recalled_block, recall_slot) if isinstance(observation, dict) else None
@@ -2223,6 +2254,7 @@ class REPLSession:
                         **({"submission": submission} if submission is not None else {}),
                         **({"memory_recall": recall} if recall else {}),
                         **({"swarm_task": True} if swarm_task else {}),
+                        **({"staged_images": images} if classic_images else {}),
                     )
                 if recall:
                     from wairu.sessions.memory_recall import bind_recall
@@ -2230,6 +2262,8 @@ class REPLSession:
                     self._last_memory_recall = bind_recall(*recall, prompt=message, system_prompt=system_prompt)
                 with self._one_turn_swarm() if swarm_task else nullcontext():
                     turn = await self._tool_dispatcher.run_turn(message, system_prompt, **run_kwargs, **handoff_options)
+                if classic_images:
+                    self.release_staged_images(images)
                 reply = clean_assistant_text(turn.response_text)
                 if turn.tool_round_limit_reached:
                     self._recorded_notice(tool_limit_notice(turn.tool_round_limit_reached))

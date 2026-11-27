@@ -1377,23 +1377,41 @@ class REPLCommandHandler:
         aliases=("img",),
         help=(
             "Stage an image with /image PATH or submit it with /image PATH MESSAGE.\n"
-            "Use /image clear to clear staged images. In AVUI, /image paste reads the clipboard, "
-            "/image lists staged images and /image remove NUMBER removes one. "
+            "Use /image to list staged images, /image remove NUMBER to remove one, or /image clear. "
+            "In AVUI, /image paste reads the clipboard. "
             "Queued images require a direct Lite vision route."
         ),
     )
     async def _cmd_image(self, args: str) -> bool:
         """Stage a local image for the next turn (F12)."""
-        if args.strip().casefold() == "clear":
+        from wairu.repl.command_input import split_path_argument
+
+        try:
+            path, inline_message = split_path_argument(args)
+        except ValueError:
+            console.print("Quote image paths with spaces. Use /image PATH [MESSAGE].")
+            return True
+        action = path.casefold() if path else "list"
+        if action == "clear" and not inline_message:
             self.session.remove_staged_image(None)
             console.print("Cleared staged images.")
             return True
-        parts = args.strip().split(maxsplit=1)
-        if not parts or not parts[0]:
-            console.print("[yellow]Usage:[/yellow] /image <path> [message]")
+        if action == "list" and not inline_message:
+            images = getattr(self.session, "staged_images", ())
+            lines = [f"{index}. {image.get('media_type', 'saved image')}" for index, image in enumerate(images, 1)]
+            console.print(Text("\n".join(lines) or "No images staged. Usage: /image PATH [MESSAGE]."))
             return True
-        path = parts[0]
-        inline_message = parts[1].strip() if len(parts) > 1 else ""
+        if action == "remove":
+            try:
+                if not inline_message.isascii() or not inline_message.isdecimal() or len(inline_message) > 3:
+                    raise ValueError("Use /image remove NUMBER.")
+                self.session.remove_staged_image(int(inline_message))
+            except ValueError as exc:
+                console.print(Text(str(exc)))
+            return True
+        if inline_message.startswith("/"):
+            console.print("Give the image a prompt, or omit the message to stage it.")
+            return True
 
         stage = getattr(self.session, "stage_image_attachment", None)
         if not callable(stage):
@@ -1411,10 +1429,7 @@ class REPLCommandHandler:
             console.print(f"[red]Failed to attach image:[/red] {e}")
             return True
 
-        console.print(
-            f"[green]Attached[/green] {path} "
-            f"([dim]{info['media_type']}[/dim]) — sent with your next message."
-        )
+        console.print(Text(f"Attached {path} ({info['media_type']}) for the next message."))
         if inline_message:
             await self.session.process_input(inline_message)
         return True

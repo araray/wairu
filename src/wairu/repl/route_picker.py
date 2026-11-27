@@ -737,7 +737,7 @@ def matching_model_ids(models, query: str) -> list[str]:
 async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, provider_only: bool = False,
                        worker: bool = False, provider: str | None = None,
                        effort_model: str | None = None, model_query: str | None = None,
-                       recent: bool = False) -> RouteChoice | None:
+                       recent: bool = False, vision_required: bool = False) -> RouteChoice | None:
     """Select a route with a numbered picker on a prompt-toolkit terminal."""
     if not worker and getattr(session, "recorded_pool_name", None):
         raise ValueError("Start a new run to change the route of a guarded model pool.")
@@ -787,12 +787,17 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
                 raise ValueError("No earlier route selected in this conversation.")
             choice = await choose("Recent routes in this conversation", routes)
             return await apply_named_route(session, routes[choice]) if choice is not None else None
-        if model_query is not None:
-            rows = await local_model_routes(session)
+        if model_query is not None or vision_required:
+            rows = await local_model_routes(session, card_only=vision_required)
+            if vision_required:
+                rows = {key: row for key, row in rows.items() if "vision" in row.capabilities}
+                if not rows:
+                    raise ValueError("No configured models have known vision support. Use /image clear to send without images.")
             if not rows:
                 raise ValueError("No local models found. Use /model pick INSTANCE or /model INSTANCE:MODEL.")
             reference = await choose(
-                "Find a model across providers", rows, query=model_query, notice=f"Filter by {_CAPABILITY_FILTERS}.",
+                "Choose a vision model for the draft" if vision_required else "Find a model across providers",
+                rows, query=model_query or "", notice=f"Filter by {_CAPABILITY_FILTERS}.",
                 labels={key: f"{key} · {row.provider.credential_label}" for key, row in rows.items()},
                 match=matching_local_routes,
             )
@@ -841,6 +846,11 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
             effort = await choose("Choose reasoning effort", list(choices), notice=preview(model))
         if effort is None:
             return None
+        if vision_required:
+            from wairu.sessions.handoff_images import require_vision_route
+
+            client = draft_client if draft_client is not None else session._llmcore
+            require_vision_route(client, provider, model)
         if worker:
             return await apply_worker_route(session, provider, model, effort)
         return await apply_route(session, provider=provider, model=model, effort=effort, draft_client=draft_client)

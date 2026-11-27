@@ -7462,6 +7462,11 @@ support. If the route cannot deliver the images, the queue pauses with the
 prompt intact. Use `/model find has:vision` to select a compatible route,
 then run `/queue resume`.
 
+The classic REPL supports the same quoted paths, image lists, removal and
+clearing. If its current route cannot send an image, the numbered vision
+picker keeps the caption and the staged bytes. You can choose a route and
+press Enter again to send, or cancel and keep editing the draft.
+
 ### Reference workspace files in AVUI
 
 Copy files in the desktop file manager and use `Ctrl+V` in the owning AVUI
