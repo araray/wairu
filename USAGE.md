@@ -5214,6 +5214,9 @@ wairu run --persona reviewer                     # start under a persona (F7)
 ```
 
 `--model auto` enables the [smart router](#smart-model-router) for the session.
+In Lite, `--provider INSTANCE --model MODEL` pins that configured instance and
+model even when an automatic pool is configured. The same selection works
+with `--model INSTANCE:MODEL` and in headless Lite runs.
 
 #### Save an interactive profile
 

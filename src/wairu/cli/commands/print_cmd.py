@@ -306,10 +306,8 @@ def print_command(
         if resume_turn is not None or budget is not None:
             print("Error: --effort requires a new direct route", file=sys.stderr)
             return EXIT_FATAL
-    direct_route = (
-        resume_turn is None and budget is None
-        and (qualified or effort is not None or provider_default_model or (record_turn and provider is not None))
-    )
+    explicit_instance = provider is not None and (provider_default_model or record_turn or effective_engine != "darwin")
+    direct_route = resume_turn is None and budget is None and (qualified or effort is not None or explicit_instance)
 
     # F6: the memory plugin resolves its [wairu.memory] long_term gate from
     # this run's effective config (which honors --config), not from its own

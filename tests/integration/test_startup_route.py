@@ -191,23 +191,36 @@ def test_installed_trace_capture_toggles_without_restarting(tmp_path, monkeypatc
     assert schemas == {"wairu.trace.v3", "wairu.trace.v4"}
 
 
-@pytest.mark.parametrize("separator", [":", "/"])
-def test_headless_qualified_model_uses_the_named_instance_and_keeps_the_namespace(tmp_path, separator):
+@pytest.mark.parametrize("form", ["colon", "slash", "split"])
+def test_headless_explicit_route_uses_the_named_instance_and_keeps_the_namespace(tmp_path, form):
     fixture = Script()
     with replacement.serve(fixture) as base:
         env, _ = replacement.configure("wairu", tmp_path, base)
         profile = tmp_path / "wairu.toml"
-        profile.write_text(profile.read_text().replace('[providers.deepseek]', '[providers.alt]\ntype="deepseek"'))
+        profile.write_text(
+            profile.read_text().replace('[providers.deepseek]', '[providers.alt]\ntype="deepseek"')
+            + f'\n[providers.fallback]\ntype="deepseek"\napi_key="{replacement.KEY}"\n'
+            f'base_url="{base}/fallback/v1"\ndefault_model="deepseek-chat"\n'
+            '[routing]\nenabled=true\ndefault_pool="other"\n'
+            '[routing.pools.other]\ntargets=["deepseek:deepseek-chat#fallback"]\n'
+        )
         command = [sys.executable, "-m", "wairu.cli.main", "--config", str(profile), "-p", "Reply with the fixture answer."]
+        model = "example-team/a-model"
+        if form == "split":
+            flags = ["--provider", "alt", "--model", model]
+        else:
+            separator = ":" if form == "colon" else "/"
+            flags = ["--model", f"alt{separator}{model}"]
         result = subprocess.run(
-            [*command, "--model", f"alt{separator}example-team/a-model"], cwd=tmp_path, env=env,
+            [*command, *flags], cwd=tmp_path, env=env,
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
         )
         assert result.returncode == 0, result.stderr
         assert "Wairu route verified." in result.stdout
 
     [request] = fixture.requests
-    assert request["body"]["model"] == "example-team/a-model" and not fixture.failures
+    assert request["path"] == "/v1/chat/completions"
+    assert request["body"]["model"] == model and not fixture.failures
 
 
 @pytest.mark.parametrize("key_source", ["environment", "session"])
@@ -279,7 +292,8 @@ def test_classic_terminal_preserves_the_first_draft_through_model_setup(tmp_path
     assert profile.read_bytes() == before and key.encode() not in log.read_bytes()
 
 
-def test_installed_next_provider_flag_uses_the_instance_default(tmp_path, monkeypatch):
+@pytest.mark.parametrize("selection", ["provider-default", "split-flags"])
+def test_installed_next_launch_flags_pin_the_provider_instance(tmp_path, monkeypatch, selection):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -292,14 +306,20 @@ def test_installed_next_provider_flag_uses_the_instance_default(tmp_path, monkey
         env, _ = replacement.configure("wairu", tmp_path, base)
         env.update(TERM="xterm-256color", WAIRU_NEXT_FIXTURE_KEY=replacement.KEY)
         profile = tmp_path / "wairu.toml"
-        model = "deepseek-v4-flash"
+        default_model = "deepseek-v4-flash"
+        model = default_model if selection == "provider-default" else "example-team/a-model:tag"
         profile.write_text(
-            profile.read_text().replace(replacement.MODEL, model)
+            profile.read_text().replace(replacement.MODEL, default_model)
             .replace('[providers.deepseek]', '[providers.alt]\ntype="deepseek"')
             .replace(f'api_key="{replacement.KEY}"', 'api_key_env_var="WAIRU_NEXT_FIXTURE_KEY"')
             + '\n[wairu]\ndefault_provider="deepseek"\ndefault_model="deepseek-chat"\n'
+            f'\n[providers.fallback]\ntype="deepseek"\napi_key="{replacement.KEY}"\n'
+            f'base_url="{base}/fallback/v1"\ndefault_model="deepseek-chat"\n'
+            '[routing]\nenabled=true\ndefault_pool="other"\n'
+            '[routing.pools.other]\ntargets=["deepseek:deepseek-chat#fallback"]\n'
         )
-        with Peer([str(entry), "--config", str(profile), "--provider", "alt"], env, tmp_path, 50,
+        flags = ["--provider", "alt"] if selection == "provider-default" else ["--provider", "alt", "--model", model]
+        with Peer([str(entry), "--config", str(profile), *flags], env, tmp_path, 50,
                   tmp_path / "provider-default.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(b"/model show\r")
@@ -311,6 +331,7 @@ def test_installed_next_provider_flag_uses_the_instance_default(tmp_path, monkey
             assert peer.process.wait(timeout=10) == 0
 
     [request] = fixture.requests
+    assert request["path"] == "/v1/chat/completions"
     assert request["body"]["model"] == model and not fixture.failures
 
 

@@ -281,6 +281,7 @@ class TestRunEngineThreading:
         class FakeSession:
             fresh_conversation = None
             session_selection = None
+            startup_route_notice = None
 
             def __init__(self, **kwargs):
                 captured.update(kwargs)
@@ -315,6 +316,7 @@ class TestRunEngineThreading:
         class FakeSession:
             fresh_conversation = None
             session_selection = None
+            startup_route_notice = None
 
             def __init__(self, **kwargs):
                 captured.update(kwargs)

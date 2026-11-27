@@ -229,7 +229,11 @@ def run_command(
     except ValueError as exc:
         raise ConfigurationError(str(exc)) from None
     # A provider-qualified model called 'auto' is still an exact model ID.
-    exact_launch = effort is not None or qualified
+    split_route = (
+        provider is not None and model is not None and not is_auto_model(model)
+        and normalize_engine(engine) != "darwin"
+    )
+    exact_launch = effort is not None or qualified or split_route
     direct_launch = route is None and budget is None and (resume_route_override or (exact_launch and resume_turn is None))
     if named_launch_route is not None:
         if engine is not None and normalize_engine(engine) != "lite":
