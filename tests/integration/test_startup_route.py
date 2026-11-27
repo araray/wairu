@@ -391,7 +391,10 @@ main()
         profile.write_text(profile_text.replace(profile_model, "changed-model") if selection == "legacy"
                            else profile_text.replace("/v1", "/other/v1"))
         changed = run(["-m", "wairu.cli.main"], "--resume-turn", turn.id, *resume_flags)
-        assert changed.returncode == 1 and json.loads(changed.stdout)["state"] == "contract_changed"
+        refusal = json.loads(changed.stdout)
+        assert changed.returncode == 1 and refusal["state"] == "contract_changed"
+        if selection != "legacy":
+            assert "Restore the original settings for alt before resuming this turn." in refusal["detail"]
         if selection == "named":
             stale = run(["-m", "wairu.cli.main"], "--route", "deep", "-p", "Do not send this.")
             assert stale.returncode == 1 and "The saved provider configuration changed" in stale.stderr

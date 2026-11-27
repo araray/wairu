@@ -52,6 +52,7 @@ from wairu.plugins.mcp_bridge import build_mcp_sources, load_mcp_config
 from wairu.repl.model_catalog import EFFORTS, provider_config_scope
 from wairu.repl.route_picker import parse_launch_model
 from wairu.repl.startup_route import (
+    SavedProviderConfigurationChanged,
     StartupRoute,
     read_named_launch_route,
     read_route_record,
@@ -703,6 +704,14 @@ async def _run_headless(
                     listed_effort=saved_route.listed_effort if saved_route else False,
                     verify_listed_effort=saved_route is not None and not recovering_route,
                 )
+            except SavedProviderConfigurationChanged:
+                if recovering_route:
+                    raise UnsettledTurn(
+                        "contract_changed",
+                        f"The saved provider configuration changed. Restore the original settings for "
+                        f"{provider} before resuming this turn.",
+                    ) from None
+                raise
             except ValueError as exc:
                 if recovering_route:
                     raise UnsettledTurn("contract_changed", str(exc)) from None

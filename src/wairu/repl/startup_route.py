@@ -60,6 +60,10 @@ class SessionRoute:
     automatic: bool | None = None
 
 
+class SavedProviderConfigurationChanged(ValueError):
+    """The provider settings differ from those bound to a saved route."""
+
+
 def _stream(config_path):
     path = Path(config_path) if config_path is not None else get_user_config_path()
     return uuid5(NAMESPACE_URL, f"wairu:startup-route:{path.resolve()}").hex
@@ -471,7 +475,9 @@ async def validate_launch_route(
 ) -> tuple[RouteChoice, bool]:
     """Check a submitted route or revalidate the binding of a saved route."""
     if scope is not None and provider_config_scope(client, provider) != scope:
-        raise ValueError("The saved provider configuration changed. Select the route and save it again.")
+        raise SavedProviderConfigurationChanged(
+            "The saved provider configuration changed. Select the route and save it again."
+        )
     if model is None and scope is None:
         model = await preferred_provider_model(session, client, provider)
     previous = RouteChoice(provider, model or "default")
