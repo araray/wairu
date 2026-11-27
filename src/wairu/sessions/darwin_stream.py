@@ -45,6 +45,7 @@ from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Optional
 
 from wairu.sessions.tool_outcomes import (
@@ -160,17 +161,19 @@ class DarwinStop(BaseException):
 
 
 class _MeteredDarwinProvider:
-    def __init__(self, provider: Any, usage: DarwinUsage, instance: str | None, request: Any):
+    def __init__(self, provider: Any, usage: DarwinUsage, instance: str | None, request: Any, phase: str):
         self._provider = provider
         self._usage = usage
         self._instance = instance
         self._request = request
+        self._phase = phase
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._provider, name)
 
     async def chat_completion(self, *, model: str, **kwargs: Any) -> Any:
         self._usage.admit()
+        started = monotonic_ns()
         response = None
         failure = None
         try:
@@ -189,13 +192,8 @@ class _MeteredDarwinProvider:
             raise
         finally:
             try:
-                self._usage.observe(self._provider.get_name(), model, response)
-                if isinstance(failure, Exception):
-                    from wairu.sessions.provider_failure import provider_failure_metadata
-
-                    self._usage.failure = provider_failure_metadata(failure, observed_failure=True)
-                else:
-                    self._usage.failure = None
+                self._usage.observe(self._provider.get_name(), model, response, instance=self._instance,
+                                    phase=self._phase, elapsed_ns=monotonic_ns() - started, failure=failure)
             except Exception as exc:
                 logger.debug("Darwin attempt accounting failed (%s)", type(exc).__name__)
 
@@ -219,14 +217,16 @@ class _MeteredDarwinProviderManager:
             observer = options.get("attempt_observer")
             if usage.observer_factory is not None:
                 observer = usage.observer_factory(observer)
-            request = instance = None
+            request = None
+            configured_name = getattr(self._manager, "configured_name", None)
+            instance = configured_name(provider) if callable(configured_name) else None
+            if instance is None and callable(list_providers := getattr(self._manager, "get_available_providers", None)):
+                instance = next((name for name in list_providers() if self._manager.get_provider(name) is provider), None)
             if observer is not None:
                 from llmcore.routing.observations import ObservationRequest
 
                 request = ObservationRequest(observer, None, options.get("attempt_context"))
-                if callable(configured_name := getattr(self._manager, "configured_name", None)):
-                    instance = configured_name(provider)
-            wrapped = _MeteredDarwinProvider(provider, usage, instance, request)
+            wrapped = _MeteredDarwinProvider(provider, usage, instance, request, phase)
             # Cover retry delays as well as the adapter await. A provider's
             # own TimeoutError retains its meaning unless our deadline fired.
             deadline = asyncio.timeout(remaining)
@@ -439,9 +439,18 @@ class DarwinUsage:
         finally:
             _usage_observer.reset(token)
 
-    def observe(self, provider: str, model: str, response: Any) -> None:
+    def observe(self, provider: str, model: str, response: Any, *, instance: str | None = None,
+                phase: str = "", elapsed_ns: int = 0, failure: BaseException | None = None) -> None:
         # An exhausted retry or a cancelled request can lack usage evidence.
-        record = {"provider": provider, "model": model, "timestamp": datetime.now(timezone.utc).isoformat()}
+        from wairu.sessions.provider_failure import provider_failure_metadata
+
+        self.failure = provider_failure_metadata(failure, observed_failure=True) if isinstance(failure, Exception) else None
+        outcome = "failed" if self.failure else "interrupted" if failure is not None else "completed"
+        record = {
+            "provider": provider, "model": model, "timestamp": datetime.now(timezone.utc).isoformat(),
+            "configured_instance": instance, "phase": phase, "elapsed_ns": elapsed_ns,
+            "outcome": outcome, "failure": self.failure,
+        }
         try:
             from llmcore.agents.cognitive.phases.usage import extract_usage
 
@@ -455,7 +464,7 @@ class DarwinUsage:
         self.records.append(record)
         if self._tally is None:
             return
-        route = UsageRoute.observed(record["provider"], record["model"])
+        route = UsageRoute.observed(record["provider"], record["model"], record.get("configured_instance"))
         if "prompt_tokens" not in record or "completion_tokens" not in record:
             self._tally.record_unmetered(route=route)
             return

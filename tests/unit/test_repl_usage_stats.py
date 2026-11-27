@@ -1212,6 +1212,9 @@ async def test_repl_darwin_turn_persists_phase_usage_for_session_view(monkeypatc
     assert rows["Recorded cache write"] == "8 tokens · 1/1 records"
     last = dict(await usage_rows(instance, "last"))
     assert "in 40 / out 5" in last["Last turn · Darwin"]
+    assert "20 tokens" in last["Last turn · cache read"]
+    assert "45 tokens · 1 attempts" in dict(await status_rows(instance))["This run · Darwin"]
+    assert "phase usage" in dict(await usage_rows(instance, "last --attempts"))["#1"]
     assert "Last turn · Lite" not in last
     client.sessions["repl-darwin-owner"].metadata["interactions"].append(
         {"source": "darwin", "provider": "alpha", "model": "a",
@@ -1220,3 +1223,32 @@ async def test_repl_darwin_turn_persists_phase_usage_for_session_view(monkeypatc
     retry = dict(await usage_rows(instance, "session"))
     assert retry["Saved Darwin attempts"] == "2 records · 1 Darwin phase, 1 incomplete"
     assert retry["Recorded input / output"] == rows["Recorded input / output"]
+
+
+async def test_darwin_attempt_usage_pages_failures_and_keeps_serving_instance(monkeypatch):
+    from wairu.repl.session import REPLSession
+    from wairu.sessions import darwin_stream
+
+    async def drive(*args, agent_state, usage, **kwargs):
+        usage.observe("deepseek", "deepseek-v4-flash", None, instance="desk", phase="think",
+                      failure=TimeoutError("private transport diagnostics"), elapsed_ns=120_000_000)
+        usage.observe("deepseek", "deepseek-v4-flash", {"usage": {"prompt_tokens": 11, "completion_tokens": 3}},
+                      instance="desk", phase="think", elapsed_ns=50_000_000)
+        agent_state.final_answer = "settled"
+        yield {"is_final": True}
+
+    monkeypatch.setattr(darwin_stream, "stream_cognitive_updates", drive)
+    monkeypatch.setattr("wairu.repl.session.format_darwin_stream_line", lambda update: "")
+    instance = REPLSession(session_id="owner", engine="darwin", enable_tui=False)
+    assert await instance._run_darwin_turn("work", object()) == "settled"
+    first = dict(await usage_rows(instance, "last --attempts --limit 1"))
+    assert "desk/deepseek-v4-flash · THINK · completed" in first["#2"]
+    assert "11 in / 3 out" in first["#2"]
+    assert "#1" not in first
+    second = dict(await usage_rows(instance, first["Older attempts"].removeprefix("/usage ")))
+    assert "desk/deepseek-v4-flash · THINK · failed" in second["#1"]
+    assert "120.0 ms" in second["#1"] and "usage unavailable" in second["#1"]
+    assert "Model request timed out" in second["#1"] and "private transport diagnostics" not in second["#1"]
+    run = dict(await usage_rows(instance, "run"))
+    assert "1 (+1 unmetered)" in run["This run · Darwin attempts"]
+    assert "11 in / 3 out" in run["This run · Darwin · desk/deepseek-v4-flash"]

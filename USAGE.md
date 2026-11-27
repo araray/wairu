@@ -5575,6 +5575,12 @@ resend. Use `--limit N` to set the page size (1–50, default 12) and
 `--before RECEIPT` to read older requests. Use the displayed turn ID when
 paging a completed turn while other turns are running.
 
+After a Darwin turn, `/usage last --attempts` shows each observed provider
+attempt, including retries, the phase, elapsed time, and available tokens and
+cost. Its `--before` value is the attempt number shown in that panel. The
+attempt details live in the current process. `/usage session` reads saved
+Darwin token and cost totals after a restart.
+
 Recorded turn usage also counts local tool outcomes by tool name and shows
 the turn's journal span. Request, approval, and effect timings show coverage,
 summed durations, and the longest measured interval. The wall-time breakdown

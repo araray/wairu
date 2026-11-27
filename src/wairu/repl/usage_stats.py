@@ -116,6 +116,8 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         if len(fields) == 2:
             return await _last_turn_usage_rows(session, turn_id=turn_id, explicit=True)
     if len(fields) >= 2 and fields[0].lower() == "last" and fields[1] == "--attempts":
+        if (not activity or activity.current_turn_meter is not False) and _latest_darwin_tally(session) is not None:
+            return _darwin_attempt_usage_rows(session, fields[2:])
         if activity and activity.current_turn_meter is not None and not activity.recorded_turn_id:
             return [("Model requests", "No journaled request is available for the active turn")]
         return await _turn_attempt_usage_rows(session, activity.recorded_turn_id if activity else None, fields[2:])
@@ -257,6 +259,11 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
             usage.append(("This run · provider tools", _provider_tool_counts(run.provider_tools)))
     if side is not None:
         usage.append(("This run · side questions", _usage_summary(side)))
+    darwin = getattr(session, "_darwin_usage_tally", None)
+    if isinstance(darwin, UsageTally) and (calls := darwin.calls + darwin.unmetered_calls):
+        usage.append(("This run · Darwin", f"{darwin.total_tokens:,} tokens · "
+                      f"{_calls(darwin.calls, darwin.unmetered_calls)} attempts · "
+                      f"{_live_cost(darwin.cost_usd, darwin.priced_calls, calls, cache_adjusted=True)}"))
     if saved_id and saved_id != info.get("session_id"):
         rows.append(("Attached conversation", _display(saved_id)))
     if effort := _text(info.get("effort")) or _text(getattr(session, "reasoning_effort", None)):
@@ -1141,6 +1148,42 @@ async def _turn_attempt_usage_rows(session, turn_id, terms) -> Rows:
     return turn_attempt_rows(report)
 
 
+def _darwin_attempt_usage_rows(session, terms) -> Rows:
+    from wairu.sessions.journal import format_elapsed_us
+    from wairu.sessions.provider_failure import format_provider_failure
+    from wairu.sessions.recorded_provider import parse_turn_attempt_options
+
+    options = parse_turn_attempt_options(terms, usage_command=True)
+    records = session._darwin_attempts
+    before = options.get("before", len(records) + 1)
+    if before > len(records) + 1:
+        raise ValueError("The attempt number is ahead of the latest Darwin turn.")
+    limit = options.get("limit", 12)
+    rows = [("Darwin · latest turn", f"{len(records):,} observations · this process")]
+    for number in range(before - 1, max(0, before - 1 - limit), -1):
+        record = records[number - 1]
+        parts = [_route(record.get("configured_instance") or record.get("provider"), record.get("model"))]
+        if phase := _text(record.get("phase")):
+            parts.append(_display(phase.upper()))
+        parts.append(record.get("outcome") or "phase usage")
+        if (elapsed := record.get("elapsed_ns")) is not None:
+            parts.append(format_elapsed_us(elapsed // 1000))
+        if "prompt_tokens" in record or "completion_tokens" in record:
+            parts.append(f"{_tokens(record.get('prompt_tokens'))} in / {_tokens(record.get('completion_tokens'))} out")
+        else:
+            parts.append("usage unavailable")
+        if (cost := nonnegative_usd(record.get("cost"))) is not None:
+            parts.append(f"${_money(cost)} USD estimated")
+        if failure := record.get("failure"):
+            parts.append(format_provider_failure(failure))
+        rows.append((f"#{number:,}", " · ".join(parts)))
+    if before - 1 > limit:
+        rows.append(("Older attempts", f"/usage last --attempts --before {before - limit} --limit {limit}"))
+    elif len(rows) == 1:
+        rows.append(("Model requests", "No settled Darwin attempts on this page"))
+    return rows
+
+
 async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, title="Recorded turn") -> Rows:
     from wairu.sessions.turn_recovery import recorded_route_row
     from wairu.sessions.turn_usage import read_pending_model_usage
@@ -1561,6 +1604,14 @@ def usage_turn_number(session) -> int:
     return (tally.turns if tally is not None else 0) + (darwin.turns if isinstance(darwin, UsageTally) else 0)
 
 
+def _latest_darwin_tally(session) -> UsageTally | None:
+    darwin = getattr(session, "_darwin_usage_tally", None)
+    if (isinstance(darwin, UsageTally) and darwin.turns > 0
+            and getattr(session, "_darwin_usage_turn", None) == getattr(session, "_turn_count", None)):
+        return darwin
+    return None
+
+
 def _calls(counted: int, unmetered: int) -> str:
     return f"{counted:,} (+{unmetered:,} unmetered)" if unmetered else f"{counted:,}"
 
@@ -1611,22 +1662,26 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
             rows.append(("This run · provider tools", _provider_tool_counts(run.provider_tools)))
         rows.extend(_live_route_rows("This run", run.routes, calls, run.partial_calls))
     darwin = getattr(session, "_darwin_usage_tally", None)
-    darwin_turn = isinstance(darwin, UsageTally) and getattr(session, "_darwin_usage_turn", None) == getattr(
-        session, "_turn_count", None,
-    ) and darwin.turns > 0
     if scope != "last" and isinstance(darwin, UsageTally) and (calls := darwin.calls + darwin.unmetered_calls):
         rows.extend([
             ("This run · Darwin attempts", _calls(darwin.calls, darwin.unmetered_calls)),
             ("This run · Darwin input / output", f"{darwin.input_tokens:,} / {darwin.output_tokens:,} tokens"),
-            ("This run · Darwin estimate", _live_cost(darwin.cost_usd, darwin.priced_calls, calls)),
+            ("This run · Darwin estimate", _live_cost(darwin.cost_usd, darwin.priced_calls, calls, cache_adjusted=True)),
         ])
         rows.extend(_live_token_detail_rows("This run · Darwin", darwin.token_details, calls))
+        rows.extend(_live_route_rows("This run · Darwin", darwin.routes, calls, darwin.partial_calls, cache_adjusted=True))
     if scope != "run":
-        if current_turn_meter is not False and darwin_turn:
+        if current_turn_meter is not False and (darwin := _latest_darwin_tally(session)) is not None:
             name = "Current turn" if current_turn_meter is not None else "Last turn"
             counts = f"in {darwin.turn_input_tokens:,} / out {darwin.turn_output_tokens:,}"
             calls = _calls(darwin.turn_calls, darwin.turn_unmetered_calls)
             rows.append((f"{name} · Darwin", f"{counts} · {calls} attempts"))
+            total = darwin.turn_calls + darwin.turn_unmetered_calls
+            rows.extend(_live_token_detail_rows(name, darwin.turn_token_details, total))
+            rows.append((f"{name} · estimate", _live_cost(
+                darwin.turn_cost_usd, darwin.turn_priced_calls, total, cache_adjusted=True,
+            )))
+            rows.extend(_live_route_rows(name, darwin.turn_routes, total, darwin.turn_partial_calls, cache_adjusted=True))
         elif current_turn_meter is not False and tally is not None and (tally.turn_calls or tally.turn_unmetered_calls):
             name = "Current turn" if current_turn_meter else "Last turn"
             calls = tally.turn_calls + tally.turn_unmetered_calls
@@ -1655,7 +1710,7 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
     return rows
 
 
-def _live_route_rows(label, routes, calls, partial_calls) -> Rows:
+def _live_route_rows(label, routes, calls, partial_calls, *, cache_adjusted=False) -> Rows:
     rows: Rows = []
     if partial_calls:
         rows.append((f"{label} · token coverage", f"{partial_calls:,}/{calls:,} calls have only one token count"))
@@ -1668,7 +1723,7 @@ def _live_route_rows(label, routes, calls, partial_calls) -> Rows:
             detail += f" · {usage.partial_calls:,} partial"
         if usage.calls:
             detail += (f" · {usage.input_tokens:,} in / {usage.output_tokens:,} out"
-                       f" · {_live_cost(usage.cost_usd, usage.priced_calls, total)}")
+                       f" · {_live_cost(usage.cost_usd, usage.priced_calls, total, cache_adjusted=cache_adjusted)}")
         if fees := format_reported_fees(usage.reported_fees_usd, usage.fee_calls, total):
             detail += f" · Provider fees {fees}"
         rows.append((f"{label} · {route}", detail))
@@ -1678,10 +1733,11 @@ def _live_route_rows(label, routes, calls, partial_calls) -> Rows:
     return rows
 
 
-def _live_cost(cost: float, priced: int, calls: int) -> str:
+def _live_cost(cost: float, priced: int, calls: int, *, cache_adjusted=False) -> str:
     if not priced or not math.isfinite(cost) or cost < 0:
         return "Unavailable"
-    return f"${_money(cost)} USD · {priced:,}/{calls:,} priced · before cache adjustments"
+    detail = "cache included where known" if cache_adjusted else "before cache adjustments"
+    return f"${_money(cost)} USD · {priced:,}/{calls:,} priced · {detail}"
 
 
 def _attribution(session) -> Rows:

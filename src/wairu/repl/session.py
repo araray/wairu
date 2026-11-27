@@ -427,6 +427,7 @@ class REPLSession:
         self._tokens_used = 0
         self._darwin_usage_tally = UsageTally()
         self._darwin_usage_turn: int | None = None
+        self._darwin_attempts: list[dict] = []
         # S-3: correlation id of each turn this run (turn number → id);
         # read back by /cost for per-turn attribution.
         self._turn_correlation_ids: dict[int, str] = {}
@@ -3251,8 +3252,10 @@ class REPLSession:
         final_reason: Optional[str] = None
         self._darwin_usage_turn = self._turn_count
         self._darwin_usage_tally.begin_turn()
+        self._darwin_attempts = []
         trace = await self._open_darwin_trace()
         usage = DarwinUsage(self._darwin_usage_tally, trace=trace, observer_factory=self._provider_attempts.observer)
+        self._darwin_attempts = usage.records
         trace_exit = 1
         updates = stream_cognitive_updates(
             manager,
