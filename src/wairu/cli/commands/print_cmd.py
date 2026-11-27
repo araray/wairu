@@ -68,8 +68,8 @@ from wairu.sessions.coding_receipts import (
     BUDGETED_CODING_RECEIPT_VERSION,
     CODING_RECEIPT_VERSION,
     GRIMOIRE_SKILLDOC_PROFILE,
-    HEADLESS_CONTEXT_TURN_VERSION,
     HEADLESS_ROUTE_TURN_VERSION,
+    HEADLESS_TASK_CONTEXT_TURN_VERSION,
     POOLED_CODING_RECEIPT_VERSION,
     SEARCH_OUTPUT_READER_VERSION,
     SHELL_OUTPUT_EXCERPT_VERSION,
@@ -520,7 +520,7 @@ def print_command(
                             "headless_context_keep_recent": headless_context["keep_recent"],
                             "llmcore_session_id": f"headless-{receipts.id}",
                         }
-                        version = HEADLESS_CONTEXT_TURN_VERSION
+                        version = HEADLESS_TASK_CONTEXT_TURN_VERSION
                     if budget is not None:
                         BudgetLedger(receipts.journal, receipts.workspace).status(budget)
                     opening = dict(

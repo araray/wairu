@@ -817,7 +817,8 @@ the same budget. If it cannot reserve enough, Wairu sends no retry.
 
 Recorded headless runs (`wairu --record-turn -p '…'`) also use `reactive = true`.
 A headless turn starts with a fresh conversation. Wairu keeps the original
-task and the active tool exchange, and first looks for earlier complete
+task in the required input on each follow-up and preserves the active tool
+exchange. It first looks for earlier complete
 exchanges it can shorten within the turn. If there is no smaller history
 projection, it can shorten a retained shell result or revision-bound file
 page in the active exchange while keeping its native call ID. Use the

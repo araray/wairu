@@ -3501,6 +3501,17 @@ class ToolDispatcher:
         from wairu.sessions.recorded_provider import record_provider_outcomes
         from wairu.sessions.recorded_throttle import ThrottleProbe, wait_for_throttle_retry
 
+        if receipts.headless_task_context:
+            if not supports_request_guidance(self._llmcore):
+                raise UnsettledTurn("context_recovery_unavailable", "Headless recovery requires llmcore request guidance")
+            if step:
+                original = receipts.opened["prompt"]
+                if len(original.encode()) <= MAX_GUIDANCE_BYTES:
+                    options = {**options, "request_guidance": original}
+                else:
+                    # Keep longer tasks in the required query when they cannot fit the guidance field.
+                    request_text = f"{original}\n\n{request_text}"
+                    options = {**options, "request_guidance": "Continue the original task with the available evidence."}
         projection = receipts.compact_feedback.get(step)
         refusal = None
         reactive = receipts.reactive_context

@@ -36,7 +36,8 @@ def _call(ident, name, arguments):
 
 
 @pytest.mark.parametrize(("routes", "mode", "budgeted"), [
-    ("budgeted", "history", True), ("budgeted", "feedback", True), ("unbudgeted", "feedback", False),
+    ("budgeted", "history", True), ("budgeted", "history_exhausted", True),
+    ("budgeted", "feedback", True), ("unbudgeted", "feedback", False),
 ], indirect=["routes"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
 def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, monkeypatch, mode, budgeted):
@@ -44,13 +45,15 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
 
     config, calls = routes
     workspace = config.parent
+    history = mode != "feedback"
+    exhausted = mode == "history_exhausted"
     with config.open("a") as settings:
         settings.write(
             '\n[wairu.compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n'
             '[routing.pools.review]\nstrategy="priority"\n'
             'targets=["deepseek:deepseek-fixture", "kimi:kimi-fixture"]\n'
         )
-        if mode == "history":
+        if history:
             settings.write('[wairu.protocol]\nprogram_tools=true\n')
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=24000))
     if budgeted:
@@ -60,7 +63,7 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     verifier = workspace / "verifier.py"
     needle = "BUILD-ERROR-42"
     match_offset = 6 + 6 * 750
-    report = "noise " * 1500 if mode == "history" else "noise " * 750 + needle + " noise" * 750
+    report = "noise " * (1500 if exhausted else 950) if history else "noise " * 750 + needle + " noise" * 750
     verifier.write_text(
         'import sys\n'
         'from pathlib import Path\n'
@@ -69,8 +72,11 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     )
     (workspace / "answer.py").write_text("value = 42\n")
     prompt = "Run the local verifier and report its result."
-    rejected_id = "read-target" if mode == "history" else "verifier"
+    rejected_id = "read-target" if history else "verifier"
     reject = True
+
+    def contains_task(wire):
+        return any(row["role"] == "user" and row["content"].split("\n\n", 1)[0] == prompt for row in wire["messages"])
 
     def http_failure(wire):
         nonlocal reject
@@ -83,9 +89,9 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         feedback = [row for row in wire["messages"] if row.get("role") == "tool"]
         if not feedback:
             return _call("verifier", "run_command", {"command": shlex.join([sys.executable, "verifier.py"])})
-        if mode == "history" and feedback[-1]["tool_call_id"] == "verifier":
+        if history and feedback[-1]["tool_call_id"] == "verifier":
             return _call("read-target", "read_file_lines", {"path": "answer.py"})
-        if mode == "history" and feedback[-1]["tool_call_id"] == "read-target":
+        if history and feedback[-1]["tool_call_id"] == "read-target":
             return _call("check", "read_file_lines", {"path": "answer.py"})
         if mode == "feedback" and feedback[-1]["tool_call_id"] == "verifier":
             artifact = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", feedback[-1]["content"])[1]
@@ -105,7 +111,7 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         flags += ["--budget", budget]
     else:
         flags += ["--model", "deepseek:deepseek-fixture"]
-    if mode == "history":
+    if history:
         flags += ["--pool", "review"]
     rejected_path = workspace / "rejected.json"
     record = JournalWriter.record
@@ -136,19 +142,26 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     ident = turn["id"]
     resume = ["--resume-turn", ident, "--allowed-tools", "run_command,read_file_lines,read_tool_output"]
     saved_config = config.read_text()
-    if mode == "history":
+    if history:
         config.write_text(saved_config + '\n[context_management]\nreserved_response_tokens=700\n')
         refused = _invoke(config, resume, expected=1)
         assert refused[-1]["state"] == "contract_changed" and not calls
     config.write_text(saved_config.replace("reactive=true", "reactive=false"))
-    frames = _invoke(config, resume)
+    frames = _invoke(config, resume, expected=1 if exhausted else 0)
+    original_wires = json.loads(rejected_path.read_text())
+    assert all(contains_task(wire) for wire in original_wires)
+    before = original_wires[-1]
+    if exhausted:
+        assert not any(row.get("tool_call_id") == "verifier" for row in before["messages"])
+        assert frames[-1]["state"] == "context_recovery_stopped" and not calls
+        assert (workspace / "checks").read_text() == "once\n"
+        return
     assert frames[-1]["result"]["response"] == "Verified the workspace."
     [prepared] = [frame for frame in frames if frame["type"] == "model.context_retry_prepared"]
     assert prepared["replayed"] and prepared["projection"] == mode
     [(_, retry), (_, following)] = calls
-    before = json.loads(rejected_path.read_text())[-1]
+    assert all(contains_task(wire) for wire in (before, retry, following))
     for wire in (before, retry):
-        assert any(row["role"] == "user" and row["content"] == prompt for row in wire["messages"])
         assert wire["messages"][-2]["tool_call_id"] == rejected_id
     assert before["messages"][-3] == retry["messages"][-3]
     assert before["model"] == retry["model"]
@@ -160,7 +173,7 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     assert usage["verified_turn_kinds"] == {"interactive": 0, "headless": 1}
     assert usage["model_steps"]["steps"] == len(status["calls"]) + 1
     assert usage["model_steps"]["input_coverage"] == usage["model_steps"]["steps"]
-    if mode == "history":
+    if history:
         assert any(frame["type"] == "program.admitted" and frame["replayed"] for frame in frames)
         assert before["messages"][-2:] == retry["messages"][-2:]
         assert any(row.get("tool_call_id") == "verifier" for row in before["messages"])

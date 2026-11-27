@@ -114,6 +114,8 @@ SWARM_INTERACTIVE_RECEIPT_VERSION = 14
 HEADLESS_CONTEXT_TURN_VERSION = 24
 HEADLESS_ROUTE_TURN_VERSION = 25
 STRUCTURED_INTERACTIVE_TURN_VERSION = 26
+HEADLESS_TASK_CONTEXT_TURN_VERSION = 33
+_HEADLESS_CONTEXT_VERSIONS = (HEADLESS_CONTEXT_TURN_VERSION, HEADLESS_TASK_CONTEXT_TURN_VERSION)
 # Older readers must refuse these profiles before resuming a turn with an output contract.
 STRUCTURED_CODING_VERSIONS = {
     CODING_RECEIPT_VERSION: 15,
@@ -554,7 +556,7 @@ class CodingReceipts(JournalWriter):
                 if (
                     self.stream_category != "coding" or self.parent or body.get("parent_session")
                     or version not in (*_HEADLESS_CODING_VERSIONS, HEADLESS_ROUTE_TURN_VERSION,
-                                       HEADLESS_CONTEXT_TURN_VERSION, HEADLESS_PROGRAM_TURN_VERSION)
+                                       *_HEADLESS_CONTEXT_VERSIONS, HEADLESS_PROGRAM_TURN_VERSION)
                     or not valid_check_command(body.get("required_check"))
                 ):
                     raise ValueError("Invalid recorded headless check")
@@ -588,13 +590,13 @@ class CodingReceipts(JournalWriter):
                     self.stream_category != "coding" or self.parent or body.get("parent_session")
                     or "budget_id" in body or "pool_name" in body
                     or version not in (CODING_RECEIPT_VERSION, STRUCTURED_CODING_VERSIONS[CODING_RECEIPT_VERSION],
-                                       HEADLESS_PROGRAM_TURN_VERSION, HEADLESS_CONTEXT_TURN_VERSION)
+                                       HEADLESS_PROGRAM_TURN_VERSION, *_HEADLESS_CONTEXT_VERSIONS)
                 ):
                     raise ValueError("Invalid headless direct route profile")
                 read_route_record(body.get("headless_route"))
             elif {"headless_route", "headless_route_profile_version"} & body.keys():
                 raise ValueError("Unsupported headless direct route profile")
-            if version == HEADLESS_CONTEXT_TURN_VERSION:
+            if version in _HEADLESS_CONTEXT_VERSIONS:
                 version = body.get("headless_context_profile_version")
                 keep = body.get("headless_context_keep_recent")
                 if (
@@ -2277,7 +2279,11 @@ class CodingReceipts(JournalWriter):
 
     @property
     def headless_context(self) -> bool:
-        return self._headless_profile == HEADLESS_CONTEXT_TURN_VERSION
+        return self._headless_profile in _HEADLESS_CONTEXT_VERSIONS
+
+    @property
+    def headless_task_context(self) -> bool:
+        return self._headless_profile == HEADLESS_TASK_CONTEXT_TURN_VERSION
 
     @property
     def _headless_profile(self) -> int | None:
