@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from wairu.sessions.council_blind import blind_material, validate_blind_swarm
 from wairu.sessions.council_sources import packet_at, source_origin
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
 from wairu.sessions.trace_context import _select_attempt
@@ -11,6 +12,7 @@ from wairu.sessions.trace_context import _select_attempt
 MAX_PASSAGES = 24
 MAX_RANKS_PER_PASSAGE = 4
 MAX_BALLOTS = 24
+MAX_FINDINGS = 24
 _SLOTS = ("system", "query")
 _ORIGINS = ("git", "worker_read", "workspace", "workspace_worker_read", "exact_index", "ranked_index")
 _STATUSES = ("matched", "changed", "absent", "unavailable")
@@ -20,7 +22,28 @@ def _count(value, minimum=0):
     return type(value) is int and minimum <= value <= 2**63 - 1
 
 
-def council_input_basis(sequence: int, bound: bool, packet, seat, entries) -> dict:
+def blind_finding_basis(material, private):
+    if private is None:
+        return {}
+    members = private["members"]
+    ordinals = {row["finding_id"]: ordinal for ordinal, row in enumerate(members, 1)}
+    findings = material["review_evidence"]["findings"]
+    order = [ordinals[row["id"]] for row in findings]
+    if len(order) != len(members) or len(set(order)) != len(members):
+        raise ValueError("The participant brief differs from the blind findings packet")
+    return {"blind_findings": {"count": len(order), "ordinals": order[:MAX_FINDINGS]}}
+
+
+def _validate_findings(findings):
+    if not isinstance(findings, dict) or findings.keys() != {"count", "ordinals"}:
+        raise ValueError("Invalid blind finding coverage")
+    count, order = findings["count"], findings["ordinals"]
+    if (not _count(count, 1) or not isinstance(order, list) or len(order) != min(count, MAX_FINDINGS)
+            or any(not _count(ordinal, 1) or ordinal > count for ordinal in order) or len(set(order)) != len(order)):
+        raise ValueError("Invalid blind finding order")
+
+
+def council_input_basis(sequence: int, bound: bool, packet, seat, entries, *, findings=None) -> dict:
     passages = []
     if entries:
         searches = packet.get("search_hits", {}).get(seat, {})
@@ -40,11 +63,12 @@ def council_input_basis(sequence: int, bound: bool, packet, seat, entries) -> di
     return validate_council_input_basis({
         "seat_started_sequence": sequence, "system_origin": "bound_role" if bound else "base_role",
         "passage_count": len(entries), "passages": passages,
+        **(findings or {}),
     })
 
 
 def validate_council_input_basis(basis):
-    if not isinstance(basis, dict) or basis.keys() != {
+    if not isinstance(basis, dict) or basis.keys() - {"blind_findings"} != {
         "seat_started_sequence", "system_origin", "passage_count", "passages",
     }:
         raise ValueError("Invalid council input basis")
@@ -67,10 +91,12 @@ def validate_council_input_basis(basis):
             or any(not _count(rank, 1) or rank > 24 for rank in ranks)
         ):
             raise ValueError("Invalid council passage origin")
+    if "blind_findings" in basis:
+        _validate_findings(basis["blind_findings"])
     return basis
 
 
-def facilitator_input_basis(sequence, source_seal, source_round, material, ordinals):
+def facilitator_input_basis(sequence, source_seal, source_round, material, ordinals, *, blind_swarm=None):
     prior = material["previous_round"]
     passages = material.get("source_passages", ())
     ballots = []
@@ -95,11 +121,12 @@ def facilitator_input_basis(sequence, source_seal, source_round, material, ordin
             {"origin": source_origin(row), "start": row["start"], "end": row["end"]}
             for row in passages[:MAX_PASSAGES]
         ],
+        **blind_finding_basis(material, blind_swarm),
     })
 
 
 def validate_facilitator_input_basis(basis):
-    if not isinstance(basis, dict) or basis.keys() != {
+    if not isinstance(basis, dict) or basis.keys() - {"blind_findings"} != {
         "facilitator_started_sequence", "source_round", "source_seal_sequence", "system_origin",
         "ballot_count", "ballots", "passage_count", "passages",
     }:
@@ -130,6 +157,8 @@ def validate_facilitator_input_basis(basis):
             or not _count(row["end"], 1) or row["start"] >= row["end"]
         ):
             raise ValueError("Invalid facilitator common passage")
+    if "blind_findings" in basis:
+        _validate_findings(basis["blind_findings"])
     return basis
 
 
@@ -208,7 +237,7 @@ def inspect_council_inputs(trace, selector: str) -> dict:
 
 
 def inspect_local_council_inputs(trace, selector, *, journal=None, workspace=None):
-    """Join sampled grant ordinals to their exact saved admission in this workspace."""
+    """Resolve sampled grants and blind findings from their saved admission."""
     from wairu.sessions.trace_council_timeline import CouncilTimeline, council_route_scope
 
     report = inspect_council_inputs(trace, selector)
@@ -244,7 +273,9 @@ def inspect_local_council_inputs(trace, selector, *, journal=None, workspace=Non
         name = admission["seat"]
         grants = packet["seats"][name] if packet else []
         expected = council_input_basis(sequence, name in opening.get("voter_roles", {}), packet, name, grants)
-        if admission.get("source_entries", []) != grants or expected != basis:
+        if admission.get("source_entries", []) != grants or expected != {
+            key: value for key, value in basis.items() if key != "blind_findings"
+        }:
             raise ValueError("The trace passage coverage differs from the recorded seat grants")
     else:
         name = "Facilitator"
@@ -260,12 +291,26 @@ def inspect_local_council_inputs(trace, selector, *, journal=None, workspace=Non
         expected = [{"origin": source_origin(row), "start": row["start"], "end": row["end"]} for row in selected]
         if len(grants) != basis["passage_count"] or expected != basis["passages"]:
             raise ValueError("The trace passage coverage differs from the recorded common grants")
+    findings = []
+    if "blind_findings" in basis:
+        evidence, private = opening.get("review_evidence"), opening.get("blind_swarm")
+        validate_blind_swarm(evidence, private)
+        recipient = f"seat/{name}" if role == "seat" else "facilitator"
+        scoped = blind_material({"review_evidence": evidence}, private, recipient)
+        expected = blind_finding_basis(scoped, private)["blind_findings"]
+        if expected != basis["blind_findings"]:
+            raise ValueError("The trace finding order differs from the recorded blind admission")
+        for ordinal in expected["ordinals"]:
+            member = private["members"][ordinal - 1]
+            findings.append({"ordinal": ordinal, "worker": member["id"],
+                             "generation": member["generation"], "result_sequence": member.get("result_sequence")})
     return {**report, "local_sources": {
         "council_id": council, "start_sequence": sequence, "participant": name,
         "grants": [
             {"ordinal": index, **{field: packet["entries"][key][field] for field in ("source", "revision")}}
             for index, key in enumerate(grants[:MAX_PASSAGES], 1)
         ],
+        **({"blind_findings": findings} if findings else {}),
     }}
 
 
@@ -302,6 +347,15 @@ def format_council_inputs(report: dict) -> str:
     if local:
         lines.append(f"Local admission #{local['start_sequence']} · {_plain_label(local['participant'])}")
     if basis:
+        if findings := basis.get("blind_findings"):
+            order = ", ".join(str(ordinal) for ordinal in findings["ordinals"])
+            omitted = findings["count"] - len(findings["ordinals"])
+            more = f" · {omitted} more" if omitted else ""
+            lines.append(f"Blind findings in admitted brief · {order}{more}")
+            for row in (local or {}).get("blind_findings", ()):
+                receipt = f" · result #{row['result_sequence']}" if row["result_sequence"] is not None else ""
+                lines.append(f"  Finding {row['ordinal']} · worker {_plain_label(row['worker'])} · "
+                             f"generation {row['generation']}{receipt}")
         if facilitator:
             lines.append(f"Previous round · {basis['ballot_count']} ballot records · {basis['passage_count']} common passages")
             for row in basis["ballots"]:

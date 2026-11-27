@@ -684,7 +684,7 @@ def _facilitator_plan(text, prior, number, *, choose_order):
 async def _facilitate(
     llm, facilitator, material, system, number, seat_seconds, guard, publish, *,
     sort_brief_keys, ordinals, source_seal_sequence, choose_order=False,
-    trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None, writer=None,
+    trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None, writer=None, blind_swarm=None,
 ) -> dict:
     prior = material["previous_round"]
     brief = json.dumps(
@@ -714,7 +714,7 @@ async def _facilitate(
 
         try:
             trace_inputs = facilitator_input_basis(
-                started, source_seal_sequence, number - 1, material, ordinals,
+                started, source_seal_sequence, number - 1, material, ordinals, blind_swarm=blind_swarm,
             )
         except (AttributeError, KeyError, TypeError, ValueError):
             pass  # Optional provenance leaves the admitted request unchanged.
@@ -1334,10 +1334,13 @@ async def deliberate(
             seat_system = system + "\n\n" + role["instructions"] if role else system
             trace_inputs = None
             if trace and trace.captures_council_inputs and type(started) is int:
-                from wairu.sessions.trace_council_inputs import council_input_basis
+                from wairu.sessions.trace_council_inputs import blind_finding_basis, council_input_basis
 
                 try:
-                    trace_inputs = council_input_basis(started, role is not None, source_packet, seat.name, source_ids)
+                    findings = blind_finding_basis(json.loads(brief), blind_swarm) if blind_swarm else None
+                    trace_inputs = council_input_basis(
+                        started, role is not None, source_packet, seat.name, source_ids, findings=findings,
+                    )
                 except (AttributeError, KeyError, TypeError, ValueError):
                     pass  # Optional provenance leaves the admitted request unchanged.
             reply = await _ask(
@@ -1451,6 +1454,7 @@ async def deliberate(
                 guarded_stream=guarded_stream,
                 schedule=schedule_for(len(seats) + 1),
                 writer=writer,
+                blind_swarm=blind_swarm,
             )
             if agenda is None:
                 return (await asyncio.to_thread(CouncilReview.read, writer)).inspect()

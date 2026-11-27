@@ -524,7 +524,7 @@ def trace(
     right: str | None = typer.Argument(None, help="Second comparison attempt, third timeline capture, or note claim."),
     more: list[Path] = typer.Argument(None, help="Additional capture paths for find, timeline or metrics."),
     tree: bool = typer.Option(False, "--tree", help="Render the trace or comparison as text."),
-    sources: bool = typer.Option(False, "--sources", help="Resolve council input grants in the local workspace journal."),
+    sources: bool = typer.Option(False, "--sources", help="Resolve grants and blind findings in the workspace journal."),
     profile: str | None = typer.Option(None, "--profile", help="Export profile. Defaults to shareable."),
     output: Path | None = typer.Option(None, "--output", "-o", dir_okay=False, help="New local report or body range file."),
     direction: str | None = typer.Option(None, "--direction", help="Request or response for a retained body."),

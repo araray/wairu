@@ -327,6 +327,8 @@ def test_blind_swarm_runs_through_the_native_sdk_without_sending_worker_attribut
             "The parser preserves the delimiter.", "The saved offset stays bounded.",
         }
         assert not any(label in text for label in ("private parser", "private storage", KIMI, DEEP, batch["batch_id"]))
+        if "source_round" in brief:
+            return {**default, "content": json.dumps({"challenges": []})}
         return default
 
     calls.scripted_reply = respond
@@ -335,16 +337,48 @@ def test_blind_swarm_runs_through_the_native_sdk_without_sending_worker_attribut
     assert [row["state"] for row in batch["members"]] == ["completed", "completed"]
     after_swarm = len(calls)
 
+    trace = config.parent / "blind.jsonl"
     memo = cli([*args, "council", "run", "--question", "Ship?", "--option", "A", "--option", "B",
                 "--seat", f"reader={KIMI}", "--seat", f"critic={DEEP}", "--max-rounds", "2",
-                "--swarm-evidence", batch["batch_id"], "--blind-swarm"])
+                "--facilitator", DEEP, "--swarm-evidence", batch["batch_id"], "--blind-swarm",
+                "--trace-file", str(trace), "--trace-context"])
     assert memo["status"] == "advisory" and len(memo["rounds"]) == 2
     ballots = [payload for path, payload in calls[after_swarm:] if path == "/v1/chat/completions"]
-    assert len(ballots) == 4 and {payload["model"] for payload in ballots} == {"deepseek-fixture", "kimi-fixture"}
+    assert len(ballots) == 5 and {payload["model"] for payload in ballots} == {"deepseek-fixture", "kimi-fixture"}
     council_wire = json.dumps(calls[after_swarm:])
     assert not any(label in council_wire for label in ("private parser", "private storage", batch["batch_id"]))
     assert memo["blind_swarm"]["batch_id"] == batch["batch_id"]
     assert {row["last_service"]["configured_instance"] for row in memo["blind_swarm"]["members"]} == {"deepseek", "kimi"}
+    members = memo["blind_swarm"]["members"]
+    ordinals = {row["finding_id"]: ordinal for ordinal, row in enumerate(members, 1)}
+    wire_order = {}
+    for ballot in ballots:
+        brief = json.loads(ballot["messages"][-1]["content"])
+        participant = "facilitator" if "source_round" in brief else ballot["model"]
+        number = 2 if "previous_round" in brief else 1
+        wire_order[number, participant] = [ordinals[row["id"]] for row in brief["review_evidence"]["findings"]]
+    capture = cli(["trace", "show", str(trace)])
+    for attempt in capture["provider_attempts"]:
+        selector = attempt["provider_attempt"]
+        inputs = cli(["trace", "inputs", str(trace), selector])
+        assert inputs["adapter_slots"]["query"]["status"] == "matched"
+        assert "local_sources" not in inputs
+        participant = attempt["participant"]
+        if participant == "seat":
+            participant = ("kimi-fixture", "deepseek-fixture")[attempt["seat"] - 1]
+        order = wire_order[attempt["round"], participant]
+        assert inputs["basis"]["blind_findings"] == {"count": 2, "ordinals": order}
+        local = cli(["trace", "inputs", str(trace), selector, "--sources"])
+        assert local["local_sources"]["blind_findings"] == [
+            {"ordinal": ordinal, "worker": members[ordinal - 1]["id"], "generation": 1,
+             "result_sequence": members[ordinal - 1]["result_sequence"]}
+            for ordinal in order
+        ]
+    shared = config.parent / "shareable.json"
+    cli(["trace", "export", str(trace), "--output", str(shared)])
+    private = (batch["batch_id"], "The parser preserves the delimiter.", *(row["finding_id"] for row in members))
+    assert all(value not in trace.read_text() and value not in shared.read_text() for value in private)
+    assert "blind_findings" not in shared.read_text()
 
 
 def council(config, budget, expected=0, question="Which change?", *, facilitator=None, guarded_stream=False):
