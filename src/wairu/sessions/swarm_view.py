@@ -652,7 +652,14 @@ def project_swarm_view(batch, roster):
         and not any(key in roster for key in ("delegated_by", "goal", "workflow", "coding_result_sealed"))
         and not any(r["state"] == "queued" and r["generation"] == generation for r in requests)
     )
-    pause = " · dispatch paused" if "dispatch_paused_at" in roster else ""
+    paused = "dispatch_paused_at" in roster
+    pause = " · dispatch paused" if paused else ""
+    dispatch_action = None
+    if roster.get("dispatch_control"):
+        if paused:
+            dispatch_action = "continue"
+        elif roster["state"] == "open":
+            dispatch_action = "pause"
     title = f"Generation {generation}{pause} · {roster['description'][:140]}"
     nodes = [_node(batch, title, roster["state"], _batch_detail(batch, roster, requests))]
     routes, eligible, retryable = {}, {}, {}
@@ -710,6 +717,7 @@ def project_swarm_view(batch, roster):
     return {
         "schema": SWARM_VIEW, "batch_id": batch, "generation": generation, "through_seq": roster["through_seq"],
         "nodes": nodes, "eligible": eligible, "retryable": retryable,
+        **({"dispatch_action": dispatch_action} if dispatch_action else {}),
         "steering": roster.get("steering"), "peer_messages": bool(roster.get("peer_messages")),
         "peer_group": roster.get("peer_group"),
         **({"peer_group_revoked": True} if roster.get("peer_group_revoked") else {}),

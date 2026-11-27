@@ -35,11 +35,23 @@ def dispatch_hold_in(db, batch) -> float | None:
     return row["paused_at"] if row else None
 
 
-def read_dispatch_hold(journal, batch) -> float | None:
+def read_dispatch_control(journal, batch) -> dict | None:
     with journal.transaction() as db:
         if _has_dispatch_control(db):
-            return dispatch_hold_in(db, batch)
+            row = db.execute("SELECT generation,paused_at FROM swarm_dispatch_control WHERE batch=?", (batch,)).fetchone()
+            return dict(row) if row is not None else None
     return None
+
+
+def read_dispatch_hold(journal, batch) -> float | None:
+    control = read_dispatch_control(journal, batch)
+    return control["paused_at"] if control is not None else None
+
+
+def format_dispatch_hold(receipt: dict) -> str:
+    if receipt["paused_at"] is not None:
+        return "Dispatch paused. Admitted model requests can finish."
+    return "Dispatch hold cleared."
 
 
 def _has_dispatch_control(db) -> bool:

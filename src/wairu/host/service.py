@@ -61,7 +61,7 @@ from wairu.sessions.swarm_addresses import (
 )
 from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
 from wairu.sessions.swarm_continuations import member_ref
-from wairu.sessions.swarm_control import request_member_stop, request_members_stop
+from wairu.sessions.swarm_control import request_member_stop, request_members_stop, set_dispatch_hold
 from wairu.sessions.swarm_diff import SWARM_DIFF_PAGE, SWARM_DIFF_READ, read_swarm_diff
 from wairu.sessions.swarm_inbox import submit_message, validate_message_id, validate_message_text
 from wairu.sessions.swarm_live import SWARM_LIVE, read_swarm_live
@@ -114,7 +114,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
 _CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
             "job.stop", "job.detach",
             "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
-            "swarm.stop", "swarm.stop.members", "swarm.retry", "swarm.steer", "swarm.wake", "swarm.broadcast",
+            "swarm.stop", "swarm.stop.members", "swarm.dispatch.set", "swarm.retry", "swarm.steer", "swarm.wake", "swarm.broadcast",
             "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke",
             "swarm.peer_authority.apply", "workflow.approval.decide", "swarm.board.decide", "swarm.board.decide_proposal",
             "swarm.board.assign")
@@ -648,6 +648,13 @@ class HostService:
                     members = [_number(member, "member", 1, 128) for member in members]
                 self._scope("swarm", batch)
                 return request_members_stop(self.journal, self.workspace, batch, generation, members)
+            case "swarm.dispatch.set":
+                require_fields(params, ("batch_id", "generation", "pause"))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                generation = _number(params["generation"], "generation", 1)
+                pause = _boolean(params["pause"], "pause")
+                self._scope("swarm", batch)
+                return set_dispatch_hold(self.journal, self.workspace, batch, generation, pause=pause)
             case "swarm.retry":
                 require_fields(params, ("batch_id", "generation", "at", "members", "retry_unknown", "request_id"),
                                ("turn_id",))

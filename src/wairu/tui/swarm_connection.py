@@ -33,6 +33,7 @@ class SwarmConnection:
                     or type(view.get("generation")) is not int or view["generation"] < 1
                     or type(view.get("through_seq")) is not int or view["through_seq"] < 1
                     or not isinstance(view.get("nodes"), list) or not 1 <= len(view["nodes"]) <= 769
+                    or view.get("dispatch_action") not in (None, "pause", "continue")
                 ):
                     raise HostConnectionError("The host returned a different swarm view")
                 return view

@@ -14,11 +14,70 @@ import pytest
 
 from tests.integration.test_companion_socket import local_host
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.swarm_control import member_stops
+from wairu.sessions.swarm_control import member_stops, read_dispatch_hold
 from wairu.sessions.swarm_inbox import WorkerInbox, read_message
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 
 pytestmark = pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+
+
+async def test_socket_avui_pauses_queued_dispatch_and_resumes_it_from_the_roster(tmp_path):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from wairu.host.protocol import HostError
+    from wairu.host.service import HostService
+    from wairu.sessions.swarm_scheduling import RouteScheduler
+
+    workspace, home, observer = (tmp_path / name for name in ("workspace", "host", "observer"))
+    workspace.mkdir()
+    observer.mkdir()
+    workspace = str(workspace)
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    batch = SwarmReceipts(journal, workspace, "owner")
+    deadline = time.time() + 300
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": "owner", "description": "Review", "items": ["alpha", "beta"],
+        "member_control": 1, "route_schedule": 1, "generation_deadline": deadline,
+    })
+    read_only = HostService(journal, workspace, read_only=True)
+    assert "swarm.dispatch.set" not in read_only.capabilities
+    params = {"batch_id": batch.id, "generation": 1, "pause": True}
+    with pytest.raises(HostError, match="read-only"):
+        read_only.call("swarm.dispatch.set", params)
+
+    scheduler = RouteScheduler(journal, workspace)
+    scheduler.set_capacity("fixture", 1, ["primary"], account=True)
+    with TemporaryDirectory(prefix="wairu-sock-") as directory, batch.claim():
+        scheduler.start_generation(batch.id, 1, dispatch_control=True)
+        first = scheduler.bind(batch.id, 1, 1, deadline)
+        second = scheduler.bind(batch.id, 1, 2, deadline)
+        assert scheduler.poll("lead", first, "primary", "chat") == 0
+        assert scheduler.poll("queued", second, "primary", "chat") > 0
+        endpoint = Path(directory) / "host.sock"
+        with local_host(Path(workspace), home, endpoint):
+            command = [sys.executable, "-c", "from wairu.cli.main import main; main()",
+                       "swarm", "attach", batch.id, "--socket", str(endpoint)]
+
+            def check_hold_and_continue():
+                [route] = scheduler.snapshot(batch.id, 1)
+                assert route["active_members"] == [1] and route["held_members"] == [2]
+                assert read_dispatch_hold(journal, batch.id) is not None
+                scheduler.finish("lead", "completed")
+                assert scheduler.poll("queued", second, "primary", "chat") > 0
+                return b"\t/continue\r"
+
+            await asyncio.to_thread(
+                run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
+                [(b"P Pause dispatch", b"P"),
+                 (b"Dispatch paused.", check_hold_and_continue),
+                 (b"hold cleared.", b"\x11")],
+                cwd=workspace, dimensions=(24, 100), line_input=False,
+            )
+        assert read_dispatch_hold(journal, batch.id) is None
+        assert scheduler.poll("queued", second, "primary", "chat") == 0
+        scheduler.finish("queued", "completed")
+        with pytest.raises(HostError, match="Stale generation"):
+            HostService(journal, workspace).call("swarm.dispatch.set", {**params, "generation": 2})
 
 
 async def test_socket_avui_stops_marked_members_with_one_generation_request(tmp_path):

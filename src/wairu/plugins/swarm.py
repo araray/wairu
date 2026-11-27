@@ -645,6 +645,10 @@ class LocalSwarm:
         self._require_active_roster(batch, generation)
         return self.stop_active_members(members)
 
+    def hold_roster_dispatch(self, batch: str, generation: int, *, pause: bool) -> Awaitable[dict]:
+        self._require_active_roster(batch, generation)
+        return self.hold_active_dispatch(pause=pause)
+
     def steer_roster_member(
         self, batch: str, generation: int, ordinal: int, text: str, *, message_id: str,
     ) -> Awaitable[dict]:

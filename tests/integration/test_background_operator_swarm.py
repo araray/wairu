@@ -200,10 +200,14 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
                 peer.terminal(b"Enter sends")
                 if members == 2:
                     batch_id = batch["id"]
-                    peer.send(f"/swarm pause {batch_id} --generation 1\r".encode())
+                    peer.send(f"/swarm watch {batch_id}\r".encode())
+                    peer.terminal(b"P Pause dispatch")
+                    peer.send(b"P")
                     peer.terminal(b"Admitted model requests can finish.")
                     assert sum(event.is_set() for event in entered) == 1
                     release.set()
+                    peer.send(b"\x1b")
+                    peer.terminal(b"Enter sends")
                 peer.send(b"Check the foreground route.\r")
                 peer.terminal(b"Owner can still chat.")
                 if members == 2:

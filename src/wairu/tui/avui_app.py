@@ -1964,6 +1964,16 @@ class WairuAvui:
                 and (self.inspection is None or self.inspection.done())):
             self.inspection = asyncio.create_task(self._open_roster_follow_up(store, roster, result))
 
+    async def _hold_background_swarm_dispatch(self, store, batch, generation, *, pause):
+        from wairu.sessions.swarm_control import set_dispatch_hold
+
+        def change():
+            if not store.owns_background_swarm(batch):
+                raise ValueError("This background swarm is no longer owned by this conversation")
+            return set_dispatch_hold(store.journal, store.workspace, batch, generation, pause=pause)
+
+        return await asyncio.to_thread(change)
+
     async def _open_roster_follow_up(self, store, roster, result):
         from wairu.repl.swarm_launch import OperatorSwarmLaunch
 
@@ -2902,18 +2912,20 @@ class WairuAvui:
                 scope = active
             owner = self.session._swarm if scope == active else None
             follow = None
+            hold_dispatch = None
             if owner is None:
                 store = ConversationTasks.for_session(self.session)
                 with suppress(OSError, sqlite3.Error):
                     if await asyncio.to_thread(store.owns_background_swarm, scope[2]):
                         follow = partial(self._follow_roster_result, store)
+                        hold_dispatch = partial(self._hold_background_swarm_dispatch, store, scope[2])
             view = SwarmInspector(*scope, close=self._close_swarm_roster, owner=owner,
                                   close_label="Esc history" if history is not None else "Esc chat",
                                   stage_comparison=self._stage_roster_comparison,
                                   review_comparison=self._review_swarm_comparison,
                                   stage_result=self._stage_roster_result, review_result=self._review_roster_result,
                                   stage_brief=self._request_roster_brief, review_findings=self._review_roster_findings,
-                                  follow_result=follow)
+                                  follow_result=follow, hold_background_dispatch=hold_dispatch)
             await view._update()
             if self._closing or (history is not None and self.swarm_history is not history):
                 return

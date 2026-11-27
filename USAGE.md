@@ -2542,6 +2542,10 @@ in the attached composer. Accepted observations keep their delivery receipts.
 Enter `/swarm pause` while your conversation is running a swarm, then
 `/swarm continue` when you want to release the held requests. For a
 background batch, pass its ID and the generation shown in the roster.
+In the AVUI roster, press uppercase **P** to run the displayed dispatch action,
+or use `/pause` and `/continue` in the roster composer. The action uses the
+generation shown in the graph. These controls also work in an attachment to a
+writable swarm host.
 
 ```sh
 wairu swarm pause BATCH_ID --generation 1

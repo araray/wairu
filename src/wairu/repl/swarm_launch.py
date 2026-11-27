@@ -40,7 +40,7 @@ from wairu.sessions.swarm_submissions import (
 
 async def operator_swarm_command(session, action: str, arguments: str) -> str:
     if action in {"pause", "continue"}:
-        from wairu.sessions.swarm_control import set_dispatch_hold
+        from wairu.sessions.swarm_control import format_dispatch_hold, set_dispatch_hold
 
         fields = arguments.split()
         pause = action == "pause"
@@ -52,8 +52,7 @@ async def operator_swarm_command(session, action: str, arguments: str) -> str:
             )
         else:
             raise ValueError(f"Use /swarm {action} BATCH --generation N, or omit the target for your active swarm.")
-        summary = "Dispatch paused. Admitted model requests can finish." if pause else "Dispatch hold cleared."
-        return f"Swarm {receipt['batch_id']} · generation {receipt['generation']}\n{summary}"
+        return f"Swarm {receipt['batch_id']} · generation {receipt['generation']}\n{format_dispatch_hold(receipt)}"
     if action == "brief":
         from wairu.sessions.swarm_brief import swarm_brief_command
 

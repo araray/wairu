@@ -47,7 +47,7 @@ from wairu.sessions.swarm_addresses import (
 )
 from wairu.sessions.swarm_broadcast import format_broadcast
 from wairu.sessions.swarm_continuations import member_ref
-from wairu.sessions.swarm_control import format_members_stop
+from wairu.sessions.swarm_control import format_dispatch_hold, format_members_stop
 from wairu.sessions.swarm_diff import SWARM_DIFF_READ, format_swarm_diff, read_swarm_diff
 from wairu.sessions.swarm_live import SWARM_LIVE
 from wairu.sessions.swarm_peer_authority import (
@@ -94,8 +94,9 @@ _USAGE = "swarm.usage"
 _USAGE_ROW_LIMIT = 512
 _READ_PAGE = "swarm.reads"
 _READ_EVIDENCE = "swarm.read.evidence"
+_DISPATCH = "swarm.dispatch.set"
 _STOPS = {"swarm.stop", "swarm.stop.members"}
-_OWNER_ACTIONS = _STOPS | {"swarm.steer.member"}
+_OWNER_ACTIONS = _STOPS | {_DISPATCH, "swarm.steer.member"}
 _PEER_COMMANDS = {
     "/peer-group-create": ("create_group", ()),
     "/link-peers": ("link", ("sender", "recipient")),
@@ -179,7 +180,8 @@ class _WorkerResultView(Stack):
 class SwarmInspector(AgentTaskActionService):
     def __init__(self, journal: SessionJournal | None, workspace: str, batch: str, *, socket_path=None, backend=None,
                  close=None, owner=None, close_label="Esc chat", stage_comparison=None, review_comparison=None,
-                 stage_result=None, review_result=None, stage_brief=None, review_findings=None, follow_result=None):
+                 stage_result=None, review_result=None, stage_brief=None, review_findings=None, follow_result=None,
+                 hold_background_dispatch=None):
         self.journal = journal
         self.workspace = workspace
         self.batch = batch
@@ -187,6 +189,7 @@ class SwarmInspector(AgentTaskActionService):
         self.embedded_close = close
         self.close_label = close_label
         self.owner = owner
+        self.hold_background_dispatch = hold_background_dispatch
         self.stage_comparison = stage_comparison
         self.review_comparison = review_comparison
         self.stage_result = stage_result
@@ -280,6 +283,8 @@ class SwarmInspector(AgentTaskActionService):
 
     def _composer_commands(self, view):
         commands = ["/usage"] if self._permits(_USAGE) else []
+        if self._permits(_DISPATCH) and (action := view.get("dispatch_action")):
+            commands.append(f"/{action}")
         retry = "/retry GEN CURSOR MEMBER …"
         if view.get("steering") and self._permits("swarm.steer.member"):
             commands.append("GEN MEMBER TEXT")
@@ -308,6 +313,12 @@ class SwarmInspector(AgentTaskActionService):
         parts = draft.split(maxsplit=2)
         if self.read_error or not self.last_roster:
             self._reject(done, "Roster unavailable")
+            return
+        if parts[:1] in (["/pause"], ["/continue"]):
+            if len(parts) != 1:
+                self._reject(done, "Enter /pause or /continue for the displayed generation")
+            else:
+                self._queue_dispatch(parts[0][1:], done)
             return
         if parts and parts[0] in _PEER_COMMANDS:
             self._queue_peer_review(draft.split(), done)
@@ -479,8 +490,36 @@ class SwarmInspector(AgentTaskActionService):
                 self.pending.pop(target, None)
         self.pending[target] = asyncio.create_task(send())
 
+    def _queue_dispatch(self, action, done):
+        if not self._permits(_DISPATCH) or not self.last_roster:
+            self._reject(done, "Dispatch controls are unavailable in this roster")
+            return
+        if self.last_roster.get("dispatch_action") != action:
+            self._reject(done, "Use the dispatch action shown for this generation")
+            return
+        if self.batch in self.pending:
+            self._reject(done, "Another action is pending for this batch")
+            return
+        params = {"batch_id": self.batch, "generation": self.last_roster["generation"], "pause": action == "pause"}
+
+        async def send():
+            try:
+                receipt = await self._action(_DISPATCH, params)
+                await self._update()
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                self._reject(done, str(exc))
+            else:
+                self.status.set_text(format_dispatch_hold(receipt))
+                done(True, "")
+            finally:
+                self.pending.pop(self.batch, None)
+
+        self.pending[self.batch] = asyncio.create_task(send())
+
     def _permits(self, method):
         if self.embedded_close is not None and self._service is not None:
+            if method == _DISPATCH and self.hold_background_dispatch is not None:
+                return not self.read_error
             if method in _OWNER_ACTIONS:
                 return (not self.read_error and self.owner is not None
                         and self.owner.active_batch_scope() == (self.journal, self.workspace, self.batch))
@@ -492,6 +531,11 @@ class SwarmInspector(AgentTaskActionService):
     async def _action(self, method, params):
         if not self._permits(method):
             raise ValueError("This attachment cannot issue that action")
+        if method == _DISPATCH:
+            if self.owner is not None:
+                return await self.owner.hold_roster_dispatch(self.batch, params["generation"], pause=params["pause"])
+            if self.hold_background_dispatch is not None:
+                return await self.hold_background_dispatch(params["generation"], pause=params["pause"])
         if self.owner is not None and method in _STOPS:
             members = [params["member"]] if method == "swarm.stop" else params["members"]
             return await self.owner.stop_roster_members(self.batch, params["generation"], members)
@@ -676,6 +720,9 @@ class SwarmInspector(AgentTaskActionService):
                 self.cancel(selected, None)
             else:
                 self.status.set_text("Select queued or running workers with no stop already pending")
+        elif (key == "P" and self.surface.tree.focused_widget in (self.graph, self.graph.tree_view, self.graph.detail_view)
+              and self._permits(_DISPATCH) and self.last_roster and (action := self.last_roster.get("dispatch_action"))):
+            self._queue_dispatch(action, lambda *_: None)
         elif (self.stage_brief is not None and key == "a" and self.tree_view is None
               and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}):
             asyncio.get_running_loop().call_soon(self.stage_brief, self)
@@ -1354,7 +1401,8 @@ class SwarmInspector(AgentTaskActionService):
     def _show_view(self, view: dict) -> None:
         previous = self.last_roster
         optional = {method for method in (_TREE, _TIMELINE, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, *_WORKER_MESSAGES, _PEER_APPLY, _PEER_CANDIDATES, _READ_PAGE,
-                                          _READ_EVIDENCE, SWARM_RESULT_READ, SWARM_DIFF_READ, SWARM_LIVE, "swarm.stop", "swarm.retry")
+                                          _READ_EVIDENCE, SWARM_RESULT_READ, SWARM_DIFF_READ, SWARM_LIVE, "swarm.stop", "swarm.retry",
+                                          _DISPATCH)
                     if self._permits(method)}
         commands = self._composer_commands(view)
         has_worker = any(node.get("worker_id") for node in view["nodes"])
@@ -1375,11 +1423,15 @@ class SwarmInspector(AgentTaskActionService):
                 navigation.extend(("Space Mark", "c Stop selected members"))
             else:
                 navigation.append("wairu swarm stop")
-        elif self.connection is not None or self.embedded_close is not None:
+        elif not (_DISPATCH in optional and view.get("dispatch_action")) and (
+            self.connection is not None or self.embedded_close is not None
+        ):
             navigation.insert(0, "Read-only roster")
         navigation.append(self.close_label if self.embedded_close is not None else "Ctrl+Q Quit")
         self.graph_hint.set_text(" · ".join(navigation))
         shortcuts = ["o Result"] if SWARM_RESULT_READ in optional else []
+        if _DISPATCH in optional and (action := view.get("dispatch_action")):
+            shortcuts.insert(0, f"P {action.capitalize()} dispatch")
         if self.stage_brief is not None:
             shortcuts.append("a Brief to chat")
         if view.get("council_receipts"):
