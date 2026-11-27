@@ -236,18 +236,20 @@ class RoutePicker:
                 routes.append(("Recent routes", partial(self.saved_routes, recent=True)))
             if all(term in "saved routes" for term in terms):
                 routes.append(("Saved routes", self.saved_routes))
-        self.matches = len(visible) + len(pools) + (len(routes) if terms else 0)
+        setup_label = "Add OpenAI-compatible endpoint"
+        show_setup = not (self.worker or self.assignment) and all(term in setup_label.casefold() for term in terms)
+        self.matches = len(visible) + len(pools) + (len(routes) + show_setup if terms else 0)
         choices = [(str(row), partial(self.select_provider, row.name)) for row in visible]
         choices.extend((f"pool:{name} · guarded provider pool", partial(self._select_pool, name)) for name in pools)
         subdued = {i for i, row in enumerate(visible) if row.needs_key or row.credential == "external setup"
                    or (self.assignment and row.credential == "session key")}
-        if not self.worker and not self.assignment:
-            choices.append(("Add OpenAI-compatible endpoint", self.add_endpoint))
+        if show_setup:
+            choices.append((setup_label, self.add_endpoint))
         choices.extend(routes)
         if not (self.worker or self.assignment or self.provider_only):
             choices.append(("Find models across providers", self.find_models))
         if terms:
-            kind = "route" if pools or routes else "provider"
+            kind = "option" if show_setup else "route" if pools or routes else "provider"
             title = f"{self.matches} matching {kind}{'' if self.matches == 1 else 's'} · {title}"
         elif not choices:
             title = "No configured providers · Check /auth"

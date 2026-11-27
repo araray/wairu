@@ -336,9 +336,10 @@ def test_guided_provider_setup_keeps_the_key_off_disk(tmp_path, monkeypatch, bac
 
             if backend == "avui":
                 peer.send(b"/model\r")
-                peer.terminal(b"Saved routes")
-                # From Return to chat, pass Saved routes to reach Add endpoint.
-                peer.send(b"\x1b[F\x1b[A\x1b[A\r")
+                peer.terminal(b"Filter providers")
+                peer.send(b"\x1b[200~add endpoint\x1b[201~")
+                peer.terminal(b"1 matching option")
+                peer.send(b"\r")
             else:
                 peer.send(b"/provider add\r")
             peer.terminal(b"Provider name")
@@ -607,7 +608,7 @@ async def test_new_endpoint_uses_its_vault_key_with_no_ambient_fallback(tmp_path
             assert key not in capsys.readouterr().out and key not in config.read_text()
             assert await session._run_cognitive_cycle("Reply with the fixture answer.") == "Wairu route verified."
             await session.process_input(f"/provider edit vault-endpoint --url {base}/moved/v1 --model moved-chat")
-            assert "Reopen Wairu" in capsys.readouterr().out
+            assert "Use /reload" in capsys.readouterr().out
             assert session._llmcore.get_provider("vault-endpoint") is adapter
         finally:
             await session._llmcore.close()
