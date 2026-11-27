@@ -346,6 +346,33 @@ async def test_mixed_recovery_migrates_the_existing_checkpoint_fence(tmp_path):
         resumed_fresh_members({**resumed, "restart_members": [1, 2]}, 1)
 
 
+def test_owner_mixed_retry_authority_ends_at_the_admission_receipt(tmp_path):
+    from wairu.sessions.journal import contract_digest
+    from wairu.sessions.swarm_streams import RecordedWorker, RecordedWorkerTurn
+
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, parent, batch = str(tmp_path), "owner", "b" * 32
+    worker = RecordedWorker(journal, workspace, parent, batch, 1, 2, 1, None, None, retry_unknown=True)
+    turn = RecordedWorkerTurn(worker, 1)
+    swarm = {"stream": batch, "workspace": workspace, "parent": parent, "category": "swarm"}
+    child = {"stream": turn.id, "workspace": workspace, "parent": parent, "category": "swarm-turn"}
+    effect = {"batch": batch, "turn": "a" * 32}
+    opening = {"parent_effect": effect, "worker_checkpoint": {"version": 1}}
+    journal.append(**swarm, expected_tail=0, command="open", kind="batch.opened", body=opening)
+    old = journal.append(**child, expected_tail=0, command="attempt/old", kind="attempt.started", body={})
+    journal.append(**swarm, expected_tail=1, command="mixed", kind="batch.resumed", body={
+        "generation": 2, "ordinals": [1, 2], "worker_checkpoint": 2, "restart_members": [2],
+        "generation_deadline": time.time() + 60, "retry_unknown": True,
+        "owner_recovery": {"version": 1, "effect_sha256": contract_digest(effect)},
+    })
+    new = journal.append(**child, expected_tail=old, command="attempt/new", kind="attempt.started", body={})
+    with journal.transaction() as db:
+        assert turn._may_retry_unknown(db, {"sequence": old})
+        assert not turn._may_retry_unknown(db, {"sequence": new})
+        turn.worker = replace(worker, member=3)
+        assert not turn._may_retry_unknown(db, {"sequence": old})
+
+
 async def test_swarm_recovery_report_does_not_claim_or_advance_the_batch(tmp_path):
     from wairu.sessions.swarm_recovery_view import format_swarm_recovery, read_swarm_recovery
 

@@ -26,7 +26,7 @@ from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
 from wairu.sessions.swarm_inbox import _cross_peer_fields, _scope, _stopped, message_source
 from wairu.sessions.swarm_peers import GuardedPeerInvocation
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads
-from wairu.sessions.swarm_retry import attached_retry_admission
+from wairu.sessions.swarm_retry import parent_retry_admission
 from wairu.sessions.swarm_routes import WorkerRoute
 from wairu.sessions.swarm_worktrees import WorkerCheckout
 from wairu.sessions.tool_outcomes import HOST_TOOL_VALIDATION_POLICY, REPEATED_TOOL_FAILURE_POLICY
@@ -604,12 +604,16 @@ class RecordedWorkerTurn(CodingReceipts):
         if not worker.retry_unknown:
             return False
         root = worker.nested_parent["root_batch"] if worker.nested_parent else worker.batch
-        attached = attached_retry_admission(db, worker.workspace, worker.parent, root)
-        if attached is None:
+        recovered = parent_retry_admission(db, worker.workspace, worker.parent, root)
+        if recovered is None:
             if worker.attached_retry:
-                raise JournalConflict("The original attached retry is unavailable")
+                raise JournalConflict("The original parent retry is unavailable")
             return True
-        admission, cutoff = attached
+        admission, cutoff = recovered
+        if "owner_recovery" in admission and (
+            worker.batch != root or worker.generation != admission["generation"] or worker.member not in admission["ordinals"]
+        ):
+            return False
         original = db.execute(
             "SELECT rowid FROM events WHERE stream=? AND seq=? AND kind='attempt.started'",
             (self.id, attempt["sequence"]),
@@ -636,7 +640,7 @@ class RecordedWorkerTurn(CodingReceipts):
 
         def fence(db):
             if kind == "attempt.owner_retry" and not self._may_retry_unknown(db, attempt):
-                raise JournalConflict("The attached retry does not authorize this worker attempt")
+                raise JournalConflict("The parent retry does not authorize this worker attempt")
             if kind == "attempt.undispatched_retry" and self._has_charge(db, attempt):
                 raise JournalConflict("The original worker attempt already has a spending receipt")
 

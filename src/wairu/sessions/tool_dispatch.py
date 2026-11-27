@@ -4750,6 +4750,8 @@ class ToolDispatcher:
                 raise UnsettledTurn("outcome_unknown", "Could not settle the recorded swarm roster") from exc
         if admitted and sealed is None:
             options = retry if retry is not None else {"recover_effect": effect}
+            if options.get("restart_members") and not options.get("retry_request"):
+                options = {**options, "owner_recovery_effect": effect}
             outcome = await source.resume(batch, **options)
             if options.get("retry_request") and outcome.get("error") and not outcome.get("retry_pending"):
                 from wairu.sessions.swarm_retry import decline_retry

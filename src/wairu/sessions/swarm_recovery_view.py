@@ -120,6 +120,12 @@ def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict
             command = swarm_recovery_command(operation, batch, generation, cursor, ordinals, fresh, unknown)
             choices.insert(0, {"action": "mixed", "members": ordinals, "restart_members": fresh,
                                "retry_unknown": unknown, "command": command})
+        if parent_turn and not selected and roster.get("owner_recovery"):
+            admitted = [worker["ordinal"] for worker in workers if worker["generation"] == generation
+                        and worker["state"] in {"queued", "started"} and worker["action"]]
+            if admitted:
+                choices.insert(0, {"action": "resume_admission", "members": admitted,
+                                   "command": f"wairu run --resume-turn {parent_turn}"})
     return {
         "schema": "wairu.swarm.recovery.v1", "batch_id": batch, "session_id": owner, "generation": generation,
         "through_seq": cursor, "blockers": blockers, "workers": workers, "choices": choices,
@@ -138,12 +144,14 @@ def format_swarm_recovery(report: dict) -> str:
         lines.append(f"Member {worker['ordinal']} · g{worker['generation']} · {worker['state']}{action}{unknown}")
         lines.append(f"  {worker['reason']}")
     for choice in report["choices"]:
+        if choice["action"] == "resume_admission":
+            lines.append("Continue the generation already admitted by the original coding turn.")
         lines.append(choice["command"])
     if len(report["choices"]) > 1:
-        lines.append("Each command uses this roster revision. Refresh the report after running one.")
+        lines.append("Refresh the recovery report after running one of these commands.")
     if any(choice["command"].startswith("/") for choice in report["choices"]):
         lines.append(f"Run the slash command in conversation {report['session_id']}.")
-        if turn := report.get("parent_turn"):
+        if (turn := report.get("parent_turn")) and report["choices"][0]["action"] != "resume_admission":
             lines.append(f"Reopen the recorded parent with wairu run --resume-turn {turn}.")
     return clip_swarm_text("\n".join(lines), 32_768)
 

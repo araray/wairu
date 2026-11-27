@@ -42,6 +42,7 @@ from wairu.sessions.swarm_retry import (
     resumed_fresh_members,
     select_retry_members,
     supersede_queued_retries,
+    validate_owner_recovery,
 )
 from wairu.sessions.swarm_roles import manifest_roles, public_role
 from wairu.sessions.swarm_routes import SWARM_POOL_VERSION, manifest_routes, pinned_route
@@ -133,6 +134,8 @@ class SwarmReceipts(JournalWriter):
                 manifest = json.loads(opening["body"]) if opening else {}
                 effect = manifest.get("parent_effect") or {}
                 if kind == "batch.resumed":
+                    if "owner_recovery" in body:
+                        require_parent_effect(db, self, validate_owner_recovery(body, manifest), opened=manifest)
                     fresh = resumed_fresh_members(body, manifest.get("worker_checkpoint", {}).get("version"))
                     bindings = member_worktrees(manifest) if fresh else ()
                     if bindings and any(bindings[ordinal - 1] for ordinal in fresh):
@@ -584,12 +587,16 @@ def read_swarm(
         _pool_attempts(journal, opened["budget_id"], batch, members, routes)
     state = "open"
     generation = 1
+    owner_recovery = False
     coding_result_sealed = False
     controls = opened.get("member_control")
     deadline = opened.get("generation_deadline")
     for event in events[1:]:
         kind, body = event["kind"], event["body"]
         if kind == "batch.resumed":
+            owner_recovery = "owner_recovery" in body
+            if owner_recovery:
+                validate_owner_recovery(body, opened)
             fresh = resumed_fresh_members(body, (checkpoint or {}).get("version"))
             if (
                 body.get("worker_transport") != transport or body.get("guarded_inputs") != guarded_inputs
@@ -749,6 +756,7 @@ def read_swarm(
         **({"steering": 1} if opened.get("steering") == 1 else {}),
         **({"worker_transport": transport} if transport else {}),
         **({"worker_checkpoint": checkpoint["version"]} if checkpoint else {}),
+        **({"owner_recovery": True} if owner_recovery and state == "open" else {}),
         **({"worker_compaction": compaction["policy"]["auto"]} if compaction else {}),
         **({"nested_reviewers": opened["nested_reviewers"]} if "nested_reviewers" in opened else {}),
         **({"nested_depth": opened["nested_depth"]} if "nested_depth" in opened else {}),

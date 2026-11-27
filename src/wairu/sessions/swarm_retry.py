@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 from uuid import UUID
 
@@ -11,6 +12,7 @@ from wairu.sessions.journal import (
     JournalConflict,
     JournalWriter,
     UninitializedJournal,
+    contract_digest,
 )
 
 SAVED_TOOL_REQUEST = "saved_tool_request"
@@ -243,16 +245,38 @@ def next_retry(journal, workspace, parent):
     return rows[0] if rows else None
 
 
-def attached_retry_admission(db, workspace, parent, batch):
+def validate_owner_recovery(body, opening):
+    effect = opening.get("parent_effect") or {}
+    marker = body.get("owner_recovery")
+    if (not isinstance(marker, dict) or marker.keys() != {"version", "effect_sha256"}
+            or type(marker["version"]) is not int or marker["version"] != 1
+            or not effect.get("turn") or any(key in effect for key in ("goal", "workflow", "root_batch"))
+            or marker["effect_sha256"] != contract_digest(effect)
+            or "retry_request" in body or "restart_members" not in body
+            or type(body.get("retry_unknown")) is not bool
+            or type(deadline := body.get("generation_deadline")) not in (int, float)
+            or not 0 < deadline or not math.isfinite(deadline)):
+        raise JournalConflict("Invalid recorded owner swarm recovery")
+    resumed_fresh_members(body, (opening.get("worker_checkpoint") or {}).get("version"))
+    return effect
+
+
+def parent_retry_admission(db, workspace, parent, batch):
     """Bind the current root generation to its admitted command and journal order."""
     row = db.execute(
-        """SELECT e.seq, e.rowid AS occurrence, e.body FROM events e
+        """SELECT e.seq, e.rowid AS occurrence, e.kind, e.body FROM events e
            JOIN streams s ON s.id=e.stream
            WHERE s.workspace=? AND s.parent=? AND s.category='swarm' AND s.id=?
              AND e.kind IN ('batch.opened','batch.resumed') ORDER BY e.seq DESC LIMIT 1""",
         (workspace, parent, batch),
     ).fetchone()
     admission = json.loads(row["body"]) if row else {}
+    if "owner_recovery" in admission:
+        opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (batch,)).fetchone()
+        if opening is None or row["kind"] != "batch.resumed":
+            raise JournalConflict("The owner recovery has no original batch admission")
+        validate_owner_recovery(admission, json.loads(opening["body"]))
+        return admission, row["occurrence"]
     if not (request := admission.get("retry_request")):
         return None
     if not _exists(db) or not db.execute(

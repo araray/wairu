@@ -73,6 +73,11 @@ def _batch_timeline(rows, size, batch):
 
                 checkpoint = rows[0]["body"].get("worker_checkpoint", {})
                 entry["restart_members"] = sorted(resumed_fresh_members(body, checkpoint.get("version")))
+                if "owner_recovery" in body:
+                    from wairu.sessions.swarm_retry import validate_owner_recovery
+
+                    validate_owner_recovery(body, rows[0]["body"])
+                    entry["owner_recovery"] = True
             for ordinal in ordinals:
                 admitted[ordinal] = generation
                 results.pop(ordinal, None)
@@ -441,6 +446,8 @@ def format_swarm_batch_entry(entry, parent):
             lines.append("  Selected workers restart with a new stream origin")
         elif members := entry.get("restart_members"):
             lines.append("  Fresh worker origins · " + ", ".join(map(str, members)))
+        if entry.get("owner_recovery"):
+            lines.append("  Original coding turn can reopen this admission after interruption")
         for result in entry["retained_results"]:
             lines.append(f"  Retained member {result['member']} · generation {result['generation']} · "
                          f"batch #{result['sequence']}")

@@ -46,6 +46,7 @@ async def coding(self, kind, key, **body):
 async def swarm(self, command, kind, body, **options):
     await record(self, command, kind, body, **options)
     if (cut == 'open' and kind == 'batch.opened' and 'parent_effect' in body
+        or cut == 'mixed-admitted' and kind == 'batch.resumed' and body.get('owner_recovery')
         or cut == 'sealed' and kind == 'batch.closed' and 'coding_result' in body):
         os.killpg(os.getpid(), signal.SIGKILL)
 
@@ -80,7 +81,7 @@ main()
 
 @pytest.mark.parametrize("cut", [
     "pending", "slot", "slot-timeout", "fork-slot", "fork-compact", "fork-compact-published", "open", "partial", "partial-inline", "partial-changed", "partial-authorized",
-    "partial-saved", "partial-council", "sealed",
+    "partial-mixed-admitted", "partial-saved", "partial-council", "sealed",
 ])
 def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
@@ -94,6 +95,8 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
     from wairu.sessions.handoff_summary import QUERY as SUMMARY_QUERY
 
     council = cut == "partial-council"
+    mixed_crash = cut == "partial-mixed-admitted"
+    mixed = mixed_crash or cut == "partial-changed"
     if council:
         from llmcore import LLMCore
 
@@ -123,7 +126,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
     saved_replies = council or cut == "partial-saved"
     worker_traces = tmp_path / "worker captures"
     trace_workers = ()
-    if cut in {"partial-authorized", "partial-saved", "partial-changed"}:
+    if mixed or cut in {"partial-authorized", "partial-saved"}:
         worker_traces.mkdir()
         trace_workers = ("--trace-dir", str(worker_traces))
         trace_workers += ("--trace-worker-http-bodies", "10") if cut == "partial-saved" else ("--trace-workers", "--trace-http")
@@ -359,11 +362,12 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             assert cli("swarm", "status", batch)["generation"] == 2
             retry_generation = 2
         if inline:
-            if cut == "partial-changed":
+            if mixed:
                 changed = workspace / PENDING[-1]
                 changed.write_text(changed.read_text() + "# Changed while the host was down.\n")
                 before = fixture.snapshot(workspace)
-            with tty("operator-inline", "--resume-turn", turn, *trace_workers) as peer:
+            with tty("operator-inline", "--resume-turn", turn, *trace_workers,
+                     fault="mixed-admitted" if mixed_crash else None) as peer:
                 peer.terminal(b"swarm_pending")
                 peer.send(b"/swarm recover 00000000000000000000000000000000 --generation 1\r")
                 peer.terminal(b"Choose the batch and generation")
@@ -390,11 +394,11 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                                          b"Worker retry staged") == b"Enter may incur another charge"
                     assert len(script.requests) == requests_at_death
                     peer.send(b"\r")
-                elif cut == "partial-changed":
+                elif mixed:
                     peer.send(f"/swarm recover {batch} --generation {retry_generation} --member 3 --retry-unknown\r".encode())
                 else:
                     peer.send(f"/swarm recover {batch} --generation {retry_generation} --member 2 --member 3 --retry-unknown\r".encode())
-                if cut == "partial-changed":
+                if mixed:
                     peer.terminal(b"Member 3: worker_source_changed")
                     refused = cli("swarm", "status", batch)
                     assert refused["generation"] == 2
@@ -409,9 +413,9 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     assert choice["command"].startswith(f"/swarm recover {batch} --generation 2 ")
                     assert "--member 3 --restart" in choice["command"]
                     assert cli("swarm", "status", batch)["through_seq"] == refused["through_seq"]
-                    mixed, *_ = cli("swarm", "recovery", batch)["choices"]
-                    assert mixed["action"] == "mixed" and mixed["members"] == [2, 3]
-                    assert mixed["restart_members"] == [3] and "--restart-member 3" in mixed["command"]
+                    choice, *_ = cli("swarm", "recovery", batch)["choices"]
+                    assert choice["action"] == "mixed" and choice["members"] == [2, 3]
+                    assert choice["restart_members"] == [3] and "--restart-member 3" in choice["command"]
                     assert len(script.requests) == requests_at_death
                     peer.send(f"/swarm watch {batch}\r".encode())
                     peer.terminal(b"r Retry workers")
@@ -421,13 +425,28 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     peer.terminal(b"Mixed recovery staged")
                     assert len(script.requests) == requests_at_death
                     peer.send(b"\r")
-                peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
-                if cut == "partial-changed":
-                    assert cli("turn", "show", turn)["closed"]
+                if mixed_crash:
+                    assert peer.process.wait(timeout=timeout) == -signal.SIGKILL
                 else:
-                    peer.terminal(b"turn 1")
-                    peer.send(b"/swarm status\r")
-                    peer.terminal(b"Local swarm off.")
+                    peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
+                    if mixed:
+                        assert cli("turn", "show", turn)["closed"]
+                    else:
+                        peer.terminal(b"turn 1")
+                        peer.send(b"/swarm status\r")
+                        peer.terminal(b"Local swarm off.")
+            if mixed_crash:
+                assert len(script.requests) == requests_at_death
+                armed = cli("swarm", "status", batch)
+                assert armed["generation"] == 3
+                assert [row["state"] for row in armed["members"]] == ["completed", "queued", "queued"]
+                assert [row["stream_origin"] for row in armed["members"]] == [1, 1, 3]
+                choice, *_ = cli("swarm", "recovery", batch)["choices"]
+                assert choice == {"action": "resume_admission", "members": [2, 3],
+                                  "command": f"wairu run --resume-turn {turn}"}
+                with tty("mixed-reopened", "--resume-turn", turn, *trace_workers) as peer:
+                    peer.terminal(b"Q06_SWARM_REVIEW_COMPLETE")
+                    assert cli("turn", "show", turn)["closed"]
         elif cut in {"open", "partial"}:
             with tty("suspended", "--resume-turn", turn) as peer:
                 peer.terminal(b"swarm_pending")
@@ -476,7 +495,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         if cut in {"slot-timeout", "open"}:
             assert roster["member_timeout_seconds"] == 60
             assert all(isinstance(member.get("deadline"), float) for member in roster["members"])
-        expected_generation = 3 if cut in {"partial-authorized", "partial-changed"} else 2 if cut == "open" or partial or published_cut else 1
+        expected_generation = 3 if mixed or cut == "partial-authorized" else 2 if cut == "open" or partial or published_cut else 1
         assert roster["generation"] == expected_generation
         assert [member["result"]["summary"] for member in roster["members"]] == [
             finding(path, token) for path, token in ITEMS.items()
@@ -551,15 +570,15 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             [retained] = first_resume["retained_results"]
             assert retained["member"] == retained["generation"] == 1
             assert batch_events[retained["sequence"]]["kind"] == "member.result"
-            if cut == "partial-changed":
-                [mixed] = [entry for entry in batch_events.values() if "restart_members" in entry]
-                assert mixed["generation"] == 3 and mixed["selected_members"] == [2, 3]
-                assert mixed["restart_members"] == [3]
+            if mixed:
+                [admitted] = [entry for entry in batch_events.values() if "restart_members" in entry]
+                assert admitted["generation"] == 3 and admitted["selected_members"] == [2, 3]
+                assert admitted["restart_members"] == [3] and admitted["owner_recovery"] is True
                 assert [member["stream_origin"] for member in roster["members"]] == [1, 1, 3]
             by_member = cli("swarm", "timeline", batch, "--member", "3")
             assert by_member["worker_events"] == [row for row in timeline["worker_events"] if row["member"] == 3]
             assert {row["origin"] for row in by_member["worker_events"]} == (
-                {1, 3} if cut == "partial-changed" else {1}
+                {1, 3} if mixed else {1}
             )
             for row in timeline["worker_events"]:
                 if row["kind"] == "attempt.started":
@@ -577,7 +596,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             args = [argument for path in paths for argument in ("--capture", str(path))]
             joined = cli("swarm", "timeline", batch, "--member", "3", *args)
             assert {source["worker"]["generation"] for source in joined["captures"]} == (
-                {1, 2, 3} if cut == "partial-changed" else {1, expected_generation}
+                {1, 2, 3} if mixed else {1, expected_generation}
             )
             assert joined["captures"][0]["closed"] is False
             assert all(not source["unavailable_links"] for source in joined["captures"])
@@ -630,16 +649,16 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                         peer.terminal(b"complete")
                         peer.send(b"/quit\r")
                         assert peer.process.wait(timeout=timeout) == 0
-        resumed_requests = 1 if saved_replies else 4 if cut == "partial-changed" else 3
+        resumed_requests = 1 if saved_replies else 4 if mixed else 3
         expected = requests_at_death + resumed_requests if partial else 8 + fork_warmup + len(summary_sources)
         assert len(script.requests) == expected and not script.failures
         if partial:
             assert roster["members"][0] == prior[0]
             assert [item["agent_id"] for item in roster["members"]] == [item["agent_id"] for item in prior]
             if not saved_replies:
-                retained = PENDING[:-1] if cut == "partial-changed" else PENDING
+                retained = PENDING[:-1] if mixed else PENDING
                 assert all(script.retries[path] == {"read": "retained", "exact": True, "finished": True} for path in retained)
-                if cut == "partial-changed":
+                if mixed:
                     assert script.retries[PENDING[-1]] == {"read": "repeated", "finished": True}
                     assert roster["members"][2]["stream_origin"] == 3
         feedback = fixture.native_feedback(script.requests[-1]["body"]["messages"], "q06_delegate")

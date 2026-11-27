@@ -1361,6 +1361,10 @@ a fresh restart. Enter starts a new child session. Select fresh restarts
 and workers continuing their checkpoints together to recover both in one
 generation. In a typed command, repeat `--member` for all selected workers
 and use `--restart-member N` only for the workers that need fresh reads.
+If the owning Wairu process exits after admitting this mixed recovery,
+`wairu run --resume-turn TURN_ID` continues the admitted generation with the
+same worker histories and deadline. A request interrupted after that admission
+may still need a new explicit retry.
 
 ```text
 /swarm recover BATCH_ID --generation 2 --member 3 --restart --retry-unknown

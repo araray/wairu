@@ -63,11 +63,11 @@ from wairu.sessions.swarm_presets import preset_grants, preset_route_bindings, w
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import (
     MIXED_CHECKPOINT_RESUME,
-    attached_retry_admission,
     decline_retry,
     fresh_worker_selection,
     needs_replay_authority,
     next_retry,
+    parent_retry_admission,
     read_retry,
     retry_candidate,
     select_retry_members,
@@ -1699,6 +1699,7 @@ class LocalSwarm:
         workflow_effect: dict | None = None,
         nested_effect: dict | None = None,
         recover_effect: dict | None = None,
+        owner_recovery_effect: dict | None = None,
         goal_effect: dict | None = None,
         goal_at: int | None = None,
         _tower_completed=None,
@@ -1717,6 +1718,10 @@ class LocalSwarm:
             manifest = first[0]["body"]
             if manifest["session_id"] != receipt.parent:
                 raise ValueError("Attach to the original parent session before resuming the batch")
+            if owner_recovery_effect is not None and (
+                owner_recovery_effect != manifest.get("parent_effect") or retry_request or recover_effect
+            ):
+                raise ValueError("The owner recovery belongs to a different coding effect")
             async with AsyncExitStack() as batch_scope:
                 batch_scope.enter_context(receipt.claim())
                 roster = await asyncio.to_thread(
@@ -1726,7 +1731,7 @@ class LocalSwarm:
                 if recover_effect is not None:
                     if roster["state"] != "open":
                         return {"ok": False}
-                    attached = await asyncio.to_thread(self._open_attached_retry, receipt, manifest, recover_effect)
+                    attached = await asyncio.to_thread(self._open_parent_retry, receipt, manifest, recover_effect)
                     if attached is None:
                         return {"ok": False}
                     generation = attached["generation"]
@@ -1946,12 +1951,15 @@ class LocalSwarm:
                     if not (guarded or checkpoint or attached):
                         for inbox in inboxes:
                             await self.plugin.prepare_steering_retry(inbox)
+                owner_recovery = None
                 if not attached:
                     checkpoint_resume = {}
                     if checkpoint:
                         if fresh_members and len(fresh_members) < len(ordinals):
                             checkpoint_resume = {"worker_checkpoint": MIXED_CHECKPOINT_RESUME,
                                                  "restart_members": sorted(fresh_members)}
+                            if owner_recovery_effect is not None:
+                                owner_recovery = {"version": 1, "effect_sha256": contract_digest(owner_recovery_effect)}
                         else:
                             checkpoint_resume = {"worker_checkpoint": checkpoint["version"], "restart": bool(fresh_members)}
                     await receipt.record(
@@ -1974,6 +1982,7 @@ class LocalSwarm:
                             **({"member_control": 1} if controls else {}),
                             **({"worker_transport": GUARDED_WORKER_TRANSPORT} if guarded else {}),
                             **checkpoint_resume,
+                            **({"owner_recovery": owner_recovery} if owner_recovery else {}),
                             **({"code_index_grant": index_grant} if index_grant else {}),
                             **({"worker_compaction_binding": manifest["worker_compaction_binding"]}
                                if "worker_compaction_binding" in manifest else {}),
@@ -2033,7 +2042,7 @@ class LocalSwarm:
                     worktree_scope=worktree_scope,
                     worktree_system=manifest.get("worktree_system"),
                     retry_unknown=retry_unknown,
-                    attached_retry=bool(attached or (retry_request and parent_effect)),
+                    attached_retry=bool(attached or owner_recovery or (retry_request and parent_effect)),
                     recover_existing=attached is not None,
                     guarded_steering=guarded_steering,
                     guarded_peers=guarded_peers,
@@ -2054,10 +2063,10 @@ class LocalSwarm:
             self._running = False
 
     @staticmethod
-    def _open_attached_retry(receipt, manifest, effect):
+    def _open_parent_retry(receipt, manifest, effect):
         with receipt.journal.transaction() as db:
             db.execute("BEGIN")
-            admission = attached_retry_admission(db, receipt.workspace, receipt.parent, receipt.id)
+            admission = parent_retry_admission(db, receipt.workspace, receipt.parent, receipt.id)
             if admission is None:
                 return None
             if manifest.get("parent_effect") != effect:
