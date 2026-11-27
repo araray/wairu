@@ -120,6 +120,71 @@ def test_installed_next_defaults_to_recorded_avui_and_reopens_the_conversation(
     assert replacement.KEY.encode() not in (tmp_path / "next.log").read_bytes()
 
 
+def test_installed_next_headless_preserves_scoped_instructions_on_retry(tmp_path):
+    from llmcore.api import LLMCore
+
+    from wairu.sessions.tool_dispatch import supports_request_guidance
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file() or not supports_request_guidance(LLMCore):
+        pytest.skip("Requires the installed NEXT launcher and llmcore workspace guidance")
+
+    class ScopedRead(Script):
+        def answer(self, body):
+            if len(self.requests) == 1:
+                return "read", "read_file_lines", {"path": "pkg/source.txt", "limit": 1}
+            if len(self.requests) == 2:
+                return replacement.HttpFailure(401, {"message": "fixture key rejected", "code": "invalid_api_key"})
+            return "Verified the scoped instructions."
+
+    fixture = ScopedRead()
+    root_rules = tmp_path / "AGENTS.md"
+    root_rules.write_text("Keep the original root rule.\n")
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "source.txt").write_text("Native tool evidence.\n")
+    package_rules = package / "WAIRU.md"
+    package_rules.write_text("Keep the original package rule.\n")
+    with replacement.serve(fixture) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        command = [str(entry), "--config", str(tmp_path / "wairu.toml")]
+
+        def run(*args, expected=0):
+            result = subprocess.run(
+                [*command, *args], cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=30,
+            )
+            assert result.returncode == expected, (result.stdout, result.stderr)
+            return result
+
+        flags = ("--output-format", "json", "--allowed-tools", "read_file_lines")
+        run(*flags, "--record-turn", "-p", "Read the package source.", expected=3)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        workspace = str(tmp_path.resolve())
+        [turn] = journal.streams(workspace, "coding")
+        events = journal.events(workspace, "coding", turn["id"])
+        [opened] = [event["body"] for event in events if event["kind"] == "turn.opened"]
+        [activated] = [event["body"] for event in events if event["kind"] == "instructions.activated"]
+        assert [row["path"] for row in opened["workspace_instructions"]["sources"]] == ["AGENTS.md"]
+        assert [row["path"] for row in activated["capture"]["sources"]] == ["pkg/WAIRU.md"]
+        root_rules.write_text("Use the updated root rule.\n")
+        package_rules.write_text("Use the updated package rule.\n")
+        run("turn", "retry-provider", turn["id"], "--at", str(events[-1]["seq"]))
+        outcome = run(*flags, "--resume-turn", turn["id"])
+        assert json.loads(outcome.stdout)["response"] == "Verified the scoped instructions."
+        run("-p", "Review the current root instructions.", "--max-tool-rounds", "0")
+
+    origin, rejected, retried, fresh = (request["body"] for request in fixture.requests)
+    assert rejected == retried and not fixture.failures
+    transcript = json.dumps(retried["messages"])
+    assert "Native tool evidence." in transcript and "Keep the original package rule." in transcript
+    assert "Keep the original root rule." in transcript and "Use the updated" not in transcript
+    assert "Keep the original root rule." in json.dumps(origin["messages"])
+    assert "package rule" not in json.dumps(origin["messages"])
+    assert "Use the updated root rule." in json.dumps(fresh["messages"])
+    assert "package rule" not in json.dumps(fresh["messages"])
+
+
 def test_installed_trace_capture_toggles_without_restarting(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")

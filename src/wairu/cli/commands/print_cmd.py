@@ -159,6 +159,7 @@ def print_command(
     route: str | None = None,
     tool_round_limit: int | None = None,
     require_check: str | None = None,
+    scoped_instructions_default: bool = False,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -392,6 +393,12 @@ def print_command(
         return EXIT_FATAL
     try:
         response_schema = ResponseSchema.read(response_schema_path) if response_schema_path is not None else None
+        workspace_instructions = None
+        if effective_engine == "lite" and resume_turn is None:
+            from wairu.workspace_instructions import capture_workspace_instructions, scoped_instructions_enabled
+
+            if scoped_instructions_enabled(wairu_config.get("project", {}), default=scoped_instructions_default):
+                workspace_instructions = capture_workspace_instructions(Path.cwd())
         headless_context = None
         settings = wairu_config.get("compaction")
         if record_turn and isinstance(settings, dict) and settings.get("reactive"):
@@ -456,6 +463,12 @@ def print_command(
                         stream.replayed = True
                     exit_code = _emit_headless(receipts.closed, output_format, stream)
                     return exit_code
+                if instructions := receipts.opened.get("workspace_instructions"):
+                    from wairu.workspace_instructions import instruction_scope
+
+                    root, chain = instruction_scope(Path.cwd())
+                    if (str(root), chain[-1].relative_to(root).as_posix()) != (instructions["root"], instructions["scope"]):
+                        raise UnsettledTurn("instruction_scope_changed", "The admitted workspace instruction scope changed")
             # Old recorded print turns opened with the builtin catalog only.
             # Resolve configured sources for fresh turns and for their own resumes.
             mcp_sources = []
@@ -529,6 +542,7 @@ def print_command(
                            if stream and isinstance(protocol_section, dict) and protocol_section.get("stream_tools") is True
                            and not moderation_guard and not response_schema and budget is None else {}),
                         **context_fields,
+                        **({"workspace_instructions": workspace_instructions} if workspace_instructions else {}),
                         **({"program_profile_version": profile_version} if program_opt_in else {}),
                         **({"budget_id": budget} if budget is not None else {}),
                         **({"pool_name": pool} if pool is not None else {}),
@@ -565,6 +579,8 @@ def print_command(
                     **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
                     **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
                     **({"receipts": receipts} if receipts else {}),
+                    **({"request_guidance": workspace_instructions["text"]}
+                       if not receipts and workspace_instructions and workspace_instructions["text"] else {}),
                     recorder=recorder,
                     plugin_config=plugin_config,
                     hooks=hook_runner,
@@ -659,6 +675,7 @@ async def _run_headless(
     effort: str | None = None,
     saved_route: StartupRoute | None = None,
     direct_opening: tuple[dict, dict] | None = None,
+    request_guidance: str | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
@@ -860,6 +877,7 @@ async def _run_headless(
                 turn = await dispatcher.run_turn(
                     prompt, system_prompt, attachments=attachments,
                     **({"receipts": receipts} if receipts else {}),
+                    **({"request_guidance": request_guidance} if request_guidance else {}),
                     **route_options,
                     **response_options,
                 )

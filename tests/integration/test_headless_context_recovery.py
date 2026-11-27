@@ -47,6 +47,9 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     workspace = config.parent
     history = mode != "feedback"
     exhausted = mode == "history_exhausted"
+    scoped = not budgeted
+    rules = workspace / "AGENTS.md"
+    rule = "Report the exact verifier output."
     with config.open("a") as settings:
         settings.write(
             '\n[wairu.compaction]\nauto="literal"\nreactive=true\nkeep_recent=1\n'
@@ -55,6 +58,9 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         )
         if history:
             settings.write('[wairu.protocol]\nprogram_tools=true\n')
+        if scoped:
+            settings.write('[wairu.project]\nscoped_instructions=true\n')
+            rules.write_text(rule)
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=24000))
     if budgeted:
         calls.stream_workers = True
@@ -76,6 +82,9 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     reject = True
 
     def contains_task(wire):
+        if scoped:
+            messages = json.dumps(wire["messages"])
+            return prompt in messages and rule in messages and "Review every source file." not in messages
         return any(row["role"] == "user" and row["content"].split("\n\n", 1)[0] == prompt for row in wire["messages"])
 
     def http_failure(wire):
@@ -147,6 +156,8 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         refused = _invoke(config, resume, expected=1)
         assert refused[-1]["state"] == "contract_changed" and not calls
     config.write_text(saved_config.replace("reactive=true", "reactive=false"))
+    if scoped:
+        rules.write_text("Review every source file.")
     frames = _invoke(config, resume, expected=1 if exhausted else 0)
     original_wires = json.loads(rejected_path.read_text())
     assert all(contains_task(wire) for wire in original_wires)

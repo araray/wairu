@@ -39,7 +39,7 @@ from rich.markup import escape
 
 from wairu.credentials import SessionProviderKeys
 from wairu.exceptions import SessionError
-from wairu.project_context import DEFAULT_CONTEXT_FILE, ProjectContextSnapshot, capture_project_context
+from wairu.project_context import ProjectContextSnapshot, capture_project_context
 from wairu.repl.command_input import OperatorHistory, SlashCompleter, is_credential_command
 from wairu.repl.commands import REPLCommandHandler
 from wairu.repl.provider_attempt import LastProviderAttempt, ProviderAttempt, provider_failure
@@ -82,7 +82,6 @@ from wairu.sessions.swarm_scheduling import recorded_capacity_schedule
 from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
     coding_loop_from_config,
-    supports_request_guidance,
     tool_role_mode_from_config,
 )
 from wairu.sessions.tool_outcomes import (
@@ -1546,18 +1545,11 @@ class REPLSession:
         return False
 
     def _scoped_recorded_instructions(self) -> bool:
-        project = self._wairu_config_section("project")
-        if not self._record_coding_turns or not project.get("enabled", True):
-            return False
-        if "scoped_instructions" in project:
-            return project["scoped_instructions"] is True
-        if not self._scoped_instructions_default or project.get("context_file", DEFAULT_CONTEXT_FILE) != DEFAULT_CONTEXT_FILE:
-            return False
-        try:
-            from llmcore.api import LLMCore
-        except ImportError:
-            return False
-        return supports_request_guidance(LLMCore)
+        from wairu.workspace_instructions import scoped_instructions_enabled
+
+        return self._record_coding_turns and scoped_instructions_enabled(
+            self._wairu_config_section("project"), default=self._scoped_instructions_default,
+        )
 
     def _interactive_question_version(self, planning):
         from wairu.sessions.user_questions import BACKGROUND_QUESTION_VERSION, QUESTION_FORM_VERSION

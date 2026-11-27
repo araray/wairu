@@ -2322,6 +2322,7 @@ class ToolDispatcher:
         question_prompt=None,
         response_schema: ResponseSchema | None = None,
         response_repair_instruction: str = "",
+        request_guidance: str | None = None,
     ) -> ToolTurnResult:
         """Run one user/assistant turn, executing any tool calls.
 
@@ -2419,11 +2420,12 @@ class ToolDispatcher:
                 raise UnsettledTurn("handoff_unavailable", "The recorded handoff requires native session preparation")
             if receipts.active_handoff:
                 handoff = await attached_handoff(self._llmcore, receipts, self._session_id)
-        guidance = None
-        if receipts and (instructions := receipts.opened.get("workspace_instructions")):
-            if self._context_window is not None or not supports_request_guidance(self._llmcore):
-                raise UnsettledTurn("instructions_unavailable", "Recorded instructions require compatible llmcore preparation")
-            guidance = instructions["text"] or None
+        instructions = receipts.opened.get("workspace_instructions") if receipts else None
+        guidance = (instructions["text"] or None) if instructions else request_guidance
+        if (guidance or instructions) and (
+            self._context_window is not None or not supports_request_guidance(self._llmcore)
+        ):
+            raise UnsettledTurn("instructions_unavailable", "Workspace instructions require compatible llmcore preparation")
 
         saved_answer_only = bool(receipts and receipts.saved_answer_only)
         if saved_answer_only and (self._moderation is not None
@@ -3506,12 +3508,15 @@ class ToolDispatcher:
                 raise UnsettledTurn("context_recovery_unavailable", "Headless recovery requires llmcore request guidance")
             if step:
                 original = receipts.opened["prompt"]
-                if len(original.encode()) <= MAX_GUIDANCE_BYTES:
-                    options = {**options, "request_guidance": original}
+                guidance = options.get("request_guidance")
+                combined = f"{guidance}\n\n{original}" if guidance else original
+                if len(combined.encode()) <= MAX_GUIDANCE_BYTES:
+                    options = {**options, "request_guidance": combined}
                 else:
                     # Keep longer tasks in the required query when they cannot fit the guidance field.
                     request_text = f"{original}\n\n{request_text}"
-                    options = {**options, "request_guidance": "Continue the original task with the available evidence."}
+                    if not guidance:
+                        options = {**options, "request_guidance": "Continue the original task with the available evidence."}
         projection = receipts.compact_feedback.get(step)
         refusal = None
         reactive = receipts.reactive_context

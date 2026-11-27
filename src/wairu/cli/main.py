@@ -440,6 +440,7 @@ def main_callback(
             options = dict(
                 prompt=print_prompt or "",
                 **({"record_turn": True} if record_turn else {}),
+                **({"scoped_instructions_default": True} if ctx.obj.get("next_profile") else {}),
                 **({"resume_turn": resume_turn} if resume_turn is not None else {}),
                 **({"budget": budget} if budget is not None else {}),
                 **({"pool": pool} if pool is not None else {}),

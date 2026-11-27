@@ -653,6 +653,12 @@ files. Set `scoped_instructions = false` to use the startup project loader.
 `wairu-next` also keeps that loader by default when `context_file` names a
 custom file.
 
+Headless Lite in `wairu-next -p` uses the same launch-directory rules.
+Set `scoped_instructions = true` to enable them in `wairu -p` too.
+A headless `--record-turn` saves the instructions and can activate narrower
+rules after verified file operations. Resuming that turn uses the saved
+instructions. A fresh turn reads the current files.
+
 Successful built-in line reads and file edits can activate more specific rules
 for the following model request. Wairu uses the resolved result path and the
 active file grant. Discovery stays inside the launch checkout. Each directory

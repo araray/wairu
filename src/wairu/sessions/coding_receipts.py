@@ -813,7 +813,11 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("An admitted handoff requires a valid journal pointer")
             elif "history_handoff" in body:
                 raise ValueError("Unsupported coding handoff receipt version")
-            if version in _INSTRUCTION_VERSIONS or (
+            headless_instructions = (
+                "workspace_instructions" in body and self.stream_category == "coding" and not self.parent
+                and not body.get("parent_session") and version in _HEADLESS_CODING_VERSIONS
+            )
+            if headless_instructions or version in _INSTRUCTION_VERSIONS or (
                 version in _COMPACTION_VERSIONS and "workspace_instructions" in body
             ):
                 if "workspace_instructions" not in body:
@@ -2388,8 +2392,9 @@ class CodingReceipts(JournalWriter):
     @property
     def tracks_file_instructions(self) -> bool:
         version = self.opened.get("profile_version", self.version)
-        return version in (FILE_INSTRUCTION_RECEIPT_VERSION, *_COMPACTION_VERSIONS) and (
-            "workspace_instructions" in self.opened
+        return (
+            self.stream_category == "coding" and "workspace_instructions" in self.opened
+            and version in (FILE_INSTRUCTION_RECEIPT_VERSION, *_COMPACTION_VERSIONS, *_HEADLESS_CODING_VERSIONS)
         )
 
     @property

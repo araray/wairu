@@ -25,6 +25,24 @@ _HEADER = (
 _REQUEST = "Current turn request follows."
 
 
+def scoped_instructions_enabled(project, *, default: bool = False) -> bool:
+    from wairu.project_context import DEFAULT_CONTEXT_FILE
+
+    if not isinstance(project, dict) or not project.get("enabled", True):
+        return False
+    if "scoped_instructions" in project:
+        return project["scoped_instructions"] is True
+    if not default or project.get("context_file", DEFAULT_CONTEXT_FILE) != DEFAULT_CONTEXT_FILE:
+        return False
+    try:
+        from llmcore.api import LLMCore
+
+        from wairu.sessions.tool_dispatch import supports_request_guidance
+    except ImportError:
+        return False
+    return supports_request_guidance(LLMCore)
+
+
 def instruction_scope(cwd: Path) -> tuple[Path, tuple[Path, ...]]:
     """Choose the closest checkout, or just the working directory outside Git."""
     current = cwd.resolve(strict=True)
