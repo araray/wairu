@@ -1167,6 +1167,10 @@ async def test_swarm_usage_shows_rejected_route_and_successful_sibling(pinned_ro
     assert failed["generation"] == completed["generation"] == 1
     assert failed["routes"][-1]["status_code"] == 401
     assert completed["routes"][-1]["outcome"] == "returned"
+    for request in (failed, completed):
+        route = request["routes"][-1]
+        assert route["phases"][0] == {"phase": "resolved", "elapsed_ns": 0}
+        assert route["phases"][-1] == {"phase": "finished", "elapsed_ns": route["duration_ns"]}
     assert marker not in json.dumps(report)
     filtered = [*argv, "--member", "1", "--generation", "1"]
     assert cli(filtered)["provider_requests"] == [failed]
@@ -1174,6 +1178,7 @@ async def test_swarm_usage_shows_rejected_route_and_successful_sibling(pinned_ro
     assert output.exit_code == 0, output.output
     assert "Member 1 · g1" in output.output and "deepseek:deepseek-fixture ·" in output.output
     assert "HTTP 401" in output.output
+    assert "Provider phases" in output.output
     assert "kimi:kimi-fixture" not in output.output
 
     calls.http_failure = None
