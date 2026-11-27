@@ -740,7 +740,7 @@ class WairuAvui:
                 return
             self.inspection = asyncio.create_task(self._open_council_history(whole_workspace=bool(args)))
         elif command.split()[:2] in (["/council", "list"], ["/council", "polls"], ["/council", "show"], ["/council", "diff"],
-                                     ["/council", "compare"], ["/council", "sources"],
+                                     ["/council", "compare"], ["/council", "rank"], ["/council", "sources"],
                                      ["/council", "reads"], ["/council", "requests"], ["/council", "presets"],
                                      ["/council", "memo"], ["/council", "discuss"], ["/council", "usage"], ["/council", "workgroups"],
                                      ["/council", "index-search-revoke"], ["/council", "pause"]):

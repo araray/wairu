@@ -664,6 +664,44 @@ def test_terminal_browses_council_memos_and_adds_one_to_an_existing_draft(tmp_pa
     assert council_http.calls == []
 
 
+def test_avui_ranks_a_sealed_first_round_before_showing_authors(tmp_path, council_http):
+    pytest.importorskip("avui")
+    from tests.unit.test_avui_app import run_terminal_case
+    from tests.unit.test_council_memo import decision
+    from wairu.sessions.council_ranking import council_ballot_ranking
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+
+    workspace = str(tmp_path.resolve())
+    journal = SessionJournal(tmp_path / ".local/share/wairu/journal")
+    writer = JournalWriter(journal, workspace, "owner", "council")
+
+    async def seal():
+        ballot = decision("How should we publish the migration?", 1)
+        await writer.record("open", "council.opened", {"owner_parent": "owner", "question": ballot["question"]})
+        await writer.record("seal", "round.sealed", {"round": 1, "decision": ballot})
+
+    asyncio.run(seal())
+    preview = council_ballot_ranking(journal, workspace, writer.id)
+    command = f"/council rank {writer.id}"
+    submit = f"{command} --order C,A,B --expect {preview['review_sha256']}"
+    run_terminal_case(
+        [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite", "--session", "owner"],
+        council_http.env,
+        [
+            (b"Enter sends", f"{command}\r".encode()),
+            (b"Blind preview", f"{submit}\r".encode()),
+            (b"Recorded ranking", b"\x11"),
+        ],
+        cwd=tmp_path, dimensions=(32, 120), line_input=False,
+    )
+    report = council_ballot_ranking(journal, workspace, writer.id)
+    assert report["ranking"]["order"] == ["C", "A", "B"]
+    assert {card["seat"] for card in report["cards"]} == {
+        "reviewer-private", "author-private", "maintainer-private",
+    }
+    assert council_http.calls == []
+
+
 @pytest.mark.parametrize(("with_role", "guarded_stream", "fixed"), [
     (False, False, False), (True, False, False), (False, True, False), (False, True, True),
 ], ids=["buffered", "role", "guarded", "latest-guarded"])

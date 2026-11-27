@@ -369,6 +369,44 @@ def compare_decisions(
         raise typer.BadParameter(str(exc)) from exc
 
 
+def _rank_ballots(council_id, order, expect, note, session, json_output, *, conversation=None):
+    from wairu.sessions.council_ranking import council_ballot_ranking, format_council_ballot_ranking
+
+    if conversation is not None:
+        addresses = {conversation.session_id, getattr(conversation, "llmcore_session_id", None)} - {None}
+        if session is not None and session not in addresses:
+            raise ValueError("The current conversation owns this terminal's ranking actions")
+    else:
+        addresses = {session} if session is not None else set()
+    owners = {*addresses, *(f"session/{ident}" for ident in addresses)} if addresses else {"operator", "local-cli"}
+    report = council_ballot_ranking(
+        default_journal(), str(Path.cwd().resolve()), council_id,
+        owners=owners, order=order, expect=expect, note=note,
+    )
+    if json_output:
+        return json.dumps(report, ensure_ascii=True, indent=2)
+    command = "/council rank" if conversation is not None else "wairu council rank"
+    if session and conversation is None:
+        command += " --session " + shlex.quote(session)
+    return format_council_ballot_ranking(report, command)
+
+
+@app.command("rank")
+def rank_ballots(
+    council_id: str,
+    order: str | None = typer.Option(None, "--order", help="Submit the ballot labels in order, such as B,A,C."),
+    expect: str | None = typer.Option(None, "--expect", help="Digest from the reviewed blind preview."),
+    note: str | None = typer.Option(None, "--note", help="Save an optional note with the ranking."),
+    session: str | None = typer.Option(None, "--session", help="Owning conversation for a session council."),
+    json_output: bool = typer.Option(False, "--json"),
+) -> None:
+    """Review independent ballots anonymously and reveal authors after ranking."""
+    try:
+        typer.echo(_rank_ballots(council_id, order, expect, note, session, json_output))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 class MemoFormat(str, Enum):
     markdown = "markdown"
     json = "json"
@@ -2165,7 +2203,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, poll, polls, plan, memo, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show, diff, compare, timeline or usage")
+        raise ValueError("Use /council run, poll, polls, plan, memo, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show, diff, compare, rank, timeline or usage")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -2260,6 +2298,7 @@ async def council_command(
             "Use --min-votes N and --require-seat NAME to set quorum for an explicit roster. "
             "Use /council usage ID to inspect spend and token usage for one council. "
             "Use /council memo ID [--shareable] to export a closed decision. "
+            "Use /council rank ID to compare first-round ballots before revealing their authors. "
             "Use /council discuss [ID|latest] [--focus TEXT] to draft a follow-up in chat. "
             "Use /council plan ID or /council plan latest to preview a sealed decision as a reviewable session plan. "
             "Add --evidence-requests to a run and use /council requests ID to reopen its sealed requests. "
@@ -2301,6 +2340,8 @@ async def council_command(
             return await asyncio.to_thread(_round_diff, **context.params)
         if verb == "compare":
             return await asyncio.to_thread(_compare_saved_decisions, **context.params)
+        if verb == "rank":
+            return await asyncio.to_thread(_rank_ballots, **context.params, conversation=session)
         if verb == "plan":
             if context.params["at"] is not None and (not session._record_coding_turns or session.active_engine != "lite"):
                 raise ValueError("Planning requires --engine lite --record-turns")

@@ -91,6 +91,57 @@ def test_blind_council_keeps_dissent_and_unknown_usage(tmp_path, monkeypatch):
     assert provider.closed
 
 
+def test_first_round_ballot_ranking_reveals_authors_only_after_a_complete_submission(tmp_path, monkeypatch):
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    result, provider = run_council(
+        tmp_path, monkeypatch, ["advocate=secret-route/primary-model", "skeptic=other-route/second-model",
+                               "missing=third-route/offline-model"],
+        {"secret-route:primary-model": ("A", "primary-model"), "other-route:second-model": (None, "second-model"),
+         "third-route:offline-model": RuntimeError("offline")}, "--record",
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    memo = json.loads(result.stdout)
+    ident = memo["council_id"]
+    runner = CliRunner()
+    before = list(default_journal().replay(str(tmp_path), "council", ident))
+    args = ["council", "rank", ident, "--json"]
+    preview = runner.invoke(app, args)
+    assert preview.exit_code == 0, preview.output
+    blind = json.loads(preview.stdout)
+    assert blind["blind"] is True and blind["excluded"] == {"failed": 1}
+    assert {row["status"] for row in blind["cards"]} == {"voted", "abstained"}
+    assert {row["label"] for row in blind["cards"]} == {"A", "B"}
+    assert all(value not in preview.stdout for value in ("secret-route", "primary-model", "skeptic", "advocate", '"seat"'))
+    assert json.loads(runner.invoke(app, args).stdout) == blind
+    assert not default_journal().streams(str(tmp_path), "council-ballot-ranking")
+    for extra, message in [
+        (["--order", "B,A", "--expect", "0" * 64], "preview digest changed"),
+        (["--order", "A,A", "--expect", blind["review_sha256"]], "exactly once"),
+        (["--order", "B,A", "--expect", blind["review_sha256"], "--session", "unrelated"], "owning session"),
+    ]:
+        refused = runner.invoke(app, [*args, *extra])
+        assert refused.exit_code != 0 and message in " ".join(refused.output.replace("│", " ").split())
+    assert not default_journal().streams(str(tmp_path), "council-ballot-ranking")
+
+    submission = [*args, "--order", "B,A", "--expect", blind["review_sha256"], "--note", "Check the dissent."]
+    result = runner.invoke(app, submission)
+    assert result.exit_code == 0, result.output
+    revealed = json.loads(result.stdout)
+    assert revealed["blind"] is False and revealed["ranking"]["note"] == "Check the dissent."
+    assert [(row["rank"], row["label"]) for row in revealed["cards"]] == [(1, "B"), (2, "A")]
+    assert {row["choice"]: (row["seat"], row["resolved"]) for row in revealed["cards"]} == {
+        "A": ("advocate", "secret-route:primary-model"), None: ("skeptic", "other-route:second-model"),
+    }
+    assert json.loads(runner.invoke(app, args).stdout) == json.loads(runner.invoke(app, submission).stdout) == revealed
+    duplicate = runner.invoke(app, [*args, "--order", "A,B", "--expect", blind["review_sha256"]])
+    assert duplicate.exit_code != 0 and "already has a ranking" in duplicate.output
+    assert list(default_journal().replay(str(tmp_path), "council", ident)) == before
+    assert len(provider.calls) == 3
+
+
 def test_mismatch_failure_and_abstention_cannot_vote(tmp_path, monkeypatch):
     from wairu.cli.commands.council import format_memo
 

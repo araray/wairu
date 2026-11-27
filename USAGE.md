@@ -3946,6 +3946,23 @@ wairu council run --method paired \
 Use `--preview-roster` to inspect the method's planned calls and pricing.
 Use the same flags with `/council run` in AVUI. [Decision methods](docs/COUNCIL_DECISION_METHODS.md)
 
+### Rank first-round council ballots without route labels
+
+Run `wairu council rank ID` or `/council rank ID` in AVUI. The preview shows
+each valid independent first-round ballot under a letter, including its
+objection and proposed check. It counts missing and invalid ballots and
+indicates when the scoped evidence grants differed. Ballot text is retained
+as written, so an answer can still identify itself.
+
+Submit all displayed letters in order with `--order B,A,C` and the preview's
+`--expect DIGEST`. Use `--note TEXT` to record what drove your ranking.
+Submit from the owning conversation, or add `--session SESSION` at the CLI
+for a conversation-owned council. Standalone councils use the CLI directly.
+The first accepted ranking reveals the seats and observed routes. Repeating
+it reads the same record. The ranking is separate from the vote tally,
+recommendation and approval of any plan. Both commands accept `--json`
+and use only saved local records.
+
 ### Export a closed council memo
 
 ```sh
