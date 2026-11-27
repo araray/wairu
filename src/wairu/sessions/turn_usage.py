@@ -257,6 +257,7 @@ def _read_turn_usage(journal, workspace, parent, turn_id):
                 "model_requests": requests,
                 "model_request_timing": model_timing, "journal_span_us": journal_span,
                 "tool_activity": tool_activity,
+                **({"tool_round_limit_reached": limit} if (limit := turn.tool_round_limit_reached) is not None else {}),
                 "pending_reply": pending_saved_reply(turn, snapshot) if requests.get("unconfirmed") else None,
                 "tools": tools, "budget_id": turn.budget_id, "spending": snapshot.get("spending"),
             }

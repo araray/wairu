@@ -61,6 +61,7 @@ from wairu.sessions.handoff_images import VisionRouteUnavailable
 from wairu.sessions.journal import default_journal
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.swarm_broadcast import format_broadcast
+from wairu.sessions.tool_outcomes import recorded_reply_notices
 from wairu.sessions.turn_cancellation import describe_cancellation, queue_cancel
 from wairu.sessions.turn_steering import describe_steering, queue_steering, steering_status
 from wairu.sessions.user_questions import (
@@ -348,9 +349,12 @@ class WairuAvui:
         except (TypeError, ValueError, OSError, OverflowError):
             timestamp = time.time_ns() // 1_000_000
         text = str(row.get("content", ""))
+        for notice in recorded_reply_notices(row):
+            self.model.append_block(TranscriptRole.SYSTEM, notice, timestamp)
         if row.get("kind") == "steering":
             text = f"Steer · {text}"
-        self.model.append_block(TranscriptRole(role), text, timestamp)
+        status = TranscriptStatus.FAILED if row.get("kind") == "diagnostic" else TranscriptStatus.COMPLETE
+        self.model.append_block(TranscriptRole(role), text, timestamp, status)
 
     def recorded_turn_cancelled(self) -> None:
         if chat := self._foreground_chat:

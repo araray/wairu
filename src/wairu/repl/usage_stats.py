@@ -1029,6 +1029,8 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
     rows = [(title, f"{report['turn_id']} · #{report['through_seq']} · {report['phase']}")]
     if route := report["recorded_route"]:
         rows.append(recorded_route_row(route))
+    if limit := report.get("tool_round_limit_reached"):
+        rows.append(("Tool round limit", f"Reached at step {limit} · tools disabled for the final response"))
     counts = report["model_requests"].copy()
     reply = await read_pending_model_usage(client, journal, workspace, parent, report["pending_reply"])
     if reply:

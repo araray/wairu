@@ -843,6 +843,8 @@ class REPLCommandHandler:
         """
         from rich.markup import escape
 
+        from wairu.sessions.tool_outcomes import recorded_reply_notices
+
         get_transcript = getattr(self.session, "get_transcript", None)
         transcript = get_transcript() if callable(get_transcript) else []
 
@@ -857,6 +859,8 @@ class REPLCommandHandler:
                     content = content[:117] + "..."
                 style = "cyan" if role in {"user", "steering"} else "green"
                 console.print(f"  {i}. [{style}]{role}[/{style}]: {escape(content)}")
+                for notice in recorded_reply_notices(turn):
+                    console.print(Text(f"     {notice}", style="yellow"))
             console.print()
             return True
 

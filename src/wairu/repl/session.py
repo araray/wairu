@@ -73,7 +73,7 @@ from wairu.sessions.tool_dispatch import (
     tool_role_mode_from_config,
 )
 from wairu.sessions.tool_outcomes import (
-    DEFAULT_TOOL_ROUNDS, OUTPUT_LIMIT_NOTICE, TOOL_LIMIT_SYNTHESIS_POLICY, max_tool_rounds_from_config, tool_limit_notice,
+    DEFAULT_TOOL_ROUNDS, TOOL_LIMIT_SYNTHESIS_POLICY, max_tool_rounds_from_config, recorded_reply_notices, tool_limit_notice,
 )
 from wairu.sessions.usage import UsageTally
 from wairu.tui.components import (
@@ -1880,10 +1880,8 @@ class REPLSession:
                     )
                 except SteeringAdvanced:
                     continue
-                if turn.tool_round_limit_reached:
-                    self._recorded_notice(tool_limit_notice(turn.tool_round_limit_reached))
-                if turn.output_truncated:
-                    self._recorded_notice(OUTPUT_LIMIT_NOTICE)
+                for notice in recorded_reply_notices(receipts.closed):
+                    self._recorded_notice(notice)
                 if receipts.planning and (await self._session_plan()).get("turn") == receipts.id:
                     self._recorded_notice("Plan ready for review. Use /plan show to inspect the exact revision.")
                 return self._recorded_display_answer(receipts.closed)
@@ -1969,11 +1967,9 @@ class REPLSession:
                 if receipts.closed is not None:
                     if recorder:
                         recorder.receipt("turn.replayed", receipts.tail)
-                    truncated = receipts.closed.get("output_truncated")
-                    if truncated:
-                        self._recorded_notice(OUTPUT_LIMIT_NOTICE)
-                    response = (self._recorded_display_answer(receipts.closed) if receipts.response_schema or truncated
-                                else receipts.closed["response"])
+                    for notice in recorded_reply_notices(receipts.closed):
+                        self._recorded_notice(notice)
+                    response = self._recorded_display_answer(receipts.closed)
                     if receipts.steering_steps:
                         await self._record_delivered_steering(receipts)
                 else:

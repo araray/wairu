@@ -8,6 +8,7 @@ from typing import Any
 from wairu.sessions.background_questions import background_answer_text
 from wairu.sessions.journal import contract_bytes
 from wairu.sessions.response_schema import response_failure_text
+from wairu.sessions.tool_outcomes import TOOL_REJECTED, TOOL_STALLED
 
 
 def _role(message) -> str:
@@ -45,7 +46,14 @@ def recorded_turn_rows(turn: dict) -> Iterable[dict]:
     if reason := turn.get("response_validation_reason"):
         response = response_failure_text(reason)
     if response:
-        yield _row("assistant", response, turn["answered_at"])
+        row = _row("assistant", response, turn["answered_at"])
+        if reason or turn.get("tool_stop") in (TOOL_REJECTED, TOOL_STALLED) or turn.get("output_truncated"):
+            row["kind"] = "diagnostic"
+        if type(limit := turn.get("tool_round_limit_reached")) is int and limit > 0:
+            row["tool_round_limit_reached"] = limit
+        if turn.get("output_truncated"):
+            row["output_truncated"] = True
+        yield row
 
 
 async def copy_last_reply(rows: list[dict], *, suspend=None) -> str:

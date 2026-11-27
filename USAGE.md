@@ -109,6 +109,8 @@ tools disabled. That request asks the model to report verified results and
 any remaining work. The terminal displays the limit when reached. Headless
 JSON and JSONL results include `tool_round_limit_reached`, and recorded turns
 expose it in `wairu turn show TURN_ID` once the last group has settled.
+Reopened AVUI conversations and session previews retain the notice.
+`/usage turn TURN_ID` and `wairu turn usage TURN_ID --json` expose the same limit.
 The field describes the tool boundary. Completion and verification still
 depend on the results of the individual calls.
 

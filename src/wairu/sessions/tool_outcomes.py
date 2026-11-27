@@ -57,6 +57,13 @@ def tool_limit_notice(limit: int) -> str:
     return f"Tool round limit reached ({limit}). The final request had tools disabled."
 
 
+def recorded_reply_notices(result: dict):
+    if type(limit := result.get("tool_round_limit_reached")) is int and limit > 0:
+        yield tool_limit_notice(limit)
+    if result.get("output_truncated"):
+        yield OUTPUT_LIMIT_NOTICE
+
+
 def output_limited_answer(step: dict) -> bool:
     return (step.get("stream_finish_reason") == "length" and not step.get("calls")
             and not step.get("tool_round_rejected") and not step.get("tool_rejection"))

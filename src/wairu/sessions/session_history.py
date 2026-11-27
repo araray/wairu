@@ -417,12 +417,13 @@ def show_session(journal, workspace: str, parent: str, *, limit: int = 8, cursor
                 args["after"] = anchor["position"] + 1
             summary = db.execute(_TURNS + "SELECT * FROM summaries", args).fetchone()
             if summary is not None:
-                rows = db.execute(_TURNS + """
+                rows = db.execute(_TURNS + f"""
                     SELECT turns.id AS turn_id,turns.at AS settled_at,turns.position AS position,
                            substr(json_extract(question.body,'$.display_prompt'),1,4000) AS prompt,
                            substr(json_extract(reply.body,'$.response'),1,4000) AS response,
                            length(json_extract(question.body,'$.display_prompt')) AS prompt_chars,
-                           length(json_extract(reply.body,'$.response')) AS response_chars
+                           length(json_extract(reply.body,'$.response')) AS response_chars,
+                           {_reply_outcome_columns("reply")}
                     FROM turns JOIN events question ON question.rowid=turns.start
                     JOIN events reply ON reply.rowid=turns.position
                     WHERE state='settled' AND turns.position<:after ORDER BY turns.position DESC LIMIT :limit
@@ -433,6 +434,9 @@ def show_session(journal, workspace: str, parent: str, *, limit: int = 8, cursor
                 next_cursor = _encode_cursor(scope, snapshot, rows[limit - 1]["position"]) if len(rows) > limit else None
                 for row in selected:
                     row.pop("position")
+                    for field in _REPLY_OUTCOME_FIELDS:
+                        if row[field] is None:
+                            row.pop(field)
                     if messages := steering.get(row["turn_id"]):
                         row["steering"] = messages
                 result = {**_summary(summary), "turns": selected, "next_cursor": next_cursor}
@@ -467,6 +471,18 @@ def _attach_tool_previews(db, workspace, rows, through):
             row["tool_texts_omitted"] = row.get("tool_texts_omitted", 0) + 1
 
 
+_REPLY_OUTCOME_FIELDS = ("response_validation_reason", "tool_stop", "tool_round_limit_reached", "output_truncated")
+
+
+def _reply_outcome_columns(source):
+    return f"""
+        json_extract({source}.body,'$.response_validation.reason') AS response_validation_reason,
+        json_extract({source}.body,'$.tool_stop') AS tool_stop,
+        json_extract({source}.body,'$.tool_round_limit_reached') AS tool_round_limit_reached,
+        CASE WHEN json_type({source}.body,'$.output_truncated')='true' THEN 1 END AS output_truncated
+    """
+
+
 def select_session(journal, workspace: str, parent: str) -> SessionSelection:
     row = show_session(journal, workspace, parent, limit=0)
     return SessionSelection(row["session_id"], row["resume_turn_id"])
@@ -493,7 +509,7 @@ def recorded_display_turns(journal, workspace: str, parent: str, session_id: str
                        json_extract(opening.body,'$.display_prompt') AS prompt,
                        json_type(opening.body,'$.background_reply') IS NOT NULL AS background,
                        json_extract(closing.body,'$.response') AS response,
-                       json_extract(closing.body,'$.response_validation.reason') AS response_validation_reason
+                       {_reply_outcome_columns("closing")}
                 FROM streams s
                 JOIN events opening ON opening.stream=s.id AND opening.seq=1
                 JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
@@ -525,7 +541,7 @@ def recorded_transcript_ranges(journal, workspace: str, parent: str, session_id:
                        json_extract(opening.body,'$.display_prompt') AS prompt,
                        json_type(opening.body,'$.background_reply') IS NOT NULL AS background,
                        json_extract(closing.body,'$.response') AS response,
-                       json_extract(closing.body,'$.response_validation.reason') AS response_validation_reason,
+                       {_reply_outcome_columns("closing")},
                        json_extract(attempt.body,'$.fork_boundary.count') AS end,
                        json_extract(attempt.body,'$.fork_boundary.assistant_id') AS assistant_id,
                        json_extract(attempt.body,'$.fork_boundary.digest') AS digest,

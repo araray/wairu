@@ -2676,6 +2676,13 @@ def test_terminal_changes_the_limit_for_new_turns(workspace, monkeypatch):
         assert peer.process.wait(timeout=10) == 0
     turn = _turn(workspace)
     assert turn.opened["max_tool_rounds"] == turn.closed["tool_round_limit_reached"] == 1
+    with terminal("tool-limit-reopen.log", "--session", "owner", "--record-turns") as peer:
+        peer.terminal(b"Tool round limit reached (1)")
+        peer.terminal(b"Enter sends")
+        peer.send(f"/usage turn {turn.id}\r".encode())
+        peer.terminal(b"Reached at step 1")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
     assert (workspace / "answer.py").read_text() == "value = 1\n"
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
 

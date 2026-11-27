@@ -74,6 +74,25 @@ def test_offline_display_reads_settled_prompt_and_reply_before_the_selected_turn
     ]
 
 
+def test_transcript_retains_recorded_limits_and_incomplete_output(tmp_path):
+    from wairu.repl.transcript import recorded_turn_rows
+    from wairu.sessions.tool_outcomes import OUTPUT_LIMIT_NOTICE, recorded_reply_notices, tool_limit_notice
+
+    journal = SessionJournal(tmp_path)
+    ident = add_turn(journal, "parent", "Inspect the checkout", native_id="native")
+    journal.append(stream=ident, workspace="/repo", parent="parent", category="coding", expected_tail=1,
+                   command="end", kind="turn.closed", body={
+                       "session_id": "native", "response": "Inspect result before applying.",
+                       "tool_round_limit_reached": 1, "output_truncated": True,
+                   })
+    [preview] = show_session(journal, "/repo", "parent")["turns"]
+    [turn] = recorded_display_turns(journal, "/repo", "parent", "native")
+    _, reply = recorded_turn_rows(turn)
+    expected = [tool_limit_notice(1), OUTPUT_LIMIT_NOTICE]
+    assert list(recorded_reply_notices(preview)) == expected == list(recorded_reply_notices(reply))
+    assert reply["kind"] == "diagnostic" and reply["content"] == preview["response"]
+
+
 def test_workspace_history_uses_the_latest_matching_settled_turn(tmp_path):
     journal = SessionJournal(tmp_path)
     assert browse_sessions(journal, "/repo") == {"sessions": [], "next_cursor": None}

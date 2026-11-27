@@ -142,6 +142,8 @@ def turn_usage(
             "steps", "tools", "budget_id", "spending",
         )
         payload = {key: report[key] for key in fields}
+        if limit := report.get("tool_round_limit_reached"):
+            payload["tool_round_limit_reached"] = limit
         payload["rows"] = [{"metric": label, "value": value} for label, value in rows]
         typer.echo(json.dumps(payload, ensure_ascii=False))
     else:

@@ -21,7 +21,9 @@ from avui.widgets import (
 )
 
 from wairu.repl.rewind import REWIND_EFFECTS, turn_label, turn_preview
+from wairu.sessions.response_schema import response_failure_text
 from wairu.sessions.session_history import browse_sessions, select_session, show_session
+from wairu.sessions.tool_outcomes import recorded_reply_notices
 
 _PAGE_SIZE = 12
 _TRANSCRIPT_SIZE = 4
@@ -335,6 +337,8 @@ class SessionBrowser(Stack):
             prompt += "… [excerpt]"
         if (turn["response_chars"] or 0) > len(response):
             response += "… [excerpt]"
+        if reason := turn.get("response_validation_reason"):
+            response = response_failure_text(reason)
         shown = [f"{turn['settled_at'][:10]} · You", prompt]
         for row in turn.get("tool_texts", ()):
             text = row["text"]
@@ -344,6 +348,7 @@ class SessionBrowser(Stack):
         if omitted := turn.get("tool_texts_omitted"):
             shown.append(f"More tool-round messages on reopen ({omitted})")
         shown.extend(f"Steer · {row['text']}" for row in turn.get("steering", ()))
+        shown.extend(recorded_reply_notices(turn))
         if response:
             shown.extend(["Wairu", response])
         return "\n".join(shown)
