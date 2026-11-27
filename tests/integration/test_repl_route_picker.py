@@ -955,8 +955,21 @@ async def test_openrouter_listed_effort_reaches_new_chat_and_tracks_catalog_chan
             assert session._llmcore is previous_client and session.model == "fixture-default"
             assert len(catalog_requests) == 1 and not fake.requests
             reject_catalog = False
-            await session.process_input(f"{command} high")
-            assert "Route selected" in capsys.readouterr().out
+            if record:
+                await session.process_input(f"{command} high")
+                assert "Route selected" in capsys.readouterr().out
+            else:
+                replies = iter(("openrouter", "=not a model", f"={model}", ":refresh", "high"))
+                prompts = []
+
+                async def choose(text):
+                    assert session._llmcore is previous_client and session.model == "fixture-default"
+                    prompts.append(text)
+                    return next(replies)
+
+                assert (await choose_route(session, choose)).effort == "high"
+                assert "valid model ID" in prompts[2]
+                assert "Fetch provider efforts" in prompts[3] and "3. high" in prompts[4]
             assert session._llmcore.get_provider("openrouter")._backend == backend
             assert session.model == model and session.reasoning_effort == "high" and session.listed_effort_required
             assert effort_choices(session, "openrouter", model) == ("default", "none", "high")
@@ -2130,6 +2143,7 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         "effort": {}, "reasoning_effort": {},
     }
     monkeypatch.setattr(model_catalog, "_fetch", fetch)
+    monkeypatch.setattr("wairu.repl.route_picker.native_openrouter_catalog_settings", lambda provider: {"type": "openrouter"})
     session._command_handler = REPLCommandHandler(session)
     backend = HeadlessBackend(HeadlessConfig(Size(100, 24)))
     host = WairuAvui(session, backend)
@@ -2238,20 +2252,19 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         await until(lambda: "0 matches for no-such-id" in backend.plain_text())
         assert not search.submit()
         fetch.assert_not_awaited()
-        search.set_value(":refresh")
+        search.set_value("=")
+        assert not search.submit()
+        await until(lambda: "valid model ID" in backend.plain_text())
+        search.set_value(f"={model}")
         assert search.submit()
-        await until(lambda: "1 listed by provider" in backend.plain_text())
+        await until(lambda: "Fetch provider efforts" in backend.plain_text())
+        fetch.assert_not_awaited()
+        assert session.model == "fixture-default"
+        host.route_picker.list.move_cursor(1)
+        assert host.route_picker.list.activate_cursor()
+        await until(lambda: "1 listed by provider" in backend.plain_text() and "Choose effort" in backend.plain_text())
         fetch.assert_awaited_once()
         assert session.model == "fixture-default"
-        backend.push_event(emitter.emit("input.text", {"text": "mini INKLING has:vision"}))
-        await until(lambda: "1 match for mini INKLING has:vision" in backend.plain_text())
-        assert "thinkingmachines/inkling-2-mini · listed by provider" in backend.plain_text()
-        backend.push_event(emitter.emit("input.key.pressed", {"key": "Down", "repeat": False}))
-        await until(lambda: host.route_picker.list.cursor_key == 1)
-        backend.push_event(emitter.emit("input.key.pressed", {"key": "Up", "repeat": False}))
-        await until(lambda: host.route_picker.list.cursor_key == 0)
-        backend.push_event(emitter.emit("input.key.pressed", {"key": "Enter", "repeat": False}))
-        await until(lambda: "Choose effort" in backend.plain_text())
         assert "100,000 context tokens · 4,096 output tokens · vision" in backend.plain_text()
         assert "No model card · base rates unknown" in backend.plain_text()
         assert [host.route_picker.list.model.at(i)["label"] for i in range(3)] == ["default", "none", "high"]
@@ -2326,6 +2339,9 @@ async def test_avui_provider_and_model_modal(tmp_path, monkeypatch):
         search = host.route_picker.route_search
         search.set_value("=other-team/second-model")
         assert search.submit()
+        await until(lambda: "Choose effort" in backend.plain_text())
+        assert host.route_picker.list.model.at(1)["label"] == "Fetch provider efforts"
+        assert host.route_picker.list.activate_cursor()
         await until(lambda: host.route_picker is None)
         assert session.worker_route == "openrouter/other-team/second-model"
         assert session.model == "thinkingmachines/inkling-2-mini" and session.reasoning_effort == "high"

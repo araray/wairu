@@ -5196,6 +5196,10 @@ the model card when available. It also shows context, output and capability
 details from the last provider listing, where llmcore supplied them. In the
 classic picker, type `?MODEL` to see the same details before choosing. Previews
 use local metadata. Search matches every typed word anywhere in the model ID.
+Enter `=MODEL` to choose an exact ID that the picker hasn't listed. On an
+eligible OpenRouter route, **Fetch provider efforts** loads the supported
+levels for that ID before you switch. The classic effort prompt offers the
+same action as `:refresh`.
 Use `/model find [QUERY]` or choose
 **Find models across providers** in the AVUI picker to search all configured
 providers at once. For example, `/model find openrouter inkling` matches the

@@ -463,13 +463,31 @@ async def discover_selected_effort(session, llm, provider: str, model: str, effo
     if effort not in EFFORTS or has_current_catalog(session, provider, llm):
         return
     _, instance = _provider(llm, provider)
-    if (_adapter(instance) != "openrouter" or native_openrouter_catalog_settings(instance) is None
-            or effort in model_effort_choices(llm, provider, model)
-            or "reasoning_effort" not in instance.get_supported_parameters(model)):
+    if not _supports_catalog_efforts(instance, model) or effort in model_effort_choices(llm, provider, model):
         return
     [listing] = await refresh_catalogs(session, provider, client=llm)
     if listing.problem:
         raise ValueError(listing.problem)
+
+
+def _supports_catalog_efforts(instance, model: str) -> bool:
+    return (native_openrouter_catalog_settings(instance) is not None
+            and "reasoning_effort" in instance.get_supported_parameters(model))
+
+
+def can_fetch_model_efforts(session, provider: str, model: str, *, draft_client=None, worker=False) -> bool:
+    """Offer explicit listing fetches only when the exact adapter can use them."""
+    llm = draft_client if draft_client is not None else getattr(session, "_llmcore", None)
+    return bool(llm is not None and (worker or not _effort_unavailable(session))
+                and provider in llm.get_available_providers()
+                and _supports_catalog_efforts(llm.get_provider(provider), model))
+
+
+async def fetch_model_efforts(session, provider: str, model: str, *, draft_client=None) -> str:
+    [listing] = await refresh_catalogs(session, provider, client=draft_client)
+    if listing.problem or discovered_efforts(session, provider, model, draft_client):
+        return str(listing)
+    return "The provider listing supplied no explicit effort levels for this model."
 
 
 def model_effort_choices(llm, provider: str, model: str, *, advertised=None) -> tuple[str, ...]:
@@ -813,7 +831,10 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
                 matches = match(choices, query)
                 continue
             if refresh and reply.startswith("="):
-                return reply[1:].strip()
+                if MODEL_ID.fullmatch(model := reply[1:].strip()):
+                    return model
+                notice = "Enter =MODEL with a valid model ID and no spaces, query options or fragment."
+                continue
             if preview and reply.startswith("?"):
                 try:
                     notice = preview(reply[1:].strip())
@@ -888,10 +909,22 @@ async def choose_route(session, prompt: Callable[[str], Awaitable[str]], *, prov
         if model is None:
             return None
         select_effort = worker_effort_choices if worker else effort_choices
-        choices = select_effort(session, provider, model, draft_client=draft_client)
-        effort = "default"
-        if effort_model is not None or len(choices) > 1:
-            effort = await choose("Choose reasoning effort", list(choices), notice=preview(model))
+        notice = ""
+        while True:
+            choices = list(select_effort(session, provider, model, draft_client=draft_client))
+            labels = {value: value for value in choices}
+            if choices == ["default"] and can_fetch_model_efforts(
+                session, provider, model, draft_client=draft_client, worker=worker,
+            ):
+                choices.append(":refresh")
+                labels[":refresh"] = "Fetch provider efforts (:refresh)"
+            effort = "default"
+            if effort_model is not None or len(choices) > 1 or notice:
+                effort = await choose("Choose reasoning effort", choices, labels=labels,
+                                      notice="\n".join(filter(None, (preview(model), notice))))
+            if effort != ":refresh":
+                break
+            notice = await fetch_model_efforts(session, provider, model, draft_client=draft_client)
         if effort is None:
             return None
         if vision_required:

@@ -14,6 +14,7 @@ from avui.widgets import AgentComposer, AgentComposerConfig, Label, ListView, St
 
 from wairu.host.job_access import plain_output
 from wairu.repl.model_catalog import (
+    MODEL_ID,
     catalog_status,
     format_catalog_status,
     refresh_catalogs,
@@ -21,10 +22,12 @@ from wairu.repl.model_catalog import (
 from wairu.repl.route_picker import (
     apply_route,
     apply_worker_route,
+    can_fetch_model_efforts,
     close_provider_draft,
     current_route,
     detached_route_choice,
     effort_choices,
+    fetch_model_efforts,
     local_model_routes,
     matching_local_routes,
     matching_model_capabilities,
@@ -497,7 +500,11 @@ class RoutePicker:
         provider = self.model_page[0]
         query = query.strip()
         if query.startswith("="):
-            self._activate(partial(self.select_model, provider, query[1:].strip()))
+            model = query[1:].strip()
+            if not MODEL_ID.fullmatch(model):
+                self.hint.set_text("Enter =MODEL with a valid model ID and no spaces, query options or fragment.")
+                return False
+            self._activate(partial(self.select_model, provider, model))
         elif query == ":refresh":
             self._activate(partial(self.refresh, provider, ""))
         elif self.matches:
@@ -520,14 +527,19 @@ class RoutePicker:
         finally:
             self.pending = None
 
-    def select_model(self, provider, model, *, back=None):
+    def select_model(self, provider, model, *, back=None, notice=""):
         worker = self.worker or self.assignment
         pick_effort = worker_effort_choices if worker else effort_choices
         choices = pick_effort(self.session, provider, model, draft_client=self.draft_client)
-        if worker and choices == ("default",):
+        can_fetch = choices == ("default",) and can_fetch_model_efforts(
+            self.session, provider, model, draft_client=self.draft_client, worker=worker,
+        )
+        if worker and choices == ("default",) and not can_fetch and not notice:
             self.apply(provider, model, "default")
             return
         options = [(effort, partial(self.apply, provider, model, effort)) for effort in choices]
+        if can_fetch:
+            options.append(("Fetch provider efforts", partial(self.fetch_efforts, provider, model, back)))
         if self.draft and not worker and getattr(self.session, "_tool_dispatcher", None) is not None:
             options.append(("Preview draft context", partial(self.preview_context, provider, model)))
         self._menu(
@@ -539,8 +551,23 @@ class RoutePicker:
         current = current_route(self.session)
         if not worker and (provider, model) == (current.provider, current.model) and current.effort in choices:
             self.list.move_cursor(choices.index(current.effort))
-        if choices == ("default",):
+        if notice:
+            self.hint.set_text(notice)
+        elif choices == ("default",):
             self.hint.set_text("Enter selects provider default · Esc cancels")
+
+    def fetch_efforts(self, provider, model, back):
+        self.hint.set_text(f"Fetching supported efforts from {provider}…")
+        self.pending = asyncio.create_task(self._fetch_efforts(provider, model, back))
+
+    async def _fetch_efforts(self, provider, model, back):
+        try:
+            notice = await fetch_model_efforts(self.session, provider, model, draft_client=self.draft_client)
+            self.select_model(provider, model, back=back, notice=notice)
+        except ValueError as exc:
+            self.hint.set_text(str(exc))
+        finally:
+            self.pending = None
 
     def preview_context(self, provider, model):
         self.hint.set_text("Preparing local context estimate…")
