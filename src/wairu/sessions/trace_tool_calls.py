@@ -23,6 +23,20 @@ TOOL_CALL_LABELS = {
 RECENT_TOOL_CALLS = 128
 
 
+def validate_hook_observation(hook, kind):
+    phases = {"pre_tool": {"effect.started", "call.blocked"},
+              "post_tool": {"effect.succeeded", "effect.failed", "effect.detached", "effect.unconfirmed"}}
+    if (not isinstance(hook, dict) or set(hook) != {"phase", "state", "allowed", "elapsed_ns", "exit_code"}
+            or not isinstance(hook["phase"], str) or kind not in phases.get(hook["phase"], ())
+            or not isinstance(hook["state"], str) or hook["state"] not in {"passed", "nonzero", "timeout", "unavailable"}
+            or type(hook["allowed"]) is not bool or hook["allowed"] != (kind != "call.blocked")
+            or type(hook["elapsed_ns"]) is not int or not 0 <= hook["elapsed_ns"] < 2**63
+            or (hook["exit_code"] is not None and (type(hook["exit_code"]) is not int
+                                                   or not -2**31 <= hook["exit_code"] < 2**32))):
+        raise ValueError("Invalid tool hook observation")
+    return hook
+
+
 def observed_call(row):
     call = row.get("call")
     return call if row["kind"] in TOOL_CALL_LABELS and type(call) is int and 0 < call < 2**63 else None
@@ -55,12 +69,15 @@ class ToolTraceCall:
     tool: str = "other"
     last_observation: str = ""
     boundaries: dict[str, TraceBoundary | None] = field(default_factory=dict)
+    hooks: dict[str, dict] = field(default_factory=dict)
 
     def observe(self, row, gaps):
         self.last_observation = kind = row["kind"]
         if isinstance(tool := row.get("tool"), str) and tool in PUBLIC_TOOLS:
             self.tool = tool
         self.boundaries[kind] = TraceBoundary.read(row, gaps) if kind not in self.boundaries else None
+        if hook := row.get("hook"):
+            self.hooks[hook["phase"]] = hook
 
     def _interval(self, opening, endings):
         start = self.boundaries.get(opening)
@@ -83,15 +100,23 @@ class ToolTraceCall:
         return {
             "call": self.call, "tool": self.tool, "last_observation": self.last_observation,
             **self.timings(),
+            **({"hooks": list(self.hooks.values())} if self.hooks else {}),
         }
 
 
 def tool_call_timings(call: dict) -> list[str]:
-    return [
+    lines = [
         f"{label} · {value / 1_000_000:,.1f} ms"
         for key, label in (("approval_wait_ns", "Approval wait"), ("invocation_ns", "Invocation window"))
         if (value := call[key]) is not None
     ]
+    states = {"passed": "passed", "nonzero": "non-zero exit", "timeout": "timed out", "unavailable": "unavailable"}
+    for hook in call.get("hooks", ()):
+        phase = "Pre-tool guard" if hook["phase"] == "pre_tool" else "Post-tool hook"
+        decision = (" · tool allowed" if hook["allowed"] else " · tool denied") if hook["phase"] == "pre_tool" else ""
+        code = f" · exit {hook['exit_code']}" if hook["exit_code"] is not None else ""
+        lines.append(f"{phase} {states[hook['state']]}{decision}{code} · {hook['elapsed_ns'] / 1_000_000:,.1f} ms")
+    return lines
 
 
 def describe_tool_call(call: dict) -> str:

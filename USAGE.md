@@ -9559,20 +9559,30 @@ patches and supported native single-file edits can be selected by turn and
 operation in [`/diff`](#review-several-file-edits-together). Legacy snapshots live
 under `.wairu/undo`.
 
-**Lifecycle hooks (F3, opt-in)** — user shell commands under `[wairu.hooks]`,
-all optional and non-fatal (bounded by `timeout`):
+Configure lifecycle hooks as shell commands or argument lists under
+`[wairu.hooks]`. Each invocation is bounded by `timeout`.
 
 - `session_start` — once at session init (`WAIRU_SESSION_ID` in env);
-- `pre_tool` — before every tool; a non-zero exit **blocks** the tool;
-- `post_tool` — after every tool with a JSON result summary on stdin.
+- `pre_tool` checks tool invocations. A non-zero exit blocks the tool.
+- `post_tool` observes the result and reads its JSON summary on stdin.
 
 ```toml
 [wairu.hooks]
 session_start = "notify-send 'wairu session started'"
 pre_tool = ["/usr/local/bin/wairu-tool-guard"]
+require_pre_tool = true
 post_tool = "logger -t wairu-tool"
 timeout = 10
 ```
+
+With `require_pre_tool = true`, Lite and Darwin require an exit code of zero
+from the guard before invoking a tool. A missing guard, startup failure,
+or timeout blocks the call. Ordinary pre-tool hooks allow the call after
+a startup failure or timeout. Recorded Lite saves the tool result before
+starting its post-tool hook, so recovery can reuse the result after an
+interruption. Native traces show hook status, duration, exit code when
+available, and the guard's decision. Hook output and arguments stay out
+of that trace metadata.
 
 ## Configuration Reference
 
@@ -9617,7 +9627,7 @@ The supported keys are `wairu.interactive.tui` and `tui_backend`,
 | `[wairu.moderation]` | `enabled`, `provider`, `fail_safe`, `default_action`, `default_threshold`, `[wairu.moderation.thresholds]` |
 | `[wairu.budget]` | `warn_tokens`, `warn_usd` (one-shot usage alerts; 0 disables) |
 | `[wairu.project]` | `enabled`, `context_file`, `max_chars`, `git` (WAIRU.md injection + git awareness) |
-| `[wairu.hooks]` | `session_start`, `pre_tool`, `post_tool`, `timeout` (opt-in shell hooks) |
+| `[wairu.hooks]` | `session_start`, `pre_tool`, `require_pre_tool`, `post_tool`, `timeout` |
 | `[wairu.router]` | `enabled` (heuristic goal→tier routing) |
 | `[wairu.model_tiers]` | `fast` / `balanced` / `capable` = `{ provider, model }` |
 | `[wairu.grimoire]` | `enabled`, `repo_path`, `register_plugin_tools`, `register_prompt_registry`, procedural-selection knobs |

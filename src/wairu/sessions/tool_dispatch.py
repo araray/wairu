@@ -102,7 +102,7 @@ from wairu.sessions.editor_line_reader import (
     EditorLineReader,
     is_editor_line_reader,
 )
-from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR, build_post_tool_summary
+from wairu.sessions.hooks import check_pre_tool_hook, observe_post_tool_hook
 from wairu.sessions.mcp_output import (
     MCP_OUTPUT_VERSION, READ_MCP_OUTPUT, RecordedMCPOutputReader, compact_mcp_feedback, retain_mcp_output,
 )
@@ -4271,6 +4271,7 @@ class ToolDispatcher:
         pending: list[dict[str, Any]] = []
         provider_usage = []
         observed_activity: list[tuple[ObservedToolArguments, str]] = []
+        post_tool = []
         recorder = self._recorder
         ref = None
         definition, source = self._resolve_tool(call["name"], tool_entries)
@@ -4512,6 +4513,7 @@ class ToolDispatcher:
             (result,) = await self._execute_tool_round(
                 [call], tool_entries, advertised_names=advertised_names, tools_executed=executed,
                 pending_approvals=pending, receipts=receipts, step=step, trace_ref=ref, repeat_read=read_proof,
+                post_tool=post_tool,
             )
         elif key in receipts.effects:
             from wairu.plugins.swarm import LocalSwarm
@@ -4641,6 +4643,7 @@ class ToolDispatcher:
                     step=step,
                     trace_ref=ref,
                     observed_activity=observed_activity,
+                    post_tool=post_tool,
                 )
         instruction_target = {}
         if receipts.tracks_file_instructions and executed and tool_outcome_ok(call["name"], result):
@@ -4688,6 +4691,7 @@ class ToolDispatcher:
         reconciled = saved_result["result"].get("recovery") in (
             "post_image_observed", PATCH_OBSERVED, TERMINAL_ADOPTED, MANAGED_ADOPTED, SWARM_REVIEW_RECONCILED,
         )
+        hook = await observe_post_tool_hook(self._hooks, *post_tool[0]) if post_tool else None
         if recorder and ref is not None and saved_result["executed"] is True and saved_result["pending"] is None:
             link = {}
             if receipts.step_scoped and not reconciled:
@@ -4699,6 +4703,7 @@ class ToolDispatcher:
                 }
             recorder.tool_event(
                 "effect.succeeded" if tool_effect_ok(call["name"], saved_result["result"]) else "effect.failed", ref, **link,
+                **({"hook": hook.trace_fields("post_tool")} if hook is not None else {}),
             )
         # A recovered result has one authoritative link to its journal row.
         if recorder and reconciled:
@@ -4829,6 +4834,7 @@ class ToolDispatcher:
         trace_ref: int | None = None,
         repeat_read: dict | None = None,
         observed_activity: list[tuple[ObservedToolArguments, str]] | None = None,
+        post_tool: list | None = None,
     ) -> list[dict[str, Any]]:
         """Resolve, approve, and execute one round of tool calls.
 
@@ -5192,9 +5198,7 @@ class ToolDispatcher:
                 })
                 continue
 
-            # F3: the pre_tool hook may veto this execution (its own
-            # failures are non-fatal; only a deliberate non-zero exit
-            # blocks — see wairu.sessions.hooks).
+            # A configured hook can have external effects of its own.
             handler_owner = getattr(getattr(tool_def, "handler", None), "__self__", None)
             has_tool_hooks = self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)
             if handoff:
@@ -5351,15 +5355,19 @@ class ToolDispatcher:
             if job_wait_until is not None:
                 remaining = min(execution_arguments.get("wait_seconds", MAX_JOB_WAIT_SECONDS), job_wait_until - time.time())
                 execution_arguments = {**execution_arguments, "wait_seconds": max(0, remaining)}
-            if not planning_read and not await self._run_pre_tool_hook(tool_def, call["arguments"]):
+            name = str(tool_def.name)
+            risk = str(getattr(tool_def, "risk_level", "unknown"))
+            guard = None if planning_read else await check_pre_tool_hook(self._hooks, name, risk, call["arguments"])
+            pre_trace = {"hook": guard.trace_fields("pre_tool")} if guard is not None else {}
+            if guard is not None and not guard.allowed:
                 if recorder:
-                    recorder.tool_event("call.blocked", ref)
+                    recorder.tool_event("call.blocked", ref, **pre_trace)
                 await self._emit_tool_activity(call["name"], call["arguments"], "error")
                 round_results.append(
                     {
                         "tool_name": call["name"],
                         "call_id": call["id"],
-                        **tool_failure("denied", PRE_TOOL_BLOCKED_ERROR),
+                        **tool_failure("denied", guard.denial),
                     }
                 )
                 continue
@@ -5384,7 +5392,7 @@ class ToolDispatcher:
                             "proposal_sequence": receipts.step_sequences[step],
                             "approval_sequence": receipts.approval_sequences.get(key),
                         }
-                recorder.tool_event("effect.started", ref, **link)
+                recorder.tool_event("effect.started", ref, **link, **pre_trace)
             logger.info("Executing tool %s", tool_def.name)
             activity_started_ns = time.perf_counter_ns()
             activity_arguments = execution_arguments if tool_source is None else call["arguments"]
@@ -5516,12 +5524,18 @@ class ToolDispatcher:
                     retain_mcp_output, receipts, call["name"], tool_def.handler.mcp_contract, exec_result,
                     retain_inline=self._is_tool_allowed(READ_MCP_OUTPUT),
                 )
-            if not planning_read:
-                await self._run_post_tool_hook(tool_def, exec_result)
+            hook = None
+            if not planning_read and self._hooks and self._hooks.has_post_tool:
+                invocation = (name, risk, exec_result)
+                if post_tool is None:
+                    hook = await observe_post_tool_hook(self._hooks, *invocation)
+                else:
+                    post_tool.append(invocation)
             ok = tool_effect_ok(call["name"], exec_result)
             shell_exit = shell_exit_details(call["name"], exec_result)
             if recorder and receipts is None:
-                recorder.tool_event("effect.succeeded" if ok else "effect.failed", ref)
+                recorder.tool_event("effect.succeeded" if ok else "effect.failed", ref,
+                                    **({"hook": hook.trace_fields("post_tool")} if hook is not None else {}))
             activity = ObservedToolArguments(shell_exit or activity_arguments, time.perf_counter_ns() - activity_started_ns,
                                              exec_result.get("result"))
             status = "detached" if shell_detached(call["name"], exec_result) else "success" if ok else "error"
@@ -5742,42 +5756,6 @@ class ToolDispatcher:
                 }
             )
         return round_results
-
-    async def _run_pre_tool_hook(self, tool_def: Any, arguments: dict[str, Any]) -> bool:
-        """Run the configured ``pre_tool`` hook off the event loop (F3).
-
-        Returns ``False`` only when the hook deliberately blocked the tool
-        (non-zero exit); any hook infrastructure failure allows the tool.
-        """
-        if self._hooks is None or not self._hooks.has_pre_tool:
-            return True
-        try:
-            return await asyncio.to_thread(
-                self._hooks.run_pre_tool,
-                str(tool_def.name),
-                str(getattr(tool_def, "risk_level", "unknown")),
-                arguments,
-            )
-        except Exception as e:
-            logger.warning("pre_tool hook invocation failed: %s — tool allowed", e)
-            return True
-
-    async def _run_post_tool_hook(self, tool_def: Any, exec_result: dict[str, Any]) -> None:
-        """Run the configured ``post_tool`` hook off the event loop (F3).
-
-        Exit code and any failure are ignored (logged by the runner).
-        """
-        if self._hooks is None or not self._hooks.has_post_tool:
-            return
-        try:
-            await asyncio.to_thread(
-                self._hooks.run_post_tool,
-                str(tool_def.name),
-                str(getattr(tool_def, "risk_level", "unknown")),
-                build_post_tool_summary(str(tool_def.name), exec_result),
-            )
-        except Exception as e:
-            logger.warning("post_tool hook invocation failed: %s — ignored", e)
 
     async def _record_undo_snapshot(
         self,

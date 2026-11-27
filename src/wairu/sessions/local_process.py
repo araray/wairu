@@ -125,6 +125,7 @@ async def run_local_command(
     output_excerpt: bool = False,
     cwd: Path | None = None,
     env: dict[str, str] | None = None,
+    stdin_data: bytes | None = None,
     termination_grace: float = 0,
     on_started: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
@@ -135,10 +136,12 @@ async def run_local_command(
         "cwd": cwd, "env": env, "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE,
         "start_new_session": os.name == "posix",
     }
+    stdin = asyncio.subprocess.PIPE if stdin_data is not None else None
     if isinstance(command, str):
-        pending = loop.subprocess_shell(lambda: capture, command, stdin=None, **options)
+        pending = loop.subprocess_shell(lambda: capture, command, stdin=stdin, **options)
     else:
-        pending = loop.subprocess_exec(lambda: capture, *command, stdin=asyncio.subprocess.DEVNULL, **options)
+        pending = loop.subprocess_exec(lambda: capture, *command,
+                                       stdin=asyncio.subprocess.DEVNULL if stdin is None else stdin, **options)
     spawn = asyncio.create_task(pending)
     try:
         transport, _ = await asyncio.shield(spawn)
@@ -148,6 +151,11 @@ async def run_local_command(
         raise
 
     try:
+        if stdin_data is not None:
+            pipe = transport.get_pipe_transport(0)
+            if pipe is not None:
+                pipe.write(stdin_data)
+                pipe.close()
         if on_started is not None:
             on_started()
         await asyncio.wait_for(asyncio.shield(capture.closed), timeout_seconds)

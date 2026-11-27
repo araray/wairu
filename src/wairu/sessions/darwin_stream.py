@@ -48,6 +48,7 @@ from datetime import datetime, timezone
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Optional
 
+from wairu.sessions.hooks import check_pre_tool_hook, observe_post_tool_hook
 from wairu.sessions.tool_outcomes import (
     shell_detached,
     shell_exit_label,
@@ -77,9 +78,10 @@ class _HostToolCall:
     settled: bool = False
     ref: int | None = None
 
-    def event(self, kind: str) -> None:
+    def event(self, kind: str, *, hook=None) -> None:
         if self.trace is not None and self.ref is not None:
-            self.trace.tool_event(kind, self.ref)
+            fields = {"hook": hook} if hook is not None else {}
+            self.trace.tool_event(kind, self.ref, **fields)
 
 
 # The installed ToolManager stringifies results. Carry the host outcome
@@ -776,6 +778,7 @@ def _emit_outcome(
     execution: Optional[dict[str, Any]] = None,
     *,
     denied: bool = False,
+    hook=None,
 ) -> None:
     """Publish one outcome per invocation without tool arguments or output."""
     active = _host_tool_outcome.get()
@@ -784,16 +787,16 @@ def _emit_outcome(
         active.succeeded = ok or detached
         active.settled = True
         if not approved:
-            active.event("call.denied" if denied else "call.blocked")
+            active.event("call.denied" if denied else "call.blocked", hook=hook)
         elif detached:
-            active.event("effect.detached")
+            active.event("effect.detached", hook=hook)
         elif execution is not None and (
             shell_result_summary(name, execution).get("state") == "unconfirmed"
             or execution.get("error_code") == "outcome_unknown"
         ):
-            active.event("effect.unconfirmed")
+            active.event("effect.unconfirmed", hook=hook)
         else:
-            active.event("effect.succeeded" if ok else "effect.failed")
+            active.event("effect.succeeded" if ok else "effect.failed", hook=hook)
     if on_outcome is None:
         return
 
@@ -931,23 +934,12 @@ def build_darwin_tool_handler(
         if effects is not None:
             effects.check(name, arguments)
 
-        # 2. pre_tool — the operator's deterministic veto, before paying for
-        # remote moderation.  Only a deliberate block (falsy return) stops
-        # the tool; hook infrastructure failures allow it.
+        # Run the local guard before remote moderation or an approval.
         runner = hooks() if hooks is not None else None
-        if runner is not None and getattr(runner, "has_pre_tool", False):
-            try:
-                allowed = await asyncio.to_thread(
-                    runner.run_pre_tool, name, risk, deepcopy(arguments)
-                )
-            except Exception as exc:
-                logger.warning("pre_tool hook invocation failed: %s — tool allowed", exc)
-                allowed = True
-            if not allowed:
-                from wairu.sessions.hooks import PRE_TOOL_BLOCKED_ERROR
-
-                _emit_outcome(on_outcome, name, False, False)
-                raise RuntimeError(f"Tool '{name}' {PRE_TOOL_BLOCKED_ERROR}")
+        pre_tool = await check_pre_tool_hook(runner, name, risk, deepcopy(arguments)) if runner is not None else None
+        if pre_tool is not None and not pre_tool.allowed:
+            _emit_outcome(on_outcome, name, False, False, hook=pre_tool.trace_fields("pre_tool"))
+            raise RuntimeError(f"Tool '{name}' {pre_tool.denial}")
 
         # 3. Moderation — never ask a human/policy to approve a call
         # moderation would block anyway.  Fail-safe (enabled + gateway error
@@ -996,7 +988,7 @@ def build_darwin_tool_handler(
             receipt = await effects.begin(name, arguments, None if tool_hooks else preview)
         if active is not None:
             active.effect_started = True
-            active.event("effect.started")
+            active.event("effect.started", hook=pre_tool.trace_fields("pre_tool") if pre_tool is not None else None)
         if receipt is not None and _is_builtin_shell(tool_def) and tool_def.execution_target != "remote":
             from wairu.plugins.builtin.shell import shell_exit_receipt
 
@@ -1026,20 +1018,9 @@ def build_darwin_tool_handler(
                 logger.debug("Darwin tool result recorder failed: %s", exc)
 
         # 7. post_tool — observational; exit code and failures ignored.
-        if runner is not None and getattr(runner, "has_post_tool", False):
-            try:
-                from wairu.sessions.hooks import build_post_tool_summary
-
-                await asyncio.to_thread(
-                    runner.run_post_tool,
-                    name,
-                    risk,
-                    build_post_tool_summary(name, {**result, "success": ok}),
-                )
-            except Exception as exc:
-                logger.warning("post_tool hook invocation failed: %s — ignored", exc)
-
-        _emit_outcome(on_outcome, name, True, ok, result)
+        post_tool = await observe_post_tool_hook(runner, name, risk, {**result, "success": ok})
+        _emit_outcome(on_outcome, name, True, ok, result,
+                      hook=post_tool.trace_fields("post_tool") if post_tool is not None else None)
         if ok or shell_detached(name, result):
             return structured
         if not returned:

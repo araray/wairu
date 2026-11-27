@@ -60,6 +60,7 @@ from wairu.sessions.trace_liveness import WRITER_LOCK, hold_writer_lock
 from wairu.sessions.trace_provider import ProviderProjection, provider_fields, validate_scope
 from wairu.sessions.trace_tool_calls import (
     RECENT_TOOL_CALLS, ToolTraceCall, describe_tool_call, observed_call, tool_call_timings,
+    validate_hook_observation,
 )
 from wairu.sessions.trace_worker_inputs import validate_worker_input_basis, worker_input_matches
 
@@ -593,6 +594,7 @@ class TraceRecorder:
         self, kind: str, call: int, *, journal_seq: int | None = None, step: int | None = None,
         tool: str | None = None, proposal_sequence: int | None = None, approval_sequence: int | None = None,
         effect_sequence: int | None = None,
+        hook: dict | None = None,
     ):
         fields = {}
         if self._turn and journal_seq is not None:
@@ -603,6 +605,8 @@ class TraceRecorder:
                 fields["approval_sequence"] = approval_sequence
             if effect_sequence is not None:
                 fields["effect_sequence"] = effect_sequence
+        if hook is not None:
+            fields["hook"] = validate_hook_observation(hook, kind)
         self._event(kind, attempt=self._attempt, call=call, **fields)
 
     def receipt(self, kind: str, journal_seq: int) -> None:
@@ -892,7 +896,12 @@ class TraceProjection:
                     raise ValueError("Invalid council pause cursor")
                 item["late_at"] = row["late_at"]
         self.gaps += number - self.seq - 1
-        if (call := observed_call(row)) is not None:
+        call = observed_call(row)
+        if "hook" in row:
+            if call is None:
+                raise ValueError("Tool hook observations require a call number")
+            validate_hook_observation(row["hook"], kind)
+        if call is not None:
             if call not in self.tool_calls:
                 if len(self.tool_calls) >= RECENT_TOOL_CALLS:
                     del self.tool_calls[next(iter(self.tool_calls))]
