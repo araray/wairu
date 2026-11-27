@@ -236,7 +236,8 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
     assert len(script.requests) == members + 2
 
 
-def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatch):
+@pytest.mark.parametrize("git_review", [False, True], ids=["typed-assignment", "whole-git-change"])
+def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatch, git_review):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -246,6 +247,20 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
 
     assignment = "Check the parser boundary.\n\nCite one regression test."
     findings = ("The parser skips an empty token.", "The parser keeps its final separator.")
+    if git_review:
+        from wairu.sessions.swarm_changes import capture_git_assignments
+
+        first, second = tmp_path / "parser.py", tmp_path / "consumer.py"
+        first.write_text("old parser\n")
+        second.write_text("old consumer\n")
+        replacement.git(tmp_path, "init", "-q")
+        replacement.git(tmp_path, "add", "parser.py", "consumer.py")
+        replacement.git(tmp_path, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                        "commit", "-qm", "base")
+        first.write_text("new parser\n")
+        second.write_text("new consumer\n")
+        [assignment] = asyncio.run(capture_git_assignments(tmp_path, "HEAD", together=True)).values()
+        assert "+new parser" in assignment and "+new consumer" in assignment
 
     class Review(Script):
         def __init__(self, index):
@@ -276,9 +291,13 @@ def test_avui_compares_models_on_the_same_guided_assignment(tmp_path, monkeypatc
         command = [str(entry), "--config", str(profile), "run", "--session", "owner"]
         with Peer(command, env, tmp_path, 65, tmp_path / "compare-models.log") as peer:
             peer.terminal(b"Enter sends")
-            peer.send((f"/swarm launch --compare-models --model deepseek:{replacement.MODEL} --role {ROLE}\r").encode())
+            verb = "/review" if git_review else "/swarm launch"
+            peer.send((f"{verb} --compare-models --model deepseek:{replacement.MODEL} --role {ROLE}\r").encode())
             peer.terminal(b"F3 add model")
-            peer.send(b"\x1b[200~" + assignment.encode() + b"\x1b[201~")
+            if git_review:
+                first.write_text("later working copy\n")
+            else:
+                peer.send(b"\x1b[200~" + assignment.encode() + b"\x1b[201~")
             peer.send(b"\r")
             peer.terminal(b"Choose 2 to 128 model routes")
             peer.send(b"\x1bOR")  # F3

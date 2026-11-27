@@ -217,6 +217,7 @@ def run_swarm(
                                          help="Give read-only workers a workspace keyword index."),
     changes: str | None = typer.Option(None, "--changes", metavar="BASE[..HEAD]",
                                       help="Create one review assignment per tracked Git change."),
+    together: bool = typer.Option(False, "--together", help="Review the selected Git patch as one cross-file change."),
     change_path: list[str] = typer.Option([], "--change-path", help="Restrict Git changes to a literal workspace path."),
     review: str | None = typer.Option(None, "--review", help="Set the review focus for Git changes."),
     model: list[str] = typer.Option([], "--model", metavar="INSTANCE:MODEL",
@@ -238,8 +239,8 @@ def run_swarm(
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         if sum((manifest is not None, changes is not None, bool(task))) > 1:
             raise ValueError("Choose --task, --manifest or --changes.")
-        if changes is None and (change_path or review is not None):
-            raise ValueError("--change-path and --review require --changes.")
+        if changes is None and (change_path or review is not None or together):
+            raise ValueError("--change-path, --review and --together require --changes.")
         if worktree and (not task or compare_models):
             raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments.")
         if member_role and (not task or compare_models or preset is not None or role is not None):
@@ -280,7 +281,9 @@ def run_swarm(
             if changes is not None:
                 from wairu.sessions.swarm_changes import capture_git_assignments
 
-                assignments = asyncio.run(capture_git_assignments(Path(workspace), changes, paths=change_path, focus=review))
+                assignments = asyncio.run(capture_git_assignments(
+                    Path(workspace), changes, paths=change_path, focus=review, together=together,
+                ))
                 task = list(assignments.values())
                 description = "Git change review"
             args = {"description": "Model comparison" if compare_models else description,

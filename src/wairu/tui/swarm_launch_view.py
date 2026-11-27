@@ -14,6 +14,7 @@ from avui.widgets import AgentComposer, AgentComposerConfig, Label, Stack, TextB
 from wairu.exceptions import ConfigurationError
 from wairu.host.job_access import plain_output
 from wairu.repl.startup_route import StartupRoute
+from wairu.sessions.swarm_assignments import display_assignment_text
 from wairu.sessions.swarm_submissions import comparison_routes
 from wairu.tui.trace_browser import TraceEntryList
 
@@ -110,6 +111,9 @@ class SwarmLaunchView(Stack):
             label = f"Index {index} · F11 changes" if index else "F11 chooses a keyword index"
         self.index_label.set_text(plain_output(label))
         if self.launch.change_assignments:
+            if self.launch.flags.together:
+                self.guidance.set_text("Captured complete Git change · F2 then F8 to inspect the patch")
+                return
             retain = "Keep one file" if self.launch.flags.compare_models else "Remove rows to skip files"
             self.guidance.set_text(f"Captured Git changes · {retain} · F2 then F8 to inspect a patch")
             return
@@ -221,12 +225,12 @@ class SwarmLaunchView(Stack):
         self._show_page(self.options, self.roster)
 
     def _open_patch(self, index):
-        prompt = self.launch.change_assignments[self.worker_tasks[index]]
+        prompt = display_assignment_text(self.launch.change_assignments[self.worker_tasks[index]])
         patch = TextView(WidgetConfig("swarm-git-patch-text", focusable=True),
-                         TextBuffer(TextBufferConfig(max_lines=49152, max_line_bytes=49152)))
+                         TextBuffer(TextBufferConfig(max_lines=prompt.count("\n") + 1, max_line_bytes=len(prompt.encode()))))
         patch.set_wrap(TextWrap.CHAR)
         patch.set_selectable(True)
-        patch.set_text(plain_output(prompt))
+        patch.set_text(prompt)
         panel = Stack(Label("Captured Git assignment"), patch, Label("↑↓ Scroll · Esc workers"), id="swarm-git-patch")
         panel.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
         self.tree.mount(self, panel)

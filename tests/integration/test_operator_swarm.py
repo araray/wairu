@@ -139,11 +139,12 @@ def test_member_timeout_preserves_siblings_and_limits_selected_retry(tmp_path):
             script.release.set()
 
 
-@pytest.mark.parametrize(("committed", "paths", "compare"), [
-    (False, ("alpha", "beta"), False), (True, ("alpha", "beta"), False),
-    (False, ("alpha",), False), (True, ("alpha",), True),
+@pytest.mark.parametrize(("committed", "paths", "compare", "together"), [
+    (False, ("alpha", "beta"), False, False), (True, ("alpha", "beta"), False, False),
+    (False, ("alpha",), False, False), (True, ("alpha",), True, False),
+    pytest.param(False, ("alpha", "beta"), True, True, id="whole-change"),
 ])
-def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths, compare):
+def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths, compare, together):
     pytest.importorskip("openai")
     from benchmarks import replacement
 
@@ -175,11 +176,16 @@ def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths
     class PatchReviews(DirectReviews):
         def answer(self, body):
             prompt = body["messages"][-1]["content"]
-            path, marker = ("alpha", "+staged alpha") if '"alpha.txt"' in prompt else ("beta", "-old beta")
-            assert marker in prompt and base in prompt and "Check the exceptional inputs" in prompt
+            if together:
+                path = "whole change"
+                assert "+staged alpha" in prompt and "-old beta" in prompt and "interactions between files" in prompt
+            else:
+                path, marker = ("alpha", "+staged alpha") if '"alpha.txt"' in prompt else ("beta", "-old beta")
+                other = "beta" if path == "alpha" else "alpha"
+                assert marker in prompt and f"{other}.txt" not in prompt
+            assert base in prompt and "Check the exceptional inputs" in prompt
             assert "diff --git" in prompt and "Patch SHA-256" in prompt and "later working copy" not in prompt
-            other = "beta" if path == "alpha" else "alpha"
-            assert f"{other}.txt" not in prompt and "excluded change" not in prompt and "untracked content" not in prompt
+            assert "excluded change" not in prompt and "untracked content" not in prompt
             if (committed and path == "beta") or (compare and body["model"] == "deepseek-v4-pro"):
                 assert body["model"] == "deepseek-v4-pro" and body["reasoning_effort"] == "high"
             else:
@@ -191,14 +197,14 @@ def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths
         env, _ = replacement.configure("wairu", tmp_path, endpoint)
         path_arguments = [argument for path in paths for argument in ("--change-path", f"{path}.txt")]
         model_arguments = ["--model", f"deepseek:{replacement.MODEL}"]
-        if committed:
+        if committed or together:
             model_arguments.extend(["--model", "deepseek:deepseek-v4-pro?effort=high"])
         if compare:
             model_arguments.append("--compare-models")
         status, expired, output, error = replacement.invoke(
             Path(sys.executable).with_name("wairu"),
             ["--config", str(tmp_path / "wairu.toml"), "swarm", "run", "--changes", comparison,
-             *model_arguments, *path_arguments, "--review", "Check the exceptional inputs"],
+             *(["--together"] if together else []), *model_arguments, *path_arguments, "--review", "Check the exceptional inputs"],
             env, workspace, 45,
         )
         assert not expired and status == 0, error.decode(errors="replace")
@@ -206,7 +212,8 @@ def test_cli_git_review_gives_workers_the_exact_patch(tmp_path, committed, paths
         assert report["state"] == "completed" and len(report["members"]) == (2 if compare else len(paths))
         assert report.get("model_comparison", False) is compare
         if compare:
-            assert observed == {("alpha", replacement.MODEL), ("alpha", "deepseek-v4-pro")}
+            group = "whole change" if together else "alpha"
+            assert observed == {(group, replacement.MODEL), (group, "deepseek-v4-pro")}
             assert report["members"][0]["item"] == report["members"][1]["item"]
         else:
             assert {path for path, _ in observed} == set(paths)

@@ -767,6 +767,19 @@ class WairuAvui:
                 return
             parts = command.split(maxsplit=2)
             self.inspection = asyncio.create_task(self._open_swarm_roster(parts[2] if len(parts) == 3 else ""))
+        elif token == "review":
+            from wairu.repl.swarm_launch import review_launch_arguments
+
+            if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
+                done(False, "Close the current inspection before opening a Git review")
+                return
+            try:
+                _, *parts = command.split(maxsplit=1)
+                args = review_launch_arguments(parts[0] if parts else "")
+            except ValueError as exc:
+                done(False, str(exc))
+                return
+            self.inspection = asyncio.create_task(self._operator_swarm("launch", args))
         elif token == "swarm" and command.lower().split()[1:2] in (
             ["assignment"], ["commit"], ["compare"], ["diff"], ["find"], ["launch"], ["follow"], ["retry"], ["status"], ["result"],
         ):

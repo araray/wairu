@@ -2130,6 +2130,24 @@ class REPLCommandHandler:
         return True
 
     @command(
+        "review", options=("--budget", "--change-path", "--compare-models", "--focus", "--model", "--preset", "--watch"),
+        help=("Review the complete tracked Git change. AVUI opens a draft with the captured patch.\n"
+              "/review [BASE[..HEAD]] [--change-path PATH ...] [--focus TEXT]\n"
+              "Defaults to worktree changes against HEAD. Use --compare-models and repeat --model INSTANCE:MODEL "
+              "to send the same patch to independent reviewers."),
+    )
+    async def _cmd_review(self, args: str) -> bool:
+        from wairu.repl.swarm_launch import operator_swarm_command, review_launch_arguments
+
+        try:
+            report = await operator_swarm_command(self.session, "launch", review_launch_arguments(args))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            console.print(Text(_escape_terminal_controls(str(exc)), style="yellow"))
+        else:
+            console.print(Text(report))
+        return True
+
+    @command(
         "swarm",
         help=(
             "Review with parallel workers. In AVUI, /swarm opens the swarm list.\n"
@@ -2137,6 +2155,7 @@ class REPLCommandHandler:
             "/swarm launch --manifest PATH [--preset NAME]\n"
             "A manifest can assign managed worktree IDs through member_worktrees.\n"
             "/swarm launch --changes BASE[..HEAD] [--change-path PATH ...] [--review FOCUS]\n"
+            "Add --together to keep the whole patch in one review assignment. /review uses this mode.\n"
             "Add --watch to follow the queued launch and open its roster in AVUI.\n"
             '/swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE]\n'
             "Use --worktree POSITION=ASSIGNMENT_ID to give a fresh assignment its own managed checkout. Positions start at 1.\n"

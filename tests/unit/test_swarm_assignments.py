@@ -2,6 +2,7 @@ import hashlib
 import json
 import subprocess
 
+import pytest
 from typer.testing import CliRunner
 
 from wairu.cli.commands.swarm import app
@@ -11,7 +12,8 @@ from wairu.sessions.swarm_receipts import SwarmReceipts
 from wairu.sessions.swarm_view import swarm_batch_report
 
 
-async def test_git_assignment_pages_reopen_the_admitted_patch_after_the_checkout_changes(tmp_path, monkeypatch):
+@pytest.mark.parametrize("together", [False, True], ids=["per-file", "complete-change"])
+async def test_git_assignment_pages_reopen_the_admitted_patch_after_the_checkout_changes(tmp_path, monkeypatch, together):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
@@ -26,7 +28,24 @@ async def test_git_assignment_pages_reopen_the_admitted_patch_after_the_checkout
                     "commit", "-qm", "original"], check=True)
     source.write_text("fixture = 1\n" * 500 + "# captured end\x1b[7m\n")
     sibling.write_text("other change\n")
-    assignments = list((await capture_git_assignments(workspace, "HEAD")).values())
+    assignments = list((await capture_git_assignments(workspace, "HEAD", together=together)).values())
+    assert len(assignments) == (1 if together else 2)
+    assert ("+other change" in assignments[0]) is together
+    if together:
+        from wairu.sessions import swarm_changes
+
+        read = swarm_changes.read_git_output
+
+        async def change_during_capture(*args, **kwargs):
+            captured = await read(*args, **kwargs)
+            if "--patch" in args:
+                source.write_text("# new content with the same Git status\n")
+            return captured
+
+        with monkeypatch.context() as drift:
+            drift.setattr(swarm_changes, "read_git_output", change_during_capture)
+            with pytest.raises(ValueError, match="Git patch changed during capture"):
+                await capture_git_assignments(workspace, "HEAD", together=True)
     batch = SwarmReceipts(default_journal(), str(workspace), "owner")
     await batch.record("open", "batch.opened", {
         "version": 1, "session_id": batch.parent, "description": "Frozen change review", "items": assignments,

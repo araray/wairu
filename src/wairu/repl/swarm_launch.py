@@ -217,6 +217,7 @@ LAUNCH_OPTIONS = {
     "--manifest": (1, False, "Read assignments from a local manifest"),
     "--compare-models": (0, False, "Give several model routes the same read-only assignment"),
     "--changes": (1, False, "Capture tracked changes against BASE or between BASE..HEAD"),
+    "--together": (0, False, "Review the selected Git patch as one cross-file change"),
     "--change-path": (1, True, "Include a literal path or directory in a Git change review"),
     "--review": (1, False, "Set the review focus for a Git change review"),
     "--budget": (1, False, "Use a workspace spending budget"),
@@ -265,8 +266,8 @@ def _launch_flags(arguments):
     if flags.changes is not None:
         if manifest_selected or flags.task or flags.continue_worker:
             raise ValueError("Use --changes with its generated assignments, or choose manual assignments.")
-    elif flags.change_path or flags.review is not None:
-        raise ValueError("--change-path and --review require --changes.")
+    elif flags.change_path or flags.review is not None or flags.together:
+        raise ValueError("--change-path, --review and --together require --changes.")
     if flags.preset is not None and (flags.model or flags.role is not None):
         raise ValueError("Choose a swarm preset or explicit model and role fields")
     if flags.compare_models:
@@ -281,6 +282,14 @@ def _launch_flags(arguments):
 
         flags.member_timeout = parse_member_timeout(flags.member_timeout)
     return flags
+
+
+def review_launch_arguments(arguments):
+    """Use the shared Git review launcher for the /review operator command."""
+    terms = shlex.split(arguments)
+    base = terms.pop(0) if terms and not terms[0].startswith("-") else "HEAD"
+    flags = [term.replace("--focus", "--review", 1) if term.partition("=")[0] == "--focus" else term for term in terms]
+    return shlex.join(["--changes", base, "--together", *flags])
 
 
 class OperatorSwarmLaunch:
@@ -323,6 +332,7 @@ class OperatorSwarmLaunch:
 
             self.change_assignments = await capture_git_assignments(
                 self.workspace, self.flags.changes, paths=self.flags.change_path or (), focus=self.flags.review,
+                together=self.flags.together,
             )
 
     def models_for(self, count):

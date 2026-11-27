@@ -24,6 +24,10 @@ def _split_pages(text):
     return tuple(pages) or ("",)
 
 
+def display_assignment_text(text):
+    return "".join(char if char.isprintable() or char in "\n\t" else ascii(char)[1:-1] for char in text)
+
+
 @dataclass(frozen=True)
 class WorkerAssignment:
     batch: str
@@ -41,8 +45,7 @@ class WorkerAssignment:
         }
 
     def display(self, page):
-        text = self.record(page)["text"]
-        return "".join(char if char.isprintable() or char in "\n\t" else ascii(char)[1:-1] for char in text)
+        return display_assignment_text(self.record(page)["text"])
 
     def coordinates(self, page):
         return (f"batch {self.batch} · member {self.ordinal} · admission #1\n"
