@@ -180,6 +180,51 @@ async def test_copy_reads_completed_history_during_an_active_stream(monkeypatch)
         await run
 
 
+@pytest.mark.parametrize("when", ["sealing", "streaming", "force-exit"])
+async def test_quit_can_drain_the_current_turn_without_admitting_another(when):
+    from types import SimpleNamespace
+
+    release = asyncio.Event()
+    receipt = SimpleNamespace(closed=None, archived=None, sealing_reply=when == "sealing", exit_after_reply=False)
+
+    class Parent(ReviewSession):
+        async def _chat(self, prompt):
+            self.ui.recorded_turn_preparing(receipt)
+            await self.ui.recorded_turn_started(receipt)
+            self.ui.token("The model answer.")
+            await release.wait()
+            receipt.closed = {"response": "The model answer."}
+            self.ui.assistant_message(receipt.closed["response"])
+            return True
+
+    backend = HeadlessBackend(HeadlessConfig(Size(84, 24)))
+    host = WairuAvui(Parent(), backend)
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: host.surface.tree is not None)
+        host.composer.set_text("A question")
+        assert host.composer.submit()
+        await wait_for(lambda: host.streaming_block is not None)
+        host.composer.set_text("/quit" if when == "sealing" else "/quit --after-turn")
+        assert host.composer.submit()
+        await wait_for(lambda: host._quit_wait is not None)
+        assert receipt.exit_after_reply is (when == "sealing")
+        assert not host.turn.done() and not run.done() and not host._idle_for_prompt()
+        if when == "force-exit":
+            await wait_for(lambda: not host.composer.submission_pending)
+            host.composer.set_text("/quit")
+            assert host.composer.submit()
+        else:
+            release.set()
+        await asyncio.wait_for(run, 5)
+        assert (receipt.closed is None) is (when == "force-exit")
+    finally:
+        if not run.done():
+            release.set()
+            host.app.stop(reason="test complete")
+            await run
+
+
 async def test_ctrl_c_copies_selected_draft_then_stops_the_turn_and_confirms_quit(monkeypatch):
     from avui.runtime import EventEmitter, VirtualClock
 

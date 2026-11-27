@@ -2,6 +2,7 @@
 
 import json
 import sys
+import time
 from pathlib import Path
 from threading import Event, Lock
 
@@ -136,6 +137,65 @@ def test_avui_status_and_usage_are_read_only_through_dispatch_approval_and_resta
             assert peer.process.wait(timeout=10) == 0
 
     assert source.read_text() == fixture.EXPECTED and not model.failures and len(model.requests) == 2
+
+
+def test_avui_quit_waits_for_a_final_answer_being_recorded(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer
+
+    from tests.integration.test_repl_route_picker import Script
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    host = """
+import asyncio
+import sys
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+write = CodingReceipts.add
+started = Path(sys.argv.pop(1))
+ready = Path(sys.argv.pop(1))
+
+async def wait_to_write(self, kind, key, **body):
+    if kind == 'turn.closed':
+        started.write_text(self.id)
+        while not ready.exists():
+            await asyncio.sleep(.01)
+    return await write(self, kind, key, **body)
+
+CodingReceipts.add = wait_to_write
+main()
+"""
+    started, ready = tmp_path / "sealing", tmp_path / "allow-seal"
+    model = Script()
+    with fixture.serve(model) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share" / "tiktoken"))
+        command = [sys.executable, "-B", "-c", host, str(started), str(ready), "--config", str(tmp_path / "wairu.toml"),
+                   "run", "--engine", "lite", "--provider", "deepseek", "--model", fixture.MODEL, "--session", "owner",
+                   "--record-turns", "--tui-backend", "avui"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        with Peer(command, env, tmp_path, 45, tmp_path / "quitting.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(b"Reply with the fixture answer.\r")
+            peer.terminal(b"Wairu route verified.")
+            deadline = time.monotonic() + 5
+            while not started.is_file():
+                assert time.monotonic() < deadline, "The reply did not reach its local close write"
+                time.sleep(.02)
+            turn = CodingReceipts(journal, str(tmp_path), started.read_text(), parent="owner")
+            peer.send(b"/quit\r")
+            peer.terminal(b"Saving the completed turn")
+            turn.load()
+            assert turn.closed is None and peer.process.poll() is None
+            ready.touch()
+            assert peer.process.wait(timeout=10) == 0
+        turn.load()
+        assert turn.closed["response"] == "Wairu route verified."
+    assert len(model.requests) == 1 and not model.failures
 
 
 def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatch):

@@ -1922,6 +1922,7 @@ class REPLSession:
                     if incomplete:
                         pause_followups(db, receipts.workspace, receipts.parent)
 
+                receipts.sealing_reply = True
                 try:
                     await receipts.add(
                         "turn.closed", "", turn_id=receipts.id, session_id=self.llmcore_session_id, **answer,
@@ -1934,7 +1935,11 @@ class REPLSession:
                         before_insert=close_turn if receipts.steering_enabled or incomplete else None,
                     )
                 except SteeringAdvanced:
+                    if receipts.exit_after_reply:
+                        return ""
                     continue
+                finally:
+                    receipts.sealing_reply = False
                 for notice in recorded_reply_notices(receipts.closed):
                     self._recorded_notice(notice)
                 if receipts.planning and (await self._session_plan()).get("turn") == receipts.id:

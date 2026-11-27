@@ -140,6 +140,7 @@ class WairuAvui:
     def __init__(self, session: Any, backend: Any = None) -> None:
         self.session = session
         self._closing = False
+        self._quit_wait: asyncio.Task | None = None
         self.app = Application(id="wairu", title="Wairu", backend=backend)
         self.model = AgentTranscriptModel()
         self.transcript = AgentTranscript(
@@ -182,7 +183,7 @@ class WairuAvui:
         self.surface.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
         self.app.set_root(InterruptSurface(
             self.surface, interrupt=self._interrupt_foreground, notice=self.notices.announce,
-            quit_terminal=lambda: self.app.stop(reason="quit confirmed"),
+            quit_terminal=self._request_exit,
         ))
         self.picker = None
         self._council_origin = None
@@ -482,8 +483,12 @@ class WairuAvui:
             self.error("Use /help auth for key setup. Only enter the key at the hidden prompt.")
             done(False, "Use the hidden key prompt")
             return
-        if command == "/quit":
-            self.app.stop(reason="operator quit")
+        if token in {"quit", "exit", "q"}:
+            args = command.split()[1:]
+            if args not in ([], ["--after-turn"]):
+                done(False, "Use /quit or /quit --after-turn.")
+                return
+            self._request_exit(after_turn=bool(args))
         elif command == "/cancel":
             self._request_cancel(done)
             return
@@ -1083,6 +1088,28 @@ class WairuAvui:
     def _interrupt_result(self, accepted, message):
         if not accepted:
             self.notices.announce(message, NotificationSeverity.WARNING)
+
+    def _request_exit(self, *, after_turn=False):
+        if self._quit_wait is not None:
+            if not after_turn:
+                self.app.stop(reason="exit requested again")
+            return
+        owner, target = self.turn, self._recorded_turn
+        sealing = (target is not None and target.owner is owner
+                   and (target.receipts.sealing_reply or target.receipts.closed is not None))
+        if owner is None or owner.done() or not (after_turn or sealing):
+            self.app.stop(reason="operator quit")
+            return
+        if sealing and not after_turn:
+            target.receipts.exit_after_reply = True
+        self._closing = True
+        message = "Quitting after the current turn" if after_turn else "Saving the completed turn"
+        self.notices.announce(f"{message} · /quit exits now")
+        self._quit_wait = asyncio.create_task(self._exit_when_settled(owner, timeout=None if after_turn else 2.0))
+
+    async def _exit_when_settled(self, owner, *, timeout):
+        await asyncio.wait({owner}, timeout=timeout)
+        self.app.stop(reason="operator quit after turn")
 
     def _request_cancel(self, done):
         if self.recipe_review.is_open:
@@ -3903,6 +3930,9 @@ class WairuAvui:
             await self.app.run_until_stopped()
         finally:
             self._closing = True
+            if self._quit_wait is not None:
+                self._quit_wait.cancel()
+                await asyncio.gather(self._quit_wait, return_exceptions=True)
             await self.composer.shutdown_editor()
             self._cancel_prediction()
             if self._prediction_task is not None:

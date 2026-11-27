@@ -468,9 +468,13 @@ class REPLCommandHandler:
         ]
         return "\n".join(lines)
 
-    @command("quit", aliases=("exit", "q"), help="Exit Wairu")
+    @command("quit", aliases=("exit", "q"), options=("--after-turn",),
+             help="Exit Wairu. /quit --after-turn waits for the current turn in AVUI.")
     async def _cmd_quit(self, args: str) -> bool:
         """Exit the REPL."""
+        if args.strip() not in ("", "--after-turn"):
+            console.print("Use /quit or /quit --after-turn.")
+            return True
         console.print("[dim]Goodbye![/dim]")
         return False  # Signal to exit
 

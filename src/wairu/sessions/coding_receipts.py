@@ -424,6 +424,8 @@ class CodingReceipts(JournalWriter):
     ) -> None:
         super().__init__(journal, workspace, parent, self.stream_category, stream)
         self._on_receipt = on_receipt
+        self.sealing_reply = False
+        self.exit_after_reply = False
         self._reset_projection()
 
     def _reset_projection(self) -> None:
