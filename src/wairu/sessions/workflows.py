@@ -9,9 +9,9 @@ import time
 import uuid
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from wairu.personas import default_persona_name, resolve_persona
-from wairu.plugins.builtin.files import FilesPlugin
 from wairu.plugins.registry import workspace_plugin_config
 from wairu.plugins.rune_catalog import RuneCatalog
 from wairu.plugins.text_edits import file_revision
@@ -37,7 +37,7 @@ from wairu.sessions.schedule_rules import local_owner_uid
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.tool_artifacts import RETENTION_SECONDS, artifact_directory, read_artifact
-from wairu.sessions.tool_dispatch import execute_tool, tool_outcome_ok
+from wairu.sessions.tool_outcomes import tool_outcome_ok
 from wairu.sessions.workflow_artifacts import artifact_state, prepare_present, run_present
 from wairu.sessions.workflow_councils import prepare_council, run_council
 from wairu.sessions.workflow_discovery import (
@@ -107,6 +107,9 @@ from wairu.sessions.workflow_programs import (
 )
 from wairu.sessions.workflow_swarms import prepare_review, review_policy, run_review
 
+if TYPE_CHECKING:
+    from wairu.plugins.builtin.files import FilesPlugin
+
 CATEGORY = "workflow"
 YIELDED = "workflow.yielded"
 WORKER_BLOCKED = "workflow.worker_blocked"
@@ -120,6 +123,13 @@ _SEARCH_REVOKED = "ranked_search_revoked"
 _MAX_READ_CHARS = 8192
 _MAX_DIFF_BYTES = 64 * 1024
 _MAX_SOURCE_BYTES = 16 * 1024 * 1024
+
+
+async def execute_tool(tool_def, arguments, *, retry_policy=None):
+    """Load the tool runtime only when a workflow invokes a tool."""
+    from wairu.sessions.tool_dispatch import execute_tool as dispatch
+
+    return await dispatch(tool_def, arguments, retry_policy=retry_policy)
 
 
 class WorkflowTools:
@@ -172,6 +182,8 @@ class WorkflowTools:
 
     @classmethod
     async def load(cls, root: Path, config: dict) -> WorkflowTools:
+        from wairu.plugins.builtin.files import FilesPlugin
+
         section = config.get("wairu", {})
         settings = workspace_plugin_config(section.get("plugins")).get("files", {})
         directories = await asyncio.to_thread(

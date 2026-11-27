@@ -126,7 +126,7 @@ async def test_native_swarm_offer_keeps_its_git_comparison_and_refuses_drift(tmp
     store = Workflows(SessionJournal(tmp_path / "journal"), root)
     authority = {
         "instance": "fixture", "provider": "fixture", "model": "review-model", "destination_revision": "a" * 64,
-        "budget": "budget", "target": "target", "store": "store", "output_limit": 40,
+        "budget": "budget", "target": "fixture:review-model#fixture", "store": "store", "output_limit": 40,
     }
     definition = plan(host, [
         compare(base, head),

@@ -6,8 +6,6 @@ import asyncio
 import json
 from pathlib import Path
 
-from wairu.plugins.builtin.subagents import SubagentsPlugin
-from wairu.plugins.swarm import LocalSwarm, expand_swarm_prompts
 from wairu.plugins.text_edits import byte_revision, file_revision
 from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_pool import checked_destination
@@ -16,11 +14,9 @@ from wairu.sessions.swarm_reads import read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import retry_candidate
 from wairu.sessions.swarm_routes import read_member_route, split_worker_route
-from wairu.sessions.tool_dispatch import ToolDispatcher
 from wairu.sessions.workflow_artifacts import read_workflow_source
 from wairu.sessions.workflow_models import workflow_member_route
 from wairu.sessions.workflow_plan import READ
-from wairu.subagents import subagent_system_prompt
 
 MAX_REVIEW_FILE_BYTES = 16 * 1024 * 1024
 
@@ -39,6 +35,9 @@ def prepare_review(
     host, arguments: dict, authority: dict, *, discovery: dict | None = None,
     expected_revisions: dict[str, str] | None = None,
 ) -> dict:
+    from wairu.plugins.swarm import expand_swarm_prompts
+    from wairu.subagents import subagent_system_prompt
+
     reader = host.tools.get(READ)
     if not reader or reader.requires_approval or not host.swarm_policy["reader_allowed"]:
         raise ValueError("Workflow swarm requires an authorized native read_file_lines tool")
@@ -88,6 +87,10 @@ def prepare_review(
 
 
 async def _local_swarm(client, journal, parent, host, review, *, worker_capture=None):
+    from wairu.plugins.builtin.subagents import SubagentsPlugin
+    from wairu.plugins.swarm import LocalSwarm
+    from wairu.sessions.tool_dispatch import ToolDispatcher
+
     provider, model, _ = split_worker_route(review["route"]["grant"])
     dispatcher = ToolDispatcher(
         client,
