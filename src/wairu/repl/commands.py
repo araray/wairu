@@ -2133,6 +2133,7 @@ class REPLCommandHandler:
             "Add --watch to follow the queued launch and open its roster in AVUI.\n"
             '/swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE]\n'
             "Use --worktree POSITION=ASSIGNMENT_ID to give a fresh assignment its own managed checkout. Positions start at 1.\n"
+            "Use --member-role POSITION=ROLE_ID for individual read-only reviewers. See /swarm roles for IDs.\n"
             "/swarm launch [--model INSTANCE:MODEL ... | --preset NAME]    Open an AVUI assignment draft\n"
             "In AVUI, F2 opens the worker list, F6 browses presets, and F5 reloads the selected preset. "
             "In the worker list, use F3 for roles and F4 for managed worktrees.\n"

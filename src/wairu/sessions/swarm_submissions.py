@@ -101,17 +101,27 @@ def require_comparison_size(prompt: str, count: int) -> None:
 
 def worktree_options(count: int, options: list[str]) -> list[str | None]:
     """Map one-based fresh assignment positions to explicit managed worktrees."""
+    return _positioned_options(count, options, "worktree", "--worktree POSITION=ASSIGNMENT_ID with a full managed worktree ID",
+                               ASSIGNMENT_ID.fullmatch)
+
+
+def role_options(count: int, options: list[str]) -> list[str | None]:
+    """Map one-based fresh assignment positions to Grimoire review roles."""
+    return _positioned_options(count, options, "role", "--member-role POSITION=ROLE_ID", str.strip)
+
+
+def _positioned_options(count, options, label, usage, valid):
     result: list[str | None] = [None] * count
     for option in options:
-        position, sep, assignment = option.partition("=")
-        if not sep or not re.fullmatch(r"[1-9][0-9]{0,2}", position) or not ASSIGNMENT_ID.fullmatch(assignment):
-            raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with a full managed worktree ID.")
+        position, sep, selected = option.partition("=")
+        if not sep or not re.fullmatch(r"[1-9][0-9]{0,2}", position) or not valid(selected):
+            raise ValueError(f"Use {usage}.")
         index = int(position) - 1
         if index >= count:
-            raise ValueError(f"Worktree position {position} is outside the {count} fresh assignments.")
+            raise ValueError(f"{label.capitalize()} position {position} is outside the {count} fresh assignments.")
         if result[index] is not None:
-            raise ValueError(f"Choose one worktree for fresh assignment {position}.")
-        result[index] = assignment
+            raise ValueError(f"Choose one {label} for fresh assignment {position}.")
+        result[index] = selected
     return result
 
 
@@ -185,6 +195,10 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
               or any(not (isinstance(value, str) and value.strip()) and not (common == "role" and value is None)
                      for value in args[per_member])):
             raise ValueError(f"Supply one {common} per fresh item in {per_member}")
+    if assignments := args.get("member_worktrees"):
+        roles = args.get("member_roles", [args.get("role")] * len(items))
+        if any(worktree and role for worktree, role in zip(assignments, roles, strict=True)):
+            raise ValueError("Read-only Grimoire roles apply to reviewers. Use --member-role on read-only positions.")
     if "model" in args:
         args["model"] = _manifest_route(args["model"])
     if "member_models" in args and not compare:

@@ -252,6 +252,46 @@ def test_cli_task_binds_requested_routes_role_and_receipt(tmp_path, compare):
     assert len(script.requests) == 2 * len(models) and not script.failures
 
 
+def test_typed_individual_roles_preserve_distinct_grimoire_pins(tmp_path):
+    from benchmarks import replacement
+    from wairu.sessions.swarm_roles import bind_worker
+
+    recovery = "wairu/subagents/roles/recovery"
+    versions = {role: bind_worker(None, role).sha256 for role in (ROLE, recovery)}
+    tasks = {"Check behavior": (ROLE, "Trace the changed behavior"),
+             "Check interruption": (recovery, "Follow one interrupted operation")}
+
+    class Reviews:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            system, user = body["messages"]
+            expected = tasks[user["content"].removeprefix("Task: ")][1]
+            assert expected in system["content"]
+            assert all(marker not in system["content"] for _, marker in tasks.values() if marker != expected)
+            return f"Verified {user['content']}. GOAL_COMPLETE"
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    entry = Path(sys.executable).with_name("wairu")
+    with replacement.serve(script := Reviews()) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        command = ["--config", str(tmp_path / "wairu.toml"), "swarm", "run", "--request-id", REQUEST_ID,
+                   "--model", f"deepseek:{replacement.MODEL}", *[arg for task in tasks for arg in ("--task", task)]]
+        selected = [("--member-role", f"{position}={role}@{versions[role]}")
+                    for position, (role, _) in enumerate(tasks.values(), 1)]
+        for choices in (selected, list(reversed(selected))):
+            flags = [arg for choice in choices for arg in choice]
+            code, expired, output, error = replacement.invoke(entry, [*command, *flags], env, workspace, 45)
+            assert code == 0 and not expired, error.decode(errors="replace")
+            report = json.loads(output)
+            assert report["state"] == "completed" and report["submission_reused"] is (choices is not selected)
+            assert [(member["role"]["id"], member["role"]["sha256"]) for member in report["members"]] == list(versions.items())
+    assert len(script.requests) == 2 and not script.failures
+
+
 @pytest.mark.parametrize(("changes", "reason"), [
     ({"member_models": ["deepseek:example", "deepseek/example"]}, "distinct"),
     ({"member_models": ["deepseek:example", "pool:review"]}, "exact INSTANCE:MODEL"),

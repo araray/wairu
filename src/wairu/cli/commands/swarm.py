@@ -50,6 +50,7 @@ from wairu.sessions.swarm_submissions import (
     operator_manifest,
     operator_swarm,
     read_submission,
+    role_options,
     validate_submission,
     worktree_options,
 )
@@ -223,6 +224,8 @@ def run_swarm(
     worktree: list[str] = typer.Option([], "--worktree", metavar="POSITION=ASSIGNMENT_ID",
                                        help="Give a numbered fresh --task an existing managed worktree. Repeat for more writers."),
     role: str | None = typer.Option(None, "--role", help="Use one Grimoire role for workers from --task or --changes."),
+    member_role: list[str] = typer.Option([], "--member-role", metavar="POSITION=ROLE_ID",
+                                          help="Give a numbered fresh --task a Grimoire review role. Repeat for other positions."),
     member_timeout: int | None = typer.Option(None, "--member-timeout", metavar="SECONDS",
                                               help="Maximum running time for each reviewer."),
     expected_submission: str | None = typer.Option(None, "--expected-submission", hidden=True),
@@ -239,6 +242,8 @@ def run_swarm(
             raise ValueError("--change-path and --review require --changes.")
         if worktree and (not task or compare_models):
             raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments.")
+        if member_role and (not task or compare_models or preset is not None or role is not None):
+            raise ValueError("Use --member-role POSITION=ROLE_ID with explicit --task assignments and individual roles.")
         if not (changes is not None or task) and (model or role is not None or compare_models):
             raise ValueError("Use --model, --role and --compare-models with --task or --changes.")
         submission = None
@@ -288,6 +293,8 @@ def run_swarm(
                 args["model"] = model[0]
             if role is not None:
                 args["role"] = role
+            elif member_role:
+                args["member_roles"] = role_options(len(task), member_role)
             if worktree:
                 args["member_worktrees"] = worktree_options(len(task), worktree)
             args = validate_submission(args, preset=preset, code_index=code_index, member_timeout=member_timeout)

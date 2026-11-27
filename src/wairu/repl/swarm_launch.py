@@ -31,6 +31,7 @@ from wairu.sessions.swarm_submissions import (
     OperatorSubmission,
     comparison_routes,
     read_submission,
+    role_options,
     validate_submission,
     worktree_options,
     workspace_reader_roots,
@@ -128,6 +129,8 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
         return validate_submission(args, preset=f"{reviewed_preset['name']}@{reviewed_preset['sha256']}")
     if member_roles is not None:
         args["member_roles"] = member_roles
+    elif flags.member_role:
+        args["member_roles"] = role_options(len(tasks), flags.member_role)
     elif flags.role is not None:
         args["role"] = flags.role
     if member_models is not None:
@@ -222,6 +225,7 @@ LAUNCH_OPTIONS = {
     "--preset": (1, False, "Choose a configured swarm preset"),
     "--request-id": (1, False, "Use an explicit request ID"),
     "--role": (1, False, "Assign one Grimoire role to the workers"),
+    "--member-role": (1, True, "Assign a fresh reviewer a Grimoire role as POSITION=ROLE_ID"),
     "--task": (1, True, "Add a worker assignment"),
     "--worktree": (1, True, "Assign an existing managed worktree as POSITION=ASSIGNMENT_ID"),
     "--model": (1, True, "Choose a worker route"),
@@ -251,6 +255,9 @@ def _launch_flags(arguments):
     manifest_selected = flags.manifest is not None
     if flags.worktree and (not flags.task or manifest_selected or flags.changes is not None or flags.compare_models):
         raise ValueError("Use --worktree POSITION=ASSIGNMENT_ID with fresh --task assignments.")
+    if flags.member_role and (not flags.task or manifest_selected or flags.changes is not None
+                              or flags.compare_models or flags.preset is not None or flags.role is not None):
+        raise ValueError("Use --member-role POSITION=ROLE_ID with explicit --task assignments and individual roles.")
     if rest or (flags.draft and (manifest_selected or flags.task)) or (manifest_selected and (
         not flags.manifest or flags.task or flags.model or flags.role is not None or flags.continue_worker
     )):

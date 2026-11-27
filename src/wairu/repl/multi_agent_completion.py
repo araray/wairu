@@ -79,6 +79,20 @@ def _value_options(session, command, flag, fragment):
         ]
     if flag == "--preset":
         return _preset_options(session, command)
+    if command == "swarm" and flag in {"--role", "--member-role"}:
+        from wairu.sessions.swarm_roles import worker_catalog
+
+        label = ""
+        if flag == "--member-role":
+            position, sep, _ = fragment.partition("=")
+            if not sep or not re.fullmatch(r"[1-9][0-9]{0,2}", position):
+                return []
+            label = position + sep
+        try:
+            roles = worker_catalog(getattr(session, "_grimoire_runtime", None))
+        except ValueError:
+            return []
+        return [(label + row["id"], row.get("name") or "Grimoire review role") for row in roles]
     if flag == "--method":
         from wairu.sessions.council_decision import METHODS
 

@@ -1668,8 +1668,10 @@ def test_inline_launch_uses_exact_tasks_and_does_not_put_them_in_process_argumen
     monkeypatch.setattr(ProcessJobs, "start", start)
     request = uuid4().hex
     assignment = uuid4().hex
+    recovery_role = "wairu/subagents/roles/recovery"
     args = (f"--request-id {request} --task 'Inspect 実装' --task 'Check 検証' "
-            "--model openrouter:thinkingmachines/inkling-2-mini --model deepseek:deepseek-chat")
+            "--model openrouter:thinkingmachines/inkling-2-mini --model deepseek:deepseek-chat "
+            f"--member-role 1={recovery_role}")
     if writer:
         args += f" --worktree 2={assignment}"
     for _ in range(2):
@@ -1680,6 +1682,7 @@ def test_inline_launch_uses_exact_tasks_and_does_not_put_them_in_process_argumen
     assert options["swarm_input"] == {
         "description": "Operator review", "prompt_template": "{{item}}", "items": ["Inspect 実装", "Check 検証"],
         "member_models": ["openrouter/thinkingmachines/inkling-2-mini", "deepseek/deepseek-chat"],
+        "member_roles": [recovery_role, None],
         **({"member_worktrees": [None, assignment]} if writer else {}),
     }
     assert f"--local-job={options['job_id']}" in argv and "--budget=review-budget" in argv
@@ -1691,6 +1694,10 @@ def test_inline_launch_uses_exact_tasks_and_does_not_put_them_in_process_argumen
         ("--worktree 1=prefix", "full managed worktree ID"),
         (f"--worktree 1={assignment} --worktree 1={uuid4().hex}", "Choose one worktree"),
         (f"--worktree 1={assignment} --compare-models", "with fresh --task assignments"),
+        (f"--member-role 1={recovery_role}", "Choose one role"),
+        (f"--member-role 3={recovery_role}", "outside the 2 fresh assignments"),
+        (f"--role {recovery_role}", "individual roles"),
+        ((f"--member-role 2={recovery_role}" if writer else f"--worktree 1={assignment}"), "read-only positions"),
     ):
         with pytest.raises(ValueError, match=error):
             launch_operator_swarm(f"{args} {extra}", owner="owner", config_path=None, inherited_budget=None)
