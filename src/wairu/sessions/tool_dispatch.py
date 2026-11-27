@@ -180,6 +180,7 @@ from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_REDRAFT_POLICY,
+    ObservedToolArguments,
     REPEATED_TOOL_FAILURE_POLICIES,
     TOOL_LIMIT_SYNTHESIS,
     TOOL_LIMIT_SYNTHESIS_POLICIES,
@@ -4186,6 +4187,7 @@ class ToolDispatcher:
         executed: list[dict[str, Any]] = []
         pending: list[dict[str, Any]] = []
         provider_usage = []
+        observed_activity: list[tuple[ObservedToolArguments, str]] = []
         recorder = self._recorder
         ref = None
         definition, source = self._resolve_tool(call["name"], tool_entries)
@@ -4555,6 +4557,7 @@ class ToolDispatcher:
                     receipts=receipts,
                     step=step,
                     trace_ref=ref,
+                    observed_activity=observed_activity,
                 )
         instruction_target = {}
         if receipts.tracks_file_instructions and executed and tool_outcome_ok(call["name"], result):
@@ -4583,7 +4586,11 @@ class ToolDispatcher:
                 recorder.tool_event("call.blocked", ref)
             await self._emit_tool_activity(call["name"], {"error_code": "stale_target"}, "error")
         saved_result = receipts.results[key]
-        if details := shell_exit_details(call["name"], saved_result["result"]):
+        if observed_activity:
+            (activity, status), = observed_activity
+            activity.result_sequence = receipts.result_sequences[key]
+            await self._emit_tool_activity(call["name"], activity, status)
+        elif details := shell_exit_details(call["name"], saved_result["result"]):
             status = "success" if tool_outcome_ok(call["name"], saved_result["result"]) else "error"
             await self._emit_tool_activity(call["name"], details, status)
         reconciled = saved_result["result"].get("recovery") in (
@@ -4729,6 +4736,7 @@ class ToolDispatcher:
         step: int = 0,
         trace_ref: int | None = None,
         repeat_read: dict | None = None,
+        observed_activity: list[tuple[ObservedToolArguments, str]] | None = None,
     ) -> list[dict[str, Any]]:
         """Resolve, approve, and execute one round of tool calls.
 
@@ -5283,7 +5291,9 @@ class ToolDispatcher:
                         }
                 recorder.tool_event("effect.started", ref, **link)
             logger.info("Executing tool %s", tool_def.name)
-            await self._emit_tool_activity(call["name"], call["arguments"], "start")
+            activity_started_ns = time.perf_counter_ns()
+            activity_arguments = execution_arguments if tool_source is None else call["arguments"]
+            await self._emit_tool_activity(call["name"], activity_arguments, "start")
             # R-1: only tools that declare themselves idempotent may be
             # retried on transient failures.  For everything else one
             # call (and one HITL approval) authorizes exactly one
@@ -5417,16 +5427,15 @@ class ToolDispatcher:
             shell_exit = shell_exit_details(call["name"], exec_result)
             if recorder and receipts is None:
                 recorder.tool_event("effect.succeeded" if ok else "effect.failed", ref)
-            if ok:
-                logger.info("Tool %s succeeded", tool_def.name)
-                detached = shell_detached(call["name"], exec_result)
-                if not (foreground and detached) and not (shell_exit and receipts):
-                    await self._emit_tool_activity(call["name"], shell_exit or call["arguments"],
-                                                   "detached" if detached else "success")
-            else:
-                logger.warning("Tool %s failed", tool_def.name)
-                if not (shell_exit and receipts):
-                    await self._emit_tool_activity(call["name"], shell_exit or call["arguments"], "error")
+            activity = ObservedToolArguments(shell_exit or activity_arguments, time.perf_counter_ns() - activity_started_ns,
+                                             exec_result.get("result"))
+            status = "detached" if shell_detached(call["name"], exec_result) else "success" if ok else "error"
+            logger.log(logging.INFO if ok else logging.WARNING, "Tool %s %s", tool_def.name, status)
+            if not (foreground and status == "detached"):
+                if observed_activity is not None:
+                    observed_activity.append((activity, status))
+                elif not (shell_exit and receipts):
+                    await self._emit_tool_activity(call["name"], activity, status)
             round_results.append(
                 {
                     "tool_name": call["name"],

@@ -23,11 +23,11 @@ class TestFormatToolActivityLine:
         line = format_tool_activity_line("read_file", {"path": "src/x.py"}, "start")
         assert "⚒" in line
         assert "read_file" in line
-        assert "path=" in line
+        assert "src/x.py · running" in line
 
     def test_long_arguments_truncated(self):
-        line = format_tool_activity_line("t", {"blob": "x" * 500}, "start")
-        assert "..." in line
+        line = format_tool_activity_line("read_file", {"path": "x" * 500 + ".py"}, "start")
+        assert "…" in line and ".py · running" in line
         assert len(line) < 200
 
     def test_success_renders_nothing(self):
@@ -43,9 +43,30 @@ class TestFormatToolActivityLine:
         assert "timed out (exit -9)" in timeout
 
     def test_markup_in_arguments_is_escaped(self):
-        line = format_tool_activity_line("t", {"s": "[red]boo[/red]"}, "start")
-        # escaped markup must not survive as an active tag
-        assert "[red]" not in line.replace("\\[red]", "")
+        from rich.text import Text
+
+        line = format_tool_activity_line("read_file", {"path": "src/[red].py"}, "start")
+        assert "src/[red].py" in Text.from_markup(line).plain
+
+    def test_live_label_reveals_only_safe_fields_and_trusted_observations(self, tmp_path, monkeypatch):
+        from rich.text import Text
+
+        from wairu.sessions.tool_outcomes import ObservedToolArguments
+
+        monkeypatch.chdir(tmp_path)
+        start = format_tool_activity_line("read_file_lines", {"path": str(tmp_path / "src/demo.py"), "offset": 12}, "start")
+        assert "src/demo.py · from line 12 · running" in start and str(tmp_path) not in start
+        observed = ObservedToolArguments({"path": "src/demo.py"}, 18_200_000, {"lines": ["private content", "next line"]})
+        observed.result_sequence = 9
+        result = format_tool_activity_line("read_file_lines", observed, "success")
+        assert "2 lines · 18.2 ms · receipt #9" in result and "private content" not in result
+        command = format_tool_activity_line("run_command", {"command": "validate --token example-private"}, "start")
+        assert "validate" not in command and "example-private" not in command
+        token = "sk-fixture_PRIVATEkey1234"
+        line = format_tool_activity_line("read_file", {"path": f"secrets/{token}.txt"}, "start")
+        assert "[REDACTED].txt" in Text.from_markup(line).plain and token not in line
+        unknown = format_tool_activity_line("mcp_tool", {"url": "https://private.fixture/", "elapsed_ns": 1000}, "start")
+        assert "private.fixture" not in unknown and " ms" not in unknown
 
 
 class TestStreamRenderer:

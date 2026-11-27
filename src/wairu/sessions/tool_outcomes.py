@@ -241,6 +241,19 @@ def shell_exit_label(details: dict) -> str:
     return f"timed out ({label})" if details.get("timed_out") is True else label
 
 
+class ObservedToolArguments(dict):
+    """Keep the callback's argument mapping and carry trusted dispatch observations."""
+
+    def __init__(self, arguments: dict, elapsed_ns: int, result: Any):
+        super().__init__(arguments)
+        self.elapsed_ns = elapsed_ns
+        self.result_sequence: int | None = None
+        self.counts = {
+            field: len(result[field]) for field in ("lines", "entries", "matches")
+            if isinstance(result, dict) and isinstance(result.get(field), list)
+        }
+
+
 def tool_outcome_ok(tool_name: str, execution: dict[str, Any]) -> bool:
     """Interpret a completed invocation using Wairu's built-in tool result contracts."""
     if not execution.get("success"):

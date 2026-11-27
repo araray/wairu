@@ -27,6 +27,13 @@ _ASSIGNMENT = re.compile(
 )
 
 
+def redact_known_secrets(text: str) -> str:
+    text = _PRIVATE_KEY.sub(REDACTED, text)
+    text = _ASSIGNMENT.sub(r"\g<label>" + REDACTED, text)
+    text = _BEARER.sub(r"\1" + REDACTED, text)
+    return _TOKEN.sub(REDACTED, text)
+
+
 def transcript_redactor(workspace: Path, rules: Path | None) -> Callable[..., str]:
     from llmcore.bridge.redact import redact
 
@@ -53,10 +60,7 @@ def transcript_redactor(workspace: Path, rules: Path | None) -> Callable[..., st
     def clean(text: str, *, assistant: bool) -> str:
         if assistant:
             text = VisibleResponse().feed(text)
-        text = _PRIVATE_KEY.sub(REDACTED, text)
-        text = _ASSIGNMENT.sub(r"\g<label>" + REDACTED, text)
-        text = _BEARER.sub(r"\1" + REDACTED, text)
-        text = _TOKEN.sub(REDACTED, text)
+        text = redact_known_secrets(text)
         if literals:
             text = literals.sub(REDACTED, text)
         return redact(text)

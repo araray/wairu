@@ -90,6 +90,7 @@ from wairu.tui.followups import TerminalFollowups
 from wairu.tui.interrupt import InterruptSurface
 from wairu.tui.notices import ActivityNotices
 from wairu.tui.slash_menu import SlashMenu
+from wairu.tui.tool_activity import tool_activity_label
 
 if TYPE_CHECKING:
     from wairu.sessions.coding_receipts import CodingReceipts
@@ -288,19 +289,14 @@ class WairuAvui:
                 return
             if status in ("start", "success", "detached", "error"):
                 self.foreground_job_id = None
-            if status in ("success", "error") and type(arguments.get("exit_code")) is int:
-                from wairu.sessions.tool_outcomes import shell_exit_label
-
-                state = TranscriptStatus.COMPLETE if status == "success" else TranscriptStatus.FAILED
-                self._append(TranscriptRole.SYSTEM, f"run_command · {shell_exit_label(arguments)}", state)
-                return
             if status == "detached" and "job_id" in arguments:
                 message = f"Shell job {arguments['job_id']} continues in the background"
                 if arguments.get("detach_reason") == "foreground_deadline":
                     message += " after the foreground wait"
                 self._append(TranscriptRole.SYSTEM, message)
                 return
-        self._append(TranscriptRole.SYSTEM, f"{tool_name} · {status}")
+        terminal_state = TranscriptStatus.FAILED if status in {"error", "denied"} else TranscriptStatus.COMPLETE
+        self._append(TranscriptRole.SYSTEM, tool_activity_label(tool_name, arguments, status), terminal_state)
 
     def attached_prompt(self, text: str) -> None:
         self._append(TranscriptRole.USER, text)
