@@ -24,7 +24,7 @@ from wairu.plugins.lexical_search import (
     snapshot_text,
 )
 from wairu.plugins.text_edits import byte_revision
-from wairu.plugins.workspace import resolve_workspace_path
+from wairu.repl.source_quotes import MAX_QUOTE_LINES, numbered_excerpt, render_quote, resolve_draft_path
 from wairu.sessions.code_search_receipt import (
     MAX_SEARCH_SOURCE_BYTES,
     search_hit_locator,
@@ -40,10 +40,6 @@ from wairu.tui.clipboard import MAX_PASTED_FILES
 
 _MENTION = re.compile(r"""(?<!\S)@(?:"([^"]*)|([^\s@"']*))$""")
 _RESULTS = 32
-_SOURCE_BYTES = 2 * 1024 * 1024
-_QUOTE_BYTES = 12 * 1024
-_QUOTE_LINES = 200
-_VCS_NAMES = frozenset({".git", ".hg", ".svn"})
 _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp"})
 
 
@@ -93,17 +89,7 @@ class DraftFiles:
             raise ValueError("Could not expand a configured file root") from exc
 
     def _resolve(self, path):
-        try:
-            request = self.directory / path.expanduser()
-            resolved = resolve_workspace_path(str(request), self.allowed_dirs)
-        except RuntimeError as exc:
-            raise ValueError("Could not resolve the requested file path") from exc
-        if not resolved.is_relative_to(self.workspace):
-            raise ValueError("Choose a file inside the current workspace")
-        relative = resolved.relative_to(self.workspace)
-        if any(part.casefold() in _VCS_NAMES for part in relative.parts) or not relative.as_posix().isprintable():
-            raise ValueError("Choose a workspace file with a displayable path")
-        return resolved, os.path.relpath(resolved, self.directory)
+        return resolve_draft_path(self.workspace, self.directory, self.allowed_dirs, path)
 
     def prepare_attachments(self, paths, staged, *, image_only=False):
         """Prepare one ordered file selection while leaving both drafts untouched."""
@@ -181,22 +167,10 @@ class DraftFiles:
         if len(parts) not in (2, 3) or any(not re.fullmatch(r"[0-9]{1,9}", value) for value in parts[1:]):
             raise ValueError("Use /quote PATH FIRST [LAST]")
         first, last = int(parts[1]), int(parts[-1])
-        if not 0 < first <= last or last - first >= _QUOTE_LINES:
-            raise ValueError(f"Choose up to {_QUOTE_LINES} consecutive lines, numbered from 1")
+        if not 0 < first <= last or last - first >= MAX_QUOTE_LINES:
+            raise ValueError(f"Choose up to {MAX_QUOTE_LINES} consecutive lines, numbered from 1")
         path, relative = self._resolve(Path(parts[0]))
-        try:
-            data = snapshot_text(path, _SOURCE_BYTES, Event())
-            lines = data.decode("utf-8").splitlines()
-        except SearchSkip as exc:
-            raise ValueError("Choose a regular UTF-8 file up to 2 MiB that is stable while being read") from exc
-        except UnicodeDecodeError as exc:
-            raise ValueError("Quotes require UTF-8 text") from exc
-        if last > len(lines):
-            raise ValueError(f"Choose a range inside the file (line count {len(lines)})")
-        excerpt = "\n".join(f"{row}|{lines[row - 1]}" for row in range(first, last + 1))
-        revision = byte_revision(data)
-        label = json.dumps(relative, ensure_ascii=False)
-        return self._render_quote(f"Quoted {label} lines {first}-{last} ({revision})", excerpt)
+        return self._render_quote(*numbered_excerpt(path, relative, first, last))
 
     def quote_search_hit(self, hit):
         """Stage the observed excerpt after rechecking the exact file revision."""
@@ -236,10 +210,7 @@ class DraftFiles:
 
     @staticmethod
     def _render_quote(label, excerpt):
-        fence = "`" * max(3, 1 + max((len(run) for run in re.findall(r"`+", excerpt)), default=0))
-        quote = f"{label}\n{fence}\n{excerpt}\n{fence}\n"
-        if len(quote.encode("utf-8")) > _QUOTE_BYTES:
-            raise ValueError("The quote exceeds 12 KiB. Choose a shorter range")
+        quote = render_quote(label, excerpt)
         if sanitize(quote, SanitizeOptions(control=ControlPolicy.DROP, preserve_tabs=True)) != quote:
             raise ValueError("The selected lines contain terminal control characters")
         return quote

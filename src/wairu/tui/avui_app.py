@@ -541,6 +541,12 @@ class WairuAvui:
             parts = command.split(maxsplit=1)
             self.inspection = asyncio.create_task(self._quote_file(draft, parts[1] if len(parts) == 2 else "", done))
             return
+        elif token == "context" and command.casefold().split()[1:3] == ["preset", "use"]:
+            if (self.inspection is not None and not self.inspection.done()) or self._inspection_open():
+                done(False, "Finish the current inspection before staging context")
+                return
+            self.inspection = asyncio.create_task(self._stage_context_preset(draft, command.split(maxsplit=2)[2], done))
+            return
         elif token == "search":
             if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
                 done(False, "Finish the current inspection before searching code")
@@ -1578,21 +1584,37 @@ class WairuAvui:
         self._mount_view(picker, picker.list)
         self.file_picker = picker
 
+    def _replace_submitted_draft(self, draft, text):
+        if self._closing or self.composer.value != draft or not self.composer.submission_pending:
+            raise ValueError("The draft changed while the text was being prepared. Try again")
+        self.composer.select_all()
+        if not self.composer.paste(text):
+            self.composer.clear_selection()
+            raise ValueError("The prepared text could not be inserted")
+
     async def _quote_file(self, draft, args, done):
         try:
             quote = await asyncio.to_thread(self._draft_files().quote, args)
-            if self.composer.value != draft or not self.composer.submission_pending:
-                raise ValueError("The draft changed during the quote. Run /quote again")
-            self.composer.select_all()
-            if not self.composer.paste(quote):
-                self.composer.clear_selection()
-                raise ValueError("The quote could not be inserted")
+            self._replace_submitted_draft(draft, quote)
         except (OSError, ValueError) as exc:
             self.notices.waiting(str(exc))
             done(False, str(exc))
         else:
             done(True, "")
             self.notices.announce("Quote added to draft · Enter sends")
+
+    async def _stage_context_preset(self, draft, args, done):
+        from wairu.repl.context_presets import context_preset_command
+
+        try:
+            prepared = await context_preset_command(self.session, args)
+            self._replace_submitted_draft(draft, prepared.text)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.notices.waiting(str(exc))
+            done(False, str(exc))
+        else:
+            done(True, "")
+            self.notices.announce(f"Context preset {prepared.name} added to draft · Enter sends")
 
     def _open_code_search(self):
         from wairu.repl.code_search import search_workspace, workspace_keyword_indexes

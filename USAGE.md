@@ -7539,6 +7539,23 @@ and editing. Omit the last line number to quote one line. The quote supports
 UTF-8 files up to 2 MiB and excerpts up to 200 lines and 12 KiB. It stays in
 the draft until you send it and keeps the staged text if the file changes.
 
+### Reuse a set of workspace excerpts
+
+Save a context preset from either terminal. Use `#L4-L12` for a range,
+`#L4` for one line, or a plain path for a short file.
+
+```text
+/context preset save parser "docs/parser notes.md#L4-L12" src/parser.py#L50-L90
+/context preset use parser Compare these rules with the current parser.
+```
+
+`/context preset list` and `/context preset show parser` display the saved
+selection. `/context preset delete parser` removes it from the current
+checkout's llmcore preset store. Each use checks your current file grants and
+reads the selected lines from disk. Wairu places their file revisions and
+numbered text in the draft so you can review it before pressing Enter.
+A preset can hold up to 12 excerpts and stage up to 24 KiB of quoted text.
+
 ### Find and quote code from search
 
 Press **Ctrl+F** in the AVUI composer to search without losing your draft.

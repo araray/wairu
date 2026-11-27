@@ -2002,15 +2002,30 @@ class REPLCommandHandler:
         return True
 
     @command(
-        "context", options=("--text", "--recovery"),
+        "context", options=("--text", "--recovery", "preset", "preset list", "preset save", "preset show",
+                            "preset use", "preset delete"),
         help=("Show the last context, preview with /context [--text] DRAFT, "
-              "or inspect saved decisions with /context --recovery [TURN_ID]"),
+              "or inspect saved decisions with /context --recovery [TURN_ID]\n"
+              "/context preset [list]\n"
+              "/context preset save NAME PATH[#L1-L12] [PATH …]\n"
+              "/context preset show NAME | use NAME [PROMPT] | delete NAME"),
     )
     async def _cmd_context(self, args: str) -> bool:
         from llmcore.exceptions import LLMCoreError
 
         try:
-            message = await self.session.inspect_context(args)
+            fields = args.split(maxsplit=1)
+            if fields and fields[0].casefold() == "preset":
+                from wairu.repl.context_presets import PresetDraft, context_preset_command
+
+                message = await context_preset_command(self.session, fields[1] if len(fields) > 1 else "")
+                if isinstance(message, PresetDraft):
+                    if not self.session.can_edit_terminal_draft:
+                        raise ValueError("Open an interactive Wairu terminal to stage a context preset")
+                    self.session.stage_next_prompt(message.text)
+                    message = f"Context preset {message.name} added to the draft. Press Enter to send."
+            else:
+                message = await self.session.inspect_context(args)
         except (LLMCoreError, OSError, ValueError, sqlite3.Error) as exc:
             message = str(exc)
         console.print(message, markup=False, highlight=False)
