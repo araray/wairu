@@ -5164,6 +5164,10 @@ would any other shell call. Wairu shows the recorded exit beside the answer.
 If the check fails or lacks a confirmed passing exit, the turn stays
 unverified and queued follow-ups pause. Read the outcome again with
 `/usage last` or inspect the command and its output with `/tools checks`.
+In AVUI, `/tools checks pick` opens the recorded checks. Select one to see
+its exit and choose **Open verified stdout or stderr** to page through that
+check's retained output. Supply a turn ID to browse an earlier turn in the
+same conversation.
 
 The flag applies to new coding turns in this launch. Planning turns use their
 read-only catalog. Use `wairu-next run --resume-turn ID` to reopen an interrupted

@@ -1656,12 +1656,20 @@ def test_installed_next_delivers_the_verifier_tail_in_first_feedback(tmp_path, m
             peer.terminal(b"Result receipt")
             peer.terminal(b"assertion at item 27")
             peer.terminal(b"Open retained output")
-            peer.send(b"/tools output\r")
+            peer.send(f"/tools checks pick {turn['id']}\r".encode())
+            peer.terminal(b"Choose a check to inspect its result")
+            peer.send(b"\r")
+            peer.terminal(b"Open verified stdout or stderr")
+            peer.send(b"\r")
             peer.terminal(b"Retained artifacts")
             peer.terminal(b"stderr")
             peer.send(b"\r")
             peer.terminal(b"verified bytes [0, 4096)")
             peer.terminal(b"Only in saved verifier log")
+            peer.send(b"\x1b")
+            peer.terminal(b"Open verified stdout or stderr")
+            peer.send(b"\x1b")
+            peer.terminal(b"Choose a check to inspect its result")
             peer.send(b"\x1b")
             peer.terminal(b"Enter sends")
             peer.send(b"/quit\r")
@@ -1670,6 +1678,7 @@ def test_installed_next_delivers_the_verifier_tail_in_first_feedback(tmp_path, m
         from types import SimpleNamespace
 
         from wairu.repl.commands import REPLCommandHandler
+        from wairu.sessions.turn_checks import shell_check_output_catalog, shell_check_snapshot
 
         monkeypatch.setenv("HOME", env["HOME"])
         monkeypatch.chdir(tmp_path)
@@ -1677,6 +1686,12 @@ def test_installed_next_delivers_the_verifier_tail_in_first_feedback(tmp_path, m
         reader.load()
         [output] = reader.output_records()
         artifact = output["artifact_id"]
+        snapshot = shell_check_snapshot(turn["parent"], turn["id"])
+        [check] = snapshot["checks"]
+        catalog = shell_check_output_catalog(snapshot, check["output"])
+        assert [row["artifact_id"] for row in catalog["artifacts"]] == [artifact]
+        with pytest.raises(ValueError, match="outside this recorded conversation"):
+            shell_check_snapshot("unrelated", turn["id"])
         handler = REPLCommandHandler(SimpleNamespace(session_id=turn["parent"]))
         assert asyncio.run(handler.handle(f"/tools output {turn['id']} {artifact}"))
         rendered = capsys.readouterr().out

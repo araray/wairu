@@ -203,6 +203,7 @@ class WairuAvui:
         self.evidence = None
         self.trace_browser = None
         self.attempt_history = None
+        self.shell_checks = None
         self.turn_diff_view = None
         self.tower_batches = None
         self.question_inbox = None
@@ -1630,7 +1631,8 @@ class WairuAvui:
     def _inspection_open(self):
         return any(view is not None for view in (self.picker, self.file_picker, self.code_search, self.lsp_results,
                                                 self.skill_picker, self.evidence,
-                                                self.trace_browser, self.attempt_history, self.turn_diff_view, self.question_inbox,
+                                                self.trace_browser, self.attempt_history, self.shell_checks,
+                                                self.turn_diff_view, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
                                                 self.settings_view, self.swarm_picker, self.recovery_view,
@@ -3821,6 +3823,11 @@ class WairuAvui:
 
         try:
             fields = args.split()
+            if [field.casefold() for field in fields[:2]] == ["checks", "pick"]:
+                if len(fields) > 3:
+                    raise ValueError("Use /tools checks pick [TURN].")
+                await self._open_shell_checks(fields[2] if len(fields) == 3 else None)
+                return
             if fields and fields[0].casefold() == "output":
                 if len(fields) <= 2:
                     await self._open_tool_output(fields[1] if len(fields) == 2 else None)
@@ -3842,6 +3849,32 @@ class WairuAvui:
             raise ValueError("Close the current inspection before opening tool output.")
         access = await asyncio.to_thread(tool_output_access, self.session.session_id, turn_id)
         await self._open_artifact_browser(access)
+
+    async def _open_shell_checks(self, turn_id):
+        from wairu.sessions.turn_checks import shell_check_snapshot
+        from wairu.tui.shell_checks import ShellCheckBrowser
+
+        snapshot = await asyncio.to_thread(shell_check_snapshot, self.session.session_id, turn_id)
+        if not self._closing:
+            view = ShellCheckBrowser(snapshot, self._open_check_output, self._close_shell_checks)
+            self._mount_view(view, view.selection)
+            self.shell_checks = view
+
+    def _close_shell_checks(self):
+        if self.shell_checks is not None and self.artifact_browser is None and self.surface.tree is not None:
+            self._unmount_view(self.shell_checks)
+            self.shell_checks = None
+
+    async def _open_check_output(self, view, receipts):
+        from wairu.host.artifact_access import ArtifactAccess
+        from wairu.sessions.turn_checks import shell_check_output_catalog
+
+        snapshot = view.snapshot
+        catalog = await asyncio.to_thread(shell_check_output_catalog, snapshot, receipts)
+        if self._closing or self.shell_checks is not view or self.artifact_browser is not None:
+            return
+        access = ArtifactAccess(snapshot["workspace"], "turn", snapshot["turn_id"])
+        self._mount_artifact_browser(access, catalog, covered=view)
 
     async def _inspect_artifacts(self, args):
         from wairu.host.artifact_access import ArtifactAccess
@@ -3885,29 +3918,31 @@ class WairuAvui:
             self._unmount_view(view)
 
     async def _open_artifact_browser(self, access, *, library=None):
-        from wairu.tui.artifact_browser import ArtifactBrowser
-
         catalog = await access.catalog()
         if not self._closing and (library is None or self.artifact_library is library):
-            def close():
-                asyncio.get_running_loop().call_soon(self._close_artifact_browser, view)
+            self._mount_artifact_browser(access, catalog, covered=library)
 
-            view = ArtifactBrowser(access, catalog, close)
-            self._mount_view(view, view.selection, covered=library)
-            self.artifact_browser = view
+    def _mount_artifact_browser(self, access, catalog, *, covered=None):
+        from wairu.tui.artifact_browser import ArtifactBrowser
 
-    def _close_artifact_browser(self, view):
+        def close():
+            asyncio.get_running_loop().call_soon(self._close_artifact_browser, view, covered)
+
+        view = ArtifactBrowser(access, catalog, close)
+        self._mount_view(view, view.selection, covered=covered)
+        self.artifact_browser = view
+
+    def _close_artifact_browser(self, view, covered):
         if self.artifact_browser is view and self.surface.tree is not None:
             self.artifact_browser = None
-            library = self.artifact_library
-            if library is None:
+            if covered is None:
                 self._unmount_view(view)
             else:
                 tree = self.surface.tree
-                library.set_visibility(Visibility.VISIBLE)
-                tree.focus_manager.request_focus(library.selection, "return-to-artifacts")
+                covered.set_visibility(Visibility.VISIBLE)
+                tree.focus_manager.request_focus(covered.selection, "return-from-artifacts")
                 tree.unmount(view.identifier)
-                self.surface.set_tracks([Length.cells(0)] * 3 + [Length.fill()])
+                self._show_top_view()
 
     def _tower_report(self, text: str, status=TranscriptStatus.COMPLETE) -> None:
         from wairu.repl.commands import _escape_terminal_controls
@@ -4417,6 +4452,7 @@ class WairuAvui:
             and self.council_history is None
             and self.artifact_browser is None
             and self.artifact_library is None
+            and self.shell_checks is None
             and self.file_picker is None
             and self.route_picker is None
             and self.question_inbox is None

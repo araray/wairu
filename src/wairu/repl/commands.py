@@ -2773,11 +2773,13 @@ class REPLCommandHandler:
 
     @command(
         "tools",
-        options=("all", "checks", "explain", "limit", "limit default", "output", "receipt", "saved", "search", "sources"),
+        options=("all", "checks", "checks pick", "explain", "limit", "limit default", "output", "receipt", "saved",
+                 "search", "sources"),
         help=(
             "Inspect the session tool catalog and explain availability\n"
             "/tools all             Include persona-blocked tools\n"
             "/tools checks [TURN [CALL_NUMBER]]    Inspect recorded shell exits and output\n"
+            "/tools checks pick [TURN]             Browse exact shell results and retained output in AVUI\n"
             "/tools explain TOOL    Show origin, exposure, and approval policy\n"
             "/tools limit [N|default]    Set the tool-round limit for new Lite turns. Zero disables tools.\n"
             "/tools output [TURN [ARTIFACT [OFFSET]]]    Browse or read verified retained output\n"

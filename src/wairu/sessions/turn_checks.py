@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 from uuid import UUID
 
+from wairu.host.artifacts import artifact_catalog
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import UninitializedJournal, default_journal
 from wairu.sessions.tool_outcomes import shell_exit_label, shell_result_summary
@@ -169,8 +170,65 @@ def _command(call):
     return value if isinstance(value, str) and value else "Command unavailable"
 
 
+def _check_label(number, state, call):
+    command = " ".join(_command(call).split())
+    if len(command) > 120:
+        command = command[:117] + "…"
+    return f"{number} · {state} · {command}"
+
+
+def _check_detail(number, state, call, execution, sequence):
+    lines = [f"{number} · {state}", _excerpt(_command(call))]
+    if sequence is not None:
+        lines.append(f"Result receipt · {sequence}")
+    if error := execution.get("error"):
+        lines.extend(["Error", _excerpt(str(error))])
+    payload = execution.get("result") or {}
+    for stream in ("stdout", "stderr"):
+        if isinstance(payload, dict) and isinstance(output := payload.get(stream), str) and output:
+            lines.extend([stream, _excerpt(output)])
+    return lines
+
+
+def shell_check_snapshot(parent, requested=None):
+    """Return recent shell results from one conversation and their exact artifacts."""
+    try:
+        ident = UUID(requested).hex if requested is not None else None
+    except ValueError:
+        raise ValueError("Use /tools checks pick [TURN].") from None
+    workspace = str(Path.cwd().resolve())
+    turn = _load_turn(default_journal(), workspace, parent, ident)
+    if turn is None:
+        raise ValueError("No recorded shell commands in this conversation.")
+    artifacts = {}
+    for sequence, record in turn.output_receipts():
+        if record["stream"] in {"stdout", "stderr"}:
+            artifacts.setdefault(sequence, []).append((sequence, record))
+    checks = recorded_shell_calls(turn)
+    first = max(0, len(checks) - _DISPLAY_LIMIT)
+    rows = []
+    for number, (step, call) in enumerate(checks[first:], first + 1):
+        key = turn.call_key(step, call["id"])
+        state, execution = recorded_shell_outcome(turn, key)
+        sequence = turn.result_sequences.get(key)
+        rows.append({
+            "number": number, "label": _check_label(number, state, call),
+            "detail": "\n".join(_check_detail(number, state, call, execution, sequence)),
+            "output": artifacts.get(sequence, []),
+        })
+    return {"workspace": workspace, "turn_id": turn.id, "through_seq": turn.tail,
+            "output_directory": turn.output_directory, "earlier": first, "checks": rows}
+
+
+def shell_check_output_catalog(snapshot, receipts):
+    return artifact_catalog("turn", snapshot["turn_id"], snapshot["output_directory"], snapshot["through_seq"],
+                            receipts, after=0, through=snapshot["through_seq"], limit=len(receipts))
+
+
 def checks_report(parent: str, query: str) -> str:
     fields = query.split()
+    if fields and fields[0].casefold() == "pick":
+        raise ValueError("/tools checks pick opens the AVUI browser. Use /tools checks [TURN [CALL_NUMBER]] here.")
     if len(fields) > 2:
         raise ValueError("Use /tools checks [TURN [CALL_NUMBER]].")
     try:
@@ -191,26 +249,16 @@ def checks_report(parent: str, query: str) -> str:
             lines.append(f"{first} earlier calls. Open any call by number.")
         for number, (step, call) in enumerate(checks[first:], first + 1):
             state, _ = recorded_shell_outcome(turn, turn.call_key(step, call["id"]))
-            command = " ".join(_command(call).split())
-            if len(command) > 120:
-                command = command[:117] + "…"
-            lines.append(f"{number} · {state} · {command}")
+            lines.append(_check_label(number, state, call))
         return "\n".join([*lines, f"/tools checks {turn.id} NUMBER · Read a saved result"])
     if not 1 <= position <= len(checks):
         raise ValueError("No shell call at that number.")
     step, call = checks[position - 1]
     key = turn.call_key(step, call["id"])
     state, execution = recorded_shell_outcome(turn, key)
-    lines.append(f"{position} · {state}")
-    lines.append(_excerpt(_command(call)))
-    if sequence := turn.result_sequences.get(key):
-        lines.append(f"Result receipt · {sequence}")
-    if error := execution.get("error"):
-        lines.extend(["Error", _excerpt(str(error))])
-    payload = execution.get("result") or {}
+    lines.extend(_check_detail(position, state, call, execution, turn.result_sequences.get(key)))
+    artifacts = execution.get("output_artifacts") or {}
     for stream in ("stdout", "stderr"):
-        if isinstance(payload, dict) and isinstance(output := payload.get(stream), str) and output:
-            lines.extend([stream, _excerpt(output)])
-    if execution.get("output_artifacts"):
-        lines.append(f"/tools output {turn.id} · Open retained output")
+        if record := artifacts.get(stream):
+            lines.append(f"/tools output {turn.id} {record['artifact_id']} · Open retained output ({stream})")
     return "\n".join(lines)
