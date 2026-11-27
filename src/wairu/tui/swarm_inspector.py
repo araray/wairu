@@ -35,6 +35,7 @@ from avui.widgets import (
 
 from wairu.host.client import HostConnectionError
 from wairu.host.service import HostService
+from wairu.sessions.council_blind import completed_finding
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.live_response import live_response_supported
 from wairu.sessions.swarm_addresses import (
@@ -170,7 +171,7 @@ class _WorkerResultView(Stack):
 class SwarmInspector(AgentTaskActionService):
     def __init__(self, journal: SessionJournal | None, workspace: str, batch: str, *, socket_path=None, backend=None,
                  close=None, owner=None, close_label="Esc chat", stage_comparison=None, review_comparison=None,
-                 stage_result=None, review_result=None, stage_brief=None):
+                 stage_result=None, review_result=None, stage_brief=None, review_findings=None):
         self.journal = journal
         self.workspace = workspace
         self.batch = batch
@@ -183,6 +184,7 @@ class SwarmInspector(AgentTaskActionService):
         self.stage_result = stage_result
         self.review_result = review_result
         self.stage_brief = stage_brief
+        self.review_findings = review_findings
         self._service = HostService(journal, workspace, read_only=close is not None) if self.connection is None else None
         self.eligible: dict[str, tuple[int, int]] = {}
         self.retryable: dict[str, tuple[int, bool]] = {}
@@ -633,6 +635,9 @@ class SwarmInspector(AgentTaskActionService):
         elif (self.stage_brief is not None and key == "a" and self.tree_view is None
               and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}):
             asyncio.get_running_loop().call_soon(self.stage_brief, self)
+        elif (self.review_findings is not None and key == "v" and self.tree_view is None
+              and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}):
+            self._open_council_findings()
         elif key in {"i", "m", "o", "p", "L", "l"} and self.surface.tree.focused_widget in {self.graph, self.graph.tree_view, self.graph.detail_view}:
             selected = self.graph.selected_node
             if key == "l":
@@ -760,6 +765,21 @@ class SwarmInspector(AgentTaskActionService):
     def _selected_result(self, node_id):
         node = next((item for item in self.last_roster["nodes"] if item["id"] == node_id), None)
         return self._result_ref(node) if node else None
+
+    def _open_council_findings(self):
+        target = self.graph.selected_node
+        if self.last_roster is None or target is None:
+            return
+        receipts = self.last_roster.get("council_receipts", ())
+        refs = tuple(
+            ref for node in self.last_roster["nodes"]
+            if (node["id"] == target.task_id or (target.task_id == self.batch and node["parent"] == self.batch))
+            and (ref := self._result_ref(node)) and ref.receipt in receipts
+        )
+        if refs:
+            asyncio.get_running_loop().call_soon(self.review_findings, self, refs)
+        else:
+            self.status.set_text("Choose the swarm or a worker with a completed finding")
 
     def _has_edits(self, ref):
         return any(node.get("worktree_edits") is True and self._result_ref(node) == ref
@@ -1318,6 +1338,8 @@ class SwarmInspector(AgentTaskActionService):
         shortcuts = ["o Result"] if SWARM_RESULT_READ in optional else []
         if self.stage_brief is not None:
             shortcuts.append("a Brief to chat")
+        if view.get("council_receipts"):
+            shortcuts.append("v Council")
         if SWARM_LIVE in optional:
             shortcuts.append("L Live")
         if SWARM_DIFF_READ in optional and any(node.get("worktree_edits") is True for node in view["nodes"]):
@@ -1375,7 +1397,17 @@ class SwarmInspector(AgentTaskActionService):
     async def _read_view(self):
         if self.connection is None:
             def project():
-                return project_swarm_view(self.batch, self._snapshot())
+                roster = self._snapshot()
+                view = project_swarm_view(self.batch, roster)
+                if self.review_findings is not None:
+                    view["council_receipts"] = frozenset(
+                        attempt["result_sequence"] for member in roster["members"]
+                        for attempt in (member, *member.get("history", ()))
+                        if "result_sequence" in attempt and completed_finding({
+                            "state": attempt["state"], "summary": (attempt.get("result") or {}).get("summary"),
+                        })
+                    )
+                return view
 
             return await asyncio.to_thread(project)
         view = await self.connection.read(self.batch)

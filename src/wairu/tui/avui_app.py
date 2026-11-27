@@ -1887,6 +1887,16 @@ class WairuAvui:
                 read_args=result.ref.batch, from_roster=roster, from_result=result,
             ))
 
+    def _roster_can_stage_council(self, roster):
+        return (self.swarm_roster is roster and roster.result_view is None and roster.tree_view is None
+                and roster.diff_view is None and roster.usage_panel is None)
+
+    def _review_roster_findings(self, roster, refs):
+        if self._roster_can_stage_council(roster) and self._can_open_swarm_council(roster.status):
+            self.turn = asyncio.create_task(self._open_picker(
+                read_args=roster.batch, from_roster=roster, from_batch=refs,
+            ))
+
     def _tasks_batch_council(self, browser, refs):
         if self.task_browser is browser and self._can_open_swarm_council(browser.hint):
             self.turn = asyncio.create_task(self._open_picker(
@@ -2459,6 +2469,10 @@ class WairuAvui:
                 if not self._roster_result_is_open(from_roster, from_result):
                     return
                 origin = from_roster.surface, from_roster.result_view.text, partial(self._leave_roster_for_chat, from_roster)
+            elif from_batch and from_roster is not None:
+                if self._closing or not self._roster_can_stage_council(from_roster):
+                    return
+                origin = from_roster.surface, from_roster.graph.tree_view, partial(self._leave_roster_for_chat, from_roster)
             elif from_comparison is not None:
                 if from_roster is not None:
                     self._leave_roster_for_chat(from_roster)
@@ -2473,6 +2487,8 @@ class WairuAvui:
                 from_comparison.hint.set_text(plain_output(message))
             elif from_result is not None and from_roster is not None and self._roster_result_is_open(from_roster, from_result):
                 from_roster.result_view.show_hint(plain_output(message))
+            elif from_batch and from_roster is not None and self._roster_can_stage_council(from_roster):
+                from_roster.status.set_text(plain_output(message))
             elif from_edit is not None and self.task_browser is from_tasks and from_tasks.worker_diff is from_edit:
                 from_edit.hint.set_text(plain_output(message))
             elif from_tasks is not None and self.task_browser is from_tasks:
@@ -2782,7 +2798,7 @@ class WairuAvui:
                                   stage_comparison=self._stage_roster_comparison,
                                   review_comparison=self._review_swarm_comparison,
                                   stage_result=self._stage_roster_result, review_result=self._review_roster_result,
-                                  stage_brief=self._request_roster_brief)
+                                  stage_brief=self._request_roster_brief, review_findings=self._review_roster_findings)
             await view._update()
             if self._closing or (history is not None and self.swarm_history is not history):
                 return

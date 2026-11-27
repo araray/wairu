@@ -344,7 +344,7 @@ def test_terminal_stages_one_council_retry_and_fences_a_changed_cursor(tmp_path,
 @pytest.mark.parametrize(("source", "drift"), [
     ("picker", "none"), ("picker", "before-preview"), ("picker", "after-preview"),
     ("tasks", "none"), ("tasks", "before-preview"), ("tasks", "sibling-after-preview"), ("tasks", "budget"),
-    ("batch", "saved-after-preview"), ("search", "saved-after-preview"),
+    ("batch", "saved-after-preview"), ("watch", "saved-after-preview"), ("search", "saved-after-preview"),
 ])
 def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp_path, council_http, source, drift):
     pytest.importorskip("avui")
@@ -375,18 +375,22 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
         result_sequences[ordinal] = tail
 
     items = ["private task Alpha", "private task Beta", "private task Gamma"]
-    if source == "batch":
+    if source in {"batch", "watch"}:
         items.append("private task Delta")
+    if source == "watch":
+        items.append("private task Empty")
     append("batch.opened", {"version": 1, "session_id": "worker-parent", "description": "Check records",
                             "items": items,
                             "prompt_template": "Review {{item}}", **({"budget_id": budget} if budget else {})})
     complete(1, "Original rollback finding.")
     complete(2, "Compatibility finding.")
     if drift != "sibling-after-preview":
-        complete(3, "Third completed finding." if source == "batch" else "Unselected finding.")
-        if source == "batch":
+        complete(3, "Third completed finding." if source in {"batch", "watch"} else "Unselected finding.")
+        if source in {"batch", "watch"}:
             append("member.started", {"ordinal": 4})
             append("member.result", {"ordinal": 4, "result": {"ok": False, "error": "Private failure detail."}})
+        if source == "watch":
+            complete(5, "   ")
         append("batch.closed", {"state": "completed"})
     initial_sequences = result_sequences.copy()
     down, enter = b"\x1b[B", b"\r"
@@ -420,6 +424,11 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
             (b"Enter sends", b"/swarm\r"), (b"Enter opens", enter), (b"3 completed findings", b"v"),
             (b"Return to swarm roster", b"\x1b"), (b"3 completed findings", b"v"),
         ]
+    elif source == "watch":
+        actions = [
+            (b"Enter sends", f"/swarm watch {batch}\r".encode()), (b"v Council", b"v"),
+            (b"Return to swarm roster", b"\x1b"), (b"v Council", b"v"),
+        ]
     elif source == "search":
         actions = [
             (b"Enter sends", b"/swarm find rollback finding\r"), (b"Enter reads result", enter),
@@ -439,7 +448,7 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
             (b"Worker 1", enter), (b"Original rollback finding.", enter), (b"Remove", down + enter),
             (b"Worker 1", down + enter), (b"Compatibility finding.", enter), (b"Remove", down * 2 + enter),
         ])
-    selected_count = {"picker": b"2 selected", "batch": b"3 selected"}.get(source, b"1 selected")
+    selected_count = {"picker": b"2 selected", "batch": b"3 selected", "watch": b"3 selected"}.get(source, b"1 selected")
     actions.append((f"Budget · swarm {budget}".encode() if budget else selected_count, preview))
     if drift != "before-preview":
         actions.append((f"Swarm budget {budget}".encode() if budget else b"Start recorded vote", vote))
@@ -472,7 +481,7 @@ def test_terminal_picks_blind_swarm_findings_and_requires_review_after_drift(tmp
     if source == "picker":
         generations.append(1)
         expected_findings.add("Compatibility finding.")
-    elif source == "batch":
+    elif source in {"batch", "watch"}:
         generations.extend((1, 1))
         expected_findings.update(("Compatibility finding.", "Third completed finding."))
         result_sequences = initial_sequences
