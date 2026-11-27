@@ -13,7 +13,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 
-def test_cli_finds_new_identifier_with_no_configured_backend(tmp_path):
+@pytest.mark.parametrize("query, strategy", [("justAdded", "lexical"), ("Where is the just added function?", "live-keyword")])
+def test_cli_finds_new_code_with_no_configured_backend(tmp_path, query, strategy):
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     home = tmp_path / "home"
@@ -27,12 +28,12 @@ def test_cli_finds_new_identifier_with_no_configured_backend(tmp_path):
     }
     env["HOME"] = str(home)
     result = subprocess.run(
-        [sys.executable, "-P", "-m", "wairu.cli.main", "index", "search", "justAdded"],
+        [sys.executable, "-P", "-m", "wairu.cli.main", "index", "search", query],
         cwd=workspace, env=env, capture_output=True, text=True, timeout=20,
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
     report = json.loads(result.stdout)
-    assert (report["strategy_selected"], report["generation"]) == ("lexical", None)
+    assert (report["strategy_selected"], report["generation"]) == (strategy, None)
     assert [(row["file_path"], row["start_line"]) for row in report["results"]] == [("untracked.py", 1)]
     assert not (home / ".local/share/wairu/journal").exists()
 
@@ -110,6 +111,11 @@ async def test_keyword_only_build_search_and_prune_stay_local(tmp_path, monkeypa
     source.write_text("def durableReceipt(): return 29\n")
     stale = await code_index_job.run_index_search(None, "durable receipt", strategy="sparse")
     assert not stale["results"] and stale["withheld"][0]["status"] == "stale"
+    current = await search_workspace(SimpleNamespace(config_path=None), "Where is the durable receipt?")
+    assert (current["strategy_selected"], current["generation"]) == ("live-keyword", None)
+    assert current["withheld"][0]["status"] == "stale"
+    assert "no_verified_index_hits" in current["degradation"]
+    assert current["results"][0]["content"] == "def durableReceipt(): return 29"
 
     journal = default_journal()
     directory = journal.path.parent / "keyword-index"

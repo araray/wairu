@@ -149,6 +149,49 @@ async def test_auto_search_preserves_index_scope_and_hybrid_ranking(repositories
     assert hit["next_read"]["expected_revision"] == byte_revision(existing.read_bytes())
 
 
+async def test_live_keywords_rank_current_files_inside_grants_without_a_backend(repositories, monkeypatch):
+    from wairu.plugins.builtin import FilesPlugin, SemantiscanPlugin
+    from wairu.plugins.registry import workspace_semantiscan_config
+
+    root, other = repositories
+    scope = root / "src"
+    scope.mkdir()
+    monkeypatch.chdir(root)
+    (scope / ".gitignore").write_text("ignored.py\n")
+    (scope / "ignored.py").write_text("def retryBudget(): pass\n")
+    (root / "private.py").write_text("def retryBudget(): pass\n")
+    (other / "external.py").write_text("def retryBudget(): pass\n")
+    (scope / "linked.py").symlink_to(other / "external.py")
+    (scope / "a.py").write_text("retry = True\n")
+    (scope / "b.py").write_text("budget = 1\n")
+    wanted = scope / "z.py"
+    wanted.write_text("# café\nasync def retryBudget(): pass\n")
+    options = {"allowed_dirs": [str(scope)]}
+    plugin = SemantiscanPlugin(workspace_semantiscan_config({"files": options}))
+    await plugin.initialize()
+    provider = AsyncMock(side_effect=AssertionError("Live keyword search opened a provider"))
+    monkeypatch.setattr(plugin, "_get_search_api", provider)
+
+    report = await plugin.search_code("Where is the retry budget?", top_k=2)
+    assert (report["strategy_requested"], report["strategy_selected"], report["generation"]) == (
+        "auto", "live-keyword", None,
+    )
+    assert report["retrieval_components"] == ["live_keyword_scan"]
+    assert report["degradation"] == ["index_not_published", "result_limit"]
+    assert [row["file_path"] for row in report["results"]] == ["src/z.py", "src/a.py"]
+    result = report["results"][0]
+    assert (result["start_line"], result["column"], result["end_column"]) == (2, 10, 21)
+    assert result["file_revision"] == byte_revision(wanted.read_bytes())
+    files = FilesPlugin(options)
+    await files.initialize()
+    assert "error" not in await files.read_file_lines(**result["next_read"])
+    wanted.write_text("async def retry_budget(): return 2\n")
+    assert "error" in await files.read_file_lines(**result["next_read"])
+    fresh = await plugin.search_code("retry budget", strategy="live-keyword", top_k=1)
+    assert fresh["results"][0]["content"] == "async def retry_budget(): return 2"
+    provider.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_unresolved_dependency_falls_back_to_keywords_when_vector_start_fails(repositories, backend, monkeypatch):
     root, _ = repositories

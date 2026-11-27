@@ -7455,7 +7455,12 @@ in current files, including unindexed edits. Quote phrases to preserve spacing
 and punctuation.
 Configured language servers can contribute exact declarations. Questions such as
 `/search what imports acme.store?` use the live dependency graph. Other phrases
-use the published keyword index. These defaults work without a provider request.
+use the published keyword index when it has verified matches. In a fresh
+checkout, or when the index supplies no verified hits, Wairu ranks matching
+lines in current files. It splits snake_case and camelCase identifiers into
+words and ranks lines matching more query terms first. These defaults work
+without a provider request. Use `--strategy live-keyword` to search current
+files directly, even when a published index exists.
 Select `dense`, `hybrid`, or `auto` when you want to use configured retrieval.
 Dense and hybrid retrieval can call the configured embedding provider.
 Budgeted conversations fall back to the keyword index for embedding searches.

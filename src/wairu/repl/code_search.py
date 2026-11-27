@@ -7,12 +7,10 @@ import shlex
 from collections import Counter
 from contextlib import nullcontext
 
-from wairu.plugins.code_dependencies import parse_dependency_query
-from wairu.plugins.code_index import is_code_identifier
 from wairu.sessions.code_index_job import run_index_list, run_index_search, run_keyword_index_list
 from wairu.sessions.tool_routes import provider_tool_scope
 
-SEARCH_STRATEGIES = ("lexical", "dependency", "sparse", "dense", "hybrid", "auto")
+SEARCH_STRATEGIES = ("lexical", "live-keyword", "dependency", "sparse", "dense", "hybrid", "local", "auto")
 SEARCH_USAGE = "/search QUERY [--strategy STRATEGY] [--collection NAME] [--generation ID] [--top N]"
 
 
@@ -72,10 +70,7 @@ async def search_workspace(session, args, *, keyword_scope=None):
         raise ValueError(f"Use {SEARCH_USAGE} with 1 to 50 results")
     strategy = flags.strategy
     if strategy is None and flags.generation is None:
-        if is_code_identifier(query):
-            strategy = "auto"
-        else:
-            strategy = "dependency" if parse_dependency_query(query) is not None else "sparse"
+        strategy = "local"
     return await _search_workspace(session, query, flags.collection, flags.generation, strategy or "", flags.top_k)
 
 

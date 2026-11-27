@@ -315,7 +315,7 @@ async def run_index_search(
 
     plugin.set_search_client(start_client)
     try:
-        if generation is None and selected == "lexical" and (strategy or plugin.strategy) == "auto":
+        if generation is None and selected == "lexical" and (strategy or plugin.strategy) in {"auto", "local"}:
             navigation_settings = workspace_plugin_config(effective.values.get("wairu", {}).get("plugins")).get("lsp", {})
             if navigation_settings.get("servers"):
                 try:

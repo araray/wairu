@@ -56,7 +56,8 @@ logger = logging.getLogger(__name__)
 _DEFAULT_TOP_K: int = 10
 _DEFAULT_MAX_CONTEXT_TOKENS: int = 8000
 _DEFAULT_COLLECTION: str = "default"
-_LOCAL_SEARCH_STRATEGIES = frozenset({"lexical", "dependency", "sparse"})
+_AUTOMATIC_SEARCH_STRATEGIES = frozenset({"auto", "local"})
+_LOCAL_SEARCH_STRATEGIES = frozenset({"lexical", "dependency", "sparse", "live-keyword"})
 _code_tool: ContextVar[str | None] = ContextVar("wairu_code_tool", default=None)
 # semantiscan's validated RetrievalConfig.strategy only accepts these
 # literals; the retrieve() kwarg additionally accepts aliases such as
@@ -198,13 +199,13 @@ class SemantiscanPlugin(WairuPlugin):
 
     def search_strategy(self, query: str, strategy: str) -> str:
         requested = strategy or self.strategy
-        if requested == "auto":
+        if requested in _AUTOMATIC_SEARCH_STRATEGIES:
             if self._workspace_index is not None:
                 if is_code_identifier(query):
                     return "lexical"
                 if parse_dependency_query(query) is not None:
                     return "dependency"
-            return "hybrid"
+            return "sparse" if requested == "local" else "hybrid"
         return requested
 
     def _get_config_dict(self) -> dict[str, Any]:
@@ -223,7 +224,7 @@ class SemantiscanPlugin(WairuPlugin):
         # model only accepts its own literals, so translate — and skip
         # config injection entirely for untranslatable values (they are
         # still passed explicitly to retrieve()).
-        configured = self.strategy if self.strategy not in {"auto", "lexical", "dependency"} else "hybrid"
+        configured = self.strategy if self.strategy not in {"auto", "local", "lexical", "dependency", "live-keyword"} else "hybrid"
         config_strategy = _to_config_strategy(configured)
         if config_strategy is not None:
             retrieval = dict(base.get("retrieval") or {})
@@ -429,6 +430,7 @@ class SemantiscanPlugin(WairuPlugin):
         target = collection or self.collection
         requested = strategy or self.strategy
         strategy = self.search_strategy(query, requested)
+        automatic = requested in _AUTOMATIC_SEARCH_STRATEGIES
         limit = top_k if top_k > 0 else self.top_k
         budgeted = provider_tool_budgeted()
         if budgeted and self._workspace_index is None:
@@ -440,20 +442,22 @@ class SemantiscanPlugin(WairuPlugin):
         try:
             if self._workspace_index is not None:
                 files = self.config.get("_files_search", {})
+                live_options = {"top_k": limit, "target_path": self.target_path, "files_config": files}
                 graph = None
                 if strategy == "dependency":
                     graph = await self._workspace_index.search_dependencies(
                         query, target, top_k=limit, target_path=self.target_path, files_config=files,
                     )
-                    if requested == "auto" and graph["status"] == "unavailable":
-                        strategy = "sparse" if budgeted else "hybrid"
+                    if automatic and graph["status"] == "unavailable":
+                        strategy = "sparse" if budgeted or requested == "local" else "hybrid"
                         use_keyword_index = budgeted
                 if strategy == "lexical":
                     report = await self._workspace_index.search_live(
-                        query, target, top_k=limit, target_path=self.target_path,
-                        files_config=files,
-                        navigator=self._navigator() if requested == "auto" and self._navigator else None,
+                        query, target, **live_options,
+                        navigator=self._navigator() if automatic and self._navigator else None,
                     )
+                elif strategy == "live-keyword":
+                    report = await self._workspace_index.search_live_keywords(query, target, **live_options)
                 elif strategy == "dependency" and graph is not None:
                     report = graph
                 else:
@@ -464,6 +468,18 @@ class SemantiscanPlugin(WairuPlugin):
                         api_factory=self._get_search_api,
                         generation=generation,
                     )
+                    if (generation is None and (automatic or use_keyword_index) and not report["results"]
+                            and (report["status"] in {"not_indexed", "success"} or any(
+                                reason in report["degradation"] for reason in ("sparse_unavailable", "vector_unavailable")
+                            ))):
+                        indexed = report
+                        strategy = "live-keyword"
+                        report = await self._workspace_index.search_live_keywords(query, target, **live_options)
+                        reasons = [reason for reason in indexed["degradation"] if reason != "run_index_code"]
+                        reason = "index_not_published" if indexed["status"] == "not_indexed" else "no_verified_index_hits"
+                        report["degradation"][:0] = [*reasons, reason]
+                        report["retrieval_components"][:0] = indexed["retrieval_components"]
+                        report["withheld"][:0] = indexed["withheld"]
                     if graph is not None:
                         report["degradation"][:0] = graph["degradation"]
                         report["retrieval_components"][:0] = graph["retrieval_components"]
@@ -474,13 +490,13 @@ class SemantiscanPlugin(WairuPlugin):
                             report["dependency"] = graph["dependency"]
                 if use_keyword_index:
                     report["degradation"].append("embedding_budget_unavailable")
-                if requested == "auto" or use_keyword_index:
+                if automatic or use_keyword_index:
                     report.update(
                         strategy_requested=requested,
                         strategy_selected="lsp+lexical" if "language_servers" in report else strategy,
                     )
                 return report
-            if strategy in {"lexical", "dependency"}:
+            if requested == "local" or strategy in {"lexical", "dependency", "live-keyword"}:
                 return {"status": "error", "error": "Live code search requires a workspace", "query": query}
             batch = await self._get_api().retrieve(
                 query,

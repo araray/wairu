@@ -68,8 +68,8 @@ def search(
     collection: str = typer.Option("", "--collection"),
     strategy: str = typer.Option(
         "", "--strategy", help="Auto finds identifiers in live text and configured language servers. "
-        "Python, JavaScript and TypeScript dependency questions use live import graphs. Other queries use hybrid ranking. "
-        "Use lexical to find an exact identifier or literal phrase in current files."
+        "Dependency questions use live import graphs. Other queries use hybrid ranking with a live keyword fallback. "
+        "Use local for automatic search without embeddings or live-keyword to search the current files directly."
     ),
     top_k: int = typer.Option(0, "--top", min=0, max=50),
     generation: str | None = typer.Option(None, "--generation", help="Search an exact retained generation. Defaults to sparse."),

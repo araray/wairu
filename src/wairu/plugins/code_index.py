@@ -924,6 +924,49 @@ class WorkspaceCodeIndex:
             **({"status": "error", "error": text["error"]} if "error" in text and not results else {}),
         }
 
+    async def search_live_keywords(
+        self, query: str, collection: str, *, top_k: int, target_path: str, files_config: dict,
+    ) -> dict:
+        from wairu.plugins.builtin.files import FilesPlugin
+        from wairu.plugins.code_keywords import find_keywords, keyword_terms
+
+        report = _search_report(query, collection, "live-keyword")
+        terms = keyword_terms(query)
+        if len(query) > 4096 or not terms:
+            return {**report, "status": "error", "error": "Enter search terms in a query of up to 4096 characters"}
+        source, roots, grants = await self._live_scope(collection, target_path)
+        files = FilesPlugin(files_config)
+        await files.initialize()
+        deadline = SearchBudget(files.search_timeout)
+        limit = max(1, min(top_k, _MAX_HITS))
+        try:
+            async with asyncio.timeout(files.search_timeout):
+                ranked = await asyncio.to_thread(find_keywords, roots, grants, terms, limit, deadline)
+        except TimeoutError:
+            return {**report, "status": "unavailable", "degradation": ["search_timeout"]}
+        except SearchPageError as exc:
+            return {**report, "status": "unavailable", "error": str(exc), "degradation": [exc.code]}
+        finally:
+            deadline.stop.set()
+        report["source_root"] = source.relative_to(self.root).as_posix()
+        report["retrieval_components"].append("live_keyword_scan")
+        report["degradation"].extend(ranked["degradation"])
+        if ranked["skipped"]:
+            report["skipped"] = ranked["skipped"]
+        remaining = _MAX_EXCERPT_BYTES
+        for match, score in ranked["matches"]:
+            hit = _live_evidence(self.root, match)
+            hit.update(strategy="live-keyword", score=score)
+            remaining -= len(json.dumps(hit, ensure_ascii=False).encode("utf-8"))
+            if remaining < 0:
+                report["degradation"].append("output_budget")
+                break
+            report["results"].append(hit)
+        report["count"] = len(report["results"])
+        if report["count"]:
+            report["strategies_observed"].append("live-keyword")
+        return report
+
     @staticmethod
     async def _live_symbols(navigator, source, grants, name, pattern, text_search):
         deadline = asyncio.get_running_loop().time() + navigator.timeout
