@@ -9,6 +9,7 @@ from uuid import UUID
 _NAME = re.compile(r"[\w.-]{1,64}")
 _BATCH_ID = re.compile(r"[a-f0-9]{32}")
 _BATCH_PREFIX = re.compile(r"[a-f0-9]{0,32}")
+_WORKER_PREFIX = re.compile(r"(?:[a-f0-9]{0,32}|[a-f0-9]{32}/[0-9]{0,3})")
 _SWARM_BATCH_ACTIONS = {"assignment", "brief", "compare", "diff", "result", "status", "timeline", "tree", "usage", "watch"}
 _INDEX_PREFIX = re.compile(r"(?:[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}(?:@[a-fA-F0-9]{0,32})?)?")
 
@@ -45,9 +46,11 @@ def _preset_options(session, command):
 
 
 def _scan_options(tokens, fields):
-    used, pending, remaining = set(), None, 0
+    used, pending, remaining = {}, None, 0
     for token in tokens:
         if remaining:
+            if remaining == fields[pending][0]:
+                used[pending].append(token)
             remaining -= 1
             continue
         flag, equals, _ = token.partition("=")
@@ -56,9 +59,31 @@ def _scan_options(tokens, fields):
         count, repeated, _ = fields[flag]
         if (flag in used and not repeated) or (equals and count != 1):
             return None
-        used.add(flag)
+        used.setdefault(flag, [])
         pending, remaining = flag, count - bool(equals)
-    return used, pending if remaining else None
+    return used, pending if remaining else None, remaining
+
+
+def _saved_reviewer_options(session, fragment, excluded=()):
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.process_jobs import ProcessJobs
+    from wairu.sessions.swarm_follow_up import saved_reviewer_page
+    from wairu.sessions.swarm_view import clip_swarm_text
+
+    prefix = fragment.lower()
+    owner = getattr(session, "session_id", None)
+    if not owner or not _WORKER_PREFIX.fullmatch(prefix):
+        return []
+    jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
+    rows = saved_reviewer_page(jobs, worker_prefix=prefix)["reviewers"]
+    options = []
+    for row in rows:
+        worker = row.pin["agent_id"]
+        if worker not in excluded:
+            label = " ".join(row.item.split())
+            hint = " · ".join(part for part in (f"g{row.pin['generation']}", row.route, label) if part)
+            options.append((worker, clip_swarm_text(hint, 120)))
+    return options
 
 
 def _value_options(session, command, flag, fragment):
@@ -194,6 +219,8 @@ def multi_agent_completions(session, command, suffix):
             options = _saved_swarm_options(action, [], fragment)
         else:
             options = [("--before", "List batches older than this batch")] if not completed else []
+    elif command == "swarm" and action == "follow":
+        options = [("--before", "List older saved reviewers"), *_saved_reviewer_options(session, fragment)] if not completed else []
     elif command == "swarm" and action == "on":
         if completed[-1:] == ["--route"]:
             options = _value_options(session, command, "--route", fragment)
@@ -213,14 +240,16 @@ def multi_agent_completions(session, command, suffix):
         parsed = _scan_options(completed, fields)
         if parsed is None:
             return []
-        used, pending = parsed
+        used, pending, remaining = parsed
         flag, equals, value = fragment.partition("=")
         if command == "swarm" and "--continue-worker" in used:
             pinned = {"--budget", "--code-index"}
             fields = {name: spec for name, spec in fields.items() if name not in pinned}
             if pending in pinned:
                 return []
-        if pending is not None:
+        if pending == "--continue-worker":
+            options = _saved_reviewer_options(session, fragment, used[pending]) if remaining == 2 else []
+        elif pending is not None:
             options = _value_options(session, command, pending, fragment)
         elif equals and fields.get(flag, (0,))[0] == 1 and (flag not in used or fields[flag][1]):
             options = [(f"{flag}={option}", hint) for option, hint in _value_options(session, command, flag, value)]

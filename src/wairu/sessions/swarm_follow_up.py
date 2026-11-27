@@ -41,12 +41,12 @@ def saved_reviewer(member) -> SavedReviewer:
     return SavedReviewer(pin, member["item"], result.get("summary", ""), route)
 
 
-def saved_reviewer_page(jobs, *, before=None, limit=20):
+def saved_reviewer_page(jobs, *, before=None, limit=20, worker_prefix=""):
     """Find this conversation's current reusable heads among one page of saved results."""
     from wairu.sessions.swarm_job_notices import review_history
 
     journal, workspace = jobs.session_journal, jobs.workspace
-    page = review_history(journal, jobs, before, limit, with_saved_transcript=True)
+    page = review_history(journal, jobs, before, limit, with_saved_transcript=True, worker_prefix=worker_prefix)
     reviewers, rosters = [], {}
     for row in page["records"]:
         batch = row["batch_id"]

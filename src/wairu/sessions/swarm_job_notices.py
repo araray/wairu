@@ -99,7 +99,7 @@ def review_completions(journal, jobs, after=None, limit=COMPLETION_LIMIT):
     return {"records": [dict(row) for row in rows], "next_after": cursor, "through": through, "has_more": cursor < through}
 
 
-def review_history(journal, jobs, before=None, limit=20, *, with_saved_transcript=False):
+def review_history(journal, jobs, before=None, limit=20, *, with_saved_transcript=False, worker_prefix=""):
     """Page through exact results, newest first, including completions before the client opened."""
     if jobs.owner is None:
         raise JobError("Choose a conversation to read its background reviews")
@@ -121,9 +121,14 @@ def review_history(journal, jobs, before=None, limit=20, *, with_saved_transcrip
                             json_type(receipt.body,'$.result.transcript')='object'
                             AND coalesce(json_extract(receipt.body,'$.result.cancelled'),0)=0
                         ))
+                        AND (:worker_prefix='' OR instr(coalesce(
+                            json_extract(opening.body, '$.continuations[' ||
+                                (json_extract(receipt.body,'$.ordinal') - 1) || '].agent_id'),
+                            batch.id || '/' || json_extract(receipt.body,'$.ordinal')
+                        ), :worker_prefix)=1)
                         GROUP BY receipt.rowid ORDER BY receipt.rowid DESC LIMIT :limit
                     """, {**_review_scope(jobs, with_saved_transcript=with_saved_transcript),
-                          "before": before, "limit": limit + 1}).fetchall()
+                          "before": before, "limit": limit + 1, "worker_prefix": worker_prefix}).fetchall()
         except (FileNotFoundError, UninitializedJournal):
             pass
     next_before = rows[limit - 1]["sequence"] if len(rows) > limit else None

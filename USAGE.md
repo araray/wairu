@@ -1671,6 +1671,14 @@ the `/swarm watch` result to write a follow-up. Enter adds that reviewer to
 the next swarm draft. Add fresh assignments or other saved reviewers, then
 press Enter in the draft to launch. The follow-up binds to the result you
 opened and asks you to reopen the current result if the reviewer advances.
+
+In either terminal, press Tab after `/swarm follow` or
+`/swarm launch --continue-worker` and a space to see reusable reviewers from
+this conversation. Type the start of a worker ID to search older results.
+The choices show the assignment, generation and route. Enter a quoted
+instruction after the ID. Typed commands resolve the reviewer's latest
+position when submitted.
+
 In chat, press **a** in either comparison to add both displayed completed
 findings to the draft. Each quote carries its batch, member, generation and
 receipt.

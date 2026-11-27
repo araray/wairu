@@ -819,6 +819,7 @@ def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp
         pytest.skip("Requires the installed Wairu entry point")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
+    from wairu.repl.commands import REPLCommandHandler
     from wairu.sessions.swarm_follow_up import saved_reviewer_page
 
     old_prompt, sibling_prompt = "Inspect original evidence", "Review the other path"
@@ -900,6 +901,19 @@ def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp
             assert {row.pin["agent_id"] for row in latest_page["reviewers"] + older_page["reviewers"]} == {
                 source, f"{original['swarm_batch']}/2",
             }
+            with monkeypatch.context() as scope:
+                scope.chdir(tmp_path)
+                scope.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+                complete = REPLCommandHandler(SimpleNamespace(session_id="owner")).registry.complete
+                [choice] = complete(f"/swarm follow {source}")
+                assert choice[0] == f"/swarm follow {source}"
+                assert old_prompt in choice[1] and evidence not in choice[1]
+                launch_prefix = "/swarm launch --continue-worker "
+                assert complete(launch_prefix + source + " ") == []
+                second_prefix = f'{launch_prefix}{source} "Follow up" --continue-worker '
+                assert [value for value, _ in complete(second_prefix + source[:-1])] == [second_prefix + source[:-1] + "2"]
+                foreign = REPLCommandHandler(SimpleNamespace(session_id="another-conversation")).registry.complete
+                assert not foreign(f"/swarm follow {source}")
             peer.send(b"/swarm follow\r")
             peer.terminal(b"Saved reviewers")
             peer.terminal(source.encode())
@@ -927,6 +941,8 @@ def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp
             assert continued["agent_id"] == source and fresh["agent_id"] != source
             assert "Continued reviewer completed" in continued["result"]["summary"]
             assert "Fresh reviewer completed" in fresh["result"]["summary"]
+            [current] = saved_reviewer_page(jobs, limit=1, worker_prefix=source)["reviewers"]
+            assert current.pin["agent_id"] == source and current.pin["source_id"] == continued["id"]
             [pin] = operator_manifest(journal, workspace, job["swarm_batch"])["operator_submission"]["source_pins"]
             assert pin["source_id"] == source
             with jobs.journal.transaction() as db:
