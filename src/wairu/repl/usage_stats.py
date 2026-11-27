@@ -38,6 +38,28 @@ class TerminalActivity:
 async def usage_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
     """Load independent saved-history and live dispatch counters."""
     fields = args.split()
+    if fields and fields[0].casefold() == "history":
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.turn_comparison import read_turn_usage_history, turn_usage_history_rows
+
+        parent = _text(session.get_session_info().get("session_id"))
+        keys, values = fields[1::2], fields[2::2]
+        if (not parent or len(keys) != len(values) or len(set(keys)) != len(keys)
+                or set(keys) - {"--limit", "--before"}):
+            raise ValueError("Use /usage history [--limit N] [--before TURN_ID] in a recorded conversation.")
+        options = dict(zip(keys, values, strict=True))
+        try:
+            limit = int(options.get("--limit", "8"))
+        except ValueError:
+            raise ValueError("Turn history limit must be between 1 and 20.") from None
+        try:
+            report = await asyncio.to_thread(
+                read_turn_usage_history, default_journal(), str(Path.cwd().resolve()), parent,
+                limit=limit, before=options.get("--before"),
+            )
+        except (OSError, sqlite3.Error):
+            raise ValueError("Could not read the local turn usage history.") from None
+        return turn_usage_history_rows(report)
     if fields and fields[0].casefold() == "compare":
         from wairu.sessions.journal import default_journal
         from wairu.sessions.turn_comparison import read_turn_comparison, turn_comparison_rows
@@ -77,7 +99,7 @@ async def usage_rows(session, args: str = "", *, activity: TerminalActivity | No
         return await _turn_attempt_usage_rows(session, activity.recorded_turn_id if activity else None, fields[2:])
     scope = args.strip().lower()
     if scope not in {"", "session", "run", "last", "recorded"}:
-        raise ValueError("Use /usage [session|run|last|recorded], /usage {last|turn TURN_ID} [--attempts], "
+        raise ValueError("Use /usage [session|run|last|recorded|history], /usage {last|turn TURN_ID} [--attempts], "
                          "/usage compare [LEFT RIGHT], /usage budget [BUDGET_ID|list], or /usage account [INSTANCE].")
 
     if scope == "recorded":

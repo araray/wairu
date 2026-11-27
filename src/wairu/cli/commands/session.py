@@ -90,6 +90,18 @@ def session_usage(
     _history(report, session_id)
 
 
+@app.command("usage-history")
+def session_usage_history(
+    session_id: str,
+    limit: int = typer.Option(8, min=1, max=20),
+    before: str | None = typer.Option(None, help="Use next_before from the previous page."),
+) -> None:
+    """Page through closed turns with their journaled timing and usage."""
+    from wairu.sessions.turn_comparison import read_turn_usage_history
+
+    _history(read_turn_usage_history, session_id, limit=limit, before=before)
+
+
 def _run(ctx: typer.Context, operation: Callable[..., Awaitable[dict]], *args) -> dict:
     from llmcore.api import LLMCore
     from llmcore.exceptions import LLMCoreError

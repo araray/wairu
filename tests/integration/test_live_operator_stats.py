@@ -192,6 +192,10 @@ def test_avui_latency_reads_recorded_attempts_after_restart(tmp_path, monkeypatc
             peer.terminal(b"First streamed text p50")
             peer.terminal(b"Peak input per request")
             peer.terminal(b"20 (1/1)")
+            peer.send(b"/usage history --limit 1\r")
+            peer.terminal(b"Turn history")
+            peer.terminal(b"input 20 (1/1)")
+            peer.terminal(b"/usage history --before")
             assert len(model.requests) == 2
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0

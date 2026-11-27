@@ -1,4 +1,4 @@
-"""Compare two coding turns at one local journal snapshot."""
+"""Inspect and compare coding turns at one local journal snapshot."""
 
 from collections import Counter
 from math import fsum
@@ -27,6 +27,54 @@ _METRICS = (
     ("ledger_held_nano_usd", "Ledger held", "nano_usd"),
 )
 
+_CLOSED_TURNS = f"""
+    FROM streams s
+    JOIN events opening ON opening.stream=s.id AND opening.seq=1
+    JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
+    WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+"""
+
+
+def read_turn_usage_history(journal, workspace, parent, *, limit=8, before=None):
+    """Page through closed interactive turns without opening a model session."""
+    if type(limit) is not int or not 1 <= limit <= 20:
+        raise ValueError("Turn history limit must be between 1 and 20.")
+    try:
+        anchor = UUID(before).hex if before is not None else None
+    except ValueError:
+        raise ValueError("Enter a complete recorded turn ID after --before.") from None
+
+    turns = []
+    next_before = None
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            query = f"SELECT s.id, closing.rowid AS position {_CLOSED_TURNS}"
+            position = None
+            if anchor is not None:
+                row = db.execute(f"{query} AND s.id=?", (workspace, parent, anchor)).fetchone()
+                if row is None:
+                    raise ValueError("The history cursor must be a closed turn from this conversation.")
+                position = row["position"]
+            ids = db.execute(
+                f"{query} AND (? IS NULL OR closing.rowid < ?) ORDER BY closing.rowid DESC LIMIT ?",
+                (workspace, parent, position, position, limit + 1),
+            ).fetchall()
+            for row in ids[:limit]:
+                try:
+                    report = turn_usage_in(db, journal, workspace, parent, row["id"])
+                    if report is None or not report["closed"]:
+                        raise ValueError("Missing verified closed turn")
+                    turns.append(_observation(report))
+                except (ValueError, KeyError, TypeError, OSError):
+                    turns.append({"turn_id": row["id"], "unavailable": True})
+            if len(ids) > limit:
+                next_before = ids[limit - 1]["id"]
+    except (FileNotFoundError, UninitializedJournal):
+        if anchor is not None:
+            raise ValueError("The history cursor must be a closed turn from this conversation.") from None
+    return {"schema": "wairu.turn.usage-history.v1", "turns": turns, "next_before": next_before}
+
 
 def read_turn_comparison(journal, workspace, turn_ids=(), *, parent=None):
     """Read an exact pair or the newest two closed turns of one conversation."""
@@ -46,10 +94,7 @@ def read_turn_comparison(journal, workspace, turn_ids=(), *, parent=None):
             db.execute("BEGIN")
             if not turn_ids:
                 recent = db.execute(f"""
-                    SELECT s.id FROM streams s
-                    JOIN events opening ON opening.stream=s.id AND opening.seq=1
-                    JOIN events closing ON closing.stream=s.id AND closing.kind='turn.closed'
-                    WHERE s.workspace=? AND s.parent=? AND {INTERACTIVE_TURN}
+                    SELECT s.id {_CLOSED_TURNS}
                     ORDER BY closing.rowid DESC LIMIT 2
                 """, (workspace, parent)).fetchall()
                 if len(recent) < 2:
@@ -146,6 +191,37 @@ def _format_sample(sample, unit):
 
 def _format_counts(counts):
     return " · ".join(f"{count:,} {state}" for state, count in sorted(counts.items())) or "0 recorded"
+
+
+def turn_usage_history_rows(report):
+    from wairu.sessions.turn_recovery import recorded_route_row
+
+    rows = [("Turn history", "Newest closed turns first · coverage shown as measured/possible")]
+    if not report["turns"]:
+        return [("Turn history", "No closed recorded turns in this conversation")]
+    columns = (
+        ("journal_span_us", "elapsed", "us"),
+        ("provider_input_tokens", "input", "tokens"),
+        ("provider_output_tokens", "output", "tokens"),
+        ("reported_fees_usd", "provider fees", "usd"),
+        ("ledger_settled_nano_usd", "ledger settled", "nano_usd"),
+    )
+    for turn in report["turns"]:
+        ident = turn["turn_id"]
+        if turn.get("unavailable"):
+            rows.append((ident, "Receipts unavailable"))
+            continue
+        route = turn["recorded_route"]
+        details = [recorded_route_row(route)[1] if route else "Route unavailable", turn["phase"]]
+        for key, label, unit in columns:
+            sample = turn["metrics"][key]
+            if key == "ledger_settled_nano_usd" and turn["budget_id"] is None:
+                continue
+            details.append(f"{label} {_format_sample(sample, unit)}")
+        rows.append((ident, " · ".join(details)))
+    if cursor := report["next_before"]:
+        rows.append(("Older turns", f"/usage history --before {cursor}"))
+    return rows
 
 
 def turn_comparison_rows(report):

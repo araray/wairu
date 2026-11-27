@@ -692,14 +692,16 @@ def test_wall_time_counts_shared_windows_once():
 async def test_turn_comparison_compares_exact_receipts_and_marks_partial_samples(tmp_path, monkeypatch):
     from typer.testing import CliRunner
 
+    from wairu.cli.commands.session import app as session_app
     from wairu.cli.commands.turn import app
     from wairu.sessions.coding_receipts import CodingReceipts
-    from wairu.sessions.turn_comparison import read_turn_comparison
+    from wairu.sessions.turn_comparison import read_turn_comparison, read_turn_usage_history
 
     journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
     monkeypatch.setattr("wairu.cli.commands.turn.default_journal", lambda: journal)
+    monkeypatch.setattr("wairu.cli.commands.session.default_journal", lambda: journal)
 
     async def add(route, offsets, *, source="provider-reported", state="closed", parent="owner", directory=workspace):
         turn = CodingReceipts(journal, directory, parent=parent)
@@ -761,6 +763,26 @@ async def test_turn_comparison_compares_exact_receipts_and_marks_partial_samples
     with pytest.raises(ValueError, match="belong to this workspace"):
         read_turn_comparison(journal, workspace, (right, far))
     assert read_turn_comparison(journal, workspace, (left, other))["right"]["turn_id"] == other
+
+    history = read_turn_usage_history(journal, workspace, "owner", limit=2)
+    assert [turn["turn_id"] for turn in history["turns"]] == [estimate, right]
+    assert history["next_before"] == right
+    older = read_turn_usage_history(journal, workspace, "owner", before=right)
+    assert older["turns"] == [compare["left"]] and older["next_before"] is None
+    rows = dict(await usage_rows(session(client), f"history --before {right} --limit 1"))
+    assert "deepseek:model-a" in rows[left] and "elapsed 4.00 s (1/1)" in rows[left]
+    assert "input 20 (1/1)" in rows[left] and "provider fees $0.002000 (1/1)" in rows[left]
+    assert not client.session_reads and not client.price_checks
+    cli = await asyncio.to_thread(CliRunner().invoke, session_app, ["usage-history", "owner", "--limit", "2"])
+    assert cli.exit_code == 0, cli.output
+    assert json.loads(cli.output) == history and "fixture-private" not in cli.output
+    for cursor in (pending, other, far):
+        with pytest.raises(ValueError, match="closed turn from this conversation"):
+            await usage_rows(session(), f"history --before {cursor}")
+    with pytest.raises(ValueError, match="between 1 and 20"):
+        await usage_rows(session(), "history --limit 100")
+    with pytest.raises(ValueError, match="Use /usage history"):
+        await usage_rows(session(), "history --limit 1 --limit 2")
 
 
 async def test_recorded_conversation_usage_survives_missing_store_and_route_switch(tmp_path, monkeypatch):
