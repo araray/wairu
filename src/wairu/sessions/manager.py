@@ -2153,6 +2153,7 @@ class AutonomousSession:
                 self._agent_state, goal=self.goal, session_id=run_kwargs["session_id"],
             )
             run_kwargs["agent_state"] = self._agent_state
+            previous_iteration = self._agent_state.iteration_count
 
             result = await self._darwin_manager.run(**run_kwargs)
             result_agent_state = self._result_value(result, "agent_state", None)
@@ -2173,7 +2174,10 @@ class AutonomousSession:
             tokens = int(self._result_value(result, "total_tokens", 0) or 0)
             darwin_iterations = int(self._result_value(result, "iteration_count", 0) or 0)
             iteration_summaries = self._darwin_iteration_summaries(result)
-            tools_executed = self._darwin_tools_executed(iteration_summaries)
+            tools_executed = self._darwin_tools_executed([
+                summary for summary in iteration_summaries
+                if type(number := summary.get("iteration_number")) is not int or number > previous_iteration
+            ])
             darwin_state = self._darwin_agent_state_snapshot(result)
             observability_events = self._darwin_observability_events()
 
@@ -2450,6 +2454,7 @@ class AutonomousSession:
         message = str(update.get("message") or "")
         action = update.get("action")
         observation = update.get("observation")
+        tool_failed = update.get("tool_failed") is True
 
         pending_approval = list(self._darwin_pending_tool_approval)
         self._darwin_pending_tool_approval = []
@@ -2476,20 +2481,16 @@ class AutonomousSession:
             record: dict[str, Any] = {
                 "tool_name": str(action),
                 "arguments": {},
-                "success": not bool(error),
+                "success": not (error or tool_failed),
             }
-            if error:
-                if observation:
+            structured = self._take_darwin_tool_result(str(action))
+            if structured is not None:
+                record["result"] = structured
+                record["success"] = tool_effect_ok(str(action), record)
+            if observation:
+                if not record["success"]:
                     record["error"] = str(observation)
-            else:
-                # F9: reattach the raw structured result captured at the bridged
-                # handler so source extraction works on the streaming Darwin
-                # path too; the summarized observation is only a string.
-                structured = self._take_darwin_tool_result(str(action))
-                if structured is not None:
-                    record["result"] = structured
-                    record["success"] = tool_effect_ok(str(action), record)
-                elif observation:
+                elif structured is None:
                     record["result"] = str(observation)
             tools_executed.append(record)
 
@@ -2515,6 +2516,7 @@ class AutonomousSession:
             "action": action,
             "action_args": update.get("action_args"),
             "observation": observation,
+            "tool_failed": tool_failed,
             "plan_step": update.get("plan_step"),
             "status": status,
         }
@@ -2694,17 +2696,16 @@ class AutonomousSession:
             }
 
             content = str(tool_result.get("content") or "")
+            # Consume payloads from this iteration even when ACT rejected the
+            # result, so the next call cannot inherit a previous tool's output.
+            structured = self._take_darwin_tool_result(tool_name)
+            if structured is not None:
+                record["result"] = structured
+                record["success"] = tool_effect_ok(tool_name, record)
             if is_error:
                 record["error"] = content
-            else:
-                # F9: prefer the raw structured result captured at the bridged
-                # handler (a dict source extraction understands) over llmcore's
-                # truncated str(result) content; fall back to content when no
-                # structured result was buffered for this tool.
-                structured = self._take_darwin_tool_result(tool_name)
-                record["result"] = structured if structured is not None else content
-                if structured is not None:
-                    record["success"] = tool_effect_ok(tool_name, record)
+            elif structured is None:
+                record["result"] = content
 
             if "truncated" in tool_result:
                 record["truncated"] = bool(tool_result["truncated"])

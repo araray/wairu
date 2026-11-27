@@ -730,6 +730,33 @@ class TestDarwinExecutionEngine:
         ]
         assert result["darwin_iteration_summaries"][0]["action"]["name"] == "inspect_file"
 
+    async def test_resumed_darwin_iteration_keeps_failed_result_with_current_call(self, darwin_session):
+        from wairu.sessions.darwin_state import WairuDarwinState
+
+        state = WairuDarwinState(goal="Check build")
+        state.start_iteration(1)
+        state.complete_iteration()
+        darwin_session._agent_state = state
+        darwin_session._darwin_manager = AsyncMock()
+        payload = {"returncode": 7, "stderr": "current diagnostics"}
+
+        async def run(**kwargs):
+            darwin_session._record_darwin_tool_result("run_command", payload)
+            return SimpleNamespace(iteration_summaries=[
+                {"iteration_number": 1, "action": {"name": "run_command"},
+                 "tool_result": {"content": "earlier success", "is_error": False}},
+                {"iteration_number": 2, "action": {"name": "run_command"},
+                 "tool_result": {"content": "Command exit 7", "is_error": True}},
+            ])
+
+        darwin_session._darwin_manager.run.side_effect = run
+        result = await darwin_session.run_iteration()
+
+        assert result["tools_executed"] == [
+            {"tool_name": "run_command", "arguments": {}, "success": False, "iteration": 2,
+             "error": "Command exit 7", "result": payload},
+        ]
+
     def test_darwin_tools_executed_reattaches_structured_result(self, darwin_session):
         """A buffered raw tool result is reattached as the record's dict result.
 

@@ -544,6 +544,9 @@ class TestHeadlessSurface:
         ],
     )
     async def test_shell_outcome_is_reported_once_and_model_keeps_diagnostics(self, payload, summary, model_error):
+        from llmcore.agents.cognitive.models import ActInput, ObserveInput, ThinkOutput, ValidationResult
+        from llmcore.agents.cognitive.phases.act import act_phase
+        from llmcore.agents.cognitive.phases.observe import observe_phase
         from llmcore.agents.tools import ToolManager
         from llmcore.models import ToolCall
 
@@ -554,12 +557,20 @@ class TestHeadlessSurface:
 
         class Cycle:
             async def run_streaming(self, agent_state, **kwargs):
-                reply = await tool_manager.execute_tool(
-                    ToolCall(id="shell-result", name="run_command", arguments={})
+                call = ToolCall(id="shell-result", name="run_command", arguments={})
+                iteration = agent_state.start_iteration(1)
+                iteration.think_output = ThinkOutput(thought="Check command", proposed_action=call)
+                iteration.act_output = await act_phase(
+                    agent_state, ActInput(tool_call=call, validation_result=ValidationResult.APPROVED),
+                    tool_manager,
                 )
-                outputs.append(reply.content)
+                iteration.observe_output = await observe_phase(
+                    agent_state, ObserveInput(action_taken=call, action_result=iteration.act_output.tool_result)
+                )
+                outputs.append((iteration.act_output, iteration.observe_output))
+                agent_state.complete_iteration()
                 agent_state.final_answer = "Finished."
-                yield SimpleNamespace(iteration=1, is_final=True)
+                yield SimpleNamespace(iteration=1, is_final=True, action_name=call.name)
 
         manager = SimpleNamespace(
             single_agent=SimpleNamespace(cognitive_cycle=Cycle()),
@@ -583,11 +594,16 @@ class TestHeadlessSurface:
         expected = {"name": "run_command", "approved": True, "ok": ok, **summary}
         assert result.tool_calls == outcomes == [expected]
         assert hook_summaries[0]["success"] is ok
-        assert "diagnostic from the tool" in outputs[0]
+        act, observe = outputs[0]
+        assert act.success is (model_error is None)
+        assert act.tool_result.is_error is (model_error is not None)
+        assert "diagnostic from the tool" in observe.observation
         if model_error:
-            assert model_error in outputs[0] and "'ok': False" in outputs[0]
+            assert "Result: ERROR" in observe.observation
+            assert model_error in observe.observation and "'ok': False" in observe.observation
+            assert observe.follow_up_needed is True
         else:
-            assert "'error':" not in outputs[0]
+            assert "Result: ERROR" not in observe.observation
 
     async def test_headless_gains_persona_allowlist(self):
         """W4: the headless darwin runner enforces [wairu.persona] too."""

@@ -41,14 +41,27 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Sequence
 from contextlib import aclosing
+from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Optional
+
+from wairu.sessions.tool_outcomes import (
+    shell_detached,
+    shell_exit_label,
+    shell_result_summary,
+    tool_error_summary,
+    tool_outcome_ok,
+)
 
 if TYPE_CHECKING:
     from wairu.sessions.mutation_preview import MutationPreview
 
 logger = logging.getLogger(__name__)
+
+# The installed ToolManager preserves tool content but drops the error flag.
+# Bind the host's outcome to its invocation, even when turns run concurrently.
+_host_tool_outcome: ContextVar[tuple[str, bool] | None] = ContextVar("darwin_host_tool_outcome", default=None)
 
 #: W4 — the approval strategy contract of :func:`build_darwin_tool_handler`.
 #: Invoked ONLY for ``requires_approval`` tools, with the exact call about
@@ -89,7 +102,7 @@ def streaming_available(manager: Any) -> bool:
 
 
 def keep_wairu_tool_catalog(manager: Any) -> None:
-    """Keep llmcore's bounded runner from priming its own default tools."""
+    """Use Wairu's tool catalog and carry host outcomes into llmcore's ACT phase."""
     from llmcore.agents.tools import ToolManager
 
     registry = getattr(manager, "_tool_manager", None)
@@ -103,7 +116,22 @@ def keep_wairu_tool_catalog(manager: Any) -> None:
         # when Wairu has no tools to expose. This override is per manager.
         return None
 
+    execute_tool = registry.execute_tool
+
+    async def execute_host_tool(tool_call: Any, session_id: str | None = None) -> Any:
+        token = _host_tool_outcome.set((tool_call.name, False))
+        try:
+            result = await execute_tool(tool_call=tool_call, session_id=session_id)
+            # Absent a host outcome, the call failed before a guarded handler
+            # completed (for example, a tool name missing from the catalog).
+            if _host_tool_outcome.get() != (tool_call.name, True) and not result.is_error:
+                return result.model_copy(update={"is_error": True})
+            return result
+        finally:
+            _host_tool_outcome.reset(token)
+
     registry.load_default_tools = retain_host_tools
+    registry.execute_tool = execute_host_tool
 
 
 # ---------------------------------------------------------------------------
@@ -440,9 +468,19 @@ async def stream_cognitive_updates(
     if agents_config is not None:
         kwargs["agents_config"] = agents_config
 
+    iterations = getattr(agent_state, "iterations", ())
+    last_iteration = iterations[-1] if iterations else None
     async with aclosing(cycle.run_streaming(**kwargs)) as updates:
         async for update in updates:
-            yield normalize_streaming_update(update)
+            normalized = normalize_streaming_update(update)
+            iterations = getattr(agent_state, "iterations", ())
+            if iterations and (iteration := iterations[-1]) is not last_iteration:
+                last_iteration = iteration
+                proposed = getattr(getattr(iteration, "think_output", None), "proposed_action", None)
+                result = getattr(getattr(iteration, "act_output", None), "tool_result", None)
+                if result is not None and proposed is not None and proposed.name == normalized["action"]:
+                    normalized["tool_failed"] = result.is_error
+            yield normalized
 
 
 # ---------------------------------------------------------------------------
@@ -458,9 +496,12 @@ def _emit_outcome(
     execution: Optional[dict[str, Any]] = None,
 ) -> None:
     """Publish one outcome per invocation without tool arguments or output."""
+    active = _host_tool_outcome.get()
+    if active is not None and active[0] == name:
+        detached = execution is not None and shell_detached(name, execution)
+        _host_tool_outcome.set((name, ok or detached))
     if on_outcome is None:
         return
-    from wairu.sessions.tool_outcomes import shell_result_summary, tool_error_summary
 
     try:
         outcome = {"name": name, "approved": approved, "ok": ok}
@@ -553,7 +594,6 @@ def build_darwin_tool_handler(
         tool_argument_schema,
         validate_tool_arguments,
     )
-    from wairu.sessions.tool_outcomes import shell_exit_label, shell_result_summary, tool_effect_ok, tool_outcome_ok
 
     name = tool_def.name
     implementation = tool_def.handler
@@ -663,15 +703,14 @@ def build_darwin_tool_handler(
                 logger.warning("post_tool hook invocation failed: %s — ignored", exc)
 
         _emit_outcome(on_outcome, name, True, ok, result)
-        if tool_effect_ok(name, result):
+        if ok or shell_detached(name, result):
             return structured
         if not returned:
             raise RuntimeError(result.get("error") or f"Tool {name} failed")
         if isinstance(structured, dict) and structured.get("error"):
             return structured
 
-        # Legacy ToolManager stringifies payloads and treats thrown exceptions
-        # as transport errors. Keep the diagnostic payload in the observation.
+        # Include shell and structured diagnostics in OBSERVE's failure text.
         details = shell_result_summary(name, result)
         error = f"Tool '{name}' reported failure"
         if "exit_code" in details:

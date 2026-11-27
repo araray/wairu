@@ -140,6 +140,8 @@ def format_darwin_stream_line(update: dict, max_args_width: int = 60) -> Optiona
     text = escape(" ".join(parts))
     if error:
         return f"[red]{text} ✗ {escape(str(error)[:120])}[/red]"
+    if update.get("tool_failed"):
+        return f"[red]{text} ✗ tool failed[/red]"
     return f"[dim]{text}[/dim]"
 
 

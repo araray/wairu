@@ -421,11 +421,15 @@ def darwin_provider(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("valid", [False, True])
-def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path, darwin_provider, valid):
+def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path, monkeypatch, darwin_provider, valid):
+    from llmcore.agents.cognitive.phases import cycle
+
     from wairu.cli.main import app
 
     provider, config = darwin_provider
     writes = []
+    observe = AsyncMock(wraps=cycle.observe_phase)
+    monkeypatch.setattr(cycle, "observe_phase", observe)
 
     async def respond(*, tools=None, **kwargs):
         write = next((tool for tool in tools or () if tool.name == "write_file"), None)
@@ -453,6 +457,9 @@ def test_headless_darwin_checks_advertised_write_schema_before_dispatch(tmp_path
     assert result.exit_code == 0, result.output
     assert target.read_text() == ("updated\n" if valid else "original\n")
     assert "private fixture value" not in result.output
+    assert observe.await_count == 1
+    observed = observe.await_args.kwargs["observe_input"].action_result
+    assert observed.is_error is (not valid)
 
 
 @pytest.fixture
