@@ -71,6 +71,16 @@ _ALIASES = {
     "zhipu": "zai", "zhipuai": "zai",
 }
 _OPENAI_COMPATIBLE = {"groq", "together", "xai"}
+_PROVIDER_COMMAND_KEYS = frozenset(
+    name for spec in _PROVIDERS.values() for name in spec.env
+) | {
+    "CMD_API_KEY", "COMMANDCODE_API_KEY", "COMMAND_CODE_API_KEY", "DEEPGRAM_API_KEY",
+    "ELEVENLABS_API_KEY", "ELEVEN_API_KEY", "FAL_API_KEY", "FAL_KEY", "FRIENDLIAI_API_KEY",
+    "FRIENDLI_API_KEY", "FRIENDLI_TOKEN", "GEMINI_API_KEY", "GLM_API_KEY", "GPUAI_API_KEY",
+    "GPU_AI_API_KEY", "HF_TOKEN", "HIGGSFIELD_API_KEY", "HIGGSFIELD_KEY", "HUGGING_FACE_HUB_TOKEN",
+    "KIMI_API_KEY", "OLLAMA_API_KEY", "REPLICATE_API_KEY", "REPLICATE_API_TOKEN",
+    "TYPESAFE_API_KEY", "VLLM_API_KEY",
+}
 
 
 @dataclass(frozen=True)
@@ -398,6 +408,23 @@ def _provider_entries(config: Any) -> dict[str, dict[str, Any]]:
             items[instance] = ({**settings, "type": provider_instance_name(settings.get("type", instance))}
                                if isinstance(settings, Mapping) else {"type": None})
     return items
+
+
+def provider_command_environment(client: Any = None) -> dict[str, str]:
+    """Build a child environment for model-requested commands without provider API keys."""
+    blocked = set(_PROVIDER_COMMAND_KEYS)
+    for instance, settings in _provider_entries(getattr(client, "config", None) or {}).items():
+        if isinstance(name := settings.get("api_key_env_var"), str):
+            blocked.add(name)
+        for name in (instance, settings["type"]):
+            if name:
+                blocked.add(f"{name.upper()}_API_KEY")
+    return {
+        name: value for name, value in os.environ.items()
+        if name not in blocked
+        and not (name.startswith(("LLMCORE_PROVIDERS__", "LLMCORE_EMBEDDING__", "LLMCORE_SEARCH_PROVIDERS__"))
+                 and name.endswith("__API_KEY"))
+    }
 
 
 def _provider_settings(session: Any, *, config=None) -> dict[str, dict[str, Any]]:

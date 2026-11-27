@@ -197,7 +197,7 @@ def test_foreground_resume_rechecks_policy_and_keeps_stopped_and_started_jobs(tm
 
     launched = []
     jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owned")
-    monkeypatch.setattr(jobs, "_launch_supervisor", launched.append)
+    monkeypatch.setattr(jobs, "_launch_supervisor", lambda job_id, **_: launched.append(job_id))
     turn = "a" * 32
     command = "printf hello"
     first = jobs.start(["/bin/sh", "-c", command], foreground_turn=turn)["job_id"]

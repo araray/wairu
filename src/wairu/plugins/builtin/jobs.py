@@ -113,13 +113,15 @@ class ProcessJobsPlugin(WairuPlugin):
         return await self._start(argv, label, cwd, timeout_seconds, terminal=True)
 
     async def _start(self, argv, label, cwd, timeout_seconds, *, terminal):
+        from wairu.credentials import provider_command_environment
+
         jobs = self.jobs
         if jobs is None:
             raise JobError("No active job scope")
         return await asyncio.to_thread(
             jobs.start, argv, label=label, cwd=cwd, timeout_seconds=timeout_seconds,
             blocked=self.config.get("blocked_commands", ("rm -rf /", ":(){ :|:& };:")), job_id=job_binding.get(),
-            terminal=terminal,
+            terminal=terminal, env=provider_command_environment(self._llmcore),
         )
 
     @tool(

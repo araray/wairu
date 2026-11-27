@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -55,7 +56,7 @@ def test_cli_detaches_and_reads_both_streams_through_new_processes(tmp_path):
     journal = SessionJournal(home / ".local/share/wairu/journal")
     jobs = ProcessJobs(journal, workspace)
     command = [str(Path(PYTHON).with_name("wairu")), "jobs"]
-    env = {**os.environ, "HOME": str(home)}
+    env = {**os.environ, "HOME": str(home), "OPENAI_API_KEY": "fixture-operator-owned"}
 
     def cli(*arguments):
         result = subprocess.run([*command, *arguments], cwd=workspace, env=env, capture_output=True,
@@ -64,6 +65,7 @@ def test_cli_detaches_and_reads_both_streams_through_new_processes(tmp_path):
 
     code = (
         "import os,time\nfrom pathlib import Path\n"
+        "assert os.getenv('OPENAI_API_KEY') == 'fixture-operator-owned'\n"
         "os.write(1, b'one'); os.write(2, b'warning');\n"
         "while not Path('release').exists(): time.sleep(.03)\n"
         "os.write(1, '😀two'.encode()); raise SystemExit(7)\n"
@@ -370,10 +372,26 @@ async def test_wait_for_named_jobs_and_page_committed_outcomes(tmp_path):
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
-def test_headless_coding_waits_for_two_jobs_it_started(plan_host):
+@pytest.mark.parametrize("supervised_shell", [False, True], ids=["plain-shell", "supervised-shell"])
+def test_headless_coding_waits_for_two_jobs_it_started(plan_host, supervised_shell):
     workspace, _, model, transport, command, env = plan_host
     profile = Path(command[-1])
-    profile.write_text(profile.read_text() + "\n[wairu.plugins.jobs]\nenabled=true\n")
+    settings = profile.read_text().replace(f'api_key="{transport.KEY}"', 'api_key_env_var="FIXTURE_GATEWAY_TOKEN"')
+    profile.write_text(settings + "\n[wairu.plugins.jobs]\nenabled=true\n" + (
+        "foreground=true\n" if supervised_shell else ""
+    ))
+    env.update(
+        FIXTURE_GATEWAY_TOKEN=transport.KEY, OPENAI_API_KEY="fixture-other-provider-key",
+        LLMCORE_PROVIDERS__ALTERNATE__API_KEY="fixture-config-override",
+        FIXTURE_BUILD_FLAG="present",
+    )
+    verify = (
+        "import os\n"
+        "assert all(name not in os.environ for name in "
+        "('FIXTURE_GATEWAY_TOKEN', 'OPENAI_API_KEY', 'LLMCORE_PROVIDERS__ALTERNATE__API_KEY'))\n"
+        "assert os.getenv('FIXTURE_BUILD_FLAG') == 'present'\n"
+        "print('build environment verified')\n"
+    )
     admissions = []
 
     def answer(body):
@@ -388,20 +406,25 @@ def test_headless_coding_waits_for_two_jobs_it_started(plan_host):
             for wire in ("first", "second"):
                 admissions.append(json.loads(transport.native_feedback(messages, wire)[1][1]))
             return "wait", "wait_jobs", {"job_ids": [job["job_id"] for job in admissions]}
-        return [
-            (name, "start_job", {"argv": [PYTHON, "-c", f"raise SystemExit({code})"], "label": name})
-            for name, code in (("first", 0), ("second", 4))
-        ]
+        if exchange := transport.native_feedback(messages, "shell"):
+            feedback = exchange[1][1]
+            assert "Exit code: 0" in feedback and "build environment verified" in feedback
+            return [
+                (name, tool, {"argv": [PYTHON, "-c", verify + f"raise SystemExit({code})"], "label": name})
+                for name, tool, code in (("first", "start_job", 0), ("second", "start_terminal", 4))
+            ]
+        return "shell", "run_command", {"command": shlex.join([PYTHON, "-c", verify])}
 
     model.answer = answer
     result = subprocess.run(
         [*command, "-p", "Run and wait for both checks.", "--engine", "lite", "--record-turn", "--output-format", "json",
-         "--allowed-tools", "start_job,wait_jobs"],
+         "--allowed-tools", "run_command,start_job,start_terminal,wait_jobs"],
         cwd=workspace, env=env, text=True, capture_output=True, timeout=55, check=True,
     )
     response = json.loads(result.stdout)
     assert response["response"] == "The first check passed and the second exited with code 4."
     assert [job["owner"] for job in admissions] == [f"headless-{response['turn_id']}"] * 2
+    assert admissions[1]["terminal"] == "pty"
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)

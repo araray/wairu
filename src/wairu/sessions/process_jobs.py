@@ -238,7 +238,7 @@ class ProcessJobs:
     def start(
         self, argv, *, cwd=".", label="", timeout_seconds=1800, blocked=(), job_id=None,
         foreground_turn=None, detach_after_seconds=0, terminal=False, swarm_review=None, swarm_input=None,
-        large_swarm_input=False,
+        large_swarm_input=False, env=None,
     ):
         if os.name != "posix":
             raise JobError("Persistent local jobs require POSIX process groups")
@@ -302,7 +302,7 @@ class ProcessJobs:
                           ) VALUES (?,?,?,?,?,?,?,'queued',?,?,?,?,?,?)""",
                        (job_id, self.workspace, self.owner, args, requested, label, timeout_seconds,
                         time.time(), foreground_turn, detach_after_seconds, terminal, swarm_review, swarm_input))
-        self._launch_supervisor(job_id)
+        self._launch_supervisor(job_id, env=env)
         return self._admission({"id": job_id, "owner": self.owner, "label": label, "terminal": terminal})
 
     def _check_start_capacity(self, db, job_id):
@@ -320,19 +320,19 @@ class ProcessJobs:
         if active >= MAX_ACTIVE:
             raise JobError(f"This workspace already has {MAX_ACTIVE} active local jobs")
 
-    def _launch_supervisor(self, job_id):
+    def _launch_supervisor(self, job_id, *, env=None):
         try:
             proc = subprocess.Popen(
                 [sys.executable, "-P", "-m", "wairu.sessions.job_worker", str(self.journal.path.parent), job_id],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                start_new_session=True,
+                start_new_session=True, env=env,
             )
         except OSError:
             self._settle(job_id, "queued", "failed", detail="Could not launch the local job supervisor.")
         else:
             Thread(target=proc.wait, daemon=True).start()
 
-    def resume_foreground(self, job_id, turn, command, *, allow_launch):
+    def resume_foreground(self, job_id, turn, command, *, allow_launch, env=None):
         """Reissue the supervisor launch for a scoped job that never began."""
         with self._db(write=True) as db:
             row = self._row(db, job_id)
@@ -351,7 +351,7 @@ class ProcessJobs:
             )
         # A delayed first supervisor and this one must both acquire the job lease
         # and atomically change queued to running before they can run the command.
-        self._launch_supervisor(job_id)
+        self._launch_supervisor(job_id, env=env)
 
     @staticmethod
     def _admission(row):

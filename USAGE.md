@@ -3277,6 +3277,12 @@ Wairu marks delivery as uncertain and keeps the action out of replay.
 Set `terminal = false` under `[wairu.plugins.jobs]` to hide the native
 terminal control tools.
 
+Model-requested `run_command`, `start_job` and `start_terminal` omit known
+provider API key variables and your configured provider's `api_key_env_var`
+from the child process environment. Build variables and tools on `PATH`
+remain available. Operator-started `wairu jobs start` commands inherit the
+environment you supply.
+
 #### Detach a running shell command
 
 To make approved `run_command` calls detachable in recorded Lite turns, set both

@@ -22,6 +22,7 @@ from contextvars import ContextVar
 from threading import Event
 from typing import Any, ClassVar
 
+from wairu.credentials import provider_command_environment
 from wairu.plugins.base import WairuPlugin, tool
 from wairu.plugins.patch_files import write_revision
 from wairu.plugins.workspace import resolve_workspace_path
@@ -69,6 +70,7 @@ class ShellPlugin(WairuPlugin):
 
     async def initialize(self) -> None:
         """Read configuration and set up constraints."""
+        self._llmcore = None
         self.timeout: int = int(self.config.get("timeout", _DEFAULT_TIMEOUT))
         self.max_output: int = int(self.config.get("max_output", _DEFAULT_MAX_OUTPUT))
         self.max_read_size: int = int(self.config.get("max_read_size", _DEFAULT_MAX_READ))
@@ -84,6 +86,12 @@ class ShellPlugin(WairuPlugin):
             ["rm -rf /", ":(){ :|:& };:"],
         )
         self._initialized = True
+
+    def set_llmcore(self, client) -> None:
+        self._llmcore = client
+
+    def command_environment(self) -> dict[str, str]:
+        return provider_command_environment(self._llmcore)
 
     # ------------------------------------------------------------------
     # Tools
@@ -135,7 +143,7 @@ class ShellPlugin(WairuPlugin):
         try:
             result = await run_local_command(
                 command, timeout_seconds=effective_timeout, output_limit=self.max_output,
-                output_excerpt=shell_output_excerpt.get(),
+                output_excerpt=shell_output_excerpt.get(), env=self.command_environment(),
             )
         except Exception as e:
             logger.error("run_command failed: %s", e)

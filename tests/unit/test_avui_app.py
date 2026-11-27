@@ -1067,7 +1067,7 @@ async def test_git_swarm_draft_previews_and_queues_the_captured_patch(tmp_path, 
         return start_job(store, argv, **options)
 
     monkeypatch.setattr(ProcessJobs, "start", start)
-    monkeypatch.setattr(ProcessJobs, "_launch_supervisor", lambda *_: None)
+    monkeypatch.setattr(ProcessJobs, "_launch_supervisor", lambda *_, **__: None)
     session = ReviewSession()
     session.session_id, session.config_path = "owner", None
     session.get_session_info = lambda: {"provider": "fixture", "model": "review"}

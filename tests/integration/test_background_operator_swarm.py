@@ -150,8 +150,11 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
 
     with replacement.serve(script := DashboardReviews()) as base:
         env, _ = replacement.configure("wairu", tmp_path, base)
-        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
+        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1", FIXTURE_SWARM_TOKEN=replacement.KEY)
         profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().replace(
+            f'api_key="{replacement.KEY}"', 'api_key_env_var="FIXTURE_SWARM_TOKEN"',
+        ))
         journal = SessionJournal(tmp_path / "home/.local/share/wairu/journal")
         with Peer([str(entry), "--config", str(profile)], env, tmp_path, 60,
                   tmp_path / "swarm-dashboard.log") as peer:

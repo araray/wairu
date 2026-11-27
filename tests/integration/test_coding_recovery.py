@@ -154,7 +154,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
         from wairu.sessions.process_jobs import ProcessJobs
 
-        def interrupt_supervisor(self, job_id):
+        def interrupt_supervisor(self, job_id, *, env=None):
             reached.set()
             Event().wait()
 
@@ -2198,13 +2198,15 @@ def test_recover_edit_then_verify_once_and_replay_without_a_provider(workspace, 
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
-def test_resume_launches_the_original_queued_verifier_after_a_host_crash(workspace):
+def test_resume_launches_the_original_queued_verifier_after_a_host_crash(workspace, monkeypatch):
     import time
 
     from wairu.sessions.process_jobs import ProcessJobs, START_GRACE
 
     with (workspace / "fixture.toml").open("a") as config:
         config.write("\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\n")
+    verifier = workspace / "verify.py"
+    verifier.write_text('import os\nassert "OPENAI_API_KEY" not in os.environ\n' + verifier.read_text())
     turn = interrupted(workspace, "foreground-before-supervisor")
     jobs = ProcessJobs(turn.journal, turn.workspace, f"headless-{turn.id}")
     [queued] = jobs.list()
@@ -2223,6 +2225,7 @@ def test_resume_launches_the_original_queued_verifier_after_a_host_crash(workspa
         # A successor can also die after renewing the supervisor launch window.
         db.execute("UPDATE local_jobs SET launch_retry_at=? WHERE id=?", (time.time(), job))
 
+    monkeypatch.setenv("OPENAI_API_KEY", "fixture-exported-on-reopen")
     code, payload, stderr = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 0, (payload, stderr)
     assert payload["response"] == "Verified the edit."
