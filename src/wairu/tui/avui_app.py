@@ -211,6 +211,7 @@ class WairuAvui:
         self.job_output = None
         self.managed_jobs = None
         self.followup_editor = None
+        self.goal_queue = None
         self.task_browser = None
         self.swarm_comparison = None
         self.swarm_assignment = None
@@ -512,6 +513,9 @@ class WairuAvui:
             return
         elif token == "steer":
             self._start_steering(command, done)
+            return
+        elif token in {"goal", "g"} and (goal_parts := command.split(maxsplit=2))[1:2] == ["next"]:
+            self._start_queue_action(self._upcoming_goal_command, done, goal_parts[2] if len(goal_parts) == 3 else "")
             return
         elif token in {"goal", "g"} and command.split()[1:] in (["pause"], ["cancel"]):
             self._start_queue_action(self._control_conversation_goal, done, command.split()[1])
@@ -1463,6 +1467,26 @@ class WairuAvui:
     async def _control_conversation_goal(self, action):
         self._show_report(await self.session.conversation_goal_command(action))
 
+    async def _upcoming_goal_command(self, arguments):
+        if arguments != "manage":
+            self._show_report(await self.session.upcoming_goal_command(arguments))
+            return
+        if self._inspection_open() or (self.turn is not None and not self.turn.done()):
+            raise ValueError("Open the goal manager when the turn is idle. Use /goal next list for the queue now.")
+        from wairu.tui.goal_queue import GoalQueue
+
+        entries, _ = await self.session.upcoming_goals()
+        if self._closing:
+            return
+        view = GoalQueue(self.session, entries, self._close_goal_queue)
+        self._mount_view(view, view.choices)
+        self.goal_queue = view
+
+    def _close_goal_queue(self, view):
+        if self.goal_queue is view:
+            self.goal_queue = None
+            self._unmount_view(view)
+
     async def _cancel_with_queue(self, turn):
         self.followup_blocked = True
         self._show_followups()
@@ -1610,7 +1634,7 @@ class WairuAvui:
                                                 self.council_retry_view, self.rewind_view,
                                                 self.swarm_launch_view, self.swarm_comparison, self.swarm_assignment, self.swarm_history,
                                                 self.swarm_roster, self.council_history, self.artifact_browser,
-                                                self.artifact_library, self.followup_editor))
+                                                self.artifact_library, self.followup_editor, self.goal_queue))
 
     def _draft_files(self):
         from wairu.workspace_instructions import instruction_scope
@@ -4394,6 +4418,7 @@ class WairuAvui:
             and self.question_inbox is None
             and self.session_browser is None
             and self.rewind_view is None
+            and self.goal_queue is None
             and not self.composer.editor_active
             and not self._ready_followup()
             and not self._queue_busy()

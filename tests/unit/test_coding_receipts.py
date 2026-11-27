@@ -280,6 +280,45 @@ async def test_goal_round_admission_fences_pause_and_stops_at_the_round_limit(tm
     assert goal.next_round(started["id"]) is None and goal.read()["phase"] == "limit"
 
 
+async def test_upcoming_goal_edits_leave_current_admission_valid_and_promote_once(tmp_path):
+    from wairu.sessions.conversation_goals import ConversationGoal
+
+    journal = SessionJournal(tmp_path / "journal")
+    workspace, parent = str(tmp_path), "owner"
+    goal = ConversationGoal(journal, workspace, parent)
+    assert goal.upcoming() == [] and not journal.path.exists()
+    entries, started = goal.change_upcoming("add", value="Work on the source.")
+    assert entries == [] and started["objective"] == "Work on the source."
+    selection = goal.next_round(started["id"])
+    [first], next_goal = goal.change_upcoming("add", value="Review it independently.")
+    assert next_goal is None
+    entries, _ = goal.change_upcoming("add", value="Check the verifier.")
+    second = entries[-1]["id"]
+    moved, _ = goal.change_upcoming("move", second, "1", expected=entries)
+    with pytest.raises(JournalConflict, match="upcoming goals changed"):
+        goal.change_upcoming("remove", first["id"], expected=entries)
+    goal.change_upcoming("edit", second, "Check the real verifier.", expected=moved)
+    check = CodingReceipts(journal, workspace, selection.turn_id, parent=parent)
+    await check.open_interactive(submission=selection, display_prompt=selection.text, llmcore_session_id=parent)
+    assert "Check the" not in selection.text
+    with pytest.raises(ValueError, match="Recover recorded turn"):
+        goal.control("complete")
+    await check.add("turn.closed", "", response="Source reviewed.\nGOAL_READY_FOR_REVIEW")
+    assert goal.read()["phase"] == "review"
+    reopened = ConversationGoal(journal, workspace, parent)
+    assert len(reopened.upcoming()) == 2 and reopened.next_round(started["id"]) is None
+    assert ConversationGoal(journal, workspace, "other").upcoming() == []
+    promoted = reopened.control("complete")
+    assert promoted["id"] == second and promoted["objective"] == "Check the real verifier."
+    assert reopened.next_round(second).ordinal == 1 and reopened.upcoming() == [first]
+    with pytest.raises(ValueError, match="settled round"):
+        reopened.control("complete")
+    assert reopened.control("cancel")["state"] == "cancelled"
+    assert reopened.upcoming() == [first] and reopened.next_round(second) is None
+    waiting, started = reopened.change_upcoming("start")
+    assert waiting == [] and started["id"] == first["id"]
+
+
 @pytest.mark.parametrize("condition", ["owner", "cancellation-wins", "retention-fails"])
 async def test_chat_mcp_observation_respects_owner_and_cancellation(tmp_path, monkeypatch, condition):
     from wairu.repl.recovery import TurnRecovery

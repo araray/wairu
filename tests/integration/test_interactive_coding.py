@@ -2844,11 +2844,16 @@ def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(t
 
     first_inflight, release = Event(), Event()
     objective = "Check the source and report the exact value"
+    upcoming = "Check the verifier as a separate goal"
     (tmp_path / "answer.py").write_text("value = 17\n")
 
     class GoalScript(Script):
         def answer(self, body):
             number = len(self.requests)
+            if number == 5:
+                assert upcoming in body["messages"][-1]["content"]
+                return "The verifier is available.\nGOAL_READY_FOR_REVIEW"
+            assert upcoming not in json.dumps(body["messages"])
             if number == 1:
                 assert objective in body["messages"][-1]["content"]
                 return "goal-read", "read_file_lines", {"path": "answer.py", "offset": 1, "limit": 1}
@@ -2879,6 +2884,8 @@ def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(t
                 peer.terminal(b"Enter sends")
                 peer.send(f"/goal {objective}\r".encode())
                 assert first_inflight.wait(25)
+                peer.send(f"/goal next {upcoming}\r".encode())
+                peer.terminal(b"Upcoming conversation goals")
                 peer.send(b"/goal pause\r")
                 peer.terminal("Conversation goal · paused".encode())
                 release.set()
@@ -2901,19 +2908,28 @@ def test_installed_conversation_goal_pauses_resumes_and_waits_for_owner_review(t
             peer.terminal(b"Enter sends")
             peer.send(b"/goal status\r")
             peer.terminal("Conversation goal · paused".encode())
+            [queued] = goal.upcoming()
+            assert queued["objective"] == upcoming
             assert len(script.requests) == 2
             peer.send(b"/goal resume\r")
             peer.terminal(b"for your review")
             snapshot = goal.read()
             assert snapshot["phase"] == "review" and snapshot["rounds"] == 3
             peer.send(b"/goal complete\r")
-            peer.terminal(b"completed")
+            peer.terminal(b"The verifier is available.")
+            peer.terminal(b"for your review")
+            assert goal.read()["id"] == queued["id"] and goal.upcoming() == []
+            peer.send(b"/goal complete\r")
+            deadline = time.monotonic() + 5
+            while (settled := goal.read())["state"] != "completed":
+                assert peer.process.poll() is None and time.monotonic() < deadline, settled
+                time.sleep(0.02)
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
-    assert not script.failures and len(script.requests) == 4
+    assert not script.failures and len(script.requests) == 5
     assert goal.read()["state"] == "completed"
-    assert len(journal.streams(str(tmp_path), "coding")) == 3
+    assert len(journal.streams(str(tmp_path), "coding")) == 4
 
 
 def test_avui_workspace_edit_permission_records_exact_edit_and_still_asks_for_shell(workspace, monkeypatch):

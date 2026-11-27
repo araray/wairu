@@ -1209,9 +1209,31 @@ class REPLSession:
                 raise ValueError("Conversation goal rounds require recorded Lite.")
             if action in {"start", "resume"} and self.response_schema is not None:
                 raise ValueError("Use an ordinary text conversation for goal rounds.")
-            goal = await asyncio.to_thread(store.control, action, objective)
-            self.conversation_goal_armed = goal["id"] if action in {"start", "resume"} else None
-        return format_conversation_goal(goal, armed=bool(goal and goal["id"] == self.conversation_goal_armed))
+            goal = await asyncio.to_thread(store.control, action, objective, promote=self.response_schema is None)
+            self.conversation_goal_armed = goal["id"] if action in {"start", "resume"} or goal.get("promoted") else None
+        text = format_conversation_goal(goal, armed=bool(goal and goal["id"] == self.conversation_goal_armed))
+        return "Previous conversation goal completed.\n" + text if goal and goal.get("promoted") else text
+
+    async def upcoming_goals(self, action="list", identifier=None, value=None, *, expected=None):
+        store = self._conversation_goal()
+        if action == "list":
+            return await asyncio.to_thread(store.upcoming), None
+        if not self._record_coding_turns or self.active_engine != "lite":
+            raise ValueError("Upcoming goal rounds require recorded Lite.")
+        entries, started = await asyncio.to_thread(
+            store.change_upcoming, action, identifier, value, can_start=self.response_schema is None, expected=expected,
+        )
+        if started is not None:
+            self.conversation_goal_armed = started["id"]
+        return entries, started
+
+    async def upcoming_goal_command(self, arguments):
+        from wairu.sessions.conversation_goals import format_conversation_goal, format_upcoming_goals, parse_upcoming_goal
+
+        entries, started = await self.upcoming_goals(*parse_upcoming_goal(arguments))
+        if started is None:
+            return format_upcoming_goals(entries)
+        return format_conversation_goal(started, armed=True)
 
     async def next_conversation_goal_round(self):
         from wairu.sessions.conversation_goals import format_conversation_goal

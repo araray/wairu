@@ -8155,6 +8155,18 @@ continuation while keeping the recorded conversation.
 The existing `/goal track` and `/goal run AT` commands support goals that
 require a pinned worktree verifier. `/goal set TEXT` retains its legacy behavior.
 
+Use `/goal next OBJECTIVE` to line up another goal in the recorded conversation.
+The first objective starts immediately in an idle conversation with no current
+goal. When you confirm `/goal complete`, Wairu starts the first waiting goal.
+Queued objectives stay out of the running goal's model requests. Pausing or
+cancelling the current goal leaves the queue saved. After a cancellation, use
+`/goal next start` when you're ready to work on the first waiting goal.
+
+Use `/goal next list` to see the queue and its IDs. `/goal next edit ID TEXT`,
+`/goal next move ID POSITION` and `/goal next remove ID` update it. Positions
+start at 1. In AVUI, `/goal next manage` opens the keyboard manager. Use Space
+and the arrow keys to reorder goals, E to edit, and D to remove the selected goal.
+
 ### Other command forms
 
 ```

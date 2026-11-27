@@ -504,12 +504,15 @@ class REPLCommandHandler:
     @command(
         "goal",
         aliases=("g",),
-        options=("cancel", "clear", "complete", "history", "pause", "resume", "run", "set", "start", "status", "track"),
+        options=("cancel", "clear", "complete", "history", "next", "next list", "next manage", "next start",
+                 "next edit", "next move", "next remove", "pause", "resume", "run", "set", "start", "status", "track"),
         help=(
             "Manage goals\n"
             "/goal            Show current goal\n"
             "/goal OBJECTIVE  Start a conversation goal with up to four recorded rounds\n"
             "/goal pause|resume|cancel|complete   Control the conversation goal\n"
+            "/goal next OBJECTIVE                Queue an upcoming conversation goal\n"
+            "/goal next [list|manage|start|edit ID TEXT|move ID POSITION|remove ID]\n"
             "/goal set <text> Set a goal for the legacy goal manager\n"
             "/goal clear      Clear legacy goals\n"
             "/goal status     Inspect conversation and verified goals\n"
@@ -546,6 +549,11 @@ class REPLCommandHandler:
                 console.print("[red]Please provide goal text[/red]")
         elif args == "clear":
             await self._clear_goal()
+        elif action == "next":
+            try:
+                console.print(await self.session.upcoming_goal_command(rest), markup=False)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                console.print(str(exc), markup=False)
         elif action in {"pause", "resume", "complete", "cancel"} and not rest.strip():
             try:
                 console.print(await self.session.conversation_goal_command(action), markup=False)

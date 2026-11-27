@@ -780,6 +780,64 @@ async def test_composer_queues_only_submitted_prompts_and_can_remove_and_resume_
         await run
 
 
+async def test_upcoming_goal_manager_reorders_edits_and_removes_saved_objectives(tmp_path):
+    from avui.runtime import Event
+
+    from wairu.repl.session import REPLSession
+    from wairu.sessions.conversation_goals import ConversationGoal
+    from wairu.sessions.journal import SessionJournal
+
+    goal = ConversationGoal(SessionJournal(tmp_path / "journal"), str(tmp_path), "owner")
+    goal.control("start", "Current work")
+    goal.change_upcoming("add", value="First upcoming objective")
+    goal.change_upcoming("add", value="Second upcoming objective")
+
+    class Session(ReviewSession):
+        active_engine = "lite"
+        _record_coding_turns = True
+        response_schema = None
+        upcoming_goals = REPLSession.upcoming_goals
+
+        def _conversation_goal(self):
+            return goal
+
+    host = WairuAvui(Session(), HeadlessBackend(HeadlessConfig(Size(80, 24))))
+    run = asyncio.create_task(host.run())
+
+    def key(value):
+        host.surface.tree.router.dispatch_input(Event("input.key.pressed", source="test", payload={"key": value}))
+
+    try:
+        await wait_for(lambda: host.composer.mounted)
+        host.composer.set_text("/goal next manage")
+        assert host.composer.submit()
+        await wait_for(lambda: host.goal_queue is not None)
+        view = host.goal_queue
+        key("Down")
+        key("Space")
+        key("Up")
+        await wait_for(lambda: view.pending is None)
+        assert [entry["objective"] for entry in goal.upcoming()] == [
+            "Second upcoming objective", "First upcoming objective",
+        ]
+        key("e")
+        assert view.editor.value == "Second upcoming objective"
+        assert host.surface.tree.focused_widget is view.editor
+        view.editor.set_text("Edited objective\nWith a second line")
+        assert view.editor.submit()
+        await wait_for(lambda: view.pending is None)
+        assert goal.upcoming()[0]["objective"] == "Edited objective\nWith a second line"
+        key("d")
+        await wait_for(lambda: view.pending is None)
+        assert [entry["objective"] for entry in goal.upcoming()] == ["First upcoming objective"]
+        key("Esc")
+        await wait_for(lambda: host.goal_queue is None)
+        assert host.surface.tree.focused_widget is host.composer
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 @pytest.mark.parametrize("interrupt", [False, True], ids=["failed", "cancelled"])
 async def test_incomplete_foreground_turn_pauses_waiting_followup(interrupt):
     started, finish = asyncio.Event(), asyncio.Event()
