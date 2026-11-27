@@ -20,17 +20,23 @@ from wairu.sessions.conversation_index import conversation_positions, conversati
 from wairu.sessions.journal import UninitializedJournal, format_elapsed_us
 from wairu.sessions.recorded_http import format_wire, summarize_wire, valid_wire
 from wairu.sessions.trace_http import HttpProjection, http_fields
-from wairu.sessions.trace_provider import provider_fields
+from wairu.sessions.trace_provider import _PHASE_ORDER, provider_fields
 
 logger = logging.getLogger(__name__)
 _active: ContextVar[ProviderObservation | None] = ContextVar("recorded_provider_observation", default=None)
 _LIMIT = 8
+_MAX_PHASES = max(_PHASE_ORDER.values()) + 1
 TURN_ATTEMPTS_SCHEMA = "wairu.turn.attempts.v1"
 _LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+#-]{0,199}")
 _OUTCOMES = {
     "returned": "returned", "failed": "failed", "cancelled": "cancelled", "closed": "stream closed",
     "schedule_denied": "scheduling denied", "schedule_release_failed": "scheduler release failed",
     "budget_denied": "budget denied", "unconfirmed": "outcome unconfirmed",
+}
+_PHASE_LABELS = {
+    "resolved": "route resolved", "adapter_entered": "adapter entered", "budget_denied": "budget denied",
+    "sdk_entered": "SDK admitted", "sdk_returned": "SDK returned", "stream_opened": "stream opened",
+    "stream_consumed": "stream consumption started", "finished": "observation finished",
 }
 
 
@@ -58,29 +64,31 @@ class ProviderObservation:
         self._wire_capability = None
 
     def observe(self, event):
-        if getattr(event, "phase", None) not in ("resolved", "adapter_entered", "finished"):
-            return
         try:
             fields = provider_fields(event)
         except ValueError:
             return
         identity = fields["provider_request"], fields["provider_attempt"]
         stamp = fields["observed_ns"]
-        if fields["phase"] == "resolved":
+        phase = fields["phase"]
+        if phase == "resolved":
             self.resolved = identity, stamp
             self._wire.attempts.clear()
             self._wire_capability = None
             self._current = {
                 "instance": fields.get("configured_instance") or fields.get("provider"),
                 "model": fields.get("model"), "outcome": "unconfirmed",
+                "phases": [{"phase": phase, "elapsed_ns": 0}],
             }
             self._publish()
             return
         active = self.resolved and self.resolved[0] == identity
-        if fields["phase"] == "adapter_entered":
+        if phase != "finished":
             if active:
-                self._wire_capability = fields.get("http_observation")
-                self._publish()
+                if phase == "adapter_entered":
+                    self._wire_capability = fields.get("http_observation")
+                if self._advance_phase(phase, stamp) or phase == "adapter_entered":
+                    self._publish()
             return
         route = {
             "instance": fields.get("configured_instance") or fields.get("provider"),
@@ -88,6 +96,8 @@ class ProviderObservation:
         }
         if active and stamp >= self.resolved[1]:
             route["duration_ns"] = stamp - self.resolved[1]
+            if self._advance_phase(phase, stamp):
+                route["phases"] = self._current["phases"]
         if "status_code" in fields:
             route["status_code"] = fields["status_code"]
         if active and (wire := summarize_wire(self._wire.attempts.pop(identity[1], None), self._wire_capability)):
@@ -98,6 +108,16 @@ class ProviderObservation:
             self.count += 1
             self.routes.append(route)
             self._publish()
+
+    def _advance_phase(self, phase, stamp):
+        elapsed = stamp - self.resolved[1]
+        phases = self._current["phases"]
+        last = phases[-1]
+        if elapsed < last["elapsed_ns"] or _PHASE_ORDER[phase] <= _PHASE_ORDER[last["phase"]]:
+            return False
+        # A published checkpoint can still be waiting for the journal writer.
+        self._current["phases"] = [*phases, {"phase": phase, "elapsed_ns": elapsed}]
+        return True
 
     def observe_http(self, event):
         if self._wire_capability != "enabled" or self.resolved is None:
@@ -135,14 +155,33 @@ class ProviderObservation:
 def _valid_route(route):
     required = {"instance", "model", "outcome"}
     return (
-        isinstance(route, dict) and required <= route.keys() <= required | {"duration_ns", "status_code", "http"}
+        isinstance(route, dict) and required <= route.keys() <= required | {"duration_ns", "status_code", "http", "phases"}
         and all(isinstance(route[key], str) and _LABEL.fullmatch(route[key]) and "://" not in route[key]
                 for key in ("instance", "model"))
         and isinstance(route["outcome"], str) and route["outcome"] in _OUTCOMES
         and ("duration_ns" not in route or (type(route["duration_ns"]) is int and 0 <= route["duration_ns"] < 2**63))
         and ("status_code" not in route or (type(route["status_code"]) is int and 100 <= route["status_code"] <= 599))
         and ("http" not in route or valid_wire(route["http"]))
+        and ("phases" not in route or _valid_phases(route["phases"], route.get("duration_ns"), route["outcome"]))
     )
+
+
+def _valid_phases(phases, duration, outcome):
+    if (not isinstance(phases, list) or not 1 <= len(phases) <= _MAX_PHASES
+            or phases[0] != {"phase": "resolved", "elapsed_ns": 0}):
+        return False
+    rank, elapsed = -1, 0
+    for row in phases:
+        if not isinstance(row, dict) or row.keys() != {"phase", "elapsed_ns"}:
+            return False
+        phase, stamp = row["phase"], row["elapsed_ns"]
+        if (not isinstance(phase, str) or (next_rank := _PHASE_ORDER.get(phase, -1)) <= rank
+                or type(stamp) is not int or not elapsed <= stamp < 2**63):
+            return False
+        rank, elapsed = next_rank, stamp
+    if phase == "finished":
+        return elapsed == duration
+    return duration is None and outcome == "unconfirmed"
 
 
 def recorded_provider_options(method, options):
@@ -408,7 +447,7 @@ def parse_turn_attempt_options(terms, *, default_turn=None, usage_command=False)
 
 
 def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, before=None,
-                       include_timing=True, include_usage=False):
+                       include_timing=True, include_usage=False, include_phases=True):
     """Read request boundaries and optional transport evidence from the same journal snapshot."""
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.turn_recovery import turn_recovery_in
@@ -448,6 +487,9 @@ def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, be
                     row["first_stream_text_ns"] = timings.get(row["request_sequence"])
             for row in page:
                 if outcome := provider_outcomes_in(db, turn.id, attempt_sequence=row["request_sequence"], step=row["step"]):
+                    if not include_phases:
+                        for route in outcome["routes"]:
+                            route.pop("phases", None)
                     row["provider_outcome"] = outcome
             return {
                 "schema": TURN_ATTEMPTS_SCHEMA, "turn_id": turn.id, "through_seq": turn.tail,
@@ -507,7 +549,10 @@ def turn_attempt_rows(report):
         if outcome := request.get("provider_outcome"):
             if outcome["observed_routes"] > len(outcome["routes"]):
                 rows.append(("Retention", f"Showing the latest {len(outcome['routes'])} of {outcome['observed_routes']} routes"))
-            rows.extend(("Provider route", format_route_outcome(route, transport=True)) for route in outcome["routes"])
+            for route in outcome["routes"]:
+                rows.append(("Provider route", format_route_outcome(route, transport=True)))
+                if route.get("phases"):
+                    rows.append(("Provider phases", _format_route_phases(route)))
         else:
             rows.append(("Provider route", "No saved transport observation"))
         if "first_stream_text_ns" in request:
@@ -565,9 +610,19 @@ def format_route_outcome(route, *, transport=False):
         parts.append(f"HTTP {route['status_code']}")
     if "duration_ns" in route:
         parts.append(f"{route['duration_ns'] / 1_000_000_000:.2f}s")
+    if route["outcome"] == "unconfirmed" and (phases := route.get("phases")):
+        latest = phases[-1]["phase"]
+        if latest != "finished":
+            parts.append(f"last observed {_PHASE_LABELS[latest]}")
     if transport and "http" in route:
         parts.append(format_wire(route["http"]))
     return " · ".join(parts)
+
+
+def _format_route_phases(route):
+    return " → ".join(
+        f"{_PHASE_LABELS[row['phase']]} +{format_elapsed_us(row['elapsed_ns'] // 1_000)}" for row in route["phases"]
+    )
 
 
 def provider_outcome_lines(observed):
@@ -577,6 +632,8 @@ def provider_outcome_lines(observed):
         yield f"Showing the latest {len(routes)} of {count} observed routes."
     for route in routes:
         yield f"Provider observation · request #{observed['attempt_sequence']} · {format_route_outcome(route)}"
+        if route.get("phases"):
+            yield f"Provider phases · {_format_route_phases(route)}"
         if "http" in route:
             yield format_wire(route["http"])
 
@@ -589,5 +646,7 @@ def provider_diagnostic_lines(summary):
         yield f"Showing the latest {len(routes)} of {total} observed routes."
     for route in routes:
         yield format_route_outcome(route)
+        if route.get("phases"):
+            yield f"  Provider phases · {_format_route_phases(route)}"
         if "http" in route:
             yield f"  {format_wire(route['http'])}"

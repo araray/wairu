@@ -5256,6 +5256,10 @@ conversation, or `wairu turn attempts TURN_ID [--json]` from the same
 workspace. This shows requests refused before sending and requests still
 unconfirmed, alongside any saved route and HTTP observations. Completed
 request boundaries show the wall-clock time from request start to receipt.
+The provider phases show each observed boundary and its elapsed time from
+route resolution. For an interrupted request, the last saved phase shows
+how far observation got. Transport evidence and recovery status remain
+separate and a phase alone is insufficient to establish delivery.
 Open a request's tool receipts to see the approval wait and effect-to-result
 intervals where both timestamps are available. These intervals can include
 time spent offline during recovery. Provider transport timing appears separately.

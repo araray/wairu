@@ -134,7 +134,7 @@ def test_socket_refuses_to_replace_an_unrelated_path(tmp_path):
 
 
 async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_path, monkeypatch):
-    from wairu.host.protocol import TURN_RECEIPT_TIMING
+    from wairu.host.protocol import TURN_PROVIDER_PHASES, TURN_RECEIPT_TIMING
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.recorded_provider import _record
 
@@ -142,6 +142,10 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
     for folder in (workspace, home, observer_home):
         folder.mkdir()
     journal = SessionJournal(home / ".local/share/wairu/journal")
+    phases = [
+        {"phase": "resolved", "elapsed_ns": 0}, {"phase": "adapter_entered", "elapsed_ns": 500_000},
+        {"phase": "finished", "elapsed_ns": 42_000_000},
+    ]
 
     async def close_turn(parent, input_tokens, *, directory=workspace, retry=False):
         turn = CodingReceipts(journal, str(directory), parent=parent)
@@ -168,7 +172,7 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
                 "step": 0, "attempt_sequence": 4, "observed_routes": 2, "routes": [
                     {"instance": "primary", "model": "team/chat-model", "outcome": "failed", "status_code": 429},
                     {"instance": "research", "model": "team/chat-model", "outcome": "returned", "status_code": 200,
-                     "duration_ns": 42_000_000},
+                     "duration_ns": 42_000_000, "phases": phases},
                 ],
             })
         await turn.add("turn.closed", "", response="Private fixture answer")
@@ -220,20 +224,27 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
                 assert returned["state"] == "settled" and latest["next_before"] == 4
                 assert returned["receipt_elapsed_us"] == 125_000
                 assert [r["status_code"] for r in returned["provider_outcome"]["routes"]] == [429, 200]
+                assert returned["provider_outcome"]["routes"][-1]["phases"] == phases
                 older = await client.read_turn_attempts(anchor, limit=1, before=latest["next_before"])
                 [unsent] = older["requests"]
                 assert unsent["state"] == "not sent" and older["next_before"] is None
                 assert "provider_outcome" not in unsent and "receipt_elapsed_us" not in unsent
                 assert "Private fixture" not in json.dumps(latest)
-                [call] = (await client.turn_tools(anchor, attempt=4))["tool_execution"]["calls"]
+                tools = await client.turn_tools(anchor, attempt=4)
+                assert tools["provider_outcome"] == returned["provider_outcome"]
+                [call] = tools["tool_execution"]["calls"]
                 assert call["effect_to_result_us"] == 25_000 and "approval_wait_us" not in call
                 cli = await asyncio.to_thread(read_cli, "turn", "attempts", anchor, "--json", "--limit", "1",
                                               "--socket", str(endpoint), user_home=observer_home)
                 assert cli == latest
                 client.hello["capabilities"].remove(TURN_RECEIPT_TIMING)
+                client.hello["capabilities"].remove(TURN_PROVIDER_PHASES)
                 legacy = await client.read_turn_attempts(anchor, limit=1)
                 assert "receipt_elapsed_us" not in legacy["requests"][0]
-                [legacy_call] = (await client.turn_tools(anchor, attempt=4))["tool_execution"]["calls"]
+                legacy_tools = await client.turn_tools(anchor, attempt=4)
+                assert legacy_tools["provider_outcome"] == legacy["requests"][0]["provider_outcome"]
+                assert all("phases" not in row for row in legacy_tools["provider_outcome"]["routes"])
+                [legacy_call] = legacy_tools["tool_execution"]["calls"]
                 assert "effect_to_result_us" not in legacy_call
 
             if find_spec("avui") is not None:

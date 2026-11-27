@@ -288,6 +288,12 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
         assert {key: route[key] for key in ("instance", "model", "outcome", "status_code")} == {
             "instance": "deepseek", "model": replacement.MODEL, "outcome": "failed", "status_code": 403,
         }
+        phases = route["phases"]
+        assert phases[0] == {"phase": "resolved", "elapsed_ns": 0}
+        assert phases[1]["phase"] == "adapter_entered"
+        assert phases[-1] == {"phase": "finished", "elapsed_ns": route["duration_ns"]}
+        elapsed = [phase["elapsed_ns"] for phase in phases]
+        assert elapsed == sorted(elapsed)
         wire = route["http"]
         assert wire["state"] == "observed" and wire["missing"] == 0 and not wire["limited"]
         [exchange] = wire["exchanges"]
@@ -321,6 +327,7 @@ def test_installed_avui_reopens_a_failed_attempt_without_trace_capture(tmp_path,
             peer.terminal(b"Recorded turn")
             peer.terminal(b"unconfirmed")
             peer.terminal(b"Wire #1 HTTP 403")
+            peer.terminal(b"Provider phases: route resolved")
             peer.send(b"\r")
             peer.terminal(f"Tools \u00b7 request #{observed['attempt_sequence']}".encode())
             peer.terminal(b"Attempt outcome")
@@ -379,7 +386,7 @@ def test_installed_avui_keeps_http_boundaries_when_the_stream_is_killed(tmp_path
             if report := read_turn_recovery(journal, workspace, parent="owner"):
                 for route in report.get("provider_outcome", {}).get("routes", ()):
                     for exchange in route.get("http", {}).get("exchanges", ()):
-                        if test(exchange):
+                        if test(route, exchange):
                             return report, route, exchange
             sleep(0.025)
         pytest.fail("The HTTP checkpoint did not appear while the stream was held")
@@ -391,10 +398,13 @@ def test_installed_avui_keeps_http_boundaries_when_the_stream_is_killed(tmp_path
             with Peer(command, harness.env, tmp_path, 45, tmp_path / "held-http.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(b"Check the held response.\r")
-                _, route, exchange = checkpoint(lambda row: "status_code" not in row)
+                _, route, exchange = checkpoint(lambda _, row: "status_code" not in row)
                 assert route["outcome"] == "unconfirmed" and exchange == {"exchange": 1, "outcome": "unconfirmed"}
+                assert [entry["phase"] for entry in route["phases"]][:2] == ["resolved", "adapter_entered"]
                 allow_headers.set()
-                active, route, exchange = checkpoint(lambda row: row.get("status_code") == 200)
+                active, route, exchange = checkpoint(lambda route, row: (
+                    row.get("status_code") == 200 and route["phases"][-1]["phase"] == "stream_consumed"
+                ))
                 assert active["coordinator_active"] and route["outcome"] == exchange["outcome"] == "unconfirmed"
                 peer.kill()
         finally:
@@ -403,5 +413,8 @@ def test_installed_avui_keeps_http_boundaries_when_the_stream_is_killed(tmp_path
         result = harness.cli("turn", "recovery", active["turn_id"], "--json")
         assert not result["coordinator_active"] and result["recovery"]["retry_eligible"]
         assert result["provider_outcome"] == active["provider_outcome"]
+        assert [entry["phase"] for entry in route["phases"]] == [
+            "resolved", "adapter_entered", "stream_opened", "stream_consumed",
+        ]
         assert "capture_open" not in json.dumps(result) and "An unfinished fixture response." not in json.dumps(result)
         assert len(harness.calls) == 1

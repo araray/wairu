@@ -26,6 +26,7 @@ from wairu.host.protocol import (
     MAX_FRAME,
     MAX_VIEW_BYTES,
     MINOR,
+    TURN_PROVIDER_PHASES,
     TURN_RECEIPT_TIMING,
     TURN_TOOLS_TRANSPORT,
     VIEW_CHUNK,
@@ -260,6 +261,8 @@ class HostClient:
         capabilities = self.hello.get("capabilities", ())
         if TURN_RECEIPT_TIMING in capabilities:
             scope["include_timing"] = True
+        if TURN_PROVIDER_PHASES in capabilities:
+            scope["include_phases"] = True
         method = TURN_TOOLS_TRANSPORT if TURN_TOOLS_TRANSPORT in capabilities else "turn.tools"
         view = await self._read_view(method, "turn.tools.page", **scope)
         tail, sequence = view.get("through_seq"), view.get("selected_attempt")
@@ -298,6 +301,8 @@ class HostClient:
         scope = {"turn_id": turn, "limit": limit}
         if TURN_RECEIPT_TIMING in self.hello["capabilities"]:
             scope["include_timing"] = True
+        if TURN_PROVIDER_PHASES in self.hello["capabilities"]:
+            scope["include_phases"] = True
         if anchor_turn_id is not None:
             scope["anchor_turn_id"] = UUID(anchor_turn_id).hex
         if before is not None:
@@ -623,6 +628,8 @@ class HostClient:
         """Read one swarm's accounting report at a consistent journal snapshot."""
         batch = UUID(batch_id).hex
         scope = {key: value for key, value in (("member", member), ("generation", generation)) if value is not None}
+        if details and TURN_PROVIDER_PHASES in self.hello["capabilities"]:
+            scope["include_phases"] = True
         report = await self._read_view("swarm.usage", "swarm.usage.page", batch_id=batch, details=details, **scope)
         if (
             report.get("schema") != SWARM_USAGE or report.get("batch_id") != batch
