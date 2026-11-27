@@ -168,6 +168,45 @@ async def test_verify_command_keeps_shell_quoting_and_saves_only_the_current_che
     assert read_workspace_check(journal, str(tmp_path)) is None
 
 
+async def test_add_dir_binds_grants_to_one_conversation_and_fences_recorded_turns(tmp_path, monkeypatch, capsys):
+    from wairu.repl.session import REPLSession
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.journal import JournalConflict, SessionJournal
+    from wairu.sessions.reference_dirs import read_reference_dirs
+
+    workspace, extra = tmp_path / "workspace", tmp_path / "reference repo"
+    workspace.mkdir()
+    extra.mkdir()
+    monkeypatch.chdir(workspace)
+    journal = SessionJournal(tmp_path / "journal")
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+    session = REPLSession(engine="lite", record_turns=True, session_id="owner")
+    handler = REPLCommandHandler(session)
+    assert await handler.handle("/add-dir")
+    assert "No reference directories" in capsys.readouterr().out and not journal.path.exists()
+    assert await handler.handle("/add-dir ../reference repo")
+    assert str(extra) in capsys.readouterr().out.replace("\n", "")
+    assert read_reference_dirs(journal, str(workspace), "owner") == (str(extra),)
+    assert read_reference_dirs(journal, str(workspace), "fresh") == ()
+    assert read_reference_dirs(journal, str(extra), "owner") == ()
+
+    turn = CodingReceipts(journal, str(workspace), parent="owner")
+    opening = {"llmcore_session_id": "owner", "display_prompt": "Read the reference."}
+    with pytest.raises(JournalConflict, match="Reference directories changed"):
+        await turn.open_interactive(reference_dirs=(), **opening)
+    await turn.open_interactive(reference_dirs=(str(extra),), **opening)
+    assert await handler.handle(f"/add-dir remove {extra}")
+    assert "Settle the pending turn" in capsys.readouterr().out
+    assert read_reference_dirs(journal, str(workspace), "owner") == (str(extra),)
+    await turn.add("attempt.started", "0", step=0)
+    await turn.add("attempt.settled", "0", step=0, text="Read complete.", calls=[])
+    await turn.add("turn.closed", "", response="Read complete.")
+    extra.rmdir()
+    assert await handler.handle(f"/add-dir remove {extra}")
+    assert "No reference directories" in capsys.readouterr().out
+    assert read_reference_dirs(journal, str(workspace), "owner") == ()
+
+
 async def test_malformed_credential_command_never_reaches_the_auth_handler(capsys, monkeypatch):
     from wairu import credentials
 

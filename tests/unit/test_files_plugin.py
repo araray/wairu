@@ -28,6 +28,36 @@ async def initialized_plugin(plugin: FilesPlugin) -> FilesPlugin:
     return plugin
 
 
+async def test_reference_root_opens_native_readers_without_extending_edits(tmp_path):
+    from wairu.plugins.workspace import file_reference_dirs
+
+    workspace, extra = tmp_path / "workspace", tmp_path / "extra"
+    workspace.mkdir()
+    extra.mkdir()
+    source, hidden = extra / "source.txt", tmp_path / "outside.txt"
+    source.write_text("fixture reference line\n")
+    hidden.write_text("outside grant\n")
+    (extra / "link.txt").symlink_to(hidden)
+    files = FilesPlugin(config={"allowed_dirs": [str(workspace)]})
+    await files.initialize()
+    assert "outside allowed directories" in (await files.read_file_lines(str(source)))["error"]
+    token = file_reference_dirs.set((str(extra),))
+    try:
+        listed = await files.list_dir(str(extra))
+        assert [(entry["name"], entry["type"]) for entry in listed["entries"]] == [
+            ("link.txt", "link"), ("source.txt", "file"),
+        ]
+        assert (await files.glob("*.txt", str(extra)))["matches"] == [str(source)]
+        assert (await files.grep("fixture reference", str(extra)))["matches"][0]["file"] == str(source)
+        assert "fixture reference line" in "".join((await files.read_file_lines(str(source)))["lines"])
+        assert "outside allowed directories" in (await files.read_file_lines(str(extra / "link.txt")))["error"]
+        assert "outside allowed directories" in (await files.patch_file(str(source), "fixture", "changed"))["error"]
+    finally:
+        file_reference_dirs.reset(token)
+    assert "outside allowed directories" in (await files.read_file_lines(str(source)))["error"]
+    assert source.read_text() == "fixture reference line\n"
+
+
 class TestPluginMetadata:
     def test_name(self):
         assert FilesPlugin().name == "files"

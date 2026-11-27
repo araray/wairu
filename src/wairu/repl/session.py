@@ -62,6 +62,7 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.correlation import correlation_scope
 from wairu.sessions.deferred_tools import tool_schema_budget_from_config
 from wairu.sessions.journal import contract_digest, default_journal
+from wairu.sessions.reference_dirs import read_reference_dirs
 from wairu.sessions.required_check import (
     read_workspace_check,
     required_check_failed,
@@ -313,6 +314,7 @@ class REPLSession:
         self._record_coding_turns = record_turns or resume_turn is not None
         self._scoped_instructions_default = scoped_instructions_default
         self._workspace_edit_scope: tuple[str, str] | None = None
+        self._reference_dirs: tuple[str, ...] = ()
         self._resume_coding_turn = resume_turn
         self._recorded_budget = resume_turn.budget_id if resume_turn is not None else budget
         self.recorded_pool_name = resume_turn.pool_name if resume_turn is not None else pool
@@ -949,6 +951,13 @@ class REPLSession:
             pending_interactive, default_journal(), str(Path.cwd().resolve()), self.session_id,
         )
 
+    async def _refresh_reference_dirs(self) -> None:
+        self._reference_dirs = await asyncio.to_thread(
+            read_reference_dirs, default_journal(), str(Path.cwd().resolve()), self.session_id,
+        )
+        if self._tool_dispatcher is not None:
+            self._tool_dispatcher.reference_dirs = self._reference_dirs if self.active_engine == "lite" else ()
+
     def _permits_workspace_edits(self, workspace: str, parent: str) -> bool:
         return self._workspace_edit_scope == (workspace, parent)
 
@@ -1364,6 +1373,7 @@ class REPLSession:
             config = {**config, "wairu": wairu}
         return contract_digest({
             "config": config,
+            **({"reference_dirs": self._reference_dirs} if self._reference_dirs else {}),
             **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
             **({"tool_limit_synthesis": tool_limit_synthesis} if tool_limit_synthesis is not None else {}),
             "project_context": project,
@@ -1651,6 +1661,7 @@ class REPLSession:
             bootstrap = {key: defaults.get(f"default_{key}") for key in ("provider", "model")}
             await receipts.open_interactive(
                 submission=submission,
+                reference_dirs=self._reference_dirs,
                 llmcore_session_id=self.llmcore_session_id,
                 provider=self.provider, model=self.model,
                 persona=self._active_persona.name if self._active_persona else None,
@@ -1828,6 +1839,7 @@ class REPLSession:
             raise UnsettledTurn("runtime_unavailable", "The recorded Lite runtime is unavailable. Check its profile and provider settings.")
         if dispatcher.session_id != opened["llmcore_session_id"]:
             raise UnsettledTurn("session_changed", "The admitted llmcore session is unavailable")
+        await self._refresh_reference_dirs()
         frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
         binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
                            "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
@@ -2123,6 +2135,13 @@ class REPLSession:
                 observation = self._last_memory_recall
                 recalled_block, recall_slot = memory_block, "system_prompt"
                 message = task
+                await self._refresh_reference_dirs()
+                if self._reference_dirs and self.active_engine == "lite":
+                    message += (
+                        "\n\nAdditional reference directories for this conversation. If relevant, use list_dir, glob, "
+                        "grep or read_file_lines with an absolute path. These directories carry no additional edit "
+                        "or command permissions.\n" + json.dumps(self._reference_dirs, ensure_ascii=False)
+                    )
                 if memory_block and getattr(
                     self._tool_dispatcher, "system_message_sent", False
                 ):

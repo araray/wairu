@@ -740,6 +740,15 @@ def _is_builtin_file_reader(tool) -> bool:
     )
 
 
+def _foreground_file_read(tool) -> bool:
+    from wairu.plugins.builtin.files import FilesPlugin
+
+    handler = tool.handler
+    return type(getattr(handler, "__self__", None)) is FilesPlugin and getattr(handler, "__func__", None) in (
+        FilesPlugin.read_file_lines, FilesPlugin.list_dir, FilesPlugin.glob, FilesPlugin.grep,
+    )
+
+
 def _is_builtin_code_tool(tool, method) -> bool:
     from wairu.plugins.builtin.semantiscan import SemantiscanPlugin
 
@@ -1640,6 +1649,7 @@ class ToolDispatcher:
         self.editor_document_reader = None
         self.editor_handoff = None
         self.program_editor = None
+        self.reference_dirs: tuple[str, ...] = ()
         # F3: pre-image snapshots for mutating file tools (None = disabled).
         self._undo_manager = undo_manager
         # F3: user-configured [wairu.hooks] pre/post-tool commands.
@@ -5342,6 +5352,14 @@ class ToolDispatcher:
             elif capture_edit is not None:
                 with observe_write_images(capture_edit):
                     exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
+            elif self.reference_dirs and tool_source is None and _foreground_file_read(tool_def):
+                from wairu.plugins.workspace import file_reference_dirs
+
+                token = file_reference_dirs.set(self.reference_dirs)
+                try:
+                    exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
+                finally:
+                    file_reference_dirs.reset(token)
             elif tool_source is None or isinstance(tool_source, MCPToolSource):
                 exec_result = await execute_tool(
                     tool_def,

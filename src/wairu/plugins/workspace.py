@@ -2,16 +2,18 @@
 
 import os
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from uuid import uuid4
 
+file_reference_dirs: ContextVar[tuple[str, ...]] = ContextVar("file_reference_dirs", default=())
 
-def resolve_workspace_path(path: str, allowed_dirs: list[str]) -> Path:
+
+def resolve_workspace_path(path: str, allowed_dirs: list[str], *, reference_dirs: tuple[str, ...] = ()) -> Path:
     """Return a canonical path inside a configured root, or raise PermissionError."""
     candidate = Path(path).expanduser().resolve()
-    if allowed_dirs and not any(
-        candidate.is_relative_to(Path(root).expanduser().resolve()) for root in allowed_dirs
-    ):
+    if (allowed_dirs and not any(candidate.is_relative_to(Path(root).expanduser().resolve()) for root in allowed_dirs)
+            and not any(candidate.is_relative_to(root) for root in reference_dirs)):
         raise PermissionError(f"Path {path} is outside allowed directories")
     return candidate
 

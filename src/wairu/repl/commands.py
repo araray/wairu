@@ -735,6 +735,40 @@ class REPLCommandHandler:
             console.print(Text(str(exc), style="yellow"))
         return True
 
+    @command(
+        "add-dir", options=("list", "remove"),
+        help=("Attach a directory for Lite file reads and searches in this conversation\n"
+              "/add-dir PATH          Attach an existing directory\n"
+              "/add-dir [list]        Show attached paths\n"
+              "/add-dir remove PATH   Remove the directory from future turns"),
+    )
+    async def _cmd_add_dir(self, args: str) -> bool:
+        from wairu.sessions.journal import default_journal
+        from wairu.sessions.reference_dirs import change_reference_dirs, read_reference_dirs
+
+        workspace = str(Path.cwd().resolve())
+        journal = default_journal()
+        verb, _, value = args.strip().partition(" ")
+        mode = verb.casefold()
+        try:
+            if not args or (mode == "list" and not value):
+                roots = await asyncio.to_thread(read_reference_dirs, journal, workspace, self.session.session_id)
+            else:
+                if mode == "remove" and not value.strip():
+                    raise ValueError("Use /add-dir remove PATH.")
+                if mode != "remove" and self.session.active_engine != "lite":
+                    raise ValueError("Reference directories require the Lite coding engine.")
+                roots = await asyncio.to_thread(
+                    change_reference_dirs, journal, workspace, self.session.session_id,
+                    value.strip() if mode == "remove" else args.strip(), remove=mode == "remove",
+                )
+        except (ValueError, OSError, RuntimeError, sqlite3.Error) as exc:
+            console.print(Text(_escape_terminal_controls(str(exc)), style="yellow"))
+        else:
+            console.print(Text("Lite reference directories\n" + "\n".join(roots) if roots
+                               else "No reference directories attached."))
+        return True
+
     @command("new", help="Start a fresh conversation and keep the previous one")
     async def _cmd_new(self, args: str) -> bool:
         if args.strip():

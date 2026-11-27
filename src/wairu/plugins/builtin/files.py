@@ -34,6 +34,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
+import stat
 from collections import Counter
 from pathlib import Path
 from threading import Event
@@ -62,7 +64,7 @@ from wairu.plugins.text_edits import (
     read_editable,
     replace_unique_text,
 )
-from wairu.plugins.workspace import resolve_workspace_path
+from wairu.plugins.workspace import file_reference_dirs, open_canonical_directory, resolve_workspace_path
 
 logger = logging.getLogger(__name__)
 
@@ -134,21 +136,21 @@ class FilesPlugin(WairuPlugin):
         """Resolve and validate a path against allowed_dirs."""
         if checkout := getattr(self, "worker_checkout", None):
             return checkout.resolve(path, self.allowed_dirs, write=write)
-        return resolve_workspace_path(path, self.allowed_dirs)
+        return resolve_workspace_path(path, self.allowed_dirs, reference_dirs=() if write else file_reference_dirs.get())
 
     @staticmethod
-    def _entry_info(entry: Path) -> dict[str, Any]:
+    def _entry_info(directory: Path, name: str, handle: int | None) -> dict[str, Any]:
         """Build a compact stat dict for a directory entry."""
         try:
-            stat = entry.lstat()
+            info = os.stat(name, dir_fd=handle, follow_symlinks=False) if handle is not None else (directory / name).lstat()
             return {
-                "name": entry.name,
-                "type": "link" if entry.is_symlink() else ("dir" if entry.is_dir() else "file"),
-                "size": stat.st_size if entry.is_file() else 0,
-                "modified": int(stat.st_mtime),
+                "name": name,
+                "type": "link" if stat.S_ISLNK(info.st_mode) else ("dir" if stat.S_ISDIR(info.st_mode) else "file"),
+                "size": info.st_size if stat.S_ISREG(info.st_mode) else 0,
+                "modified": int(info.st_mtime),
             }
         except OSError:
-            return {"name": entry.name, "type": "unknown", "size": 0, "modified": 0}
+            return {"name": name, "type": "unknown", "size": 0, "modified": 0}
 
     # ------------------------------------------------------------------
     # Read-only tools
@@ -196,12 +198,18 @@ class FilesPlugin(WairuPlugin):
             return {"error": f"Not a directory: {path}"}
 
         entries: list[dict[str, Any]] = []
-        for child in sorted(resolved.iterdir(), key=lambda p: p.name):
-            if stop.is_set():
-                raise asyncio.CancelledError
-            if not include_hidden and child.name.startswith("."):
-                continue
-            entries.append(self._entry_info(child))
+        try:
+            with open_canonical_directory(resolved) as handle:
+                by_descriptor = (handle is not None and os.listdir in os.supports_fd
+                                 and os.stat in os.supports_dir_fd and os.stat in os.supports_follow_symlinks)
+                names = os.listdir(handle if by_descriptor else resolved)
+                for name in sorted(names):
+                    if stop.is_set():
+                        raise asyncio.CancelledError
+                    if include_hidden or not name.startswith("."):
+                        entries.append(self._entry_info(resolved, name, handle if by_descriptor else None))
+        except OSError as exc:
+            return {"error": f"Could not list directory: {exc}"}
 
         return {
             "path": str(resolved),
@@ -406,6 +414,8 @@ class FilesPlugin(WairuPlugin):
         roots = [Path(root).expanduser().resolve() for root in self.allowed_dirs]
         if checkout and getattr(checkout, "root", None):
             roots.append(checkout.root)
+        elif not checkout:
+            roots.extend(Path(root) for root in file_reference_dirs.get())
         scope = max((root for root in roots if path.is_relative_to(root)), key=lambda root: len(root.parts), default=None)
         if scope is None:
             cwd = Path.cwd().resolve()

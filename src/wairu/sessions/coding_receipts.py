@@ -1954,7 +1954,7 @@ class CodingReceipts(JournalWriter):
                     await self.add("recovery.blocked", str(self.tail), **diagnostic)
                 raise
 
-    async def open_interactive(self, *, submission=None, **body) -> None:
+    async def open_interactive(self, *, submission=None, reference_dirs=None, **body) -> None:
         from wairu.sessions.background_questions import BackgroundFollowup, bind_background_followup
         from wairu.sessions.coding_handoff import handoff_pin
         from wairu.sessions.conversation_goals import ConversationGoal, GoalRound
@@ -2035,6 +2035,11 @@ class CodingReceipts(JournalWriter):
         def require_idle(db):
             if pending := pending_interactive_in(db, self.workspace, self.parent):
                 raise UnsettledTurn("active_turn", f"Resume the pending recorded turn {pending}")
+            if reference_dirs is not None:
+                from wairu.sessions.reference_dirs import reference_dirs_in
+
+                if reference_dirs != reference_dirs_in(db, self.workspace, self.parent):
+                    raise JournalConflict("Reference directories changed during admission. Submit the turn again.")
             require_plan_pin(db, self.workspace, self.parent, body.get("plan_policy"), body.get("accepted_plan"))
             archive = _archive_binding(db, self.workspace, self.parent, current)
             if archive and archive["destination_session"] != current:
