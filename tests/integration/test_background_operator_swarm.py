@@ -1575,7 +1575,13 @@ def test_account_capacity_holds_across_real_workspaces_and_survives_host_death(t
         assert capacity(second, "list", "--account") == [group]
         processes = [launch(first)]
         try:
-            assert held.wait(25)
+            deadline = time.monotonic() + 25
+            while not held.wait(.05):
+                if processes[0].poll() is not None:
+                    stdout, stderr = processes[0].communicate(timeout=1)
+                    detail = stderr.strip() or stdout.strip()
+                    pytest.fail(f"The first swarm exited with code {processes[0].returncode} before reaching the provider. {detail}")
+                assert time.monotonic() < deadline, "The first swarm did not reach the provider"
             processes.append(launch(second))
             deadline = time.monotonic() + 25
             with journal.transaction() as db:
