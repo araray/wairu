@@ -216,13 +216,12 @@ def integration_command(plan, digest):
 
 def preview_landing(tower, assignment, review, *, standalone=False):
     with tower.coordinator.claim(), tower.worktrees.coordinator.claim():
-        if standalone or review == HANDOFF_REVIEW:
-            pending = landing_progress(tower, assignment=assignment).get(assignment, {})
-            if ((pending.get("review"), pending.get("state")) == (review, "pending")
-                    and (pending.get("scope") == "worktree") == standalone):
-                digest = pending["digest"]
-                [opening, *_] = _stream_events(tower, _stream_id(tower, digest))
-                return opening["body"], digest
+        pending = landing_progress(tower, assignment=assignment).get(assignment, {})
+        if ((pending.get("review"), pending.get("state")) == (review, "pending")
+                and (pending.get("scope") == "worktree") == standalone):
+            digest = pending["digest"]
+            [opening, *_] = _stream_events(tower, _stream_id(tower, digest))
+            return opening["body"], digest
         plan = _plan(tower, assignment, review, standalone=standalone)
         _require_idle_target(tower, plan["target"])
         checkout = Path(plan["checkout"])

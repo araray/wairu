@@ -151,8 +151,8 @@ def test_tower_landing_preserves_local_edits_and_recovers_the_reviewed_update(tm
     if direct:
         assert plan["review_only"] and not restarted.worktrees.show(assignment)["prepared"]
         restarted.worktrees.prepare(assignment, review)
+    assert preview(restarted, assignment, review) == (plan, digest)
     if standalone:
-        assert preview(restarted, assignment, review) == (plan, digest)
         with pytest.raises(ValueError, match="different assignment or review"):
             apply_landing(restarted, assignment, review, digest)
     if recovery == "abandon-edited":
@@ -369,19 +369,21 @@ def test_installed_avui_lands_the_prepared_commit_without_a_model_call(tmp_path,
                    "--provider", "deepseek", "--model", fixture.MODEL, "--tui-backend", "avui"]
         with Peer(command, env, origin, 55, tmp_path / "land.log") as peer:
             peer.terminal(b"Enter sends")
-            if direct:
-                assert candidate["review_only"] and not tower.worktrees.show(assignment)["prepared"]
+            uses_diff = direct or not standalone
+            if uses_diff:
                 peer.send(f"/worktree diff {assignment}\r".encode())
                 peer.terminal(b"l integrate")
                 peer.send(b"l")
                 peer.terminal(b"a integrates the reviewed changes")
                 assert git(origin, "rev-parse", "HEAD") == base
-                (origin / "left.txt").write_text("local owner edit\n")
-                peer.send(b"a")
-                peer.terminal(b"Target checkout differs in a reviewed path")
-                assert git(origin, "rev-parse", "HEAD") == base
-                assert (origin / "left.txt").read_text() == "local owner edit\n"
-                (origin / "left.txt").write_text("base\n")
+                if direct:
+                    assert candidate["review_only"] and not tower.worktrees.show(assignment)["prepared"]
+                    (origin / "left.txt").write_text("local owner edit\n")
+                    peer.send(b"a")
+                    peer.terminal(b"Target checkout differs in a reviewed path")
+                    assert git(origin, "rev-parse", "HEAD") == base
+                    assert (origin / "left.txt").read_text() == "local owner edit\n"
+                    (origin / "left.txt").write_text("base\n")
                 peer.send(b"a")
             else:
                 peer.send(f"/{namespace} land {assignment} {review}\r".encode())
@@ -389,7 +391,7 @@ def test_installed_avui_lands_the_prepared_commit_without_a_model_call(tmp_path,
                 assert git(origin, "rev-parse", "HEAD") == base
                 peer.send(f"/{namespace} land {assignment} {review} --apply {digest}\r".encode())
             peer.terminal(f"Integrated {head}".encode())
-            if direct:
+            if uses_diff:
                 peer.send(b"\x1b")
                 peer.terminal(b"l integrate")
                 peer.send(b"\x1b")

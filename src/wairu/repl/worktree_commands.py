@@ -100,37 +100,70 @@ def _land(manager, terms, *, stop):
         raise ValueError(syntax)
     result = manager.land(assignment, int(sequence), action[1] if action else None,
                           abort=action[:1] == ["--abort"], stop=stop)
-    return format_worktree_landing(result)
+    return format_landing(result)
 
 
-def format_worktree_landing(result):
+def format_landing(result):
     from wairu.sessions.tower_landing import integration_command
 
+    standalone = result.get("scope") == "worktree"
+    label = "Worktree" if standalone else "Tower"
+    target = result["target"] if standalone else result["target"].removeprefix("refs/heads/")
+    handoff = result.get("handoff")
     if result["state"] == "preview":
-        return "\n".join((f"Worktree integration · {result['target']}", f"Checkout {result['checkout']}",
-                          f"Base {result['base']}", f"Reviewed commit {result['head']} · review #{result['review']}",
-                          f"Changes {', '.join(result['paths'])}", "",
-                          integration_command(result, result["digest"])))
+        lines = [f"{label} integration · {target}", f"Checkout {result['checkout']}", f"Base {result['base']}",
+                 f"Reviewed commit {result['head']}", f"Changes {', '.join(result['paths'])}"]
+        if handoff:
+            source = handoff["source"]
+            lines.extend((f"Worker {source['batch']}/{source['member']} · generation {source['generation']}",
+                          f"Handoff {handoff['id']}",
+                          *(f"Check {check['name']} · {check['state']} · #{check['seq']}" for check in handoff["checks"]),
+                          f"Council recommends approval · /council show {handoff['council']['id']}",
+                          "Apply to approve and integrate this exact commit."))
+        else:
+            lines.append(f"Review #{result['review']}")
+        return "\n".join([*lines, "", integration_command(result, result["digest"])])
     if result["state"] == "aborted":
         if reason := result.get("reason"):
-            return f"Integration released. Inspect the current target checkout.\n{reason}"
-        return "Worktree integration aborted."
-    return (f"Integrated {result['head']} into {result['target']}\n"
-            f"Review #{result['review']} · worktree {result['assignment']}")
+            return f"{label} integration released. Inspect the current target checkout.\n{reason}"
+        return f"{label} integration aborted."
+    evidence = f"Handoff {handoff['id']}" if handoff else f"Review #{result['review']}"
+    subject = "worktree" if standalone else "assignment"
+    return f"Integrated {result['head']} into {target}\n{evidence} · {subject} {result['assignment']}"
 
 
 def land_worktree_diff(workspace, assignment, candidate, *, preview=None):
     from wairu.sessions.journal import default_journal
+    from wairu.sessions.tower import Tower
+    from wairu.sessions.tower_landing import apply_landing, landing_progress, preview_landing
+    from wairu.sessions.tower_reviewed_landing import HANDOFF_REVIEW
     from wairu.sessions.worktrees import Worktrees
 
     manager = Worktrees(default_journal(), workspace)
+    tower = Tower(manager)
     if preview is not None:
-        return manager.land(assignment, preview["review"], preview["digest"])
-    reviews = manager.show(assignment)["reviews"]
+        return apply_landing(tower, assignment, preview["review"], preview["digest"],
+                             standalone=preview.get("scope") == "worktree")
+    _, members = tower._snapshot()
+    standalone = assignment not in members
+    assignment_state = manager.show(assignment)
+    reviews = assignment_state["reviews"]
     latest = reviews[-1] if reviews else None
-    if latest is None or latest["decision"] != "approve" or (latest["base"], latest["head"]) != candidate:
+    approved = latest and latest["decision"] == "approve" and (latest["base"], latest["head"]) == candidate
+    pending = landing_progress(tower, assignment=assignment).get(assignment, {})
+    if (pending.get("state") == "pending" and (pending["base"], pending["head"]) == candidate
+            and (pending.get("scope") == "worktree") == standalone):
+        review = pending["review"]
+    elif approved and (standalone or any(row["review_seq"] == latest["seq"] for row in assignment_state["prepared"])):
+        review = latest["seq"]
+    elif not standalone:
+        review = HANDOFF_REVIEW
+    else:
         raise ValueError("Approve the displayed commit pair with /worktree review before integrating it.")
-    return manager.land(assignment, latest["seq"])
+    plan, digest = preview_landing(tower, assignment, review, standalone=standalone)
+    if (plan["base"], plan["head"]) != candidate:
+        raise ValueError("The integration candidate changed. Reopen /worktree diff to review it.")
+    return {**plan, "state": "preview", "digest": digest}
 
 
 def _review(manager, terms):

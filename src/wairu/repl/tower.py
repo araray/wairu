@@ -861,7 +861,8 @@ def _plan_findings(plan):
 
 
 def _land_command(tower, args, stop):
-    from wairu.sessions.tower_landing import apply_landing, integration_command, preview_landing
+    from wairu.repl.worktree_commands import format_landing
+    from wairu.sessions.tower_landing import apply_landing, preview_landing
     from wairu.sessions.tower_reviewed_landing import HANDOFF_REVIEW
 
     usage = "Use /tower land ASSIGNMENT [REVIEW] [--apply DIGEST | --abort DIGEST]"
@@ -876,27 +877,12 @@ def _land_command(tower, args, stop):
         review = int(sequence)
     if not action:
         plan, digest = preview_landing(tower, assignment, review)
-        lines = [f"Tower integration · {_display_ref(plan['target'])}", f"Checkout {plan['checkout']}",
-                 f"Base {plan['base']}", f"Reviewed commit {plan['head']}", f"Changes {', '.join(plan['paths'])}"]
-        if handoff := plan.get("handoff"):
-            source = handoff["source"]
-            lines.extend((f"Worker {source['batch']}/{source['member']} · generation {source['generation']}",
-                          f"Handoff {handoff['id']}",
-                          *(f"Check {check['name']} · {check['state']} · #{check['seq']}" for check in handoff["checks"]),
-                          f"Council recommends approval · /council show {handoff['council']['id']}",
-                          "Apply to approve and integrate this exact commit."))
-        return "\n".join([*lines, "", integration_command(plan, digest)])
+        return format_landing({**plan, "state": "preview", "digest": digest})
     if len(action) != 2 or action[0] not in {"--apply", "--abort"}:
         raise ValueError(usage)
     flag, digest = action
     result = apply_landing(tower, assignment, review, digest, abort=flag == "--abort", stop=stop)
-    if result["state"] == "aborted":
-        if reason := result.get("reason"):
-            return f"Tower integration released. Inspect the current target checkout.\n{reason}"
-        return "Tower integration aborted."
-    evidence = f"Handoff {result['handoff']['id']}" if "handoff" in result else f"Review {review}"
-    return (f"Integrated {result['head']} into {_display_ref(result['target'])}\n"
-            f"{evidence} · assignment {assignment}")
+    return format_landing(result)
 
 
 def _artifact_command(tower, args, stop):

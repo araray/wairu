@@ -143,7 +143,7 @@ class TurnDiffView(Stack):
         return self.review is not None and not self._preview_open() and bool(self.report["selected"]["reviewed_diff"])
 
     async def _load_landing(self, preview=None):
-        from wairu.repl.worktree_commands import format_worktree_landing
+        from wairu.repl.worktree_commands import format_landing
 
         try:
             report = await asyncio.to_thread(self.land, preview=preview)
@@ -151,7 +151,7 @@ class TurnDiffView(Stack):
             self.hint.set_text(plain_output(str(exc)))
         else:
             self.landing = report
-            self.detail.set_text(plain_output(format_worktree_landing(report)))
+            self.detail.set_text(plain_output(format_landing(report)))
             self.detail.scroll_to_line(0)
             self.hint.set_text("a integrates the reviewed changes · Esc diff" if report["state"] == "preview" else "Esc diff")
             self.tree.focus_manager.request_focus(self.detail, "worktree-integration")

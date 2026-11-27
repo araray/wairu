@@ -13,7 +13,7 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.tower import Tower
 from wairu.sessions.tower_drafts import draft_status, list_drafts
-from wairu.sessions.tower_landing import apply_landing, preview_landing
+from wairu.sessions.tower_landing import preview_landing
 from wairu.sessions.tower_missions import (
     _submission,
     batch_status,
@@ -31,20 +31,28 @@ def _land_reviewed_build(peer, tower, root, batch, assignment, handoff, base):
     head = handoff["head"]
     plan, digest = preview_landing(tower, assignment, HANDOFF_REVIEW)
     assert plan["head"] == head and plan["handoff"]["id"] == handoff["id"]
-    peer.send(f"/tower land {assignment}\r".encode())
-    peer.terminal(b"Check exact-candidate")
-    peer.terminal(b"Council recommends approval")
-    peer.terminal(digest.encode())
+
+    def open_preview():
+        peer.terminal(b"l integrate")
+        peer.send(b"l")
+        peer.terminal(b"Check exact-candidate")
+        peer.terminal(b"Council recommends approval")
+        peer.terminal(b"a integrates the reviewed changes")
+
+    peer.send(f"/worktree diff {assignment}\r".encode())
+    open_preview()
     assert tower.journal.streams(tower.workspace, "tower-landing") == []
     assert git(root, "rev-parse", "HEAD") == base
 
     tower.worktrees.review(assignment, base, head, "owner", "changes-requested", [])
-    with pytest.raises(ValueError, match="owner requested changes"):
-        apply_landing(tower, assignment, HANDOFF_REVIEW, digest)
+    peer.send(b"a")
+    peer.terminal(b"owner requested changes")
     checks = tuple(check["seq"] for check in handoff["verification"]["checks"])
     approval = tower.worktrees.review(assignment, base, head, "owner", "approve", [], checks, handoff["council"]["id"])
-    with pytest.raises(ValueError, match="preview changed"):
-        apply_landing(tower, assignment, HANDOFF_REVIEW, digest)
+    peer.send(b"a")
+    peer.terminal(b"preview changed")
+    peer.send(b"\x1b")
+    open_preview()
     _, digest = preview_landing(tower, assignment, HANDOFF_REVIEW)
 
     left, right = root / "left.txt", root / "right.txt"
@@ -52,8 +60,8 @@ def _land_reviewed_build(peer, tower, root, batch, assignment, handoff, base):
     git(root, "add", "right.txt")
     right.write_text("keep the owner's unstaged content\n")
     left.write_text("a new edit in the target\n")
-    with pytest.raises(ValueError, match="Target checkout differs in a reviewed path"):
-        apply_landing(tower, assignment, HANDOFF_REVIEW, digest)
+    peer.send(b"a")
+    peer.terminal(b"Target checkout differs in a reviewed path")
     assert left.read_text() == "a new edit in the target\n"
     assert tower.journal.streams(tower.workspace, "tower-landing") == []
     left.write_text("base\n")
@@ -61,7 +69,9 @@ def _land_reviewed_build(peer, tower, root, batch, assignment, handoff, base):
     interrupt_landing(tower, assignment, HANDOFF_REVIEW, digest, "checkout")
     assert git(root, "rev-parse", "HEAD") == base and left.read_text() == "ready for review\n"
     assert preview_landing(tower, assignment, HANDOFF_REVIEW)[1] == digest
-    peer.send(f"/tower land {assignment} --apply {digest}\r".encode())
+    peer.send(b"\x1b")
+    open_preview()
+    peer.send(b"a")
     peer.terminal(f"Integrated {head}".encode())
     assert git(root, "rev-parse", "HEAD") == head
     assert git(root, "show", ":right.txt") == "keep the owner's staged content"
@@ -241,5 +251,10 @@ runpy.run_path(sys.argv[0], run_name='__main__')
             else:
                 with pytest.raises(ValueError, match="Finish the current checks"):
                     preview_landing(tower, worker["assignment"], HANDOFF_REVIEW)
+                restarted.send(f"/worktree diff {worker['assignment']}\r".encode())
+                restarted.terminal(b"l integrate")
+                restarted.send(b"l")
+                restarted.terminal(b"Finish the current checks")
+                assert git(root, "rev-parse", "HEAD") == base
             restarted.kill()
         assert not model.failures

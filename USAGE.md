@@ -7779,6 +7779,11 @@ and landing follow the existing commands.
 From the checkout on the selected Tower base branch, preview a build with a
 completed Tower handoff and an approving council recommendation.
 
+In AVUI, open `/worktree diff ASSIGNMENT`, press **l** to review the exact
+landing, and press **a** to apply it. For an explicit worktree approval,
+prepare that review first. For a completed Tower handoff, the preview shows
+the exact passing checks and council recommendation.
+
 ```text
 /tower land ASSIGNMENT
 /tower land ASSIGNMENT --apply DIGEST
