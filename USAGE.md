@@ -1368,6 +1368,13 @@ The restart keeps the member's public identity and opens a new child session.
 Previous results and attempts stay in the roster history. Use `--retry-unknown`
 when authorizing another attempt for unresolved provider work.
 
+Use `/swarm recovery BATCH_ID` to see which workers can resume, which need
+fresh reads, and what is blocking recovery. Repeat `--member N` to focus on
+specific workers. The report shows commands with the observed generation and
+journal cursor. `wairu swarm recovery BATCH_ID` returns the same report as JSON.
+Add `--text` for the terminal view. Inspect the report again after running a
+recovery command, since the new generation changes the roster.
+
 To retry the original assignment in its parent session and working directory, enter `/swarm on`
 and then `/swarm resume BATCH_ID`. Wairu starts fresh review attempts for queued
 and failed members under the original reader, route and budget settings.

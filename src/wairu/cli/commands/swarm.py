@@ -491,6 +491,22 @@ def status(batch_id: str) -> None:
     typer.echo(json.dumps(roster))
 
 
+@app.command("recovery")
+def recovery(
+    batch_id: str,
+    member: list[int] | None = typer.Option(None, "--member", min=1, max=128, help="Repeat to inspect selected workers."),
+    text: bool = typer.Option(False, "--text", help="Show recovery reasons and commands as text."),
+) -> None:
+    """Inspect recovery options without starting any workers."""
+    from wairu.sessions.swarm_recovery_view import format_swarm_recovery, read_swarm_recovery
+
+    try:
+        report = read_swarm_recovery(default_journal(), str(Path.cwd().resolve()), batch_id, member or [])
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(format_swarm_recovery(report) if text else json.dumps(report))
+
+
 @app.command("brief")
 def brief(
     batch_id: str,

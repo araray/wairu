@@ -2343,6 +2343,7 @@ class REPLCommandHandler:
             "/swarm accept REQUEST | activate REQUEST\n"
             "/swarm resume BATCH [--member N] [--generation G] [--at CURSOR] [--retry-unknown]\n"
             "/swarm recover BATCH --generation G [--member N] [--at CURSOR] [--retry-unknown] [--restart]\n"
+            "/swarm recovery BATCH [--member N ...]    Inspect recovery options and exact commands\n"
             "/swarm assignment BATCH MEMBER [--page N] [--sha256 DIGEST]\n"
             "/swarm brief BATCH [--member N[@GENERATION]] [--focus QUESTION]    Prepare a synthesis draft\n"
             "/swarm find QUERY [--batch BATCH] [--before CURSOR]    Search saved worker findings\n"
@@ -2355,7 +2356,7 @@ class REPLCommandHandler:
         ),
         options=(
             "address", "assignment", "brief", "broadcast", "commit", "compare", "continue", "diff", "find", "follow",
-            "launch", "lineage", "list", "off", "on", "pause", "pick", "presets", "recover", "result", "resume", "retry", "roles",
+            "launch", "lineage", "list", "off", "on", "pause", "pick", "presets", "recover", "recovery", "result", "resume", "retry", "roles",
             "status", "steer", "stop", "task", "timeline", "tree", "usage", "watch",
         ),
     )
@@ -2390,7 +2391,7 @@ class REPLCommandHandler:
         if fields and (
             fields[0].lower() in {
                 "assignment", "brief", "commit", "compare", "continue", "diff", "find",
-                "launch", "list", "follow", "pause", "retry", "result",
+                "launch", "list", "follow", "pause", "recovery", "retry", "result",
             }
             or (len(fields) == 2 and fields[0].lower() == "status")
         ):

@@ -20,6 +20,7 @@ from wairu.sessions.swarm_retry import (
     SAVED_TOOL_REQUEST,
     batch_retries,
     coordinator_available,
+    needs_fresh_reader,
     needs_replay_authority,
     retry_candidate,
 )
@@ -539,6 +540,11 @@ def format_swarm_comparison(results) -> str:
 
 def swarm_batch_report(action: str, arguments: str) -> str:
     """Inspect a recorded worker or publish the exact confirmed changes."""
+    if action == "recovery":
+        from wairu.sessions.swarm_recovery_view import format_swarm_recovery, parse_swarm_recovery, read_swarm_recovery
+
+        batch, members = parse_swarm_recovery(arguments)
+        return format_swarm_recovery(read_swarm_recovery(default_journal(), str(Path.cwd().resolve()), batch, members))
     if action == "list":
         fields = arguments.split()
         before = None
@@ -606,6 +612,8 @@ def swarm_batch_report(action: str, arguments: str) -> str:
             detail = f" · {route}" if route else ""
             rows.append(f"Member {member['ordinal']} · {member['state']}{detail}")
         rows.append(f"Use /swarm result {batch} MEMBER to read a saved result.")
+        if any(retry_candidate(member) for member in roster["members"]):
+            rows.append(f"Use /swarm recovery {batch} to inspect recovery options.")
         return clip_swarm_text("\n".join(rows), 16_384)
 
     try:
@@ -753,9 +761,7 @@ def project_swarm_view(batch, roster):
         retry_hint = ""
         if retry_available and retry_candidate(member):
             unknown = needs_replay_authority(member)
-            recovery_state = (member.get("result") or {}).get("recovery_state")
-            if (roster.get("worker_checkpoint") and not member.get("worktree")
-                    and recovery_state in {"worker_source_changed", "worker_read_unverifiable"}):
+            if needs_fresh_reader(roster, member):
                 restartable[owner] = [ordinal, unknown]
                 retry_hint = "Saved reads need fresh evidence. Restart this worker from the owning conversation."
             else:

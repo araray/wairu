@@ -399,6 +399,15 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     assert refused["members"][2]["result"]["recovery_state"] == "worker_source_changed"
                     assert len(script.requests) == requests_at_death + 1
                     assert not cli("turn", "show", turn)["closed"]
+                    recovery = cli("swarm", "recovery", batch, "--member", "3")
+                    [choice] = recovery["choices"]
+                    assert recovery["through_seq"] == refused["through_seq"] and not recovery["blockers"]
+                    assert recovery["parent_turn"] == turn
+                    assert choice["action"] == "restart" and choice["members"] == [3]
+                    assert choice["command"].startswith(f"/swarm recover {batch} --generation 2 ")
+                    assert "--member 3 --restart" in choice["command"]
+                    assert cli("swarm", "status", batch)["through_seq"] == refused["through_seq"]
+                    assert len(script.requests) == requests_at_death + 1
                     peer.send(f"/swarm watch {batch}\r".encode())
                     peer.terminal(b"r Restart workers")
                     peer.send(b"\x1b[B\x1b[B\x1b[B")

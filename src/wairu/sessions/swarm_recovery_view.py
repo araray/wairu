@@ -1,0 +1,152 @@
+"""Inspect selective recovery from the same saved roster used for retry admission."""
+
+from __future__ import annotations
+
+from uuid import UUID
+
+from wairu.sessions.journal import JournalWriter
+from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.swarm_retry import (
+    SAVED_TOOL_REQUEST,
+    batch_retries,
+    foreground_retry_mode,
+    needs_fresh_reader,
+    needs_replay_authority,
+    retry_candidate,
+)
+
+_BLOCKERS = {
+    "dispatch_paused": "Release the dispatch hold before recovery.",
+    "coordinator_active": "The original coordinator still owns this batch.",
+    "retry_queued": "A retry request is already waiting for the original owner.",
+    "parent_settled": "The recorded parent turn already has this batch's result.",
+    "parent_inactive": "This batch's original coding turn is no longer pending in its conversation.",
+    "delegated": "Recover this batch through its original delegating worker.",
+    "workflow": "Resume the original workflow to recover this review.",
+    "goal": "Resume the original goal runner to recover these workers.",
+    "tower": "Open the Tower roster to recover these writers.",
+    "owner_unavailable": "This batch has no local recovery entry point.",
+}
+
+
+def _worker_action(roster, member):
+    row = {"ordinal": member["ordinal"], "generation": member.get("generation", 1), "state": member["state"]}
+    if not retry_candidate(member):
+        if member.get("continued_as"):
+            reason = "The reviewer continued in another batch."
+        elif member.get("stop_requested_at") is not None or member["state"] in {"cancelled", "stop_unconfirmed"}:
+            reason = "The owner stopped this worker."
+        else:
+            reason = "A result is already saved for this worker."
+        return {**row, "action": None, "reason": reason}
+    if needs_fresh_reader(roster, member):
+        action = "restart"
+        reason = "Saved reads need fresh evidence. Start a new child session."
+    elif member.get("worktree"):
+        action = "resume"
+        reason = "Recover the worktree worker with its original effect receipts."
+    elif member.get("dispatch_state") == SAVED_TOOL_REQUEST:
+        action = "resume"
+        reason = "A saved tool request can recover from its checkpoint."
+    elif member.get("dispatch_state") == "before_first_request":
+        action = "resume"
+        reason = "The worker can continue before its first recorded request."
+    elif member["state"] == "queued":
+        action = "resume"
+        reason = "The worker is queued. Recover its saved admission."
+    else:
+        action = "resume"
+        reason = "The original worker attempt can be recovered."
+    return {**row, "action": action, "reason": reason, "retry_unknown": needs_replay_authority(member)}
+
+
+def read_swarm_recovery(journal, workspace: str, batch: str, members=()) -> dict:
+    try:
+        batch = UUID(batch).hex
+    except ValueError:
+        raise ValueError("Use a complete swarm batch ID.") from None
+    roster = read_swarm(journal, workspace, batch)
+    generation, cursor, owner = roster["generation"], roster["through_seq"], roster["session_id"]
+    selected = set(members)
+    if len(selected) != len(members) or selected - {worker["ordinal"] for worker in roster["members"]}:
+        raise ValueError("Select each existing worker ordinal at most once.")
+    workers = [_worker_action(roster, worker) for worker in roster["members"]
+               if not selected or worker["ordinal"] in selected]
+    blockers = []
+    if "dispatch_paused_at" in roster:
+        blockers.append("dispatch_paused")
+    if JournalWriter(journal, workspace, owner, "swarm", batch).claimed():
+        blockers.append("coordinator_active")
+    if any(row["state"] == "queued" and row["generation"] == generation
+           for row in batch_retries(journal, workspace, batch)):
+        blockers.append("retry_queued")
+    blockers.extend(label for key, label in (
+        ("coding_result_sealed", "parent_settled"), ("delegated_by", "delegated"), ("workflow", "workflow"), ("goal", "goal"),
+    ) if roster.get(key))
+    submission = roster.get("submission")
+    if submission == "tower":
+        blockers.append("tower")
+    parent_turn = None
+    if submission == "operator":
+        operation = "wairu swarm resume"
+    else:
+        local = foreground_retry_mode(journal, workspace, batch, owner)
+        operation = f"/swarm {local}" if local else None
+        if local == "recover":
+            from wairu.sessions.coding_receipts import pending_interactive
+
+            opening, *_ = journal.events(workspace, "swarm", batch, limit=1)
+            parent_turn = opening["body"]["parent_effect"]["turn"]
+            if "parent_settled" not in blockers and pending_interactive(journal, workspace, owner) != parent_turn:
+                blockers.append("parent_inactive")
+    if operation is None and not any(code in blockers for code in {"tower", "delegated", "workflow", "goal"}):
+        blockers.append("owner_unavailable")
+    choices = []
+    if operation and not blockers:
+        for action, unknown in (("resume", False), ("resume", True), ("restart", False), ("restart", True)):
+            ordinals = [worker["ordinal"] for worker in workers
+                        if worker["action"] == action and worker["retry_unknown"] == unknown]
+            if not ordinals:
+                continue
+            command = f"{operation} {batch} --generation {generation} --at {cursor}"
+            command += "".join(f" --member {ordinal}" for ordinal in ordinals)
+            command += " --restart" if action == "restart" else ""
+            command += " --retry-unknown" if unknown else ""
+            choices.append({"action": action, "members": ordinals, "retry_unknown": unknown, "command": command})
+    return {
+        "schema": "wairu.swarm.recovery.v1", "batch_id": batch, "session_id": owner, "generation": generation,
+        "through_seq": cursor, "blockers": blockers, "workers": workers, "choices": choices,
+        **({"parent_turn": parent_turn} if parent_turn else {}),
+    }
+
+
+def format_swarm_recovery(report: dict) -> str:
+    from wairu.sessions.swarm_view import clip_swarm_text
+
+    lines = [f"Swarm recovery · {report['batch_id']} · generation {report['generation']} · journal #{report['through_seq']}"]
+    lines.extend(_BLOCKERS[code] for code in report["blockers"])
+    for worker in report["workers"]:
+        action = f" · {worker['action']}" if worker["action"] else ""
+        unknown = " · another provider charge is possible" if worker.get("retry_unknown") else ""
+        lines.append(f"Member {worker['ordinal']} · g{worker['generation']} · {worker['state']}{action}{unknown}")
+        lines.append(f"  {worker['reason']}")
+    for choice in report["choices"]:
+        lines.append(choice["command"])
+    if len(report["choices"]) > 1:
+        lines.append("Each command uses this roster revision. Refresh the report after running one.")
+    if any(choice["command"].startswith("/") for choice in report["choices"]):
+        lines.append(f"Run the slash command in conversation {report['session_id']}.")
+        if turn := report.get("parent_turn"):
+            lines.append(f"Reopen the recorded parent with wairu run --resume-turn {turn}.")
+    return clip_swarm_text("\n".join(lines), 32_768)
+
+
+def parse_swarm_recovery(arguments: str) -> tuple[str, list[int]]:
+    fields = arguments.split()
+    options = fields[1:]
+    if not fields or len(options) % 2 or any(flag != "--member" for flag in options[::2]):
+        raise ValueError("Use /swarm recovery BATCH [--member N ...].")
+    values = options[1::2]
+    if any(not value.isascii() or not value.isdecimal() or len(value) > 3 or int(value) < 1 for value in values):
+        raise ValueError("Use a positive worker ordinal after --member.")
+    return fields[0], [int(value) for value in values]

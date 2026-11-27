@@ -89,6 +89,13 @@ def retry_candidate(member: dict) -> bool:
     )
 
 
+def needs_fresh_reader(roster: dict, member: dict) -> bool:
+    return bool(
+        roster.get("worker_checkpoint") and not member.get("worktree")
+        and (member.get("result") or {}).get("recovery_state") in {"worker_source_changed", "worker_read_unverifiable"}
+    )
+
+
 def select_retry_members(roster, members, retry_unknown):
     selected = [
         member for member in roster["members"]

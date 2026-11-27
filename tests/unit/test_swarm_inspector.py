@@ -313,6 +313,39 @@ async def test_owner_roster_stages_only_fresh_restarts_for_stale_readers(tmp_pat
     restart.assert_called_once_with(inspector, 2, 9, [1], False, True)
 
 
+async def test_swarm_recovery_report_does_not_claim_or_advance_the_batch(tmp_path):
+    from wairu.sessions.swarm_recovery_view import format_swarm_recovery, read_swarm_recovery
+
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    batch = SwarmReceipts(journal, workspace, "owner")
+    await batch.record("open", "batch.opened", {
+        "version": 1, "session_id": "owner", "description": "Private prompt", "items": ["First", "Second", "Third"],
+    })
+    await batch.record("settled", "member.result", {"ordinal": 1, "result": {"ok": True, "summary": "Private result"}})
+    await batch.record("running", "member.started", {"ordinal": 2})
+    cursor = batch.tail
+    lease = journal.path.parent / f"{batch.id}.lease"
+    assert not lease.exists()
+    report = read_swarm_recovery(journal, workspace, batch.id)
+    assert not lease.exists()
+    known, choice = report["choices"]
+    assert not report["blockers"] and report["workers"][0]["action"] is None
+    assert known["members"] == [3] and not known["retry_unknown"]
+    assert choice["members"] == [2] and choice["retry_unknown"]
+    assert choice["command"] == (
+        f"/swarm resume {batch.id} --generation 1 --at {cursor} --member 2 --retry-unknown"
+    )
+    assert "Private" not in format_swarm_recovery(report)
+    assert "another provider charge is possible" in format_swarm_recovery(report)
+    [only] = read_swarm_recovery(journal, workspace, batch.id, [3])["choices"]
+    assert only["members"] == [3] and not only["retry_unknown"]
+    with batch.claim():
+        busy = read_swarm_recovery(journal, workspace, batch.id)
+        assert busy["blockers"] == ["coordinator_active"] and not busy["choices"]
+    assert read_swarm(journal, workspace, batch.id)["through_seq"] == cursor
+
+
 async def test_socket_draft_reuses_message_identity_after_lost_reply(tmp_path):
     journal = SessionJournal(tmp_path / "journal")
     workspace = str(tmp_path)
