@@ -207,7 +207,19 @@ def recorded_turn_captures(journal, workspace, turn, *, parent=None, limit):
 
 def recorded_worker_captures(journal, workspace, batch, *, members=(), limit=256):
     with journal.transaction() as db:
-        return _catalog(db, workspace, batch, limit=limit, category=_WORKER_CATEGORY, members=members)
+        return worker_captures_in(db, workspace, batch, members=members, limit=limit)
+
+
+def worker_captures_in(db, workspace, batch, *, members=(), limit, run=None):
+    return _catalog(db, workspace, batch, run=run, limit=limit, category=_WORKER_CATEGORY, members=members)
+
+
+def find_worker_capture(journal, workspace, batch, member, run) -> RecordedTrace:
+    with journal.transaction() as db:
+        captures = worker_captures_in(db, workspace, batch, members=(member,), run=run, limit=1)
+    if not captures:
+        raise ValueError("The registered capture is unavailable in this workspace and worker selection")
+    return captures[0]
 
 
 def _catalog(db, workspace, parent, *, run=None, turn=None, limit, category=_CATEGORY, members=()):

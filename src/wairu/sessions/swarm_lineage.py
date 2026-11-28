@@ -11,6 +11,7 @@ from wairu.sessions.journal import SessionJournal, default_journal
 from wairu.sessions.swarm_continuations import member_ref, stable_worker_chain
 from wairu.sessions.swarm_timeline import (
     format_swarm_event,
+    read_registered_swarm_captures,
     read_swarm_captures,
     swarm_event_count,
     swarm_reader,
@@ -67,19 +68,25 @@ def _selected_batch_events(events, member):
             yield {**event, "selected_members": [member], "retained_results": []}
 
 
-def inspect_swarm_lineage(journal: SessionJournal, workspace: str, worker: str, *, captures=()) -> dict:
+def inspect_swarm_lineage(journal: SessionJournal, workspace: str, worker: str, *, captures=(), recorded_captures=False) -> dict:
     batch, _ = member_ref(worker)
-    selected = read_swarm_captures(captures)
+    selected, unavailable = read_swarm_captures(captures)
     positions, summaries = [], []
+    limited = False
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
             root = swarm_reader(journal, db, workspace, batch)
             chain = stable_worker_chain(db, workspace, root.parent, worker)
+            if recorded_captures and not captures:
+                selected, unavailable, limited = read_registered_swarm_captures(
+                    db, workspace, ((item.batch, item.member) for item in reversed(chain)),
+                )
             for number, location in enumerate(chain, 1):
                 receipt = root if number == 1 else swarm_reader(journal, db, workspace, location.batch)
-                captured = selected.pop((location.batch, location.member), {})
-                position = swarm_timeline_in(db, receipt, location.member, captured)
+                key = location.batch, location.member
+                captured = selected.pop(key, {})
+                position = swarm_timeline_in(db, receipt, location.member, captured, unavailable=unavailable.pop(key, ()))
                 position.pop("schema")
                 summaries.extend({**summary, "batch_number": number} for summary in position.pop("captures"))
                 position["number"] = number
@@ -95,11 +102,13 @@ def inspect_swarm_lineage(journal: SessionJournal, workspace: str, worker: str, 
     return {
         "schema": "wairu.swarm.lineage.v1", "worker_id": worker, "head": chain[-1].id,
         "positions": positions, "captures": sorted(summaries, key=lambda summary: summary["number"]),
+        **({"captures_limited": True} if limited else {}),
     }
 
 
 def inspect_local_swarm_lineage(worker: str, *, captures=()) -> dict:
-    return inspect_swarm_lineage(default_journal(), str(Path.cwd().resolve()), worker, captures=captures)
+    return inspect_swarm_lineage(default_journal(), str(Path.cwd().resolve()), worker,
+                                 captures=captures, recorded_captures=True)
 
 
 def inspect_swarm_lineage_command(args: str) -> dict:
@@ -111,7 +120,8 @@ def inspect_swarm_lineage_command(args: str) -> dict:
 
 def swarm_lineage_title(report):
     count = len(report["positions"])
-    return f"Swarm worker lineage · {count} {'batch' if count == 1 else 'batches'}"
+    title = f"Swarm worker lineage · {count} {'batch' if count == 1 else 'batches'}"
+    return title + " · older captures omitted" if report.get("captures_limited") else title
 
 
 def format_lineage_row(position, index):

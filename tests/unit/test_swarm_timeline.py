@@ -192,6 +192,14 @@ def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(t
     watched.clear()
     assert not SwarmTraceWatch(journal, workspace, batch, [1], watched.append).poll(drain=True)
     assert [row["state"] for row in watched if row.get("path") == str(valid)] == ["unavailable"]
+    automatic = inspect_swarm_timeline(journal, workspace, batch, 1, recorded_captures=True)
+    assert [(row["number"], row["path"]) for row in automatic["captures"]] == list(enumerate(
+        map(str, [wrong_generation, predates_capture, valid]), 1,
+    ))
+    assert automatic["captures"][2]["source_state"] == "changed"
+    assert [row["kind"] for row in automatic["worker_events"]] == [row["kind"] for row in report["worker_events"]]
+    assert "observed_in" not in automatic["worker_events"][-1]
+    assert not inspect_swarm_timeline(journal, workspace, batch, 1)["captures"]
 
 
 async def test_archived_inbox_choice_returns_to_the_selected_lineage_event(monkeypatch):

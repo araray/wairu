@@ -197,7 +197,8 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
             summary = project_timeline_capture(
                 number, report, marks, entries, receipts, input_origin=trace_inputs,
             )
-            summaries.append({**summary, "worker": scope, "batch_start_sequence": start["sequence"]})
+            summaries.append({**summary, "worker": scope, "batch_start_sequence": start["sequence"],
+                              **({"path": report["registered_path"]} if "registered_path" in report else {})})
         events.extend({**entry, "member": ordinal, "origin": origin, "iteration": iteration, "turn_id": stream}
                       for entry in entries.values())
     if captures:
@@ -322,11 +323,28 @@ read_archived_inbox = read_timeline_inbox
 read_archived_inbox_text = read_timeline_inbox_text
 
 
-def read_swarm_captures(captures):
+def read_swarm_captures(captures, *, registered=()):
+    from wairu.sessions.trace_follow import TraceSourceChanged
+
     selected = defaultdict(lambda: defaultdict(list))
+    unavailable = defaultdict(list)
     runs = set()
-    for number, path in enumerate(captures, 1):
-        report, marks = read_timeline_capture(path)
+    sources = [(path, None) for path in captures] + [(item.path, item.binding) for item in registered]
+    for number, (path, binding) in enumerate(sources, 1):
+        try:
+            report, marks = read_timeline_capture(path, binding=binding)
+        except (OSError, KeyError, TypeError, ValueError, RecursionError) as exc:
+            if binding is None:
+                raise
+            worker = binding.worker
+            state = ("changed" if isinstance(exc, TraceSourceChanged) else
+                     "missing" if isinstance(exc, FileNotFoundError) else "unavailable")
+            unavailable[worker["batch"], worker["member"]].append({
+                "number": number, "run": binding.run_id, "path": str(path), "source_state": state, "worker": worker,
+            })
+            continue
+        if binding is not None:
+            report["registered_path"] = str(path)
         worker = report.get("worker")
         if not worker:
             raise ValueError("Choose private worker captures")
@@ -334,7 +352,21 @@ def read_swarm_captures(captures):
             raise ValueError("Choose each worker capture once")
         runs.add(report["run"])
         selected[worker["batch"], worker["member"]][report["turn_id"]].append((number, report, marks))
-    return selected
+    return selected, unavailable
+
+
+def read_registered_swarm_captures(db, workspace, positions):
+    from wairu.sessions.trace_catalog import worker_captures_in
+
+    limit = 256
+    sources = []
+    for batch, member in positions:
+        members = (member,) if member is not None else ()
+        sources.extend(worker_captures_in(db, workspace, batch, members=members, limit=limit + 1 - len(sources)))
+        if len(sources) > limit:
+            break
+    selected, unavailable = read_swarm_captures((), registered=reversed(sources[:limit]))
+    return selected, unavailable, len(sources) > limit
 
 
 def swarm_reader(journal, db, workspace, batch):
@@ -399,7 +431,7 @@ def replay_coding_swarm_in(db, turn, effect):
             yield worker, iteration, generation, kind, body, at
 
 
-def swarm_timeline_in(db, receipt, member, selected):
+def swarm_timeline_in(db, receipt, member, selected, *, unavailable=()):
     """Project an admitted roster and worker turns in the caller's read transaction."""
     batch, journal = receipt.id, receipt.journal
     rows, manifest, roster, starts = swarm_batch_events(db, receipt, member)
@@ -425,7 +457,7 @@ def swarm_timeline_in(db, receipt, member, selected):
                       "start_sequence": coding_parent_start(db, receipt, effect)}
     return {
         "schema": "wairu.swarm.timeline.v1", "batch_id": batch, "journal_tail": roster[-1]["sequence"],
-        "member": member, "parent": parent, "captures": summaries,
+        "member": member, "parent": parent, "captures": sorted([*summaries, *unavailable], key=lambda item: item["number"]),
         "batch_events": [entry for entry in roster if member is None or entry.get("member", member) == member],
         "worker_events": workers,
         **({"tower_events": tower_events} if tower_events is not None else {}),
@@ -433,26 +465,35 @@ def swarm_timeline_in(db, receipt, member, selected):
 
 
 def inspect_swarm_timeline(
-    journal: SessionJournal, workspace: str, batch: str, member: int | None = None, *, captures=(),
+    journal: SessionJournal, workspace: str, batch: str, member: int | None = None, *, captures=(), recorded_captures=False,
 ) -> dict:
     """Return safe metadata ordered within the batch and each admitted worker turn."""
-    selected = defaultdict(list)
-    for (captured_batch, ordinal), turns in read_swarm_captures(captures).items():
-        if captured_batch != batch or (member is not None and ordinal != member):
-            raise ValueError("Choose private worker captures from this swarm and member selection")
-        for stream, observations in turns.items():
-            selected[stream].extend(observations)
+    grouped, unavailable = read_swarm_captures(captures)
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
             receipt = swarm_reader(journal, db, workspace, batch)
-            return swarm_timeline_in(db, receipt, member, selected)
+            limited = False
+            if recorded_captures and not captures:
+                grouped, unavailable, limited = read_registered_swarm_captures(db, workspace, [(batch, member)])
+            selected = defaultdict(list)
+            for (captured_batch, ordinal), turns in grouped.items():
+                if captured_batch != batch or (member is not None and ordinal != member):
+                    raise ValueError("Choose private worker captures from this swarm and member selection")
+                for stream, observations in turns.items():
+                    selected[stream].extend(observations)
+            report = swarm_timeline_in(db, receipt, member, selected,
+                                       unavailable=[source for sources in unavailable.values() for source in sources])
+            if limited:
+                report["captures_limited"] = True
+            return report
     except (FileNotFoundError, sqlite3.Error) as exc:
         raise ValueError("Recorded swarm journal unavailable in this workspace") from exc
 
 
 def inspect_local_swarm_timeline(batch: str, member: int | None = None, *, captures=()) -> dict:
-    return inspect_swarm_timeline(default_journal(), str(Path.cwd().resolve()), batch, member, captures=captures)
+    return inspect_swarm_timeline(default_journal(), str(Path.cwd().resolve()), batch, member,
+                                  captures=captures, recorded_captures=True)
 
 
 def swarm_result_event_index(report, ref):
@@ -487,6 +528,8 @@ def inspect_swarm_timeline_command(args: str) -> dict:
 def swarm_timeline_title(report):
     selected = f" · member {report['member']}" if report["member"] is not None else ""
     captures = f" · {len(report['captures'])} captures" if report["captures"] else ""
+    if report.get("captures_limited"):
+        captures += " · older captures omitted"
     label = "Tower" if "tower_events" in report else "Swarm"
     return f"{label} timeline{selected}{captures} · batch through #{report['journal_tail']}"
 
