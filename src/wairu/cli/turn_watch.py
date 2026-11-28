@@ -9,7 +9,9 @@ from datetime import datetime, timezone
 from wairu.cli.headless_jsonl import CodingFrames
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import UninitializedJournal, format_elapsed_us, journal_elapsed_us
-from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError, ProcessJobs, recorded_job_id
+from wairu.sessions.process_jobs import (
+    ACTIVE_JOB_STATES, JobError, ProcessJobs, format_job_resource_usage, recorded_job_id,
+)
 from wairu.sessions.recorded_provider import provider_activity_fields, provider_outcomes_in, read_first_stream_text_in
 from wairu.sessions.turn_usage import _REQUEST_BOUNDARIES
 
@@ -27,6 +29,18 @@ _TOOL_STAGES = {
     "tool.proposed": "proposed", "tool.approval_requested": "awaiting_approval", "tool.started": "awaiting_result",
 }
 _WATCH_TOOL_LIMIT = 24
+
+
+def _owned_shell_job(jobs, turn_id, frame, job_id):
+    step = frame.get("step")
+    if not job_id or frame.get("name") != "run_command" or type(step) is not int:
+        return {}
+    if job_id != recorded_job_id(turn_id, step, frame["call_id"]):
+        return {}
+    try:
+        return {"job_id": job_id, **jobs.observe_foreground(job_id, turn_id)}
+    except (OSError, JobError, UninitializedJournal, sqlite3.Error):
+        return {"job_id": job_id}
 
 
 class _WatchFrames:
@@ -91,13 +105,7 @@ class _WatchFrames:
                    "stage_recorded_at": recorded_at}
             if "name" in marks:
                 row["name"] = marks["name"]
-            if (job := marks.get("job_id")) and row.get("name") == "run_command" and type(step) is int:
-                if job == recorded_job_id(turn_id, step, call_id):
-                    row["job_id"] = job
-                    try:
-                        row.update(jobs.observe_foreground(job, turn_id))
-                    except (OSError, JobError, UninitializedJournal, sqlite3.Error):
-                        pass
+            row.update(_owned_shell_job(jobs, turn_id, row, marks.get("job_id")))
             rows.append(row)
         return {"pending": rows, "pending_total": len(pending)}
 
@@ -180,6 +188,11 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False):
                 cursor = event["seq"]
                 frames = projection.consume(event)
                 if frames and cursor > after:
+                    for frame in frames:
+                        if frame["type"] == "tool.settled" and frame.get("state") != "detached":
+                            job = _owned_shell_job(jobs, turn.id, frame, frame.get("job_id"))
+                            if usage := job.get("resource_usage"):
+                                frame["resource_usage"] = usage
                     emit({**base, "type": "receipt", "sequence": cursor, "recorded_at": event["at"], "events": frames})
         active = projection.terminal not in ("closed", "archived") and turn.claimed()
         state = "active" if active else projection.terminal or "idle"
@@ -253,6 +266,8 @@ def format_watch_record(record):
             label += " · " + ("allowed" if event["approved"] else "denied")
         if "exit_code" in event:
             label += f" · exit {event['exit_code']}"
+        if usage := event.get("resource_usage"):
+            label += f" · {format_job_resource_usage(usage)}"
         if event["type"] == "context.pressure":
             for field in ("outcome", "summary_outcome"):
                 if value := event.get(field):
@@ -279,6 +294,8 @@ def _format_pending_tools(record, plain_output):
         if "job_state" in row:
             parts.append(f"job {row['job_state']}")
             parts.append(f"{row['stdout_bytes']:,} stdout bytes · {row['stderr_bytes']:,} stderr bytes retained")
+        if usage := row.get("resource_usage"):
+            parts.append(format_job_resource_usage(usage))
         lines.append(plain_output(" · ".join(parts)))
     if omitted := record["pending_total"] - len(record["pending"]):
         lines.append(f"{omitted:,} more pending tools")

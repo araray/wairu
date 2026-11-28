@@ -98,13 +98,14 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path)
                 sys.executable, "-c", "from wairu.cli.main import main; main()", "turn", "attach", turn,
                 "--socket", str(endpoint), "--conversation",
             ]
+            last_output = ("😀 second stdout".encode(), b"peak child RSS")
             run_terminal_case(
                 observe, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer_home)},
                 [
                     (b"Shared host connected", f"/jobs follow {identifier}\r".encode()),
                     (b"first stdout", kill_listener),
                     (b"Waiting for job output", replace_listener),
-                    ("😀 second stdout".encode(), b"\x1b"),
+                    (last_output, b"\x1b"),
                     (b"Run the build.", b"/notices\r"),
                     (b"Job exited", b""),
                     (b"Reviewer 1 completed", b"\x11"),
@@ -130,6 +131,7 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path)
                     replayed = await client.job_completions(turn, conversation=True, after=0)
                     [row] = replayed["records"]
                     assert (row["id"], row["sequence"], row["returncode"]) == (identifier, 1, 5)
+                    assert row["resource_usage"] == page["job"]["resource_usage"]
                     assert not (await client.job_completions(turn, conversation=True, after=1))["records"]
                     reviews = await client.review_completions(turn, conversation=True, after=0, limit=1)
                     [review] = reviews["records"]

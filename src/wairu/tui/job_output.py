@@ -10,7 +10,7 @@ from avui.widgets import Label, Stack, TextBuffer, TextBufferConfig, TextView, T
 
 from wairu.host.job_access import job_state, plain_output
 from wairu.host.protocol import HostError
-from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError
+from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError, format_job_resource_usage
 
 
 class JobOutputView(Stack):
@@ -19,6 +19,7 @@ class JobOutputView(Stack):
         self.first = first
         self.close = close
         self.status = Label("Opening output…")
+        self.resources = Label("")
         self.body = TextView(
             WidgetConfig("job-output", focusable=True, tab_index=1),
             TextBuffer(TextBufferConfig(max_lines=4096, max_line_bytes=16 * 1024)),
@@ -29,8 +30,8 @@ class JobOutputView(Stack):
         job = first[0]["job"]
         self.label, self.pty = job["label"], job.get("terminal") == "pty"
         self.title = Label(self._heading())
-        super().__init__(self.title, self.body, self.status, id="job-output-view")
-        self.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
+        super().__init__(self.title, self.body, self.status, self.resources, id="job-output-view")
+        self.set_tracks([Length.cells(1), Length.fill(), Length.cells(1), Length.cells(0)])
         self._worker = self._router = self._key_handler = None
 
     def _heading(self):
@@ -107,6 +108,9 @@ class JobOutputView(Stack):
             dropped = f" · {page['dropped_bytes']} bytes omitted" if page.get("dropped_bytes") else ""
             self.status.set_text(f"{job_state(row)} · byte {offset} of {page['total_bytes']}{dropped}")
             if final:
+                if resource_usage := row.get("resource_usage"):
+                    self.resources.set_text(format_job_resource_usage(resource_usage))
+                    self.set_track(3, Length.cells(1))
                 self.body.finish_stream()
                 return
             await asyncio.sleep(0 if offset < page["total_bytes"] else 0.2)

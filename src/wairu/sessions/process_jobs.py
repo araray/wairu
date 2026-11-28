@@ -12,12 +12,12 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 from threading import Thread
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, contract_digest
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, contract_digest, format_elapsed_us
 
 START_JOB = "start_job"
 START_CODE_INDEX = "start_code_index"
@@ -48,6 +48,10 @@ COMPLETION_LIMIT = 24
 MAX_SWARM_INPUT_BYTES = 16 * 1024
 MAX_LARGE_SWARM_INPUT_BYTES = 1024 * 1024
 ACTIVE_JOB_STATES = frozenset(("queued", "running", "stopping"))
+_RESOURCE_COUNTERS = frozenset({
+    "user_cpu_us", "system_cpu_us", "peak_child_rss_kib", "minor_faults", "major_faults",
+    "block_inputs", "block_outputs", "voluntary_context_switches", "involuntary_context_switches",
+})
 _ID = re.compile(r"[a-f0-9]{32}")
 _ACTIVE = frozenset(("queued", "running"))
 
@@ -70,6 +74,20 @@ def job_command_digest(argv, cwd, label, timeout_seconds) -> str:
     return contract_digest({
         "argv": argv, "cwd": cwd, "label": label, "timeout_seconds": timeout_seconds,
     })
+
+
+def valid_job_resource_usage(value):
+    return (
+        isinstance(value, dict) and value.keys() == _RESOURCE_COUNTERS | {"basis"}
+        and value["basis"] == "waited_children"
+        and all(type(value[key]) is int and 0 <= value[key] < 2**63 for key in _RESOURCE_COUNTERS)
+        and value["peak_child_rss_kib"] > 0
+    )
+
+
+def format_job_resource_usage(usage):
+    cpu = format_elapsed_us(usage["user_cpu_us"] + usage["system_cpu_us"])
+    return f"CPU {cpu} · peak child RSS {usage['peak_child_rss_kib']:,} KiB"
 
 
 class ProcessJobs:
@@ -102,7 +120,7 @@ class ProcessJobs:
                         foreground_turn TEXT, detached_at REAL,
                         detach_after_seconds INTEGER NOT NULL DEFAULT 0, detach_reason TEXT,
                         terminal INTEGER NOT NULL DEFAULT 0, swarm_review TEXT, swarm_input TEXT,
-                        launch_retry_at REAL
+                        launch_retry_at REAL, resource_usage TEXT
                     ) WITHOUT ROWID
                 """)
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(local_jobs)")}
@@ -122,6 +140,8 @@ class ProcessJobs:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN swarm_input TEXT")
                 if "launch_retry_at" not in columns:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN launch_retry_at REAL")
+                if "resource_usage" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN resource_usage TEXT")
                 db.execute("""
                     CREATE INDEX IF NOT EXISTS local_jobs_scope ON local_jobs(workspace, owner, created DESC, id)
                 """)
@@ -177,6 +197,11 @@ class ProcessJobs:
             "id", "owner", "label", "state", "created", "started", "finished", "returncode",
             "detail", "stdout_bytes", "stderr_bytes",
         )}
+        if "resource_usage" in row.keys() and row["resource_usage"] is not None:
+            with suppress(ValueError, TypeError, RecursionError):
+                usage = json.loads(row["resource_usage"])
+                if valid_job_resource_usage(usage):
+                    data["resource_usage"] = usage
         if "terminal" in row.keys() and row["terminal"]:
             data["terminal"] = "pty"
         if "swarm_review" in row.keys() and row["swarm_review"] is not None:
@@ -543,7 +568,8 @@ class ProcessJobs:
                 raise JobError("The foreground command does not belong to this turn")
         view = self._view(row, alive=alive)
         return {"job_state": view["state"], "attachment": view["attachment"], "output_basis": "retained",
-                "stdout_bytes": view["stdout_bytes"], "stderr_bytes": view["stderr_bytes"]}
+                "stdout_bytes": view["stdout_bytes"], "stderr_bytes": view["stderr_bytes"],
+                **({"resource_usage": view["resource_usage"]} if "resource_usage" in view else {})}
 
     def detach(self, job_id):
         self.admission(job_id)
@@ -627,20 +653,21 @@ class ProcessJobs:
                            (job_id, fd, max(first, offset), data[max(0, first - offset):]))
                 db.execute(f"UPDATE local_jobs SET {stream}_bytes=? WHERE id=?", (total, job_id))
 
-    def _settle(self, job_id, expected, state, *, returncode=None, detail=None):
+    def _settle(self, job_id, expected, state, *, returncode=None, detail=None, resource_usage=None):
         with self._db(write=True) as db:
             row = self._row(db, job_id)
             if row["state"] != expected:
                 return
-            db.execute("""UPDATE local_jobs SET state=?, finished=?, returncode=?, detail=? WHERE id=?""",
-                       (state, time.time(), returncode, detail, job_id))
+            encoded = json.dumps(resource_usage, separators=(",", ":")) if valid_job_resource_usage(resource_usage) else None
+            db.execute("""UPDATE local_jobs SET state=?, finished=?, returncode=?, detail=?, resource_usage=? WHERE id=?""",
+                       (state, time.time(), returncode, detail, encoded, job_id))
             db.execute("""DELETE FROM local_job_bytes WHERE job IN (
                             SELECT id FROM local_jobs WHERE workspace=? AND state NOT IN ('queued','running')
                             ORDER BY coalesce(finished,started,created) DESC, id LIMIT -1 OFFSET 20
                           )""", (row["workspace"],))
 
-    def finish(self, job_id, state, *, returncode=None, detail=None):
-        self._settle(job_id, "running", state, returncode=returncode, detail=detail)
+    def finish(self, job_id, state, *, returncode=None, detail=None, resource_usage=None):
+        self._settle(job_id, "running", state, returncode=returncode, detail=detail, resource_usage=resource_usage)
 
 
 async def wait_for_job_output(jobs, job_id, stream, offset, limit, wait_seconds):

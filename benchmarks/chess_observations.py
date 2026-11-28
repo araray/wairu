@@ -11,7 +11,9 @@ _CONTEXT_MARKS = {
     "model.context_retry_prepared", "model.context_retry_stopped", "model.retry_scheduled",
 }
 _TOOL_MARKS = {"tool.proposed", "tool.approval_requested", "tool.approval", "tool.started", "tool.settled"}
-_SHELL_SAMPLE = ("state", "output_basis", "elapsed_ms", "stdout_bytes", "stderr_bytes", "attachment", "job_id")
+_SHELL_SAMPLE = (
+    "state", "output_basis", "elapsed_ms", "stdout_bytes", "stderr_bytes", "attachment", "job_id", "resource_usage",
+)
 _MODEL_SAMPLE = ("state", "elapsed_ms", "provider_phase", "provider_outcome", "http_state", "exchange", "status_code")
 _HTTP_RESPONSE = ("state", "status_code", "byte_count", "fragments", "headers_elapsed_ns", "elapsed_ns")
 

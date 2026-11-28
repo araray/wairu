@@ -44,6 +44,30 @@ class _RetainedOutput:
         return {}
 
 
+def _waited_child_usage():
+    """Read Linux accounting from the supervisor dedicated to this one command."""
+    if sys.platform != "linux":
+        return None
+    try:
+        import resource
+
+        usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    except (ImportError, OSError):
+        return None
+    return {
+        "basis": "waited_children",
+        "user_cpu_us": round(usage.ru_utime * 1_000_000),
+        "system_cpu_us": round(usage.ru_stime * 1_000_000),
+        "peak_child_rss_kib": usage.ru_maxrss,
+        "minor_faults": usage.ru_minflt,
+        "major_faults": usage.ru_majflt,
+        "block_inputs": usage.ru_inblock,
+        "block_outputs": usage.ru_oublock,
+        "voluntary_context_switches": usage.ru_nvcsw,
+        "involuntary_context_switches": usage.ru_nivcsw,
+    }
+
+
 async def supervise(jobs, job_id, row, output_connection):
     output = _RetainedOutput(jobs, job_id, output_connection)
     try:
@@ -86,20 +110,23 @@ async def supervise(jobs, job_id, row, output_connection):
                 with suppress(asyncio.CancelledError):
                     await task
                 output.flush()
-                jobs.finish(job_id, "cancelled", detail="The supervisor stopped the command.")
+                jobs.finish(job_id, "cancelled", detail="The supervisor stopped the command.",
+                            resource_usage=_waited_child_usage())
                 return
             if not task.done() and started_at is not None and (elapsed := loop.time() - started_at) >= detach_after:
                 if elapsed < row["seconds"]:
                     await asyncio.to_thread(jobs.detach_at_deadline, job_id)
                 started_at = None
         result = task.result()
+        usage = _waited_child_usage()
         if output.failed:
             jobs.finish(job_id, "failed", returncode=None if result["timed_out"] else result["returncode"],
-                        detail="Output storage failed after the command started.")
+                        detail="Output storage failed after the command started.", resource_usage=usage)
         elif result["timed_out"]:
-            jobs.finish(job_id, "timed_out", detail=f"Command reached its {row['seconds']}-second timeout.")
+            jobs.finish(job_id, "timed_out", detail=f"Command reached its {row['seconds']}-second timeout.",
+                        resource_usage=usage)
         else:
-            jobs.finish(job_id, "exited", returncode=result["returncode"])
+            jobs.finish(job_id, "exited", returncode=result["returncode"], resource_usage=usage)
     except (OSError, ValueError):
         jobs.finish(job_id, "failed", detail="The supervisor could not complete local execution.")
     finally:

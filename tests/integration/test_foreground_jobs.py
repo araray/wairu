@@ -119,6 +119,10 @@ def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervi
         "import sys,time\nfrom pathlib import Path\n"
         "print('private-out', flush=True)\nprint('private-error', file=sys.stderr, flush=True)\n"
         "while not Path('finish').exists(): time.sleep(.025)\n"
+        "pages = bytearray(16 * 1024 * 1024)\n"
+        "for offset in range(0, len(pages), 4096): pages[offset] = 1\n"
+        "until = time.process_time() + .025\n"
+        "while time.process_time() < until: pass\n"
         "print('final-output', flush=True)\n"
     )
     command = shlex.join([sys.executable, "-B", "-c", script])
@@ -196,7 +200,30 @@ def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervi
     assert progress[-1]["stdout_bytes"] == 25 and progress[-1]["stderr_bytes"] == 14
     assert progress[-1]["state"] == ("exited" if supervised else "capture_ended")
     assert progress[-1].get("job_id") == settlement.get("job_id")
+    assert all("resource_usage" not in row for row in progress[:-1])
+    if supervised and sys.platform == "linux":
+        usage = progress[-1]["resource_usage"]
+        assert usage["basis"] == "waited_children"
+        assert usage["user_cpu_us"] + usage["system_cpu_us"] >= 20_000
+        assert usage["peak_child_rss_kib"] >= 16 * 1024
+        code, expired, watched, error = fixture.invoke(
+            entry, ["turn", "watch", admission["turn_id"], "--after", str(admission["at"]), "--once", "--json"],
+            env, workspace, 20,
+        )
+        assert code == 0 and not expired, error
+        [reopened] = [event for line in watched.splitlines() for event in json.loads(line).get("events", [])
+                      if event["type"] == "tool.settled"]
+        assert reopened["resource_usage"] == usage
+        code, expired, shown, error = fixture.invoke(
+            entry, ["jobs", "show", settlement["job_id"]], env, workspace, 20,
+        )
+        assert code == 0 and not expired, error
+        assert json.loads(shown)["resource_usage"] == usage
+    else:
+        assert "resource_usage" not in progress[-1]
     assert len(model.requests) == 2 and not model.failures
+    _, feedback = fixture.native_feedback(model.requests[-1]["body"]["messages"], "shell-progress")
+    assert "resource_usage" not in feedback[1] and "waited_children" not in feedback[1]
     assert not any(text in capture.read_text() for text in ("private-out", "private-error", "final-output"))
 
 

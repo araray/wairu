@@ -120,7 +120,7 @@ def list_jobs(session: str | None = typer.Option(None, "--session")):
 
 @jobs_app.command("show")
 def show_job(job_id: str, session: str | None = typer.Option(None, "--session")):
-    """Show a job's state and byte counts."""
+    """Show a job's state, byte counts, and available resource usage."""
     _print(_store(session).inspect, job_id)
 
 

@@ -445,6 +445,7 @@ def test_loss_of_supervisor_reports_unknown_without_signalling_a_pid(tmp_path):
         os.kill(supervisor, signal.SIGKILL)
         row = settled(jobs, job)
         assert row["state"] == "unknown" and row["returncode"] is None and row["finished"] is None
+        assert "resource_usage" not in row
         assert jobs.stop(job)["state"] == "unknown"
         os.kill(child, 0)
     finally:
@@ -456,8 +457,28 @@ def test_timed_out_and_failed_to_spawn_have_distinct_results(tmp_path):
     jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owner")
     slow = jobs.start([PYTHON, "-c", "import time; time.sleep(60)"], timeout_seconds=1)["job_id"]
     missing = jobs.start([str(tmp_path / "missing-executable")])["job_id"]
-    assert settled(jobs, slow)["state"] == "timed_out"
-    assert settled(jobs, missing)["state"] == "failed"
+    timed_out, failed = settled(jobs, slow), settled(jobs, missing)
+    assert timed_out["state"] == "timed_out"
+    assert failed["state"] == "failed" and "resource_usage" not in failed
+    if sys.platform == "linux":
+        assert timed_out["resource_usage"]["basis"] == "waited_children"
+
+
+def test_older_job_schema_remains_readable_when_resource_usage_is_added(tmp_path):
+    import sqlite3
+
+    if sys.platform != "linux" or sqlite3.sqlite_version_info < (3, 35):
+        pytest.skip("Requires Linux resource accounting and SQLite DROP COLUMN")
+    jobs = ProcessJobs(SessionJournal(tmp_path / "journal"), tmp_path, "owner")
+    old = jobs.start([PYTHON, "-c", "pass"])["job_id"]
+    assert settled(jobs, old)["state"] == "exited"
+    with jobs._db(write=True) as database:
+        database.execute("ALTER TABLE local_jobs DROP COLUMN resource_usage")
+    assert "resource_usage" not in jobs.inspect(old)
+    new = jobs.start([PYTHON, "-c", "pass"])["job_id"]
+    usage = settled(jobs, new)["resource_usage"]
+    assert "resource_usage" not in jobs.inspect(old)
+    assert [row.get("resource_usage") for row in jobs.completions(0)["records"]] == [None, usage]
 
 
 async def test_wait_for_named_jobs_and_page_committed_outcomes(tmp_path):

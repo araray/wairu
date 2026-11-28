@@ -218,7 +218,8 @@ class HeadlessJsonl:
     def foreground_shell_progress(self, step, call_id, effect_at, job, elapsed_ms):
         self._shell_progress(step, call_id, effect_at, output_basis="retained", job_id=job["id"],
                              state=job["state"], attachment=job["attachment"], elapsed_ms=elapsed_ms,
-                             stdout_bytes=job["stdout_bytes"], stderr_bytes=job["stderr_bytes"])
+                             stdout_bytes=job["stdout_bytes"], stderr_bytes=job["stderr_bytes"],
+                             **({"resource_usage": usage} if (usage := job.get("resource_usage")) else {}))
 
     def model_request_activity(self, receipts, step, attempt_at, started_ns):
         if receipts.category not in ("coding", "swarm-turn"):
