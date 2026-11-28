@@ -17,6 +17,17 @@ _MODEL_SAMPLE = ("state", "elapsed_ms", "provider_phase", "provider_outcome", "h
 _HTTP_RESPONSE = ("state", "status_code", "byte_count", "fragments", "headers_elapsed_ns", "elapsed_ns")
 
 
+def watch_trial(run, capture, workspace, emit):
+    from wairu.cli.turn_watch import watch_turn
+    from wairu.sessions.journal import SessionJournal
+
+    journal = SessionJournal(run / "home" / ".local" / "share" / "wairu" / "journal")
+    turns = journal.streams(str(workspace), "coding", limit=2)
+    if len(turns) != 1:
+        raise ValueError("The trial must have one recorded coding turn")
+    watch_turn(journal, str(workspace), turns[0]["id"], emit, captures=[capture / "native" / "trace.jsonl"])
+
+
 def observe_shell_process_sample(call, sample):
     activity = call.setdefault("process_activity", {"samples": 0, "peak_sampled_rss_sum_kib": 0})
     activity["samples"] += 1

@@ -142,6 +142,8 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
         env, profile = configure(tmp_path, endpoint, provider, backend)
         argv = [str(entry), "--config", str(profile)]
         launch = [*argv, "run", "--session", "owner", "--trace-dir", str(captures), "--trace-http"]
+        if backend == "native" and not fault:
+            launch.append("--trace-context")
         with Peer(launch, env, workspace, 90, tmp_path / "before.log") as peer:
             peer.terminal(b"Enter sends")
             if use_picker:
@@ -162,6 +164,23 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                 assert peer.process.wait(timeout=10) == 0
             else:
                 assert peer.terminal(b"/allow 1", b"The request to the model failed") == b"/allow 1", script.failures
+                if backend == "native":
+                    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+                    [active_turn] = journal.streams(str(workspace), "coding")
+                    watch = subprocess.run(
+                        [*argv, "turn", "watch", active_turn["id"], "--recorded-captures", "--once", "--json"],
+                        cwd=workspace, env=env, text=True, capture_output=True, check=True, timeout=25,
+                    )
+                    watched = [json.loads(line) for line in watch.stdout.splitlines()]
+                    effects = [event for row in watched if row["type"] == "receipt" for event in row["events"]]
+                    [patch] = [event for event in effects if event["type"] == "tool.proposed" and event["name"] == "edit_file"]
+                    provider_rows = [row for row in watched if row["type"] == "watch.trace" and row.get("attempt_at") == patch["attempt_at"]]
+                    [context] = [item["trace"]["context"] for item in provider_rows if "context" in item["trace"]]
+                    assert context["messages"]["total"] >= 4 and context["tools"]["total"] > 0
+                    assert {row["link"] for row in provider_rows} == {"verified"}
+                    assert any(row["trace"].get("status_code") == 200 for row in provider_rows)
+                    assert any(row["type"] == "watch.tools" and row["pending"][0]["stage"] == "awaiting_approval" for row in watched)
+                    assert all(private not in watch.stdout for private in (replacement.KEY, replacement.PROMPT, "opaque-fixture-"))
                 peer.send(b"/usage last\r")
                 peer.terminal("Provider-reported fees · $0.000025 USD · 2/2 reported".encode())
                 peer.send(b"/status\r")
@@ -339,6 +358,21 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
     assert exchange["response"]["state"] == "unconfirmed"
     assert exchange["response"]["byte_count"] == len(prefix)
     assert "fingerprint" not in exchange["response"]
+
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+    [turn] = journal.streams(str(workspace), "coding")
+    watch = subprocess.run(
+        [str(entry), "turn", "watch", turn["id"], "--capture", str(capture), "--once", "--json"],
+        cwd=workspace, env=env, text=True, capture_output=True, check=True, timeout=25,
+    )
+    watched = [json.loads(line) for line in watch.stdout.splitlines()]
+    [request] = [row for row in watched if row["type"] == "watch.model"]
+    [prepared] = [row for row in watched if row.get("trace", {}).get("phase") == "adapter_entered"]
+    [headers] = [row for row in watched if row.get("trace", {}).get("http_phase") == "headers"]
+    assert request["attempt_at"] == prepared["attempt_at"] == headers["attempt_at"]
+    assert request["provider_outcome"] == "unconfirmed" and headers["trace"]["status_code"] == 200
+    assert watched[-1]["type"] == "watch.trace_state" and watched[-1]["state"] == "interrupted"
+    assert all(private not in watch.stdout for private in (replacement.KEY, replacement.PROMPT, answer))
 
     with monkeypatch.context() as workspace_environment:
         workspace_environment.chdir(workspace)

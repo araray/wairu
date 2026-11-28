@@ -151,7 +151,7 @@ def test_conflicting_completion_links_still_rejected(tmp_path):
         inspect_trace(path)
 
 
-def write_provider_trace(path, *, turn_id=None, model="review"):
+def write_provider_trace(path, *, turn_id=None, model="review", model_start=None):
     recorder = TraceRecorder(path, provider_attempts=True, turn_id=turn_id)
 
     def backend(*, attempt_observer=None):
@@ -169,7 +169,7 @@ def write_provider_trace(path, *, turn_id=None, model="review"):
         )
 
     try:
-        with recorder.attempt(0, 0, 0):
+        with recorder.bind_context_sequences(None, None, model_start=model_start), recorder.attempt(0, 0, 0):
             observe = recorder.provider_options(backend)["attempt_observer"]
             assert observe(event())
             assert observe(event(sequence=3, phase="finished", outcome="failed", elapsed_ns=1000,

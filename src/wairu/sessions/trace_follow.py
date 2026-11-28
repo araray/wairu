@@ -12,8 +12,8 @@ from pathlib import Path
 from wairu.sessions.trace import _RECORD_LIMIT, TracePrefix, TraceProjection
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_export import _PREFIXES
-from wairu.sessions.trace_liveness import writer_lock_held
 from wairu.sessions.trace_links import model_start_link
+from wairu.sessions.trace_liveness import writer_lock_held
 from wairu.sessions.trace_timing import TraceTiming
 
 _RECORDS_PER_POLL = 256
@@ -108,7 +108,7 @@ class TraceFollower:
         self.published_sequence: int | None = None
         self.published_timing = False
 
-    def poll(self, *, include_timing=False, include_report=True) -> TraceFollowUpdate:
+    def poll(self, *, include_timing=False, include_report=True, through_extent=None) -> TraceFollowUpdate:
         with open_capture(self.path, binding=self.binding, nofollow=self.nofollow) as (stream, info):
             identity = (info.st_dev, info.st_ino)
             if self.identity is None:
@@ -122,9 +122,10 @@ class TraceFollower:
                 stream.seek(offset)
                 if stream.read(len(last)) != last:
                     raise TraceSourceChanged("Previously read trace boundary changed")
-            if info.st_size != self.extent or self.backlog:
-                self.backlog = self._consume(stream, info.st_size)
-                self.extent = info.st_size
+            extent = info.st_size if through_extent is None else min(through_extent, info.st_size)
+            if extent != self.extent or self.backlog:
+                self.backlog = self._consume(stream, extent)
+                self.extent = extent
             state = self._state(stream)
         report = None
         timed = include_timing or state in ("closed", "interrupted")
@@ -208,34 +209,48 @@ def _follow_record(row, projection):
     return frame
 
 
-def follow_trace(path, emit, *, stopped=None, nofollow=False):
-    """Emit each validated trace record's metadata as it becomes available."""
-    model_starts = {}
+class TraceMetadataFollower(TraceFollower):
+    """Incrementally project the metadata stream shared by the terminal watchers."""
 
-    def observe(row):
-        projection = follower.projection
+    def __init__(self, path, emit, *, expected_turn=None, binding=None, nofollow=False):
+        super().__init__(path, binding=binding, include_context=False, on_record=self._observe, nofollow=nofollow)
+        self.emit = emit
+        self.expected_turn = expected_turn
+        self.model_starts = {}
+        self.state = None
+
+    def _observe(self, row):
+        projection = self.projection
+        if self.expected_turn is not None and (projection.turn_id != self.expected_turn or projection.worker is not None):
+            raise TraceSourceChanged("Trace capture belongs to a different recorded coding stream")
         frame = _follow_record(row, projection)
         if link := model_start_link(row, turn_bound=projection.turn_id is not None):
-            model_starts[link["attempt"]] = (link["journal_seq"], link["step"])
+            self.model_starts[link["attempt"]] = (link["journal_seq"], link["step"])
         if (row["kind"].startswith(("attempt.", "provider."))
-                and (start := model_starts.get(frame.get("attempt"))) is not None):
+                and (start := self.model_starts.get(frame.get("attempt"))) is not None):
             frame.update(attempt_at=start[0], step=start[1], turn_id=projection.turn_id)
-        emit(frame)
+        self.emit(frame)
 
-    follower = TraceFollower(path, include_context=False, on_record=observe, nofollow=nofollow)
-    state = None
+    def poll_metadata(self, *, through_extent=None):
+        update = self.poll(include_report=False, through_extent=through_extent)
+        if update.state != self.state:
+            self.state = update.state
+            self.emit({"schema": _FOLLOW_SCHEMA, "type": "trace.state", "state": update.state,
+                       "through_trace_seq": self.projection.seq})
+        return update
+
+
+def follow_trace(path, emit, *, stopped=None, nofollow=False):
+    """Emit each validated trace record's metadata as it becomes available."""
+    follower = TraceMetadataFollower(path, emit, nofollow=nofollow)
     while True:
         final_poll = stopped is not None and stopped.is_set()
         try:
-            update = follower.poll(include_report=False)
+            update = follower.poll_metadata()
         except FileNotFoundError:
             if stopped is None or follower.identity is not None:
                 raise
         else:
-            if update.state != state:
-                state = update.state
-                emit({"schema": _FOLLOW_SCHEMA, "type": "trace.state", "state": state,
-                      "through_trace_seq": follower.projection.seq})
             if update.terminal:
                 return
             if follower.backlog:

@@ -3668,6 +3668,29 @@ job, the watcher also shows the job state and retained stdout and stderr byte
 counts. A direct call reports its receipt stage and age. A settled result
 removes the call from subsequent samples.
 
+To see provider preparation and HTTP activity beside those receipts, attach
+the trace from the original run. Pass `--capture` again for a continuation
+capture, or use `--recorded-captures` to discover captures saved by interactive
+sessions, including captures registered after the watch starts.
+
+```sh
+wairu turn watch TURN_ID --capture native/trace.jsonl --json
+wairu turn watch TURN_ID --recorded-captures
+```
+
+`watch.trace` includes the capture's `run_id`, native `trace_seq`, and observed
+provider route, preparation counts, token estimates, HTTP exchange, or status.
+When the run and model step match a committed request, `link` is `verified`
+and `attempt_at` identifies the same request as the tool proposal. An
+unverified request carries no joined cursor. `watch.trace_state` reports when
+a capture closes, is interrupted, or becomes unavailable. The journal watch
+continues independently. `--after` filters the journal receipts. Capture
+observations stream from the beginning with their own cursors.
+
+Prompt text remains private. For a supported retained request, use the
+observed `provider_attempt` and `exchange` with `wairu trace body FILE ATTEMPT
+EXCHANGE --direction request` while its retention window is open.
+
 Use `/trace capture on` to collect provider attempts and timings from upcoming
 recorded Lite turns. `/trace capture http` also records supported redacted HTTP
 exchange metadata. `/trace capture context` adds prepared-context measurements

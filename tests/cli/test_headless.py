@@ -141,6 +141,62 @@ def test_watch_once_labels_a_saved_unsettled_provider_checkpoint_as_idle(tmp_pat
     assert result.exit_code == 0 and all(json.loads(line)["type"] != "watch.model" for line in result.stdout.splitlines())
 
 
+def test_turn_watch_validates_every_capture_against_the_observed_journal(tmp_path, monkeypatch):
+    from tests.unit.test_trace import write_provider_trace
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    journal = default_journal()
+    turn = "9" * 32
+    scope = {"workspace": str(tmp_path), "stream": turn, "parent": "parent", "category": "coding"}
+    journal.append(**scope, expected_tail=0, command="open", kind="turn.opened", body={})
+    at = journal.append(**scope, expected_tail=1, command="start", kind="attempt.started", body={"step": 0})
+    linked, other_step, other_turn = [tmp_path / f"capture {number}.jsonl" for number in range(3)]
+    write_provider_trace(linked, turn_id=turn, model_start=(0, at))
+    write_provider_trace(other_step, turn_id=turn, model_start=(1, at))
+    write_provider_trace(other_turn, turn_id="8" * 32, model="foreign-route", model_start=(0, at))
+
+    monkeypatch.setattr("wairu.sessions.trace_follow._RECORDS_PER_POLL", 2)
+    response = runner.invoke(app, ["turn", "watch", turn, "--after", str(at), "--once", "--json",
+                                   "--capture", str(linked), "--capture", str(other_step), "--capture", str(other_turn)])
+    assert response.exit_code == 0, response.output
+    frames = [json.loads(line) for line in response.stdout.splitlines()]
+    linked_rows = [row for row in frames if row["type"] == "watch.trace" and row["capture"] == 1]
+    assert len(linked_rows) == 3 and all(row["attempt_at"] == at and row["link"] == "verified" for row in linked_rows)
+    unlinked_rows = [row for row in frames if row["type"] == "watch.trace" and row["capture"] == 2]
+    assert len(unlinked_rows) == 3 and all("attempt_at" not in row and row["link"] == "unavailable" for row in unlinked_rows)
+    assert frames[-1]["capture"] == 3 and frames[-1]["state"] == "unavailable"
+    assert all(private not in response.stdout for private in ("foreign-route", "private and unrecognized"))
+    assert not any(row["type"] == "receipt" for row in frames)
+
+
+def test_turn_watch_waits_for_the_request_receipt_before_publishing_its_trace(tmp_path, monkeypatch):
+    from tests.unit.test_trace import write_provider_trace
+    from wairu.cli.turn_watch import watch_turn
+    from wairu.sessions.journal import SessionJournal
+
+    journal = SessionJournal(tmp_path / "journal")
+    turn = "9" * 32
+    scope = {"workspace": str(tmp_path), "stream": turn, "parent": "parent", "category": "coding"}
+    journal.append(**scope, expected_tail=0, command="open", kind="turn.opened", body={})
+    path = tmp_path / "capture.jsonl"
+    write_provider_trace(path, turn_id=turn, model_start=(0, 2))
+    frames = []
+
+    def commit_request_and_close(_interval):
+        assert not any(row["type"].startswith("watch.trace") for row in frames)
+        journal.append(**scope, expected_tail=1, command="start", kind="attempt.started", body={"step": 0})
+        journal.append(**scope, expected_tail=2, command="done", kind="turn.closed", body={})
+
+    monkeypatch.setattr("wairu.cli.turn_watch.time.sleep", commit_request_and_close)
+    watch_turn(journal, str(tmp_path), turn, frames.append, captures=[path])
+    request = next(index for index, row in enumerate(frames) if row["type"] == "receipt" and row["sequence"] == 2)
+    trace = next(index for index, row in enumerate(frames) if row["type"] == "watch.trace")
+    assert request < trace and frames[trace]["link"] == "verified"
+    assert frames[-1]["type"] == "watch.trace_state" and frames[-1]["state"] == "closed"
+
+
 def test_watch_reports_each_pending_tool_stage_at_its_own_receipt(tmp_path, monkeypatch):
     from wairu.sessions.journal import default_journal
 

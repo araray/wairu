@@ -79,6 +79,8 @@ def turn_watch(
     after: int = typer.Option(0, "--after", min=0, help="Continue after this committed journal sequence."),
     once: bool = typer.Option(False, "--once", help="Read through the current committed cursor and exit."),
     json_output: bool = typer.Option(False, "--json", help="Emit versioned JSON Lines."),
+    capture: list[Path] | None = typer.Option(None, "--capture", help="Follow provider and context metadata from this trace. Repeat for recovery traces."),
+    recorded_captures: bool = typer.Option(False, "--recorded-captures", help="Also find captures recorded by interactive turns."),
 ) -> None:
     """Follow committed model, approval and tool activity in this workspace."""
     from wairu.cli.turn_watch import format_watch_record, watch_turn
@@ -87,7 +89,8 @@ def turn_watch(
         typer.echo(json.dumps(record, ensure_ascii=True) if json_output else format_watch_record(record))
 
     try:
-        watch_turn(default_journal(), str(Path.cwd().resolve()), turn_id, emit, after=after, once=once)
+        watch_turn(default_journal(), str(Path.cwd().resolve()), turn_id, emit, after=after, once=once,
+                   captures=capture or (), recorded_captures=recorded_captures)
     except KeyboardInterrupt:
         raise typer.Exit(130) from None
     except (OSError, ValueError, sqlite3.Error) as exc:

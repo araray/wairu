@@ -60,9 +60,9 @@ class _WatchFrames:
         sequence = fields.pop("at")
         fields.pop("replayed")
         if kind == "model.started":
-            self.requests[sequence] = self.recorded_at
+            self.requests[sequence] = fields["step"], self.recorded_at
         elif kind.startswith("model.") and (request := fields.get("attempt_at")) in self.requests:
-            if (elapsed := journal_elapsed_us(self.requests[request], self.recorded_at)) is not None:
+            if (elapsed := journal_elapsed_us(self.requests[request][1], self.recorded_at)) is not None:
                 fields["request_elapsed_us"] = elapsed
         elif "call_id" in fields and kind.startswith("tool."):
             self._tool_frame(kind, fields, sequence)
@@ -167,7 +167,7 @@ def _model_checkpoint(turn, pending, cursor, *, active):
             **({"first_visible_ms": visible // 1_000_000} if visible is not None else {})}
 
 
-def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False):
+def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False, captures=(), recorded_captures=False):
     """Follow a bounded journal cursor without claiming the turn's lease."""
     turn = CodingReceipts(journal, workspace, turn_id)
     stream = _stream(turn)
@@ -180,6 +180,11 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False):
     previous_checkpoint, last_sample = None, 0.0
     previous_tools, last_tools_sample = None, 0.0
     jobs = ProcessJobs(journal, workspace, stream["parent"] or f"headless-{turn.id}")
+    trace_watch = None
+    if captures or recorded_captures:
+        from wairu.cli.turn_trace_watch import TurnTraceWatch
+
+        trace_watch = TurnTraceWatch(turn, lambda record: emit({**base, **record}), captures, discover=recorded_captures)
     while True:
         while cursor < tail:
             events = journal.events(workspace, turn.category, turn.id, after=cursor, limit=min(100, tail - cursor))
@@ -204,7 +209,7 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False):
                 and (active or observed != shown_state)):
             checkpoint = _model_checkpoint(turn, pending, cursor, active=active)
             now = time.monotonic()
-            if checkpoint is not None and (checkpoint != previous_checkpoint or active and now - last_sample >= 1):
+            if checkpoint is not None and (checkpoint != previous_checkpoint or (active and now - last_sample >= 1)):
                 sampled_at = datetime.now(timezone.utc).isoformat()
                 age = journal_elapsed_us(pending[2], sampled_at)
                 emit({**base, "type": "watch.model", "through_seq": cursor, "sampled_at": sampled_at, **checkpoint,
@@ -226,7 +231,9 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False):
         if observed != shown_state:
             emit({**base, "type": "watch.state", "through_seq": cursor, "state": state})
             shown_state = observed
-        if once or state in _TERMINALS.values():
+        terminal = state in _TERMINALS.values()
+        trace_active = trace_watch and trace_watch.poll(cursor, projection.requests, snapshot=once, terminal=terminal)
+        if once or (terminal and not trace_active):
             return
         time.sleep(0.25)
         tail = _stream(turn)["tail"]
@@ -237,6 +244,10 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False):
 def format_watch_record(record):
     from wairu.host.job_access import plain_output
 
+    if record["type"] in ("watch.trace", "watch.trace_state"):
+        from wairu.cli.turn_trace_watch import format_trace_watch
+
+        return plain_output(format_trace_watch(record))
     if record["type"] == "watch.state":
         return f"Turn {record['turn_id']} · {record['state']} · through #{record['through_seq']}"
     if record["type"] == "watch.model":
