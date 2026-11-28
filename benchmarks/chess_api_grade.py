@@ -243,7 +243,11 @@ def _grade_cases(client):
 
 
 def grade_chess_api(workspace, sandbox, scratch_parent):
-    report = {"schema": "wairu.chess.api.v1", "cases": []}
+    return {"schema": "wairu.chess.api.v1", **exercise_chess_app(workspace, sandbox, scratch_parent, _grade_cases)}
+
+
+def exercise_chess_app(workspace, sandbox, scratch_parent, grade):
+    report = {"cases": []}
     try:
         interpreter, app = read_contract(workspace)
     except FileNotFoundError:
@@ -278,7 +282,7 @@ def grade_chess_api(workspace, sandbox, scratch_parent):
         try:
             if (problem := _wait_for_server(process, address)) is not None:
                 return {**report, **problem}
-            cases = _grade_cases(_GameClient(address))
+            cases = grade(_GameClient(address))
         finally:
             guard.cancel()
             guard.join()
