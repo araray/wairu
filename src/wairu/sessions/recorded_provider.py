@@ -13,6 +13,7 @@ from collections import deque
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from time import monotonic_ns
 from uuid import UUID
 
@@ -23,7 +24,13 @@ from wairu.sessions.provider_failure import (
     provider_failure_metadata,
     valid_provider_failure,
 )
-from wairu.sessions.recorded_http import format_wire, summarize_wire, valid_wire
+from wairu.sessions.recorded_http import (
+    format_wire,
+    summarize_wire,
+    valid_wire,
+    valid_wire_transfers,
+    wire_transfers,
+)
 from wairu.sessions.trace_http import HttpProjection, http_fields
 from wairu.sessions.trace_provider import _PHASE_ORDER, provider_fields
 
@@ -31,6 +38,7 @@ logger = logging.getLogger(__name__)
 _active: ContextVar[ProviderObservation | None] = ContextVar("recorded_provider_observation", default=None)
 _activity = ContextVar("recorded_provider_activity", default=None)
 _LIMIT = 8
+_TRANSFER_INTERVAL = 1.0
 _MAX_PHASES = max(_PHASE_ORDER.values()) + 1
 _PREPARED_COUNTS = {"messages", "tools", "estimated_input_tokens", "context_capacity_tokens"}
 TURN_ATTEMPTS_SCHEMA = "wairu.turn.attempts.v1"
@@ -113,9 +121,8 @@ class ProviderObservation:
                 route["prepared_context"] = self._current["prepared_context"]
         if "status_code" in fields:
             route["status_code"] = fields["status_code"]
-        if active and (wire := summarize_wire(self._wire.attempts.pop(identity[1], None), self._wire_capability)):
-            route["http"] = wire
         if active:
+            self._attach_wire(route, self._wire.attempts.pop(identity[1], None))
             self._current = self.resolved = None
         if _valid_route(route):
             self.count += 1
@@ -142,27 +149,37 @@ class ProviderObservation:
                 # The producer's drop counter belongs to the combined callback.
                 # Gaps in our own projection are determined by sequence.
                 self._wire.accept({**fields, "http_dropped_before": 0}, {})
-                if fields["http_phase"] != "progress":
-                    self._publish()
+                self._publish(progress=fields["http_phase"] == "progress")
         except (TypeError, ValueError):
             self._wire.attempts.clear()
             self._wire_capability = None
 
-    def _publish(self):
-        if summary := self.summary():
-            self._checkpoint(summary)
+    def _attach_wire(self, route, evidence):
+        if wire := summarize_wire(evidence, self._wire_capability):
+            route["http"] = wire
+            if evidence is not None and (transfers := wire_transfers(evidence)):
+                route["http_transfers"] = transfers
 
-    def summary(self):
+    def _publish(self, *, progress=False):
+        if summary := self.summary(include_transfers=True):
+            self._checkpoint(summary, progress=progress)
+
+    def summary(self, *, include_transfers=False):
         routes, count = list(self.routes), self.count
         if _valid_route(self._current):
             route = dict(self._current)
-            if wire := summarize_wire(self._wire.attempts.get(self.resolved[0][1]), self._wire_capability):
-                route["http"] = wire
+            self._attach_wire(route, self._wire.attempts.get(self.resolved[0][1]))
             routes.append(route)
             count += 1
         if routes:
+            if not include_transfers:
+                routes = [_without_transfer(route) for route in routes]
             return {"observed_routes": count, "routes": routes[-_LIMIT:]}
         return None
+
+
+def _without_transfer(route):
+    return {key: value for key, value in route.items() if key != "http_transfers"} if "http_transfers" in route else route
 
 
 def _valid_prepared_counts(value):
@@ -190,13 +207,16 @@ def _valid_route(route):
     required = {"instance", "model", "outcome"}
     return (
         isinstance(route, dict)
-        and required <= route.keys() <= required | {"duration_ns", "status_code", "http", "phases", "prepared_context"}
+        and required <= route.keys() <= required | {
+            "duration_ns", "status_code", "http", "phases", "prepared_context", "http_transfers",
+        }
         and all(isinstance(route[key], str) and _LABEL.fullmatch(route[key]) and "://" not in route[key]
                 for key in ("instance", "model"))
         and isinstance(route["outcome"], str) and route["outcome"] in _OUTCOMES
         and ("duration_ns" not in route or (type(route["duration_ns"]) is int and 0 <= route["duration_ns"] < 2**63))
         and ("status_code" not in route or (type(route["status_code"]) is int and 100 <= route["status_code"] <= 599))
         and ("http" not in route or valid_wire(route["http"]))
+        and ("http_transfers" not in route or valid_wire_transfers(route["http_transfers"], route.get("http")))
         and ("prepared_context" not in route or _valid_prepared_counts(route["prepared_context"]))
         and ("phases" not in route or _valid_phases(route["phases"], route.get("duration_ns"), route["outcome"]))
     )
@@ -279,6 +299,9 @@ def observe_provider_options(method, options, observation: ProviderObservation):
 async def record_provider_outcomes(writer, step, sequence, *, start_kind="attempt.started", prepared_counts=False):
     """Persist the latest boundary without making the provider callback wait for disk."""
     pending = task = text_task = None
+    deferred = transfer_timer = None
+    transfer_due = 0.0
+    loop = asyncio.get_running_loop()
     started_ns = monotonic_ns()
     activity = None
     if start_kind == "attempt.started" and (factory := _activity.get()) is not None:
@@ -291,15 +314,37 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
             await asyncio.to_thread(_record, writer.journal, writer.workspace, writer.id, sequence, result,
                                     category=writer.category, start_kind=start_kind)
 
-    def checkpoint(summary, *, final=False):
+    def queue(result):
         nonlocal pending, task
-        if activity is not None and not final:
-            activity.observe(summary)
-        pending = {"step": step, "attempt_sequence": sequence, **summary}
-        if not final:
-            pending["capture_open"] = True
+        pending = result
         if task is None or task.done():
             task = asyncio.create_task(flush())
+
+    def publish_deferred():
+        nonlocal deferred, transfer_timer, transfer_due
+        result, deferred, transfer_timer = deferred, None, None
+        transfer_due = loop.time() + _TRANSFER_INTERVAL
+        queue(result)
+
+    def checkpoint(summary, *, final=False, progress=False):
+        nonlocal deferred, transfer_timer, transfer_due
+        if activity is not None and not final:
+            activity.observe(summary)
+        result = {"step": step, "attempt_sequence": sequence, **summary}
+        if not final:
+            result["capture_open"] = True
+        now = loop.time()
+        if progress and now < transfer_due:
+            deferred = result
+            if transfer_timer is None:
+                transfer_timer = loop.call_at(transfer_due, publish_deferred)
+            return
+        if transfer_timer is not None:
+            transfer_timer.cancel()
+            deferred = transfer_timer = None
+        if progress:
+            transfer_due = now + _TRANSFER_INTERVAL
+        queue(result)
 
     def first_text():
         nonlocal text_task
@@ -325,9 +370,12 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
         raise
     finally:
         _active.reset(token)
+        if transfer_timer is not None:
+            transfer_timer.cancel()
+            deferred = transfer_timer = None
         if activity is not None:
             activity.finish()
-        summary = observation.summary()
+        summary = observation.summary(include_transfers=True)
         if failure is not None:
             summary = {**(summary or {"observed_routes": 0, "routes": []}), "failure": failure}
         if summary is not None:
@@ -397,7 +445,11 @@ def read_first_stream_text_in(db, turn_id, sequences):
 
 def _record(journal, workspace, turn_id, sequence, result, *, category="coding", start_kind="attempt.started"):
     failure = result.get("failure")
-    routes = {key: value for key, value in result.items() if key != "failure"} if failure else result
+    serialized = json.dumps({
+        **{key: value for key, value in result.items() if key not in ("failure", "routes")},
+        "routes": [_without_transfer(route) for route in result["routes"]],
+    })
+    transfers = [route.get("http_transfers") for route in result["routes"]]
     # A workflow can reuse its step start after an interrupted, unadmitted send.
     # The coordinator holds its workflow lease through observation publication.
     reusable = category == "workflow" and start_kind == "step.started"
@@ -421,12 +473,16 @@ def _record(journal, workspace, turn_id, sequence, result, *, category="coding",
                 ON CONFLICT(turn_id, attempt_seq) DO UPDATE SET result=excluded.result
                 WHERE ? OR CASE WHEN json_valid(coding_provider_outcomes.result)
                     THEN json_type(coding_provider_outcomes.result, '$.capture_open')='true' ELSE 0 END
-            """, (json.dumps(routes), turn_id, workspace, category, sequence, start_kind, reusable))
+            """, (serialized, turn_id, workspace, category, sequence, start_kind, reusable))
+            if saved.rowcount and any(transfers):
+                if not _has_outcome_column(db, "wire_transfers"):
+                    db.execute("ALTER TABLE coding_provider_outcomes ADD COLUMN wire_transfers TEXT")
+                evidence = json.dumps({"basis": sha256(serialized.encode()).hexdigest(), "routes": transfers})
+                db.execute("UPDATE coding_provider_outcomes SET wire_transfers=? WHERE turn_id=? AND attempt_seq=?",
+                           (evidence, turn_id, sequence))
             if saved.rowcount and (failure or (reusable and not result.get("capture_open"))):
                 # Store diagnoses alongside the original route payload so previous builds can still read it.
-                column = db.execute(
-                    "SELECT 1 FROM pragma_table_info('coding_provider_outcomes') WHERE name='failure'"
-                ).fetchone()
+                column = _has_outcome_column(db, "failure")
                 if failure and not column:
                     db.execute("ALTER TABLE coding_provider_outcomes ADD COLUMN failure TEXT")
                 if column or failure:
@@ -434,6 +490,10 @@ def _record(journal, workspace, turn_id, sequence, result, *, category="coding",
                                (json.dumps(failure) if failure else None, turn_id, sequence))
     except (OSError, sqlite3.Error, ValueError) as exc:
         logger.debug("Recorded provider outcome unavailable (%s)", type(exc).__name__)
+
+
+def _has_outcome_column(db, name):
+    return db.execute("SELECT 1 FROM pragma_table_info('coding_provider_outcomes') WHERE name=?", (name,)).fetchone()
 
 
 def _has_outcomes(db):
@@ -471,7 +531,27 @@ def provider_outcomes_for_turn_in(db, turn_id, *, council=False):
 
 
 def _read_outcome(row, attempt_sequence, step):
-    return _decode_outcome(row["result"], attempt_sequence, step, row["failure"] if "failure" in row.keys() else None)
+    columns = row.keys()
+    raw = row["result"]
+    result = _decode_outcome(raw, attempt_sequence, step, row["failure"] if "failure" in columns else None)
+    if result is not None and "wire_transfers" in columns and row["wire_transfers"] is not None:
+        _attach_transfers(result, raw, row["wire_transfers"])
+    return result
+
+
+def _attach_transfers(result, raw, evidence):
+    if not isinstance(raw, str) or not isinstance(evidence, str) or len(evidence) > 32_768:
+        return
+    try:
+        payload = json.loads(evidence)
+    except (ValueError, RecursionError):
+        return
+    if (not isinstance(payload, dict) or payload.get("basis") != sha256(raw.encode()).hexdigest()
+            or not isinstance(transfers := payload.get("routes"), list) or len(transfers) != len(result["routes"])):
+        return
+    for route, rows in zip(result["routes"], transfers, strict=True):
+        if valid_wire_transfers(rows, route.get("http")):
+            route["http_transfers"] = rows
 
 
 def _decode_outcome(raw, attempt_sequence, step, raw_failure=None):
@@ -514,7 +594,7 @@ def conversation_provider_attempts(journal, workspace, parent, *, instance=None,
                         AND typeof(t.elapsed_ns)='integer' AND t.elapsed_ns>=0
                 """
             rows = db.execute(f"""
-                SELECT p.stream, p.seq, a.at, json_extract(a.body,'$.step') AS step, o.result,
+                SELECT p.stream, p.seq, a.at, json_extract(a.body,'$.step') AS step, o.*,
                        {timing_column} AS first_stream_text_ns
                 FROM ({positions}) p JOIN coding_provider_outcomes o ON o.turn_id=p.stream AND o.attempt_seq=p.seq
                 JOIN events a ON a.stream=p.stream AND a.seq=p.seq AND a.kind='attempt.started'
@@ -527,7 +607,7 @@ def conversation_provider_attempts(journal, workspace, parent, *, instance=None,
                 ORDER BY p.position DESC LIMIT ?
             """, (*scope, instance, instance, limit))
             for row in rows:
-                result = _decode_outcome(row["result"], row["seq"], row["step"])
+                result = _read_outcome(row, row["seq"], row["step"])
                 if result is None:
                     continue
                 omitted = result["observed_routes"] - len(result["routes"])
@@ -737,6 +817,9 @@ def provider_activity_fields(summary):
         if exchanges := http["exchanges"]:
             latest = exchanges[-1]
             fields.update(exchange=latest["exchange"], http_outcome=latest["outcome"])
+            if transfer := next((item for item in reversed(route.get("http_transfers", ()))
+                                 if item["exchange"] == latest["exchange"]), None):
+                fields["http_transfer"] = transfer
             if "status_code" in latest:
                 fields["status_code"] = latest["status_code"]
     if "status_code" not in fields and "status_code" in route:
@@ -777,7 +860,7 @@ def format_route_outcome(route, *, transport=False):
         if latest != "finished":
             parts.append(f"last observed {_PHASE_LABELS[latest]}")
     if transport and "http" in route:
-        parts.append(format_wire(route["http"]))
+        parts.append(format_wire(route["http"], transfers=route.get("http_transfers", ())))
     return " · ".join(parts)
 
 
@@ -799,7 +882,7 @@ def provider_outcome_lines(observed):
         if route.get("phases"):
             yield f"Provider phases · {_format_route_phases(route)}"
         if "http" in route:
-            yield format_wire(route["http"])
+            yield format_wire(route["http"], transfers=route.get("http_transfers", ()))
 
 
 def provider_diagnostic_lines(summary):
@@ -813,6 +896,6 @@ def provider_diagnostic_lines(summary):
         if route.get("phases"):
             yield f"  Provider phases · {_format_route_phases(route)}"
         if "http" in route:
-            yield f"  {format_wire(route['http'])}"
+            yield "  " + format_wire(route["http"], transfers=route.get("http_transfers", ()))
     if failure := summary.get("failure"):
         yield f"Provider diagnosis · {format_provider_failure(failure)}"

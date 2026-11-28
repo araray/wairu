@@ -8,6 +8,7 @@ from time import sleep, time
 from wairu.host.job_access import plain_output
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.live_response import LIVE_BOUNDARY
+from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     provider_activity_fields,
     provider_outcomes_in,
@@ -168,6 +169,7 @@ def format_worker_activity(row):
             details.append(f"exchange {exchange}")
         if code := row.get("status_code"):
             details.append(f"HTTP {code}")
+        details.extend(format_wire_transfer(row.get("http_transfer"), outcome=row.get("http_outcome")))
         if (visible := row.get("first_visible_ms")) is not None:
             details.append(f"first text {visible:,} ms")
     elif "calls" in row:

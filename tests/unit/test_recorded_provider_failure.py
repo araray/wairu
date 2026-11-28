@@ -1,5 +1,6 @@
 """Provider diagnostics retain the failure category without retaining remote text."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 from uuid import uuid4
@@ -15,6 +16,7 @@ from wairu.sessions.provider_failure import (
     valid_provider_failure,
 )
 from wairu.sessions.recorded_provider import (
+    _record,
     provider_outcomes_in,
     record_provider_outcomes,
     turn_attempt_rows,
@@ -119,3 +121,64 @@ async def test_only_workflow_replaces_prior_closed_observation_on_new_dispatch(t
     else:
         assert not latest["routes"] and latest["failure"]["status_code"] == 503
     assert PRIVATE not in json.dumps(latest)
+
+
+async def test_wire_sidecar_is_keyed_to_the_original_status_row(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    writer = JournalWriter(journal, str(tmp_path), "operator", "coding")
+    await writer.record("open", "turn.opened", {})
+    at = await writer.record("start", "attempt.started", {"step": 0})
+    transfer = {"exchange": 1, "request_bytes": 42, "response_bytes": 21, "response_fragments": 1}
+    route = {"instance": "fixture", "model": "model", "outcome": "unconfirmed", "http": {
+        "state": "observed", "exchanges": [{"exchange": 1, "outcome": "unconfirmed", "status_code": 200}],
+        "missing": 0, "limited": False,
+    }, "http_transfers": [transfer]}
+    _record(journal, writer.workspace, writer.id, at, {
+        "attempt_sequence": at, "step": 0, "observed_routes": 1, "routes": [route],
+    })
+    with journal.transaction(write=True) as db:
+        current = provider_outcomes_in(db, writer.id, attempt_sequence=at, step=0)
+        assert current["routes"] == [route]
+        [raw] = db.execute("SELECT result FROM coding_provider_outcomes WHERE turn_id=?", (writer.id,)).fetchone()
+        core = json.loads(raw)
+        assert "http_transfers" not in core["routes"][0]
+        # Simulate a later checkpoint from a writer that only knows the status format.
+        core["routes"][0]["http"]["exchanges"][0]["status_code"] = 503
+        db.execute("UPDATE coding_provider_outcomes SET result=? WHERE turn_id=?", (json.dumps(core), writer.id))
+        assert provider_outcomes_in(db, writer.id, attempt_sequence=at, step=0) == core
+
+
+async def test_progress_burst_publishes_first_latest_and_final_snapshots(monkeypatch):
+    from wairu.sessions import recorded_provider
+
+    loop = asyncio.get_running_loop()
+    received = asyncio.Event()
+    writes = []
+
+    def save(*args, **kwargs):
+        result = args[-1]
+        if transfers := result["routes"][-1].get("http_transfers"):
+            if (size := transfers[0].get("response_bytes")) is not None:
+                writes.append(size)
+                if size == 240:
+                    loop.call_soon_threadsafe(received.set)
+
+    monkeypatch.setattr(recorded_provider, "_record", save)
+    writer = SimpleNamespace(journal=None, workspace="/fixture", id="a" * 32, category="coding")
+    common = {"request_id": "b" * 32, "attempt_id": "c" * 32, "dropped_before": 0}
+    async with record_provider_outcomes(writer, 0, 2) as observer:
+        for index, phase in enumerate(("resolved", "adapter_entered"), 1):
+            observer.observe(SimpleNamespace(
+                **common, sequence=index, elapsed_ns=index, ordinal=1, provider="fixture", model="model",
+                phase=phase, streaming=True, http_observation="enabled" if index == 2 else None,
+            ))
+        observer.observe_http(SimpleNamespace(**common, sequence=1, elapsed_ns=3, exchange=1,
+                                              phase="request", byte_count=36, fragments=1))
+        for fragment in range(1, 25):
+            observer.observe_http(SimpleNamespace(
+                **common, sequence=fragment + 1, elapsed_ns=fragment + 3, exchange=1,
+                phase="progress", byte_count=fragment * 10, fragments=fragment,
+            ))
+        await asyncio.wait_for(received.wait(), 5)
+        assert writes == [10, 240]
+    assert writes == [10, 240, 240]

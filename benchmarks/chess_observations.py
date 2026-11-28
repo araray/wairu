@@ -19,7 +19,10 @@ _TOOL_MARKS = {
 _SHELL_SAMPLE = (
     "state", "output_basis", "elapsed_ms", "stdout_bytes", "stderr_bytes", "attachment", "job_id", "resource_usage",
 )
-_MODEL_SAMPLE = ("state", "elapsed_ms", "provider_phase", "provider_outcome", "http_state", "exchange", "status_code")
+_MODEL_SAMPLE = (
+    "state", "elapsed_ms", "observed_routes", "instance", "model", "provider_phase", "provider_outcome",
+    "http_state", "http_outcome", "exchange", "status_code", "first_visible_ms", "http_transfer",
+)
 _HTTP_RESPONSE = ("state", "status_code", "byte_count", "fragments", "headers_elapsed_ns", "elapsed_ns")
 _TRIAL_CAPTURE_LIMIT = 32
 
@@ -306,6 +309,7 @@ def _compare_trial_context(requests, traces):
 
 def report_trial(run, workspace):
     """Join one workspace's durable turn and its original and successor observations."""
+    from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in, provider_summary
     from wairu.sessions.trace_catalog import recorded_turn_captures
     from wairu.sessions.trace_follow import TraceSourceChanged
     from wairu.sessions.turn_usage import turn_usage_in
@@ -354,10 +358,14 @@ def report_trial(run, workspace):
         if usage is None or usage["parent_session"]:
             raise ValueError("Choose a recorded headless trial")
         activity = _recorded_trial_activity(db, journal, workspace, turn_id, usage["through_seq"])
+        checkpoints = provider_outcomes_for_turn_in(db, turn_id)
 
     requests = {row["start"]["at"]: row for row in activity["model_requests"]}
     for receipt in usage["model_request_details"]:
         requests[receipt["request_sequence"]]["receipt"] = receipt
+    for at, request in requests.items():
+        if (checkpoint := checkpoints.get(at)) and checkpoint["step"] == request["start"]["step"]:
+            request["provider_checkpoint"] = provider_summary(checkpoint)
     unlinked, outcomes, seen_attempts = [], Counter(), set()
     for capture, routes in sources:
         capture["linked_attempts"] = capture["unlinked_attempts"] = capture["duplicate_attempts"] = 0

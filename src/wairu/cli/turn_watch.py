@@ -16,6 +16,7 @@ from wairu.sessions.journal import UninitializedJournal, format_elapsed_us, jour
 from wairu.sessions.live_process_usage import format_live_process_activity
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError, ProcessJobs, recorded_job_id
 from wairu.sessions.process_usage import format_resource_usage
+from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     provider_activity_fields,
     provider_outcomes_in,
@@ -322,6 +323,7 @@ def format_watch_record(record):
             parts.append(f"HTTP {record['status_code']}")
         elif "exchange" in record:
             parts.append(f"HTTP exchange {record['exchange']}")
+        parts.extend(format_wire_transfer(record.get("http_transfer"), outcome=record.get("http_outcome")))
         if "request_age_us" in record:
             parts.append(f"age {format_elapsed_us(record['request_age_us'])}")
         if "first_visible_ms" in record:

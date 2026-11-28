@@ -8997,6 +8997,13 @@ of that wait. The settled receipt still supplies the outcome. These samples
 carry no request or response text, require no trace file, and do not replay.
 Swarm workers emit `swarm.model.progress` with their own worker-turn ID.
 
+`http_transfer` reports the buffered request size, observed response bytes
+and fragments, and measured times from the request to headers or the first
+observed body sample. Available fields depend on the adapter's observations.
+`turn watch` also shows these measurements while a request is active or
+unconfirmed. An outstanding response is labeled as a prefix. The first
+visible assistant text has its own timing.
+
 `model.preflight_refused` reports the required and available input tokens
 when a request failed local context preflight before reaching the provider.
 `context.feedback_compacted` records how many tool results were projected for

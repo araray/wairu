@@ -10,6 +10,7 @@ from wairu.sessions.council_decision import active_seats, terminal_seal
 from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
 from wairu.sessions.council_trace_watch import CouncilTraceWatch
 from wairu.sessions.journal import JournalWriter
+from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import provider_activity_fields, provider_outcomes_for_turn_in
 from wairu.sessions.trace_council_timeline import COUNCIL_LABELS, CouncilTimeline
 
@@ -59,8 +60,13 @@ def _participant_activity(entries, providers, times, number, revision, active):
                 row["source_seal_sequence"] = entry["source_seal_sequence"]
         if "attempt" in entry:
             row["attempt"] = entry["attempt"]
-        if summary := entry.get("provider_diagnostics") or providers.get(row.get("start_sequence")):
+        saved = providers.get(row.get("start_sequence"))
+        if summary := entry.get("provider_diagnostics") or saved:
             row.update(provider_activity_fields(summary))
+            if saved is not None and summary is not saved and summary["routes"] and saved["routes"]:
+                route = dict(saved["routes"][-1])
+                if route.pop("http_transfers", None) and route == summary["routes"][-1]:
+                    row.update(provider_activity_fields(saved))
         participants[role, ordinal] = row
     return participants
 
@@ -160,6 +166,7 @@ def format_council_watch(snapshot):
             details.append(f"exchange {row['exchange']}")
         if "status_code" in row:
             details.append(f"HTTP {row['status_code']}")
+        details.extend(format_wire_transfer(row.get("http_transfer"), outcome=row.get("http_outcome")))
         if "provider_outcome" in row:
             details.append(row["provider_outcome"].replace("_", " "))
         lines.append(" · ".join(details))

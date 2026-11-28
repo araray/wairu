@@ -5,6 +5,7 @@ import logging
 import sqlite3
 from contextlib import asynccontextmanager, nullcontext
 
+from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     provider_activity_fields,
     provider_outcomes_in,
@@ -122,6 +123,8 @@ def format_workflow_model_activity(activity):
                 transport.append(f"HTTP {latest['status_code']}")
             if transport:
                 lines.append(" · ".join(transport))
+            if transfer := format_wire_transfer(latest.get("http_transfer"), outcome=latest.get("http_outcome")):
+                lines.append(" · ".join(transfer))
             if context := summary["routes"][-1].get("prepared_context"):
                 prepared = [f"{context[key]:,} {label}" for key, label in (
                     ("messages", "messages"), ("tools", "tool declarations"),
