@@ -89,6 +89,7 @@ from wairu.sessions.tool_outcomes import (
     output_limited_answer, shell_result_summary, stalled_tool_response, tool_error_summary, tool_failure, tool_outcome_ok,
 )
 from wairu.sessions.tool_routes import ToolRoute
+from wairu.sessions.turn_pausing import PAUSE_FENCED, require_no_pause
 from wairu.sessions.turn_usage import valid_model_usage
 
 CODING_RECEIPT_VERSION = 2
@@ -472,6 +473,7 @@ class CodingReceipts(JournalWriter):
 
     def _reset_projection(self) -> None:
         self.tail = 0
+        self.paused: dict[str, Any] | None = None
         self.response_schema: ResponseSchema | None = None
         self.response_repair: dict[str, Any] | None = None
         self.check_reminder_step: int | None = None
@@ -524,6 +526,8 @@ class CodingReceipts(JournalWriter):
         self.headless_context_binding: dict[str, Any] | None = None
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
+        if self.paused and kind in PAUSE_FENCED:
+            raise ValueError("A paused turn requires a continuation receipt")
         if kind in {"attempt.started", "effect.started", "turn.closed"} and (
             body.get("editor_buffer_guard") is not self.opened.get("editor_buffer_guard")
         ):
@@ -762,6 +766,10 @@ class CodingReceipts(JournalWriter):
                 or version not in _HEADLESS_CODING_VERSIONS or self.parent or body.get("parent_session")
             ):
                 raise ValueError("Invalid recorded headless cancellation profile")
+            if "headless_pause" in body and (
+                body["headless_pause"] is not True or body.get("headless_cancellation") is not True
+            ):
+                raise ValueError("Invalid recorded headless pause profile")
             if "offload_shell_feedback" in body and (
                 body["offload_shell_feedback"] is not True or self.stream_category != "coding"
                 or version == 1 or "plan_policy" in body or body.get("output_reader") not in _SEARCH_OUTPUT_READERS
@@ -1882,6 +1890,18 @@ class CodingReceipts(JournalWriter):
                 if body.get("response") != stalled_tool_response(expected_stop, final_step.get("text", "")):
                     raise ValueError("The closed response differs from the tool stall outcome")
             self.closed = body
+        elif kind == "turn.paused" and self.opened.get("headless_pause"):
+            if (self.closed or self.cancelled or self.paused or set(body) != {"command_id", "at"}
+                    or not _valid_identifier(body["command_id"]) or type(body["at"]) is not int
+                    or not 0 < body["at"] < sequence):
+                raise ValueError("Invalid recorded turn pause")
+            self.paused = {**body, "sequence": sequence}
+        elif kind == "turn.resumed" and self.opened.get("headless_pause"):
+            if (self.closed or self.cancelled or not self.paused or set(body) != {"command_id", "pause_seq"}
+                    or type(body["pause_seq"]) is not int or body["pause_seq"] != self.paused["sequence"]
+                    or body["command_id"] != self.paused["command_id"]):
+                raise ValueError("Invalid recorded turn continuation")
+            self.paused = None
         elif kind == "turn.cancelled" and self.cancellation_enabled:
             if (
                 self.closed or self.cancelled or self.archive_request
@@ -2131,6 +2151,8 @@ class CodingReceipts(JournalWriter):
 
             def before_insert(db):
                 require_no_cancel(db, self.workspace, self.id, kind)
+                if self.opened.get("headless_pause") and kind in PAUSE_FENCED:
+                    require_no_pause(db, self.workspace, self.id)
                 if prior is not None:
                     prior(db)
 
@@ -2927,6 +2949,7 @@ class CodingReceipts(JournalWriter):
             "closed": self.closed is not None,
             **({"headless_cancellation": True} if self.opened.get("headless_cancellation") else {}),
             **({"cancelled": self.cancelled} if self.cancelled else {}),
+            **({"paused": self.paused} if self.paused and not self.cancelled else {}),
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),
             **({"output_truncated": True} if self.closed and self.closed.get("output_truncated") else {}),
             **({"headless_route": self.opened["headless_route"]["choice"]} if "headless_route" in self.opened else {}),

@@ -18,6 +18,7 @@ from wairu.sessions.recorded_provider import (
     read_first_stream_text_in,
 )
 from wairu.sessions.turn_cancellation import cancellation_receipt
+from wairu.sessions.turn_pausing import pause_receipt_in
 from wairu.sessions.turn_steering import steering_receipts
 from wairu.sessions.turn_usage import _REQUEST_BOUNDARIES
 
@@ -57,6 +58,7 @@ class _WatchFrames:
         self.terminal = None
         self.headless_steering = False
         self.headless_cancellation = False
+        self.headless_pause = False
         self.frames = []
         self.recorded_at = None
 
@@ -123,6 +125,7 @@ class _WatchFrames:
         if kind == "turn.opened":
             self.headless_steering = body.get("headless_steering") is True
             self.headless_cancellation = body.get("headless_cancellation") is True
+            self.headless_pause = body.get("headless_pause") is True
         self.projector.receipt(kind, body, event["seq"])
         self._track_request(kind, body, event["seq"])
         if kind in _TERMINALS:
@@ -189,6 +192,7 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False, captur
     previous_tools, last_tools_sample = None, 0.0
     previous_steering = []
     previous_cancellation = None
+    previous_pause = None
     jobs = ProcessJobs(journal, workspace, stream["parent"] or f"headless-{turn.id}")
     trace_watch = None
     if captures or recorded_captures:
@@ -218,7 +222,14 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False, captur
         if projection.headless_cancellation:
             with journal.transaction() as db:
                 db.execute("BEGIN")
-                stop = cancellation_receipt(db, workspace, turn.id) if _stream_in(db, turn)["tail"] == cursor else None
+                coherent = _stream_in(db, turn)["tail"] == cursor
+                stop = cancellation_receipt(db, workspace, turn.id) if coherent else None
+                pause = pause_receipt_in(db, workspace, turn.id) if coherent and projection.headless_pause else None
+            if pause and previous_pause != pause:
+                emit({**base, "type": "watch.pause", "through_seq": cursor, **pause})
+                previous_pause = pause
+            if pause and pause["state"] in ("queued", "paused"):
+                state = "pausing" if pause["state"] == "queued" else "paused"
             if stop and stop != previous_cancellation:
                 emit({**base, "type": "watch.cancel", "through_seq": cursor, **stop})
                 previous_cancellation = stop
@@ -279,6 +290,9 @@ def format_watch_record(record):
     if record["type"] == "watch.cancel":
         cursor = record["stop_seq"] or record["at"]
         return f"Cancellation {record['state']} · journal #{cursor}"
+    if record["type"] == "watch.pause":
+        cursor = record["resume_seq"] or record["pause_seq"] or record["at"]
+        return f"Pause {record['state']} · journal #{cursor}"
     if record["type"] == "watch.state":
         return f"Turn {record['turn_id']} · {record['state']} · through #{record['through_seq']}"
     if record["type"] == "watch.model":

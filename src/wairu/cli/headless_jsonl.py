@@ -27,6 +27,7 @@ from wairu.sessions.tool_outcomes import (
     tool_outcome_status,
 )
 from wairu.sessions.trace_context import context_pressure_fields
+from wairu.sessions.turn_pausing import EXIT_HEADLESS_PAUSED
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +140,7 @@ class HeadlessJsonl:
         self.credential_failure = None
         self.program_approval = None
         self.cancellation = None
+        self.pause = None
         self.replayed = False
         self.broken = False
         self.attempt = None
@@ -183,6 +185,8 @@ class HeadlessJsonl:
             fields["approval"] = self.program_approval
         if exit_code == 130 and self.cancellation is not None:
             fields.update(status="cancelled", cancellation=self.cancellation, replayed=self.replayed)
+        if exit_code == EXIT_HEADLESS_PAUSED and self.pause is not None:
+            fields.update(status="paused", pause=self.pause)
         self.emit("result", **fields)
         return 1 if self.broken and exit_code == 0 else exit_code
 
@@ -353,10 +357,12 @@ class CodingFrames:
             route = body.get("headless_route")
             self._pin_task = body.get("pin_task") is True
             self.emit("turn.opened", **origin, **({"route": route["choice"]} if route else {}),
-                      **{key: True for key in ("pin_task", "offload_shell_feedback", "headless_steering", "headless_cancellation")
+                      **{key: True for key in ("pin_task", "offload_shell_feedback", "headless_steering", "headless_cancellation", "headless_pause")
                          if body.get(key) is True})
-        elif kind == "turn.cancelled":
+        elif kind in ("turn.cancelled", "turn.paused"):
             self.emit(kind, **origin, command_id=body["command_id"], requested_at=body["at"])
+        elif kind == "turn.resumed":
+            self.emit(kind, **origin, command_id=body["command_id"], pause_seq=body["pause_seq"])
         elif kind == "program.admitted":
             profile = body["profile"]
             self.emit("program.admitted", available=profile is not None, bindings=profile["bindings"] if profile else [],

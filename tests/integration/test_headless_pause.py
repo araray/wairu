@@ -1,0 +1,133 @@
+"""Exercise cooperative pause and continuation through the installed host."""
+
+import json
+import shlex
+import subprocess
+import sys
+import time
+from functools import partial
+from pathlib import Path
+from threading import Event, Lock
+
+import pytest
+
+from benchmarks import replacement
+from tests.integration.test_openrouter_stream_recovery import MODEL, configure, stream_response
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.turn_pausing import EXIT_HEADLESS_PAUSED
+
+
+@pytest.mark.parametrize("boundary", ["model-proposal", "shell-result"])
+def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatch, boundary):
+    pytest.importorskip("openrouter")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires installed Wairu")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    monkeypatch.setattr(replacement, "completion", partial(stream_response, fault=None))
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    provider_entered, provider_release = Event(), Event()
+    shell_started, shell_release = workspace / "started", workspace / "release"
+    calls = workspace / "calls"
+    correction = "Include evidence from the preserved shell step."
+    (workspace / "stage.py").write_text(
+        "from pathlib import Path\nimport time\n"
+        "with Path('calls').open('a') as out: out.write('once\\n')\n"
+        "Path('started').touch()\n"
+        "deadline = time.monotonic() + 30\n"
+        "while not Path('release').exists():\n"
+        "    if time.monotonic() >= deadline: raise TimeoutError('shell fixture')\n"
+        "    time.sleep(.02)\n"
+        "print('verified shell receipt')\n"
+    )
+
+    class Script:
+        def __init__(self):
+            self.lock, self.requests, self.failures = Lock(), [], []
+
+        def answer(self, body):
+            if len(self.requests) == 1:
+                def first():
+                    provider_entered.set()
+                    assert provider_release.wait(25)
+                    return "shell-call", "run_command", {"command": f"exec {shlex.quote(sys.executable)} -B stage.py"}
+
+                return first
+            if len(self.requests) == 2:
+                exchange = replacement.native_feedback(body["messages"], "shell-call")
+                if len(exchange) != 2 or "verified shell receipt" not in json.dumps(exchange):
+                    raise ValueError("Original native result is missing")
+                if boundary == "model-proposal" and correction not in json.dumps(body["messages"]):
+                    raise ValueError("Paused steering was not delivered with the native result")
+                return "Verifier completed."
+            raise ValueError("Unexpected model request")
+
+    script = Script()
+    command_id = "a" * 32
+    capture = tmp_path / "pause.jsonl"
+    resume_capture = tmp_path / "resume.jsonl"
+    with replacement.serve(script) as endpoint:
+        env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        base = [str(entry), "--config", str(profile)]
+        options = ["--engine", "lite", "--provider", "openrouter", "--model", MODEL,
+                   "--allowed-tools", "run_command", "--output-format", "jsonl"]
+
+        def cli(*args, code=0, jsonl=False):
+            result = subprocess.run([*base, *args], cwd=workspace, env=env, capture_output=True, text=True, timeout=25)
+            assert result.returncode == code, result.stderr
+            return [json.loads(line) for line in result.stdout.splitlines()] if jsonl else json.loads(result.stdout)
+
+        if boundary == "shell-result":
+            provider_release.set()
+        argv = [*base, *options, "-p", "Run the verifier.", "--allow-steering", "--trace-file", str(capture)]
+        with subprocess.Popen(argv, cwd=workspace, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as owner:
+            try:
+                assert provider_entered.wait(20) and owner.poll() is None
+                if boundary == "shell-result":
+                    deadline = time.monotonic() + 15
+                    while not shell_started.exists():
+                        assert owner.poll() is None and time.monotonic() < deadline
+                        time.sleep(.02)
+                journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+                [turn] = journal.streams(str(workspace), "coding")
+                identifier, cursor = turn["id"], turn["tail"]
+                pause = ("turn", "pause", identifier, "--at", str(cursor), "--command-id", command_id)
+                queued = cli(*pause)
+                assert queued["state"] == "queued"
+                watched = cli("turn", "watch", identifier, "--once", "--json", jsonl=True)
+                assert watched[-1]["state"] == "pausing"
+                provider_release.set()
+                shell_release.touch()
+                output, error = owner.communicate(timeout=20)
+                assert owner.returncode == EXIT_HEADLESS_PAUSED, error
+                frames = [json.loads(line) for line in output.splitlines()]
+                assert frames[-1]["status"] == "paused"
+                assert frames[-1]["pause"] == cli(*pause)
+                if boundary == "model-proposal":
+                    assert not calls.exists()
+                else:
+                    assert calls.read_text() == "once\n"
+                assert len(script.requests) == 1
+                snapshot = cli("turn", "recovery", identifier, "--json")
+                assert snapshot["phase"] == "paused" and snapshot["pause"]["at"] == cursor
+                if boundary == "model-proposal":
+                    steering = cli("turn", "steer", identifier, correction, "--at", str(snapshot["through_seq"]))
+                    assert steering["state"] == "queued"
+                resumed = cli(*options, "--resume-turn", identifier, "--trace-file", str(resume_capture), jsonl=True)
+                assert resumed[-1]["status"] == "ok" and resumed[-1]["result"]["response"] == "Verifier completed."
+                assert cli(*pause)["state"] == "resumed"
+            finally:
+                provider_release.set()
+                shell_release.touch()
+                if owner.poll() is None:
+                    owner.kill()
+                    owner.communicate(timeout=10)
+
+        timeline = cli("trace", "timeline", str(capture), str(resume_capture))
+        for boundary_kind in ("turn.paused", "turn.resumed"):
+            [receipt] = [row for row in timeline["events"] if row["kind"] == boundary_kind]
+            assert receipt["observed_in"][0]["kind"] == boundary_kind
+    assert len(script.requests) == 2 and not script.failures and calls.read_text() == "once\n"
+    events = list(journal.replay(str(workspace), "coding", identifier))
+    assert sum(event["kind"] == "effect.started" for event in events) == 1

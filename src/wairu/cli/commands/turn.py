@@ -140,6 +140,23 @@ def cancel(
     typer.echo(json.dumps(result))
 
 
+@app.command("pause")
+def pause(
+    turn_id: str,
+    at: int = typer.Option(..., "--at", min=1, help="Reviewed journal cursor from turn watch or turn show."),
+    command_id: str | None = typer.Option(None, "--command-id", help="Reuse this UUID to retry the same pause."),
+) -> None:
+    """Pause a recorded headless turn before its next work admission."""
+    from wairu.sessions.turn_pausing import pause_headless_turn
+
+    try:
+        result = asyncio.run(pause_headless_turn(default_journal(), str(Path.cwd().resolve()), UUID(turn_id).hex,
+                                                 UUID(command_id).hex if command_id else uuid4().hex, at))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result))
+
+
 @app.command("diff")
 def turn_diff(
     turn_id: str,

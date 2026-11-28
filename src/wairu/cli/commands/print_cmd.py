@@ -132,6 +132,13 @@ from wairu.sessions.turn_cancellation import (
     record_cancellation,
     run_cancellable,
 )
+from wairu.sessions.turn_pausing import (
+    EXIT_HEADLESS_PAUSED,
+    HeadlessPauseQueued,
+    pending_pause,
+    record_pause,
+    resume_paused_turn,
+)
 
 if TYPE_CHECKING:
     from wairu.cli.headless_jsonl import HeadlessJsonl
@@ -244,6 +251,7 @@ def print_command(
 
     record_turn |= swarm or pin_task or allow_steering
     headless_cancellation = record_turn
+    headless_pause = record_turn
     if resume_turn is not None and (record_turn or prompt or image):
         print("Error: --resume-turn takes its prompt and attachments from the journal", file=sys.stderr)
         return EXIT_FATAL
@@ -498,12 +506,19 @@ def print_command(
                 if receipts.interactive:
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
                 headless_cancellation = receipts.cancellation_enabled
+                headless_pause = receipts.opened.get("headless_pause") is True
                 cancellation = pending_cancellation(receipts) if headless_cancellation else None
                 if receipts.cancelled or cancellation:
                     if stream:
                         stream.replay(receipts)
                         stream.replayed = bool(receipts.cancelled)
                     exit_code = asyncio.run(_finish_headless_cancel(receipts, cancellation, recorder, stream, output_format))
+                    return exit_code
+                pause = pending_pause(receipts) if headless_pause and receipts.paused is None else None
+                if pause and pause["state"] == "queued":
+                    if stream:
+                        stream.replay(receipts)
+                    exit_code = asyncio.run(_finish_headless_pause(receipts, recorder, stream, output_format))
                     return exit_code
                 swarm_scope = receipts.opened.get("swarm_scope")
                 pin_task = receipts.opened.get("pin_task") is True
@@ -591,6 +606,7 @@ def print_command(
                     **({"pin_task": True} if pin_task else {}),
                     **({"headless_steering": True} if allow_steering else {}),
                     **({"headless_cancellation": True} if headless_cancellation else {}),
+                    **({"headless_pause": True} if headless_pause else {}),
                     **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
                 }
                 binding = contract_digest(binding_fields)
@@ -648,6 +664,7 @@ def print_command(
                         **({"pin_task": True} if pin_task else {}),
                         **({"headless_steering": True} if allow_steering else {}),
                         headless_cancellation=True,
+                        headless_pause=True,
                         **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
                         **({"output_reader": SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
@@ -788,10 +805,43 @@ async def _finish_headless_cancel(receipts, request, recorder, stream, output_fo
 
 
 async def _run_cancellable_headless(receipts, work, recorder, stream, output_format):
-    request, code = await run_cancellable(receipts, work)
+    async def work_to_boundary():
+        try:
+            code = await work()
+        except (HeadlessPauseQueued, UnsettledTurn):
+            pause = await asyncio.to_thread(pending_pause, receipts) if receipts.opened.get("headless_pause") else None
+            if not pause or pause["state"] != "queued":
+                raise
+            return await _finish_headless_pause(receipts, recorder, stream, output_format)
+        if receipts.opened.get("headless_pause") and receipts.paused is None:
+            pause = await asyncio.to_thread(pending_pause, receipts)
+            if pause and pause["state"] == "queued":
+                return await _finish_headless_pause(receipts, recorder, stream, output_format)
+        return code
+
+    request, code = await run_cancellable(receipts, work_to_boundary)
     if request:
         return await _finish_headless_cancel(receipts, request, recorder, stream, output_format)
     return code
+
+
+async def _finish_headless_pause(receipts, recorder, stream, output_format):
+    try:
+        pause = await record_pause(receipts)
+    except CancellationQueued:
+        request = await asyncio.to_thread(pending_cancellation, receipts)
+        return await _finish_headless_cancel(receipts, request, recorder, stream, output_format)
+    if not pause or pause["state"] != "paused":
+        raise UnsettledTurn("pause_boundary", "The queued pause could not be confirmed")
+    if recorder:
+        recorder.receipt("turn.paused", pause["pause_seq"])
+    if stream:
+        stream.pause = pause
+    elif output_format == "json":
+        print(json.dumps({"turn_id": receipts.id, "state": "paused", "pause": pause}))
+    else:
+        print(f"Turn paused · journal #{pause['pause_seq']}", file=sys.stderr)
+    return EXIT_HEADLESS_PAUSED
 
 
 async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any]) -> None:
@@ -1071,6 +1121,10 @@ async def _run_headless(
 
             if receipts and receipts.steering_enabled and not dispatcher.supports_attached_steering():
                 raise UnsettledTurn("contract_changed", "This recorded headless turn requires native operator guidance")
+            if receipts and receipts.paused:
+                await resume_paused_turn(receipts)
+                if recorder:
+                    recorder.receipt("turn.resumed", receipts.tail)
             last_conflict = None
             with dispatcher.recorded_capacity(capacity) if capacity is not None else nullcontext():
                 while True:
@@ -1091,7 +1145,7 @@ async def _run_headless(
                         if last_conflict == receipts.tail:
                             raise UnsettledTurn("steering_boundary", "The queued correction awaits a usable model step") from exc
                         last_conflict = receipts.tail
-        except (UnsettledTurn, CancellationQueued):
+        except (UnsettledTurn, CancellationQueued, HeadlessPauseQueued):
             raise
         except Exception as e:
             if stream is not None:

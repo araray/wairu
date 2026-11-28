@@ -20,6 +20,7 @@ from wairu.sessions.required_check import (
 from wairu.sessions.shell_recovery import resolvable_shell_effect
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.turn_cancellation import cancellation_requested_in
+from wairu.sessions.turn_pausing import pause_receipt_in
 
 _WORK_PREVIEW_LIMIT = 4
 _EDIT_FILE_PREVIEW_LIMIT = 3
@@ -114,6 +115,7 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
                 "state": "prepared" if retry else "rejected",
                 "step": rejected["step"], "sequence": retry["sequence"] if retry else rejected["sequence"],
             }
+    pause = pause_receipt_in(db, turn.workspace, turn.id, pending=True) if turn.opened.get("headless_pause") else None
     if turn.closed:
         phase = "closed"
     elif turn.archived:
@@ -124,6 +126,8 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         phase = "cancelled"
     elif turn.cancellation_enabled and cancellation_requested_in(db, turn.workspace, turn.id):
         phase = "stopping"
+    elif pause and pause["state"] in ("queued", "paused"):
+        phase = "pausing" if pause["state"] == "queued" else "paused"
     elif approvals:
         phase = "approval"
     elif questions:
@@ -153,6 +157,8 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         approvals=approvals, approved=approved, questions=questions, effects=effects,
         context=context, blocked=blocked, settled_tools=len(turn.results),
     )
+    if pause:
+        snapshot["pause"] = pause
     if check := required_check_report(turn, pending=turn.closed is None):
         snapshot["required_check"] = check
     if (route := recorded_turn_route(turn)) and ("provider" in route or "pool" in route):
@@ -194,6 +200,8 @@ _PHASE_LABELS = {
     "archive_pending": "Archive reserved",
     "cancelled": "Turn cancelled",
     "stopping": "Cancellation queued",
+    "pausing": "Pause queued",
+    "paused": "Turn paused",
     "approval": "Awaiting tool approval",
     "question": "Awaiting an answer",
     "effects": "Tool work needs reconciliation",

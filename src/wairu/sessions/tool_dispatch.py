@@ -226,6 +226,7 @@ from wairu.sessions.tower_findings import (
     read_plan_findings,
 )
 from wairu.sessions.tower_surveys import record_survey_call, survey_tools
+from wairu.sessions.turn_pausing import HeadlessPauseQueued, require_effect_continuation
 from wairu.sessions.turn_steering import (
     CONTINUE_STEERED_TURN,
     MAX_GUIDANCE_BYTES,
@@ -4311,16 +4312,26 @@ class ToolDispatcher:
         """Commit each finished read promptly while returning feedback in proposal order."""
         work = iter(enumerate(calls))
         results = [None] * len(calls)
+        pause = None
 
         async def read():
+            nonlocal pause
             for index, call in work:
+                if pause is not None:
+                    return
                 executed, pending = [], []
-                rows = await invoke([call], executed, pending)
+                try:
+                    rows = await invoke([call], executed, pending)
+                except HeadlessPauseQueued as exc:
+                    pause = exc
+                    return
                 results[index] = rows, executed, pending
 
         tasks = [asyncio.create_task(read()) for _ in range(min(_PARALLEL_FILE_READ_LIMIT, len(calls)))]
         try:
             await asyncio.gather(*tasks)
+            if pause is not None:
+                raise pause
         finally:
             for task in tasks:
                 if not task.done():
@@ -4356,6 +4367,9 @@ class ToolDispatcher:
                 status = "success" if tool_outcome_ok(call["name"], saved["result"]) else "error"
                 await self._emit_tool_activity(call["name"], details, status)
             return saved["result"]
+
+        if receipts.opened.get("headless_pause") and key in receipts.effects:
+            await asyncio.to_thread(require_effect_continuation, receipts)
 
         executed: list[dict[str, Any]] = []
         pending: list[dict[str, Any]] = []

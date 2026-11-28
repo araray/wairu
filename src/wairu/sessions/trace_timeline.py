@@ -60,6 +60,8 @@ _RECEIPT_TARGETS = {
     "tools.stalled": "tools.stalled",
     "turn.suspended": "recovery.blocked",
     "turn.cancelled": "turn.cancelled",
+    "turn.paused": "turn.paused",
+    "turn.resumed": "turn.resumed",
     "turn.replayed": "turn.closed",
 }
 _CODING_LABELS = {
@@ -92,6 +94,8 @@ _CODING_LABELS = {
     "recovery.blocked": "Turn suspended",
     "turn.closed": "Turn settled",
     "turn.cancelled": "Turn cancelled",
+    "turn.paused": "Turn paused",
+    "turn.resumed": "Turn resumed",
     "turn.archived": "Turn archived",
 }
 _LABELS = {**_CODING_LABELS, **COUNCIL_LABELS}
@@ -104,6 +108,8 @@ _OBSERVATIONS = {
     "approval.denied": "Approval denied",
     "turn.suspended": "Suspension observed",
     "turn.cancelled": "Cancellation observed",
+    "turn.paused": "Pause observed",
+    "turn.resumed": "Continuation observed",
     "turn.replayed": "Saved answer replayed",
 }
 

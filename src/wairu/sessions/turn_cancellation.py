@@ -145,8 +145,11 @@ def pending_cancellation(receipts):
     try:
         with receipts.journal.transaction() as db:
             db.execute("BEGIN")
+            terminal = {"turn.closed", "turn.archived"}
+            if receipts.opened.get("headless_cancellation"):
+                terminal.add("turn.cancelled")
             if (request := _request(db, receipts.workspace, receipts.id)) and not (
-                {"turn.closed", "turn.archived"} & _boundaries(db, receipts.id).keys()
+                terminal & _boundaries(db, receipts.id).keys()
             ):
                 return dict(request)
     except (FileNotFoundError, UninitializedJournal):

@@ -8720,6 +8720,28 @@ correction text. If the cursor moved, refresh it before submitting. Use
 cursor and text. `-` keeps the text off the command line and reads standard
 input. A recorded turn accepts up to eight corrections of 4,096 UTF-8 bytes each.
 
+### Pause a recorded headless turn
+
+Read the current receipt cursor from `wairu turn watch TURN_ID` or `wairu
+turn show TURN_ID`, then queue a pause from another terminal.
+
+```sh
+wairu turn pause TURN_ID --at SEQUENCE
+wairu --resume-turn TURN_ID --output-format jsonl
+```
+
+Wairu allows admitted work to settle and parks before another model request,
+tool admission, or final publication. `turn watch` shows `pausing` until
+the coordinator records `paused`, and keeps watching through continuation.
+The original process exits with code 10 and a `paused` JSONL result when
+enabled. Resume reuses recorded tool results and keeps unresolved requests
+subject to the usual recovery checks. A correction queued while paused can
+join the next model request when the turn enabled steering.
+
+`--command-id UUID` makes a retry of the same pause and cursor idempotent.
+If the coordinator already exited, the command can park the turn offline
+under its lease. New recorded Lite turns support pause.
+
 ### Stop a recorded headless turn
 
 Use the turn ID and current journal cursor from `wairu turn watch TURN_ID`

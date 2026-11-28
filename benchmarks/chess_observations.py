@@ -53,6 +53,16 @@ def cancel_trial(run, workspace, at, command_id=None):
                                             UUID(command_id).hex if command_id else uuid4().hex, at))
 
 
+def pause_trial(run, workspace, at, command_id=None):
+    import asyncio
+
+    from wairu.sessions.turn_pausing import pause_headless_turn
+
+    journal, turn_id = _trial_turn(run, workspace)
+    return asyncio.run(pause_headless_turn(journal, str(workspace), turn_id,
+                                           UUID(command_id).hex if command_id else uuid4().hex, at))
+
+
 def observe_shell_process_sample(call, sample):
     activity = call.setdefault("process_activity", {"samples": 0, "peak_sampled_rss_sum_kib": 0})
     activity["samples"] += 1
