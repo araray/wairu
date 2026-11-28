@@ -171,6 +171,7 @@ def print_command(
     swarm_retry: str | None = None,
     preview_context: bool = False,
     context_text: bool = False,
+    pin_task: bool = False,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -229,7 +230,7 @@ def print_command(
         print(f"Error: {e}", file=sys.stderr)
         return EXIT_FATAL
 
-    record_turn |= swarm
+    record_turn |= swarm or pin_task
     if resume_turn is not None and (record_turn or prompt or image):
         print("Error: --resume-turn takes its prompt and attachments from the journal", file=sys.stderr)
         return EXIT_FATAL
@@ -437,6 +438,13 @@ def print_command(
 
             if scoped_instructions_enabled(wairu_config.get("project", {}), default=scoped_instructions_default):
                 workspace_instructions = capture_workspace_instructions(Path.cwd())
+        if pin_task:
+            from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
+
+            guidance = (workspace_instructions or {}).get("text")
+            required = f"{guidance}\n\n{resolved_prompt}" if guidance else resolved_prompt
+            if len(required.encode()) > MAX_GUIDANCE_BYTES:
+                raise ValueError("The task and opening project guidance exceed the native request guidance limit")
         headless_context = None
         settings = wairu_config.get("compaction")
         if record_turn and isinstance(settings, dict) and settings.get("reactive"):
@@ -472,6 +480,7 @@ def print_command(
                 if receipts.interactive:
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
                 swarm_scope = receipts.opened.get("swarm_scope")
+                pin_task = receipts.opened.get("pin_task") is True
                 if capture_workers and not swarm_scope:
                     raise ValueError("Headless worker tracing requires a recorded swarm")
                 if (swarm_scope and swarm_scope["budget_id"] and not receipts.pool_name
@@ -551,6 +560,7 @@ def print_command(
                     **({"mcp_sources": [source.server.binding_record() for source in mcp_sources]} if mcp_sources else {}),
                     **({"headless_route": asdict(saved_route)} if saved_route else {}),
                     **({"swarm_scope": swarm_scope} if swarm_scope is not None else {}),
+                    **({"pin_task": True} if pin_task else {}),
                 }
                 binding = contract_digest(binding_fields)
                 if resume_turn is not None:
@@ -604,6 +614,7 @@ def print_command(
                         **({"pool_name": pool} if pool is not None else {}),
                         **({"response_schema": response_schema.record} if response_schema else {}),
                         **({"required_check": require_check} if require_check is not None else {}),
+                        **({"pin_task": True} if pin_task else {}),
                         **({"output_reader": SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
                             "mcp_output": MCP_OUTPUT_VERSION}
@@ -664,6 +675,7 @@ def print_command(
                     **({"opening_preview": {
                         "recorded": journaled, "show_text": context_text, "swarm_scope": swarm_scope,
                         "required_check": require_check, "budget_id": budget, "pool_name": pool,
+                        "pin_task": pin_task,
                         "recall": bool(isinstance(memory_section, dict) and memory_section.get("long_term")),
                     }} if preview_context else {}),
                     **({"direct_route": True, "effort": effort, "saved_route": saved_route,

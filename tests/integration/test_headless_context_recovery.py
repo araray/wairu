@@ -5,8 +5,11 @@ import json
 import multiprocessing
 import re
 import shlex
+import signal
 import sys
 from base64 import b64decode
+from pathlib import Path
+from threading import Lock
 from unittest.mock import AsyncMock
 
 import pytest
@@ -18,6 +21,92 @@ from tests.integration.test_shared_spending import routes as sdk_routes
 from wairu.sessions.journal import JournalWriter
 
 routes = sdk_routes
+
+
+def test_pin_task_checks_the_guidance_limit_before_loading_a_provider(tmp_path, monkeypatch):
+    from wairu.cli.commands import print_cmd
+    from wairu.cli.main import app
+    from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
+
+    monkeypatch.chdir(tmp_path)
+    config = tmp_path / "profile.toml"
+    config.write_text('[wairu.project]\nscoped_instructions=true\n')
+    (tmp_path / "AGENTS.md").write_text("Required project guidance.")
+    create_client = AsyncMock(side_effect=AssertionError("Should not load a provider"))
+    monkeypatch.setattr(print_cmd, "_create_llmcore", create_client)
+    result = CliRunner().invoke(app, ["--config", str(config), "--pin-task", "-p", "t" * MAX_GUIDANCE_BYTES])
+    assert result.exit_code == 1 and "exceed the native request guidance limit" in result.stderr
+    create_client.assert_not_called()
+
+
+def test_openrouter_task_pin_survives_host_loss_after_a_native_tool(tmp_path):
+    from benchmarks import replacement as fixture
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    guidance = "Keep the evidence in the final answer."
+    (workspace / "AGENTS.md").write_text(guidance)
+    prompt = "Run the one-time build check without changing source files."
+    command = "printf 'once\\n' >> checks; printf 'verified-build\\n'"
+
+    class Script:
+        def __init__(self):
+            self.requests = []
+            self.failures = []
+            self.lock = Lock()
+
+        def answer(self, body):
+            messages = body["messages"]
+            assert prompt in messages[-1]["content"] and guidance in messages[-1]["content"]
+            if len(self.requests) == 1:
+                return "verify", "run_command", {"command": command}
+            assert len(self.requests) == 2
+            assert "verified-build" in str(fixture.native_feedback(messages, "verify"))
+            return "The build is verified."
+
+    terminate_after_check = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add
+
+async def cut(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    if kind == 'tool.result' and body['result']['tool_name'] == 'run_command':
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = cut
+next_main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            'default_provider="deepseek"', 'default_provider="openrouter"',
+        ).replace("[providers.deepseek]", "[providers.openrouter]"))
+        common = [*flags[:2], "--output-format", "jsonl", "--allowed-tools", "run_command"]
+        code, expired, stdout, stderr = fixture.invoke(
+            sys.executable, ["-c", terminate_after_check, *common, "--pin-task", "-p", prompt,
+                             "--model", f"openrouter:{fixture.MODEL}"], env, workspace, 40,
+        )
+        assert code == -signal.SIGKILL and not expired, (stdout, stderr, script.failures)
+        started = [json.loads(line) for line in stdout.splitlines()]
+        [opening] = [row for row in started if row["type"] == "turn.opened"]
+        assert opening["pin_task"] and prompt not in stdout.decode() and len(script.requests) == 1
+        code, expired, stdout, stderr = fixture.invoke(
+            entry, [*common, "--resume-turn", opening["turn_id"]], env, workspace, 40,
+        )
+    assert code == 0 and not expired, (stdout, stderr, script.failures)
+    frames = [json.loads(line) for line in stdout.splitlines()]
+    [new_request] = [row for row in frames if row["type"] == "model.started" and not row["replayed"]]
+    assert new_request["step"] == 1 and new_request["task_pinned"]
+    assert frames[-1]["result"]["response"] == "The build is verified."
+    assert (workspace / "checks").read_text() == "once\n" and len(script.requests) == 2 and not script.failures
 
 
 def _invoke(config, args, *, expected=0):

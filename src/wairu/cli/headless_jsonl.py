@@ -101,6 +101,7 @@ class HeadlessJsonl:
         self._legacy_steps = {}
         self._request_starts = {}
         self._worker_requests = {}
+        self._pin_task = False
 
     def emit(self, kind, **fields):
         if self.broken:
@@ -264,7 +265,9 @@ class HeadlessJsonl:
         origin = {"at": at, "replayed": replayed}
         if kind == "turn.opened":
             route = body.get("headless_route")
-            self.emit("turn.opened", **origin, **({"route": route["choice"]} if route else {}))
+            self._pin_task = body.get("pin_task") is True
+            self.emit("turn.opened", **origin, **({"route": route["choice"]} if route else {}),
+                      **({"pin_task": True} if self._pin_task else {}))
         elif kind == "program.admitted":
             profile = body["profile"]
             self.emit("program.admitted", available=profile is not None, bindings=profile["bindings"] if profile else [],
@@ -279,7 +282,8 @@ class HeadlessJsonl:
             if not replayed:
                 self.attempt = at
                 self.visible = VisibleResponse()
-            self.emit("model.started", step=body["step"], **origin)
+            self.emit("model.started", step=body["step"], **origin,
+                      **({"task_pinned": True} if self._pin_task and body["step"] > 0 else {}))
         elif kind == "attempt.not_sent":
             self.emit("model.preflight_refused", **origin, **self._request_link(body), **{
                 key: body[key] for key in ("step", "required_input_tokens", "available_input_tokens", "context_source")

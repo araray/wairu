@@ -8532,6 +8532,18 @@ generation, opening journal receipt, and session hooks. The preview uses local
 estimates and reports preparation that depends on live routing or tool
 discovery.
 
+### Preserve the task across headless tool rounds
+
+Use `--pin-task` with a fresh Lite prompt to record the turn and keep the
+original task in later model requests. Wairu combines the exact task with
+the current scoped workspace guidance as required input, including after
+`--resume-turn`. This can increase prompt usage when the original task also
+remains in history. The turn pauses if the required guidance cannot fit.
+
+JSONL shows `pin_task` at opening and `task_pinned` on each subsequent model
+request. `wairu turn show TURN` also shows the saved policy. Pinning works
+independently of provider-rejection recovery.
+
 ### Follow a headless turn as JSONL
 
 ```sh

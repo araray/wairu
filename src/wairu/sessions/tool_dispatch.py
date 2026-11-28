@@ -3511,13 +3511,17 @@ class ToolDispatcher:
 
         if receipts.headless_task_context:
             if not supports_request_guidance(self._llmcore):
-                raise UnsettledTurn("context_recovery_unavailable", "Headless recovery requires llmcore request guidance")
+                raise UnsettledTurn("context_recovery_unavailable", "Preserving the headless task requires llmcore request guidance")
             if step:
                 original = receipts.opened["prompt"]
                 guidance = options.get("request_guidance")
                 combined = f"{guidance}\n\n{original}" if guidance else original
                 if len(combined.encode()) <= MAX_GUIDANCE_BYTES:
                     options = {**options, "request_guidance": combined}
+                elif receipts.opened.get("pin_task"):
+                    raise UnsettledTurn(
+                        "context_instructions_overflow", "The pinned task and project guidance exceed the native guidance limit",
+                    )
                 else:
                     # Keep longer tasks in the required query when they cannot fit the guidance field.
                     request_text = f"{original}\n\n{request_text}"

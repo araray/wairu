@@ -745,6 +745,11 @@ class CodingReceipts(JournalWriter):
                 or self.stream_category != "coding" or self.parent or body.get("parent_session")
             ):
                 raise ValueError("Invalid recorded headless MCP profile")
+            if "pin_task" in body and (
+                body["pin_task"] is not True or self.stream_category != "coding" or version == 1
+                or self.parent or body.get("parent_session")
+            ):
+                raise ValueError("Invalid recorded headless task pin")
             if "local_skills" in body and (
                 (body["local_skills"] is not True and (
                     type(body["local_skills"]) is not int or body["local_skills"] != GRIMOIRE_SKILLDOC_PROFILE
@@ -2305,7 +2310,7 @@ class CodingReceipts(JournalWriter):
 
     @property
     def headless_task_context(self) -> bool:
-        return self._headless_profile == HEADLESS_TASK_CONTEXT_TURN_VERSION
+        return self.opened.get("pin_task") is True or self._headless_profile == HEADLESS_TASK_CONTEXT_TURN_VERSION
 
     @property
     def _headless_profile(self) -> int | None:
@@ -2865,6 +2870,7 @@ class CodingReceipts(JournalWriter):
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),
             **({"output_truncated": True} if self.closed and self.closed.get("output_truncated") else {}),
             **({"headless_route": self.opened["headless_route"]["choice"]} if "headless_route" in self.opened else {}),
+            **({"pin_task": True} if self.opened.get("pin_task") is True else {}),
             **({"max_tool_rounds": self.opened["max_tool_rounds"]} if "max_tool_rounds" in self.opened else {}),
             **({"tool_round_limit_reached": limit_reached} if limit_reached is not None else {}),
             **({"tool_schema_budget": self.opened["tool_schema_budget"]} if "tool_schema_budget" in self.opened else {}),
