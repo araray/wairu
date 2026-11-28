@@ -91,6 +91,8 @@ def test_mixed_swarm_route_totals_keep_ledger_and_token_coverage_separate():
 
 def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(tmp_path):
     from wairu.sessions.recorded_provider import _record
+    from wairu.sessions.swarm_trace_watch import SwarmTraceWatch
+    from wairu.sessions.trace_catalog import index_worker_capture
 
     journal = SessionJournal(tmp_path / "journal")
     batch = "b" * 32
@@ -109,7 +111,8 @@ def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(t
         ("batch.resumed", {"generation": 2, "ordinals": [1], "retry_unknown": True}),
         ("member.started", {"generation": 2, "ordinal": 1, "stream_origin": 1}),
     ]):
-        journal.append(**scope, stream=batch, category="swarm", expected_tail=sequence, command=str(sequence),
+        command = f"{body.get('generation', 1)}:start-1" if kind == "member.started" else str(sequence)
+        journal.append(**scope, stream=batch, category="swarm", expected_tail=sequence, command=command,
                        kind=kind, body=body)
     journal.append(**scope, stream=stream, category="swarm-turn", expected_tail=0, command="open", kind="turn.opened",
                    body={"llmcore_session_id": worker.session, "worker": worker.turn_identity(0, None)})
@@ -128,11 +131,17 @@ def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(t
             }],
         }, category="swarm-turn")
 
-    def capture(name, *, after, cursor, ordinal=1):
+    watched = []
+    watch = SwarmTraceWatch(journal, workspace, batch, [1], watched.append)
+    assert not watch.poll() and not watched
+
+    def capture(name, *, after, cursor, ordinal=1, register=True):
         path = tmp_path / name
         header = {**worker_scope, "member": ordinal, "after": after}
         recorder = TraceRecorder(path, turn_id=stream, worker=header, provider_attempts=True)
         try:
+            if register:
+                index_worker_capture(worker.turn(0), path, recorder, header)
             with recorder.bind_context_sequences(None, None, model_start=(0, cursor)), recorder.attempt(0, 0, 0):
                 recorder._event(
                     "provider.observation", attempt=1, phase="resolved", provider="fixture",
@@ -146,6 +155,14 @@ def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(t
     wrong_generation = capture("old-start.jsonl", after=1, cursor=2)
     predates_capture = capture("old-cursor.jsonl", after=3, cursor=3)
     valid = capture("fresh.jsonl", after=2, cursor=3)
+    assert not watch.poll(drain=True)
+    sources = [row for row in watched if row["type"] == "watch.trace_state"]
+    assert [row["path"] for row in sources] == [str(path) for path in (wrong_generation, predates_capture, valid)]
+    observations = [row for row in watched if row.get("trace", {}).get("type") == "provider.observation"]
+    assert [row["link"] for row in observations] == ["unavailable", "unavailable", "verified"]
+    assert observations[-1]["attempt_at"] == 3 and observations[-1]["generation"] == 2
+    count = len(watched)
+    assert not watch.poll() and len(watched) == count
     report = inspect_swarm_timeline(journal, workspace, batch, captures=[wrong_generation, valid, predates_capture])
     assert [source["number"] for source in report["captures"]] == [1, 2, 3]
     assert [len(source["unlinked_routes"]) for source in report["captures"]] == [1, 0, 1]
@@ -156,7 +173,7 @@ def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(t
     assert [entry["provider_diagnostics"]["routes"][0]["http"]["exchanges"][0]["status_code"]
             for entry in report["worker_events"][1:]] == [429, 200]
     assert "private" not in json.dumps(report)
-    wrong_member = capture("wrong-member.jsonl", after=2, cursor=3, ordinal=2)
+    wrong_member = capture("wrong-member.jsonl", after=2, cursor=3, ordinal=2, register=False)
     with pytest.raises(ValueError, match="differs from the admitted turn"):
         inspect_swarm_timeline(journal, workspace, batch, captures=[wrong_member])
     with pytest.raises(ValueError, match="each worker capture once"):
@@ -168,6 +185,13 @@ def test_capture_routes_stay_with_the_generation_and_cursor_that_admitted_them(t
     assert batch not in portable.read_text() and stream not in portable.read_text()
     with pytest.raises(ValueError, match="private traces"):
         inspect_swarm_timeline(journal, workspace, batch, captures=[portable])
+    replacement = tmp_path / "replacement.jsonl"
+    replacement.write_bytes(valid.read_bytes())
+    replacement.chmod(0o600)
+    replacement.replace(valid)
+    watched.clear()
+    assert not SwarmTraceWatch(journal, workspace, batch, [1], watched.append).poll(drain=True)
+    assert [row["state"] for row in watched if row.get("path") == str(valid)] == ["unavailable"]
 
 
 async def test_archived_inbox_choice_returns_to_the_selected_lineage_event(monkeypatch):

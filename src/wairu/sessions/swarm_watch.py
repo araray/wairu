@@ -132,13 +132,23 @@ def swarm_watch_snapshot(journal, workspace, batch, members=()):
             "coordinator_active": activity["coordinator_active"], "observation": activity["observation"]}
 
 
-def watch_swarm(journal, workspace, batch, emit, *, members=(), once=False):
+def watch_swarm(journal, workspace, batch, emit, *, members=(), once=False, recorded_captures=False):
     previous = None
+    trace_watch = None
+    if recorded_captures:
+        from wairu.sessions.swarm_trace_watch import SwarmTraceWatch
+
+        def emit_trace(record):
+            emit({"schema": "wairu.swarm.watch.v1", "batch_id": batch, **record})
+
+        trace_watch = SwarmTraceWatch(journal, workspace, batch, members, emit_trace)
     while True:
         snapshot = swarm_watch_snapshot(journal, workspace, batch, members)
         if snapshot != previous:
             emit(snapshot)
-        if once or snapshot["state"] != "open":
+        terminal = snapshot["state"] != "open"
+        trace_active = trace_watch and trace_watch.poll(drain=once or terminal)
+        if once or (terminal and not trace_active):
             return
         previous = snapshot
         sleep(1)

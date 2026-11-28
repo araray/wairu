@@ -1476,6 +1476,8 @@ async def test_live_guarded_swarm_worker_preview_is_scoped_and_volatile(pinned_r
     from wairu.sessions.live_response import live_response_supported
     from wairu.sessions.swarm_live import SWARM_LIVE
     from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
+    from wairu.sessions.swarm_watch import watch_swarm
+    from wairu.sessions.trace_capture import WorkerCapture
 
     if not live_response_supported() or not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
         pytest.skip("requires local peer credentials and guarded native streams")
@@ -1516,6 +1518,9 @@ async def test_live_guarded_swarm_worker_preview_is_scoped_and_volatile(pinned_r
         journal, workspace = default_journal(), str(config.parent)
         budget = create("0.0001")
         swarm = await make_guarded_swarm(config, client, journal, budget, "live-workers", "deepseek")
+        captures = config.parent / "worker-captures"
+        captures.mkdir()
+        swarm.worker_capture = WorkerCapture(captures, context=True, http=True)
         swarm.dispatcher.coding_loop = True
         swarm.set_enabled(True, budget_id=budget, routes=[DEEP], guarded_streams=True)
         job = asyncio.create_task(swarm.execute("agent_swarm", {
@@ -1573,6 +1578,16 @@ asyncio.run(SwarmInspector(default_journal(), {workspace!r}, {batch!r}).run())
         assert waiting["phase"] == "model_request" and waiting["streaming"] is True
         assert waiting["at"] == report["attempt_seq"] and waiting["instance"] == "deepseek"
         assert "A live finding" not in json.dumps(watch) and "Private draft" not in json.dumps(watch)
+        native = []
+        await asyncio.to_thread(watch_swarm, journal, workspace, batch, native.append,
+                                members=[1], once=True, recorded_captures=True)
+        assert {row["member"] for row in native if "member" in row} == {1}
+        assert any(row.get("state") == "following" for row in native[1:])
+        assert any(row.get("trace", {}).get("type") == "effect.succeeded" and row["link"] == "verified"
+                   for row in native)
+        assert any(row.get("attempt_at") == waiting["at"] and row.get("trace", {}).get("context", {}).get("native_pairs_observed")
+                   for row in native)
+        assert all(hidden not in json.dumps(native) for hidden in ("private-source.txt", "A live finding", "Private draft"))
         assert await asyncio.to_thread(cli, ["swarm", "live", batch, "1"]) == report
         stale = await asyncio.to_thread(service.call, SWARM_LIVE, {**target, "generation": 2})
         assert stale["state"] == "generation_changed" and "text" not in stale

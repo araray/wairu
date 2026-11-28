@@ -597,6 +597,22 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             paths = sorted(worker_traces.glob(f"swarm-{batch}-3-*.jsonl"))
             args = [argument for path in paths for argument in ("--capture", str(path))]
             joined = cli("swarm", "timeline", batch, "--member", "3", *args)
+            status, expired, output, error = fixture.invoke(
+                host, [*config, "swarm", "watch", batch, "--member", "3", "--once", "--json", "--recorded-captures"],
+                env, workspace, timeout,
+            )
+            assert status == 0 and not expired, error.decode(errors="replace")
+            records = [json.loads(line) for line in output.splitlines()]
+            states = [row for row in records if row.get("type") == "watch.trace_state"]
+            assert {Path(row["path"]) for row in states} == set(paths)
+            assert all(row["batch_id"] == batch and row["member"] == 3 for row in states)
+            assert any(row["state"] == "interrupted" for row in states)
+            native = [row for row in records if row.get("trace", {}).get("phase") == "adapter_entered"]
+            assert native and all(row["link"] == "verified" for row in native)
+            starts = {(row["turn_id"], row["sequence"], row["generation"]) for row in joined["worker_events"]
+                      if row["kind"] == "attempt.started"}
+            assert all((row["turn_id"], row["attempt_at"], row["generation"]) in starts for row in native)
+            assert all(token.encode() not in output for token in ITEMS.values())
             assert {source["worker"]["generation"] for source in joined["captures"]} == (
                 {1, 2, 3} if mixed else {1, expected_generation}
             )
@@ -618,9 +634,12 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 [observed] = adopted["observed_in"]
                 assert by_capture[observed["capture"]]["worker"]["generation"] == 2
                 assert "routes" not in observed
+                assert any(row.get("trace", {}).get("type") == "attempt.reconciled"
+                           and row["trace"]["journal_seq"] == adopted["sequence"] for row in records)
                 original = next(row for row in joined["worker_events"] if row["sequence"] == adopted["original_attempt_sequence"])
                 assert original["generation"] == 1 and original["observed_in"][0]["routes"]
                 if cut == "partial-saved":
+                    assert any("request_text_candidate" in row.get("trace", {}) for row in records)
                     source = by_capture[original["observed_in"][0]["capture"]]
                     original_path = paths[source["number"] - 1]
                     [route] = original["observed_in"][0]["routes"]

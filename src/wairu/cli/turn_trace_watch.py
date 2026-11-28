@@ -6,7 +6,7 @@ from time import monotonic
 
 from wairu.sessions.trace_catalog import recorded_turn_captures
 from wairu.sessions.trace_context import format_preparation_changes
-from wairu.sessions.trace_follow import TraceMetadataFollower
+from wairu.sessions.trace_follow import TraceMetadataFollower, is_watch_activity
 from wairu.sessions.trace_tool_calls import TOOL_CALL_LABELS, tool_call_timings
 
 
@@ -22,8 +22,7 @@ class _CaptureFeed:
     def _enqueue(self, frame):
         if frame["type"] == "run.started":
             self.run_id = frame["run_id"]
-        elif (frame["type"].startswith("provider.") or (frame["type"] in TOOL_CALL_LABELS and frame.get("call", 0) > 0)
-              or frame["type"] in ("trace.state", "attempt.started", "round.rejected")):
+        elif is_watch_activity(frame):
             self.frames.append(frame)
 
     def _show_state(self, state, through):
@@ -117,6 +116,9 @@ def format_trace_watch(record):
     if record["type"] == "watch.trace_state":
         return f"{prefix} · {record['state']} · trace #{record['through_trace_seq']}"
     frame = record["trace"]
+    reconciling = {"attempt.reconciled": "Saved model reply adopted", "effect.reconciled": "Tool effect reconciled"}
+    if caption := reconciling.get(frame["type"]):
+        return f"{prefix} · trace #{frame['trace_seq']} · {caption} · journal #{frame['journal_seq']}"
     where = f"Request #{record['attempt_at']}" if record["link"] == "verified" else "unlinked request"
     parts = [where, f"{prefix} · trace #{frame['trace_seq']}"]
     kind = frame["type"]

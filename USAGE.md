@@ -2344,6 +2344,14 @@ attached AVUI roster displays the same activity
 in each worker's detail. If the coordinator exits while the batch is open,
 the watch labels the last known activity and waits for a new observation.
 
+When a recorded worker runs with `--trace-workers` or
+`--trace-worker-http-bodies`, add `--recorded-captures` to watch its native
+provider attempts, context preparation and tool phases from the same terminal.
+The watch discovers successor captures after a restart. Each observation
+carries the original member, generation, iteration and worker turn. Trace
+state records show the private capture path. With body retention enabled,
+use the reported attempt and exchange with `wairu trace prompt FILE ATTEMPT EXCHANGE`.
+
 Run `wairu swarm status BATCH_ID` in another terminal in the same workspace,
 or enter `/swarm status` in the AVUI composer during a review. Each route
 reports this generation's active and waiting members, the shared concurrency

@@ -501,16 +501,28 @@ def watch(
     member: list[int] | None = typer.Option(None, "--member", min=1, max=128, help="Repeat to watch selected workers."),
     once: bool = typer.Option(False, "--once", help="Read one snapshot and return."),
     json_output: bool = typer.Option(False, "--json", help="Emit one JSON line per changed snapshot."),
+    recorded_captures: bool = typer.Option(False, "--recorded-captures", help="Follow private captures recorded by each worker."),
 ) -> None:
     """Monitor worker requests and tools from the original workspace."""
     from wairu.sessions.swarm_watch import format_swarm_watch, watch_swarm
 
     def emit(snapshot):
-        typer.echo(json.dumps(snapshot) if json_output else format_swarm_watch(snapshot))
+        if json_output:
+            typer.echo(json.dumps(snapshot))
+        elif "capture" in snapshot:
+            from wairu.cli.turn_trace_watch import format_trace_watch
+            from wairu.host.job_access import plain_output
+
+            detail = format_trace_watch(snapshot)
+            if path := snapshot.get("path"):
+                detail += f" · {path}"
+            typer.echo(plain_output(f"Member {snapshot['member']} · g{snapshot['generation']} · {detail}"))
+        else:
+            typer.echo(format_swarm_watch(snapshot))
 
     try:
         watch_swarm(default_journal(), str(Path.cwd().resolve()), uuid.UUID(batch_id).hex, emit,
-                    members=member or (), once=once)
+                    members=member or (), once=once, recorded_captures=recorded_captures)
     except KeyboardInterrupt:
         raise typer.Exit(130) from None
     except (OSError, ValueError, sqlite3.Error) as exc:
