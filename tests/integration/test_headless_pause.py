@@ -2,6 +2,7 @@
 
 import json
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -12,6 +13,7 @@ from threading import Event, Lock
 import pytest
 
 from benchmarks import replacement
+from benchmarks.chess_observations import report_trial
 from tests.integration.test_openrouter_stream_recovery import MODEL, configure, stream_response
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.turn_pausing import EXIT_HEADLESS_PAUSED
@@ -65,13 +67,16 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
 
     script = Script()
     command_id = "a" * 32
-    capture = tmp_path / "pause.jsonl"
-    resume_capture = tmp_path / "resume.jsonl"
+    capture = tmp_path / "native" / "trace.jsonl"
+    resume_capture = tmp_path / "resume-01" / "native" / "trace.jsonl"
+    for path in (capture, resume_capture):
+        path.parent.mkdir(parents=True)
     with replacement.serve(script) as endpoint:
         env, profile = configure(tmp_path, endpoint, "openrouter", "native")
         base = [str(entry), "--config", str(profile)]
         options = ["--engine", "lite", "--provider", "openrouter", "--model", MODEL,
-                   "--allowed-tools", "run_command", "--output-format", "jsonl"]
+                   "--allowed-tools", "run_command", "--output-format", "jsonl",
+                   "--trace-context", "--trace-http-bodies", "10"]
 
         def cli(*args, code=0, jsonl=False):
             result = subprocess.run([*base, *args], cwd=workspace, env=env, capture_output=True, text=True, timeout=25)
@@ -151,6 +156,39 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
         for boundary_kind in ("turn.paused", "turn.resumed"):
             [receipt] = [row for row in timeline["events"] if row["kind"] == boundary_kind]
             assert receipt["observed_in"][0]["kind"] == boundary_kind
+        if boundary == "model-proposal":
+            offline = tmp_path / "resume-02" / "native" / "trace.jsonl"
+            offline.parent.mkdir(parents=True)
+            replay = cli(*options, "--resume-turn", identifier, "--trace-file", str(offline), jsonl=True)
+            assert replay[-1]["status"] == "ok" and replay[-1]["replayed"]
+            (tmp_path / "resume-03").mkdir()
+            duplicate = tmp_path / "resume-04" / "native" / "trace.jsonl"
+            duplicate.parent.mkdir(parents=True)
+            shutil.copy2(resume_capture, duplicate)
+            trial = report_trial(tmp_path, workspace)
+            assert trial["usage"]["model_requests"] == {"settled": 2}
+            assert trial["observed_provider_outcomes"] == {"returned": 2}
+            assert [source["state"] for source in trial["captures"]] == ["read", "read", "read", "missing", "duplicate"]
+            assert trial["tool_outcomes"] == {"succeeded": 1}
+            [call] = trial["tool_calls"]
+            assert call["call_id"] == "shell-call" and "resource_usage" in call
+            assert call["events"][-1]["effect_to_result_us"] >= 0
+            first, second = trial["model_requests"]
+            [before], [after] = first["provider_attempts"], second["provider_attempts"]
+            assert before["capture"] == tmp_path.name and after["capture"] == "resume-01"
+            for request in (first, second):
+                usage = request["receipt"]["usage"]
+                assert usage["source"] == "provider-reported" and usage["fields"]["prompt_tokens"] == 20
+            assert after["cross_capture_context"]["from_capture"] == before["capture"]
+            assert after["cross_capture_context"]["comparison"] == "cross_capture_structure"
+            assert after["request_text_candidates"][0]["retention_state"] == "complete"
+            assert all(text not in json.dumps(trial) for text in ("Run the verifier.", correction, "verified shell receipt"))
+            capture.rename(capture.with_suffix(".saved"))
+            gap = report_trial(tmp_path, workspace)
+            first, second = gap["model_requests"]
+            assert gap["captures"][0]["state"] == "missing" and not first["provider_attempts"]
+            assert first["receipt"]["state"] == "settled" and gap["tool_outcomes"] == {"succeeded": 1}
+            assert "cross_capture_context" not in second["provider_attempts"][0]
     assert len(script.requests) == 2 and not script.failures and calls.read_text() == "once\n"
     events = list(journal.replay(str(workspace), "coding", identifier))
     assert sum(event["kind"] == "effect.started" for event in events) == 1

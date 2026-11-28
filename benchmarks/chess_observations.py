@@ -1,10 +1,10 @@
 """Join one chess trial's headless events and private trace metadata."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from uuid import UUID, uuid4
 
 from wairu.cli.headless_jsonl import QUESTION_REQUEST_EVENTS, QUESTION_RESOLUTION_EVENTS
-from wairu.sessions.trace_context import context_progression
+from wairu.sessions.trace_context import compare_contexts, context_progression
 from wairu.sessions.trace_links import model_start_link
 
 _CONTEXT_MARKS = {
@@ -20,16 +20,21 @@ _SHELL_SAMPLE = (
 )
 _MODEL_SAMPLE = ("state", "elapsed_ms", "provider_phase", "provider_outcome", "http_state", "exchange", "status_code")
 _HTTP_RESPONSE = ("state", "status_code", "byte_count", "fragments", "headers_elapsed_ns", "elapsed_ns")
+_TRIAL_CAPTURE_LIMIT = 32
 
 
 def _trial_turn(run, workspace):
     from wairu.sessions.journal import SessionJournal
 
-    journal = SessionJournal(run / "home" / ".local" / "share" / "wairu" / "journal")
+    journal = SessionJournal(_trial_journal_directory(run))
     turns = journal.streams(str(workspace), "coding", limit=2)
     if len(turns) != 1:
         raise ValueError("The trial must have one recorded coding turn")
     return journal, turns[0]["id"]
+
+
+def _trial_journal_directory(run):
+    return run / "home" / ".local" / "share" / "wairu" / "journal"
 
 
 def watch_trial(run, capture, workspace, emit):
@@ -109,6 +114,81 @@ def observe_shell_process_sample(call, sample):
         activity["limited_samples"] = activity.get("limited_samples", 0) + 1
 
 
+def read_activity_capture(run, capture, workspace, *, binding=None, turn_id=None):
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_bodies import _check_private_file, summarize_http_retention
+    from wairu.sessions.trace_follow import open_capture
+    from wairu.sessions.trace_timing import TraceTiming
+
+    starts = []
+    timing = TraceTiming()
+
+    def observe(row):
+        timing.observe(row)
+        if row["kind"] == "attempt.started" and "journal_seq" in row:
+            starts.append(row)
+
+    native = capture / "native"
+    if native.is_symlink():
+        raise ValueError("Choose the original native trace directory")
+    with open_capture(native / "trace.jsonl", nofollow=True, binding=binding) as (stream, info):
+        if turn_id is not None:
+            _check_private_file(info)
+        report = inspect_trace(stream, extent=info.st_size, include_context=True, on_record=observe)
+        if turn_id is not None and (report.get("turn_id") != turn_id or "worker" in report):
+            raise ValueError("Capture belongs to another turn")
+        retention = (summarize_http_retention(report, info, workspace=workspace, state=_trial_journal_directory(run))
+                     if report.get("http_bodies") else None)
+    return timing.augment(report), starts, retention
+
+
+def _provider_activity(trace, starts, retention):
+    routes = []
+    request_bodies = {(row["attempt"], row["exchange"]): row for row in (retention or {}).get("directions", ())
+                      if row["direction"] == "request"}
+    progression = context_progression(trace)
+    trace_status = {key: trace[key] for key in ("run", "closed", "missing_events", "http_bodies") if key in trace}
+    trace_status.update({key: progression[key] for key in ("missing_provider_observations", "unavailable_provider_calls")})
+    provider_attempts = {item["provider_attempt"]: item for item in trace.get("provider_attempts", ())}
+    marks = {}
+    for row in starts:
+        mark = model_start_link(row, turn_bound="turn_id" in trace)
+        if mark is not None:
+            attempt = mark["attempt"]
+            marks[attempt] = mark if attempt not in marks else None
+    request_links = Counter(mark["journal_seq"] for mark in marks.values() if mark is not None)
+    for route in progression["attempts"]:
+        observed = provider_attempts[route["provider_attempt"]]
+        route["streaming"] = observed["streaming"]
+        route["duration_ns"] = observed["duration_ns"]
+        if http := observed.get("http"):
+            route["http"]["responses"] = [
+                {"exchange": exchange["exchange"], **{
+                    key: exchange["response"][key] for key in _HTTP_RESPONSE if key in exchange["response"]
+                }} for exchange in http["exchanges"]
+            ]
+        if policy := trace.get("http_bodies"):
+            candidates = []
+            for exchange in route.get("http", {}).get("requests", ()):
+                if exchange.get("state") != "buffered":
+                    continue
+                key = route["number"], exchange["exchange"]
+                candidate = {"attempt": key[0], "exchange": key[1], "expires_at": policy["expires_at"]}
+                if retention is not None:
+                    status = retention["state"]
+                    if evidence := request_bodies.get(key):
+                        candidate["retention_state"] = evidence["state"]
+                        if "transport_matches" in evidence:
+                            candidate["transport_matches"] = evidence["transport_matches"]
+                    else:
+                        candidate["retention_state"] = "uninspected" if status == "inspected" else status
+                candidates.append(candidate)
+            route["request_text_candidates"] = candidates
+        mark = marks.get(route["attempt"])
+        routes.append((route, mark if mark is not None and request_links[mark["journal_seq"]] == 1 else None))
+    return trace_status, routes
+
+
 def report_activity(frames, trace=None, starts=(), *, retention=None):
     requests, tool_calls, context_events = {}, [], []
     current_calls = {}
@@ -148,47 +228,9 @@ def report_activity(frames, trace=None, starts=(), *, retention=None):
     unlinked = []
     trace_status = None
     if trace is not None:
-        request_bodies = {(row["attempt"], row["exchange"]): row for row in (retention or {}).get("directions", ())
-                          if row["direction"] == "request"}
-        progression = context_progression(trace)
-        trace_status = {key: trace[key] for key in ("run", "closed", "missing_events", "http_bodies") if key in trace}
-        trace_status.update({key: progression[key] for key in ("missing_provider_observations", "unavailable_provider_calls")})
-        provider_attempts = {item["provider_attempt"]: item for item in trace.get("provider_attempts", ())}
-        marks = {}
-        for row in starts:
-            mark = model_start_link(row, turn_bound="turn_id" in trace)
-            if mark is not None:
-                attempt = mark["attempt"]
-                marks[attempt] = mark if attempt not in marks else None
-        for route in progression["attempts"]:
-            observed = provider_attempts[route["provider_attempt"]]
-            route["streaming"] = observed["streaming"]
-            route["duration_ns"] = observed["duration_ns"]
-            if http := observed.get("http"):
-                route["http"]["responses"] = [
-                    {"exchange": exchange["exchange"], **{
-                        key: exchange["response"][key] for key in _HTTP_RESPONSE if key in exchange["response"]
-                    }} for exchange in http["exchanges"]
-                ]
-            if policy := trace.get("http_bodies"):
-                candidates = []
-                for exchange in route.get("http", {}).get("requests", ()):
-                    if exchange.get("state") != "buffered":
-                        continue
-                    key = route["number"], exchange["exchange"]
-                    candidate = {"attempt": key[0], "exchange": key[1], "expires_at": policy["expires_at"]}
-                    if retention is not None:
-                        status = retention["state"]
-                        if evidence := request_bodies.get(key):
-                            candidate["retention_state"] = evidence["state"]
-                            if "transport_matches" in evidence:
-                                candidate["transport_matches"] = evidence["transport_matches"]
-                        else:
-                            candidate["retention_state"] = "uninspected" if status == "inspected" else status
-                    candidates.append(candidate)
-                route["request_text_candidates"] = candidates
-            mark = marks.get(route["attempt"])
-            request = requests.get((trace.get("turn_id"), mark["journal_seq"])) if mark is not None else None
+        trace_status, routes = _provider_activity(trace, starts, retention)
+        for route, mark in routes:
+            request = requests.get((trace.get("turn_id"), mark["journal_seq"])) if mark else None
             if request and not request["start"].get("replayed") and request["start"]["step"] == mark["step"]:
                 request["provider_attempts"].append(route)
             else:
@@ -214,4 +256,123 @@ def report_activity(frames, trace=None, starts=(), *, retention=None):
         "context_events": context_events,
         "tool_calls": tool_calls,
         "live_tool_outcomes": dict(tool_outcomes),
+    }
+
+
+def _recorded_trial_activity(db, journal, workspace, turn_id, through):
+    from wairu.cli.turn_watch import _WatchFrames
+
+    projector = _WatchFrames()
+    frames = (
+        {**frame, "turn_id": turn_id, "at": row["seq"], "recorded_at": row["at"]}
+        for row in journal.replay_in(db, workspace, "coding", turn_id, through=through)
+        for frame in projector.consume(row)
+    )
+    report = report_activity(frames)
+    return {**{key: report[key] for key in ("model_requests", "context_events", "tool_calls")},
+            "tool_outcomes": report["live_tool_outcomes"]}
+
+
+def _compare_trial_context(requests, traces):
+    previous = None
+    for request in requests:
+        if not request["provider_attempts"] and request["receipt"]["state"] != "not sent":
+            previous = None
+        for route in request["provider_attempts"]:
+            if "required_input_tokens" in route:
+                continue
+            if "input" not in route or not route["adapter_entry_observed"]:
+                previous = None
+                continue
+            if previous is not None and previous["capture"] != route["capture"]:
+                earlier, current = (traces[item["capture"]] for item in (previous, route))
+                route["cross_capture_context"] = {
+                    "from_capture": previous["capture"],
+                    **compare_contexts(earlier, str(previous["number"]), str(route["number"]), against=current),
+                }
+            previous = route
+
+
+def report_trial(run, workspace):
+    """Join one workspace's durable turn and its original and successor observations."""
+    from wairu.sessions.trace_catalog import recorded_turn_captures
+    from wairu.sessions.trace_follow import TraceSourceChanged
+    from wairu.sessions.turn_usage import turn_usage_in
+
+    workspace = str(workspace.resolve())
+    journal, turn_id = _trial_turn(run, workspace)
+    bindings = {item.path: item.binding for item in recorded_turn_captures(
+        journal, workspace, turn_id, limit=_TRIAL_CAPTURE_LIMIT,
+    )}
+    continuations = sorted(path for path in run.glob("resume-*") if not path.is_symlink() and path.is_dir())
+    captures, sources, traces, seen_runs = [], [], {}, set()
+    omitted = max(0, len(continuations) + 1 - _TRIAL_CAPTURE_LIMIT)
+    for directory in [run, *continuations[omitted:]]:
+        label = directory.name
+        capture = {"capture": label}
+        captures.append(capture)
+        binding = bindings.get(directory / "native" / "trace.jsonl")
+        try:
+            trace, starts, retention = read_activity_capture(
+                run, directory, workspace, binding=binding, turn_id=turn_id,
+            )
+        except FileNotFoundError:
+            capture["state"] = "missing"
+            continue
+        except TraceSourceChanged:
+            capture["state"] = "binding_changed"
+            continue
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            capture["state"] = "unavailable"
+            continue
+        if trace["run"] in seen_runs:
+            capture.update(state="duplicate", run=trace["run"])
+            continue
+        seen_runs.add(trace["run"])
+        traces[label] = trace
+        trace_status, routes = _provider_activity(trace, starts, retention)
+        capture.update(trace_status, state="read", binding="registered" if binding is not None else "turn_identity")
+        capture.update({key: trace[key] for key in ("timing", "timing_error") if key in trace})
+        if retention is not None:
+            capture["body_retention"] = {key: value for key, value in retention.items() if key != "directions"}
+        sources.append((capture, routes))
+
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        usage = turn_usage_in(db, journal, workspace, None, turn_id, include_requests=True)
+        if usage is None or usage["parent_session"]:
+            raise ValueError("Choose a recorded headless trial")
+        activity = _recorded_trial_activity(db, journal, workspace, turn_id, usage["through_seq"])
+
+    requests = {row["start"]["at"]: row for row in activity["model_requests"]}
+    for receipt in usage["model_request_details"]:
+        requests[receipt["request_sequence"]]["receipt"] = receipt
+    unlinked, outcomes, seen_attempts = [], Counter(), set()
+    for capture, routes in sources:
+        capture["linked_attempts"] = capture["unlinked_attempts"] = capture["duplicate_attempts"] = 0
+        for route, mark in routes:
+            identifier = route["provider_attempt"]
+            if identifier in seen_attempts:
+                capture["duplicate_attempts"] += 1
+                continue
+            seen_attempts.add(identifier)
+            outcomes[route["outcome"]] += 1
+            route["capture"] = capture["capture"]
+            request = requests.get(mark["journal_seq"]) if mark is not None else None
+            if request is not None and request["start"]["step"] == mark["step"]:
+                request["provider_attempts"].append(route)
+                capture["linked_attempts"] += 1
+            else:
+                unlinked.append(route)
+                capture["unlinked_attempts"] += 1
+    _compare_trial_context(activity["model_requests"], traces)
+    usage_fields = ("phase", "closed", "recorded_route", "model_requests", "model_request_timing", "journal_span_us",
+                    "wall_timing", "first_stream_text_timing", "tool_activity", "output_truncated", "tool_stop", "steps",
+                    "shell_feedback_offload")
+    return {
+        "schema": "wairu.chess.trial.v1", "trial": run.name, "turn_id": turn_id, "through_seq": usage["through_seq"],
+        "usage": {field: usage[field] for field in usage_fields if field in usage},
+        "captures": captures, "omitted_captures": omitted, "observed_provider_outcomes": dict(outcomes),
+        "unlinked_provider_attempts": unlinked,
+        **activity,
     }

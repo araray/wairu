@@ -269,10 +269,8 @@ def _recorded_turn_set(db, journal, workspace, ids):
             "model_requests": requests}, kinds
 
 
-def _first_text_stats(db, turn, requests):
-    from wairu.sessions.recorded_provider import read_first_stream_text_in
-
-    samples = sorted(read_first_stream_text_in(db, turn.id, [row["request_sequence"] for row in requests]).values())
+def _first_text_stats(requests, observations):
+    samples = sorted(observations.values())
     count = len(samples)
     return {
         "requests": len(requests), "measured": count,
@@ -290,8 +288,9 @@ def _read_turn_usage(journal, workspace, parent, turn_id):
         return None
 
 
-def turn_usage_in(db, journal, workspace, parent, turn_id):
+def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=False):
     from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.recorded_provider import read_first_stream_text_in
     from wairu.sessions.tool_inventory_receipts import recorded_tool_activity_in
     from wairu.sessions.turn_recovery import describe_recovery_phase, turn_recovery_in
 
@@ -308,6 +307,11 @@ def turn_usage_in(db, journal, workspace, parent, turn_id):
     turn.load_in(db)
     snapshot = turn_recovery_in(db, turn, live=turn.claimed())
     request_records = model_request_records(db, turn, snapshot, include_timing=True)
+    first_text = read_first_stream_text_in(db, turn.id, [item["request_sequence"] for item in request_records])
+    if include_requests:
+        add_request_usage(db, turn, request_records)
+        for request in request_records:
+            request["first_stream_text_ns"] = first_text.get(request["request_sequence"])
     requests = Counter(record["state"] for record in request_records)
     model_timing = summarize_intervals(
         record.get("receipt_elapsed_us") for record in request_records if "boundary_sequence" in record
@@ -338,7 +342,8 @@ def turn_usage_in(db, journal, workspace, parent, turn_id):
         "steps": list(_model_steps(db, turn, snapshot.get("recorded_route"))),
         "model_requests": requests,
         "model_request_timing": model_timing, "journal_span_us": journal_span,
-        "wall_timing": wall_timing, "first_stream_text_timing": _first_text_stats(db, turn, request_records),
+        "wall_timing": wall_timing, "first_stream_text_timing": _first_text_stats(request_records, first_text),
+        **({"model_request_details": request_records} if include_requests else {}),
         "tool_activity": tool_activity,
         **({"shell_feedback_offload": shell_feedback} if shell_feedback else {}),
         **({"required_check": check} if check else {}),
