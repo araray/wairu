@@ -278,6 +278,12 @@ def main_callback(
             "to a literal prompt."
         ),
     ),
+    preview_context: bool = typer.Option(
+        False, "--preview-context", help="Preview the opening Lite context for --print without sending it.",
+    ),
+    context_text: bool = typer.Option(
+        False, "--context-text", help="Include prepared message excerpts in --preview-context.",
+    ),
     record_turn: bool = typer.Option(
         False, "--record-turn", help="Run a recoverable lite coding turn and print its ID on stderr."
     ),
@@ -422,6 +428,10 @@ def main_callback(
         raise typer.BadParameter("--swarm requires a new --print prompt.")
     if swarm_retry is not None and resume_turn is None:
         raise typer.BadParameter("--swarm-retry requires --resume-turn.")
+    if preview_context and (print_prompt is None or resume_turn is not None or trace_file is not None):
+        raise typer.BadParameter("Use --preview-context with a new --print prompt, without --trace-file.")
+    if context_text and not preview_context:
+        raise typer.BadParameter("--context-text requires --preview-context.")
     record_turn |= swarm
     if record_turn and print_prompt is None:
         raise typer.BadParameter("--record-turn requires --print.")
@@ -460,6 +470,7 @@ def main_callback(
         with jsonl_stdout() if output_format == "jsonl" else nullcontext() as stream:
             options = dict(
                 prompt=print_prompt or "",
+                **({"preview_context": True, "context_text": context_text} if preview_context else {}),
                 **({"record_turn": True} if record_turn else {}),
                 **({"swarm": True} if swarm else {}),
                 **({"swarm_retry": swarm_retry} if swarm_retry is not None else {}),

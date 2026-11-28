@@ -141,7 +141,8 @@ class HeadlessJsonl:
         return 1 if self.broken and exit_code == 0 else exit_code
 
     def run(self, command, *, resume, **options):
-        self.emit("start", mode="resume" if resume else "print")
+        mode = "preview" if options.get("preview_context") else "resume" if resume else "print"
+        self.emit("start", mode=mode)
         try:
             code = command(**options, stream=self)
         except KeyboardInterrupt:

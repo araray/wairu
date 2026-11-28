@@ -2189,6 +2189,7 @@ class ToolDispatcher:
     async def preview_context(
         self, message, system_prompt, *, workspace, recorded, planning, questions, swarm_scope,
         provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False, pool=None, routes=(),
+        fresh=False,
     ):
         """Build the opening Lite request with a local, inspection-only catalog."""
         from wairu.sessions.session_plans import CRITERIA_PLAN_TURN_VERSION, plan_proposal_tool, trusted_plan_read
@@ -2238,7 +2239,7 @@ class ToolDispatcher:
             definitions = [td for td in definitions if td.name not in deferred.definitions]
             definitions.append(deferred.definition())
         request = {
-            "current_user_query": message, "session_id": self._session_id,
+            "current_user_query": message, "session_id": None if fresh else self._session_id,
             "system_message": None if self.system_message_sent else system_prompt,
             "local_only": True, "tools": convert_tools_to_llmcore(definitions),
             "extra_messages": self._build_attachment_messages(attachments),
@@ -2253,7 +2254,7 @@ class ToolDispatcher:
         offers = pool.offers if pool is not None else [{"instance": name, "model": model} for name, model in routes]
         loaded = self._llmcore.get_available_providers() if routes else ()
         inspect_input = getattr(self._llmcore, "get_session_input_pin", None)
-        pin = await inspect_input(self._session_id) if len(offers) > 1 and callable(inspect_input) else None
+        pin = await inspect_input(self._session_id) if not fresh and len(offers) > 1 and callable(inspect_input) else None
         candidates = []
         for offer in offers:
             candidate = {"offer": offer}

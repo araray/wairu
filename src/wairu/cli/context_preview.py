@@ -1,0 +1,109 @@
+"""Render the opening Lite request without starting the turn."""
+
+import asyncio
+import json
+from collections import Counter
+from pathlib import Path
+
+from wairu.repl.context_view import _context_excerpt, format_context, format_pool_context
+from wairu.sessions.coding_pool import CodingPool
+from wairu.sessions.journal import default_journal
+from wairu.sessions.spending import BudgetLedger
+
+_MEASUREMENTS = (
+    "provider", "configured_instance", "model", "max_context_length", "available_context_tokens", "final_token_count",
+    "tool_schema_tokens", "reserved_response_tokens", "safety_margin_tokens", "context_truncation_applied",
+)
+
+
+def _context_summary(details, show_text):
+    evidence = details.get("preparation_evidence") or {}
+    result = {key: details[key] for key in _MEASUREMENTS if key in details}
+    result.update(
+        roles=dict(Counter(message["role"] for message in details["prepared_messages"])),
+        sources=dict(Counter(evidence.get("sources", ()))),
+        changes=evidence.get("changes", []),
+        remaining_input_tokens=max(0, details["available_context_tokens"] - details["final_token_count"]),
+    )
+    if show_text:
+        result["message_excerpts"] = _context_excerpt(details)
+    return result
+
+
+def _pool_candidate(candidate, show_text):
+    from llmcore.routing.reservations import SpendQuote
+
+    offer = candidate["offer"]
+    quote = SpendQuote(**offer["quote"])
+    result = {"route": f"{offer['instance']}:{offer['model']}", "guarded_limits": {
+        "input_limit": quote.input_limit, "output_limit": quote.output_limit, "ceiling_nusd": quote.ceiling_nusd,
+    }}
+    if "context" in candidate:
+        result["context"] = _context_summary(candidate["context"], show_text)
+    else:
+        result["unavailable"] = candidate["unavailable"]
+    return result
+
+
+async def show_opening_context(
+    dispatcher, client, prompt, system_prompt, options, *, provider, model, effort, attachments, guidance,
+    output_format, stream, direct,
+):
+    from llmcore.exceptions import RequiredContextOverflow
+
+    workspace = Path.cwd().resolve()
+    pool, balance = None, None
+    pool_name, show_text = options["pool_name"], options["show_text"]
+    omissions = []
+    if options["budget_id"]:
+        ledger = BudgetLedger(default_journal(), str(workspace))
+        balance = await asyncio.to_thread(ledger.status, options["budget_id"])
+        if pool_name:
+            pool = CodingPool.preview(client, pool_name, balance["output_token_limit"])
+        else:
+            omissions.append("Guarded input and output caps are applied at send time.")
+    if options["recall"]:
+        omissions.append("Long-term memory recall runs at send time.")
+    if attachments:
+        omissions.append("Image token costs require provider accounting.")
+    if effort not in (None, "default"):
+        omissions.append(f"The requested reasoning effort is {effort}. Provider capability checks run at send time.")
+    if not direct and pool is None:
+        omissions.append("The estimate uses the local default route. Live routing can select a different destination.")
+
+    report = {"schema": "wairu.context.preview.v1", "basis": "local_estimate", "status": "ready",
+              "recorded_profile": options["recorded"], "requested_effort": effort, "omissions": omissions}
+    if balance is not None:
+        report["budget"] = {"id": options["budget_id"], "available_nusd": balance["available"],
+                            "held_nusd": balance["held"], "output_token_limit": balance["output_token_limit"],
+                            "quote_breached": balance["quote_breached"]}
+    code = 0
+    try:
+        details, tools = await dispatcher.preview_context(
+            prompt, system_prompt, workspace=workspace, recorded=options["recorded"], planning=None, questions=(),
+            swarm_scope=options["swarm_scope"], provider=provider, model=model, attachments=attachments,
+            handoff=None, guidance=guidance, omissions=omissions, pool=pool, fresh=True,
+        )
+    except RequiredContextOverflow as exc:
+        report.update(status="context_overflow", required_input_tokens=exc.required_input,
+                      available_input_tokens=exc.available_input, context_source=exc.source)
+        text = f"Required input needs {exc.required_input:,} tokens with {exc.available_input:,} available locally."
+        code = 1
+    else:
+        report["tools"] = tools
+        if pool is None:
+            report["context"] = _context_summary(details, show_text)
+            text = format_context(details, tools=tools, omissions=omissions, show_text=show_text)
+        else:
+            report.update(pool=pool_name, candidates=[_pool_candidate(candidate, show_text) for candidate in details])
+            if not any("context" in candidate for candidate in details):
+                report["status"] = "unavailable"
+                code = 1
+            text = format_pool_context(pool_name, balance, details, tools=tools, omissions=omissions, show_text=show_text)
+    if stream is not None:
+        stream.payload = report
+    elif output_format == "json":
+        print(json.dumps(report, ensure_ascii=True, allow_nan=False))
+    else:
+        print(text)
+    return code

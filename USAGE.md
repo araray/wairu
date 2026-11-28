@@ -8514,6 +8514,24 @@ JSON output is a single object:
 }
 ```
 
+### Preview the opening headless context
+
+Use `--preview-context` with a new Lite prompt to estimate the opening native
+request before Wairu sends it. The report shows the locally resolved route,
+message and schema counts, reserves, context budget, and available tool names.
+Recorded profiles include their opening tool declarations and project guidance.
+A named pool shows a separate estimate and guarded limits for each member.
+
+```sh
+wairu-next --record-turn --model openrouter:namespace/model --preview-context \
+  --output-format json -p 'Verify the project and report the results.'
+```
+
+Add `--context-text` for bounded private message excerpts. Wairu skips the
+generation, opening journal receipt, and session hooks. The preview uses local
+estimates and reports preparation that depends on live routing or tool
+discovery.
+
 ### Follow a headless turn as JSONL
 
 ```sh

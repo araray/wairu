@@ -10,6 +10,74 @@ from threading import Lock
 import pytest
 
 
+def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_turn(tmp_path):
+    from benchmarks import replacement as fixture
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "AGENTS.md").write_text("User requires the scoped release check.")
+    (workspace / "proof.txt").write_text("verified\n")
+    draft = "Verify the checked-out project."
+    check = "test -f proof.txt"
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.send = False
+
+        def answer(self, body):
+            assert self.send, "Preview sent a provider request"
+            if fixture.native_feedback(body["messages"], "verified"):
+                return "Verification passed."
+            return "verified", "run_command", {"command": check}
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            'default_provider="deepseek"', 'default_provider="openrouter"',
+        ).replace('[providers.deepseek]', '[providers.openrouter]') +
+            '\n[wairu.hooks]\nsession_start="touch session-started"\n')
+        common = [*flags[:2], "--output-format", "jsonl", "--engine", "lite", "--record-turn",
+                  "--model", f"openrouter:{fixture.MODEL}", "--swarm", "--allowed-tools", "run_command,agent_swarm",
+                  "--require-check", check, "-p", draft]
+
+        def run(*flags):
+            code, expired, stdout, stderr = fixture.invoke(entry, [*common, *flags], env, workspace, 40)
+            assert code == 0 and not expired, (stdout, stderr, script.failures)
+            return [json.loads(line) for line in stdout.splitlines()]
+
+        start, end = run("--preview-context")
+        assert start["mode"] == "preview" and end["type"] == "result" and "turn_id" not in end
+        preview = end["result"]
+        assert preview["status"] == "ready" and preview["schema"] == "wairu.context.preview.v1"
+        assert preview["context"]["provider"] == "openrouter"
+        assert preview["context"]["model"] == fixture.MODEL
+        assert preview["context"]["tool_schema_tokens"] > 0
+        assert "agent_swarm" in preview["tools"]
+        assert "message_excerpts" not in preview["context"] and draft not in json.dumps(preview)
+        _, opt_in = run("--preview-context", "--context-text")
+        excerpts = "\n".join(opt_in["result"]["context"]["message_excerpts"])
+        assert draft in excerpts and "User requires the scoped release check." in excerpts and check in excerpts
+        assert not script.requests and not script.failures
+        assert not (workspace / "session-started").exists()
+        assert not (Path(env["HOME"]) / ".local/share/wairu/journal/sessions.sqlite3").exists()
+        assert not list((tmp_path / "sessions").glob("*.json"))
+
+        script.send = True
+        frames = run()
+        assert frames[-1]["result"]["required_check"]["status"] == "passed"
+        assert (workspace / "session-started").is_file()
+        assert len(script.requests) == 2 and not script.failures
+        wire_tools = [item["function"]["name"] for item in script.requests[0]["body"]["tools"]]
+        assert preview["tools"] == wire_tools
+
+
 def test_pool_context_preview_assembles_every_named_route_without_spending(tmp_path, monkeypatch):
     for package in ("avui", "openai"):
         pytest.importorskip(package)
@@ -59,6 +127,15 @@ def test_pool_context_preview_assembles_every_named_route_without_spending(tmp_p
         assert [row["instance"] for row in members] == ["deepseek", "preview-kimi"]
         assert not any(row["fits_available_funds"] for row in members)
         before = cli("budget", "show", budget, "--attempts")
+        preview = cli("--output-format", "json", "--engine", "lite", "--preview-context", "--record-turn",
+                      "--budget", budget, "--pool", "review", "-p", draft)
+        assert preview["pool"] == "review" and preview["budget"]["available_nusd"] == 1
+        assert [row["route"].split(":", 1)[0] for row in preview["candidates"]] == ["deepseek", "preview-kimi"]
+        assert [row["guarded_limits"]["input_limit"] for row in preview["candidates"]] == [
+            row["quote"]["input_limit"] for row in members
+        ]
+        assert all(row["context"]["final_token_count"] > 0 for row in preview["candidates"])
+        assert not script.requests
         command = [str(entry), *common, "run", "--engine", "lite", "--record-turns", "--tui-backend", "avui",
                    "--budget", budget, "--pool", "review", "--session", "pool-preview"]
         with Peer(command, env, workspace, 60, tmp_path / "pool-terminal.log") as peer:

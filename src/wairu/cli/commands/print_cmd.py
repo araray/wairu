@@ -169,6 +169,8 @@ def print_command(
     scoped_instructions_default: bool = False,
     swarm: bool = False,
     swarm_retry: str | None = None,
+    preview_context: bool = False,
+    context_text: bool = False,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -204,6 +206,9 @@ def print_command(
         return EXIT_FATAL
     if output_format == "jsonl" and stream is None:
         print("Error: JSONL requires a headless stream writer", file=sys.stderr)
+        return EXIT_FATAL
+    if preview_context and (resume_turn is not None or trace_file is not None):
+        print("Error: --preview-context requires a new --print prompt without --trace-file", file=sys.stderr)
         return EXIT_FATAL
     if require_check is not None:
         if not valid_check_command(require_check):
@@ -322,6 +327,9 @@ def print_command(
             return EXIT_FATAL
         engine = "lite"
     effective_engine = engine or str(darwin_section.get("engine", "") or "").strip() or "lite"
+    if preview_context and effective_engine != "lite":
+        print("Error: --preview-context requires --engine lite", file=sys.stderr)
+        return EXIT_FATAL
     if tool_round_limit is not None and effective_engine != "lite":
         print("Error: --max-tool-rounds requires --engine lite.", file=sys.stderr)
         return EXIT_FATAL
@@ -449,7 +457,7 @@ def print_command(
                 default_journal(), str(Path.cwd().resolve()), resume_turn,
                 **({"on_receipt": stream.receipt} if stream else {}),
             )
-            if journaled
+            if journaled and not preview_context
             else None
         )
         if trace_file:
@@ -653,6 +661,11 @@ def print_command(
                     mcp_sources=mcp_sources,
                     **({"program_config": early_config} if program_opt_in else {}),
                     **({"swarm_retry": swarm_recovery} if swarm_recovery else {}),
+                    **({"opening_preview": {
+                        "recorded": journaled, "show_text": context_text, "swarm_scope": swarm_scope,
+                        "required_check": require_check, "budget_id": budget, "pool_name": pool,
+                        "recall": bool(isinstance(memory_section, dict) and memory_section.get("long_term")),
+                    }} if preview_context else {}),
                     **({"direct_route": True, "effort": effort, "saved_route": saved_route,
                         "direct_opening": direct_opening} if direct_route else {}),
                 )
@@ -749,10 +762,11 @@ async def _run_headless(
     request_guidance: str | None = None,
     swarm_retry: tuple[str, dict] | None = None,
     worker_capture=None,
+    opening_preview: dict | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
-    if receipts and receipts.pool_name:
+    if (receipts and receipts.pool_name) or (opening_preview and opening_preview["pool_name"]):
         # Let llmcore initialize from its own configured defaults. Wairu's
         # single-route model defaults do not select or override pool members.
         provider = model = None
@@ -796,8 +810,10 @@ async def _run_headless(
                 raise ValueError("Select a provider with --provider or --model INSTANCE:MODEL")
             recovering_route = saved_route is not None and receipts is not None and direct_opening is None
             try:
+                local_model = (model or llmcore.get_provider(provider).default_model) if opening_preview else model
+                selected_effort = saved_route.choice.effort if saved_route else effort
                 choice, listed_effort = await validate_launch_route(
-                    catalog, llmcore, provider, model, saved_route.choice.effort if saved_route else effort,
+                    catalog, llmcore, provider, local_model, None if opening_preview else selected_effort,
                     scope=saved_route.scope if saved_route else None,
                     listed_effort=saved_route.listed_effort if saved_route else False,
                     verify_listed_effort=saved_route is not None and not recovering_route,
@@ -846,13 +862,14 @@ async def _run_headless(
             from wairu.sessions.reactive_compaction import bind_headless_context
 
             await bind_headless_context(llmcore, receipts, enrollment.get("member_route"))
-        if hooks is not None and (receipts is None or receipts.session_hook is None):
+        if not opening_preview and hooks is not None and (receipts is None or receipts.session_hook is None):
             if receipts:
                 await receipts.add("session_hook.started", "")
             await asyncio.to_thread(hooks.run_session_start, session_id)
             if receipts:
                 await receipts.add("session_hook.settled", "")
-        registry, tools = await _load_tools(llmcore, session_id, plugin_config=plugin_config)
+        registry, tools = await _load_tools(llmcore, session_id, plugin_config=plugin_config,
+                                            **({"start_session": False} if opening_preview else {}))
 
         # W3: catalog the loaded tools ([wairu.grimoire.tool_policy] applied
         # before rune creation) so both engines enforce the same policy.
@@ -933,7 +950,8 @@ async def _run_headless(
             dispatcher.observe_foreground_shell = stream.foreground_shell_progress
 
         try:
-            if receipts and (scope := receipts.opened.get("swarm_scope")):
+            swarm_scope = receipts.opened.get("swarm_scope") if receipts else (opening_preview or {}).get("swarm_scope")
+            if swarm_scope:
                 from wairu.plugins.builtin.subagents import SubagentsPlugin
                 from wairu.plugins.swarm import LocalSwarm
 
@@ -942,12 +960,12 @@ async def _run_headless(
                     raise UnsettledTurn("contract_changed", "The headless swarm reviewer plugin is unavailable")
                 plugin.configure_parent(dispatcher=dispatcher, provider=provider, model=model)
                 swarm_source = LocalSwarm(
-                    dispatcher, plugin, journal=receipts.journal, runtime=runtime,
+                    dispatcher, plugin, journal=receipts.journal if receipts else default_journal(), runtime=runtime,
                     worker_capture=worker_capture,
                     on_batch_receipt=stream.swarm_receipt if stream else None,
                     on_worker_receipt=stream.worker_receipt if stream else None,
                 )
-                await asyncio.to_thread(swarm_source.restore_recorded_scope, scope)
+                await asyncio.to_thread(swarm_source.restore_recorded_scope, swarm_scope)
                 dispatcher.add_source(swarm_source)
             if receipts and receipts.headless_program:
                 if program_config is None:
@@ -956,7 +974,8 @@ async def _run_headless(
                     profile = await dispatcher.program_admission(receipts.workspace)
                     await receipts.add("program.admitted", "", profile=profile)
             system_prompt = _build_system_prompt(runtime, tools)
-            if receipts and (command := receipts.opened.get("required_check")) is not None:
+            command = receipts.opened.get("required_check") if receipts else (opening_preview or {}).get("required_check")
+            if command is not None:
                 system_prompt += "\n\n" + runtime.render("wairu/headless/required_check", command=json.dumps(command))
             response_options = {}
             if response_schema:
@@ -965,6 +984,14 @@ async def _run_headless(
                     "response_schema": response_schema,
                     "response_repair_instruction": runtime.render("wairu/headless/response_repair"),
                 }
+            if opening_preview:
+                from wairu.cli.context_preview import show_opening_context
+
+                return await show_opening_context(
+                    dispatcher, llmcore, prompt, system_prompt, opening_preview, provider=provider, model=model,
+                    effort=saved_route.choice.effort if saved_route else effort, attachments=attachments,
+                    guidance=request_guidance, output_format=output_format, stream=stream, direct=direct_route,
+                )
             with dispatcher.recorded_capacity(capacity) if capacity is not None else nullcontext():
                 turn = await dispatcher.run_turn(
                     prompt, system_prompt, attachments=attachments,
@@ -1021,7 +1048,8 @@ async def _run_headless(
             await asyncio.gather(*(source.close() for source in mcp_sources), return_exceptions=True)
         if registry is not None:
             try:
-                await registry.notify_session_end(session_id)
+                if not opening_preview:
+                    await registry.notify_session_end(session_id)
                 await registry.shutdown()
             except Exception as e:
                 logger.debug("Headless plugin shutdown error: %s", e)
@@ -1338,6 +1366,7 @@ async def _load_tools(
     llmcore: Any,
     session_id: str,
     plugin_config: Optional[dict[str, dict[str, Any]]] = None,
+    *, start_session: bool = True,
 ) -> tuple[Optional[Any], list[Any]]:
     """Load the builtin plugin toolset (module-level indirection for tests).
 
@@ -1349,7 +1378,8 @@ async def _load_tools(
 
         registry = PluginRegistry(auto_enable_builtin=True, plugin_config=plugin_config)
         await registry.discover_and_load()
-        await registry.notify_session_start(session_id)
+        if start_session:
+            await registry.notify_session_start(session_id)
         inject_llmcore_into_plugins(registry, llmcore)
         return registry, registry.get_all_tools()
     except Exception as e:
