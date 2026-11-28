@@ -31,9 +31,9 @@ def interactive_trace_capture(session, args: str) -> str | None:
     words = args.casefold().split()
     if words[:1] != ["capture"]:
         return None
-    modes = {"on": "metadata", "http": "http", "off": "off", "default": "default"}
+    modes = {"on": "metadata", "http": "http", "context": "context", "off": "off", "default": "default"}
     if len(words) > 2 or (len(words) == 2 and words[1] not in modes):
-        raise ValueError("Use /trace capture [on|http|off|default].")
+        raise ValueError("Use /trace capture [on|http|context|off|default].")
     if len(words) == 2:
         session.set_trace_capture(modes[words[1]])
     return f"Trace capture for the next turn · {session.trace_capture_status()}"

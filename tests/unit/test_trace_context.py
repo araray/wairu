@@ -213,6 +213,8 @@ def test_context_progression_preserves_missing_and_refused_inputs(tmp_path):
         "source_count_delta": {"tool_exchange": -2},
     }
     assert "input" not in unavailable and "transition" not in new_baseline
+    bounded = context_progression(capture, last=3)
+    assert bounded["omitted_prefix"] == 2 and bounded["attempts"] == result["attempts"][2:]
     serialized = json.dumps(result)
     assert all(key not in serialized for key in ("context_manifest", "fingerprint\"", "c" * 32, "d" * 32))
 

@@ -1944,8 +1944,8 @@ class REPLSession:
                 yield None
                 return
         async with capture_recorded_turn(
-            receipts, directory, context=launch and self._trace_context,
-            http=self._trace_http if launch else mode == "http",
+            receipts, directory, context=self._trace_context if launch else mode == "context",
+            http=self._trace_http if launch else mode in ("http", "context"),
             http_bodies=self._trace_http_bodies if launch else None, notice=self._notice_trace,
             opened=getattr(self._ui, "recorded_trace_opened", None),
         ) as recorder:
@@ -1957,7 +1957,7 @@ class REPLSession:
         if self._trace_dir is not None:
             return "launch"
         profile = self._wairu_config_section("interactive").get("trace_capture")
-        return profile if profile in ("metadata", "http") else "off"
+        return profile if profile in ("metadata", "http", "context") else "off"
 
     def trace_capture_status(self) -> str:
         """Describe capture for the next turn in this terminal."""
@@ -1973,13 +1973,14 @@ class REPLSession:
             if self._trace_http_bodies is not None:
                 details.append(f"private HTTP bodies ({self._trace_http_bodies} min)")
             return " · ".join([", ".join(details), "launch flags"])
-        label = {"metadata": "Provider metadata", "http": "Provider metadata and HTTP timings", "off": "Off"}[mode]
+        label = {"metadata": "Provider metadata", "http": "Provider metadata and HTTP timings",
+                 "context": "Prepared context and HTTP timings", "off": "Off"}[mode]
         if mode != "off" and self._trace_capture_override is None:
             return f"{label} · profile"
         return label
 
     def set_trace_capture(self, mode: str) -> None:
-        if mode in ("metadata", "http") and not self._trace_capture_supported():
+        if mode in ("metadata", "http", "context") and not self._trace_capture_supported():
             raise ValueError("Trace capture requires recorded Lite turns or /engine darwin.")
         self._trace_capture_override = None if mode == "default" else mode
 
@@ -2002,8 +2003,9 @@ class REPLSession:
             path = (directory / f"darwin-{uuid.uuid4().hex}.jsonl").absolute()
             launch = mode == "launch"
             recorder = TraceRecorder(
-                path, agent_turn=True, provider_attempts=True, trace_context=launch and self._trace_context,
-                trace_http=self._trace_http if launch else mode == "http",
+                path, agent_turn=True, provider_attempts=True,
+                trace_context=self._trace_context if launch else mode == "context",
+                trace_http=self._trace_http if launch else mode in ("http", "context"),
                 trace_http_bodies=self._trace_http_bodies if launch else None,
             )
         except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:

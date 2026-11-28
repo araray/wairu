@@ -14,6 +14,7 @@ Covers:
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -181,6 +182,22 @@ class TestEngineCommand:
         handler = REPLCommandHandler(make_session(llmcore=False))
         await handler.handle("/engine")
         assert "unavailable" in capsys.readouterr().out
+
+    async def test_darwin_capture_context_enables_comparison_without_bodies(self, tmp_path):
+        from wairu.sessions.trace_capture import interactive_trace_capture
+
+        session = make_session()
+        session.set_engine("darwin")
+        session._config["wairu"]["interactive"] = {"trace_capture": "context"}
+        assert "Prepared context and HTTP timings · profile" in session.trace_capture_status()
+        session._trace_dir = tmp_path
+        assert "Prepared context and HTTP timings" in interactive_trace_capture(session, "capture context")
+        recorder = await session._open_darwin_trace()
+        assert recorder is not None
+        await recorder.aclose(0)
+        header = json.loads(session.latest_darwin_trace.path.read_text().splitlines()[0])
+        assert header["schema"] == "wairu.trace.v4" and header["context_comparison"]
+        assert "http_bodies" not in header
 
     async def test_switch_to_darwin(self, capsys):
         session = make_session()

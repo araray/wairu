@@ -453,11 +453,22 @@ def _context_transition(before, after):
     }
 
 
-def context_progression(report):
+def context_progression(report, *, last=None):
     """Compare observed normalized inputs and pair each with its transport evidence."""
     rows, prior = [], {}
     capture = report.get("provider_capture", {})
-    for number, attempt in enumerate(report.get("provider_attempts", ()), 1):
+    attempts = report.get("provider_attempts", ())
+    omitted = max(0, len(attempts) - last) if last is not None else 0
+    for number, attempt in enumerate(attempts, 1):
+        lane = tuple(attempt.get(key) for key in ("participant", "seat", "brief_revision", "darwin_phase"))
+        previous = prior.get(lane)
+        manifest = "context_manifest" in attempt and "required_input_tokens" not in attempt
+        # A confirmed preflight refusal never supplied adapter input. An
+        # unobserved input otherwise breaks the comparison chain.
+        if "required_input_tokens" not in attempt:
+            prior[lane] = {**attempt, "number": number} if manifest else None
+        if number <= omitted:
+            continue
         item = {"number": number, **{key: attempt[key] for key in (
             "attempt", "provider_attempt", "provider", "configured_instance", "model", "reported_model",
             "route_ordinal", "participant", "round", "seat", "darwin_phase", "outcome",
@@ -478,14 +489,8 @@ def context_progression(report):
                     "state", "endpoint", "byte_count",
                 ) if key in row["request"]}} for row in http["exchanges"]],
             }
-        lane = tuple(attempt.get(key) for key in ("participant", "seat", "brief_revision", "darwin_phase"))
-        # A known preflight refusal never supplied adapter input. Other missing
-        # inputs break the chain, so the next baseline starts at its own attempt.
-        if "required_input_tokens" not in attempt:
-            previous = prior.get(lane)
-            if "context_manifest" in attempt and previous is not None:
-                item["transition"] = _context_transition(previous, attempt)
-            prior[lane] = {**attempt, "number": number} if "context_manifest" in attempt else None
+        if manifest and previous is not None:
+            item["transition"] = _context_transition(previous, attempt)
         rows.append(item)
     return {
         "schema": "wairu.trace.context.v1", "run": report["run"], "capture_closed": report["closed"],
@@ -494,15 +499,18 @@ def context_progression(report):
         "missing_capture_events": report["missing_events"],
         "missing_provider_observations": capture.get("missing_observations", 0),
         "unavailable_provider_calls": capture.get("unavailable_calls", []),
+        **({"omitted_prefix": omitted} if omitted else {}),
         "attempts": rows,
     }
 
 
-def format_context_progression(report):
-    state = "closed" if report["capture_closed"] else "open or interrupted"
+def format_context_progression(report, *, capture_state=None):
+    state = capture_state or ("closed" if report["capture_closed"] else "open or interrupted")
     lines = [f"Context progression · capture {state}"]
     if not report["context_capture_enabled"]:
-        lines.append("Record with --trace-context for preparation and message changes.")
+        lines.append("Use /trace capture context or --trace-context for preparation and message changes.")
+    if omitted := report.get("omitted_prefix"):
+        lines.append(f"Showing the latest {len(report['attempts'])} attempts · {omitted:,} earlier attempts")
     if report["missing_capture_events"] or report["missing_provider_observations"]:
         lines.append(f"Missing observations · {report['missing_capture_events']} capture · "
                      f"{report['missing_provider_observations']} provider")

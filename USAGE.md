@@ -3641,18 +3641,20 @@ The classic REPL prints the same timeline. A separate capture is optional.
 
 Use `/trace capture on` to collect provider attempts and timings from upcoming
 recorded Lite turns. `/trace capture http` also records supported redacted HTTP
-exchange metadata. Inspect the result with `/trace latest` or
-`/trace timing latest`. `/trace capture off` leaves earlier captures available
+exchange metadata. `/trace capture context` adds prepared-context measurements
+and HTTP timings. Inspect the result with `/trace latest`, `/trace timing latest`,
+or `/trace context latest`. `/trace capture off` leaves earlier captures available
 and pauses capture for upcoming turns. `/trace capture default` restores the
 launch flags or profile. With no `--trace-dir`, the first captured turn creates
 a private `traces` directory beside the local session journal.
 
-Set `trace_capture = "metadata"` or `trace_capture = "http"` in
+Set `trace_capture = "metadata"`, `trace_capture = "http"`, or
+`trace_capture = "context"` in
 `[wairu.interactive]` to start recording provider traces with each recorded
 Lite terminal. The default is `"off"`. Runtime capture settings apply to the
 open terminal conversation. Reopening a completed turn reads the earlier
-capture. Context evidence, private HTTP body retention, and dedicated replay
-captures use the existing explicit launch flags.
+capture. Private HTTP body retention and dedicated replay captures use the
+explicit launch flags.
 
 Enter `/trace browse "FILE"` to open the saved capture. Use ↑ and ↓ to move and
 Enter to inspect the highlighted provider attempt, tool effect or denied approval. For a
@@ -3661,6 +3663,12 @@ press Enter. Space on the pinned attempt clears it. Tab moves between the list
 and the scrollable detail. Esc or **Return to chat** restores the composer and
 any pending approval. Large captures have **Previous entries** and **Next entries**
 at the ends of the list.
+
+Press F5 to see context progression in a private trace. The latest 32 provider
+attempts appear newest first, with prepared token estimates, message sources,
+changes since the prior input, reported token usage, and observed HTTP request
+sizes. Enter on a row returns to its details or comparison. F5 updates as a
+live capture grows.
 
 Use `/trace follow "FILE"` for a native trace that is still being written. The
 same list updates as attempts finish and effect receipts arrive. The cursor and

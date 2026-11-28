@@ -208,14 +208,15 @@ def test_installed_trace_capture_toggles_without_restarting(tmp_path, monkeypatc
         with Peer(command, env, tmp_path, 65, tmp_path / "trace-capture.log") as peer:
             peer.terminal(b"Enter sends")
             assert not directory.exists()
-            peer.send(b"/trace capture http\r")
-            peer.terminal(b"HTTP timings")
+            peer.send(b"/trace capture context\r")
+            peer.terminal(b"Prepared context and HTTP timings")
             peer.send(b"Private prompt for the HTTP trace.\r")
             peer.terminal(b"Trace fixture reply 1.")
             peer.send(b"/trace timing latest\r")
             peer.terminal(b"Host model requests")
             peer.send(b"/trace context latest\r")
             peer.terminal(b"Context progression")
+            peer.terminal(b"estimated tokens")
             peer.terminal(b"HTTP request 1")
             peer.send(b"/trace http latest\r")
             peer.terminal(b"HTTP 200")
@@ -255,7 +256,11 @@ def test_installed_trace_capture_toggles_without_restarting(tmp_path, monkeypatc
         assert events[-1]["kind"] == "run.closed"
         assert any(event["kind"] == "provider.observation" for event in events)
         if events[0]["schema"] == "wairu.trace.v4":
+            assert events[0]["context_comparison"]
+            assert any(event.get("context_manifest") for event in events)
             assert any(event["kind"] == "provider.transport" for event in events)
+        else:
+            assert not events[0].get("context_comparison")
     assert schemas == {"wairu.trace.v3", "wairu.trace.v4"}
 
 

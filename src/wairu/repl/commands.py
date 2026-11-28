@@ -2020,13 +2020,13 @@ class REPLCommandHandler:
         return True
 
     @command(
-        "trace", options=("ancestry", "body", "capture", "capture on", "capture http", "capture off", "capture default",
+        "trace", options=("ancestry", "body", "capture", "capture on", "capture http", "capture context", "capture off", "capture default",
                           "checkpoint", "context", "context latest", "diff", "effect", "explain", "find", "http", "http latest", "inputs",
                           "latest", "loops", "metrics", "metrics --recent", "note", "notes", "open", "queries", "recent",
                           "timeline", "timing", "tools"),
         help=("Inspect private or shareable traces\n"
               "/trace                             Inspect the pending or newest turn from the journal\n"
-              "/trace capture [on|http|off|default]    Configure provider capture for upcoming recorded turns\n"
+              "/trace capture [on|http|context|off|default]    Configure capture for upcoming turns\n"
               "/trace timeline [--turn TURN_ID]   Open a recorded turn and its linked captures\n"
               "/trace FILE                        Show the trace\n"
               "/trace timing FILE|latest          Break down observed elapsed time\n"
