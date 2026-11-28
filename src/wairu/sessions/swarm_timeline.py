@@ -362,6 +362,43 @@ def swarm_batch_events(db, receipt, member):
     return rows, manifest, roster, starts
 
 
+def replay_coding_swarm_in(db, turn, effect):
+    """Follow a coding effect through committed batch and worker rows in insertion order."""
+    if effect["turn"] != turn.id:
+        raise ValueError("Swarm effect belongs to a different coding turn")
+    batch = effect["batch"]
+    if db.execute("SELECT 1 FROM streams WHERE id=?", (batch,)).fetchone() is None:
+        return  # The parent may have stopped before the batch opened.
+    receipt = swarm_reader(turn.journal, db, turn.workspace, batch)
+    _, manifest, _, starts = swarm_batch_events(db, receipt, None)
+    if manifest.get("parent_effect") != effect:
+        raise ValueError("Swarm admission differs from the recorded coding effect")
+    coding_parent_start(db, receipt, effect, opened=manifest)
+    workers = {stream: (worker, iteration) for _, _, iteration, stream, _, worker in swarm_worker_turns(
+        turn.journal, db, receipt, manifest, starts, None, {},
+    )}
+    streams = (batch, *workers)
+    placeholders = ",".join("?" for _ in streams)
+    generations = {}
+    for row in db.execute(
+        f"SELECT stream, seq, kind, body FROM events WHERE stream IN ({placeholders}) ORDER BY rowid", streams,
+    ):
+        kind, body, at = row["kind"], json.loads(row["body"]), row["seq"]
+        if row["stream"] == batch:
+            generation = body["generation"]
+            if kind == "batch.resumed":
+                generations.clear()
+            elif kind == "member.started" and "stream_origin" in body:
+                generations[body["ordinal"], body["stream_origin"]] = generation
+            yield None, None, generation, kind, body, at
+        else:
+            worker, iteration = workers[row["stream"]]
+            generation = generations.get((worker.member, worker.origin))
+            if generation is None or (kind == "attempt.started" and body.get("worker_generation") != generation):
+                raise ValueError("Worker receipt is outside its admitted generation")
+            yield worker, iteration, generation, kind, body, at
+
+
 def swarm_timeline_in(db, receipt, member, selected):
     """Project an admitted roster and worker turns in the caller's read transaction."""
     batch, journal = receipt.id, receipt.journal

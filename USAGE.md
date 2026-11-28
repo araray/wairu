@@ -8622,8 +8622,10 @@ linking a settlement to its request. `generation` identifies the coordinator
 invocation, and `stream_origin` identifies the original worker stream when a
 later generation resumes it. Worker model settlements include provider usage
 and aggregate context measurements when available. Tool activity shows names,
-call IDs, and outcome flags. Use `wairu swarm timeline BATCH` for earlier
-generations after resuming a parent turn.
+call IDs, and outcome flags. Resuming the parent emits its committed batch and
+worker history with `replayed: true` before any new worker activity. Replay
+keeps worker receipt coordinates and does no model or tool work. Use
+`wairu swarm timeline BATCH` to inspect the same history independently.
 
 A budgeted swarm uses the same budget as the parent and the selected route or
 pool. Use a profile without pre-tool or post-tool hooks for a headless swarm.

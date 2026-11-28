@@ -498,8 +498,7 @@ def print_command(
                     raise UnsettledTurn("contract_changed", "Resume with the recorded response schema")
                 response_schema = receipts.response_schema
                 if stream:
-                    for event in receipts.journal.replay(receipts.workspace, receipts.category, receipts.id):
-                        stream.receipt(receipts.id, event["kind"], event["body"], event["seq"], replayed=True)
+                    stream.replay(receipts)
                 if receipts.closed is not None:
                     if recorder:
                         recorder.receipt("turn.replayed", receipts.tail)

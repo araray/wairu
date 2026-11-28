@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import sys
 from contextlib import contextmanager, redirect_stdout, suppress
 
@@ -138,8 +139,29 @@ class HeadlessJsonl:
     def tool_outcome(self, outcome):
         self.emit("tool.activity", status=tool_outcome_status(outcome), **outcome)
 
-    def swarm_receipt(self, batch_id, kind, body, at):
-        origin = {"batch_id": batch_id, "at": at, "generation": body["generation"], "replayed": False}
+    def replay(self, turn):
+        with turn.journal.transaction() as db:
+            db.execute("BEGIN")
+            for event in turn.journal.replay_in(db, turn.workspace, turn.category, turn.id, through=turn.tail):
+                kind, body, at = event["kind"], event["body"], event["seq"]
+                self.receipt(turn.id, kind, body, at, replayed=True)
+                effect = (body.get("proof") or {}).get("swarm") if kind == "effect.started" else None
+                if effect:
+                    from wairu.sessions.swarm_timeline import replay_coding_swarm_in
+
+                    batch = effect["batch"]
+                    try:
+                        for worker, iteration, generation, name, data, sequence in replay_coding_swarm_in(db, turn, effect):
+                            if worker is None:
+                                self.swarm_receipt(batch, name, data, sequence, replayed=True)
+                            else:
+                                self.worker_receipt(worker, iteration, worker.turn_id(iteration), name, data, sequence,
+                                                    replayed=True, generation=generation)
+                    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error):
+                        self.emit("swarm.replay_unavailable", batch_id=batch, parent_at=at, replayed=True)
+
+    def swarm_receipt(self, batch_id, kind, body, at, *, replayed=False):
+        origin = {"batch_id": batch_id, "at": at, "generation": body["generation"], "replayed": replayed}
         if kind == "batch.opened":
             self.emit("swarm.batch.opened", members=len(body["items"]), **origin)
         elif kind == "batch.resumed":
@@ -154,11 +176,11 @@ class HeadlessJsonl:
                       cancelled=result.get("cancelled", False), timed_out=result.get("timed_out", False),
                       iterations=result["iterations"], usage=result["usage"], **origin)
 
-    def worker_receipt(self, worker, iteration, turn_id, kind, body, at):
+    def worker_receipt(self, worker, iteration, turn_id, kind, body, at, *, replayed=False, generation=None):
         origin = {
-            "batch_id": worker.batch, "ordinal": worker.member, "generation": worker.generation,
+            "batch_id": worker.batch, "ordinal": worker.member, "generation": generation or worker.generation,
             "stream_origin": worker.origin, "worker_turn_id": turn_id, "iteration": iteration,
-            "at": at, "replayed": False,
+            "at": at, "replayed": replayed,
         }
         step = body.get("step")
         key = (turn_id, step)

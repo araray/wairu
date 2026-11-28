@@ -41,7 +41,7 @@ main()
 """
 
 
-@pytest.mark.parametrize("profile", ["buffered", "open", "sealed", "guarded", "pool", "denied"])
+@pytest.mark.parametrize("profile", ["buffered", "open", "sealed", "unseen-seal", "guarded", "pool", "denied"])
 def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, profile):
     from tests.integration.test_recorded_swarm_parent import FAULT_HOST
     from wairu.sessions.spending import BudgetLedger
@@ -99,7 +99,7 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
             assert code == expected and not expired, (stdout, stderr, script.failures)
             return [json.loads(line) for line in stdout.splitlines()]
 
-        cut = profile if profile in ("open", "sealed") else None
+        cut = profile if profile in ("open", "sealed", "unseen-seal") else None
         if cut:
             env["WAIRU_SWARM_TEST_CUT"] = profile
             frames = run(sys.executable, ["-c", FAULT_HOST, *start], -signal.SIGKILL)
@@ -116,6 +116,15 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
         [opening] = [row for row in frames if row["type"] == "swarm.batch.opened"]
         assert opening["members"] == 3 and opening["generation"] == 1
         assert opening["batch_id"] == batch and opening["turn_id"] == turn and effect["seq"] < opening["seq"]
+
+        def observations(frames, *, replayed):
+            return sorted(
+                ({key: value for key, value in row.items() if key not in ("seq", "replayed")}
+                 for row in frames if row["type"].startswith("swarm.") and row["replayed"] is replayed),
+                key=lambda row: (row.get("worker_turn_id", ""), row["at"], row["type"], row.get("call_id", "")),
+            )
+
+        original = observations(frames, replayed=False)
         if cut:
             assert len(script.requests) == (1 if cut == "open" else 7)
             recovery = read_swarm_recovery(journal, str(workspace), batch)
@@ -129,14 +138,21 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
                 action = ["--resume-turn", turn]
             frames = run(entry, [*options, *action])
             assert any(row["type"] == "tool.started" and row.get("batch_id") == batch and row["replayed"] for row in frames)
+            replayed = observations(frames, replayed=True)
+            if cut == "unseen-seal":
+                assert not any(row["type"] == "swarm.batch.closed" for row in original)
+                [sealed] = [row for row in replayed if row["type"] == "swarm.batch.closed"]
+                assert sealed["state"] == "completed" and sealed["generation"] == 1
+                replayed.remove(sealed)
+            assert replayed == original
         assert FINAL in frames[-1]["result"]["response"]
         assert len(script.requests) == 8 and not script.failures
         roster = read_swarm(journal, str(workspace), batch)
         assert roster["generation"] == (2 if cut == "open" else 1)
         assert [row["state"] for row in roster["members"]] == ["completed"] * 3
         assert script.aggregate["finding_order"] == list(ITEMS)
-        progress = [row for row in frames if row["type"].startswith("swarm.")]
-        if cut == "sealed":
+        progress = [row for row in frames if row["type"].startswith("swarm.") and not row["replayed"]]
+        if cut in ("sealed", "unseen-seal"):
             assert not progress
         else:
             generation = roster["generation"]
@@ -166,6 +182,15 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
                 [executed] = [row for row in member if row["type"] == "swarm.tool.settled"]
                 assert executed["ok"] and executed["executed"] and executed["name"] == fixture.TOOLS["wairu"][0]
                 assert proposed["call_id"] == executed["call_id"] and proposed["seq"] < executed["seq"]
+        if profile in ("buffered", "open", "sealed", "unseen-seal"):
+            reopened = run(entry, [*options, "--resume-turn", turn])
+            assert len(script.requests) == 8
+            assert reopened[-1]["replayed"] and reopened[-1]["result"] == frames[-1]["result"]
+            all_progress = [dict(row, replayed=True) for row in frames if row["type"].startswith("swarm.")]
+            assert observations(reopened, replayed=True) == observations(all_progress, replayed=True)
+            [feedback] = [row for row in reopened if row["type"] == "tool.settled" and row["name"] == "agent_swarm"]
+            [after_batch] = [row for row in reopened if row["type"] == "swarm.batch.closed"]
+            assert after_batch["seq"] < feedback["seq"]
         if budget:
             spending = BudgetLedger(journal, str(workspace)).status(budget, attempts=True)
             assert roster["budget_id"] == budget

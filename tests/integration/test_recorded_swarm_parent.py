@@ -52,6 +52,8 @@ async def swarm(self, command, kind, body, **options):
 
 async def journal(self, command, kind, body, **options):
     result = await write(self, command, kind, body, **options)
+    if cut == 'unseen-seal' and self.category == 'swarm' and kind == 'batch.closed' and 'coding_result' in body:
+        os.killpg(os.getpid(), signal.SIGKILL)
     if cut == 'worker-compaction-published' and self.category == 'coding-context' and body.get('automatic'):
         os.killpg(os.getpid(), signal.SIGKILL)
     return result
