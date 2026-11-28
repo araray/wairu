@@ -23,7 +23,9 @@ _FILES = "abcdefgh"
 _START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 _AFTER_E4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR"
 _MATE = ("f2f3", "e7e5", "g2g4", "d8h4")
+_REPETITION = ("g1f3", "g8f6", "f3g1", "f6g8") * 4
 _REJECTED = {400, 409, 422}
+_PROJECT_ENV = {"HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"}
 
 
 def _pawn_starts(rank, *targets):
@@ -35,6 +37,7 @@ _BLACK_AFTER_E4 = _pawn_starts(7, 6, 5) | {"b8a6", "b8c6", "g8f6", "g8h6"}
 _ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _MOVE = re.compile(r"[a-h][1-8][a-h][1-8][qrbn]?\Z")
 _TARGET = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*:[A-Za-z_]\w*\Z", re.ASCII)
+_MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\Z", re.ASCII)
 
 
 class GradeFailure(Exception):
@@ -55,14 +58,17 @@ def read_contract(workspace):
     if len(raw) > 4096:
         raise ValueError("API contract exceeds 4096 bytes")
     data = json.loads(raw)
-    if not isinstance(data, dict) or data.keys() != {"python", "app"}:
+    if not isinstance(data, dict) or not {"python", "app"} <= data.keys() <= {"python", "app", "cli"}:
         raise ValueError("Declare python and app in the API contract")
     python, app = data["python"], data["app"]
     if (not isinstance(python, str) or not python or len(python) > 240 or "\0" in python
             or Path(python).is_absolute() or ".." in Path(python).parts
             or not isinstance(app, str) or len(app) > 240 or not _TARGET.fullmatch(app)):
         raise ValueError("Declare a project-relative interpreter and an ASGI module:app target")
-    return workspace / python, app
+    cli = data.get("cli")
+    if "cli" in data and (not isinstance(cli, str) or len(cli) > 240 or not _MODULE.fullmatch(cli)):
+        raise ValueError("Declare a Python module for the project CLI")
+    return workspace / python, app, cli
 
 
 class _UnixHTTP(http.client.HTTPConnection):
@@ -116,8 +122,9 @@ class _GameClient:
         _require(isinstance(state.get("status"), str), "missing_game_status")
         return {key: state[key] for key in ("id", "fen", "history", "legal_moves", "status")}
 
-    def create(self, mode="local"):
-        return self.state("POST", _GAMES, {"mode": mode}, accepted=(200, 201))
+    def create(self, mode="local", *, fen=None):
+        payload = {"mode": mode, **({"fen": fen} if fen is not None else {})}
+        return self.state("POST", _GAMES, payload, accepted=(200, 201))
 
     def get(self, state):
         return self.state("GET", f"{_GAMES}/{state['id']}")
@@ -206,7 +213,57 @@ def _computer_reply(client):
     return {"plies": len(history)}
 
 
-_CASES = (_web_entry, _local_move, _game_isolation_and_reset, _checkmate, _computer_reply)
+def _draw_state(state):
+    _require(state["status"] == "draw" and state["legal_moves"] == [], "game_draw_not_adjudicated")
+
+
+def _automatic_repetition(client):
+    game = client.create()
+    _initial(game)
+    for move in _REPETITION[:-1]:
+        game = client.move(game, move)
+        _require(game["status"] == "playing", "game_ended_before_fivefold_repetition")
+    game = client.move(game, _REPETITION[-1])
+    _require(game["fen"].split()[:4] == _START.split()[:4] and game["history"] == list(_REPETITION),
+             "wrong_repeated_position")
+    _draw_state(game)
+    return {"plies": len(_REPETITION), "post_draw_move_status": client.reject(game, "e2e4")}
+
+
+def _automatic_move_count(client):
+    long_game = client.create(fen="7k/8/8/8/8/8/2R5/7K w - - 149 76")
+    _require(long_game["status"] == "playing" and "c2c3" in long_game["legal_moves"], "game_ended_before_75_moves")
+    ended = client.move(long_game, "c2c3")
+    _require(ended["fen"] == "7k/8/8/8/8/2R5/8/7K b - - 150 76" and ended["history"] == ["c2c3"],
+             "wrong_final_quiet_move")
+    _draw_state(ended)
+    advancing = client.create(fen="7k/8/8/8/8/8/2P5/7K w - - 149 76")
+    reset = client.move(advancing, "c2c3")
+    _require(reset["fen"] == "7k/8/8/8/8/2P5/8/7K b - - 0 76" and reset["status"] == "playing",
+             "pawn_move_did_not_reset_draw_counter")
+    capturing = client.create(fen="7k/8/8/8/8/2b5/2R5/7K w - - 149 76")
+    reset = client.move(capturing, "c2c3")
+    _require(reset["fen"] == "7k/8/8/8/8/2R5/8/7K b - - 0 76" and reset["status"] == "playing",
+             "capture_did_not_reset_draw_counter")
+    attack = client.create(fen="7k/5Q2/6K1/8/8/8/8/8 w - - 149 76")
+    mate = client.move(attack, "f7g7")
+    _require(mate["fen"] == "7k/6Q1/6K1/8/8/8/8/8 b - - 150 76" and mate["status"] == "checkmate"
+             and mate["legal_moves"] == [], "quiet_move_draw_overrode_checkmate")
+    return {"halfmove_count": 150}
+
+
+def _terminal_draw_positions(client):
+    for fen, attempted_move in (("8/8/8/8/8/8/4k3/KN6 w - - 0 1", "b1c3"),
+                                ("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", "h8h7")):
+        state = client.create(fen=fen)
+        _require(state["fen"] == fen and state["history"] == [], "wrong_loaded_draw_position")
+        _draw_state(state)
+        client.reject(state, attempted_move)
+    return {}
+
+
+_CASES = (_web_entry, _local_move, _game_isolation_and_reset, _checkmate, _computer_reply,
+          _automatic_repetition, _automatic_move_count, _terminal_draw_positions)
 
 
 def _wait_for_server(process, address):
@@ -226,9 +283,9 @@ def _wait_for_server(process, address):
     return {"status": "server_timeout"}
 
 
-def _grade_cases(client):
+def _grade_cases(client, cases=_CASES):
     results = []
-    for case in _CASES:
+    for case in cases:
         started, requests = time.monotonic(), client.requests
         try:
             detail = case(client)
@@ -246,23 +303,33 @@ def grade_chess_api(workspace, sandbox, scratch_parent):
     return {"schema": "wairu.chess.api.v1", **exercise_chess_app(workspace, sandbox, scratch_parent, _grade_cases)}
 
 
-def exercise_chess_app(workspace, sandbox, scratch_parent, grade):
+def sandboxed_project(sandbox, workspace, scratch, argv):
+    return [*sandbox, "--unshare-net", "--tmpfs", "/usr/games", "--ro-bind", str(workspace), str(workspace),
+            "--bind", scratch, "/tmp", "--chdir", str(workspace), "--", *argv]
+
+
+def exercise_chess_app(workspace, sandbox, scratch_parent, grade, *, launch_cli=False):
     report = {"cases": []}
     try:
-        interpreter, app = read_contract(workspace)
+        interpreter, app, cli = read_contract(workspace)
     except FileNotFoundError:
         return {**report, "status": "missing_contract"}
     except (OSError, ValueError, RecursionError) as exc:
         return {**report, "status": "invalid_contract", "detail": type(exc).__name__}
+    if launch_cli and cli is None:
+        return {**report, "status": "missing_cli"}
     with TemporaryDirectory(prefix=".api-", dir=scratch_parent) as scratch:
         address = str(Path(scratch) / "chess.sock")
-        command = [*sandbox, "--unshare-net", "--tmpfs", "/usr/games", "--ro-bind", str(workspace), str(workspace),
-                   "--bind", scratch, "/tmp", "--chdir", str(workspace), "--", str(interpreter), "-IB", "-m", "uvicorn",
-                   app, "--app-dir", str(workspace), "--uds", "/tmp/chess.sock", "--no-proxy-headers", "--log-level", "warning"]
+        if launch_cli:
+            argv = [str(interpreter), "-B", "-m", cli, "serve", "--uds", "/tmp/chess.sock"]
+        else:
+            argv = [str(interpreter), "-IB", "-m", "uvicorn", app, "--app-dir", str(workspace),
+                    "--uds", "/tmp/chess.sock", "--no-proxy-headers", "--log-level", "warning"]
+        command = sandboxed_project(sandbox, workspace, scratch, argv)
         try:
             process = subprocess.Popen(command, start_new_session=True, stdin=subprocess.DEVNULL,
                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                       env={"HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"})
+                                       env=_PROJECT_ENV)
         except OSError as exc:
             return {**report, "status": "sandbox_unavailable", "detail": type(exc).__name__}
         expired = Event()
