@@ -101,6 +101,43 @@ def test_stalled_disk_writer_keeps_concurrent_fragment_seals_within_the_run_budg
         assert data == b"B" * 160
 
 
+def test_binding_publication_releases_the_workspace_lock_with_its_quota_reserved(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    allowance = bodies.RUN_LIMIT + bodies._MAX_BODIES * bodies._ROW_LIMIT
+    monkeypatch.setattr(bodies, "WORKSPACE_LIMIT", 2 * allowance)
+    workspace = bodies._workspace_root(create=True)
+    expiry = int(time.time()) + 60
+    first_run = uuid4().hex
+    publish = bodies._publish
+    writing, release = Event(), Event()
+
+    def stalled(path, receipt, data=b""):
+        if path == workspace / first_run / "run.json":
+            writing.set()
+            assert release.wait(6)
+        publish(path, receipt, data)
+
+    monkeypatch.setattr(bodies, "_publish", stalled)
+    first = bodies.HttpBodyWriter(first_run, 1, 1, expiry)
+    second = None
+    try:
+        assert writing.wait(3)
+        second = bodies.HttpBodyWriter(uuid4().hex, 1, 2, expiry)
+        _wait_for(workspace / second.run / "run.json")
+        assert not (workspace / first.run / "run.json").exists()
+        third = bodies.HttpBodyWriter(uuid4().hex, 1, 3, expiry)
+        third.close()
+        assert not third._thread.is_alive() and not (workspace / third.run).exists()
+        assert bodies.prune_http_bodies() == {"remaining_runs": 2, "removed_runs": 0}
+    finally:
+        release.set()
+        first.close()
+        if second is not None:
+            second.close()
+    assert (workspace / first.run / "run.json").is_file()
+
+
 def test_workspace_reservation_gives_back_unused_bytes_when_a_writer_closes(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)

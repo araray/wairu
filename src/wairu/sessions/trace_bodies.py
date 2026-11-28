@@ -290,9 +290,11 @@ class HttpBodyWriter:
                     ensure_reaper(root.parent)
                 directory.mkdir(mode=0o700)
                 owned.enter_context(_lease(directory / "lease"))
-                _publish(directory / "run.json", {
-                    "device": self.device, "inode": self.inode, "expires_at": self.expires_at,
-                })
+            # The active capture lease already reserves its full quota.
+            # Binding publication only needs to serialize within this capture.
+            _publish(directory / "run.json", {
+                "device": self.device, "inode": self.inode, "expires_at": self.expires_at,
+            })
             yield directory
 
     def _work(self):
