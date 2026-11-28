@@ -162,10 +162,13 @@ def test_turn_watch_validates_every_capture_against_the_observed_journal(tmp_pat
                                    "--capture", str(linked), "--capture", str(other_step), "--capture", str(other_turn)])
     assert response.exit_code == 0, response.output
     frames = [json.loads(line) for line in response.stdout.splitlines()]
+    expected = ["attempt.started", "provider.observation", "provider.observation", "provider.observation"]
     linked_rows = [row for row in frames if row["type"] == "watch.trace" and row["capture"] == 1]
-    assert len(linked_rows) == 3 and all(row["attempt_at"] == at and row["link"] == "verified" for row in linked_rows)
+    assert [row["trace"]["type"] for row in linked_rows] == expected
+    assert all(row["attempt_at"] == at and row["link"] == "verified" for row in linked_rows)
     unlinked_rows = [row for row in frames if row["type"] == "watch.trace" and row["capture"] == 2]
-    assert len(unlinked_rows) == 3 and all("attempt_at" not in row and row["link"] == "unavailable" for row in unlinked_rows)
+    assert [row["trace"]["type"] for row in unlinked_rows] == expected
+    assert all("attempt_at" not in row and row["link"] == "unavailable" for row in unlinked_rows)
     assert frames[-1]["capture"] == 3 and frames[-1]["state"] == "unavailable"
     assert all(private not in response.stdout for private in ("foreign-route", "private and unrecognized"))
     assert not any(row["type"] == "receipt" for row in frames)
