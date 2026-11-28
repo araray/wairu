@@ -375,6 +375,26 @@ def timeline(
     typer.echo(format_timeline(report) if tree else json.dumps(report, ensure_ascii=False, indent=2))
 
 
+@app.command("watch")
+def watch(
+    council_id: str,
+    once: bool = typer.Option(False, "--once", help="Read one snapshot and return."),
+    json_output: bool = typer.Option(False, "--json", help="Emit one JSON line per changed snapshot."),
+) -> None:
+    """Monitor the active round, seat requests and provider activity from this workspace."""
+    from wairu.sessions.council_watch import format_council_watch, watch_council
+
+    def emit(snapshot):
+        typer.echo(json.dumps(snapshot) if json_output else format_council_watch(snapshot))
+
+    try:
+        watch_council(default_journal(), str(Path.cwd().resolve()), council_id, emit, once=once)
+    except KeyboardInterrupt:
+        raise typer.Exit(130) from None
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 def _round_diff(council_id, before, after, json_output):
     from wairu.sessions.council_round_diff import format_council_round_diff, read_council_round_diff
 
@@ -1202,12 +1222,7 @@ async def consult_options(
         evidence_requests=evidence_requests, decision_method=decision_method,
         reviewer_prompts_sha256=policy["prompts_sha256"] if policy else None,
     )
-    with (
-        writer.claim()
-        if writer and (evidence_requests or review_between_rounds or guarded_stream or blind_swarm
-                       or worktree is not None or order != "concurrent" or quorum)
-        else nullcontext()
-    ):
+    with writer.claim() if writer else nullcontext():
         if not policy or not await asyncio.to_thread(_has_council, writer):
             return await _drive(
                 session, config, grimoire, seats, writer, trace_file,
@@ -2318,7 +2333,7 @@ def _council_context(tokens):
     verb, *values = tokens
     cmd = get_command(app).commands.get(verb)
     if cmd is None:
-        raise ValueError("Use /council run, poll, polls, plan, memo, ballots, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show, diff, compare, rank, timeline or usage")
+        raise ValueError("Use /council run, poll, polls, plan, memo, ballots, discuss, requests, workgroup, workgroups, pause, review, resume, sources, inspect, reads, index-search, index-search-revoke, roles, presets, list, show, diff, compare, rank, timeline, usage or watch")
     try:
         context = cmd.make_context(f"/council {verb}", values, help_option_names=[])
     except Exception as exc:
@@ -2425,6 +2440,7 @@ async def council_command(
             "Use --order fixed for roster order or --order facilitator for a facilitator-chosen follow-up. Add --knowledge latest to share eligible earlier ballots. Use --review-between-rounds for owner decisions or --record to reopen the memo. --question-file, --seat-timeout, --budget, "
             "and --guarded-stream for supported budgeted seats are available. "
             "Use /council show ID to get the active round and its pause command. "
+            "Use /council watch ID for a live activity snapshot. "
             "Use /council history [--workspace] to browse sealed decisions. "
             "Use /council poll PARENT NAME --question TEXT --option A --option B --preview for a named follow-up. "
             "Use --method single, self-critique, paired or facilitated to select a fixed decision method. "
@@ -2465,6 +2481,13 @@ async def council_command(
         return format_timeline(await council_timeline_snapshot(shlex.join(tokens[1:])))
     verb, context = _council_context(tokens)
     with context:
+        if verb == "watch":
+            from wairu.sessions.council_watch import council_watch_snapshot, format_council_watch
+
+            snapshot = await asyncio.to_thread(
+                council_watch_snapshot, default_journal(), str(Path.cwd().resolve()), context.params["council_id"],
+            )
+            return json.dumps(snapshot, ensure_ascii=True, indent=2) if context.params["json_output"] else format_council_watch(snapshot)
         if verb == "memo":
             return await _memo_in_terminal(default_journal(), str(Path.cwd().resolve()), context.params)
         if verb == "ballots":

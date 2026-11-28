@@ -1991,7 +1991,7 @@ class REPLCommandHandler:
         "council",
         options=("ask", "ballots", "compare", "diff", "discuss", "history", "history --workspace", "index-search", "index-search-revoke", "inspect",
                  "list", "memo", "pause", "plan", "poll", "polls", "presets", "rank",
-                 "reads", "requests", "resume", "review", "roles", "run", "show", "sources", "timeline", "usage",
+                 "reads", "requests", "resume", "review", "roles", "run", "show", "sources", "timeline", "usage", "watch",
                  "workgroup", "workgroups"),
         help=("Consult selected models and inspect recorded decisions. Use /council for options.\n"
               "In AVUI, press F3 to use the chat draft as the question.\n"
@@ -2006,7 +2006,8 @@ class REPLCommandHandler:
               "/council history [--workspace]    Browse sealed decisions\n"
               "/council ballots ID [SEAT] [--round N]    Inspect a sealed round's ballots\n"
               "/council compare ID[@ROUND] ID[@ROUND] [MORE...]    Compare recorded decisions\n"
-              "/council rank ID    Review and rank independent first-round ballots"),
+              "/council rank ID    Review and rank independent first-round ballots\n"
+              "/council watch ID    Read current seat and provider activity"),
     )
     async def _cmd_council(self, args: str) -> bool:
         from wairu.cli.commands.council import council_command

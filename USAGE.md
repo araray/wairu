@@ -3778,6 +3778,32 @@ If a capture contains both an earlier completion link and a reconciliation
 link for the same result, the timeline shows one reconciliation observation
 after checking both links against the local journal.
 
+### Watch a council from another terminal
+
+Run a recorded council, find its ID with `wairu council list`, then watch it
+from the same workspace in another terminal.
+
+```sh
+wairu council watch COUNCIL_ID
+wairu council watch COUNCIL_ID --json
+wairu council watch COUNCIL_ID --once --json
+```
+
+The monitor shows the round, brief revision, owner boundary, and each roster
+position's request state. When provider checkpoints are available, it shows
+the serving route, provider phase, latest exchange, and HTTP status. A seat
+with a start and no return is shown as in progress while a coordinator holds
+the lease. If the coordinator disappears, the same seat becomes unconfirmed
+and keeps its last observed transport state. An HTTP 200 can appear before a
+vote returns. Late returns after a pause are marked separately.
+
+`--json` emits a line when the snapshot changes. The CLI keeps following during
+an owner pause or coordinator exit and stops when the council closes or you
+press Ctrl-C. `/council watch COUNCIL_ID` reads one snapshot in AVUI and the
+classic REPL. The monitor uses roster ordinals and omits the brief, options,
+evidence, seat names, and ballot contents. Use the private timeline below for
+history across rounds or attempts.
+
 ### Investigate a recorded council across captures
 
 Use `/council timeline COUNCIL_ID` in AVUI to select a saved voter or

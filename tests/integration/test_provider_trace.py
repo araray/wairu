@@ -933,6 +933,7 @@ def test_killed_council_leaves_a_provider_attempt_linked_to_the_held_reservation
 def test_killed_council_retains_the_live_http_checkpoint_without_a_trace(routes, observations):
     from llmcore.api import LLMCore
 
+    from wairu.sessions.council_watch import council_watch_snapshot
     from wairu.sessions.journal import default_journal
     from wairu.sessions.trace_timeline import inspect_timeline
 
@@ -957,6 +958,12 @@ def test_killed_council_retains_the_live_http_checkpoint_without_a_trace(routes,
                 break
             assert time.monotonic() < deadline and child.is_alive()
             time.sleep(0.025)
+        live = council_watch_snapshot(journal, workspace, stream["id"])
+        seat = live["seats"][0]
+        assert live["state"] == "running" and live["coordinator_active"]
+        assert seat["state"] == "in_progress" and seat["start_sequence"] == start["sequence"]
+        assert seat["exchange"] == 1 and seat["status_code"] == 200
+        assert seat["provider_outcome"] == "unconfirmed"
     finally:
         if child.is_alive():
             child.kill()
@@ -969,6 +976,10 @@ def test_killed_council_retains_the_live_http_checkpoint_without_a_trace(routes,
     assert route["outcome"] == "unconfirmed"
     assert route["http"]["exchanges"] == [{"exchange": 1, "status_code": 200, "outcome": "unconfirmed"}]
     assert "Interrupted private question" not in json.dumps(result) and not list(config.parent.glob("*.jsonl"))
+    lost = cli(["council", "watch", stream["id"], "--once", "--json"])
+    assert lost["state"] == "idle" and not lost["coordinator_active"]
+    assert lost["seats"][0] == {**seat, "state": "unconfirmed"}
+    assert "Interrupted private question" not in json.dumps(lost) and "interrupted" not in json.dumps(lost)
     assert cli(["budget", "show", budget])["held"] > 0
 
 

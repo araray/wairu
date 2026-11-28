@@ -1,0 +1,147 @@
+"""Read live council state from the same receipts used for recovery."""
+
+from __future__ import annotations
+
+import uuid
+from time import sleep
+
+from wairu.host.job_access import plain_output
+from wairu.sessions.council_decision import active_seats, terminal_seal
+from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
+from wairu.sessions.journal import JournalWriter
+from wairu.sessions.recorded_provider import provider_activity_fields, provider_outcomes_for_turn_in
+from wairu.sessions.trace_council_timeline import COUNCIL_LABELS, CouncilTimeline
+
+
+def _boundary(rows, opened, projected, review, active):
+    """Choose the round whose receipts belong in this snapshot."""
+    tail = rows[-1]
+    last = projected.get(tail["seq"], {})
+    if tail["kind"] == "council.closed" and "round" in last:
+        return "closed", last["round"], last.get("brief_revision", 1)
+    if review and (pause := review.pause):
+        return "paused", pause["body"]["round"], pause["body"]["brief_revision"]
+    if review and (boundary := review.active_boundary()):
+        return "running" if active else "idle", boundary["round"], boundary["brief_revision"]
+    if tail["kind"] == "round.sealed":
+        if review and not review.automatic and not terminal_seal(tail["body"], opened["round_limit"]):
+            return "awaiting_owner", last["round"], last["brief_revision"]
+        return "sealed", last["round"], last["brief_revision"]
+    boundary = next((row for row in reversed(projected.values()) if "round" in row), {})
+    state = "closed" if tail["kind"] == "council.closed" else "running" if active else "idle"
+    return state, boundary.get("round", 1), boundary.get("brief_revision", 1)
+
+
+def _participant_activity(entries, providers, times, number, revision, active):
+    participants = {}
+    for entry in entries.values():
+        role, kind = entry.get("participant"), entry["kind"]
+        ordinal = entry.get("ordinal")
+        if (role is None or (role == "seat" and ordinal is None)
+                or (entry.get("round"), entry.get("brief_revision")) != (number, revision)):
+            continue
+        sequence = entry["sequence"]
+        row = {"state": "pending", "sequence": sequence}
+        if kind.endswith(".started"):
+            row["state"] = "in_progress" if active else "unconfirmed"
+            row.update(start_sequence=sequence, started_at=times[sequence])
+        elif kind.endswith(".returned"):
+            row["state"] = "late_return" if "late_at" in entry else "returned"
+            row["returned_at"] = times[sequence]
+            if "late_at" in entry:
+                row["pause_sequence"] = entry["late_at"]
+            if (start := entry.get("start_sequence")) is not None:
+                row.update(start_sequence=start, started_at=times[start])
+        else:
+            row["state"] = "carried"
+            if "source_seal_sequence" in entry:
+                row["source_seal_sequence"] = entry["source_seal_sequence"]
+        if "attempt" in entry:
+            row["attempt"] = entry["attempt"]
+        if summary := entry.get("provider_diagnostics") or providers.get(row.get("start_sequence")):
+            row.update(provider_activity_fields(summary))
+        participants[role, ordinal] = row
+    return participants
+
+
+def council_watch_snapshot(journal, workspace, council_id):
+    """Return metadata for one council in the current workspace without taking its lease."""
+    stream = uuid.UUID(council_id).hex
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        header = db.execute("SELECT parent FROM streams WHERE workspace=? AND category='council' AND id=?",
+                            (workspace, stream)).fetchone()
+        if header is None:
+            raise ValueError("Unknown council in this workspace")
+        writer = JournalWriter(journal, workspace, header["parent"], "council", stream)
+        active = writer.claimed()
+        rows = list(journal.replay_in(db, workspace, "council", stream))
+        providers = provider_outcomes_for_turn_in(db, stream, council=True)
+    if not rows or rows[0]["kind"] != "council.opened":
+        raise ValueError("Council opening receipt is unavailable")
+    timeline = CouncilTimeline()
+    times = {}
+    for row in rows:
+        if row["kind"] in COUNCIL_LABELS:
+            timeline.accept(row["seq"], row["kind"], row["body"])
+            times[row["seq"]] = row["at"]
+    opened = rows[0]["body"]
+    review = CouncilReview(stream, rows) if opened.get("version") in OWNER_VERSIONS else None
+    state, number, revision = _boundary(rows, opened, timeline.entries, review, active)
+    active = active and state != "closed" and writer.claimed()
+    if state == "running" and not active:
+        state = "idle"
+    activity = _participant_activity(timeline.entries, providers, times, number, revision, active)
+    ordinals = active_seats(opened.get("decision_method"), number, list(timeline.roster.values()))
+    pending = {"state": "not_started" if state in {"closed", "sealed", "awaiting_owner"} else "pending"}
+    seats = [{"ordinal": ordinal, **activity.get(("seat", ordinal), pending)} for ordinal in ordinals]
+    snapshot = {"council_id": stream, "state": state, "coordinator_active": active, "round": number,
+                "brief_revision": revision, "through_seq": rows[-1]["seq"], "seats": seats}
+    if state == "paused":
+        snapshot["pause_sequence"] = review.pause["seq"]
+    elif state in {"sealed", "awaiting_owner"}:
+        snapshot["seal_sequence"] = snapshot["through_seq"]
+    if facilitator := activity.get(("facilitator", None)):
+        snapshot["facilitator"] = facilitator
+    elif opened.get("facilitator") and number > 1:
+        snapshot["facilitator"] = pending
+    return snapshot
+
+
+def watch_council(journal, workspace, council_id, emit, *, once=False):
+    previous = None
+    while True:
+        snapshot = council_watch_snapshot(journal, workspace, council_id)
+        if snapshot != previous:
+            emit(snapshot)
+        if once or snapshot["state"] == "closed":
+            return
+        previous = snapshot
+        sleep(1)
+
+
+def format_council_watch(snapshot):
+    coordinator = "coordinator active" if snapshot["coordinator_active"] else "coordinator idle"
+    lines = [f"Council {snapshot['council_id']} · round {snapshot['round']} · brief {snapshot['brief_revision']}"
+             f" · {snapshot['state'].replace('_', ' ')} · {coordinator} · through #{snapshot['through_seq']}"]
+    participants = [(f"Seat {row['ordinal']}", row) for row in snapshot["seats"]]
+    if "facilitator" in snapshot:
+        participants.insert(0, ("Facilitator", snapshot["facilitator"]))
+    for label, row in participants:
+        details = [label, row["state"].replace("_", " ")]
+        if "attempt" in row:
+            details.append(f"attempt {row['attempt']}")
+        if "sequence" in row:
+            details.append(f"journal #{row['sequence']}")
+        if "model" in row:
+            details.append(f"{row['instance']}:{row['model']}")
+        if "provider_phase" in row:
+            details.append(row["provider_phase"].replace("_", " "))
+        if "exchange" in row:
+            details.append(f"exchange {row['exchange']}")
+        if "status_code" in row:
+            details.append(f"HTTP {row['status_code']}")
+        if "provider_outcome" in row:
+            details.append(row["provider_outcome"].replace("_", " "))
+        lines.append(" · ".join(details))
+    return plain_output("\n".join(lines))

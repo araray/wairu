@@ -329,8 +329,13 @@ def test_killed_request_needs_fresh_owner_consent_for_each_unknown(workspace):
     first, cmd = open_council(opening)
     show = ["council", "show", first["council_id"]]
     usage = ["council", "usage", first["council_id"], "--round", "2", "--attempts"]
+    watch = ["council", "watch", first["council_id"], "--once", "--json"]
     with stopped_command(workspace, [*cmd, "--trace-file", str(first_cut)], "moderator"):
         wait_for_trace(first_cut, "facilitator.started")
+        monitoring = invoke(watch)
+        assert monitoring["round"] == 2 and monitoring["state"] == "running"
+        assert all(seat["state"] == "pending" for seat in monitoring["seats"])
+        assert monitoring["facilitator"]["state"] == "in_progress" and monitoring["facilitator"]["attempt"] == 1
         assert invoke(cmd)["status"] == "running"
         live = invoke(usage)
         assert live["states"] == {"unconfirmed": 1} and live["usage_samples"] == 0
@@ -356,6 +361,9 @@ def test_killed_request_needs_fresh_owner_consent_for_each_unknown(workspace):
         assert len(sent(workspace)) == 4
     next_state = invoke(show)
     assert next_state["unconfirmed"][0]["attempt"] == 2
+    monitored = invoke(watch)["facilitator"]
+    assert monitored["state"] == "unconfirmed" and monitored["attempt"] == 2
+    assert monitored["start_sequence"] == next_state["unconfirmed"][0]["started_seq"]
     interrupted = invoke(usage)
     assert interrupted["states"] == {"unconfirmed": 2} and interrupted["usage_samples"] == 0
     assert interrupted["observations"][0] == first_attempt
@@ -373,6 +381,9 @@ def test_killed_request_needs_fresh_owner_consent_for_each_unknown(workspace):
     assert final == invoke(show) == invoke(cmd + retry)
     assert final["rounds"][0] == first["rounds"][0]
     assert final["facilitation"]["attempt"] == 3
+    monitored = invoke(watch)
+    assert monitored["state"] == "closed" and monitored["round"] == 2
+    assert monitored["facilitator"]["state"] == "returned" and monitored["facilitator"]["attempt"] == 3
     settled = invoke(usage)
     attempts = [row for row in settled["observations"] if row["role"] == "facilitator"]
     assert attempts[:2] == interrupted["observations"]

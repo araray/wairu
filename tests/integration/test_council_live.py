@@ -4,6 +4,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 from tests.integration.test_council_owner import (
     install_provider,
@@ -76,10 +77,16 @@ async def test_live_pause_gates_queued_seats_and_survives_two_continuations(work
         [stream] = council.recorded_councils()
         identifier = stream["id"]
         command = ("pause", identifier, "--round", "1", "--revision", "1", "--seal", "0")
+        watch_args = ("watch", identifier, "--once", "--json")
+        live = await second_terminal(*watch_args)
+        assert live["state"] == "running" and live["coordinator_active"]
+        assert [seat["state"] for seat in live["seats"]] == ["returned", *(["in_progress"] * 3), "pending"]
         pause = await second_terminal(*command)
         assert pause["round"] == 1 and pause["resume_seq"] == 0
         assert pause == await asyncio.to_thread(invoke, ["council", *command])
         assert council.recorded_memo(identifier)["status"] == "paused"
+        fenced = await second_terminal(*watch_args)
+        assert fenced["state"] == "paused" and fenced["seats"] == live["seats"]
         release_first.set()
         first = await initial
         assert first["status"] == "paused" and not first["unconfirmed"]
@@ -87,6 +94,10 @@ async def test_live_pause_gates_queued_seats_and_survives_two_continuations(work
         late = [e["body"] for e in first["events"] if "late_at" in e["body"]]
         assert {r["record"]["seat"] for r in late} == {"two", "three", "four"}
         assert {r["late_at"] for r in late} == {pause["pause_seq"]}
+        retained = await second_terminal(*watch_args)
+        assert retained["state"] == "paused" and not retained["coordinator_active"]
+        assert [seat["state"] for seat in retained["seats"]] == ["returned", *(["late_return"] * 3), "pending"]
+        assert {seat["pause_sequence"] for seat in retained["seats"][1:4]} == {pause["pause_seq"]}
         assert not any(e["kind"] == "round.sealed" for e in first["events"])
         assert "late after pause" in council.format_memo(first)
         trace = inspect_trace(first_trace)
@@ -110,6 +121,9 @@ async def test_live_pause_gates_queued_seats_and_survives_two_continuations(work
         council_id=identifier, pause_seq=again["pause_seq"], retry_unknown_at=None, trace_file=third_trace,
     )
     assert result["status"] == "awaiting_owner"
+    awaiting = await second_terminal(*watch_args)
+    assert awaiting["state"] == "awaiting_owner" and not awaiting["coordinator_active"]
+    assert [(seat["state"], seat["attempt"]) for seat in awaiting["seats"][:2]] == [("returned", 1), ("returned", 3)]
     by_seat = {r["seat"]: r["attempt"] for r in result["seats"]}
     assert by_seat["one"] == 1 and by_seat["two"] == 3
     assert calls.count("one") == 1
@@ -124,6 +138,59 @@ async def test_live_pause_gates_queued_seats_and_survives_two_continuations(work
     assert {row["sequence"] for row in late_rows}.isdisjoint(seal["sealed_seat_sequences"])
     assert len({mark["capture"] for row in timeline["events"] if row["sequence"] in seal["sealed_seat_sequences"]
                 for mark in row["observed_in"]}) > 1
+
+
+async def test_watch_follows_an_ordinary_recorded_council_to_close(workspace, monkeypatch):
+    create, _ = install_provider(workspace)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def make_client(*args):
+        client = await create(*args)
+        generate = client.chat_with_usage
+
+        async def controlled(*args, **kwargs):
+            entered.set()
+            await release.wait()
+            return await generate(*args, **kwargs)
+
+        client.chat_with_usage = controlled
+        return client
+
+    monkeypatch.setattr(print_cmd, "_create_llmcore", make_client)
+    async with asyncio.TaskGroup() as group:
+        run = group.create_task(council.consult_options(
+            question="Private brief", question_file=None, seat=["private-seat=alpha/one", "other-seat=beta/two"], option=["A", "B"],
+            seat_seconds=20, rounds=1, record=True, facilitator=None, budget=None, swarm=None, member=[],
+        ))
+        await asyncio.wait_for(entered.wait(), 10)
+        [stream] = council.recorded_councils()
+        identifier = stream["id"]
+        process = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", "from wairu.cli.main import main; main()", "council", "watch", identifier, "--json",
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            line = await asyncio.wait_for(process.stdout.readline(), 10)
+            assert line, (await process.stderr.read()).decode()
+            live = json.loads(line)
+            assert live["round"] == 1 and live["state"] == "running"
+            assert live["seats"][0]["state"] == "in_progress"
+            session = SimpleNamespace(session_id="unused")
+            snapshot = await council.council_command(session, f"watch {identifier}")
+            assert f"Council {identifier} · round 1 · brief 1 · running" in snapshot
+            assert f"Seat 1 · in progress · attempt 1 · journal #{live['seats'][0]['start_sequence']}" in snapshot
+            release.set()
+            await run
+            output, error = await asyncio.wait_for(process.communicate(), 10)
+            assert process.returncode == 0, error.decode()
+            closed = json.loads(output.splitlines()[-1])
+            assert closed["state"] == "closed" and not closed["coordinator_active"]
+            assert closed["seats"][0]["state"] == "returned" and "returned_at" in closed["seats"][0]
+            assert b"Private brief" not in line + output and b"private-seat" not in line + output
+        finally:
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
 
 
 def test_live_pause_survives_process_death_and_closes_without_voting(workspace, monkeypatch):
