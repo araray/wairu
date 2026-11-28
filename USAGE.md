@@ -3864,6 +3864,13 @@ with `wairu trace prompt PATH ATTEMPT EXCHANGE` in the issuing workspace
 while the retained text is available. The watch stream itself contains
 metadata and selectors.
 
+In AVUI, `/council watch COUNCIL_ID --recorded-captures` reads the current
+capture prefixes. Open `/council timeline COUNCIL_ID --recorded-captures`
+to browse the saved requests across attempts. On a capture or linked provider
+request, press **F4** to open the bound trace. Press **F9** in the trace
+browser to review a retained prompt. The same timeline is available from
+`wairu council timeline COUNCIL_ID --recorded-captures`.
+
 ### Investigate a recorded council across captures
 
 Use `/council timeline COUNCIL_ID` in AVUI to select a saved voter or

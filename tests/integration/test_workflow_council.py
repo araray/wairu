@@ -180,12 +180,14 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
             )
         original = config.read_text()
 
-        def cli(*args, status=0, cut=None, cwd=workspace):
+        def cli(*args, status=0, cut=None, cwd=workspace, json_lines=False):
             child = {**env, **({"COUNCIL_CUT": cut} if cut else {})}
             code, expired, stdout, stderr = fixture.invoke(
                 harness, ["--config", str(config), *args], child, cwd, 45
             )
             assert not expired and code == status, (stdout + stderr).decode(errors="replace")
+            if json_lines:
+                return [json.loads(line) for line in stdout.splitlines()]
             return json.loads(stdout) if stdout else None
 
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "200")["budget_id"]
@@ -274,6 +276,17 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
             assert memo["seats"][0]["pool_spend"]["attempt"] in {row["id"] for row in attempts}
         assert cli("budget", "show", budget, "--attempts")["attempts"] == attempts
         assert len(script.requests) == 5 and decision.read_text() == "Pending\n"
+        [snapshot, *watch] = cli("council", "watch", council, "--recorded-captures", "--once", "--json",
+                                 json_lines=True)
+        assert snapshot["state"] == "closed"
+        trace_states = [row for row in watch if row["type"] == "watch.trace_state"]
+        assert {row["path"] for row in trace_states} == {str(initial_capture), str(recovered_capture)}
+        prepared = [row for row in watch if "context" in row.get("trace", {})]
+        assert len(prepared) == 5
+        assert all(row["link"] == "verified" and row["trace"]["tools"] == 0 for row in prepared)
+        assert {row["round"] for row in prepared if row["participant"] == "facilitator"} == {2}
+        assert "Recorded check passed." not in json.dumps(watch)
+        cli("council", "watch", council, "--recorded-captures", "--once", cwd=tmp_path, status=2)
         captures = (str(initial_capture), str(recovered_capture))
         timeline = cli("trace", "timeline", *captures)
         assert timeline["council_id"] == council

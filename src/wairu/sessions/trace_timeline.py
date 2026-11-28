@@ -586,9 +586,15 @@ def inspect_trace_timeline_command(parts: list[str], *, conversation: str | None
     return inspect_local_timeline(args.paths + args.capture, turn_id=args.turn, parent=conversation)
 
 
-def inspect_local_council_timeline(council_id: str, captures: list[Path] | None = None) -> dict:
-    return inspect_timeline(captures or [], journal=default_journal(), workspace=str(Path.cwd().resolve()),
-                            council_id=council_id)
+def inspect_local_council_timeline(
+    council_id: str, captures: list[Path] | None = None, *, recorded_captures=False,
+) -> dict:
+    journal, workspace = default_journal(), str(Path.cwd().resolve())
+    if recorded_captures:
+        if captures:
+            raise ValueError("Choose either registered captures or explicit capture files")
+        return inspect_registered_council_timeline(journal, workspace, uuid.UUID(council_id).hex)
+    return inspect_timeline(captures or [], journal=journal, workspace=workspace, council_id=council_id)
 
 
 def _format_route(route):

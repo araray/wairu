@@ -6,6 +6,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from tests.integration.test_council_owner import (
     install_provider,
     invoke,
@@ -140,16 +142,22 @@ async def test_live_pause_gates_queued_seats_and_survives_two_continuations(work
                 for mark in row["observed_in"]}) > 1
 
 
-async def test_watch_follows_an_ordinary_recorded_council_to_close(workspace, monkeypatch):
+@pytest.mark.parametrize("recorded_captures", [False, True])
+async def test_watch_follows_an_ordinary_recorded_council_to_close(workspace, monkeypatch, recorded_captures):
     create, _ = install_provider(workspace)
     entered, release = asyncio.Event(), asyncio.Event()
+    trace_path = workspace / "live-council.jsonl" if recorded_captures else None
+    started = 0
 
     async def make_client(*args):
         client = await create(*args)
         generate = client.chat_with_usage
 
         async def controlled(*args, **kwargs):
-            entered.set()
+            nonlocal started
+            started += 1
+            if started == 2:
+                entered.set()
             await release.wait()
             return await generate(*args, **kwargs)
 
@@ -161,12 +169,14 @@ async def test_watch_follows_an_ordinary_recorded_council_to_close(workspace, mo
         run = group.create_task(council.consult_options(
             question="Private brief", question_file=None, seat=["private-seat=alpha/one", "other-seat=beta/two"], option=["A", "B"],
             seat_seconds=20, rounds=1, record=True, facilitator=None, budget=None, swarm=None, member=[],
+            trace_file=trace_path,
         ))
         await asyncio.wait_for(entered.wait(), 10)
         [stream] = council.recorded_councils()
         identifier = stream["id"]
         process = await asyncio.create_subprocess_exec(
             sys.executable, "-c", "from wairu.cli.main import main; main()", "council", "watch", identifier, "--json",
+            *(["--recorded-captures"] if recorded_captures else []),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         )
         try:
@@ -175,17 +185,37 @@ async def test_watch_follows_an_ordinary_recorded_council_to_close(workspace, mo
             live = json.loads(line)
             assert live["round"] == 1 and live["state"] == "running"
             assert live["seats"][0]["state"] == "in_progress"
+            if recorded_captures:
+                trace_rows = []
+                while not trace_rows or trace_rows[-1].get("state") != "following":
+                    record = await asyncio.wait_for(process.stdout.readline(), 10)
+                    line += record
+                    trace_rows.append(json.loads(record))
+                observers = [frame for frame in trace_rows if frame.get("type") == "watch.trace"]
+                assert {frame["seat"] for frame in observers} == {1, 2}
+                assert all(frame["link"] == "verified" for frame in observers)
             session = SimpleNamespace(session_id="unused")
             snapshot = await council.council_command(session, f"watch {identifier}")
             assert f"Council {identifier} · round 1 · brief 1 · running" in snapshot
             assert f"Seat 1 · in progress · attempt 1 · journal #{live['seats'][0]['start_sequence']}" in snapshot
+            if recorded_captures:
+                slash = await council.council_command(session, f"watch {identifier} --recorded-captures")
+                assert f"Round 1 · Seat 1 · Request #{live['seats'][0]['start_sequence']}" in slash
+                timeline = await council.council_timeline_snapshot(f"{identifier} --recorded-captures")
+                [capture] = timeline["captures"]
+                assert capture["path"] == str(trace_path) and not capture["closed"]
+                from_cli = await second_terminal("timeline", identifier, "--recorded-captures")
+                assert from_cli == timeline
             release.set()
             await run
             output, error = await asyncio.wait_for(process.communicate(), 10)
             assert process.returncode == 0, error.decode()
-            closed = json.loads(output.splitlines()[-1])
+            rows = [json.loads(row) for row in output.splitlines()]
+            closed = [row for row in rows if "type" not in row][-1]
             assert closed["state"] == "closed" and not closed["coordinator_active"]
             assert closed["seats"][0]["state"] == "returned" and "returned_at" in closed["seats"][0]
+            if recorded_captures:
+                assert rows[-1]["state"] == "closed" and rows[-1]["type"] == "watch.trace_state"
             assert b"Private brief" not in line + output and b"private-seat" not in line + output
         finally:
             if process.returncode is None:

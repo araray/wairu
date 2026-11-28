@@ -365,16 +365,34 @@ def show(council_id: str) -> None:
 def timeline(
     council_id: str,
     capture: list[Path] | None = typer.Option(None, "--capture", help="Attach a private trace capture."),
+    recorded_captures: bool = typer.Option(
+        False, "--recorded-captures", help="Resolve the council's registered private captures.",
+    ),
     tree: bool = typer.Option(False, "--tree", help="Show a text timeline."),
 ) -> None:
     """Inspect saved council dispatches, votes and transport outcomes."""
     from wairu.sessions.trace_timeline import format_timeline, inspect_local_council_timeline
 
     try:
-        report = inspect_local_council_timeline(council_id, capture)
+        report = inspect_local_council_timeline(council_id, capture, recorded_captures=recorded_captures)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(format_timeline(report) if tree else json.dumps(report, ensure_ascii=False, indent=2))
+
+
+def _format_watch_record(record):
+    from wairu.cli.turn_trace_watch import format_trace_watch
+    from wairu.sessions.council_watch import format_council_watch
+
+    if "type" not in record:
+        return format_council_watch(record)
+    row = format_trace_watch(record)
+    if record["type"] == "watch.trace_state":
+        row += f" · {record['path']}"
+    elif record["link"] == "verified":
+        label = f"Seat {record['seat']}" if record["participant"] == "seat" else "Facilitator"
+        row = f"Round {record['round']} · {label} · {row}"
+    return plain_output(row)
 
 
 @app.command("watch")
@@ -387,23 +405,10 @@ def watch(
     ),
 ) -> None:
     """Monitor the active round, seat requests and provider activity from this workspace."""
-    from wairu.sessions.council_watch import format_council_watch, watch_council
+    from wairu.sessions.council_watch import watch_council
 
     def emit(snapshot):
-        if json_output:
-            typer.echo(json.dumps(snapshot))
-        elif "type" in snapshot:
-            from wairu.cli.turn_trace_watch import format_trace_watch
-
-            row = format_trace_watch(snapshot)
-            if snapshot["type"] == "watch.trace_state":
-                row += f" · {snapshot['path']}"
-            elif snapshot["link"] == "verified":
-                label = f"Seat {snapshot['seat']}" if snapshot["participant"] == "seat" else "Facilitator"
-                row = f"Round {snapshot['round']} · {label} · {row}"
-            typer.echo(plain_output(row))
-        else:
-            typer.echo(format_council_watch(snapshot))
+        typer.echo(json.dumps(snapshot) if json_output else _format_watch_record(snapshot))
 
     try:
         watch_council(default_journal(), str(Path.cwd().resolve()), council_id, emit,
@@ -2395,6 +2400,7 @@ async def council_timeline_snapshot(args):
     with context:
         return await asyncio.to_thread(
             inspect_local_council_timeline, context.params["council_id"], context.params["capture"],
+            recorded_captures=context.params["recorded_captures"],
         )
 
 
@@ -2503,12 +2509,19 @@ async def council_command(
     verb, context = _council_context(tokens)
     with context:
         if verb == "watch":
-            from wairu.sessions.council_watch import council_watch_snapshot, format_council_watch
+            from wairu.sessions.council_watch import watch_council
 
-            snapshot = await asyncio.to_thread(
-                council_watch_snapshot, default_journal(), str(Path.cwd().resolve()), context.params["council_id"],
+            records = []
+            follow_captures = context.params["recorded_captures"]
+            await asyncio.to_thread(
+                watch_council, default_journal(), str(Path.cwd().resolve()), context.params["council_id"],
+                records.append, once=True, recorded_captures=follow_captures,
             )
-            return json.dumps(snapshot, ensure_ascii=True, indent=2) if context.params["json_output"] else format_council_watch(snapshot)
+            if context.params["json_output"]:
+                if follow_captures:
+                    return "\n".join(map(json.dumps, records))
+                return json.dumps(records[0], ensure_ascii=True, indent=2)
+            return "\n".join(map(_format_watch_record, records))
         if verb == "memo":
             return await _memo_in_terminal(default_journal(), str(Path.cwd().resolve()), context.params)
         if verb == "ballots":

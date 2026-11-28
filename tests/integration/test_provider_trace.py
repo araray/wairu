@@ -991,7 +991,9 @@ def test_killed_stream_keeps_observed_http_prefix_and_no_terminal_claim(routes, 
 
     from llmcore.providers.kimi_provider import KimiProvider
     from llmcore.routing.context_manifest import AttemptContextPolicy
+    from typer.testing import CliRunner
 
+    from wairu.cli.main import app
     from wairu.sessions.trace import inspect_trace
 
     if "http_body_observer" not in inspect.signature(AttemptContextPolicy).parameters:
@@ -1004,6 +1006,13 @@ def test_killed_stream_keeps_observed_http_prefix_and_no_terminal_claim(routes, 
     entered = context.Event()
     child = context.Process(target=reviewing_process, args=(config.parent, budget, entered, provider))
     path = config.parent / "killed.jsonl"
+
+    def watch(council):
+        result = CliRunner().invoke(app, ["council", "watch", council, "--recorded-captures", "--once", "--json"])
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert all(secret not in result.stdout for secret in ("Interrupted private question", "offline-fixture"))
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
     child.start()
     try:
         assert entered.wait(15) and child.is_alive()
@@ -1018,6 +1027,19 @@ def test_killed_stream_keeps_observed_http_prefix_and_no_terminal_claim(routes, 
                 break
             assert time.monotonic() < deadline and child.is_alive()
             time.sleep(0.01)
+        [snapshot, *frames] = watch(inspect_trace(path)["council_id"])
+        seat = snapshot["seats"][0]
+        assert seat["state"] == "in_progress"
+        [live] = [frame for frame in frames if frame["type"] == "watch.trace_state"]
+        assert live["state"] == "following" and live["path"] == str(path)
+        wire = [frame for frame in frames if frame.get("trace", {}).get("provider_attempt") == attempt["provider_attempt"]
+                and frame["trace"]["type"] == "provider.transport"]
+        assert {frame["trace"]["http_phase"] for frame in wire} == {"request", "headers", "progress"}
+        assert all(frame["link"] == "verified" and frame["attempt_at"] == seat["start_sequence"]
+                   and frame["seat"] == 1 and frame["round"] == 1 for frame in wire)
+        [selector] = [frame["trace"]["request_text_candidate"] for frame in wire
+                      if "request_text_candidate" in frame["trace"]]
+        assert selector["attempt"] == attempt["provider_attempt"] and selector["exchange"] == 1
     finally:
         if child.is_alive():
             child.kill()
@@ -1026,6 +1048,10 @@ def test_killed_stream_keeps_observed_http_prefix_and_no_terminal_claim(routes, 
     assert row["request"]["state"] == "buffered" and row["response"]["status_code"] == 200
     assert row["response"]["state"] == "unconfirmed" and row["response"]["byte_count"] > 0
     assert "fingerprint" not in row["response"] and not inspect_trace(path)["closed"]
+    [snapshot, *frames] = watch(inspect_trace(path)["council_id"])
+    assert snapshot["seats"][0]["state"] == "unconfirmed"
+    [lost] = [frame for frame in frames if frame["type"] == "watch.trace_state"]
+    assert lost["state"] == "interrupted" and lost["through_trace_seq"] >= live["through_trace_seq"]
     ledger = cli(["budget", "show", budget, "--attempts"])
     assert ledger["held"] > 0
     if hasattr(KimiProvider, "supports_chat_http_observation"):
