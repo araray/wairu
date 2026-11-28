@@ -183,7 +183,8 @@ next_main()
         profile.write_text(profile.read_text().replace("offload_shell_feedback=true", "offload_shell_feedback=false"))
         capture = tmp_path / "resumed.jsonl"
         code, expired, stdout, stderr = fixture.invoke(
-            entry, [*common, "--resume-turn", offload["turn_id"], "--trace-file", str(capture)], env, workspace, 40,
+            entry, [*common, "--resume-turn", offload["turn_id"], "--trace-file", str(capture),
+                    "--trace-context", "--trace-http"], env, workspace, 40,
         )
     assert code == 0 and not expired, (stdout, stderr, script.failures)
     after = [json.loads(line) for line in stdout.splitlines()]
@@ -192,6 +193,19 @@ next_main()
     assert len(script.requests) == 3 and not script.failures
     assert (workspace / "checks").read_text() == "once\n"
     assert inspect_trace(capture)["counts"]["feedback.offloaded"] == 1
+    code, expired, stdout, stderr = fixture.invoke(entry, ["trace", "context", str(capture)], env, workspace, 20)
+    assert code == 0 and not expired, (stdout, stderr)
+    report = json.loads(stdout)
+    assert report["turn_id"] == offload["turn_id"] and report["capture_closed"]
+    [read, finish] = report["attempts"]
+    for row in (read, finish):
+        assert row["adapter_entry_observed"] and row["usage"]["prompt_tokens"] == 20
+        assert row["input"]["estimated_budget"]["final_token_count"] > 0
+        [request] = row["http"]["requests"]
+        assert request["state"] == "buffered" and request["byte_count"] > 0
+    assert finish["transition"]["from_attempt"] == read["number"]
+    assert finish["transition"]["block_changes"]["messages"]["added"] > 0
+    assert needle.encode() not in stdout and not stderr
 
 
 def _invoke(config, args, *, expected=0):

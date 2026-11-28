@@ -1011,6 +1011,12 @@ def inspect_context_diff(path: Path, left: str, right: str, *, against: Path | N
     return compare_contexts(report, left, right, against=other)
 
 
+def inspect_context_progression(path: Path | BinaryIO, *, extent: int | None = None) -> dict:
+    from wairu.sessions.trace_context import context_progression
+
+    return context_progression(inspect_trace(path, extent=extent, include_context=True))
+
+
 def format_trace(summary: dict) -> str:
     state = "closed" if summary["closed"] else "open or interrupted"
     lines = [f"Trace {state} · {summary['missing_events']} missing file events"]
@@ -1124,6 +1130,12 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
         if len(parts) != 2:
             raise ValueError("Use /trace timing FILE")
         return format_trace_timing(inspect_trace_timing(Path(parts[1]).expanduser()))
+    if parts[:1] == ["context"]:
+        from wairu.sessions.trace_context import format_context_progression
+
+        if len(parts) != 2:
+            raise ValueError("Use /trace context FILE")
+        return format_context_progression(inspect_context_progression(Path(parts[1]).expanduser()))
     if parts[:1] == ["explain"]:
         from wairu.sessions.trace_explain import explain_trace_call, format_trace_explanation
 
@@ -1195,7 +1207,8 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
         size = f" · {result['retained']} retained bytes" if "retained" in result else ""
         return f"HTTP {direction} body · attempt {result['attempt']} · exchange {exchange} · {state}{size}"
     if len(parts) != 1:
-        raise ValueError("Usage: /trace FILE, /trace timing FILE, /trace diff FILE LEFT RIGHT [--against OTHER_FILE], "
+        raise ValueError("Usage: /trace FILE, /trace timing FILE, /trace context FILE, "
+                         "/trace diff FILE LEFT RIGHT [--against OTHER_FILE], "
                          "/trace tools FILE [ATTEMPT], "
                          "/trace {ancestry,inputs,http} FILE ATTEMPT, "
                          "/trace effect FILE JOURNAL_SEQUENCE, /trace timeline FILE [FILE ...], "

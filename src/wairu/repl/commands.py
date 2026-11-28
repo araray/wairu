@@ -2021,7 +2021,7 @@ class REPLCommandHandler:
 
     @command(
         "trace", options=("ancestry", "body", "capture", "capture on", "capture http", "capture off", "capture default",
-                          "checkpoint", "diff", "effect", "explain", "find", "http", "http latest", "inputs",
+                          "checkpoint", "context", "context latest", "diff", "effect", "explain", "find", "http", "http latest", "inputs",
                           "latest", "loops", "metrics", "metrics --recent", "note", "notes", "open", "queries", "recent",
                           "timeline", "timing", "tools"),
         help=("Inspect private or shareable traces\n"
@@ -2036,6 +2036,7 @@ class REPLCommandHandler:
               "/trace latest                      Open the most recent capture\n"
               "/trace open CAPTURE_ID             Open a capture from the list\n"
               "/trace diff FILE LEFT RIGHT [--against OTHER_FILE]    Compare prepared inputs\n"
+              "/trace context FILE|latest         Track context and prompt size across attempts\n"
               "/trace explain FILE [CALL]                     Follow a tool call and its receipts\n"
               "/trace loops [FILE | --turn ID]     Inspect repeated tools and saved stalls\n"
               "/trace find FILE [FILE ...] --where CONDITION   Search captured attempts\n"

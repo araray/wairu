@@ -9,7 +9,7 @@ from typer.testing import CliRunner
 from wairu.sessions import trace
 from wairu.sessions.trace import inspect_trace, inspect_trace_command
 from wairu.sessions.trace_ancestry import inspect_ancestry
-from wairu.sessions.trace_context import compare_contexts, format_context_diff, validate_manifest
+from wairu.sessions.trace_context import compare_contexts, context_progression, format_context_diff, validate_manifest
 
 
 def manifest(messages, tools, *, total=None, omitted=None, budget=None, truncated=None):
@@ -184,6 +184,37 @@ def test_default_inspection_omits_fingerprints_and_rejects_unrequested_capture(t
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     with pytest.raises(ValueError, match="opted-in provider trace"):
         inspect_trace(path)
+
+
+def test_context_progression_preserves_missing_and_refused_inputs(tmp_path):
+    from wairu.cli.main import app
+
+    path = tmp_path / "progression.jsonl"
+    write_context_trace(path, preparation=True)
+    runner = CliRunner()
+    tree = runner.invoke(app, ["trace", "context", str(path), "--tree"])
+    assert tree.exit_code == 0, tree.output
+    assert "native tool exchange 2" in tree.stdout
+    assert "Omitted by history budget" in tree.stdout
+    assert tree.stdout.strip() == inspect_trace_command(shlex.join(["context", str(path)]))
+
+    capture = inspect_trace(path, include_context=True)
+    first, last = capture["provider_attempts"]
+    preflight = {"phases": ["resolved", "finished"], "outcome": "failed", "required_input_tokens": 44,
+                 "available_input_tokens": 32}
+    unknown = {"phases": ["resolved"], "outcome": "unconfirmed"}
+    capture["provider_attempts"] = [first, preflight, last, unknown, first]
+    result = context_progression(capture)
+    _, refusal, compared, unavailable, new_baseline = result["attempts"]
+    assert not refusal["adapter_entry_observed"] and refusal["available_input_tokens"] == 32 and "input" not in refusal
+    assert compared["transition"] == {
+        "from_attempt": 1, "estimate_delta": {"max_tokens_for_model": -4096},
+        "block_changes": {"messages": {"removed": 2}, "tools": {"schema_changed": 1}},
+        "source_count_delta": {"tool_exchange": -2},
+    }
+    assert "input" not in unavailable and "transition" not in new_baseline
+    serialized = json.dumps(result)
+    assert all(key not in serialized for key in ("context_manifest", "fingerprint\"", "c" * 32, "d" * 32))
 
 
 def test_cross_capture_diff_reports_observations_without_claiming_equality(tmp_path):

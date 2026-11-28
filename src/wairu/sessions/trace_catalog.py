@@ -58,6 +58,16 @@ class RecordedTrace:
         except OSError:
             raise ValueError(f"Recorded trace {self.binding.run_id} is unavailable at its saved path") from None
 
+    def context(self):
+        from wairu.sessions.trace import inspect_context_progression
+        from wairu.sessions.trace_context import format_context_progression
+
+        try:
+            with open_capture(self.path, binding=self.binding) as (stream, info):
+                return format_context_progression(inspect_context_progression(stream, extent=info.st_size))
+        except OSError:
+            raise ValueError(f"Recorded trace {self.binding.run_id} is unavailable at its saved path") from None
+
     def http(self, attempt: str | None):
         from wairu.sessions.trace_http import format_http, inspect_http
 
@@ -77,8 +87,8 @@ def conversation_trace(
 ) -> str | RecordedTrace | None:
     """Handle conversation lookups, leaving explicit file commands to the regular parser."""
     words = args.split()
-    if words == ["timing", "latest"]:
-        action, params = "timing", []
+    if words in (["timing", "latest"], ["context", "latest"]):
+        action, params = words[0], []
     elif words[:2] == ["http", "latest"]:
         if len(words) > 3:
             raise ValueError("Use /trace http latest [ATTEMPT].")
@@ -104,6 +114,8 @@ def conversation_trace(
                 "Use /trace capture on to capture upcoming recorded Lite turns.")
     if action == "timing":
         return captures[0].timing()
+    if action == "context":
+        return captures[0].context()
     if action == "http":
         return captures[0].http(words[2] if len(words) == 3 else None)
     if action != "recent":

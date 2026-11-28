@@ -3816,6 +3816,17 @@ message roles, native tool request/result links, tool declarations and estimated
 context budgets.
 Fingerprints are private to one file. Prompt and result bodies, schema text,
 tool arguments and raw message or tool-call IDs stay outside the trace.
+
+Use `wairu trace context FILE --tree` or `/trace context FILE` to scan a run's
+observed provider attempts. In chat, `/trace context latest` opens the latest
+capture saved for this conversation. The report places prepared context size and input
+headroom beside provider-reported prompt, completion and cached tokens in JSON.
+With `--trace-http` on the recording, it adds the size of each observed request
+body, including retries. It shows preparation dispositions and bounded changes
+in messages, sources and tool schemas. Measurements without evidence are
+unavailable. A local preflight refusal appears with its required and available
+tokens and leaves the prior input as the comparison baseline. The report
+contains metadata only. Use `trace diff` to inspect a particular pair.
 Only allowlisted built-in tool names appear. Incomplete capture is shown
 explicitly, including unobserved positions and unavailable comparisons.
 

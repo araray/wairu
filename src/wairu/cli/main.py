@@ -597,7 +597,7 @@ def trace(
     import json
     import sqlite3
 
-    from wairu.sessions.trace import inspect_context_diff, inspect_trace
+    from wairu.sessions.trace import inspect_context_diff, inspect_context_progression, inspect_trace
     from wairu.sessions.trace_ancestry import format_ancestry, inspect_ancestry
     from wairu.sessions.trace_bodies import inspect_http_body, prune_http_bodies
     from wairu.sessions.trace_context import format_context_diff
@@ -716,6 +716,11 @@ def trace(
         elif action == "diff" and left is not None and right is not None:
             comparison = inspect_context_diff(path, left, right, against=against)
             typer.echo(format_context_diff(comparison) if tree else json.dumps(comparison, indent=2))
+        elif action == "context" and left is None and right is None:
+            from wairu.sessions.trace_context import format_context_progression
+
+            report = inspect_context_progression(path)
+            typer.echo(format_context_progression(report) if tree else json.dumps(report, indent=2))
         elif action == "tools" and right is None:
             surfaces = inspect_tool_surfaces(read_trace_report(path, include_context=True), left)
             typer.echo(format_tool_surfaces(surfaces) if tree else json.dumps(surfaces, indent=2))
@@ -751,7 +756,7 @@ def trace(
             timeline = inspect_local_timeline(paths, turn_id=turn_id)
             typer.echo(format_timeline(timeline) if tree else json.dumps(timeline, indent=2))
         else:
-            raise ValueError("Choose a trace action such as show, follow, timing, metrics, find, diff, loops, or timeline.")
+            raise ValueError("Choose a trace action such as show, follow, context, timing, metrics, find, diff, or timeline.")
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

@@ -47,6 +47,7 @@ _ACTION_SOURCES = {
     "history_handoff": _HISTORY_SOURCES,
     "item_clipped": {"staged", "active_item", "retrieval"},
 }
+_USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "cached_prompt_tokens")
 
 
 def _count(value):
@@ -425,6 +426,125 @@ def compare_contexts(report, left, right, *, against=None):
                 for side, manifest in (("before", before), ("after", after))
             }
     return result
+
+
+def _context_transition(before, after):
+    old_budget, new_budget = (attempt["context"]["estimated_budget"] for attempt in (before, after))
+    earlier, later = before["context_manifest"], after["context_manifest"]
+    counts = {}
+    for kind in _CAP:
+        comparison = _compare_blocks(
+            earlier[kind], later[kind], messages=kind == "messages",
+            before_sources=_origins(earlier) if kind == "messages" else None,
+            after_sources=_origins(later) if kind == "messages" else None,
+        )
+        counts[kind] = dict(Counter(change for row in comparison["changes"] for change in row["changes"]))
+    source_delta = None
+    if "preparation" in earlier and "preparation" in later:
+        old, new = (manifest["preparation"]["source_counts"] for manifest in (earlier, later))
+        source_delta = {key: new.get(key, 0) - old.get(key, 0) for key in _SOURCE_LABELS
+                        if new.get(key, 0) != old.get(key, 0)}
+    return {
+        "from_attempt": before["number"],
+        "estimate_delta": {key: new_budget[key] - old_budget[key] for key in _BUDGET_LABELS
+                           if key in old_budget and key in new_budget},
+        "block_changes": counts,
+        **({"source_count_delta": source_delta} if source_delta is not None else {}),
+    }
+
+
+def context_progression(report):
+    """Compare observed normalized inputs and pair each with its transport evidence."""
+    rows, prior = [], {}
+    capture = report.get("provider_capture", {})
+    for number, attempt in enumerate(report.get("provider_attempts", ()), 1):
+        item = {"number": number, **{key: attempt[key] for key in (
+            "attempt", "provider_attempt", "provider", "configured_instance", "model", "reported_model",
+            "route_ordinal", "participant", "round", "seat", "darwin_phase", "outcome",
+            "required_input_tokens", "available_input_tokens", "required_context_source",
+        ) if key in attempt}}
+        item["adapter_entry_observed"] = "adapter_entered" in attempt["phases"]
+        item["usage"] = {key: attempt[key] for key in _USAGE_FIELDS if key in attempt}
+        evidence = attempt.get("context")
+        if evidence is not None:
+            item["input"] = evidence
+            budget = evidence["estimated_budget"]
+            if {"available_context_tokens", "final_token_count"} <= budget.keys():
+                item["estimated_headroom"] = budget["available_context_tokens"] - budget["final_token_count"]
+        if (http := attempt.get("http")) is not None:
+            item["http"] = {
+                **{key: http[key] for key in ("status", "missing_observations", "exchange_limit")},
+                "requests": [{"exchange": row["exchange"], **{key: row["request"][key] for key in (
+                    "state", "endpoint", "byte_count",
+                ) if key in row["request"]}} for row in http["exchanges"]],
+            }
+        lane = tuple(attempt.get(key) for key in ("participant", "seat", "brief_revision", "darwin_phase"))
+        # A known preflight refusal never supplied adapter input. Other missing
+        # inputs break the chain, so the next baseline starts at its own attempt.
+        if "required_input_tokens" not in attempt:
+            previous = prior.get(lane)
+            if "context_manifest" in attempt and previous is not None:
+                item["transition"] = _context_transition(previous, attempt)
+            prior[lane] = {**attempt, "number": number} if "context_manifest" in attempt else None
+        rows.append(item)
+    return {
+        "schema": "wairu.trace.context.v1", "run": report["run"], "capture_closed": report["closed"],
+        **({"turn_id": report["turn_id"]} if "turn_id" in report else {}),
+        "context_capture_enabled": report.get("context_comparison", False),
+        "missing_capture_events": report["missing_events"],
+        "missing_provider_observations": capture.get("missing_observations", 0),
+        "unavailable_provider_calls": capture.get("unavailable_calls", []),
+        "attempts": rows,
+    }
+
+
+def format_context_progression(report):
+    state = "closed" if report["capture_closed"] else "open or interrupted"
+    lines = [f"Context progression · capture {state}"]
+    if not report["context_capture_enabled"]:
+        lines.append("Record with --trace-context for preparation and message changes.")
+    if report["missing_capture_events"] or report["missing_provider_observations"]:
+        lines.append(f"Missing observations · {report['missing_capture_events']} capture · "
+                     f"{report['missing_provider_observations']} provider")
+    if report["unavailable_provider_calls"]:
+        lines.append(f"Calls without provider observations · {len(report['unavailable_provider_calls'])}")
+    for row in report["attempts"]:
+        provider = row.get("configured_instance") or row.get("provider") or "unknown provider"
+        lines.append(f"Attempt {row['number']} · host call {row['attempt']} · {provider} · "
+                     f"{row.get('model') or 'unknown model'} · {row['outcome']}")
+        if (required := row.get("required_input_tokens")) is not None:
+            lines.append(f"  Preflight refused · {required:,} required · {row['available_input_tokens']:,} available")
+        elif evidence := row.get("input"):
+            budget = evidence["estimated_budget"]
+            if "final_token_count" in budget:
+                lines.append(f"  Prepared messages · {budget['final_token_count']:,} estimated tokens")
+            if "estimated_headroom" in row:
+                lines.append(f"  Estimated input headroom · {row['estimated_headroom']:,} tokens")
+            if preparation := evidence.get("preparation"):
+                sources = preparation["source_counts"]
+                if sources:
+                    lines.append("  Message sources · " + " · ".join(
+                        f"{_SOURCE_LABELS[key]} {count:,}" for key, count in sources.items()
+                    ))
+                lines.extend(f"  {line}" for line in format_preparation_changes(preparation))
+        else:
+            lines.append("  Preparation evidence unavailable")
+        if transition := row.get("transition"):
+            if (delta := transition["estimate_delta"].get("final_token_count")) is not None:
+                lines.append(f"  Prepared token change from attempt {transition['from_attempt']} · {delta:+,}")
+            for kind, changes in transition["block_changes"].items():
+                if changes:
+                    lines.append(f"  {kind.capitalize()} · " + " · ".join(
+                        f"{count:,} {change.replace('_', ' ')}" for change, count in changes.items()
+                    ))
+        if usage := row["usage"]:
+            parts = (f"{usage[key]:,} {label}" for key, label in zip(
+                _USAGE_FIELDS, ("prompt", "completion", "cached prompt"), strict=True,
+            ) if key in usage)
+            lines.append("  Reported tokens · " + " · ".join(parts))
+        lines.extend(f"  HTTP request {request['exchange']} · {request['byte_count']:,} bytes"
+                     for request in row.get("http", {}).get("requests", ()) if "byte_count" in request)
+    return "\n".join(lines)
 
 
 def format_preparation_changes(preparation):
