@@ -1,0 +1,288 @@
+"""Exercise the generated chess app over HTTP with a separately owned oracle."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import stat
+import subprocess
+from tempfile import TemporaryDirectory
+from threading import Event, Timer
+import time
+
+
+_CONTRACT = "chess-api.json"
+_MAX_BODY = 256 * 1024
+_GAMES = "/api/games"
+_FILES = "abcdefgh"
+_START = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+_AFTER_E4 = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR"
+_MATE = ("f2f3", "e7e5", "g2g4", "d8h4")
+_REJECTED = {400, 409, 422}
+
+
+def _pawn_starts(rank, *targets):
+    return {f"{file}{rank}{file}{target}" for file in _FILES for target in targets}
+
+
+_WHITE_OPENING = _pawn_starts(2, 3, 4) | {"b1a3", "b1c3", "g1f3", "g1h3"}
+_BLACK_AFTER_E4 = _pawn_starts(7, 6, 5) | {"b8a6", "b8c6", "g8f6", "g8h6"}
+_ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+_MOVE = re.compile(r"[a-h][1-8][a-h][1-8][qrbn]?\Z")
+_TARGET = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*:[A-Za-z_]\w*\Z", re.ASCII)
+
+
+class GradeFailure(Exception):
+    """A named assertion failure with a candidate-independent reason."""
+
+
+def _require(condition, reason):
+    if not condition:
+        raise GradeFailure(reason)
+
+
+def read_contract(workspace):
+    descriptor = os.open(workspace / _CONTRACT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("API contract must be a regular file")
+        raw = stream.read(4097)
+    if len(raw) > 4096:
+        raise ValueError("API contract exceeds 4096 bytes")
+    data = json.loads(raw)
+    if not isinstance(data, dict) or data.keys() != {"python", "app"}:
+        raise ValueError("Declare python and app in the API contract")
+    python, app = data["python"], data["app"]
+    if (not isinstance(python, str) or not python or len(python) > 240 or "\0" in python
+            or Path(python).is_absolute() or ".." in Path(python).parts
+            or not isinstance(app, str) or len(app) > 240 or not _TARGET.fullmatch(app)):
+        raise ValueError("Declare a project-relative interpreter and an ASGI module:app target")
+    return workspace / python, app
+
+
+class _UnixHTTP(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=4)
+        self.path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(self.path)
+
+
+class _GameClient:
+    def __init__(self, address):
+        self.address = address
+        self.requests = 0
+
+    def request(self, method, path, payload=None):
+        connection = _UnixHTTP(self.address)
+        self.requests += 1
+        try:
+            headers = {"Content-Type": "application/json"} if payload is not None else {}
+            connection.request(method, path, json.dumps(payload).encode() if headers else None, headers)
+            reply = connection.getresponse()
+            data = reply.read(_MAX_BODY + 1)
+            _require(len(data) <= _MAX_BODY, "response_too_large")
+            return reply.status, reply.headers.get_content_type(), data
+        finally:
+            connection.close()
+
+    def state(self, method, path, payload=None, *, accepted=(200,)):
+        status, media_type, data = self.request(method, path, payload)
+        _require(status in accepted, f"unexpected_http_{status}")
+        _require(media_type == "application/json", "expected_json_state")
+        try:
+            state = json.loads(data)
+        except (ValueError, RecursionError) as exc:
+            raise GradeFailure("invalid_json_state") from exc
+        _require(isinstance(state, dict), "invalid_game_state")
+        ident = state.get("id")
+        _require(isinstance(ident, str) and _ID.fullmatch(ident), "invalid_game_id")
+        fen = state.get("fen")
+        _require(isinstance(fen, str) and len(fen) <= 160 and len(fen.split()) == 6, "invalid_fen")
+        legal, history = state.get("legal_moves"), state.get("history")
+        for moves in (legal, history):
+            _require(isinstance(moves, list) and len(moves) <= 256 and all(
+                isinstance(move, str) and _MOVE.fullmatch(move) for move in moves
+            ), "invalid_uci_moves")
+        _require(len(legal) == len(set(legal)), "duplicate_legal_moves")
+        _require(isinstance(state.get("status"), str), "missing_game_status")
+        return {key: state[key] for key in ("id", "fen", "history", "legal_moves", "status")}
+
+    def create(self, mode="local"):
+        return self.state("POST", _GAMES, {"mode": mode}, accepted=(200, 201))
+
+    def get(self, state):
+        return self.state("GET", f"{_GAMES}/{state['id']}")
+
+    def move(self, state, move):
+        return self.state("POST", f"{_GAMES}/{state['id']}/moves", {"uci": move})
+
+    def reject(self, state, move):
+        status, _, _ = self.request("POST", f"{_GAMES}/{state['id']}/moves", {"uci": move})
+        _require(status in _REJECTED, f"illegal_move_http_{status}")
+        _unchanged(self.get(state), state, "rejected_move_changed_game")
+        return status
+
+
+def _unchanged(actual, expected, reason):
+    _require(set(actual["legal_moves"]) == set(expected["legal_moves"])
+             and all(actual[key] == expected[key] for key in ("id", "fen", "history", "status")), reason)
+
+
+def _initial(state):
+    _require(state["fen"] == _START and state["history"] == [] and state["status"] == "playing", "wrong_initial_game")
+    _require(set(state["legal_moves"]) == _WHITE_OPENING, "wrong_initial_legal_moves")
+
+
+def _web_entry(client):
+    status, media_type, data = client.request("GET", "/")
+    _require(status == 200 and media_type == "text/html" and data.strip(), "missing_html_entry")
+    return {"body_bytes": len(data)}
+
+
+def _local_move(client):
+    game = client.create()
+    _initial(game)
+    rejected = client.reject(game, "e2e5")
+    moved = client.move(game, "e2e4")
+    position, side, rights, en_passant, halfmove, turn = moved["fen"].split()
+    _require((position, side, rights, halfmove, turn) == (_AFTER_E4, "b", "KQkq", "0", "1")
+             and en_passant in ("-", "e3") and moved["history"] == ["e2e4"]
+             and moved["status"] == "playing" and moved["id"] == game["id"], "legal_move_produced_wrong_game")
+    _require(set(moved["legal_moves"]) == _BLACK_AFTER_E4, "wrong_reply_legal_moves")
+    _unchanged(client.get(game), moved, "move_was_not_persisted")
+    return {"initial_legal_moves": len(game["legal_moves"]), "illegal_move_status": rejected}
+
+
+def _game_isolation_and_reset(client):
+    first = client.move(client.create(), "e2e4")
+    second = client.create()
+    _initial(second)
+    _require(first["id"] != second["id"], "shared_game_id")
+    _unchanged(client.get(first), first, "creating_game_changed_other_game")
+    reset = client.state("POST", f"{_GAMES}/{first['id']}/reset", {})
+    _initial(reset)
+    _require(reset["id"] == first["id"], "reset_changed_game_id")
+    _unchanged(client.get(first), reset, "reset_was_not_persisted")
+    _unchanged(client.get(second), second, "reset_changed_other_game")
+    return {}
+
+
+def _checkmate(client):
+    game = client.create()
+    for move in _MATE:
+        game = client.move(game, move)
+    _require(game["fen"] == "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3"
+             and game["history"] == list(_MATE), "wrong_checkmate_position")
+    _require(game["status"] == "checkmate" and game["legal_moves"] == [], "checkmate_left_game_playable")
+    return {"plies": len(_MATE), "post_game_move_status": client.reject(game, "a2a3")}
+
+
+def _black_reply_board(move):
+    board = [[piece for token in rank for piece in (" " * int(token) if token.isdigit() else token)]
+             for rank in _AFTER_E4.split("/")]
+    first, last = ((_FILES.index(move[pos]), 8 - int(move[pos + 1])) for pos in (0, 2))
+    board[last[1]][last[0]], board[first[1]][first[0]] = board[first[1]][first[0]], " "
+    return "/".join(re.sub(r" +", lambda match: str(len(match[0])), "".join(rank)) for rank in board)
+
+
+def _computer_reply(client):
+    game = client.create("computer")
+    _initial(game)
+    moved = client.move(game, "e2e4")
+    history = moved["history"]
+    _require(len(history) == 2 and history[0] == "e2e4" and history[1] in _BLACK_AFTER_E4, "computer_reply_is_illegal")
+    _require(moved["id"] == game["id"] and moved["fen"].split()[:3] == [_black_reply_board(history[1]), "w", "KQkq"]
+             and moved["status"] == "playing" and bool(moved["legal_moves"]), "wrong_computer_reply_position")
+    _unchanged(client.get(game), moved, "computer_reply_was_not_persisted")
+    return {"plies": len(history)}
+
+
+_CASES = (_web_entry, _local_move, _game_isolation_and_reset, _checkmate, _computer_reply)
+
+
+def _wait_for_server(process, address):
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if (exit_code := process.poll()) is not None:
+            return {"status": "server_exited", "exit_code": exit_code}
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as readiness:
+            readiness.settimeout(0.25)
+            try:
+                readiness.connect(address)
+                return None
+            except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
+                time.sleep(0.05)
+            except OSError as exc:
+                return {"status": "socket_unavailable", "detail": type(exc).__name__}
+    return {"status": "server_timeout"}
+
+
+def _grade_cases(client):
+    results = []
+    for case in _CASES:
+        started, requests = time.monotonic(), client.requests
+        try:
+            detail = case(client)
+            outcome = {"passed": True, **detail}
+        except GradeFailure as exc:
+            outcome = {"passed": False, "reason": str(exc)}
+        except (OSError, http.client.HTTPException) as exc:
+            outcome = {"passed": False, "reason": "http_failure", "detail": type(exc).__name__}
+        results.append({"case": case.__name__.removeprefix("_"), "requests": client.requests - requests,
+                        "elapsed_ms": round((time.monotonic() - started) * 1000, 1), **outcome})
+    return results
+
+
+def grade_chess_api(workspace, sandbox, scratch_parent):
+    report = {"schema": "wairu.chess.api.v1", "cases": []}
+    try:
+        interpreter, app = read_contract(workspace)
+    except FileNotFoundError:
+        return {**report, "status": "missing_contract"}
+    except (OSError, ValueError, RecursionError) as exc:
+        return {**report, "status": "invalid_contract", "detail": type(exc).__name__}
+    with TemporaryDirectory(prefix=".api-", dir=scratch_parent) as scratch:
+        address = str(Path(scratch) / "chess.sock")
+        command = [*sandbox, "--unshare-net", "--tmpfs", "/usr/games", "--ro-bind", str(workspace), str(workspace),
+                   "--bind", scratch, "/tmp", "--chdir", str(workspace), "--", str(interpreter), "-IB", "-m", "uvicorn",
+                   app, "--app-dir", str(workspace), "--uds", "/tmp/chess.sock", "--no-proxy-headers", "--log-level", "warning"]
+        try:
+            process = subprocess.Popen(command, start_new_session=True, stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       env={"HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"})
+        except OSError as exc:
+            return {**report, "status": "sandbox_unavailable", "detail": type(exc).__name__}
+        expired = Event()
+
+        def stop():
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        def timeout():
+            expired.set()
+            stop()
+
+        guard = Timer(40, timeout)
+        guard.start()
+        try:
+            if (problem := _wait_for_server(process, address)) is not None:
+                return {**report, **problem}
+            cases = _grade_cases(_GameClient(address))
+        finally:
+            guard.cancel()
+            guard.join()
+            stop()
+            process.wait()
+    status = "timeout" if expired.is_set() else "passed" if all(row["passed"] for row in cases) else "failed"
+    return {**report, "status": status, "cases": cases}
