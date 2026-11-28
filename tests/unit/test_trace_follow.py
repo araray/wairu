@@ -147,3 +147,40 @@ def test_projection_joins_late_http_and_keeps_earlier_transport_evidence():
     latest_exchange = later["provider_attempts"][0]["http"]["exchanges"][0]
     assert [sample["byte_count"] for sample in first_exchange["samples"]] == [10]
     assert [sample["byte_count"] for sample in latest_exchange["samples"]] == [10, 20]
+
+
+async def test_council_watch_drains_one_extent_and_rejects_a_wrong_receipt_and_replaced_capture(tmp_path, monkeypatch):
+    from wairu.sessions.council_watch import watch_council
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+    from wairu.sessions.trace_catalog import index_council_capture
+
+    path = tmp_path / "council.jsonl"
+    workspace = str(tmp_path)
+    journal = SessionJournal(tmp_path / "journal")
+    writer = JournalWriter(journal, workspace, "operator", "council")
+    await writer.record("open", "council.opened", {"roster": [{"seat": "private-seat"}, {"seat": "second-seat"}]})
+    start = await writer.record("start", "seat.started", {"round": 1, "seat": "private-seat"})
+    trace = TraceRecorder(path, council_id=writer.id, provider_attempts=True)
+    index_council_capture(writer, trace)
+    trace.council_event("seat.started", number=1, ordinal=2, journal_seq=start)
+    trace.provider_options(lambda: None, participant="seat", round=1, brief_revision=1, seat=1, attempt=1)
+    trace.close(0)
+
+    monkeypatch.setattr("wairu.sessions.trace_follow._RECORDS_PER_POLL", 2)
+    frames = []
+    watch_council(journal, workspace, writer.id, frames.append, once=True, recorded_captures=True)
+    [snapshot] = [row for row in frames if "type" not in row]
+    assert snapshot["seats"][0]["start_sequence"] == start
+    [observation] = [row for row in frames if row.get("type") == "watch.trace"]
+    assert observation["trace"]["type"] == "provider.unavailable"
+    assert observation["link"] == "unavailable" and "attempt_at" not in observation
+    assert [row["state"] for row in frames if row.get("type") == "watch.trace_state"] == ["catching up", "closed"]
+    assert "private-seat" not in json.dumps(frames)
+
+    moved = path.rename(tmp_path / "moved.jsonl")
+    path.write_bytes(moved.read_bytes())
+    path.chmod(0o600)
+    frames.clear()
+    watch_council(journal, workspace, writer.id, frames.append, once=True, recorded_captures=True)
+    [snapshot, replaced] = frames
+    assert replaced["type"] == "watch.trace_state" and replaced["state"] == "unavailable"

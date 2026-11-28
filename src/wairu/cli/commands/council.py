@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 import typer
 
+from wairu.host.job_access import plain_output
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.sessions.council import (
     Seat,
@@ -89,6 +90,7 @@ from wairu.sessions.swarm_reads import read_confirmation_label, read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_view import parse_worker_result_selector, select_worker_attempt
 from wairu.sessions.trace import TraceRecorder
+from wairu.sessions.trace_catalog import index_council_capture
 from wairu.sessions.worktree_advice import (
     WORKTREE_REVIEW_OPTIONS,
     WORKTREE_REVIEW_QUESTION,
@@ -379,16 +381,33 @@ def timeline(
 def watch(
     council_id: str,
     once: bool = typer.Option(False, "--once", help="Read one snapshot and return."),
-    json_output: bool = typer.Option(False, "--json", help="Emit one JSON line per changed snapshot."),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON Lines for snapshots and trace activity."),
+    recorded_captures: bool = typer.Option(
+        False, "--recorded-captures", help="Follow provider and context metadata in registered private captures.",
+    ),
 ) -> None:
     """Monitor the active round, seat requests and provider activity from this workspace."""
     from wairu.sessions.council_watch import format_council_watch, watch_council
 
     def emit(snapshot):
-        typer.echo(json.dumps(snapshot) if json_output else format_council_watch(snapshot))
+        if json_output:
+            typer.echo(json.dumps(snapshot))
+        elif "type" in snapshot:
+            from wairu.cli.turn_trace_watch import format_trace_watch
+
+            row = format_trace_watch(snapshot)
+            if snapshot["type"] == "watch.trace_state":
+                row += f" · {snapshot['path']}"
+            elif snapshot["link"] == "verified":
+                label = f"Seat {snapshot['seat']}" if snapshot["participant"] == "seat" else "Facilitator"
+                row = f"Round {snapshot['round']} · {label} · {row}"
+            typer.echo(plain_output(row))
+        else:
+            typer.echo(format_council_watch(snapshot))
 
     try:
-        watch_council(default_journal(), str(Path.cwd().resolve()), council_id, emit, once=once)
+        watch_council(default_journal(), str(Path.cwd().resolve()), council_id, emit,
+                      once=once, recorded_captures=recorded_captures)
     except KeyboardInterrupt:
         raise typer.Exit(130) from None
     except (OSError, ValueError, sqlite3.Error) as exc:
@@ -1414,6 +1433,8 @@ async def _close_council(writer, report, trace_file, *, trace_context=False, tra
     ) if trace_file else None
     code = 1
     try:
+        if trace:
+            await asyncio.to_thread(index_council_capture, writer, trace)
         await writer.record("memo", "council.closed", report)
         code = council_exit_code(report)
         if trace:

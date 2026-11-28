@@ -27,7 +27,7 @@ _FOLLOW_NUMBERS = (
     "observation_sequence", "observed_ns", "dropped_before", "messages", "tools", "prompt_tokens",
     "completion_tokens", "cached_prompt_tokens", "chunks", "status_code", "required_input_tokens",
     "available_input_tokens", "http_sequence", "http_dropped_before", "http_elapsed_ns", "exchange", "byte_count",
-    "fragments",
+    "fragments", "ordinal", "late_at",
 )
 
 
@@ -224,6 +224,10 @@ def _follow_record(row, projection):
                 "attempt": frame["provider_attempt"], "exchange": frame["exchange"],
                 "expires_at": projection.retention["expires_at"],
             }
+    if projection.council_id and kind.startswith("provider."):
+        frame["participant"] = row["participant"]
+    elif projection.council_id and "status" in row:
+        frame["status"] = row["status"]
     return frame
 
 

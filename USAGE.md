@@ -3830,6 +3830,7 @@ from the same workspace in another terminal.
 wairu council watch COUNCIL_ID
 wairu council watch COUNCIL_ID --json
 wairu council watch COUNCIL_ID --once --json
+wairu council watch COUNCIL_ID --recorded-captures
 ```
 
 The monitor shows the round, brief revision, owner boundary, and each roster
@@ -3846,6 +3847,22 @@ press Ctrl-C. `/council watch COUNCIL_ID` reads one snapshot in AVUI and the
 classic REPL. The monitor uses roster ordinals and omits the brief, options,
 evidence, seat names, and ballot contents. Use the private timeline below for
 history across rounds or attempts.
+
+Start a recorded council with `--trace-file PATH --trace-context --trace-http`
+to watch provider attempts and retries, prepared message and tool counts, input
+token estimates, HTTP status, response progress, and usage where available.
+`--recorded-captures` also follows captures registered by traced workflows.
+The JSON stream includes `watch.trace` events and `watch.trace_state` events.
+A verified provider event identifies the round, brief revision, roster slot,
+attempt, and exact request receipt. After a coordinator dies, the watcher
+shows the last intact capture prefix as interrupted and keeps watching for a
+new capture when the council resumes.
+
+With `--trace-http-bodies MINUTES`, a buffered outbound request can include
+a prompt selector in the watch stream. Use the capture path and selector
+with `wairu trace prompt PATH ATTEMPT EXCHANGE` in the issuing workspace
+while the retained text is available. The watch stream itself contains
+metadata and selectors.
 
 ### Investigate a recorded council across captures
 

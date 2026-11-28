@@ -8,6 +8,7 @@ from time import sleep
 from wairu.host.job_access import plain_output
 from wairu.sessions.council_decision import active_seats, terminal_seal
 from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
+from wairu.sessions.council_trace_watch import CouncilTraceWatch
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.recorded_provider import provider_activity_fields, provider_outcomes_for_turn_in
 from wairu.sessions.trace_council_timeline import COUNCIL_LABELS, CouncilTimeline
@@ -66,7 +67,10 @@ def _participant_activity(entries, providers, times, number, revision, active):
 
 def council_watch_snapshot(journal, workspace, council_id):
     """Return metadata for one council in the current workspace without taking its lease."""
-    stream = uuid.UUID(council_id).hex
+    return _read_watch(journal, workspace, uuid.UUID(council_id).hex)[0]
+
+
+def _read_watch(journal, workspace, stream):
     with journal.transaction() as db:
         db.execute("BEGIN")
         header = db.execute("SELECT parent FROM streams WHERE workspace=? AND category='council' AND id=?",
@@ -105,16 +109,30 @@ def council_watch_snapshot(journal, workspace, council_id):
         snapshot["facilitator"] = facilitator
     elif opened.get("facilitator") and number > 1:
         snapshot["facilitator"] = pending
-    return snapshot
+    return snapshot, timeline.entries
 
 
-def watch_council(journal, workspace, council_id, emit, *, once=False):
+def watch_council(journal, workspace, council_id, emit, *, once=False, recorded_captures=False):
+    stream = uuid.UUID(council_id).hex
+    traces = CouncilTraceWatch(journal, workspace, stream) if recorded_captures else None
     previous = None
     while True:
-        snapshot = council_watch_snapshot(journal, workspace, council_id)
-        if snapshot != previous:
+        if traces:
+            traces.read(fixed=once)
+        # Producer records the dispatch receipt before its trace frame. Read
+        # the journal after the files so even a new live frame can be linked.
+        snapshot, entries = _read_watch(journal, workspace, stream)
+        if snapshot != previous and (previous is None or not once):
             emit(snapshot)
-        if once or snapshot["state"] == "closed":
+        if traces:
+            traces.publish(entries, emit)
+            newly_closed = not once and snapshot["state"] == "closed" and (
+                previous is None or previous["state"] != "closed"
+            )
+            if traces.backlog or newly_closed:
+                previous = snapshot
+                continue
+        if once or (snapshot["state"] == "closed" and not (traces and traces.active)):
             return
         previous = snapshot
         sleep(1)

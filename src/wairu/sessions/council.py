@@ -65,6 +65,7 @@ from wairu.sessions.spending import BudgetGuard, BudgetLedger, require_guarded_c
 from wairu.sessions.swarm_routes import canonical_worker_route, pool_grant, split_worker_route, worker_grant
 from wairu.sessions.swarm_scheduling import MemberSchedule, RouteScheduler, SchedulePaused
 from wairu.sessions.trace import TraceRecorder
+from wairu.sessions.trace_catalog import index_council_capture
 from wairu.sessions.workflow_council_binding import (
     WORKFLOW_EVIDENCE_GUIDANCE, require_council_open, require_parent,
 )
@@ -1254,6 +1255,8 @@ async def deliberate(
                 "system_sha256": hashlib.sha256(system.encode()).hexdigest(),
             },
         )
+    if trace and writer and not workflow_effect:
+        await asyncio.to_thread(index_council_capture, writer, trace)
     history = []
     limit = asyncio.Semaphore(3)
     owner_prefix = f"revision/{revision}/" if owner_review else ""

@@ -153,6 +153,16 @@ def format_trace_watch(record):
         parts.append(f"HTTP {frame['status_code']}")
     if "byte_count" in frame:
         parts.append(f"{frame['byte_count']:,} bytes")
+    if outcome := frame.get("outcome"):
+        parts.append(outcome.replace("_", " "))
+    for key, label in (("observed_ns", "provider"), ("http_elapsed_ns", "HTTP")):
+        if key in frame:
+            parts.append(f"{label} +{frame[key] / 1e6:,.1f} ms")
+    parts.extend(f"{frame[key]:,} {label}" for key, label in (
+        ("prompt_tokens", "input tokens"), ("completion_tokens", "output tokens"),
+        ("cached_prompt_tokens", "cached input tokens"),
+        ("required_input_tokens", "required input tokens"), ("available_input_tokens", "available input tokens"),
+    ) if key in frame)
     if candidate := frame.get("request_text_candidate"):
         parts.append(f"Prompt selector {candidate['attempt']} {candidate['exchange']}")
     if context := frame.get("context"):

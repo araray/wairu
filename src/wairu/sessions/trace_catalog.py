@@ -82,19 +82,41 @@ def index_worker_capture(receipts, path, recorder, worker):
         logger.warning("Could not index private worker trace (%s)", type(exc).__name__)
 
 
+def _append_council_capture(db, writer, recorder):
+    if writer.category != "council" or recorder.council_id != writer.id:
+        raise ValueError("Trace capture has a different council scope")
+    run, device, inode = recorder.capture_identity()
+    writer.journal.append_in_transaction(
+        db, stream=run, workspace=writer.workspace, parent=writer.id, category=_COUNCIL_CATEGORY,
+        expected_tail=0, command="open", kind=_OPENED,
+        body={"path": str(recorder.path), "device": device, "inode": inode},
+    )
+
+
+def index_council_capture(writer, recorder):
+    """Register a private file after a native council's opening is durable."""
+    try:
+        with writer.journal.transaction(write=True) as db:
+            opened = db.execute("""
+                SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+                WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='council'
+                  AND e.kind='council.opened'
+            """, (writer.id, writer.workspace, writer.parent)).fetchone()
+            if opened is None:
+                raise ValueError("Trace capture has no recorded council opening")
+            _append_council_capture(db, writer, recorder)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        logger.warning("Could not index private council trace (%s)", type(exc).__name__)
+
+
 def index_workflow_council_capture(writer, effect, recorder):
     """Register a private file under the approved workflow's native council."""
     from wairu.sessions.workflow_council_binding import require_parent
 
     try:
-        run, device, inode = recorder.capture_identity()
         with writer.journal.transaction(write=True) as db:
             require_parent(db, writer, effect)
-            writer.journal.append_in_transaction(
-                db, stream=run, workspace=writer.workspace, parent=writer.id, category=_COUNCIL_CATEGORY,
-                expected_tail=0, command="open", kind=_OPENED,
-                body={"path": str(recorder.path), "device": device, "inode": inode},
-            )
+            _append_council_capture(db, writer, recorder)
     except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
         logger.warning("Could not index private workflow council trace (%s)", type(exc).__name__)
 
