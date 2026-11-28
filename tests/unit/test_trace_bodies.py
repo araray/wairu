@@ -1,5 +1,6 @@
 """Verify independent body retention reservations and byte-prefix integrity."""
 
+import json
 import time
 from threading import Event
 from types import SimpleNamespace
@@ -165,3 +166,24 @@ def test_retention_declines_body_storage_when_the_reaper_cannot_start(tmp_path, 
 
     assert not writer._thread.is_alive()
     assert not (bodies._workspace_root(state=state) / writer.run).exists()
+
+
+def test_prompt_excerpts_only_show_bounded_text_from_complete_requests(monkeypatch):
+    from wairu.sessions import trace_prompts
+
+    receipt = {"state": "complete", "attempt": 2, "exchange": 1, "expires_at": int(time.time()) + 60}
+    body = {"instructions": "Retained developer rule", "input": [
+        {"role": "user", "content": [{"type": "input_image", "image_url": "private image payload"},
+                                    {"type": "input_text", "text": "Visible\x1b[31m\u202e"}]},
+        *({"role": "assistant", "content": "middle message"} for _ in range(24)),
+        {"role": "tool", "content": "BEGIN" + "x" * 999 + "END", "arguments": "hidden arguments"},
+    ], "tools": [{"name": "private schema"}]}
+    monkeypatch.setattr(trace_prompts, "_load_http_body", lambda *_args, **_kwargs: (receipt, json.dumps(body).encode()))
+    result = trace_prompts.inspect_retained_prompt("fixture", "2", 1, expected_run="capture")
+    text = trace_prompts.format_retained_prompt(result)
+    assert result["state"] == "readable" and result["omitted_messages"] == 3
+    assert result["messages"][0]["role"] == "developer" and result["messages"][-1]["role"] == "tool"
+    assert "Visible\\u001b[31m\\u202e" in text and "BEGIN" in text and "END" in text and "… text excerpt …" in text
+    assert all(secret not in text for secret in ("private image payload", "hidden arguments", "private schema", "\x1b"))
+    receipt["state"] = "prefix"
+    assert trace_prompts.inspect_retained_prompt("fixture", "2", 1, expected_run="capture")["state"] == "prefix"

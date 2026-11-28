@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import time
 from pathlib import Path
 
 from avui.core import Visibility
@@ -29,6 +30,7 @@ from wairu.sessions.trace_follow import TraceFollower, TraceSourceChanged, open_
 from wairu.sessions.trace_http import format_http, inspect_http
 from wairu.sessions.trace_links import describe_effect_link, format_effect_link, inspect_effect_link
 from wairu.sessions.trace_notes import add_trace_note, format_note_checkpoint, inspect_note_checkpoint, list_trace_notes
+from wairu.sessions.trace_prompts import format_retained_prompt, inspect_retained_prompt
 from wairu.sessions.trace_timing import TraceTiming, format_trace_timing
 from wairu.sessions.trace_tool_calls import describe_tool_call, tool_call_timings
 from wairu.sessions.trace_tools import format_attempt_tools
@@ -215,6 +217,8 @@ class TraceBrowser(Stack):
         self.detail_attempt: tuple[str, str | None] | None = None
         self.detail_tool: str | None = None
         self.detail_overview: str | None = None
+        self.prompt_selection: tuple[str, int] | None = None
+        self.prompt_expiry: asyncio.TimerHandle | None = None
         self.follow_task: asyncio.Task | None = None
         self.lookup: asyncio.Task | None = None
         self.router = None
@@ -274,6 +278,7 @@ class TraceBrowser(Stack):
             self.follow_task.cancel()
         if self.lookup is not None:
             self.lookup.cancel()
+        self._dismiss_prompt()
         if self.key_handler is not None:
             self.router.remove_handler(self.key_handler)
             self.key_handler = None
@@ -289,12 +294,15 @@ class TraceBrowser(Stack):
             try:
                 update = await asyncio.to_thread(follower.poll, include_timing=self.detail_overview == "timing")
             except TraceSourceChanged:
+                self._dismiss_prompt()
                 self._set_follow_state("source changed")
                 return
             except OSError:
+                self._dismiss_prompt()
                 self._set_follow_state("source unavailable")
                 return
             except ValueError:
+                self._dismiss_prompt()
                 self._set_follow_state("invalid source")
                 return
             if update.report is not None:
@@ -329,8 +337,16 @@ class TraceBrowser(Stack):
         if self.notes is not None or not isinstance(payload, dict):
             return
         if payload.get("key") == "Esc":
-            self.close()
+            if self.prompt_selection:
+                self.activate(self.prompt_selection[0])
+            else:
+                self.close()
             context.mark_handled()
+        elif (payload.get("key") == "F9" and self._has_prompt()
+              and (key := self.selection.cursor_key) in self.attempt_indices):
+            self._select_prompt(key)
+            context.mark_handled()
+            context.prevent_default()
         elif (payload.get("key") == "F7" and self.path is not None and self.checkpoint is not None
               and not self.portable and (key := self.selection.cursor_key) in self.attempt_indices):
             base = self.detail_attempt[1] if self.detail_attempt and self.detail_attempt[0] == key else None
@@ -342,6 +358,7 @@ class TraceBrowser(Stack):
             if self.lookup is not None:
                 self.lookup.cancel()
                 self.lookup = None
+            self._dismiss_prompt()
             self.detail_attempt = self.detail_tool = None
             self.detail_overview = "context" if payload["key"] == "F5" else "timing"
             self._show_overview()
@@ -351,6 +368,7 @@ class TraceBrowser(Stack):
               and (index := self.attempt_indices.get(self.selection.cursor_key)) is not None):
             if self.lookup is not None:
                 self.lookup.cancel()
+            self._dismiss_prompt()
             self.detail_attempt = None
             self.detail_tool = None
             self.detail_overview = None
@@ -362,6 +380,8 @@ class TraceBrowser(Stack):
     def _open_notes(self, key, base, checkpoint):
         if self.tree is None or self.notes is not None or key not in self.attempt_indices:
             return
+        if self.prompt_selection:
+            self.activate(key)
         index = self.attempt_indices[key]
         evidence = (base.removeprefix("attempt:"),) if base else ()
         heading = f"Attempt {index + 1}"
@@ -454,10 +474,66 @@ class TraceBrowser(Stack):
             prompt = "F5 context · " + prompt
         if self.path is not None and not self.portable and self.attempts:
             prompt = "F7 notes · " + prompt
+        if self._has_prompt():
+            action = "F9 next request · Esc attempt" if self.prompt_selection else "F9 request text"
+            prompt = f"{action} · {prompt}"
         self.instructions.set_text(prompt)
 
     def _has_timing(self):
         return not self.portable and (self.follow_state is not None or "timing" in self.report or "timing_error" in self.report)
+
+    def _has_prompt(self):
+        return self.path is not None and not self.portable and bool(self.report.get("http_bodies"))
+
+    def _select_prompt(self, key):
+        attempt = self.attempts[self.attempt_indices[key]]
+        requests = [row["exchange"] for row in reversed(attempt.get("http", {}).get("exchanges", ()))
+                    if row["request"]["state"] == "buffered"] or [1]
+        exchange = requests[0]
+        if self.prompt_selection and self.prompt_selection[0] == key and self.prompt_selection[1] in requests:
+            exchange = requests[(requests.index(self.prompt_selection[1]) + 1) % len(requests)]
+        if self.lookup is not None:
+            self.lookup.cancel()
+        self._dismiss_prompt()
+        self.detail_attempt = self.detail_tool = self.detail_overview = None
+        self.prompt_selection = key, exchange
+        self._instructions()
+        self._set_detail("Reading the retained request…")
+        self.lookup = asyncio.create_task(self._read_prompt(attempt["provider_attempt"], exchange, self.report["run"]))
+
+    async def _read_prompt(self, attempt, exchange, run):
+        try:
+            report = await asyncio.to_thread(
+                inspect_retained_prompt, self.path.expanduser(), attempt, exchange, expected_run=run,
+            )
+            self._set_detail(format_retained_prompt(report))
+            if report["state"] == "readable":
+                self._check_prompt_expiry(report["expires_at"])
+        except (OSError, ValueError, RuntimeError) as exc:
+            self._set_detail(plain_output(str(exc)))
+        finally:
+            if self.lookup is asyncio.current_task():
+                self.lookup = None
+
+    def _check_prompt_expiry(self, expires_at):
+        remaining = expires_at - time.time()
+        if remaining <= 0:
+            self.prompt_expiry = None
+            self._set_detail("Private request text expired.")
+        else:
+            self.prompt_expiry = asyncio.get_running_loop().call_later(min(remaining, 1), self._check_prompt_expiry, expires_at)
+
+    def _dismiss_prompt(self):
+        if self.prompt_expiry is not None:
+            self.prompt_expiry.cancel()
+            self.prompt_expiry = None
+        if self.prompt_selection is not None:
+            self.prompt_selection = None
+            if self.lookup is not None:
+                self.lookup.cancel()
+                self.lookup = None
+            self._set_detail("")
+            self._instructions()
 
     def _show_overview(self, *, reset_scroll=True):
         if self.detail_overview == "context":
@@ -537,6 +613,7 @@ class TraceBrowser(Stack):
             self._instructions()
 
     def activate(self, key):
+        self._dismiss_prompt()
         if self.lookup is not None:
             self.lookup.cancel()
             self.lookup = None

@@ -2569,6 +2569,68 @@ async def test_follow_updates_the_selected_tool_call_timing(tmp_path):
         await run
 
 
+async def test_prompt_browser_reads_selected_exchanges_and_clears_expired_text(tmp_path, monkeypatch):
+    import time
+
+    from avui.runtime import Event
+
+    from wairu.sessions.trace import TraceRecorder
+
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "captured.jsonl"
+    recorder = TraceRecorder(path, provider_attempts=True, trace_http_bodies=1)
+    scope = {"attempt": 1, "provider_request": "a" * 32, "provider_attempt": "b" * 32}
+    recorder._event("provider.observation", **scope, phase="adapter_entered", streaming=False,
+                    provider="deepseek", model="fixture", route_ordinal=1, observation_sequence=1,
+                    observed_ns=1, dropped_before=0, http_observation="enabled")
+    for exchange, text in enumerate(("Original request fixture", "Second request fixture"), 1):
+        data = json.dumps({"messages": [{"role": "user", "content": text}]}).encode()
+        recorder._event("provider.transport", **scope, http_phase="request", http_sequence=exchange,
+                        http_dropped_before=0, http_elapsed_ns=exchange, exchange=exchange,
+                        byte_count=len(data), fragments=1, endpoint="chat_completions")
+        binding = {"attempt_id": scope["provider_attempt"], "exchange": exchange, "direction": "request"}
+        recorder._http_bodies.submit(SimpleNamespace(**binding, offset=0, data=data, outcome=None))
+        recorder._http_bodies.submit(SimpleNamespace(**binding, offset=len(data), data=None, outcome="buffered"))
+    await recorder.aclose(0)
+    clock = [time.time()]
+    monkeypatch.setattr("wairu.tui.trace_browser.time", SimpleNamespace(time=lambda: clock[0]))
+    backend = HeadlessBackend(HeadlessConfig(Size(95, 24)))
+    host = WairuAvui(ReviewSession(), backend)
+    run = asyncio.create_task(host.run())
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.composer.set_text("pending.py")
+        assert host.composer.submit()
+        await wait_for(lambda: "/allow 1" in backend.plain_text())
+        host.composer.set_text(f'/trace browse "{path}"')
+        assert host.composer.submit()
+        await wait_for(lambda: host.trace_browser is not None)
+        browser = host.trace_browser
+
+        def key(name):
+            host.surface.tree.router.dispatch_input(Event("input.key.pressed", source="test", payload={"key": name}))
+
+        key("F9")
+        await wait_for(lambda: "Second request fixture" in browser.details.export_text)
+        assert "exchange 2" in browser.details.export_text
+        key("F9")
+        await wait_for(lambda: "Original request fixture" in browser.details.export_text)
+        assert "Second request fixture" not in browser.details.export_text
+        clock[0] += 120
+        await wait_for(lambda: "Private request text expired." in browser.details.export_text)
+        key("Esc")
+        await wait_for(lambda: browser.prompt_selection is None)
+        key("Esc")
+        await wait_for(lambda: host.trace_browser is None and "/allow 1" in backend.plain_text())
+        host.composer.set_text("/allow 1")
+        assert host.composer.submit()
+        await wait_for(lambda: "Approved." in backend.plain_text())
+        assert "Original request fixture" not in backend.plain_text()
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_follow_keeps_effect_cursor_across_pages_and_rejects_replacement(tmp_path, monkeypatch):
     from wairu.sessions.journal import SessionJournal
 

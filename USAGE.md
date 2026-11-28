@@ -4110,6 +4110,13 @@ it creates a new mode-0600 file for a verified range of at most 16 KiB. That
 copy has its own lifetime. `/trace body FILE ATTEMPT EXCHANGE DIRECTION`
 reports body status in either composer.
 
+In AVUI, open `/trace browse FILE` or `/trace follow FILE`, highlight an attempt,
+and press F9 to read text from its private retained request. F9 starts with the
+latest observed exchange and cycles through earlier ones. Esc returns to the
+attempt detail. The preview shows message roles and bounded text excerpts.
+Tool arguments, schemas, and media payloads are excluded. The view clears on
+expiry or when you leave it, and it keeps the active approval in place.
+
 For a worker, use the capture file and provider-attempt number shown in the
 swarm timeline. An adopted reply points to the original capture and its
 expiration time. A new provider request during recovery has its own capture.

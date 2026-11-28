@@ -378,22 +378,28 @@ def _read_body(path, direction):
         return receipt, data
 
 
-def inspect_http_body(path, selector, exchange, direction, *, output=None, offset=0, limit=RANGE_LIMIT):
+def _load_http_body(path, selector, exchange, direction, *, expected_run=None):
     from wairu.sessions.trace import inspect_trace
 
     with os.fdopen(os.open(path, os.O_RDONLY | _OPEN), "rb") as stream:
         info = _private_file(stream.fileno())
-        trace = inspect_trace(stream)
+        trace = inspect_trace(stream, extent=info.st_size)
+    if expected_run is not None and trace["run"] != expected_run:
+        raise ValueError("The selected trace capture changed")
     if (policy := trace.get("http_bodies")) is None:
         raise ValueError("The trace has no HTTP body retention policy")
     number, attempt = _select_attempt(trace.get("provider_attempts", ()), selector)
     name = _body_name(attempt["provider_attempt"], exchange, direction)
     result = {"attempt": number, "exchange": exchange, "direction": direction, "expires_at": policy["expires_at"]}
+
+    def unavailable(state):
+        return {**result, "state": state}, None
+
     if time.time() >= policy["expires_at"]:
-        return _no_body(result, "expired", output)
+        return unavailable("expired")
     http = attempt.get("http", {})
     if http.get("status") == "unsupported":
-        return _no_body(result, "unsupported", output)
+        return unavailable("unsupported")
     observed = next((row for row in http.get("exchanges", ()) if row["exchange"] == exchange), None)
     if direction == "response" and observed:
         result.update({key: observed["response"][key] for key in ("content_encoding", "response_mode")
@@ -402,33 +408,33 @@ def inspect_http_body(path, selector, exchange, direction, *, output=None, offse
         run = _workspace_root() / trace["run"]
         _private_directory(run)
         if _read_binding(run) != {"device": info.st_dev, "inode": info.st_ino, "expires_at": policy["expires_at"]}:
-            return _no_body(result, "different_trace", output)
+            return unavailable("different_trace")
     except FileNotFoundError:
-        return _no_body(result, "capture_unavailable", output)
+        return unavailable("capture_unavailable")
     try:
         receipt, data = _read_body(run / name, direction)
     except FileNotFoundError:
         state = "unobserved" if observed is None else (
             "unsealed" if direction == "response" and observed[direction]["state"] == "unconfirmed" else "not_retained"
         )
-        return _no_body(result, state, output)
+        return unavailable(state)
     if time.time() >= policy["expires_at"]:
-        return _no_body(result, "expired", output)
+        return unavailable("expired")
     complete = receipt["outcome"] in ("buffered", "eof") and receipt["gap"] is None
     status = "complete" if complete else "prefix" if data else "unavailable"
     result.update(receipt, state=status)
+    return result, data
+
+
+def inspect_http_body(path, selector, exchange, direction, *, output=None, offset=0, limit=RANGE_LIMIT):
+    result, data = _load_http_body(path, selector, exchange, direction)
     if output is not None:
-        if status == "unavailable":
-            return _no_body(result, status, output)
+        if data is None or result["state"] == "unavailable":
+            status = result["state"].replace("_", " ")
+            raise ValueError(f"HTTP body {status}")
         if not (0 <= offset < len(data) or offset == len(data) == 0) or not 1 <= limit <= RANGE_LIMIT:
             raise ValueError("The HTTP body range is outside the retained bytes or read limit")
         selected = data[offset:offset + limit]
         _publish(output, None, selected)
         result.update(offset=offset, written=len(selected))
     return result
-
-
-def _no_body(result, state, output):
-    if output is not None:
-        raise ValueError(f"HTTP body {state.replace('_', ' ')}")
-    return {**result, "state": state}

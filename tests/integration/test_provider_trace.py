@@ -1074,6 +1074,7 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     from wairu.cli.main import app
     from wairu.sessions import trace_bodies
     from wairu.sessions.journal import default_journal
+    from wairu.sessions.trace_prompts import inspect_retained_prompt
 
     if "http_body_observer" not in inspect.signature(AttemptContextPolicy).parameters:
         pytest.skip("requires llmcore HTTP body observation")
@@ -1105,6 +1106,10 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     summary = cli(["trace", "show", str(trace)])
     expires = summary["http_bodies"]["expires_at"]
     turn = summary["turn_id"]
+    run = summary["run"]
+    prompt = inspect_retained_prompt(trace, "1", 1, expected_run=run)
+    assert prompt["state"] == "readable"
+    assert any(row["role"] == "user" and row["text"] == secret for row in prompt["messages"])
     rows = list(default_journal().replay(str(root), "coding", turn))
     assert any(row["kind"] == "tool.result" and row["body"]["result"]["tool_name"] == "patch_file" for row in rows)
 
@@ -1132,17 +1137,20 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     copy = root / "copied trace.jsonl"
     shutil.copy(trace, copy)
     assert cli(["trace", "body", str(copy), "1", "1", "--direction", "request"])["state"] == "different_trace"
+    assert inspect_retained_prompt(copy, "1", 1, expected_run=run)["state"] == "different_trace"
     sibling = root / "other-workspace"
     sibling.mkdir()
     with monkeypatch.context() as current:
         current.chdir(sibling)
         assert cli([*body, "request"])["state"] == "capture_unavailable"
+        assert inspect_retained_prompt(trace, "1", 1, expected_run=run)["state"] == "capture_unavailable"
     portable = root / "portable.jsonl"
     cli(["trace", "export", str(trace), "--output", str(portable)])
     assert all(literal not in portable.read_text() for literal in (secret, "http_bodies", "expires_at", "example.py"))
 
     monkeypatch.setattr(trace_bodies, "time", SimpleNamespace(time=lambda: expires + 1))
     assert cli([*body, "request"])["state"] == "expired"
+    assert inspect_retained_prompt(trace, "1", 1, expected_run=run)["state"] == "expired"
     assert cli(["trace", "prune-bodies"]) == {"remaining_runs": 0, "removed_runs": 1}
     assert cli(["trace", "http", str(trace), "1"])["status"] == "observed"
     assert list(default_journal().replay(str(root), "coding", turn)) == rows
