@@ -78,10 +78,10 @@
 +        )
 +        attempts = 3 if self._adaptive_params and not exact_effort else 1
          if native_recovery is not None:
-             if stream or self._transport != "sdk" or self._use_responses(
+             if self._transport != "sdk" or self._use_responses(
                  model_name, self._apply_model_rules(model_name, kwargs.copy()), context, prefer,
              ):
-                 native_recovery.refuse_configuration("Context recovery requires buffered Chat Completions over the OpenAI SDK")
+                 native_recovery.refuse_configuration("Context recovery requires Chat Completions over the OpenAI SDK")
              kwargs["_context_recovery"] = native_recovery
              attempts = 1
          last_error: ProviderError | None = None

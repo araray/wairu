@@ -3650,8 +3650,14 @@ class ToolDispatcher:
             pressure_sequence = receipts.context_pressure["sequence"] if receipts.context_pressure else None
             initial = await self._initial_provider_input(receipts) if step == 0 else None
             retired = (receipts.provider_attempt or {}).get("completion") if owner_retry else None
+            previous = receipts.provider_attempt or {}
+            recovery_transport = (
+                previous.get("completion")
+                if retry and retry["step"] == step == previous.get("step") and not retry.get("target")
+                else None
+            )
             completion = await self._bind_saved_completion(
-                receipts, step, initial, prepared_options, runtime_digest, original=retired,
+                receipts, step, initial, prepared_options, runtime_digest, original=retired or recovery_transport,
                 prefer_text_stream=output_redraft,
             )
             if completion is None:
@@ -4021,7 +4027,7 @@ class ToolDispatcher:
             and self.coding_loop
             and self._member_route is None and self._request_schedule is None and self._spend_guard is None
             and (bool(options.get("tools")) or bool(options.get("required_tool_result_ids")))
-            and "context_recovery" not in options and self._retains_tool_requests()
+            and self._retains_tool_requests()
             and self._can_seal_direct_stream(options)
         )
 
@@ -4033,11 +4039,15 @@ class ToolDispatcher:
 
     def _can_seal_direct_stream(self, options: dict[str, Any]) -> bool:
         # llmcore uses the same adapter predicate for terminal text and tool receipts.
-        preview = getattr(self._llmcore, "can_record_tool_stream", None)
+        recovery = options.get("context_recovery")
+        capability = "can_record_context_stream" if recovery is not None else "can_record_tool_stream"
+        preview = getattr(self._llmcore, capability, None)
         route = options.get("route_options") or {}
         if not callable(preview) or any(
             route.get(key) is not None for key in ("pool", "lane", "profile", "complexity", "routing")
         ):
+            return False
+        if recovery is not None and (recovery.target is not None or recovery.image_limits is not None):
             return False
         provider = options.get("provider") or self._provider
         target = route.get("target")
@@ -6434,7 +6444,7 @@ class ToolDispatcher:
             and options["tools"] is None
             and self._member_route is None and self._request_schedule is None and self._spend_guard is None
             and not options.get("required_tool_result_ids")
-            and "context_recovery" not in options
+            and (recorded or "context_recovery" not in options)
             and (recorded or not any(key in options for key in ("history_handoff", "request_guidance")))
         )
 

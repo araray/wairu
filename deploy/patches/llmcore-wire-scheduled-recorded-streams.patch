@@ -27,9 +27,9 @@
          if result_ids and (not guarded_stream or completion_key is None):
              raise ValueError("Stream tool result observations require a pinned guarded completion")
 @@ -1800,8 +1805,8 @@
-             elif prior := context_recovery.retry_after:
-                 target = Target(provider=prior.provider, instance=prior.instance, model=prior.model).spec()
-                 model_name = prior.model
+                     raise ValueError("Recorded stream context recovery requires a saved stream on one direct text route")
+                 if not self.can_record_context_stream(provider_name, target=target, model_name=model_name):
+                     raise ConfigError("The selected adapter cannot recover a recorded stream's context")
 -        if request_schedule is not None and stream and not guarded_stream:
 -            raise ValueError("Scheduled streaming requires a guarded completion")
 +        if scheduled_recorded_stream and completion_key is None:

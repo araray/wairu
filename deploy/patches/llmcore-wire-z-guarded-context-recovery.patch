@@ -11,14 +11,14 @@ index a1f12de..baa4165 100644
      supports_saved_stream_tool_results = True
      supports_saved_buffered_tool_results = True
 @@ -1790,8 +1791,14 @@ class LLMCore:
-             )
+         recorded_context_stream = stream and not guarded_stream and context_recovery is not None
          bound_recovery = context_recovery.target if isinstance(context_recovery, ContextRecovery) else None
          if context_recovery is not None:
--            if not isinstance(context_recovery, ContextRecovery) or stream or spend_guard is not None:
--                raise ValueError("Context recovery requires an unguarded non-streaming chat")
+-            if not isinstance(context_recovery, ContextRecovery) or spend_guard is not None:
+-                raise ValueError("Context recovery requires an unguarded chat")
 +            if not isinstance(context_recovery, ContextRecovery):
 +                raise ValueError("Invalid native context recovery policy")
-+            if stream or spend_guard is not None:
++            if spend_guard is not None:
 +                if not (
 +                    guarded_stream and target and completion_key and session_input_pin and expected_destinations
 +                    and not bound_recovery and context_recovery.image_limits is None
@@ -27,15 +27,6 @@ index a1f12de..baa4165 100644
              if bound_recovery:
                  if enable_rag or native_search:
                      raise ContextRetryRefused("A bound context recovery call requires caller-provided inputs")
-@@ -1802,7 +1809,7 @@ class LLMCore:
-                 if selected.spec() != bound_recovery:
-                     raise ContextRetryRefused("The authorized context recovery route changed")
-                 target, model_name = bound_recovery, selected.model
--            elif prior := context_recovery.retry_after:
-+            elif not guarded_stream and (prior := context_recovery.retry_after):
-                 target = Target(provider=prior.provider, instance=prior.instance, model=prior.model).spec()
-                 model_name = prior.model
-         if scheduled_recorded_stream and completion_key is None:
 @@ -1870,6 +1877,9 @@ class LLMCore:
              self._require_guarded_stream_provider(active_provider)
              if completion_key is not None and not stream_receipt:
@@ -84,13 +75,13 @@ index 1dd1ad7..fec3405 100644
              raise ContextRetryRefused(reason)
          raise ConfigError(reason)
 
--    async def send(self, client: Any, messages: list[dict], params: dict) -> Any:
--        from openai import APIStatusError
--        from openai.types.chat import ChatCompletion
+-    async def send(self, client: Any, messages: list[dict], params: dict, *, stream: bool = False) -> Any:
+-        from openai import APIStatusError, AsyncStream
+-        from openai.types.chat import ChatCompletion, ChatCompletionChunk
 -
 -        params = dict(params)
 -        extensions = params.pop("extra_body", {})
--        body = {**params, **extensions, "model": self.model, "messages": messages, "stream": False}
+-        body = {**params, **extensions, "model": self.model, "messages": messages, "stream": stream}
 +    def check(self, body: dict) -> ChatInputRejection:
 +        """Check and measure the final native body before any spend admission."""
 +        messages = body["messages"]
@@ -103,19 +94,21 @@ index 1dd1ad7..fec3405 100644
                  raise ContextRetryRefused("The prepared native context did not shrink")
 +        return evidence
 +
-+    async def send(self, client: Any, messages: list[dict], params: dict) -> Any:
-+        from openai import APIStatusError
-+        from openai.types.chat import ChatCompletion
++    async def send(self, client: Any, messages: list[dict], params: dict, *, stream: bool = False) -> Any:
++        from openai import APIStatusError, AsyncStream
++        from openai.types.chat import ChatCompletion, ChatCompletionChunk
 
 +        params = dict(params)
 +        extensions = params.pop("extra_body", {})
-+        body = {**params, **extensions, "model": self.model, "messages": messages, "stream": False}
++        body = {**params, **extensions, "model": self.model, "messages": messages, "stream": stream}
 +        evidence = self.check(body)
          try:
              return await client.with_options(max_retries=0).post(
                  "/chat/completions",
-@@ -235,7 +246,7 @@ class ContextRecoveryDispatch:
+@@ -235,9 +246,9 @@ class ContextRecoveryDispatch:
                  options={"follow_redirects": False},
+                 stream=stream,
+                 stream_cls=AsyncStream[ChatCompletionChunk] if stream else None,
              )
          except APIStatusError as exc:
 -            if exc.status_code == 400 and exc.code == "context_length_exceeded":
