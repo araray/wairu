@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from wairu.cli.headless_jsonl import CodingFrames
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import UninitializedJournal, format_elapsed_us, journal_elapsed_us
+from wairu.sessions.live_process_usage import format_live_process_activity
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError, ProcessJobs, recorded_job_id
 from wairu.sessions.process_usage import format_resource_usage
 from wairu.sessions.recorded_provider import (
@@ -298,6 +299,8 @@ def _format_pending_tools(record, plain_output):
             parts.append(f"{row['stdout_bytes']:,} stdout bytes · {row['stderr_bytes']:,} stderr bytes retained")
         if usage := row.get("resource_usage"):
             parts.append(format_resource_usage(usage))
+        elif sample := row.get("process_sample"):
+            parts.append(format_live_process_activity(sample))
         lines.append(plain_output(" · ".join(parts)))
     if omitted := record["pending_total"] - len(record["pending"]):
         lines.append(f"{omitted:,} more pending tools")

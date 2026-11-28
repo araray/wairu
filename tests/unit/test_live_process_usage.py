@@ -49,3 +49,23 @@ def test_avui_resource_refresh_does_not_replace_unchanged_output(monkeypatch):
     capture.observe_process_sample({"members": 2, "rss_sum_kib": 4096, "cpu_delta_us": 10_000})
     view._refresh()
     assert "RSS sum 4.0 MiB" in view.resources.text
+
+
+def test_supervised_live_sample_expires_and_checks_counts(monkeypatch):
+    import json
+
+    from wairu.sessions import process_jobs
+
+    sample = {"basis": "linux_proc_session", "members": 2, "at_ms": 2100,
+              "cpu_observed_us": 100, "rss_sum_kib": 4096, "states": {"sleeping": 1, "running": 1},
+              "scan_limited": False, "interval_ms": 1000, "comparable_members": 1, "cpu_delta_us": 10}
+    assert live_process_usage.valid_process_sample(sample)
+    assert not live_process_usage.valid_process_sample({**sample, "members": 1})
+    assert not live_process_usage.valid_process_sample({**sample, "cpu_delta_us": 101})
+    assert not live_process_usage.valid_process_sample({**sample, "states": {"unknown": 2}})
+
+    now = 8_000_000_000
+    monkeypatch.setattr(process_jobs.time, "monotonic_ns", lambda: now)
+    for lag, expected in ((1_000_000_000, sample), (5_000_000_001, None), (-1, None)):
+        record = json.dumps({"observed_ns": now - lag, "sample": sample})
+        assert process_jobs.ProcessJobs._fresh_process_sample(record) == expected

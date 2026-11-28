@@ -77,23 +77,44 @@ def test_foreground_observation_checks_scope_without_claiming_a_lease(tmp_path, 
                 observation = jobs.observe_foreground(job, turn)
                 return observation if observation["stdout_bytes"] == observation["stderr_bytes"] == 3 else None
 
-            assert until(observed_bytes) == {"job_state": "running", "attachment": "foreground", "output_basis": "retained",
-                                              "stdout_bytes": 3, "stderr_bytes": 3}
+            observation = until(observed_bytes)
+            assert (observation["job_state"], observation["attachment"], observation["output_basis"]) == (
+                "running", "foreground", "retained",
+            )
+            if sys.platform == "linux":
+                live = until(lambda: jobs.observe_foreground(job, turn).get("process_sample"))
+                assert live["basis"] == "linux_proc_session"
             frames = []
             watch_turn(journal, str(tmp_path), turn, frames.append, after=len(steps), once=True)
             checkpoint, state = frames
             [pending] = checkpoint["pending"]
             assert checkpoint["coordinator_active"] is False and state["state"] == "idle"
             assert pending["job_state"] == "running" and pending["stdout_bytes"] == 3 and pending["job_id"] == job
+            if sys.platform == "linux":
+                assert pending["process_sample"]["at_ms"] >= live["at_ms"]
             with pytest.raises(JobError, match="does not belong"):
                 jobs.observe_foreground(job, "e" * 32)
             with pytest.raises(JobError, match="Unknown local job"):
                 ProcessJobs(journal, tmp_path, "other owner").observe_foreground(job, turn)
             with pytest.raises(JobError, match="requires the conversation owner"):
                 ProcessJobs(journal, tmp_path).observe_foreground(job, turn)
+        if sys.platform == "linux":
+            # Detaching the recorded tool's wait leaves the same supervisor sampling.
+            jobs.detach(job)
+
+            def after_detach():
+                state = jobs.observe_foreground(job, turn)
+                sample = state.get("process_sample", {})
+                return state if sample.get("at_ms", 0) > live["at_ms"] else None
+
+            assert until(after_detach)["attachment"] == "detached"
+            assert "process_sample" in jobs.inspect(job, include_sample=True)
+            assert "process_sample" not in jobs.inspect(job)
+            assert "process_sample" not in jobs.read(job, "stdout", 0, 128)[0]["job"]
     finally:
         (tmp_path / "release").touch()
     assert settled(jobs, job)["returncode"] == 0
+    assert "process_sample" not in jobs.inspect(job, include_sample=True)
 
 
 @pytest.mark.parametrize("classic", [False, True], ids=["avui", "classic"])
@@ -291,6 +312,12 @@ def test_cli_terminal_input_resize_and_reattach_preserve_the_process(tmp_path):
 
     try:
         until(lambda: b"ready" in jobs.read(job_id, "stdout", 0, 200)[1])
+        if sys.platform == "linux":
+            sample = until(lambda: jobs.inspect(job_id, include_sample=True).get("process_sample"))
+            assert sample["states"].get("sleeping") and sample["basis"] == "linux_proc_session"
+            shown = cli("show", job_id)
+            shown.check_returncode()
+            assert json.loads(shown.stdout)["process_sample"]["at_ms"] >= sample["at_ms"]
         wrong_owner = cli("send", job_id, "--session", "other", data=b"unwanted\n")
         assert wrong_owner.returncode == 1 and b"in this scope" in wrong_owner.stderr
         with pytest.raises(JobError, match="in this scope"):
@@ -442,10 +469,13 @@ def test_loss_of_supervisor_reports_unknown_without_signalling_a_pid(tmp_path):
     pids = until(lambda: pid_file.read_text().split() if pid_file.exists() else None)
     supervisor, child = map(int, pids)
     try:
+        if sys.platform == "linux":
+            until(lambda: jobs.inspect(job, include_sample=True).get("process_sample"))
         os.kill(supervisor, signal.SIGKILL)
         row = settled(jobs, job)
         assert row["state"] == "unknown" and row["returncode"] is None and row["finished"] is None
         assert "resource_usage" not in row
+        assert "process_sample" not in jobs.inspect(job, include_sample=True)
         assert jobs.stop(job)["state"] == "unknown"
         os.kill(child, 0)
     finally:
@@ -474,7 +504,9 @@ def test_older_job_schema_remains_readable_when_resource_usage_is_added(tmp_path
     assert settled(jobs, old)["state"] == "exited"
     with jobs._db(write=True) as database:
         database.execute("ALTER TABLE local_jobs DROP COLUMN resource_usage")
+        database.execute("ALTER TABLE local_jobs DROP COLUMN process_sample")
     assert "resource_usage" not in jobs.inspect(old)
+    assert "process_sample" not in jobs.inspect(old, include_sample=True)
     new = jobs.start([PYTHON, "-c", "pass"])["job_id"]
     usage = settled(jobs, new)["resource_usage"]
     assert "resource_usage" not in jobs.inspect(old)

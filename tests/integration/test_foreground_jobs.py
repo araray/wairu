@@ -186,7 +186,7 @@ def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervi
                 else:
                     assert "job_id" not in tool and "stdout_bytes" not in tool
                 assert b"private-out" not in watched and b"private-error" not in watched
-                if not supervised and sys.platform == "linux":
+                if sys.platform == "linux":
                     def sampled_cpu():
                         return next((row for row in frames() if row.get("process_sample", {}).get("cpu_delta_us", 0) > 0), None)
 

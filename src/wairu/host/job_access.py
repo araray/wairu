@@ -31,10 +31,10 @@ class LocalJobAccess:
         )
 
     async def list(self):
-        return await asyncio.to_thread(self.store.list)
+        return await asyncio.to_thread(self.store.list, include_sample=True)
 
     async def read(self, job, stream, offset, limit=4096):
-        return await asyncio.to_thread(self.store.read, job, stream, offset, limit)
+        return await asyncio.to_thread(self.store.read, job, stream, offset, limit, include_sample=True)
 
     async def stop(self, job):
         return await asyncio.to_thread(self.store.stop, job)

@@ -34,6 +34,7 @@ from wairu.host.protocol import (
     HostError,
 )
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.live_process_usage import valid_process_sample
 from wairu.sessions.live_response import valid_mcp_progress
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, COMPLETION_LIMIT, STREAMS
 from wairu.sessions.process_usage import valid_resource_usage
@@ -61,6 +62,9 @@ def _validate_job(row, identifier=None):
         or any(type(row.get(key)) is not int or row[key] < 0 for key in ("stdout_bytes", "stderr_bytes"))
         or ("resource_usage" in row and (
             row["state"] not in _TERMINAL_JOBS or not valid_resource_usage(row["resource_usage"])
+        ))
+        or ("process_sample" in row and (
+            row["state"] not in {"running", "stopping"} or not valid_process_sample(row["process_sample"])
         ))
         or (row.get("returncode") is not None and type(row["returncode"]) is not int)
         or ("swarm_batch" in row and (

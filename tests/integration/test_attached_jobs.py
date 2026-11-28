@@ -12,7 +12,7 @@ from uuid import uuid4
 import pytest
 
 from tests.integration.test_companion_socket import local_host, ready_socket
-from tests.integration.test_process_jobs import PYTHON, settled
+from tests.integration.test_process_jobs import PYTHON, settled, until
 from wairu.host.protocol import HostError
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.process_jobs import JobCursorError, ProcessJobs
@@ -64,6 +64,7 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path)
             endpoint = Path(directory) / "host.sock"
             original = stack.enter_context(local_host(workspace, owner_home, endpoint, "--read-only"))
             successor = None
+            before_disconnect = None
 
             async def baseline():
                 async with ready_socket(original, endpoint, workspace) as client:
@@ -80,6 +81,8 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path)
             asyncio.run(baseline())
 
             def kill_listener():
+                nonlocal before_disconnect
+                before_disconnect = jobs.inspect(identifier, include_sample=True)["process_sample"]["at_ms"]
                 original.kill()
                 assert original.wait(timeout=5) < 0
                 return b""
@@ -87,6 +90,14 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path)
             def replace_listener():
                 nonlocal successor
                 successor = stack.enter_context(local_host(workspace, owner_home, endpoint))
+                return b""
+
+            def release_job():
+                def newer_sample():
+                    view = jobs.inspect(identifier, include_sample=True)
+                    return view.get("process_sample", {}).get("at_ms", 0) > before_disconnect
+
+                until(newer_sample)
                 journal.append(
                     **review_stream, expected_tail=1, command="first", kind="member.result",
                     body={"generation": 1, "ordinal": 1, "result": {"ok": True, "summary": "private finding"}},
@@ -103,12 +114,12 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path)
                 observe, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer_home)},
                 [
                     (b"Shared host connected", f"/jobs follow {identifier}\r".encode()),
-                    (b"first stdout", kill_listener),
+                    ((b"first stdout", b"RSS sum"), kill_listener),
                     (b"Waiting for job output", replace_listener),
+                    (b"RSS sum", release_job),
                     (last_output, b"\x1b"),
                     (b"Run the build.", b"/notices\r"),
-                    (b"Job exited", b""),
-                    (b"Reviewer 1 completed", b"\x11"),
+                    ((b"Job exited", b"Reviewer 1 completed"), b"\x11"),
                 ],
                 cwd=workspace, dimensions=(26, 100), line_input=False,
             )
@@ -132,6 +143,7 @@ def test_avui_follows_exact_job_bytes_and_notices_across_listener_loss(tmp_path)
                     [row] = replayed["records"]
                     assert (row["id"], row["sequence"], row["returncode"]) == (identifier, 1, 5)
                     assert row["resource_usage"] == page["job"]["resource_usage"]
+                    assert "process_sample" not in row and "process_sample" not in page["job"]
                     assert not (await client.job_completions(turn, conversation=True, after=1))["records"]
                     reviews = await client.review_completions(turn, conversation=True, after=0, limit=1)
                     [review] = reviews["records"]

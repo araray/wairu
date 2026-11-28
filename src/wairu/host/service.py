@@ -1022,7 +1022,7 @@ class HostService:
         owner = self._parent(turn) if field == "anchor_turn_id" else self._scope("coding", turn)["parent"] or f"headless-{turn}"
         jobs = ProcessJobs(self.journal, self.workspace, owner)
         if method == "job.list":
-            return {"jobs": jobs.list()}
+            return {"jobs": jobs.list(include_sample=True)}
         if method in ("job.completions", "job.review-completions"):
             after = _number(params["after"], "after", 0) if "after" in params else None
             limit = _number(params.get("limit", COMPLETION_LIMIT), "limit", 1, COMPLETION_LIMIT)
@@ -1043,7 +1043,7 @@ class HostService:
                 raise HostError("invalid_params", "Choose stdout or stderr")
             offset = _number(params.get("offset", 0), "offset", 0)
             limit = _number(params.get("limit", 4096), "limit", 1, PAGE_BYTES)
-            page, data = jobs.read(job, stream, offset, limit)
+            page, data = jobs.read(job, stream, offset, limit, include_sample=True)
             return {**page, "base64": b64encode(data).decode("ascii")}
         except JobError as exc:
             raise HostError("job_unavailable", str(exc)) from exc

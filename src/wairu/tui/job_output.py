@@ -10,6 +10,7 @@ from avui.widgets import Label, Stack, TextBuffer, TextBufferConfig, TextView, T
 
 from wairu.host.job_access import job_state, plain_output
 from wairu.host.protocol import HostError
+from wairu.sessions.live_process_usage import format_live_process_activity
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError
 from wairu.sessions.process_usage import format_resource_usage
 
@@ -92,9 +93,11 @@ class JobOutputView(Stack):
                     pending = None
             except (JobError, HostError) as exc:
                 self.status.set_text(str(exc))
+                self.set_track(3, Length.cells(0))
                 return
             except (OSError, ValueError, sqlite3.Error):
                 self.status.set_text(f"Waiting for job output · cursor {offset}")
+                self.set_track(3, Length.cells(0))
                 await asyncio.sleep(0.5)
                 continue
             if gap := page["gap"]:
@@ -108,10 +111,15 @@ class JobOutputView(Stack):
                 self.body.append_bytes(text)
             dropped = f" · {page['dropped_bytes']} bytes omitted" if page.get("dropped_bytes") else ""
             self.status.set_text(f"{job_state(row)} · byte {offset} of {page['total_bytes']}{dropped}")
+            if resource_usage := row.get("resource_usage"):
+                self.resources.set_text(format_resource_usage(resource_usage))
+                self.set_track(3, Length.cells(1))
+            elif sample := row.get("process_sample"):
+                self.resources.set_text(format_live_process_activity(sample))
+                self.set_track(3, Length.cells(1))
+            else:
+                self.set_track(3, Length.cells(0))
             if final:
-                if resource_usage := row.get("resource_usage"):
-                    self.resources.set_text(format_resource_usage(resource_usage))
-                    self.set_track(3, Length.cells(1))
                 self.body.finish_stream()
                 return
             await asyncio.sleep(0 if offset < page["total_bytes"] else 0.2)

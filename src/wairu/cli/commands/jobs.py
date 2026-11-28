@@ -115,13 +115,13 @@ def attach_job(
 @jobs_app.command("list")
 def list_jobs(session: str | None = typer.Option(None, "--session")):
     """List recent jobs in the current workspace."""
-    _print(_store(session).list)
+    _print(_store(session).list, include_sample=True)
 
 
 @jobs_app.command("show")
 def show_job(job_id: str, session: str | None = typer.Option(None, "--session")):
-    """Show a job's state, byte counts, and available resource usage."""
-    _print(_store(session).inspect, job_id)
+    """Show job state, byte counts, and live or final resource measurements."""
+    _print(_store(session).inspect, job_id, include_sample=True)
 
 
 @jobs_app.command("read")
@@ -136,7 +136,7 @@ def read_job(
 ):
     """Read output from an absolute byte cursor."""
     def read():
-        page, data = asyncio.run(wait_for_job_output(_store(session), job_id, stream, offset, limit, wait))
+        page, data = asyncio.run(wait_for_job_output(_store(session), job_id, stream, offset, limit, wait, include_sample=True))
         if raw:
             return {**page, "base64": base64.b64encode(data).decode("ascii")}
         return {**page, "text": data.decode("utf-8", errors="replace")}

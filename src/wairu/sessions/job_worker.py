@@ -70,10 +70,15 @@ async def supervise(jobs, job_id, row, output_connection):
     detach_after = row["detach_after_seconds"]
     loop = asyncio.get_running_loop()
     started_at = None
+    pending_process_sample = None
 
     def arm_detach():
         nonlocal started_at
         started_at = loop.time()
+
+    def observe_process_sample(sample):
+        nonlocal pending_process_sample
+        pending_process_sample = sample
 
     argv = json.loads(row["argv"])
     if row["terminal"]:
@@ -81,6 +86,7 @@ async def supervise(jobs, job_id, row, output_connection):
 
         task = asyncio.create_task(run_terminal(
             jobs, job_id, argv, cwd=cwd, timeout_seconds=row["seconds"], output=output,
+            on_process_sample=observe_process_sample,
         ))
     else:
         token = shell_output_sink.set(output)
@@ -88,6 +94,7 @@ async def supervise(jobs, job_id, row, output_connection):
             task = asyncio.create_task(run_local_command(
                 argv, cwd=cwd, timeout_seconds=row["seconds"], output_limit=0, termination_grace=0.5,
                 on_started=arm_detach if 0 < detach_after < row["seconds"] else None,
+                on_process_sample=observe_process_sample,
             ))
         finally:
             shell_output_sink.reset(token)
@@ -107,6 +114,9 @@ async def supervise(jobs, job_id, row, output_connection):
                 if elapsed < row["seconds"]:
                     await asyncio.to_thread(jobs.detach_at_deadline, job_id)
                 started_at = None
+            if not task.done() and pending_process_sample is not None:
+                sample, pending_process_sample = pending_process_sample, None
+                await asyncio.to_thread(jobs.publish_process_sample, job_id, sample)
         result = task.result()
         usage = _waited_child_usage()
         if output.failed:

@@ -18,6 +18,7 @@ from threading import Thread
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, contract_digest
+from wairu.sessions.live_process_usage import valid_process_sample
 from wairu.sessions.process_usage import valid_resource_usage
 
 START_JOB = "start_job"
@@ -51,6 +52,7 @@ MAX_LARGE_SWARM_INPUT_BYTES = 1024 * 1024
 ACTIVE_JOB_STATES = frozenset(("queued", "running", "stopping"))
 _ID = re.compile(r"[a-f0-9]{32}")
 _ACTIVE = frozenset(("queued", "running"))
+_PROCESS_SAMPLE_TTL_NS = 5_000_000_000
 
 
 class JobError(ValueError):
@@ -103,7 +105,7 @@ class ProcessJobs:
                         foreground_turn TEXT, detached_at REAL,
                         detach_after_seconds INTEGER NOT NULL DEFAULT 0, detach_reason TEXT,
                         terminal INTEGER NOT NULL DEFAULT 0, swarm_review TEXT, swarm_input TEXT,
-                        launch_retry_at REAL, resource_usage TEXT
+                        launch_retry_at REAL, resource_usage TEXT, process_sample TEXT
                     ) WITHOUT ROWID
                 """)
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(local_jobs)")}
@@ -125,6 +127,8 @@ class ProcessJobs:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN launch_retry_at REAL")
                 if "resource_usage" not in columns:
                     db.execute("ALTER TABLE local_jobs ADD COLUMN resource_usage TEXT")
+                if "process_sample" not in columns:
+                    db.execute("ALTER TABLE local_jobs ADD COLUMN process_sample TEXT")
                 db.execute("""
                     CREATE INDEX IF NOT EXISTS local_jobs_scope ON local_jobs(workspace, owner, created DESC, id)
                 """)
@@ -175,7 +179,7 @@ class ProcessJobs:
         except CoordinatorBusy:
             return True
 
-    def _view(self, row, *, refresh=True, alive=None):
+    def _view(self, row, *, refresh=True, alive=None, include_sample=False):
         data = {key: row[key] for key in (
             "id", "owner", "label", "state", "created", "started", "finished", "returncode",
             "detail", "stdout_bytes", "stderr_bytes",
@@ -203,14 +207,30 @@ class ProcessJobs:
                     with self._db() as latest_db:
                         latest = latest_db.execute("SELECT * FROM local_jobs WHERE id=?", (row["id"],)).fetchone()
                     if latest["state"] != state or self._launch_requested_at(latest) != launch_requested:
-                        return self._view(latest, refresh=False, alive=alive)
+                        return self._view(latest, refresh=False, alive=alive, include_sample=include_sample)
                 detail = "The supervising process is unavailable. The command outcome is unknown."
                 if self._unstarted_foreground(row):
                     detail = "The foreground command did not start. Resume the turn to recover it."
                 data.update(state="unknown", detail=detail)
             elif row["cancel_requested"]:
                 data["state"] = "stopping"
+        if include_sample and data["state"] in {"running", "stopping"} and "process_sample" in row.keys():
+            if sample := self._fresh_process_sample(row["process_sample"]):
+                data["process_sample"] = sample
         return data
+
+    @staticmethod
+    def _fresh_process_sample(encoded):
+        if not encoded:
+            return None
+        with suppress(ValueError, TypeError, RecursionError):
+            record = json.loads(encoded)
+            if isinstance(record, dict) and type(observed_ns := record.get("observed_ns")) is int:
+                if 0 <= time.monotonic_ns() - observed_ns <= _PROCESS_SAMPLE_TTL_NS:
+                    sample = record.get("sample")
+                    if valid_process_sample(sample):
+                        return sample
+        return None
 
     @staticmethod
     def _launch_requested_at(row):
@@ -390,19 +410,19 @@ class ProcessJobs:
         except FileNotFoundError as exc:
             raise JobError("Unknown local job in this scope") from exc
 
-    def list(self):
+    def list(self, *, include_sample=False):
         try:
             with self._db() as db:
                 rows = db.execute("""SELECT * FROM local_jobs WHERE workspace=? AND (? IS NULL OR owner=?)
                                      ORDER BY created DESC, id LIMIT 50""", (self.workspace, self.owner, self.owner))
-                return [self._view(row) for row in rows]
+                return [self._view(row, include_sample=include_sample) for row in rows]
         except FileNotFoundError:
             return []
 
-    def inspect(self, job_id):
+    def inspect(self, job_id, *, include_sample=False):
         try:
             with self._db() as db:
-                return self._view(self._row(db, job_id))
+                return self._view(self._row(db, job_id), include_sample=include_sample)
         except FileNotFoundError as exc:
             raise JobError("Unknown local job in this scope") from exc
 
@@ -498,14 +518,14 @@ class ProcessJobs:
 
         return review_history(self.session_journal, self, before, limit)
 
-    def read(self, job_id, stream, offset, limit):
+    def read(self, job_id, stream, offset, limit, *, include_sample=False):
         if not isinstance(stream, str) or stream not in STREAMS:
             raise JobError("Choose stdout or stderr")
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= PAGE_BYTES:
             raise JobError(f"Use a nonnegative byte cursor and a page up to {PAGE_BYTES} bytes")
         while True:
             row, page, data = self._read_page(job_id, stream, offset, limit)
-            view = self._view(row)
+            view = self._view(row, include_sample=include_sample)
             if view[f"{stream}_bytes"] == page["total_bytes"]:
                 return {"job": view, **page}, data
 
@@ -532,7 +552,7 @@ class ProcessJobs:
             raise JobError("Unknown local job in this scope") from exc
 
     def foreground(self, job_id, turn):
-        row = self.inspect(job_id)
+        row = self.inspect(job_id, include_sample=True)
         if row.get("turn_id") != turn:
             raise JobError("The foreground command does not belong to this turn")
         return row
@@ -549,10 +569,10 @@ class ProcessJobs:
             row = self._row(db, job_id)
             if "foreground_turn" not in row.keys() or row["foreground_turn"] != turn:
                 raise JobError("The foreground command does not belong to this turn")
-        view = self._view(row, alive=alive)
+        view = self._view(row, alive=alive, include_sample=True)
         return {"job_state": view["state"], "attachment": view["attachment"], "output_basis": "retained",
                 "stdout_bytes": view["stdout_bytes"], "stderr_bytes": view["stderr_bytes"],
-                **({"resource_usage": view["resource_usage"]} if "resource_usage" in view else {})}
+                **{field: view[field] for field in ("resource_usage", "process_sample") if field in view}}
 
     def detach(self, job_id):
         self.admission(job_id)
@@ -636,13 +656,22 @@ class ProcessJobs:
                            (job_id, fd, max(first, offset), data[max(0, first - offset):]))
                 db.execute(f"UPDATE local_jobs SET {stream}_bytes=? WHERE id=?", (total, job_id))
 
+    def publish_process_sample(self, job_id, sample):
+        """Try to publish one observation without waiting for another writer."""
+        uri = self.journal.path.absolute().as_uri() + "?mode=rw"
+        record = json.dumps({"observed_ns": time.monotonic_ns(), "sample": sample}, separators=(",", ":"))
+        with suppress(OSError, sqlite3.Error), closing(sqlite3.connect(uri, uri=True, isolation_level=None, timeout=0)) as db:
+            db.execute("PRAGMA synchronous=NORMAL")
+            db.execute("UPDATE local_jobs SET process_sample=? WHERE id=? AND state='running'", (record, job_id))
+
     def _settle(self, job_id, expected, state, *, returncode=None, detail=None, resource_usage=None):
         with self._db(write=True) as db:
             row = self._row(db, job_id)
             if row["state"] != expected:
                 return
             encoded = json.dumps(resource_usage, separators=(",", ":")) if valid_resource_usage(resource_usage) else None
-            db.execute("""UPDATE local_jobs SET state=?, finished=?, returncode=?, detail=?, resource_usage=? WHERE id=?""",
+            db.execute("""UPDATE local_jobs SET state=?, finished=?, returncode=?, detail=?, resource_usage=?,
+                          process_sample=NULL WHERE id=?""",
                        (state, time.time(), returncode, detail, encoded, job_id))
             db.execute("""DELETE FROM local_job_bytes WHERE job IN (
                             SELECT id FROM local_jobs WHERE workspace=? AND state NOT IN ('queued','running')
@@ -653,13 +682,13 @@ class ProcessJobs:
         self._settle(job_id, "running", state, returncode=returncode, detail=detail, resource_usage=resource_usage)
 
 
-async def wait_for_job_output(jobs, job_id, stream, offset, limit, wait_seconds):
+async def wait_for_job_output(jobs, job_id, stream, offset, limit, wait_seconds, *, include_sample=False):
     if type(wait_seconds) not in (int, float) or not 0 <= wait_seconds <= 10:
         raise JobError("Wait must be between 0 and 10 seconds")
     loop = asyncio.get_running_loop()
     deadline = loop.time() + wait_seconds
     while True:
-        page, data = await asyncio.to_thread(jobs.read, job_id, stream, offset, limit)
+        page, data = await asyncio.to_thread(jobs.read, job_id, stream, offset, limit, include_sample=include_sample)
         if data or page["gap"] or page["job"]["state"] not in ACTIVE_JOB_STATES:
             return page, data
         if (remaining := deadline - loop.time()) <= 0:

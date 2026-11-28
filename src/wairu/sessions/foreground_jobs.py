@@ -50,12 +50,19 @@ class ForegroundCommand:
     async def collect(self, observe=None):
         start = time.monotonic()
         last_state, next_sample = None, start
+        last_sample_at = None
         while True:
             state = await asyncio.to_thread(self.inspect)
             if observe is not None:
                 now = time.monotonic()
                 phase = state["attachment"], state["state"]
-                if phase != last_state or now >= next_sample:
+                sample_at = state.get("process_sample", {}).get("at_ms")
+                new_sample = sample_at is not None and sample_at != last_sample_at
+                if phase != last_state or new_sample or now >= next_sample:
+                    if new_sample:
+                        last_sample_at = sample_at
+                    else:
+                        state.pop("process_sample", None)
                     observe(state, int((now - start) * 1000))
                     last_state, next_sample = phase, now + 1
             if state["attachment"] == "detached":

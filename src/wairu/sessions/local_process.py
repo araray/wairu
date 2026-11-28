@@ -14,7 +14,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Protocol
 
-from wairu.sessions.live_process_usage import observe_shell_session
+from wairu.sessions.live_process_usage import observe_local_process
 from wairu.sessions.process_usage import encode_resource_usage, valid_resource_usage
 
 
@@ -201,7 +201,6 @@ async def _run_accounted_shell(command, capture, options, timeout_seconds, on_us
     readers = {}
     timed_out = False
     settled = False
-    sampler = asyncio.create_task(observe_shell_session(process.pid, on_process_sample)) if on_process_sample else None
 
     def read_pipe(descriptor, fd, done):
         if done.done():
@@ -219,38 +218,35 @@ async def _run_accounted_shell(command, capture, options, timeout_seconds, on_us
             done.set_result(None)
         loop.remove_reader(fd)
 
-    try:
-        async with asyncio.timeout(timeout_seconds):
-            for descriptor, pipe in pipes:
-                fd = pipe.fileno()
-                os.set_blocking(fd, False)
-                done = loop.create_future()
-                loop.add_reader(fd, read_pipe, descriptor, fd, done)
-                readers[fd] = done
-            await asyncio.gather(*readers.values())
-            await _await_child_exit(process.pid)
-        settled = True
-    except TimeoutError:
-        timed_out = True
-    finally:
-        if sampler is not None:
-            sampler.cancel()
-        if not settled:
-            # Keep the leader waitable through kill to preserve the group identity
-            # even when a descendant has held a stdout or stderr descriptor open.
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
-        for fd, done in readers.items():
-            loop.remove_reader(fd)
-            done.cancel()
-        for _, pipe in pipes:
-            pipe.close()
-        if settled:
-            usage = _reap_with_usage(process)
-        else:
-            usage = await asyncio.shield(asyncio.to_thread(_reap_with_usage, process))
-        if sampler is not None:
-            await asyncio.gather(sampler, return_exceptions=True)
+    async with observe_local_process(process.pid, on_process_sample):
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                for descriptor, pipe in pipes:
+                    fd = pipe.fileno()
+                    os.set_blocking(fd, False)
+                    done = loop.create_future()
+                    loop.add_reader(fd, read_pipe, descriptor, fd, done)
+                    readers[fd] = done
+                await asyncio.gather(*readers.values())
+                await _await_child_exit(process.pid)
+            settled = True
+        except TimeoutError:
+            timed_out = True
+        finally:
+            if not settled:
+                # Keep the leader waitable through kill to preserve the group identity
+                # even when a descendant has held a stdout or stderr descriptor open.
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGKILL)
+            for fd, done in readers.items():
+                loop.remove_reader(fd)
+                done.cancel()
+            for _, pipe in pipes:
+                pipe.close()
+            if settled:
+                usage = _reap_with_usage(process)
+            else:
+                usage = await asyncio.shield(asyncio.to_thread(_reap_with_usage, process))
 
     if valid_resource_usage(usage):
         on_usage(usage)
@@ -297,22 +293,23 @@ async def run_local_command(
         await _terminate_command(transport, capture, grace=termination_grace)
         raise
 
-    try:
-        if stdin_data is not None:
-            pipe = transport.get_pipe_transport(0)
-            if pipe is not None:
-                pipe.write(stdin_data)
-                pipe.close()
-        if on_started is not None:
-            on_started()
-        await asyncio.wait_for(asyncio.shield(capture.closed), timeout_seconds)
-    except TimeoutError:
-        await _terminate_command(transport, capture, grace=termination_grace)
-        return capture.result(-1, timeout_diagnostic=f"Command timed out after {timeout_seconds}s")
-    except asyncio.CancelledError:
-        await _terminate_command(transport, capture, grace=termination_grace)
-        raise
-    else:
-        return capture.result(transport.get_returncode())
-    finally:
-        transport.close()
+    async with observe_local_process(transport.get_pid(), on_process_sample):
+        try:
+            if stdin_data is not None:
+                pipe = transport.get_pipe_transport(0)
+                if pipe is not None:
+                    pipe.write(stdin_data)
+                    pipe.close()
+            if on_started is not None:
+                on_started()
+            await asyncio.wait_for(asyncio.shield(capture.closed), timeout_seconds)
+        except TimeoutError:
+            await _terminate_command(transport, capture, grace=termination_grace)
+            return capture.result(-1, timeout_diagnostic=f"Command timed out after {timeout_seconds}s")
+        except asyncio.CancelledError:
+            await _terminate_command(transport, capture, grace=termination_grace)
+            raise
+        else:
+            return capture.result(transport.get_returncode())
+        finally:
+            transport.close()

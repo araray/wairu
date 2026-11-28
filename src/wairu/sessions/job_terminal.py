@@ -19,6 +19,7 @@ import tty
 from contextlib import suppress
 from pathlib import Path
 
+from wairu.sessions.live_process_usage import observe_local_process
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, PAGE_BYTES, JobError
 
 MAX_INPUT = 16 * 1024
@@ -104,7 +105,7 @@ async def _stop_terminal(process, master, done):
         await process.wait()
 
 
-async def run_terminal(jobs, job_id, argv, *, cwd, timeout_seconds, output):
+async def run_terminal(jobs, job_id, argv, *, cwd, timeout_seconds, output, on_process_sample=None):
     master, slave = os.openpty()
     path = server = done = None
     clients = set()
@@ -178,17 +179,18 @@ async def run_terminal(jobs, job_id, argv, *, cwd, timeout_seconds, output):
         slave = None
         loop.add_reader(master, drain)
         done = asyncio.gather(process.wait(), eof)
-        try:
-            if cancelled_during_spawn:
-                raise asyncio.CancelledError
-            code, _ = await asyncio.wait_for(asyncio.shield(done), timeout_seconds)
-            return {"returncode": code, "timed_out": False}
-        except TimeoutError:
-            await _stop_terminal(process, master, done)
-            return {"returncode": None, "timed_out": True}
-        except BaseException:
-            await _stop_terminal(process, master, done)
-            raise
+        async with observe_local_process(process.pid, on_process_sample):
+            try:
+                if cancelled_during_spawn:
+                    raise asyncio.CancelledError
+                code, _ = await asyncio.wait_for(asyncio.shield(done), timeout_seconds)
+                return {"returncode": code, "timed_out": False}
+            except TimeoutError:
+                await _stop_terminal(process, master, done)
+                return {"returncode": None, "timed_out": True}
+            except BaseException:
+                await _stop_terminal(process, master, done)
+                raise
     finally:
         if server is not None:
             server.close()
