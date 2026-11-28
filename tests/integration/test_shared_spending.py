@@ -1475,6 +1475,7 @@ async def test_live_guarded_swarm_worker_preview_is_scoped_and_volatile(pinned_r
     from wairu.host.service import HostService
     from wairu.sessions.live_response import live_response_supported
     from wairu.sessions.swarm_live import SWARM_LIVE
+    from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 
     if not live_response_supported() or not getattr(LLMCore, "supports_scheduled_guarded_streams", False):
         pytest.skip("requires local peer credentials and guarded native streams")
@@ -1533,6 +1534,16 @@ async def test_live_guarded_swarm_worker_preview_is_scoped_and_volatile(pinned_r
         assert (activity["calls"], activity["started"], activity["settled"]) == (1, 1, 0)
         assert activity["proposal_seq"] < activity["through_seq"]
         assert "private-source.txt" not in json.dumps(waiting)
+        monitored = await asyncio.to_thread(cli, ["swarm", "watch", batch, "--once", "--json", "--member", "1"])
+        [observed] = monitored["members"]
+        assert monitored["coordinator_active"] and observed["activity"]["phase"] == "tools"
+        assert observed["activity"]["pending"] == [{
+            "tool": "read_file_lines", "stage": "running", "at": activity["through_seq"],
+        }]
+        assert "private-source.txt" not in json.dumps(monitored)
+        roster = await asyncio.to_thread(read_swarm_roster, journal, workspace, batch)
+        graph = project_swarm_view(batch, roster)
+        assert any("read_file_lines running" in node["detail"] for node in graph["nodes"])
         stale = await asyncio.to_thread(service.call, SWARM_LIVE, {**target, "generation": 2})
         assert stale["state"] == "generation_changed" and "activity" not in stale
         assert await asyncio.to_thread(cli, ["swarm", "live", batch, "1"]) == waiting
@@ -1556,6 +1567,12 @@ asyncio.run(SwarmInspector(default_journal(), {workspace!r}, {batch!r}).run())
         assert report["state"] == "streaming" and report["text"].strip() == "A live finding."
         assert report["batch_id"] == batch and report["offset"] == 0
         assert report["turn_id"] == activity["turn_id"] and report["attempt_seq"] > activity["through_seq"]
+        watch = await asyncio.to_thread(cli, ["swarm", "watch", batch, "--once", "--json", "--member", "1"])
+        [worker] = watch["members"]
+        waiting = worker["activity"]
+        assert waiting["phase"] == "model_request" and waiting["streaming"] is True
+        assert waiting["at"] == report["attempt_seq"] and waiting["instance"] == "deepseek"
+        assert "A live finding" not in json.dumps(watch) and "Private draft" not in json.dumps(watch)
         assert await asyncio.to_thread(cli, ["swarm", "live", batch, "1"]) == report
         stale = await asyncio.to_thread(service.call, SWARM_LIVE, {**target, "generation": 2})
         assert stale["state"] == "generation_changed" and "text" not in stale

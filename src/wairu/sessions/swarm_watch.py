@@ -1,0 +1,186 @@
+"""Read a payload-free operator snapshot of recorded swarm work."""
+
+from __future__ import annotations
+
+from collections import Counter
+from time import sleep, time
+
+from wairu.host.job_access import plain_output
+from wairu.sessions.journal import JournalWriter
+from wairu.sessions.live_response import LIVE_BOUNDARY
+from wairu.sessions.recorded_provider import (
+    provider_activity_fields,
+    provider_outcomes_in,
+    read_first_stream_text_in,
+)
+from wairu.sessions.swarm_inbox import _stopped
+from wairu.sessions.swarm_live import _ATTEMPT_GENERATION, latest_worker_turn, roster_worker
+from wairu.sessions.swarm_receipts import read_swarm
+from wairu.sessions.trace_context import PUBLIC_TOOLS
+
+_TOOL_STAGES = {"approval.requested": "awaiting_approval", "effect.started": "running", "tool.result": "settled"}
+_PHASES = {
+    "model_request": "provider request", "tools": "tool group", "between_requests": "between requests",
+    "finalizing": "finalizing result", "recovery": "recovery boundary", "prior_generation": "earlier generation",
+}
+_PENDING_LIMIT = 8
+
+
+def _tool_group(db, turn, boundary):
+    step, sequence = boundary["step"], boundary["seq"]
+    proposed = db.execute("""
+        SELECT json_extract(item.value,'$.id') AS call_id,json_extract(item.value,'$.name') AS name
+        FROM events e JOIN json_each(e.body,'$.calls') item
+        WHERE e.stream=? AND e.seq=? ORDER BY item.key
+    """, (turn, sequence))
+    calls = {row["call_id"]: {"tool": row["name"] if isinstance(row["name"], str) and row["name"] in PUBLIC_TOOLS else "other",
+                            "stage": "proposed", "at": sequence} for row in proposed}
+    for event in db.execute("""
+        SELECT seq,kind,CASE WHEN kind='tool.result' THEN json_extract(body,'$.result.call_id')
+                             ELSE json_extract(body,'$.call_id') END AS call_id,
+               json_extract(body,'$.approved') AS approved
+        FROM events WHERE stream=? AND seq>? AND json_extract(body,'$.step')=?
+            AND kind IN ('approval.requested','approval.decided','effect.started','tool.result')
+        ORDER BY seq
+    """, (turn, sequence, step)):
+        if (call := calls.get(event["call_id"])) is not None:
+            stage = _TOOL_STAGES.get(event["kind"])
+            call.update(stage=stage or ("approved" if event["approved"] == 1 else "denied"), at=event["seq"])
+    pending = [call for call in calls.values() if call["stage"] != "settled"]
+    pending.sort(key=lambda call: call["stage"] not in {"running", "awaiting_approval"})
+    return {"phase": "tools" if pending else "between_requests", "calls": len(calls),
+            "settled": len(calls) - len(pending), "pending": pending[:_PENDING_LIMIT], "pending_total": len(pending)}
+
+
+def _worker_activity(db, worker):
+    turn = latest_worker_turn(db, worker)
+    if turn is None or (boundary := db.execute(LIVE_BOUNDARY, (turn["id"],)).fetchone()) is None:
+        return None
+    turn_id, sequence = turn["id"], boundary["seq"]
+    common = {"turn_id": turn_id, "through_seq": turn["tail"], "at": sequence, "recorded_at": boundary["at"]}
+    step = boundary["step"]
+    if type(step) is int and step >= 0:
+        common["step"] = step
+    owner = db.execute(_ATTEMPT_GENERATION, (turn_id, sequence)).fetchone()
+    if owner is None or owner[0] != worker.generation:
+        return {**common, "phase": "prior_generation"} if owner is not None else None
+    kind = boundary["kind"]
+    if kind == "attempt.started" and "step" in common:
+        provider = provider_outcomes_in(db, turn_id, attempt_sequence=sequence, step=step)
+        visible = read_first_stream_text_in(db, turn_id, [sequence]).get(sequence)
+        return {**common, "phase": "model_request",
+                **({"streaming": boundary["streaming"] == 1} if boundary["streaming"] in (0, 1) else {}),
+                **(provider_activity_fields(provider) if provider else {}),
+                **({"first_visible_ms": visible // 1_000_000} if visible is not None else {})}
+    if kind in ("attempt.settled", "attempt.reconciled") and "step" in common:
+        return {**common, **_tool_group(db, turn_id, boundary)}
+    if kind == "turn.closed":
+        return {**common, "phase": "finalizing"}
+    return {**common, "phase": "recovery"}
+
+
+def observe_swarm_workers(journal, workspace, roster, *, members=()):
+    """Join current roster positions to generation-bound worker checkpoints."""
+    batch, parent = roster["batch_id"], roster["session_id"]
+    if roster["state"] != "open":
+        return {"coordinator_active": False, "observation": "settled", "workers": {}}
+    coordinator = JournalWriter(journal, workspace, parent, "swarm", batch)
+    active = coordinator.claimed()
+    result = {"coordinator_active": active, "observation": "observed", "workers": {}}
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        header = db.execute("SELECT tail FROM streams WHERE id=? AND workspace=? AND parent=? AND category='swarm'",
+                            (batch, workspace, parent)).fetchone()
+        if header is None or header["tail"] != roster["through_seq"]:
+            return {**result, "observation": "roster_advanced"}
+        for member in roster["members"]:
+            ordinal = member["ordinal"]
+            if members and ordinal not in members:
+                continue
+            if (member["state"] != "started" or member.get("generation", 1) != roster["generation"]
+                    or "stream_origin" not in member or _stopped(db, batch, ordinal, roster["generation"])):
+                continue
+            worker = roster_worker(journal, workspace, roster, member)
+            if activity := _worker_activity(db, worker):
+                result["workers"][ordinal] = activity
+    result["coordinator_active"] = active and coordinator.claimed()
+    return result
+
+
+def swarm_watch_snapshot(journal, workspace, batch, members=()):
+    from wairu.sessions.swarm_view import _provider_activity
+
+    roster = read_swarm(journal, workspace, batch)
+    if any(not 1 <= ordinal <= len(roster["members"]) for ordinal in members):
+        raise ValueError("Choose worker ordinals from this swarm")
+    activity = observe_swarm_workers(journal, workspace, roster, members=members)
+    routing = _provider_activity(roster, time()) if activity["coordinator_active"] and activity["observation"] == "observed" else {}
+    rows = []
+    for member in roster["members"]:
+        ordinal = member["ordinal"]
+        if members and ordinal not in members:
+            continue
+        row = {"member": ordinal, "generation": member.get("generation", 1), "state": member["state"]}
+        if data := activity["workers"].get(ordinal):
+            row["activity"] = data
+        if member.get("generation", 1) == roster["generation"] and ordinal in routing:
+            phase, detail = routing[ordinal]
+            row["scheduling"] = {"state": phase, "detail": detail}
+        rows.append(row)
+    return {"schema": "wairu.swarm.watch.v1", "batch_id": batch, "generation": roster["generation"],
+            "through_seq": roster["through_seq"], "state": roster["state"], "members": rows,
+            "coordinator_active": activity["coordinator_active"], "observation": activity["observation"]}
+
+
+def watch_swarm(journal, workspace, batch, emit, *, members=(), once=False):
+    previous = None
+    while True:
+        snapshot = swarm_watch_snapshot(journal, workspace, batch, members)
+        if snapshot != previous:
+            emit(snapshot)
+        if once or snapshot["state"] != "open":
+            return
+        previous = snapshot
+        sleep(1)
+
+
+def format_worker_activity(row):
+    phase = _PHASES[row["phase"]]
+    details = [f"{phase.capitalize()} · journal #{row['at']}"]
+    if row["phase"] == "model_request":
+        if route := ":".join(part for key in ("instance", "model") if (part := row.get(key))):
+            details.append(route)
+        if "streaming" in row:
+            details.append("streaming" if row["streaming"] else "buffered")
+        if observed := row.get("provider_phase"):
+            details.append(observed.replace("_", " "))
+        if exchange := row.get("exchange"):
+            details.append(f"exchange {exchange}")
+        if code := row.get("status_code"):
+            details.append(f"HTTP {code}")
+        if (visible := row.get("first_visible_ms")) is not None:
+            details.append(f"first text {visible:,} ms")
+    elif "calls" in row:
+        details.append(f"{row['settled']}/{row['calls']} tools settled")
+        counts = Counter((call["tool"], call["stage"]) for call in row["pending"])
+        details.extend(f"{count} {tool} {stage.replace('_', ' ')}" for (tool, stage), count in counts.items())
+        if (remaining := row["pending_total"] - len(row["pending"])):
+            details.append(f"{remaining} more pending")
+    return phase, " · ".join(details)
+
+
+def format_swarm_watch(snapshot):
+    coordinator = "coordinator active" if snapshot["coordinator_active"] else "coordinator idle"
+    lines = [f"Swarm {snapshot['batch_id'][:8]} · generation {snapshot['generation']} · "
+             f"{snapshot['state']} · {coordinator} · through #{snapshot['through_seq']}"]
+    if snapshot["observation"] == "roster_advanced":
+        lines.append("Roster advanced during the observation")
+    for member in snapshot["members"]:
+        label = f"  Member {member['member']} · g{member['generation']} · {member['state']}"
+        if scheduled := member.get("scheduling"):
+            label += f" · {scheduled['state']} · {scheduled['detail']}"
+        if row := member.get("activity"):
+            _, detail = format_worker_activity(row)
+            label += " · " + ("" if snapshot["coordinator_active"] else "Last observed · ") + detail
+        lines.append(label)
+    return plain_output("\n".join(lines))

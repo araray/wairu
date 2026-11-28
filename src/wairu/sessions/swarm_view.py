@@ -174,6 +174,8 @@ class ActiveSwarmProgress:
 
 
 def read_swarm_roster(journal, workspace, batch, *, include_result_sequences=False) -> dict:
+    from wairu.sessions.swarm_watch import observe_swarm_workers
+
     roster = read_swarm(journal, workspace, batch, include_result_sequences=include_result_sequences)
     roster["retry_requests"] = batch_retries(journal, workspace, batch)
     if group := roster.get("peer_group"):
@@ -191,6 +193,9 @@ def read_swarm_roster(journal, workspace, batch, *, include_result_sequences=Fal
             )
         except (OSError, ValueError, sqlite3.Error) as exc:
             roster["budget_detail"] = f"Budget {budget_id} unavailable: {exc}"
+    activity = observe_swarm_workers(journal, workspace, roster)
+    if activity["coordinator_active"]:
+        roster["worker_activity"] = activity["workers"]
     return roster
 
 
@@ -725,6 +730,8 @@ def format_route_capacity(route):
 
 def project_swarm_view(batch, roster):
     """Project the graph, action coordinates and displayed evidence together."""
+    from wairu.sessions.swarm_watch import format_worker_activity
+
     generation = roster["generation"]
     requests = roster.get("retry_requests", [])
     retry_available = (
@@ -755,11 +762,16 @@ def project_swarm_view(batch, roster):
         ):
             eligible[owner] = [ordinal, generation]
         display = state
-        phase, route_detail = None, ""
+        phase, route_detail, worker_detail = None, "", ""
         if state == "started" and (attempt != generation or roster["state"] != "open" or roster.get("retry_available")):
             display = "saved tool request" if member.get("dispatch_state") == SAVED_TOOL_REQUEST else "outcome unknown"
-        elif state == "started" and ordinal in activity:
-            phase, route_detail = activity[ordinal]
+        elif state == "started":
+            if ordinal in activity:
+                phase, route_detail = activity[ordinal]
+            if checkpoint := roster.get("worker_activity", {}).get(ordinal):
+                worker_phase, worker_detail = format_worker_activity(checkpoint)
+                if phase in (None, "request active"):
+                    phase = worker_phase
         retry_hint = ""
         if retry_available and retry_candidate(member):
             unknown = needs_replay_authority(member)
@@ -780,7 +792,7 @@ def project_swarm_view(batch, roster):
              if member.get("source_id") else ""),
             f"Continued in {member['continued_as']}" if member.get("continued_as") else "",
             f"/address {member['agent_id']}" if member.get("continued_as") else "",
-            _read_detail(batch, member, ordinal), retry_hint, route_detail,
+            _read_detail(batch, member, ordinal), retry_hint, route_detail, worker_detail,
             member["item"][:1400], _summary(member),
         )
         role = member.get("role")

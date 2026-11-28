@@ -495,6 +495,28 @@ def status(batch_id: str) -> None:
     typer.echo(json.dumps(roster))
 
 
+@app.command("watch")
+def watch(
+    batch_id: str,
+    member: list[int] | None = typer.Option(None, "--member", min=1, max=128, help="Repeat to watch selected workers."),
+    once: bool = typer.Option(False, "--once", help="Read one snapshot and return."),
+    json_output: bool = typer.Option(False, "--json", help="Emit one JSON line per changed snapshot."),
+) -> None:
+    """Monitor worker requests and tools from the original workspace."""
+    from wairu.sessions.swarm_watch import format_swarm_watch, watch_swarm
+
+    def emit(snapshot):
+        typer.echo(json.dumps(snapshot) if json_output else format_swarm_watch(snapshot))
+
+    try:
+        watch_swarm(default_journal(), str(Path.cwd().resolve()), uuid.UUID(batch_id).hex, emit,
+                    members=member or (), once=once)
+    except KeyboardInterrupt:
+        raise typer.Exit(130) from None
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 @app.command("recovery")
 def recovery(
     batch_id: str,

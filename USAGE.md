@@ -2334,6 +2334,15 @@ This option requires persisted llmcore history and a build supporting
 
 ### See which swarm workers are waiting for a provider
 
+From a second terminal in the same workspace, follow the recorded batch with
+`wairu swarm watch BATCH_ID`. Add `--json` for changed snapshots as JSONL,
+`--once` for one snapshot, or repeat `--member N` to select workers.
+The watch shows each member's generation, scheduling state, current provider
+request or pending tool calls when Wairu has a matching checkpoint. The
+attached AVUI roster displays the same activity
+in each worker's detail. If the coordinator exits while the batch is open,
+the watch labels the last known activity and waits for a new observation.
+
 Run `wairu swarm status BATCH_ID` in another terminal in the same workspace,
 or enter `/swarm status` in the AVUI composer during a review. Each route
 reports this generation's active and waiting members, the shared concurrency

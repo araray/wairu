@@ -351,6 +351,89 @@ def test_cli_task_binds_requested_routes_role_and_receipt(tmp_path, compare):
     assert len(script.requests) == 2 * len(models) and not script.failures
 
 
+@pytest.mark.parametrize("interrupted", [False, True], ids=["settled", "owner-killed"])
+def test_installed_watch_observes_buffered_worker_and_reports_owner_loss(tmp_path, interrupted):
+    from benchmarks import replacement
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    entered, release = threading.Event(), threading.Event()
+    assignment, finding = "private buffered assignment", "private buffered finding"
+
+    class Reviews:
+        def __init__(self):
+            self.lock, self.requests, self.failures = threading.Lock(), [], []
+
+        def answer(self, body):
+            assert not body.get("stream")
+            entered.set()
+            assert release.wait(40)
+            return f"{finding}. GOAL_COMPLETE"
+
+    capture = tmp_path / "watch.jsonl"
+    with replacement.serve(script := Reviews()) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        options = {"env": env, "cwd": workspace, "stderr": subprocess.PIPE, "start_new_session": True}
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        with subprocess.Popen([str(entry), *flags[:2], "swarm", "run", "--task", assignment,
+                               "--model", f"deepseek:{replacement.MODEL}", "--role", ROLE],
+                              stdout=subprocess.PIPE, **options) as owner:
+            try:
+                assert entered.wait(25)
+                [row] = journal.streams(str(workspace), "swarm")
+                batch = row["id"]
+                with capture.open("wb") as output, subprocess.Popen(
+                    [str(entry), "swarm", "watch", batch, "--json"], stdout=output, **options,
+                ) as watcher:
+                    try:
+                        deadline = time.monotonic() + 15
+                        while not capture.stat().st_size:
+                            assert watcher.poll() is None and time.monotonic() < deadline
+                            time.sleep(0.05)
+                        [initial] = [json.loads(line) for line in capture.read_text().splitlines()]
+                        [worker] = initial["members"]
+                        assert initial["coordinator_active"] and initial["observation"] == "observed"
+                        assert worker["activity"]["phase"] == "model_request"
+                        assert worker["activity"]["streaming"] is False
+                        assert worker["activity"]["instance"] == "deepseek"
+                        if interrupted:
+                            owner.kill()
+                            assert owner.wait(timeout=15) < 0
+                            deadline = time.monotonic() + 15
+                            while not any(not json.loads(line)["coordinator_active"]
+                                          for line in capture.read_bytes().splitlines(keepends=True) if line.endswith(b"\n")):
+                                assert watcher.poll() is None and time.monotonic() < deadline
+                                time.sleep(0.05)
+                            assert watcher.poll() is None
+                            watcher.send_signal(signal.SIGINT)
+                            assert watcher.wait(timeout=10) == 130
+                        else:
+                            release.set()
+                            assert owner.wait(timeout=20) == 0, owner.stderr.read()
+                            assert watcher.wait(timeout=15) == 0, watcher.stderr.read()
+                    finally:
+                        if watcher.poll() is None:
+                            watcher.kill()
+            finally:
+                release.set()
+                if owner.poll() is None:
+                    owner.kill()
+    reported = capture.read_text()
+    final = json.loads(reported.splitlines()[-1])
+    assert not final["coordinator_active"]
+    if interrupted:
+        assert final["state"] == "open"
+        assert final["members"] == [{key: value for key, value in worker.items() if key != "scheduling"}]
+    else:
+        assert final["state"] == "completed" and final["observation"] == "settled"
+        assert final["members"] == [{"member": 1, "generation": 1, "state": "completed"}]
+    assert assignment not in reported and finding not in reported
+    assert len(script.requests) == 1 and not script.failures
+
+
 @pytest.mark.parametrize("templated", [False, True], ids=["literal", "template"])
 def test_typed_individual_roles_preserve_distinct_grimoire_pins(tmp_path, templated):
     from benchmarks import replacement

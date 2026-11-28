@@ -32,6 +32,25 @@ _TOOL_PROGRESS = """
 """
 
 
+def roster_worker(journal, workspace, roster, member):
+    """Construct the deterministic worker identity from the admitted roster."""
+    continued = any("source_id" in row for row in roster["members"])
+    return RecordedWorker(journal, workspace, roster["session_id"], roster["batch_id"], member["ordinal"],
+                          member.get("generation", 1), member["stream_origin"], roster.get("budget_id"), None,
+                          forked="source_id" in member if continued else bool(roster.get("fork")))
+
+
+def latest_worker_turn(db, worker):
+    turn = db.execute(_LATEST_ITERATION, (worker.workspace, worker.parent, worker.batch,
+                                          worker.member, worker.origin)).fetchone()
+    if turn is not None and (
+        type(turn["iteration"]) is not int or turn["iteration"] < 0
+        or turn["id"] != worker.turn_id(turn["iteration"]) or turn["session"] != worker.session
+    ):
+        raise ValueError("Worker live stream differs from its recorded identity")
+    return turn
+
+
 def _worker_progress(journal, worker, roster_tail):
     with journal.transaction() as db:
         db.execute("BEGIN")
@@ -39,12 +58,9 @@ def _worker_progress(journal, worker, roster_tail):
                            (worker.batch, worker.workspace, worker.parent)).fetchone()
         if swarm is None or swarm["tail"] != roster_tail or _stopped(db, worker.batch, worker.member, worker.generation):
             return None
-        turn = db.execute(_LATEST_ITERATION, (worker.workspace, worker.parent, worker.batch,
-                                              worker.member, worker.origin)).fetchone()
+        turn = latest_worker_turn(db, worker)
         if turn is None:
             return None
-        if (turn["iteration"] < 0 or turn["id"] != worker.turn_id(turn["iteration"]) or turn["session"] != worker.session):
-            raise ValueError("Worker live stream differs from its recorded identity")
         row = db.execute(LIVE_BOUNDARY, (turn["id"],)).fetchone()
         if row is None:
             return None
@@ -83,11 +99,7 @@ def read_swarm_live(journal, workspace, batch, ordinal, *, generation=None):
         return {**result, "state": "buffered"}
     activity = None
     if member["state"] == "started":
-        origin = member["stream_origin"]
-        continued = any("source_id" in row for row in roster["members"])
-        worker = RecordedWorker(journal, workspace, roster["session_id"], batch, ordinal, current, origin,
-                                roster["budget_id"], None,
-                                forked="source_id" in member if continued else bool(roster.get("fork")))
+        worker = roster_worker(journal, workspace, roster, member)
         activity = _worker_progress(journal, worker, roster["through_seq"])
         if activity and activity["phase"] == "model_request":
             turn, attempt = activity["turn_id"], activity["attempt_seq"]
