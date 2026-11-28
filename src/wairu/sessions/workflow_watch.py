@@ -180,6 +180,8 @@ def format_workflow_watch(record):
         for key, label in (("approval_wait_ms", "approval wait"), ("step_wall_ms", "step wall time")):
             if key in row:
                 parts.append(f"{label} {row[key]:,} ms")
+        if row.get("child_state") == "unavailable":
+            parts.append("child unavailable")
         lines.append(" · ".join(parts))
         if child := row.get("child"):
             formatter = format_council_watch if child["kind"] == "council" else format_swarm_watch

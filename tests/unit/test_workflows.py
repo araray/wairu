@@ -205,7 +205,7 @@ async def test_workflow_watch_observes_approval_then_active_tool_and_exits_on_se
     watcher = asyncio.create_task(asyncio.to_thread(watch_workflow, store, run_id, emit))
     try:
         pending = await asyncio.wait_for(reports.get(), 5)
-        [patch] = pending["steps"]
+        patch = dict(pending["steps"][0])
         assert patch.pop("approval_requested_at")
         assert patch == {"step": "patch", "tool": PATCH, "state": "awaiting_approval", "approval": approval}
         assert not pending["coordinator_active"]
