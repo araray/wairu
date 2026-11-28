@@ -104,7 +104,7 @@ class ProviderObservation:
             if active:
                 if phase == "adapter_entered":
                     self._wire_capability = fields.get("http_observation")
-                    if self.prepared_counts and (counts := _prepared_counts(fields, event)):
+                    if counts := _prepared_counts(fields, event):
                         self._current["prepared_context"] = counts
                 if self._advance_phase(phase, stamp) or phase == "adapter_entered":
                     self._publish()
@@ -812,6 +812,8 @@ def provider_activity_fields(summary):
               "instance": route["instance"], "model": route["model"]}
     if phases := route.get("phases"):
         fields["provider_phase"] = phases[-1]["phase"]
+    if context := route.get("prepared_context"):
+        fields["prepared_context"] = context
     if http := route.get("http"):
         fields["http_state"] = http["state"]
         if exchanges := http["exchanges"]:
@@ -825,6 +827,13 @@ def provider_activity_fields(summary):
     if "status_code" not in fields and "status_code" in route:
         fields["status_code"] = route["status_code"]
     return fields
+
+
+def format_prepared_context(context):
+    return [f"{context[key]:,} {label}" for key, label in (
+        ("messages", "messages"), ("tools", "tool declarations"),
+        ("estimated_input_tokens", "estimated input tokens"), ("context_capacity_tokens", "available input tokens"),
+    ) if key in context]
 
 
 def valid_provider_outcome(result, *, attempt_sequence, step):

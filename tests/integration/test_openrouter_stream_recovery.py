@@ -272,7 +272,7 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
         {"index": 0, "delta": {"role": "assistant", "content": answer}, "finish_reason": None},
     ]}
     prefix = f"data: {json.dumps(frame)}\n\n".encode()
-    heartbeat = b": provider still working\n\n"
+    heartbeat = b": provider still working " + b"." * 1_000 + b"\n\n"
     send_more = Event()
     release = Event()
     requests = []
@@ -338,8 +338,16 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
                         time.sleep(.02)
 
                 first = wait_for_prefix(len(prefix))
+                peer.terminal(f"{len(prefix):,} B".encode())
+                peer.send(b"/status\r")
+                peer.terminal(b"Model request")
+                peer.terminal(b"first visible text")
+                peer.terminal(b"Prepared input")
+                peer.terminal(b"tool declarations")
+                peer.terminal(b"HTTP transfer")
                 send_more.set()
                 latest = wait_for_prefix(len(prefix) + len(heartbeat))
+                peer.terminal(f"{len(prefix) + len(heartbeat):,} B".encode())
                 assert latest["response_mode"] == "raw_stream"
                 assert first["request_bytes"] == latest["request_bytes"] == requests[0][1]
                 assert first["response_fragments"] < latest["response_fragments"]
@@ -352,6 +360,8 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
                 [reading] = [row for line in live_watch.stdout.splitlines()
                              if (row := json.loads(line))["type"] == "watch.model"]
                 assert reading["coordinator_active"] and reading["http_transfer"] == latest
+                assert reading["prepared_context"]["messages"] >= 2
+                assert reading["prepared_context"]["tools"] > 0
                 deadline = time.monotonic() + 5
                 while True:
                     trace = inspect_trace(capture)

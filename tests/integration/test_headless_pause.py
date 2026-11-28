@@ -192,7 +192,9 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             for request in (first, second):
                 usage = request["receipt"]["usage"]
                 assert usage["source"] == "provider-reported" and usage["fields"]["prompt_tokens"] == 20
-                [transfer] = request["provider_checkpoint"]["routes"][0]["http_transfers"]
+                route = request["provider_checkpoint"]["routes"][0]
+                assert route["prepared_context"]["messages"] >= 2 and route["prepared_context"]["tools"] > 0
+                [transfer] = route["http_transfers"]
                 assert transfer["request_bytes"] > 0 and transfer["response_bytes"] > 0
                 assert transfer["response_fragments"] > 0 and transfer["body_sample_after_request_ns"] >= 0
             retained_transfer = first["provider_checkpoint"]

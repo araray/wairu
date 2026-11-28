@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager, nullcontext
 
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
+    format_prepared_context,
     provider_activity_fields,
     provider_outcomes_in,
     provider_summary,
@@ -125,11 +126,7 @@ def format_workflow_model_activity(activity):
                 lines.append(" · ".join(transport))
             if transfer := format_wire_transfer(latest.get("http_transfer"), outcome=latest.get("http_outcome")):
                 lines.append(" · ".join(transfer))
-            if context := summary["routes"][-1].get("prepared_context"):
-                prepared = [f"{context[key]:,} {label}" for key, label in (
-                    ("messages", "messages"), ("tools", "tool declarations"),
-                    ("estimated_input_tokens", "estimated input tokens"), ("context_capacity_tokens", "available input tokens"),
-                ) if key in context]
+            if prepared := format_prepared_context(latest.get("prepared_context", {})):
                 lines.append(" · ".join(["Prepared input", *prepared]))
         if failure := summary.get("failure"):
             from wairu.sessions.provider_failure import format_provider_failure

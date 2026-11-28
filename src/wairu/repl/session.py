@@ -2159,6 +2159,7 @@ class REPLSession:
     ) -> str:
         from wairu.credentials import missing_recorded_provider_credential
         from wairu.sessions.followups import pause_followups
+        from wairu.sessions.recorded_provider import observe_request_activity
         from wairu.sessions.turn_recovery import recorded_startup_provider, recorded_turn_route
         from wairu.sessions.turn_steering import SteeringAdvanced, require_steering_drained
 
@@ -2229,9 +2230,11 @@ class REPLSession:
         else:
             schedule = await recorded_capacity_schedule(self._llmcore, receipts)
             capacity = dispatcher.recorded_capacity(schedule) if schedule is not None else nullcontext()
+        observe = getattr(self._ui, "recorded_model_activity", None)
         with (
             dispatcher.capture(recorder) if recorder else nullcontext(),
             capacity,
+            observe_request_activity(observe) if observe else nullcontext(),
         ):
             response_options = {
                 "response_schema": receipts.response_schema,

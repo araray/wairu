@@ -12,7 +12,7 @@ from argparse import Namespace
 from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -64,6 +64,8 @@ from wairu.sessions.followups import StaleFollowup, format_followups, parse_queu
 from wairu.sessions.handoff_images import VisionRouteUnavailable
 from wairu.sessions.journal import JournalConflict, default_journal
 from wairu.sessions.process_jobs import ProcessJobs
+from wairu.sessions.recorded_http import format_wire_transfer
+from wairu.sessions.recorded_provider import format_prepared_context, provider_activity_fields
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.swarm_broadcast import format_broadcast
 from wairu.sessions.tool_outcomes import recorded_reply_notices
@@ -137,6 +139,53 @@ class _RecordedTurn:
     owner: asyncio.Task
     receipts: CodingReceipts
     started: asyncio.Future[None]
+
+
+@dataclass
+class _ModelRequest:
+    step: int
+    sequence: int
+    started_ns: int
+    fields: dict = field(default_factory=dict)
+    first_visible_ms: int | None = None
+    finished: bool = False
+
+    def observe(self, summary):
+        self.fields = provider_activity_fields(summary)
+
+    def first_visible(self, elapsed_ns):
+        self.first_visible_ms = elapsed_ns // 1_000_000
+
+    def finish(self):
+        self.finished = True
+
+    def label(self):
+        receiving = self.fields.get("provider_phase") in ("stream_opened", "stream_consumed")
+        parts = ["Receiving response" if receiving or self.first_visible_ms is not None else "Waiting for model"]
+        if "status_code" in self.fields:
+            parts.append(f"HTTP {self.fields['status_code']}")
+        if (transfer := self.fields.get("http_transfer")) and "response_bytes" in transfer:
+            prefix = "" if self.fields.get("http_outcome") == "eof" else "prefix "
+            parts.append(f"{prefix}{transfer['response_bytes']:,} B")
+        parts.append(f"{(time.monotonic_ns() - self.started_ns) // 1_000_000_000:,}s")
+        return " · ".join(parts)
+
+    def rows(self):
+        fields = self.fields
+        progress = [f"#{self.sequence} · step {self.step}"]
+        if "instance" in fields:
+            progress.append(redact_known_secrets(f"{fields['instance']}:{fields['model']}"))
+        if phase := fields.get("provider_phase"):
+            progress.append(f"last observed {phase.replace('_', ' ')}")
+        if self.first_visible_ms is not None:
+            progress.append(f"first visible text {self.first_visible_ms:,} ms")
+        rows = [("Model request", " · ".join(progress))]
+        if prepared := format_prepared_context(fields.get("prepared_context", {})):
+            rows.append(("Prepared input", " · ".join(prepared)))
+        if "exchange" in fields:
+            transfer = format_wire_transfer(fields.get("http_transfer"), outcome=fields.get("http_outcome"))
+            rows.append(("HTTP transfer", " · ".join([f"exchange {fields['exchange']}", *transfer])))
+        return tuple(rows)
 
 
 class WairuAvui:
@@ -237,6 +286,7 @@ class WairuAvui:
         self._running_tools: dict[asyncio.Task, tuple[str, str]] = {}
         self.turn: asyncio.Task | None = None
         self._recorded_turn: _RecordedTurn | None = None
+        self._model_request: _ModelRequest | None = None
         self._cancel_attempt: tuple[_RecordedTurn, str] | None = None
         self._unconfirmed_steer = None
         self._steering_action: asyncio.Task | None = None
@@ -342,6 +392,13 @@ class WairuAvui:
         owner = asyncio.current_task()
         if owner is not None and owner is self.turn:
             self._recorded_turn = _RecordedTurn(owner, receipts, asyncio.get_running_loop().create_future())
+
+    def recorded_model_activity(self, receipts, step, sequence, started_ns):
+        target = self._active_recorded_turn()
+        if target is not None and target.receipts is receipts:
+            self._model_request = _ModelRequest(step, sequence, started_ns)
+            return self._model_request
+        return None
 
     def start_shell_output(self, receipts, step, effect_sequence, _call_id):
         from wairu.sessions.local_process import LiveShellOutput
@@ -1739,6 +1796,7 @@ class WairuAvui:
         finally:
             if self._recorded_turn is not None and self._recorded_turn.owner is asyncio.current_task():
                 self._recorded_turn = None
+                self._model_request = None
             self._running_tools.clear()
             self._foreground_chat = None
 
@@ -3877,18 +3935,20 @@ class WairuAvui:
     def _show_live_activity(self):
         label = ""
         if self.turn is not None and not self.turn.done() and self.pending is None and self.pending_question is None:
-            label = self._terminal_activity(include_provider_route=True).label
+            label = self._terminal_activity(compact=True).label
         if label != self.live_activity.text:
             changed_height = bool(label) != bool(self.live_activity.text)
             self.live_activity.set_text(label)
             if changed_height:
                 self._layout_chat()
 
-    def _terminal_activity(self, *, include_provider_route=False) -> TerminalActivity:
+    def _terminal_activity(self, *, compact=False) -> TerminalActivity:
         chat = self._foreground_chat
         target = self._recorded_turn
         recorded_turn_id = target.receipts.id if target and target.owner is self.turn and target.started.done() else None
         tools = [label for task, (_, label) in self._running_tools.items() if not task.done()]
+        request = self._model_request
+        request_rows = ()
         if self.pending is not None and not self.pending.done():
             label = f"Waiting for approval · /allow {self.decision_id} or /deny {self.decision_id}"
         elif self.pending_question is not None and not self.pending_question[1].done():
@@ -3897,6 +3957,10 @@ class WairuAvui:
             label = f"Waiting for shell job {self.foreground_job_id}"
         elif self._shell_capture is not None and not self._shell_capture.finished:
             label = "Running shell command · /tools live"
+        elif request is not None and not request.finished and recorded_turn_id:
+            label = request.label()
+            if not compact:
+                request_rows = request.rows()
         elif self.streaming_block is not None:
             label = "Receiving a response"
         elif tools:
@@ -3906,7 +3970,7 @@ class WairuAvui:
         elif chat is not None or recorded_turn_id:
             if attempt := current_attempt_row(self.session):
                 label = "Waiting for model"
-                if include_provider_route:
+                if compact:
                     label += f" · {attempt[1]}"
             else:
                 label = "Working on a turn"
@@ -3915,7 +3979,8 @@ class WairuAvui:
         else:
             return TerminalActivity("Idle")
         observed = chat is None or usage_turn_number(self.session) != chat.previous_usage_turn
-        return TerminalActivity(label, current_turn_meter=observed, recorded_turn_id=recorded_turn_id)
+        return TerminalActivity(label, current_turn_meter=observed, recorded_turn_id=recorded_turn_id,
+                                request_rows=request_rows)
 
     async def _inspect_statistics(self, token: str, args: str) -> None:
         # The foreground handler may be streaming, using the shared console
@@ -3949,10 +4014,11 @@ class WairuAvui:
                 rows.append(("Prompt prediction · this run", observed))
                 rows.append(("Prediction budget · USD", await budget_balance(prediction.budget)))
             # Transcript blocks follow the bottom. Inline reports open at the top.
-            activity_row = ("Activity", activity.label)
-            if self.streaming_block is None and activity.current_turn_meter is not None and activity_row in rows:
-                rows.remove(activity_row)
-                rows.append(activity_row)
+            if self.streaming_block is None and activity.current_turn_meter is not None:
+                for row in (("Activity", activity.label), *activity.request_rows):
+                    if row in rows:
+                        rows.remove(row)
+                        rows.append(row)
             lines = [title, *(f"{name} · {value}" for name, value in rows)]
             report, report_status = "\n".join(lines), TranscriptStatus.COMPLETE
         self._show_report(report, report_status)

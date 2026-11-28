@@ -329,6 +329,8 @@ def test_headless_model_reports_wait_and_http_boundary_without_a_trace(tmp_path)
         assert progress[0]["state"] == "waiting" and progress[0]["elapsed_ms"] >= 1000
         assert progress[-1]["state"] == "wait_ended" and progress[-1]["provider_outcome"] == "returned"
         assert progress[-1]["status_code"] == 200 and progress[-1]["http_outcome"] in ("eof", "closed")
+        assert progress[0]["prepared_context"]["messages"] >= 2
+        assert progress[-1]["prepared_context"] == progress[0]["prepared_context"]
         sent = progress[0]["http_transfer"]["request_bytes"]
         received = progress[-1]["http_transfer"]
         assert sent == received["request_bytes"] > 0 and received["response_bytes"] > 0

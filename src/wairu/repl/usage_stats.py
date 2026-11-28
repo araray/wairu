@@ -33,6 +33,7 @@ class TerminalActivity:
     # has not started accounting for this turn yet.
     current_turn_meter: bool | None = None
     recorded_turn_id: str | None = None
+    request_rows: tuple[tuple[str, str], ...] = ()
 
 
 async def usage_rows(session, args: str = "", *, activity: TerminalActivity | None = None) -> Rows:
@@ -267,7 +268,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     if recorded and callable(trace_status := getattr(session, "trace_capture_status", None)):
         rows.append(("Trace capture", trace_status()))
     if activity:
-        rows.insert(0, ("Activity", activity.label))
+        rows[:0] = [("Activity", activity.label), *activity.request_rows]
     run, side = _run_tally(session, _tally(session))
     usage = []
     if run is not None:
@@ -392,7 +393,7 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
         )
         if attempt:
             provider_rows.append(attempt)
-    position = 1 if activity else 0
+    position = 1 + len(activity.request_rows) if activity else 0
     rows[position:position] = provider_rows
     context = await _last_context(client, saved_id, workspace, parent)
     rows.append(("Last context", context))
