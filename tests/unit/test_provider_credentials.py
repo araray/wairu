@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from typer.testing import CliRunner
 
 from wairu import credentials
 
@@ -588,6 +589,76 @@ def test_provider_inventory_uses_wairu_user_layer_and_explicit_override(tmp_path
         "type": "openai", "default_model": "user-model",
     }
     assert credentials.configured_providers(SimpleNamespace(config_path=explicit))["work"]["default_model"] == "explicit-model"
+
+
+def test_cli_auth_uses_the_selected_profile_without_opening_a_provider(tmp_path, monkeypatch, vault):
+    from llmcore.api import LLMCore
+
+    from wairu.cli.main import app
+    from wairu.repl.catalog_cache import SavedCatalog, cache_profile, read_saved_catalogs, write_saved_catalog
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("GATEWAY_API_KEY", raising=False)
+    monkeypatch.delenv("CHOICE_KEY", raising=False)
+    initialize = AsyncMock(side_effect=AssertionError("auth must not initialize a model"))
+    monkeypatch.setattr(LLMCore, "create", initialize)
+    profile = tmp_path / "profile.toml"
+    profile.write_text(
+        '[providers.gateway]\ntype = "openrouter"\nbase_url = "https://gateway.example/v2"\n'
+        'api_key_env_var = "CHOICE_KEY"\n'
+    )
+    previous = credentials._binding("gateway", "openrouter", {"base_url": "https://gateway.example/v1"})
+    vault.put(previous, "old-gateway-key")
+    scope = cache_profile(profile)
+    assert write_saved_catalog(scope, "gateway", 1, SavedCatalog("gateway", 1, ("before/rotation",)))
+    assert "gateway" in read_saved_catalogs(scope, {"gateway": "gateway"})
+    runner = CliRunner()
+
+    def auth(*args, **kwargs):
+        return runner.invoke(app, ["--config", str(profile), "auth", *args], **kwargs)
+
+    listing = auth("list", "gateway", "--json")
+    assert listing.exit_code == 0, listing.output
+    assert json.loads(listing.stdout) == {"providers": [{
+        "instance": "gateway", "adapter": "openrouter", "source": "missing",
+        "destination": "https://gateway.example", "environment_variable": "CHOICE_KEY",
+    }]}
+    pasted = auth("add", "gateway", input="unsafe-pipe-secret\n")
+    assert pasted.exit_code == 1 and "interactive terminal" in pasted.stderr
+    assert "unsafe-pipe-secret" not in pasted.output and len(vault.keys) == 1
+
+    prompt = AsyncMock(return_value="new-gateway-key")
+    monkeypatch.setattr(credentials, "read_provider_secret", prompt)
+    added = auth("add", "gateway")
+    assert added.exit_code == 0 and "Saved the credential" in added.stdout
+    prompt.assert_awaited_once_with("Enter key for gateway (https://gateway.example): ")
+    assert "gateway" not in read_saved_catalogs(scope, {"gateway": "gateway"})
+    saved = auth("list", "gateway", "--json")
+    assert json.loads(saved.stdout)["providers"][0]["source"] == "saved"
+    monkeypatch.setenv("CHOICE_KEY", "fixture-shell-key")
+    removed = auth("remove", "gateway")
+    assert removed.exit_code == 0 and "environment credential remains available" in removed.stdout
+    repeat = auth("remove", "gateway")
+    assert repeat.exit_code == 0 and "No saved credential" in repeat.stdout
+    assert vault.keys == {previous.fingerprint: "old-gateway-key"} and not vault.reads
+    assert all(secret not in result.output for result in (listing, added, saved, removed, repeat)
+               for secret in ("old-gateway-key", "new-gateway-key", "fixture-shell-key"))
+    initialize.assert_not_called()
+
+
+def test_cli_auth_reports_keyring_failures_and_rejects_unknown_instances(tmp_path, monkeypatch, vault):
+    from wairu.cli.main import app
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    vault.unavailable = True
+    runner = CliRunner()
+    failure = runner.invoke(app, ["auth", "remove", "openai"])
+    assert failure.exit_code == 1 and "keyring unavailable" in failure.stderr
+    for arguments in (["list", "unknown-instance", "--json"], ["add", "unknown-instance"]):
+        failure = runner.invoke(app, ["auth", *arguments])
+        assert failure.exit_code == 1 and "Unknown provider instance" in failure.stderr
+        assert "unknown-instance" not in failure.output
 
 
 async def test_status_distinguishes_keys_clients_and_cards_without_fetching_secrets(tmp_path, monkeypatch, vault):

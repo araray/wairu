@@ -612,8 +612,28 @@ def _list_credentials(providers: dict[str, dict], vault: SecretServiceKeyring, s
 def _require_binding(providers: dict[str, dict], instance: str) -> tuple[_Binding, dict]:
     settings = providers.get(instance.lower())
     if settings is None:
-        raise CredentialError("Unknown provider instance. Use /auth to list configured providers.")
+        raise CredentialError("Unknown provider instance. List configured providers with wairu auth list or /auth.")
     return _binding(instance.lower(), settings["type"], settings), settings
+
+
+def provider_credential_report(session: Any, instance: str | None = None) -> dict:
+    """Report effective credential sources and destinations without opening any key."""
+    providers = _provider_settings(session)
+    if instance is not None:
+        name = provider_instance_name(instance)
+        if name not in providers:
+            raise CredentialError("Unknown provider instance. List configured providers with wairu auth list.")
+        providers = {name: providers[name]}
+    rows, notice = _credential_rows(providers, SecretServiceKeyring())
+    entries = []
+    for name, (source, binding) in rows.items():
+        settings = providers[name]
+        names = binding.env_names if binding else (settings.get("api_key_env_var"),)
+        names = tuple(value for value in names if isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", value))
+        environment = next((value for value in names if os.getenv(value)), names[0] if names else None)
+        entries.append({"instance": name, "adapter": settings["type"], "source": source,
+                        "destination": binding.destination if binding else None, "environment_variable": environment})
+    return {"providers": entries, **({"keyring_notice": notice} if notice else {})}
 
 
 def provider_credential_env(session: Any, instance: str) -> str | None:
@@ -898,6 +918,22 @@ async def register_provider_credential(
         return True, f"Saved the credential for {binding.instance} in the system keyring.{suffix}"
     except CredentialError as exc:
         return False, str(exc)
+
+
+async def remove_saved_provider_credential(session: Any, instance: str) -> str:
+    """Delete the current destination's saved key without opening a live provider."""
+    from wairu.repl.model_catalog import invalidate_catalog
+
+    binding, settings = _require_binding(await asyncio.to_thread(_provider_settings, session), instance)
+    removed = await asyncio.to_thread(SecretServiceKeyring().remove, binding)
+    if removed:
+        await invalidate_catalog(session, binding.instance)
+        message = f"Removed the saved credential for {binding.instance}."
+    else:
+        message = f"No saved credential for {binding.instance} at the current destination."
+    if source := _existing_source(binding, settings):
+        message += f" The {source} credential remains available."
+    return message
 
 
 async def _remove_provider_credentials(session: Any, instance: str, *, expected_binding: _Binding | None = None) -> str:

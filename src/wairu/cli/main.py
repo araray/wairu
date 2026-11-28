@@ -30,6 +30,7 @@ from rich.console import Console
 
 from wairu import __version__
 from wairu.cli.commands.artifact_options import artifact_app
+from wairu.cli.commands.auth import auth_app
 from wairu.cli.commands.budget import app as budget_app
 from wairu.cli.commands.council import app as council_app
 from wairu.cli.commands.goal_waiver import app as goal_waiver_app
@@ -91,6 +92,7 @@ app = typer.Typer(
 )
 
 app.add_typer(artifact_app, name="artifact")
+app.add_typer(auth_app, name="auth")
 app.add_typer(budget_app, name="budget")
 app.add_typer(council_app, name="council")
 app.add_typer(goal_waiver_app, name="goal-waiver")

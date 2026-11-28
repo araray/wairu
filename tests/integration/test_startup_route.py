@@ -511,6 +511,7 @@ main()
             target = {"provider": "alt", "environment_variable": key_variable}
             assert blocked["state"] == "provider_credentials_required" and blocked["turn_id"] == turn.id
             assert blocked["credential_required"] == target and key_variable in blocked["detail"]
+            assert "wairu auth add alt" in blocked["detail"]
             missing_stream = run(command, "--resume-turn", turn.id, output_format="jsonl")
             assert missing_stream.returncode == 3
             frames = [json.loads(row) for row in missing_stream.stdout.splitlines()]

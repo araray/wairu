@@ -43,7 +43,8 @@ enable them per run, per session, or in `~/.config/wairu/config.toml`.
 ### Provider configuration
 
 Provider keys can come from environment variables, a session-only key, or
-the system keyring. Use `/auth` to inspect the credential sources.
+the system keyring. Use `wairu auth list` in a shell or `/auth` in a conversation
+to inspect the credential sources.
 
 ```bash
 export ANTHROPIC_API_KEY=sk-ant-...
@@ -5811,6 +5812,22 @@ saved effort, startup uses the configured route and explains why.
 Startup validates preferences offline, including routes chosen from an
 OpenRouter listing. Before its first new request, Wairu refreshes the listing
 and asks you to choose again if the saved effort is unavailable.
+
+From a shell, use the same `--config` profile you use to launch Wairu.
+The `auth` commands run without initializing a provider or opening a conversation.
+
+```sh
+wairu --config profile.toml auth list openrouter --json
+wairu --config profile.toml auth add openrouter
+wairu --config profile.toml auth remove openrouter
+```
+
+`auth list` shows the effective source, destination origin and environment
+variable name when available. `auth add` accepts the key through a masked
+terminal prompt. `auth remove` deletes the saved entry for the current
+provider instance, adapter and endpoint. Environment and configured keys
+keep precedence. A running conversation can refresh its existing client
+with `/login` or `/logout`.
 
 `/auth` lists credential sources. `/login openai` or `/auth add openai`
 opens hidden key input. On Linux, Wairu saves it in the OS Secret Service

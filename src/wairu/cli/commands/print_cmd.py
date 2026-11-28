@@ -1483,9 +1483,9 @@ def _report_missing_headless_key(requirement, output_format, stream, receipts):
     provider = requirement["provider"]
     detail = f"API key required for {provider}."
     if variable := requirement.get("environment_variable"):
-        detail += f" Export {variable} or unlock the provider's saved key."
+        detail += f" Export {variable}, unlock the provider's saved key, or run `wairu auth add {provider}` with the same config profile."
     else:
-        detail += " Check the provider's credential source."
+        detail += f" Check the provider's credential source with `wairu auth list {provider}` using the same config profile."
     fields = {"state": "provider_credentials_required", "credential_required": requirement, "detail": detail}
     if stream is not None:
         stream.credential_failure = fields
