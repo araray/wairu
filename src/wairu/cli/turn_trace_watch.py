@@ -7,6 +7,7 @@ from time import monotonic
 from wairu.sessions.trace_catalog import recorded_turn_captures
 from wairu.sessions.trace_context import format_preparation_changes
 from wairu.sessions.trace_follow import TraceMetadataFollower
+from wairu.sessions.trace_tool_calls import TOOL_CALL_LABELS, tool_call_timings
 
 
 class _CaptureFeed:
@@ -21,7 +22,8 @@ class _CaptureFeed:
     def _enqueue(self, frame):
         if frame["type"] == "run.started":
             self.run_id = frame["run_id"]
-        elif frame["type"].startswith("provider.") or frame["type"] == "trace.state":
+        elif (frame["type"].startswith("provider.") or (frame["type"] in TOOL_CALL_LABELS and frame.get("call", 0) > 0)
+              or frame["type"] in ("trace.state", "attempt.started", "round.rejected")):
             self.frames.append(frame)
 
     def _show_state(self, state, through):
@@ -31,25 +33,29 @@ class _CaptureFeed:
                        "through_trace_seq": through,
                        **({"run_id": self.run_id} if self.run_id is not None else {})})
 
-    def _publish(self, cursor, requests, *, final):
+    def _publish(self, cursor, journal_view, *, final):
         while self.frames:
             frame = self.frames[0]
             sequence = frame.get("attempt_at")
-            if sequence is not None and sequence > cursor and not final:
+            proposal = frame.get("proposal_sequence") if frame["type"] in TOOL_CALL_LABELS else None
+            if max(sequence or 0, proposal or 0) > cursor and not final:
                 return
             self.frames.popleft()
             if frame["type"] == "trace.state":
                 self._show_state(frame["state"], frame["through_trace_seq"])
                 continue
-            start = requests.get(sequence)
+            if proposal is not None:
+                request, proposal_step = journal_view.proposals.get(proposal, (None, None))
+                sequence = request if proposal_step == frame.get("step") else None
+            start = journal_view.requests.get(sequence)
             linked = start is not None and start[0] == frame.get("step")
             self.emit({"type": "watch.trace", "capture": self.number, "run_id": self.run_id,
                        "link": "verified" if linked else "unavailable",
                        **({"attempt_at": sequence, "step": start[0]} if linked else {}),
                        "trace": {key: value for key, value in frame.items() if key not in ("attempt_at", "turn_id")}})
 
-    def poll(self, cursor, requests, *, snapshot, terminal):
-        self._publish(cursor, requests, final=snapshot or terminal)
+    def poll(self, cursor, journal_view, *, snapshot, terminal):
+        self._publish(cursor, journal_view, final=snapshot or terminal)
         if self.finished or self.frames:
             return
         try:
@@ -57,17 +63,17 @@ class _CaptureFeed:
             if snapshot:
                 extent = self.follower.extent
                 while self.follower.backlog:
-                    self._publish(cursor, requests, final=True)
+                    self._publish(cursor, journal_view, final=True)
                     update = self.follower.poll_metadata(through_extent=extent)
         except (OSError, ValueError) as exc:
-            self._publish(cursor, requests, final=True)
+            self._publish(cursor, journal_view, final=True)
             if isinstance(exc, FileNotFoundError) and self.follower.identity is None:
                 self._show_state("waiting for file", 0)
             else:
                 self.finished = True
                 self._show_state("unavailable", self.follower.projection.seq if self.run_id is not None else 0)
         else:
-            self._publish(cursor, requests, final=snapshot or terminal)
+            self._publish(cursor, journal_view, final=snapshot or terminal)
             self.finished = update.terminal
 
 
@@ -94,7 +100,7 @@ class TurnTraceWatch:
                 return
         self.sources[key] = _CaptureFeed(path, len(self.sources) + 1, self.turn.id, self.emit, binding=binding)
 
-    def poll(self, cursor, requests, *, snapshot, terminal):
+    def poll(self, cursor, journal_view, *, snapshot, terminal):
         now = monotonic()
         if self.discover and (self.last_discovery is None or terminal or now - self.last_discovery >= 1):
             captures = recorded_turn_captures(self.turn.journal, self.turn.workspace, self.turn.id, limit=16)
@@ -102,7 +108,7 @@ class TurnTraceWatch:
                 self._attach(item.path, binding=item.binding)
             self.last_discovery = now
         for source in sorted(self.sources.values(), key=lambda feed: feed.number):
-            source.poll(cursor, requests, snapshot=snapshot, terminal=terminal)
+            source.poll(cursor, journal_view, snapshot=snapshot, terminal=terminal)
         return any(source.state in {"following", "catching up"} or source.frames for source in self.sources.values())
 
 
@@ -111,8 +117,27 @@ def format_trace_watch(record):
     if record["type"] == "watch.trace_state":
         return f"{prefix} · {record['state']} · trace #{record['through_trace_seq']}"
     frame = record["trace"]
-    where = f"#{record['attempt_at']}" if record["link"] == "verified" else "unlinked request"
+    where = f"Request #{record['attempt_at']}" if record["link"] == "verified" else "unlinked request"
     parts = [where, f"{prefix} · trace #{frame['trace_seq']}"]
+    kind = frame["type"]
+    if kind in TOOL_CALL_LABELS:
+        parts.append(f"Call {frame['call']} · {frame.get('tool', 'other')} · {TOOL_CALL_LABELS[kind]}")
+        if catalog := frame.get("catalog"):
+            parts.append(catalog.replace("_", " "))
+        parts.extend(tool_call_timings({"approval_wait_ns": None, "invocation_ns": None, **frame,
+                                        "hooks": [frame["hook"]] if "hook" in frame else []}))
+        return " · ".join(parts)
+    if kind == "attempt.started":
+        parts.extend(f"{frame[key]:,} {label}" for key, label in (
+            ("schemas", "tool schemas"), ("feedback", "feedback messages"), ("staged", "staged items"),
+        ) if key in frame)
+        parts.extend(f"{label} #{frame[key]}" for key, label in (
+            ("instruction_sequence", "workspace instructions"), ("pressure_sequence", "context pressure"),
+            ("retry_sequence", "retry"), ("context_retry_sequence", "context retry"),
+        ) if key in frame)
+        return " · ".join(parts)
+    if kind == "round.rejected":
+        return " · ".join([*parts, "Tool-call round rejected"])
     if frame["type"] == "provider.observation":
         route = ":".join(value for value in (frame.get("configured_instance") or frame.get("provider"),
                                               frame.get("model")) if value)
@@ -126,9 +151,13 @@ def format_trace_watch(record):
         parts.append(f"HTTP {frame['status_code']}")
     if "byte_count" in frame:
         parts.append(f"{frame['byte_count']:,} bytes")
+    if candidate := frame.get("request_text_candidate"):
+        parts.append(f"Prompt selector {candidate['attempt']} {candidate['exchange']}")
     if context := frame.get("context"):
         if (messages := context["messages"]["total"]) is not None:
             parts.append(f"{messages:,} messages")
+        if (tools := context["tools"]["total"]) is not None:
+            parts.append(f"{tools:,} normalized tool declarations")
         budget = context["estimated_budget"]
         if "final_token_count" in budget:
             parts.append(f"{budget['final_token_count']:,} estimated input tokens")

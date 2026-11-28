@@ -15,6 +15,7 @@ from wairu.sessions.trace_export import _PREFIXES
 from wairu.sessions.trace_links import model_start_link
 from wairu.sessions.trace_liveness import writer_lock_held
 from wairu.sessions.trace_timing import TraceTiming
+from wairu.sessions.trace_tool_calls import observed_call
 
 _RECORDS_PER_POLL = 256
 _FOLLOW_SCHEMA = "wairu.trace.follow.v1"
@@ -187,6 +188,14 @@ def _follow_record(row, projection):
     }}
     if isinstance(tool := row.get("tool"), str) and (tool in PUBLIC_TOOLS or tool == "other"):
         frame["tool"] = tool
+    if (ordinal := observed_call(row)) is not None:
+        call = projection.tool_calls[ordinal]
+        frame["tool"] = call.tool
+        if "hook" in row:
+            frame["hook"] = row["hook"]
+        if kind == "call.proposed" and "catalog" in row:
+            frame["catalog"] = row["catalog"]
+        frame.update({key: value for key, value in call.timings().items() if value is not None})
     if kind == "run.started":
         frame.update({key: value for key, value in (
             ("run_id", projection.run_id), ("turn_id", projection.turn_id), ("council_id", projection.council_id),
@@ -206,6 +215,11 @@ def _follow_record(row, projection):
             "provider_request", "provider_attempt", "http_phase", "outcome", "endpoint", "content_encoding",
             "response_mode",
         ) if key in row})
+        if (projection.retention and row["http_phase"] == "request" and "byte_count" in frame):
+            frame["request_text_candidate"] = {
+                "attempt": frame["provider_attempt"], "exchange": frame["exchange"],
+                "expires_at": projection.retention["expires_at"],
+            }
     return frame
 
 
@@ -226,8 +240,10 @@ class TraceMetadataFollower(TraceFollower):
         frame = _follow_record(row, projection)
         if link := model_start_link(row, turn_bound=projection.turn_id is not None):
             self.model_starts[link["attempt"]] = (link["journal_seq"], link["step"])
-        if (row["kind"].startswith(("attempt.", "provider."))
-                and (start := self.model_starts.get(frame.get("attempt"))) is not None):
+        if ((row["kind"].startswith(("attempt.", "provider.")) or row["kind"] == "round.rejected"
+             or observed_call(row) is not None)
+                and (start := self.model_starts.get(frame.get("attempt"))) is not None
+                and frame.get("step", start[1]) == start[1]):
             frame.update(attempt_at=start[0], step=start[1], turn_id=projection.turn_id)
         self.emit(frame)
 

@@ -7,11 +7,31 @@ import os
 import pytest
 
 from tests.unit.test_trace import write_provider_trace
-from wairu.sessions.trace import TraceProjection, inspect_trace
-from wairu.sessions.trace_follow import TraceFollower, TraceSourceChanged
+from wairu.sessions.trace import TraceProjection, TraceRecorder, inspect_trace
+from wairu.sessions.trace_follow import TraceFollower, TraceMetadataFollower, TraceSourceChanged
 from wairu.sessions.trace_http import HTTP_KIND
 from wairu.sessions.trace_liveness import WRITER_LOCK, hold_writer_lock
 from wairu.sessions.trace_timing import inspect_trace_timing
+
+
+def test_metadata_follow_projects_catalog_decision_hook_and_invocation_time(tmp_path):
+    path = tmp_path / "capture.jsonl"
+    recorder = TraceRecorder(path)
+    with recorder.attempt(schemas=3, feedback=1, staged=2):
+        call = recorder.propose("private-tool", catalog="resolved")
+        recorder.tool_event("effect.started", call, hook={
+            "phase": "pre_tool", "state": "passed", "allowed": True, "elapsed_ns": 200, "exit_code": 0,
+        })
+        recorder.tool_event("effect.succeeded", call)
+    recorder.close(0)
+    frames = []
+    assert TraceMetadataFollower(path, frames.append).poll_metadata().terminal
+    proposal, start, result = [frame for frame in frames if frame.get("call") == call]
+    assert proposal["catalog"] == "resolved"
+    assert all(frame["tool"] == "other" for frame in (proposal, start, result))
+    assert start["hook"]["elapsed_ns"] == 200
+    assert "invocation_ns" not in start and result["invocation_ns"] >= 0
+    assert "private-tool" not in json.dumps(frames)
 
 
 def test_follow_merges_complete_records_once_and_keeps_previous_snapshots(tmp_path, monkeypatch):

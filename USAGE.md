@@ -3680,17 +3680,22 @@ wairu turn watch TURN_ID --recorded-captures
 ```
 
 `watch.trace` includes the capture's `run_id`, native `trace_seq`, and observed
-provider route, preparation counts, token estimates, HTTP exchange, or status.
-When the run and model step match a committed request, `link` is `verified`
-and `attempt_at` identifies the same request as the tool proposal. An
-unverified request carries no joined cursor. `watch.trace_state` reports when
+provider route, preparation counts, token estimates, and HTTP exchange.
+It also shows native tool proposal, approval, invocation, and outcome events,
+including catalog decisions, guard or hook timings, and observed approval and
+invocation intervals. `link` is `verified` when `attempt_at` identifies the
+committed model request. A tool that runs after resume can link to its original
+request through the committed proposal cursor. `watch.trace_state` reports when
 a capture closes, is interrupted, or becomes unavailable. The journal watch
 continues independently. `--after` filters the journal receipts. Capture
 observations stream from the beginning with their own cursors.
 
-Prompt text remains private. For a supported retained request, use the
-observed `provider_attempt` and `exchange` with `wairu trace body FILE ATTEMPT
-EXCHANGE --direction request` while its retention window is open.
+When HTTP body retention is enabled, a buffered request records a
+`request_text_candidate` with an attempt selector, exchange, and expiry. Use
+`wairu trace prompt FILE ATTEMPT EXCHANGE --tree` to read excerpts or
+`wairu trace body FILE ATTEMPT EXCHANGE --direction request` to inspect bytes.
+The watch itself carries metadata only. If the body is still being saved,
+retry the inspection after the request settles.
 
 Use `/trace capture on` to collect provider attempts and timings from upcoming
 recorded Lite turns. `/trace capture http` also records supported redacted HTTP

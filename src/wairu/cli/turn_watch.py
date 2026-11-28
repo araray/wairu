@@ -60,6 +60,7 @@ class _WatchFrames:
         self.projector = CodingFrames(self._frame)
         self.tools = {}
         self.requests = {}
+        self.proposals = {}
         self.pending_request = None
         self.terminal = None
         self.headless_steering = False
@@ -74,6 +75,8 @@ class _WatchFrames:
         if kind == "model.started":
             self.requests[sequence] = fields["step"], self.recorded_at
         elif kind.startswith("model.") and (request := fields.get("attempt_at")) in self.requests:
+            if kind == "model.settled":
+                self.proposals[sequence] = (request, fields["step"])
             if (elapsed := journal_elapsed_us(self.requests[request][1], self.recorded_at)) is not None:
                 fields["request_elapsed_us"] = elapsed
         elif "call_id" in fields and kind.startswith(("tool.", "question.")):
@@ -282,7 +285,7 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False, captur
             emit({**base, "type": "watch.state", "through_seq": cursor, "state": state})
             shown_state = observed
         terminal = state in _TERMINALS.values()
-        trace_active = trace_watch and trace_watch.poll(cursor, projection.requests, snapshot=once, terminal=terminal)
+        trace_active = trace_watch and trace_watch.poll(cursor, projection, snapshot=once, terminal=terminal)
         if once or (terminal and not trace_active):
             return
         time.sleep(0.25)
