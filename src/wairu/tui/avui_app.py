@@ -65,7 +65,7 @@ from wairu.sessions.handoff_images import VisionRouteUnavailable
 from wairu.sessions.journal import JournalConflict, default_journal
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.recorded_http import format_wire_transfer
-from wairu.sessions.recorded_provider import format_prepared_context, provider_activity_fields
+from wairu.sessions.recorded_provider import format_prepared_context, format_provider_phase, provider_activity_fields
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.swarm_broadcast import format_broadcast
 from wairu.sessions.tool_outcomes import recorded_reply_notices
@@ -176,10 +176,10 @@ class _ModelRequest:
         if "instance" in fields:
             progress.append(redact_known_secrets(f"{fields['instance']}:{fields['model']}"))
         if phase := fields.get("provider_phase"):
-            progress.append(f"last observed {phase.replace('_', ' ')}")
-        if self.first_visible_ms is not None:
-            progress.append(f"first visible text {self.first_visible_ms:,} ms")
+            progress.append(f"last observed {format_provider_phase(phase)}")
         rows = [("Model request", " · ".join(progress))]
+        if self.first_visible_ms is not None:
+            rows.append(("First visible text", f"{self.first_visible_ms:,} ms"))
         if prepared := format_prepared_context(fields.get("prepared_context", {})):
             rows.append(("Prepared input", " · ".join(prepared)))
         if "exchange" in fields:

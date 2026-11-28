@@ -836,6 +836,10 @@ def format_prepared_context(context):
     ) if key in context]
 
 
+def format_provider_phase(phase):
+    return _PHASE_LABELS[phase]
+
+
 def valid_provider_outcome(result, *, attempt_sequence, step):
     required = {"step", "attempt_sequence", "observed_routes", "routes"}
     return (
@@ -867,7 +871,7 @@ def format_route_outcome(route, *, transport=False):
     if route["outcome"] == "unconfirmed" and (phases := route.get("phases")):
         latest = phases[-1]["phase"]
         if latest != "finished":
-            parts.append(f"last observed {_PHASE_LABELS[latest]}")
+            parts.append(f"last observed {format_provider_phase(latest)}")
     if transport and "http" in route:
         parts.append(format_wire(route["http"], transfers=route.get("http_transfers", ())))
     return " · ".join(parts)
