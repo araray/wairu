@@ -8,6 +8,7 @@ import socket
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -75,6 +76,8 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
             self.lock = threading.Lock()
             self.requests = []
             self.failures = []
+            self.entered = threading.Event()
+            self.release = threading.Event()
 
         def answer(self, body):
             user = next(row["content"] for row in body["messages"] if row["role"] == "user")
@@ -130,6 +133,10 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
                 and not brief.get("facilitator_question")
             ):
                 raise ValueError("The selected seat did not receive the facilitator's question")
+            if not pooled and not self.entered.is_set():
+                self.entered.set()
+                if not self.release.wait(25):
+                    raise ValueError("Timed out waiting for the workflow monitor")
             return json.dumps(
                 {
                     "choice": "accept" if primary or "facilitator_question" in brief else "reject",
@@ -241,7 +248,27 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         command = ("workflow", "schedule", "worker", "--once") if pooled else ("workflow", "run", run)
         drift, _ = approve()
         assert not script.requests and not list(trace_dir.iterdir())
-        cli(*command, *tracing, cut="before_memo" if pooled else "before_seal", status=-signal.SIGKILL)
+        if pooled:
+            cli(*command, *tracing, cut="before_memo", status=-signal.SIGKILL)
+        else:
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                coordinator = executor.submit(cli, *command, *tracing, cut="before_seal", status=-signal.SIGKILL)
+                try:
+                    assert script.entered.wait(15)
+                    [live, *live_trace] = cli("workflow", "watch", run, "--step", "vote", "--recorded-captures",
+                                              "--once", "--json", json_lines=True)
+                    [voting] = live["steps"]
+                    assert live["coordinator_active"] and voting["state"] == "running"
+                    assert voting["child"]["id"] == council and voting["child"]["activity"]["coordinator_active"]
+                    assert any(seat["state"] == "in_progress" for seat in voting["child"]["activity"]["seats"])
+                    assert any(row["type"] == "watch.trace_state" and row["state"] == "following"
+                               for row in live_trace)
+                    assert any(row.get("link") == "verified" and row["trace"].get("request_text_candidate")
+                               for row in live_trace)
+                    assert "Recorded check passed." not in json.dumps([live, *live_trace])
+                finally:
+                    script.release.set()
+                coordinator.result()
         [initial_capture] = trace_dir.glob("*.jsonl")
         assert initial_capture.stat().st_mode & 0o777 == 0o600
         attempts = cli("budget", "show", budget, "--attempts")["attempts"]
@@ -252,6 +279,12 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         )
         partial = cli("council", "show", council)
         assert partial["status"] == "incomplete" and not partial["unconfirmed"]
+        [interrupted, *capture_rows] = cli("workflow", "watch", run, "--step", "vote", "--recorded-captures",
+                                          "--once", "--json", json_lines=True)
+        assert not interrupted["coordinator_active"]
+        [voting] = interrupted["steps"]
+        assert voting["state"] == "running" and voting["child"]["start_sequence"] <= interrupted["through_seq"]
+        assert any(row["type"] == "watch.trace_state" and row["state"] == "interrupted" for row in capture_rows)
         if directed:
             assert partial["order"] == "facilitator" and partial["knowledge"] == "latest"
             results = [row["body"]["record"]["seat"] for row in partial["events"] if row["kind"] == "seat.returned"]
@@ -392,3 +425,8 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
             opening["review_evidence"]["text"] = "Different evidence"
             db.execute("UPDATE events SET body=? WHERE stream=? AND seq=1", (json.dumps(opening), council))
         cli("trace", "timeline", *captures, status=2)
+        [invalid] = cli("workflow", "watch", run, "--step", "vote", "--recorded-captures", "--once", "--json",
+                        json_lines=True)
+        [invalid_vote] = invalid["steps"]
+        assert invalid_vote["step"] == "vote" and invalid_vote["state"] == "succeeded"
+        assert invalid_vote["child_state"] == "unavailable" and "child" not in invalid_vote

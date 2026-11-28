@@ -174,12 +174,14 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
                 )
         enrolled_config = config.read_text()
 
-        def cli(*args, status=0, cut=None):
+        def cli(*args, status=0, cut=None, json_lines=False):
             child = {**env, **({"SWARM_CUT": cut} if cut else {})}
             code, expired, stdout, stderr = fixture.invoke(
                 harness, ["--config", str(config), *args], child, root, 45
             )
             assert not expired and code == status, (stdout + stderr).decode(errors="replace")
+            if json_lines:
+                return [json.loads(line) for line in stdout.splitlines()]
             return json.loads(stdout) if stdout and status >= 0 else None
 
         budget = cli("budget", "create", "--usd", "1", "--max-output-tokens", "100")["budget_id"]
@@ -232,6 +234,16 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
             "completed",
             "started",
         ]
+        [watch, *activity] = cli("workflow", "watch", run, "--step", "review", "--once", "--recorded-captures",
+                                 "--json", json_lines=True)
+        [review] = watch["steps"]
+        assert not watch["coordinator_active"] and review["state"] == "running"
+        assert review["child"]["id"] == batch and review["child"]["kind"] == "swarm"
+        assert [member["state"] for member in review["child"]["activity"]["members"]] == ["completed", "started"]
+        assert {row["member"] for row in activity if row["type"] == "watch.trace"} == {1, 2}
+        assert all(row["workflow_step"] == "review" and row["child_id"] == batch for row in activity)
+        assert any(row.get("link") == "verified" and row.get("step") == 0 for row in activity)
+        assert "LEFT_SCOPE" not in json.dumps([watch, *activity])
         if cut == "saved_reply" and not scheduled and hasattr(socket, "SO_PEERCRED"):
             from tests.integration.test_shared_workflow import companion_child
 
