@@ -92,6 +92,45 @@ async def test_unanswered_question_respects_its_deadline_and_stop(tmp_path, monk
         assert not turn.question_resolutions
 
 
+@pytest.mark.parametrize("end", ["expiry", "cancel"])
+async def test_headless_question_rejects_out_of_scope_and_late_answers(tmp_path, monkeypatch, end):
+    from wairu.sessions.turn_cancellation import cancel_headless_turn
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    turn = CodingReceipts(journal, workspace)
+    await turn.add("turn.opened", "", version=2, prompt="Work", binding="profile",
+                   headless_cancellation=True, headless_pause=True,
+                   headless_questions=True, question_version=questions.QUESTION_FORM_VERSION)
+    await turn.add("attempt.started", "0", step=0, **turn.question_markers)
+    call = {"id": "ask", "name": questions.QUESTION_TOOL_NAME, "arguments": {
+        "question": "Which board?", "allow_text": True, "timeout_seconds": 5,
+    }}
+    await turn.add("attempt.settled", "0", step=0, calls=[call], text="", history="proof")
+    spec = questions.question_spec(call["arguments"])
+    request = questions.question_request(turn.id, 0, call, spec, questions.now_ms())
+    await turn.add("question.requested", turn.call_key(0, call["id"]), **request)
+    revision, question_id = turn.tail, request["question_id"]
+    with pytest.raises(ValueError, match="in this workspace"):
+        questions.read_headless_question(journal, str(tmp_path / "elsewhere"), turn.id, question_id)
+    if end == "cancel":
+        await cancel_headless_turn(journal, workspace, turn.id, uuid4().hex, revision)
+        waiting, reason = "interrupted", "stopping or has ended"
+    else:
+        monkeypatch.setattr(questions, "now_ms", lambda: request["deadline_ms"])
+        waiting, reason = "expiring", "deadline passed"
+    assert questions.read_headless_question(journal, workspace, turn.id, question_id)["state"] == waiting
+    with pytest.raises(ValueError, match=reason):
+        questions.answer_headless_question(journal, workspace, turn.id, question_id, revision, uuid4().hex,
+                                          {"text": "Late feedback"})
+    if end == "expiry":
+        assert await questions.wait_for_question(turn, 0, call, spec, None) == {
+            "question_id": question_id, "state": "expired",
+        }
+    else:
+        turn.load()
+        assert not turn.question_resolutions
+
+
 FORM = {"questions": [
     {"id": "sections", "question": "Which sections?", "multi_select": True,
      "choices": [{"id": "intro", "label": "Introduction"}, {"id": "checks", "label": "Checks"}]},

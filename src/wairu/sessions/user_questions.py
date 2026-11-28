@@ -18,12 +18,13 @@ BACKGROUND_QUESTION_TOOL_NAME = "ask_user_in_background"
 DEFAULT_TIMEOUT = 300
 DEFAULT_ANSWER_WINDOW = 3600
 ANSWER_BYTES = 4096
+ANSWER_JSON_BYTES = 128 * 1024
 QUESTION_FORM_VERSION = 2
 BACKGROUND_QUESTION_VERSION = 3
 
 
 def _host_only(**arguments):
-    raise RuntimeError("Questions require a recorded interactive owner")
+    raise RuntimeError("Questions require a recorded owner with question support")
 
 
 QUESTION_TOOL = ToolDefinition(
@@ -245,7 +246,8 @@ def question_status(db, workspace, turn_id, question_id=None, *, form=False, bac
 
 
 def resolve_question(
-    journal, workspace, turn_id, parent, question_id, at, *, command_id=None, answer=None, form=False, background=False,
+    journal, workspace, turn_id, parent, question_id, at, *, command_id=None, answer=None,
+    form=False, background=False, headless=False,
 ):
     """An answer and expiry compete under the same lock as cancellation."""
     event_prefix = "question.background" if background else "question.form" if form else "question"
@@ -254,6 +256,8 @@ def resolve_question(
             "SELECT tail FROM streams WHERE id=? AND workspace=? AND parent=? AND category='coding'",
             (turn_id, workspace, parent),
         ).fetchone()
+        if headless and (background or parent or not _headless_scope(db, workspace, turn_id)):
+            raise ValueError("This headless turn has no blocking question support")
         request = _find_event(db, turn_id, f"{event_prefix}.requested", question_id) if target else None
         if request is None or request["seq"] != at:
             raise JournalConflict("Question revision changed. Read the pending question again")
@@ -291,6 +295,52 @@ def resolve_question(
         return _receipt(turn_id, question_id, at, payload, committed)
 
 
+def _headless_scope(db, workspace, turn_id):
+    return db.execute("""
+        SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+        WHERE s.workspace=? AND s.id=? AND s.category='coding' AND s.parent=''
+        AND e.kind='turn.opened' AND json_type(e.body,'$.headless_questions')='true'
+    """, (workspace, turn_id)).fetchone()
+
+
+def read_headless_question(journal, workspace, turn_id, question_id=None):
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        if not _headless_scope(db, workspace, turn_id):
+            raise ValueError("This headless turn has no blocking question support in this workspace")
+        candidates = [
+            (row["seq"], form, json.loads(row["body"])) for form, kind in (
+                (False, "question.requested"), (True, "question.form.requested"),
+            ) if (row := _find_event(db, turn_id, kind, question_id)) is not None
+        ]
+        if not candidates:
+            raise ValueError("No question matches this recorded headless turn")
+        _, form, request = max(candidates, key=lambda item: item[0])
+        return question_status(db, workspace, turn_id, request["question_id"], form=form)
+
+
+def read_answer_json(source):
+    raw = source.read(ANSWER_JSON_BYTES + 1)
+    if len(raw) > ANSWER_JSON_BYTES:
+        raise ValueError("Question answer JSON exceeds 128 KiB")
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("Supply valid question answer JSON") from exc
+
+
+def answer_headless_question(journal, workspace, turn_id, question_id, at, command_id, answer):
+    if type(at) is not int or at < 1 or not command_id:
+        raise ValueError("Supply the question revision and an answer command ID")
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        if not _headless_scope(db, workspace, turn_id):
+            raise ValueError("This headless turn has no blocking question support in this workspace")
+        form = _find_event(db, turn_id, "question.form.requested", question_id) is not None
+    return resolve_question(journal, workspace, turn_id, "", question_id, at, command_id=command_id,
+                            answer=answer, form=form, headless=True)
+
+
 def protect_question_profile(db, *, version=None):
     db.execute("""
         CREATE TRIGGER IF NOT EXISTS protect_interactive_question_profile BEFORE INSERT ON events
@@ -321,6 +371,7 @@ async def wait_for_question(turn, step, call, spec, prompt):
         raise ValueError("Unknown native question tool")
     form = event_prefix == "question.form"
     background = event_prefix == "question.background"
+    headless = turn.opened.get("headless_questions") is True
     key = turn.call_key(step, call["id"])
     if key not in turn.questions:
         request = question_request(turn.id, step, call, spec, now_ms())
@@ -339,8 +390,12 @@ async def wait_for_question(turn, step, call, spec, prompt):
             if prompt and key not in turn.question_resolutions and now_ms() < request["deadline_ms"] else None)
     try:
         while key not in turn.question_resolutions:
+            if headless:
+                from wairu.sessions.turn_pausing import require_effect_continuation
+
+                await asyncio.to_thread(require_effect_continuation, turn)
             if now_ms() >= request["deadline_ms"]:
-                await asyncio.to_thread(resolve_question, *args, form=form, background=background)
+                await asyncio.to_thread(resolve_question, *args, form=form, background=background, headless=headless)
             rows = await asyncio.to_thread(
                 turn.journal.events, turn.workspace, turn.category, turn.id, after=turn.tail, limit=1,
             )
@@ -350,6 +405,8 @@ async def wait_for_question(turn, step, call, spec, prompt):
                     raise JournalConflict("The pending question boundary changed")
                 turn._apply(event["kind"], event["body"], event["seq"])
                 turn.tail = event["seq"]
+                if headless and turn._on_receipt is not None:
+                    turn._on_receipt(turn.id, event["kind"], event["body"], event["seq"])
             elif task is not None and not task.done():
                 await asyncio.wait({task}, timeout=0.1)
             else:

@@ -419,6 +419,53 @@ def decide(
     typer.echo(json.dumps(result, ensure_ascii=True))
 
 
+@app.command("question")
+def show_question(
+    turn_id: str,
+    question_id: str | None = typer.Argument(None, help="Question ID from turn watch. Defaults to the latest question."),
+) -> None:
+    """Read a recorded headless question and its answer revision."""
+    from wairu.sessions.user_questions import read_headless_question
+
+    try:
+        result = read_headless_question(default_journal(), str(Path.cwd().resolve()), UUID(turn_id).hex, question_id)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+
+
+@app.command("answer")
+def answer_question(
+    turn_id: str,
+    question_id: str,
+    at: int = typer.Option(..., "--at", min=1, help="Question revision from turn question."),
+    choice: str | None = typer.Option(None, "--choice", help="Answer one question with a published choice ID."),
+    text: str | None = typer.Option(None, "--text", help="Answer one question with text."),
+    answer_file: str | None = typer.Option(None, "--answer-file", help="Read an answer JSON file, or - for stdin."),
+    command_id: str | None = typer.Option(None, "--command-id", help="Reuse this UUID to retry the same answer."),
+) -> None:
+    """Submit one answer to a recorded headless question."""
+    from wairu.sessions.user_questions import answer_headless_question, read_answer_json
+
+    if sum(value is not None for value in (choice, text, answer_file)) != 1:
+        raise typer.BadParameter("Choose exactly one of --choice, --text or --answer-file")
+    try:
+        if answer_file == "-":
+            answer = read_answer_json(sys.stdin.buffer)
+        elif answer_file is not None:
+            with Path(answer_file).open("rb") as source:
+                answer = read_answer_json(source)
+        else:
+            answer = {"choice_id": choice} if choice is not None else {"text": text}
+        result = answer_headless_question(
+            default_journal(), str(Path.cwd().resolve()), UUID(turn_id).hex, question_id, at,
+            UUID(command_id).hex if command_id else uuid4().hex, answer,
+        )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result, ensure_ascii=True))
+
+
 @app.command("retry-provider")
 def retry_provider(
     turn_id: str,

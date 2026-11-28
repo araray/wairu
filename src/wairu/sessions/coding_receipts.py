@@ -929,7 +929,12 @@ class CodingReceipts(JournalWriter):
                 or body["editor_patch"] != ("handoff" if body.get("editor_edit_handoff") else "buffer")
             ):
                 raise ValueError("Invalid recorded editor patch policy")
-            if {"interactive_questions", "question_version"} & body.keys() and (
+            if "headless_questions" in body:
+                if (body["headless_questions"] is not True or body.get("headless_pause") is not True
+                        or "interactive_questions" in body or type(body.get("question_version")) is not int
+                        or body["question_version"] != 2):
+                    raise ValueError("Invalid recorded headless question profile")
+            elif {"interactive_questions", "question_version"} & body.keys() and (
                 version not in _INTERACTIVE_VERSIONS or body.get("interactive_questions") is not True
                 or ("question_version" in body and (
                     type(body["question_version"]) is not int or body["question_version"] not in (2, 3)
@@ -2055,10 +2060,11 @@ class CodingReceipts(JournalWriter):
             raise ValueError("The closing structured answer disagrees with its recorded schema")
 
     def _check_question_boundary(self, body):
-        fields = {key: body[key] for key in ("interactive_questions", "question_version") if key in body}
-        if fields != self.question_markers or (fields and fields["interactive_questions"] is not True):
+        expected = self.question_markers
+        fields = {key: body[key] for key in ("interactive_questions", "headless_questions", "question_version") if key in body}
+        if fields != expected or any(type(value) is not type(expected[key]) for key, value in fields.items()):
             raise ValueError("Recorded question profile changed")
-        if self.interactive_questions:
+        if self.questions_enabled:
             if self.questions.keys() - self.results.keys():
                 raise ValueError("Recorded questions require a settled interaction before advancing")
 
@@ -2075,7 +2081,7 @@ class CodingReceipts(JournalWriter):
         stamp = body.get("opened_at_ms")
         form, background = prefix == "question.form", prefix == "question.background"
         if (
-            not self.interactive_questions or (form and not self.question_forms)
+            not self.questions_enabled or (form and not self.question_forms)
             or (background and not self.background_questions)
             or self.closed or self.cancelled or self.archive_request
             or step != max(self.steps, default=-1) or self.inflight is not None
@@ -2422,8 +2428,12 @@ class CodingReceipts(JournalWriter):
         return self.interactive and self.opened.get("interactive_questions") is True
 
     @property
+    def questions_enabled(self) -> bool:
+        return self.interactive_questions or self.opened.get("headless_questions") is True
+
+    @property
     def question_forms(self) -> bool:
-        return self.interactive_questions and self.opened.get("question_version") in (2, 3)
+        return self.questions_enabled and self.opened.get("question_version") in (2, 3)
 
     @property
     def background_questions(self) -> bool:
@@ -2431,7 +2441,8 @@ class CodingReceipts(JournalWriter):
 
     @property
     def question_markers(self) -> dict[str, Any]:
-        return {field: self.opened[field] for field in ("interactive_questions", "question_version") if field in self.opened}
+        return {field: self.opened[field] for field in ("interactive_questions", "headless_questions", "question_version")
+                if field in self.opened}
 
     @property
     def step_scoped(self) -> bool:
@@ -3075,6 +3086,13 @@ class CodingReceipts(JournalWriter):
             **({"tool_output": outputs} if outputs else {}),
             "calls": calls,
             **{key: self.opened[key] for key in ("plan_policy", "accepted_plan", "task_policy") if key in self.opened},
+            **({"headless_questions": True, "questions": [
+                {**{field: request[field] for field in ("question_id", "sequence", "step", "deadline_ms")},
+                 "state": self.question_resolutions.get(key, {}).get(
+                     "state", "interrupted" if self.cancelled else "pending",
+                 )}
+                for key, request in self.questions.items()
+            ]} if self.opened.get("headless_questions") else {}),
             **({
                 "parent_session": self.opened["parent_session"],
                 "archive_pending": self.archive_request is not None and self.archived is None,

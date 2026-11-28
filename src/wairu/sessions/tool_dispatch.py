@@ -2550,7 +2550,7 @@ class ToolDispatcher:
                 raise UnsettledTurn("contract_changed", "Restore the admitted built-in task tools and item limit")
             tasks = {tool.name: tool for tool in (TASK_READ, TASK_WRITE)}
             tool_entries = [(tasks.get(td.name, td) if source is None else td, source) for td, source in tool_entries]
-        if receipts and receipts.interactive_questions:
+        if receipts and receipts.questions_enabled:
             question_tools = (QUESTION_TOOL, QUESTION_FORM_TOOL) if receipts.question_forms else (QUESTION_TOOL,)
             if receipts.background_questions:
                 question_tools += (BACKGROUND_QUESTION_TOOL,)

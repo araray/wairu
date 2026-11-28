@@ -139,6 +139,7 @@ from wairu.sessions.turn_pausing import (
     record_pause,
     resume_paused_turn,
 )
+from wairu.sessions.user_questions import QUESTION_FORM_VERSION
 
 if TYPE_CHECKING:
     from wairu.cli.headless_jsonl import HeadlessJsonl
@@ -192,6 +193,7 @@ def print_command(
     pin_task: bool = False,
     allow_steering: bool = False,
     review_tools: bool = False,
+    allow_questions: bool = False,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -252,7 +254,7 @@ def print_command(
         print(f"Error: {e}", file=sys.stderr)
         return EXIT_FATAL
 
-    record_turn |= swarm or pin_task or allow_steering or review_tools
+    record_turn |= swarm or pin_task or allow_steering or review_tools or allow_questions
     headless_cancellation = record_turn
     headless_pause = record_turn
     if resume_turn is not None and (record_turn or prompt or image):
@@ -511,6 +513,7 @@ def print_command(
                 headless_cancellation = receipts.cancellation_enabled
                 headless_pause = receipts.opened.get("headless_pause") is True
                 review_tools = receipts.opened.get("headless_review") is True
+                allow_questions = receipts.opened.get("headless_questions") is True
                 cancellation = pending_cancellation(receipts) if headless_cancellation else None
                 if receipts.cancelled or cancellation:
                     if stream:
@@ -612,6 +615,7 @@ def print_command(
                     **({"headless_cancellation": True} if headless_cancellation else {}),
                     **({"headless_pause": True} if headless_pause else {}),
                     **({"headless_review": True} if review_tools else {}),
+                    **({"headless_questions": True} if allow_questions else {}),
                     **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
                 }
                 binding = contract_digest(binding_fields)
@@ -671,6 +675,8 @@ def print_command(
                         headless_cancellation=True,
                         headless_pause=True,
                         **({"headless_review": True} if review_tools else {}),
+                        **({"headless_questions": True, "question_version": QUESTION_FORM_VERSION}
+                           if allow_questions else {}),
                         **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
                         **({"output_reader": SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
@@ -1203,6 +1209,7 @@ async def _publish_headless_result(turn, receipts, llmcore, session_id, usage_se
         }
         if receipts:
             payload["turn_id"] = receipts.id
+            payload.update(receipts.question_markers)
             if receipts.budget_id:
                 payload["budget_id"] = receipts.budget_id
             if receipts.pool_name:

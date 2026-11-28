@@ -342,6 +342,10 @@ def _context_links(body):
             if body.get(field) is not None}
 
 
+QUESTION_REQUEST_EVENTS = ("question.requested", "question.form.requested")
+QUESTION_RESOLUTION_EVENTS = ("question.resolved", "question.form.resolved")
+
+
 class CodingFrames:
     """Project durable coding receipts without including their private bodies."""
 
@@ -351,6 +355,8 @@ class CodingFrames:
         self._request_starts = {}
         self._pin_task = False
         self._headless_review = False
+        self._headless_questions = False
+        self._question_starts = {}
 
     def receipt(self, kind, body, at, *, replayed=False):
         origin = {"at": at, "replayed": replayed}
@@ -358,9 +364,10 @@ class CodingFrames:
             route = body.get("headless_route")
             self._pin_task = body.get("pin_task") is True
             self._headless_review = body.get("headless_review") is True
+            self._headless_questions = body.get("headless_questions") is True
             self.emit("turn.opened", **origin, **({"route": route["choice"]} if route else {}),
                       **{key: True for key in ("pin_task", "offload_shell_feedback", "headless_steering", "headless_cancellation",
-                                              "headless_pause", "headless_review")
+                                              "headless_pause", "headless_review", "headless_questions")
                          if body.get(key) is True})
         elif kind in ("turn.cancelled", "turn.paused"):
             self.emit(kind, **origin, command_id=body["command_id"], requested_at=body["at"])
@@ -421,6 +428,17 @@ class CodingFrames:
         elif kind == "approval.decided":
             self.emit("tool.approval", step=self._step(body, body["call_id"]), call_id=body["call_id"],
                       approved=body["approved"], **origin)
+        elif self._headless_questions and kind in (*QUESTION_REQUEST_EVENTS, *QUESTION_RESOLUTION_EVENTS):
+            question_id = body["question_id"]
+            fields = {key: body[key] for key in ("question_id", "call_id", "step")}
+            if kind in QUESTION_REQUEST_EVENTS:
+                self._question_starts[question_id] = body["opened_at_ms"]
+                fields["deadline_ms"] = body["deadline_ms"]
+            else:
+                fields["state"] = body["state"]
+                if (started := self._question_starts.pop(question_id, None)) is not None:
+                    fields["question_wait_ms"] = body["resolved_at_ms"] - started
+            self.emit(kind, **origin, **fields)
         elif kind == "effect.started":
             proof = body.get("proof") or {}
             program, swarm = proof.get("program"), proof.get("swarm")

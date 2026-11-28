@@ -8722,6 +8722,32 @@ policy and `--review-tools` cannot be combined. You can inspect and decide
 an outstanding request while the turn is paused, then continue with
 `--resume-turn`.
 
+### Answer questions during a headless turn
+
+Start a Lite run with `--allow-questions` to offer native blocking questions
+and forms. The flag enables recording. Use the turn ID shown by the run and
+the question ID and `at` returned by `turn question` in another terminal.
+
+```sh
+wairu -p 'Implement and verify the change. Ask about essential design decisions.' --allow-questions --output-format jsonl
+wairu turn watch TURN_ID
+wairu turn question TURN_ID
+wairu turn answer TURN_ID QUESTION_ID --at QUESTION_REVISION --choice CHOICE_ID
+```
+
+Use `--text 'your answer'` for a single question that accepts free text.
+For private text or a complete form, pass a JSON file or stdin via
+`--answer-file -`. A single free-text answer has the shape `{"text":"Answer"}`.
+A form uses `{"answers":[{"id":"board","answer":{"choice_ids":["3d","2d"]}},{"id":"note","answer":{"text":"Show move history"}}]}`.
+Supply the published item IDs in order. Use `choice_id` for single selection
+and `choice_ids` for multiple selection.
+
+The watch and JSONL output show the question ID, deadline, resolution and
+elapsed wait. Read the question content with `turn question`. An answer can
+be submitted before the original deadline even while the run is paused or
+its owner has exited. `--resume-turn TURN_ID` restores the same question.
+Reusing `--command-id UUID` makes an identical answer submission idempotent.
+
 ### Steer a running headless turn
 
 Start a Lite run with `--allow-steering`. This enables recording. In another

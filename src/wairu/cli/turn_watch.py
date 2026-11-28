@@ -6,7 +6,11 @@ import sqlite3
 import time
 from datetime import datetime, timezone
 
-from wairu.cli.headless_jsonl import CodingFrames
+from wairu.cli.headless_jsonl import (
+    QUESTION_REQUEST_EVENTS,
+    QUESTION_RESOLUTION_EVENTS,
+    CodingFrames,
+)
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import UninitializedJournal, format_elapsed_us, journal_elapsed_us
 from wairu.sessions.live_process_usage import format_live_process_activity
@@ -33,6 +37,8 @@ _TOOL_TIMINGS = {
 }
 _TOOL_STAGES = {
     "tool.proposed": "proposed", "tool.approval_requested": "awaiting_approval", "tool.started": "awaiting_result",
+    **dict.fromkeys(QUESTION_REQUEST_EVENTS, "awaiting_answer"),
+    **dict.fromkeys(QUESTION_RESOLUTION_EVENTS, "answer_settled"),
 }
 _WATCH_TOOL_LIMIT = 24
 
@@ -70,7 +76,7 @@ class _WatchFrames:
         elif kind.startswith("model.") and (request := fields.get("attempt_at")) in self.requests:
             if (elapsed := journal_elapsed_us(self.requests[request][1], self.recorded_at)) is not None:
                 fields["request_elapsed_us"] = elapsed
-        elif "call_id" in fields and kind.startswith("tool."):
+        elif "call_id" in fields and kind.startswith(("tool.", "question.")):
             self._tool_frame(kind, fields, sequence)
         self.frames.append({"type": kind, **fields})
 
@@ -85,6 +91,8 @@ class _WatchFrames:
             marks[boundary] = self.recorded_at
         if request_id := fields.get("request_id"):
             marks["request_id"] = request_id
+        if kind in QUESTION_REQUEST_EVENTS:
+            marks.update(question_id=fields["question_id"], deadline_ms=fields["deadline_ms"])
         stage = _TOOL_STAGES.get(kind)
         if kind == "tool.approval":
             if (elapsed := journal_elapsed_us(marks.get("approval_requested"), self.recorded_at)) is not None:
@@ -118,6 +126,8 @@ class _WatchFrames:
                 row["name"] = marks["name"]
             if stage == "awaiting_approval" and "request_id" in marks:
                 row["request_id"] = marks["request_id"]
+            if stage == "awaiting_answer":
+                row.update(question_id=marks["question_id"], deadline_ms=marks["deadline_ms"])
             row.update(_owned_shell_job(jobs, turn_id, row, marks.get("job_id")))
             rows.append(row)
         return {"pending": rows, "pending_total": len(pending)}
@@ -138,7 +148,7 @@ class _WatchFrames:
                 self.frames.append({"type": kind})
         elif kind == "recovery.blocked":
             self.frames.append({"type": kind, "state": body["state"]})
-        elif kind in ("question.requested", "question.form.requested", "question.resolved", "question.form.resolved"):
+        elif not self.frames and kind in (*QUESTION_REQUEST_EVENTS, *QUESTION_RESOLUTION_EVENTS):
             self.frames.append({"type": kind})
         return self.frames
 
@@ -323,6 +333,12 @@ def format_watch_record(record):
             label += f" · {name}"
         if (step := event.get("step")) is not None:
             label += f" · step {step}"
+        if question_id := event.get("question_id"):
+            label += f" · {question_id}"
+            if state := event.get("state"):
+                label += f" · {state}"
+            if "question_wait_ms" in event:
+                label += f" · question wait {event['question_wait_ms']:,} ms"
         if event.get("type") == "tool.settled":
             label += " · " + ("ok" if event["ok"] else "failed" if event["executed"] else "skipped")
         elif "approved" in event:
@@ -356,6 +372,8 @@ def _format_pending_tools(record, plain_output):
             parts.append(format_elapsed_us(row["stage_age_us"]))
         if request_id := row.get("request_id"):
             parts.append(f"review {request_id}")
+        if question_id := row.get("question_id"):
+            parts.append(f"question {question_id}")
         if "job_state" in row:
             parts.append(f"job {row['job_state']}")
             parts.append(f"{row['stdout_bytes']:,} stdout bytes · {row['stderr_bytes']:,} stderr bytes retained")

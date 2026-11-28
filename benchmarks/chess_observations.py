@@ -3,6 +3,7 @@
 from collections import defaultdict
 from uuid import UUID, uuid4
 
+from wairu.cli.headless_jsonl import QUESTION_REQUEST_EVENTS, QUESTION_RESOLUTION_EVENTS
 from wairu.sessions.trace_context import context_progression
 from wairu.sessions.trace_links import model_start_link
 
@@ -10,7 +11,10 @@ _CONTEXT_MARKS = {
     "model.preflight_refused", "model.context_rejected", "model.context_limit",
     "model.context_retry_prepared", "model.context_retry_stopped", "model.retry_scheduled",
 }
-_TOOL_MARKS = {"tool.proposed", "tool.approval_requested", "tool.approval", "tool.started", "tool.settled"}
+_TOOL_MARKS = {
+    "tool.proposed", "tool.approval_requested", "tool.approval", "tool.started", "tool.settled",
+    *QUESTION_REQUEST_EVENTS, *QUESTION_RESOLUTION_EVENTS,
+}
 _SHELL_SAMPLE = (
     "state", "output_basis", "elapsed_ms", "stdout_bytes", "stderr_bytes", "attachment", "job_id", "resource_usage",
 )
@@ -77,6 +81,22 @@ def decide_trial_approval(run, workspace, request_id, decision, at):
         raise ValueError("Choose allow or deny")
     journal, turn_id = _trial_turn(run, workspace)
     return decide_headless_approval(journal, str(workspace), turn_id, request_id, at, decision == "allow")
+
+
+def trial_question(run, workspace, question_id=None):
+    from wairu.sessions.user_questions import read_headless_question
+
+    journal, turn_id = _trial_turn(run, workspace)
+    return read_headless_question(journal, str(workspace), turn_id, question_id)
+
+
+def answer_trial_question(run, workspace, question_id, at, answer, command_id=None):
+    from wairu.sessions.user_questions import answer_headless_question
+
+    journal, turn_id = _trial_turn(run, workspace)
+    return answer_headless_question(
+        journal, str(workspace), turn_id, question_id, at, UUID(command_id).hex if command_id else uuid4().hex, answer,
+    )
 
 
 def observe_shell_process_sample(call, sample):
