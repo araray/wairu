@@ -1,4 +1,4 @@
-"""Ordered, revision-bound operator guidance for recorded interactive turns."""
+"""Ordered, revision-bound operator guidance for recorded coding turns."""
 
 import json
 
@@ -63,7 +63,7 @@ def _install_inbox(db):
     """)
 
 
-def install_steering_inbox(db, *, owner=False):
+def install_steering_inbox(db, *, owner=False, headless=False):
     _install_inbox(db)
     if owner:
         # Existing journals can already have the companion guard installed.
@@ -72,6 +72,15 @@ def install_steering_inbox(db, *, owner=False):
             WHEN NEW.kind='attempt.started' AND json_type(NEW.body,'$.steering') IS NULL AND EXISTS (
                 SELECT 1 FROM events e WHERE e.stream=NEW.stream AND e.seq=1
                 AND json_type(e.body,'$.owner_steering')='true'
+            )
+            BEGIN SELECT RAISE(ABORT,'Recorded turn steering requires a compatible owner'); END
+        """)
+    if headless:
+        db.execute("""
+            CREATE TRIGGER IF NOT EXISTS protect_headless_turn_steering BEFORE INSERT ON events
+            WHEN NEW.kind='attempt.started' AND json_type(NEW.body,'$.steering') IS NULL AND EXISTS (
+                SELECT 1 FROM events e WHERE e.stream=NEW.stream AND e.seq=1
+                AND json_type(e.body,'$.headless_steering')='true'
             )
             BEGIN SELECT RAISE(ABORT,'Recorded turn steering requires a compatible owner'); END
         """)
@@ -107,19 +116,22 @@ def _receipt(db, row):
     }
 
 
-def queue_steering(journal, workspace, turn, command, at, text):
+def queue_steering(journal, workspace, turn, command, at, text, *, headless=False):
     validate_steer_text(text)
     owner = at is None
     with journal.transaction(write=True) as db:
         install_steering_inbox(db)
         target = db.execute(
             """SELECT s.tail,json_type(e.body,'$.attached_steering')='true' AS attached,
-                      json_type(e.body,'$.owner_steering')='true' AS owner
+                      json_type(e.body,'$.owner_steering')='true' AS owner,
+                      json_type(e.body,'$.headless_steering')='true' AS headless
                FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
                WHERE s.workspace=? AND s.id=? AND s.category='coding' AND e.kind='turn.opened'""",
             (workspace, turn),
         ).fetchone()
-        if target is None or not (target["attached"] or (owner and target["owner"])):
+        if headless and (target is None or owner or not target["headless"]):
+            raise JournalConflict("Start this recorded headless turn with --allow-steering to accept corrections")
+        if not headless and (target is None or not (target["attached"] or (owner and target["owner"]))):
             raise JournalConflict("This recorded turn cannot accept owner steering" if owner else
                                   "The recorded owner has not enabled attached steering")
         if prior := _row(db, workspace, turn, command):
@@ -149,6 +161,22 @@ def steering_status(db, workspace, turn, command):
     if row := _row(db, workspace, turn, command):
         return _receipt(db, row)
     return None
+
+
+def steering_receipts(journal, workspace, turn, *, through=None):
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        if through is not None:
+            row = db.execute("SELECT tail FROM streams WHERE workspace=? AND id=? AND category='coding'",
+                             (workspace, turn)).fetchone()
+            if row is None or row["tail"] != through:
+                return None
+        if not has_steering_inbox(db):
+            return []
+        return [_receipt(db, row) for row in db.execute(
+            "SELECT * FROM coding_turn_steering WHERE workspace=? AND turn_id=? ORDER BY position",
+            (workspace, turn),
+        )]
 
 
 def describe_steering(receipt):

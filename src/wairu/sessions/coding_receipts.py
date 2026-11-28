@@ -752,6 +752,11 @@ class CodingReceipts(JournalWriter):
                 or self.parent or body.get("parent_session")
             ):
                 raise ValueError("Invalid recorded headless task pin")
+            if "headless_steering" in body and (
+                body["headless_steering"] is not True or self.stream_category != "coding"
+                or version not in _HEADLESS_CODING_VERSIONS or self.parent or body.get("parent_session")
+            ):
+                raise ValueError("Invalid recorded headless steering profile")
             if "offload_shell_feedback" in body and (
                 body["offload_shell_feedback"] is not True or self.stream_category != "coding"
                 or version == 1 or "plan_policy" in body or body.get("output_reader") not in _SEARCH_OUTPUT_READERS
@@ -1985,8 +1990,14 @@ class CodingReceipts(JournalWriter):
         metadata = body.get("response_validation")
         if not isinstance(metadata, dict):
             raise ValueError("Missing structured response validation")
-        if self.inflight is not None or (self.response_repair and not self.is_response_repair(previous.get("step"))):
+        if self.inflight is not None:
             raise ValueError("The structured output has an unfinished model step")
+        if self.response_repair:
+            repair_step = self.response_repair["step"]
+            if repair_step not in self.steps or any(
+                not self.has_step_input(step) for step in range(repair_step + 1, previous["step"] + 1)
+            ):
+                raise ValueError("The structured output has an unfinished model step")
         if any(self.call_key(step, call["id"]) not in self.results
                for step, entry in self.steps.items() for call in entry["calls"]):
             raise ValueError("The structured output has an unfinished tool call")
@@ -2102,6 +2113,8 @@ class CodingReceipts(JournalWriter):
     async def add(self, kind: str, key: str, *, before_insert=None, **body: Any) -> None:
         from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, require_no_cancel
 
+        if kind == "turn.closed" and self.response_schema is not None:
+            self._check_structured_result(body)
         if self.opened.get("editor_buffer_guard") and kind in {"attempt.started", "effect.started", "turn.closed"}:
             body["editor_buffer_guard"] = True
         if self.opened.get("editor_edit_handoff") and kind in _EDITOR_HANDOFF_EVENTS:
@@ -2359,7 +2372,8 @@ class CodingReceipts(JournalWriter):
 
     @property
     def steering_enabled(self) -> bool:
-        return self.attached_steering or (self.interactive and self.opened.get("owner_steering") is True)
+        return (self.attached_steering or (self.interactive and self.opened.get("owner_steering") is True)
+                or self.opened.get("headless_steering") is True)
 
     @property
     def interactive_questions(self) -> bool:

@@ -17,6 +17,7 @@ from wairu.sessions.recorded_provider import (
     provider_outcomes_in,
     read_first_stream_text_in,
 )
+from wairu.sessions.turn_steering import steering_receipts
 from wairu.sessions.turn_usage import _REQUEST_BOUNDARIES
 
 _SCHEMA = "wairu.turn.watch.v1"
@@ -53,6 +54,7 @@ class _WatchFrames:
         self.requests = {}
         self.pending_request = None
         self.terminal = None
+        self.headless_steering = False
         self.frames = []
         self.recorded_at = None
 
@@ -116,6 +118,8 @@ class _WatchFrames:
         self.frames = []
         self.recorded_at = event["at"]
         kind, body = event["kind"], event["body"]
+        if kind == "turn.opened":
+            self.headless_steering = body.get("headless_steering") is True
         self.projector.receipt(kind, body, event["seq"])
         self._track_request(kind, body, event["seq"])
         if kind in _TERMINALS:
@@ -179,6 +183,7 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False, captur
     cursor, shown_state = 0, None
     previous_checkpoint, last_sample = None, 0.0
     previous_tools, last_tools_sample = None, 0.0
+    previous_steering = []
     jobs = ProcessJobs(journal, workspace, stream["parent"] or f"headless-{turn.id}")
     trace_watch = None
     if captures or recorded_captures:
@@ -228,6 +233,11 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False, captur
                 emit({**base, "type": "watch.tools", "through_seq": cursor, "sampled_at": sampled_at,
                       **checkpoint, "pending": rows})
                 previous_tools, last_tools_sample = checkpoint, now
+        if projection.headless_steering:
+            steering = steering_receipts(journal, workspace, turn.id, through=cursor)
+            if steering is not None and steering != previous_steering:
+                emit({**base, "type": "watch.steering", "through_seq": cursor, "commands": steering})
+                previous_steering = steering
         if observed != shown_state:
             emit({**base, "type": "watch.state", "through_seq": cursor, "state": state})
             shown_state = observed
@@ -248,6 +258,9 @@ def format_watch_record(record):
         from wairu.cli.turn_trace_watch import format_trace_watch
 
         return plain_output(format_trace_watch(record))
+    if record["type"] == "watch.steering":
+        return "\n".join(f"Steering {item['position']} · {item['state']} · "
+                         f"{item['command_id']}" for item in record["commands"])
     if record["type"] == "watch.state":
         return f"Turn {record['turn_id']} · {record['state']} · through #{record['through_seq']}"
     if record["type"] == "watch.model":

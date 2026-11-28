@@ -8696,6 +8696,30 @@ ACP editor turns. In AVUI, `/tools live` still shows running output and
 `/usage last` reports the recorded projection bytes. `wairu turn usage TURN`
 shows the same counts from the journal.
 
+### Steer a running headless turn
+
+Start a Lite run with `--allow-steering`. This enables recording. In another
+terminal in the same workspace, get the turn ID and current journal cursor
+from `wairu turn watch TURN_ID` or `wairu turn show TURN_ID`.
+
+```sh
+wairu -p 'Implement the requested change' --allow-steering --output-format jsonl
+printf '%s\n' 'Cover the invalid-input case before finishing.' |
+  wairu turn steer TURN_ID - --at SEQUENCE
+```
+
+Wairu applies queued corrections in submission order at the next safe model
+request, alongside the existing tool feedback. It keeps the current tool,
+permission, and spending policy. An outstanding request remains bound to its
+original inputs, including when you authorize a resend after a restart.
+
+`turn watch` and `turn show` report whether each correction is queued, admitted,
+or delivered. Delivered means the model step settled. The status omits the
+correction text. If the cursor moved, refresh it before submitting. Use
+`--command-id UUID` to safely repeat the same submission with its original
+cursor and text. `-` keeps the text off the command line and reads standard
+input. A recorded turn accepts up to eight corrections of 4,096 UTF-8 bytes each.
+
 ### Follow a headless turn as JSONL
 
 ```sh

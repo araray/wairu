@@ -17,15 +17,31 @@ _MODEL_SAMPLE = ("state", "elapsed_ms", "provider_phase", "provider_outcome", "h
 _HTTP_RESPONSE = ("state", "status_code", "byte_count", "fragments", "headers_elapsed_ns", "elapsed_ns")
 
 
-def watch_trial(run, capture, workspace, emit):
-    from wairu.cli.turn_watch import watch_turn
+def _trial_turn(run, workspace):
     from wairu.sessions.journal import SessionJournal
 
     journal = SessionJournal(run / "home" / ".local" / "share" / "wairu" / "journal")
     turns = journal.streams(str(workspace), "coding", limit=2)
     if len(turns) != 1:
         raise ValueError("The trial must have one recorded coding turn")
-    watch_turn(journal, str(workspace), turns[0]["id"], emit, captures=[capture / "native" / "trace.jsonl"])
+    return journal, turns[0]["id"]
+
+
+def watch_trial(run, capture, workspace, emit):
+    from wairu.cli.turn_watch import watch_turn
+
+    journal, turn_id = _trial_turn(run, workspace)
+    watch_turn(journal, str(workspace), turn_id, emit, captures=[capture / "native" / "trace.jsonl"])
+
+
+def steer_trial(run, workspace, at, text, command_id=None):
+    from uuid import UUID, uuid4
+
+    from wairu.sessions.turn_steering import queue_steering
+
+    journal, turn_id = _trial_turn(run, workspace)
+    return queue_steering(journal, str(workspace), turn_id,
+                          UUID(command_id).hex if command_id else uuid4().hex, at, text, headless=True)
 
 
 def observe_shell_process_sample(call, sample):

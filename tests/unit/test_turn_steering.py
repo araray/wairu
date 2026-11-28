@@ -136,3 +136,26 @@ async def test_owner_steering_installs_its_fence_without_granting_companion_writ
     assert queue_steering(journal, workspace, turn.id, command, None, text)["state"] == "delivered"
     with pytest.raises(JournalConflict, match="ended before steering was queued"):
         queue_steering(journal, workspace, turn.id, uuid4().hex, None, text)
+
+
+async def test_headless_steering_requires_opt_in_and_a_current_workspace_cursor(tmp_path):
+    from wairu.cli.commands.print_cmd import _open_headless_turn
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    default = CodingReceipts(journal, workspace)
+    await _open_headless_turn(default, {"version": 2, "prompt": "Start", "binding": "profile"})
+    with pytest.raises(JournalConflict, match="--allow-steering"):
+        queue_steering(journal, workspace, default.id, uuid4().hex, 1, "No opt-in.", headless=True)
+    enabled = CodingReceipts(journal, workspace)
+    await _open_headless_turn(enabled, {"version": 2, "prompt": "Start", "binding": "profile", "headless_steering": True})
+    with pytest.raises(JournalConflict, match="--allow-steering"):
+        queue_steering(journal, "/elsewhere", enabled.id, uuid4().hex, 1, "Out of scope.", headless=True)
+    with pytest.raises(JournalConflict, match="not enabled attached steering"):
+        queue_steering(journal, workspace, enabled.id, uuid4().hex, 1, "Wrong control surface.")
+    with pytest.raises(sqlite3.IntegrityError, match="compatible owner"):
+        journal.append(stream=enabled.id, workspace=workspace, parent=enabled.parent, category=enabled.category,
+                       expected_tail=1, command="old-start", kind="attempt.started", body={"step": 0})
+    await enabled.add("attempt.started", "0", step=0, steering=[])
+    with pytest.raises(JournalConflict, match="Refresh before steering"):
+        queue_steering(journal, workspace, enabled.id, uuid4().hex, 1, "Stale view.", headless=True)
+    assert queue_steering(journal, workspace, enabled.id, uuid4().hex, 2, "Current view.", headless=True)["state"] == "queued"

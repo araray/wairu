@@ -2926,8 +2926,10 @@ class ToolDispatcher:
                     exclusive = {*exclusive, "run_command"}
             if tool_stall and _round > tool_stall["step"]:
                 llmcore_tools = None
-            if _round == repair_step:
-                request_text, request_options, llmcore_tools = response_repair_instruction, {}, None
+            if repair_step is not None and _round >= repair_step:
+                llmcore_tools = None
+                if _round == repair_step:
+                    request_text, request_options = response_repair_instruction, {}
             if redraft_step is not None and _round >= redraft_step:
                 llmcore_tools = None
                 if _round == redraft_step:
@@ -3287,11 +3289,11 @@ class ToolDispatcher:
                                                step=repair_step, reason=check.reason)
                         continue
                     structured_output = response_schema.result(check, repair_step is not None)
-                    break
-                saw_output_limit |= output_redraft and output_limited_answer(candidate)
-                if redraft and not tool_stall and redraft_step is None and _round + 1 < round_limit:
-                    redraft_step, redraft_instruction = _round + 1, redraft
-                    continue
+                else:
+                    saw_output_limit |= output_redraft and output_limited_answer(candidate)
+                    if redraft and not tool_stall and redraft_step is None and _round + 1 < round_limit:
+                        redraft_step, redraft_instruction = _round + 1, redraft
+                        continue
                 if steering_enabled and _round + 1 < round_limit and (
                     _round + 1 in receipts.steering_steps or await asyncio.to_thread(queued_steering, receipts)
                 ):
@@ -3302,6 +3304,8 @@ class ToolDispatcher:
                     if _round + 1 >= max_tool_rounds:
                         llmcore_tools = None
                     continue
+                if response_schema:
+                    break
                 empty_synthesis = not tool_stall and empty_tool_synthesis(candidate, empty_limit)
                 output_truncated = saw_output_limit and not tool_stall and not empty_synthesis and finish_reason != "stop"
                 break

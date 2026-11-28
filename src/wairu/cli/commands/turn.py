@@ -3,9 +3,10 @@
 import asyncio
 import json
 import sqlite3
+import sys
 from base64 import b64encode
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import typer
 
@@ -68,7 +69,12 @@ def show_turn(turn_id: str, events: bool = False) -> None:
             typer.echo(json.dumps(rows, ensure_ascii=False))
         else:
             turn.load()
-            typer.echo(json.dumps(turn.status(), ensure_ascii=False))
+            status = turn.status()
+            if turn.opened.get("headless_steering"):
+                from wairu.sessions.turn_steering import steering_receipts
+
+                status.update(headless_steering=True, steering=steering_receipts(turn.journal, turn.workspace, turn.id))
+            typer.echo(json.dumps(status, ensure_ascii=False))
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
@@ -95,6 +101,26 @@ def turn_watch(
         raise typer.Exit(130) from None
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("steer")
+def steer(
+    turn_id: str,
+    text: str = typer.Argument(..., help="Correction text, or - to read it from stdin."),
+    at: int = typer.Option(..., "--at", min=1, help="Reviewed journal cursor from turn watch or turn show."),
+    command_id: str | None = typer.Option(None, "--command-id", help="Reuse this UUID to retry the same submission."),
+) -> None:
+    """Queue operator guidance on an opted-in headless turn."""
+    from wairu.sessions.turn_steering import MAX_STEER_BYTES, queue_steering
+
+    try:
+        if text == "-":
+            text = sys.stdin.buffer.read(MAX_STEER_BYTES + 1).decode()
+        receipt = queue_steering(default_journal(), str(Path.cwd().resolve()), UUID(turn_id).hex,
+                                 UUID(command_id).hex if command_id else uuid4().hex, at, text, headless=True)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt))
 
 
 @app.command("diff")

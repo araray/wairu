@@ -173,6 +173,7 @@ def print_command(
     preview_context: bool = False,
     context_text: bool = False,
     pin_task: bool = False,
+    allow_steering: bool = False,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -231,7 +232,7 @@ def print_command(
         print(f"Error: {e}", file=sys.stderr)
         return EXIT_FATAL
 
-    record_turn |= swarm or pin_task
+    record_turn |= swarm or pin_task or allow_steering
     if resume_turn is not None and (record_turn or prompt or image):
         print("Error: --resume-turn takes its prompt and attachments from the journal", file=sys.stderr)
         return EXIT_FATAL
@@ -484,6 +485,7 @@ def print_command(
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
                 swarm_scope = receipts.opened.get("swarm_scope")
                 pin_task = receipts.opened.get("pin_task") is True
+                allow_steering = receipts.opened.get("headless_steering") is True
                 offload_shell_feedback = receipts.opened.get("offload_shell_feedback") is True
                 if capture_workers and not swarm_scope:
                     raise ValueError("Headless worker tracing requires a recorded swarm")
@@ -565,6 +567,7 @@ def print_command(
                     **({"headless_route": asdict(saved_route)} if saved_route else {}),
                     **({"swarm_scope": swarm_scope} if swarm_scope is not None else {}),
                     **({"pin_task": True} if pin_task else {}),
+                    **({"headless_steering": True} if allow_steering else {}),
                     **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
                 }
                 binding = contract_digest(binding_fields)
@@ -620,6 +623,7 @@ def print_command(
                         **({"response_schema": response_schema.record} if response_schema else {}),
                         **({"required_check": require_check} if require_check is not None else {}),
                         **({"pin_task": True} if pin_task else {}),
+                        **({"headless_steering": True} if allow_steering else {}),
                         **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
                         **({"output_reader": SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
@@ -742,9 +746,12 @@ def _headless_swarm_retry(selection, turn_id):
 
 
 async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any]) -> None:
+    from wairu.sessions.turn_steering import install_steering_inbox
+
     if "required_check" in opening:
         opening = {**opening, "required_check_profile_version": opening["version"], "version": REQUIRED_CHECK_TURN_VERSION}
-    await receipts.add("turn.opened", "", **opening)
+    before_insert = partial(install_steering_inbox, headless=True) if opening.get("headless_steering") else None
+    await receipts.add("turn.opened", "", before_insert=before_insert, **opening)
     print(f"Recorded coding turn {receipts.id}", file=sys.stderr, flush=True)
 
 
@@ -1011,15 +1018,30 @@ async def _run_headless(
                     effort=saved_route.choice.effort if saved_route else effort, attachments=attachments,
                     guidance=request_guidance, output_format=output_format, stream=stream, direct=direct_route,
                 )
+            from wairu.sessions.turn_steering import SteeringAdvanced
+
+            if receipts and receipts.steering_enabled and not dispatcher.supports_attached_steering():
+                raise UnsettledTurn("contract_changed", "This recorded headless turn requires native operator guidance")
+            last_conflict = None
             with dispatcher.recorded_capacity(capacity) if capacity is not None else nullcontext():
-                turn = await dispatcher.run_turn(
-                    prompt, system_prompt, attachments=attachments,
-                    **({"receipts": receipts} if receipts else {}),
-                    **({"request_guidance": request_guidance} if request_guidance else {}),
-                    **({"swarm_retry": swarm_retry} if swarm_retry else {}),
-                    **route_options,
-                    **response_options,
-                )
+                while True:
+                    turn = await dispatcher.run_turn(
+                        prompt, system_prompt, attachments=attachments,
+                        **({"receipts": receipts} if receipts else {}),
+                        **({"request_guidance": request_guidance} if request_guidance else {}),
+                        **({"swarm_retry": swarm_retry} if swarm_retry else {}),
+                        **route_options,
+                        **response_options,
+                    )
+                    try:
+                        return await _publish_headless_result(
+                            turn, receipts, llmcore, session_id, dispatcher.session_id,
+                            response_schema=response_schema, output_format=output_format, stream=stream,
+                        )
+                    except SteeringAdvanced as exc:
+                        if last_conflict == receipts.tail:
+                            raise UnsettledTurn("steering_boundary", "The queued correction awaits a usable model step") from exc
+                        last_conflict = receipts.tail
         except UnsettledTurn:
             raise
         except Exception as e:
@@ -1035,41 +1057,6 @@ async def _run_headless(
             print(f"Error: {e}", file=sys.stderr)
             return EXIT_PROVIDER_UNAVAILABLE if _is_provider_error(e) else EXIT_FATAL
 
-        # Clean control tokens / reasoning blocks from the reply the same way
-        # the REPL does — the tool-results feedback turn's GOAL_COMPLETE /
-        # NEEDS_ESCALATION scaffolding and reasoning-model <think> blocks are
-        # not part of the answer and should not appear in -p output either.
-        from wairu.repl.session import clean_assistant_text
-
-        if response_schema and turn.structured_output is None:
-            raise ValueError("The structured turn produced no validated outcome")
-        answer = turn.structured_output or {"response": clean_assistant_text(turn.response_text)}
-        if output_format in ("json", "jsonl") or receipts or response_schema:
-            payload = {
-                **answer,
-                "session_id": session_id,
-                "engine": "lite",
-                "turns": 1,
-                "tokens_used": await _tokens_used(llmcore, dispatcher.session_id),
-                "tool_calls": _summarize_tool_calls(turn),
-                **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
-                **({"output_truncated": True} if turn.output_truncated else {}),
-                **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
-            }
-            if receipts:
-                payload["turn_id"] = receipts.id
-                if receipts.budget_id:
-                    payload["budget_id"] = receipts.budget_id
-                if receipts.pool_name:
-                    payload["pool"] = receipts.pool_name
-                if check := required_check_report(receipts):
-                    payload["required_check"] = check
-                await receipts.add("turn.closed", "", **payload)
-            return _emit_headless(payload, output_format, stream)
-        print(answer["response"])
-        if turn.tool_round_limit_reached:
-            print(tool_limit_notice(turn.tool_round_limit_reached), file=sys.stderr)
-        return _tool_stop_code(turn.tool_stop)
     finally:
         if mcp_sources:
             await asyncio.gather(*(source.close() for source in mcp_sources), return_exceptions=True)
@@ -1084,6 +1071,42 @@ async def _run_headless(
             await llmcore.close()
         except Exception as e:
             logger.debug("Headless llmcore close error (safe to ignore): %s", e)
+
+
+async def _publish_headless_result(turn, receipts, llmcore, session_id, usage_session, *, response_schema, output_format, stream):
+    from wairu.repl.session import clean_assistant_text
+    from wairu.sessions.turn_steering import require_steering_drained
+
+    if response_schema and turn.structured_output is None:
+        raise ValueError("The structured turn produced no validated outcome")
+    answer = turn.structured_output or {"response": clean_assistant_text(turn.response_text)}
+    if output_format in ("json", "jsonl") or receipts or response_schema:
+        payload = {
+            **answer,
+            "session_id": session_id,
+            "engine": "lite",
+            "turns": 1,
+            "tokens_used": await _tokens_used(llmcore, usage_session),
+            "tool_calls": _summarize_tool_calls(turn),
+            **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
+            **({"output_truncated": True} if turn.output_truncated else {}),
+            **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
+        }
+        if receipts:
+            payload["turn_id"] = receipts.id
+            if receipts.budget_id:
+                payload["budget_id"] = receipts.budget_id
+            if receipts.pool_name:
+                payload["pool"] = receipts.pool_name
+            if check := required_check_report(receipts):
+                payload["required_check"] = check
+            before_insert = partial(require_steering_drained, receipts=receipts) if receipts.steering_enabled else None
+            await receipts.add("turn.closed", "", before_insert=before_insert, **payload)
+        return _emit_headless(payload, output_format, stream)
+    print(answer["response"])
+    if turn.tool_round_limit_reached:
+        print(tool_limit_notice(turn.tool_round_limit_reached), file=sys.stderr)
+    return _tool_stop_code(turn.tool_stop)
 
 
 def _emit_headless(payload: dict[str, Any], output_format: str, stream: HeadlessJsonl | None = None) -> int:

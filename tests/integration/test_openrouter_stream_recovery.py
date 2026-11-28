@@ -22,6 +22,11 @@ from wairu.sessions.trace_http import inspect_http
 MODEL = "google/gemini-3.5-flash"
 
 
+def native_buffered_completion(base, body, answer):
+    mime, raw = base(body, answer)
+    return mime, json.dumps({**json.loads(raw), "system_fingerprint": "fixture"})
+
+
 def reasoning_detail(call_id):
     return {"type": "reasoning.encrypted", "data": f"opaque-fixture-{call_id}",
             "format": "google-gemini-v1", "index": 0}
@@ -382,6 +387,175 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
         assert inspect_http_body(capture, "1", 1, "response")["state"] == "unsealed"
 
 
+@pytest.mark.parametrize("cut", [False, True], ids=["live", "resume"])
+def test_headless_steering_reaches_the_next_native_tool_exchange(tmp_path, monkeypatch, cut):
+    pytest.importorskip("openrouter")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    monkeypatch.setattr(replacement, "completion", partial(stream_response, fault=None))
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    entered, release = Event(), Event()
+    correction = "Private fixture correction. Verify the file before finishing."
+    command_id = "c" * 32
+    tool, arguments = replacement.tool_steps("wairu")[0]
+
+    class Script:
+        lock = Lock()
+        requests = []
+        failures = []
+
+        def answer(self, body):
+            number = len(self.requests)
+            if number == 1:
+                def held():
+                    entered.set()
+                    assert release.wait(30)
+                    return "inspect", tool, arguments
+
+                return held
+            if cut and number == 2:
+                return "inspect", tool, arguments
+            return "The original task and the correction were addressed."
+
+    script = Script()
+    with replacement.serve(script) as endpoint:
+        env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        base = [str(entry), "--config", str(profile)]
+        options = ["--engine", "lite", "--provider", "openrouter", "--model", MODEL,
+                   "--allowed-tools", tool, "--output-format", "jsonl"]
+
+        def cli(*args, input=None):
+            result = subprocess.run([*base, *args], cwd=workspace, env=env, input=input,
+                                    text=True, capture_output=True, timeout=25)
+            assert result.returncode == 0, result.stderr
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        process = subprocess.Popen([*base, *options, "-p", replacement.PROMPT, "--pin-task", "--allow-steering"],
+                                   cwd=workspace, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert entered.wait(15) and process.poll() is None
+            journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+            [turn] = journal.streams(str(workspace), "coding")
+            identifier = turn["id"]
+            [status] = cli("turn", "show", identifier)
+            steer = ("turn", "steer", identifier, "-", "--at", str(status["through_seq"]), "--command-id", command_id)
+            [queued] = cli(*steer, input=correction)
+            assert queued["state"] == "queued" and queued["command_id"] == command_id
+            snapshot = cli("turn", "watch", identifier, "--once", "--json")
+            assert [row["commands"] for row in snapshot if row["type"] == "watch.steering"] == [[queued]]
+            if cut:
+                process.kill()
+                process.communicate(timeout=10)
+                release.set()
+                [current] = cli("turn", "show", identifier)
+                cli("turn", "retry-provider", identifier, "--at", str(current["through_seq"]))
+                frames = cli(*options, "--resume-turn", identifier)
+            else:
+                release.set()
+                output, error = process.communicate(timeout=20)
+                assert process.returncode == 0, error
+                frames = [json.loads(line) for line in output.splitlines()]
+            [delivered] = cli(*steer, input=correction)
+        finally:
+            release.set()
+            if process.poll() is None:
+                process.kill()
+                process.communicate(timeout=10)
+
+    assert not script.failures and len(script.requests) == (3 if cut else 2)
+    assert delivered["state"] == "delivered" and delivered["step"] == 1
+    assert all(correction not in json.dumps(item) for item in (*script.requests[:-1], *frames, *snapshot))
+    feedback = script.requests[-1]["body"]["messages"]
+    assert correction in json.dumps(feedback) and replacement.PROMPT in json.dumps(feedback)
+    assert replacement.native_feedback(feedback, "inspect")[0] == ("call", tool)
+    assert sum(row["type"] == "tool.settled" and row["executed"] for row in frames) == 1
+    [admitted] = [row for row in frames if row["type"] == "model.started" and "steering_count" in row]
+    assert admitted["steering_count"] == 1 and admitted["at"] == delivered["attempt_seq"]
+
+
+def test_headless_steering_wins_the_race_with_structured_answer_publication(tmp_path, monkeypatch):
+    pytest.importorskip("openrouter")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    monkeypatch.setattr(replacement, "completion", partial(native_buffered_completion, replacement.completion))
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    ready, proceed = tmp_path / "answer-ready", tmp_path / "allow-close"
+    schema = tmp_path / "answer.schema.json"
+    schema.write_text(json.dumps({"type": "object", "required": ["status"], "properties": {"status": {"type": "string"}}}))
+    correction = "Report corrected in the status field."
+
+    class Script:
+        lock = Lock()
+        requests = []
+        failures = []
+
+        def answer(self, body):
+            if len(self.requests) == 1:
+                return "Status is ready."
+            return json.dumps({"status": "corrected" if correction in json.dumps(body["messages"]) else "candidate"})
+
+    # The dispatcher already supplied its candidate when usage is collected.
+    launch = """
+import asyncio
+import sys
+from pathlib import Path
+from wairu.cli.commands import print_cmd
+from wairu.cli.main import main
+
+ready, proceed = map(Path, sys.argv[1:3])
+del sys.argv[1:3]
+original = print_cmd._tokens_used
+async def hold_once(*args):
+    if not ready.exists():
+        ready.touch()
+        async with asyncio.timeout(20):
+            while not proceed.exists():
+                await asyncio.sleep(.02)
+    return await original(*args)
+print_cmd._tokens_used = hold_once
+main()
+"""
+    script = Script()
+    with replacement.serve(script) as endpoint:
+        env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        argv = [sys.executable, "-B", "-c", launch, str(ready), str(proceed), "--config", str(profile),
+                "--engine", "lite", "--provider", "openrouter", "--model", MODEL, "-p", "Write the status.",
+                "--allow-steering", "--response-schema", str(schema), "--output-format", "jsonl"]
+        with subprocess.Popen(argv, cwd=workspace, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as owner:
+            try:
+                deadline = time.monotonic() + 15
+                while not ready.exists():
+                    if owner.poll() is not None:
+                        pytest.fail(owner.communicate()[1])
+                    assert time.monotonic() < deadline
+                    time.sleep(.02)
+                journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+                [turn] = journal.streams(str(workspace), "coding")
+                steering = subprocess.run(
+                    [str(Path(sys.executable).with_name("wairu")), "turn", "steer", turn["id"], "-", "--at", str(turn["tail"])],
+                    input=correction, cwd=workspace, env=env, text=True, capture_output=True, timeout=10,
+                )
+                assert steering.returncode == 0, steering.stderr
+                proceed.touch()
+                output, error = owner.communicate(timeout=20)
+                assert owner.returncode == 0, error
+            finally:
+                if owner.poll() is None:
+                    owner.kill()
+                    owner.communicate(timeout=10)
+    assert len(script.requests) == 3 and not script.failures
+    frames = [json.loads(line) for line in output.splitlines()]
+    [result] = [row["result"] for row in frames if row["type"] == "result"]
+    assert result["structured_response"] == {"status": "corrected"}
+    assert result["response_validation"]["repair_attempts"] == 1
+    events = list(journal.replay(str(workspace), "coding", turn["id"]))
+    assert [row["kind"] for row in events].count("turn.closed") == 1
+    assert events[-1]["body"]["structured_response"] == {"status": "corrected"}
+
+
 @pytest.mark.parametrize("status", [200, 400, 503])
 def test_native_openrouter_trace_records_buffered_http_status(tmp_path, monkeypatch, status):
     pytest.importorskip("openrouter")
@@ -407,13 +581,7 @@ def test_native_openrouter_trace_records_buffered_http_status(tmp_path, monkeypa
     script = BufferedResponse()
     with replacement.serve(script) as endpoint:
         env, profile = configure(tmp_path, endpoint, "openrouter", "native")
-        text_response = replacement.completion
-
-        def native_buffered_response(body, answer):
-            mime, raw = text_response(body, answer)
-            return mime, json.dumps({**json.loads(raw), "system_fingerprint": "fixture"})
-
-        monkeypatch.setattr(replacement, "completion", native_buffered_response)
+        monkeypatch.setattr(replacement, "completion", partial(native_buffered_completion, replacement.completion))
         command = [str(entry), "--config", str(profile), "--engine", "lite",
                    "--provider", "openrouter", "--model", MODEL, "--trace-file", str(capture), "--trace-http",
                    "-p", "Return a brief response."]

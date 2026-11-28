@@ -350,7 +350,7 @@ class CodingFrames:
             route = body.get("headless_route")
             self._pin_task = body.get("pin_task") is True
             self.emit("turn.opened", **origin, **({"route": route["choice"]} if route else {}),
-                      **{key: True for key in ("pin_task", "offload_shell_feedback") if body.get(key) is True})
+                      **{key: True for key in ("pin_task", "offload_shell_feedback", "headless_steering") if body.get(key) is True})
         elif kind == "program.admitted":
             profile = body["profile"]
             self.emit("program.admitted", available=profile is not None, bindings=profile["bindings"] if profile else [],
@@ -363,6 +363,7 @@ class CodingFrames:
         elif kind == "attempt.started":
             self._request_starts[body["step"]] = at
             self.emit("model.started", step=body["step"], **origin, **_context_links(body),
+                      **({"steering_count": len(body["steering"])} if body.get("steering") else {}),
                       **({"task_pinned": True} if self._pin_task and body["step"] > 0 else {}))
         elif kind == "context.pressure":
             self.emit("context.pressure", **origin, **context_pressure_fields(body))

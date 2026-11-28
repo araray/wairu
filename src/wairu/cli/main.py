@@ -288,6 +288,7 @@ def main_callback(
         False, "--record-turn", help="Run a recoverable lite coding turn and print its ID on stderr."
     ),
     pin_task: bool = typer.Option(False, "--pin-task", help="Keep the initial headless task in later native requests."),
+    allow_steering: bool = typer.Option(False, "--allow-steering", help="Accept operator corrections during a recorded headless turn."),
     swarm: bool = typer.Option(False, "--swarm", help="Expose a recorded read-only reviewer swarm to a new Lite prompt."),
     swarm_retry: str | None = typer.Option(
         None, "--swarm-retry", metavar="SELECTION", help="Recover a recorded headless swarm with BATCH --generation G and optional member flags.",
@@ -435,7 +436,9 @@ def main_callback(
         raise typer.BadParameter("--context-text requires --preview-context.")
     if pin_task and (print_prompt is None or resume_turn is not None):
         raise typer.BadParameter("--pin-task requires a new --print prompt.")
-    record_turn |= swarm or pin_task
+    if allow_steering and (print_prompt is None or resume_turn is not None):
+        raise typer.BadParameter("--allow-steering requires a new --print prompt.")
+    record_turn |= swarm or pin_task or allow_steering
     if record_turn and print_prompt is None:
         raise typer.BadParameter("--record-turn requires --print.")
     if budget is not None and (not record_turn or resume_turn is not None):
@@ -476,6 +479,7 @@ def main_callback(
                 **({"preview_context": True, "context_text": context_text} if preview_context else {}),
                 **({"record_turn": True} if record_turn else {}),
                 **({"pin_task": True} if pin_task else {}),
+                **({"allow_steering": True} if allow_steering else {}),
                 **({"swarm": True} if swarm else {}),
                 **({"swarm_retry": swarm_retry} if swarm_retry is not None else {}),
                 **({"scoped_instructions_default": True} if ctx.obj.get("next_profile") else {}),
