@@ -43,6 +43,45 @@ assert "wairu.repl.session" not in sys.modules
     assert result.returncode == 0, result.stderr
 
 
+def test_turn_watch_keeps_approval_timing_across_a_cursor_and_reused_call_ids(tmp_path, monkeypatch):
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    journal = default_journal()
+    turn = "9" * 32
+    first = {"step": 0, "call_id": "reused"}
+    second = {**first, "step": 1}
+    finish = {"executed": True, "result": {"call_id": "reused", "tool_name": "run_command", "success": True,
+                                           "result": {"returncode": 0, "stdout": "private shell result"}}}
+    rows = (
+        ("turn.opened", {"prompt": "private watch prompt"}),
+        ("attempt.started", {"step": 0}),
+        ("attempt.settled", {"step": 0, "calls": [{"id": "reused", "name": "run_command"}]}),
+        ("approval.requested", {**first, "arguments": {"command": "private watch command"}}),
+        ("approval.decided", {**first, "approved": True}),
+        ("effect.started", first), ("tool.result", {**first, **finish}),
+        ("attempt.started", {"step": 1}),
+        ("attempt.settled", {"step": 1, "calls": [{"id": "reused", "name": "run_command"}]}),
+        ("effect.started", second), ("tool.result", {**second, **finish}),
+        ("turn.closed", {"answer": "private watch answer"}),
+    )
+    with journal.transaction(write=True) as db:
+        for index, (kind, body) in enumerate(rows):
+            seq = journal.append_in_transaction(db, stream=turn, workspace=str(tmp_path), parent="parent", category="coding",
+                                                expected_tail=index, command=str(index), kind=kind, body=body)
+            db.execute("UPDATE events SET at=? WHERE stream=? AND seq=?", (f"2026-11-01T01:02:{index:02}+00:00", turn, seq))
+
+    response = runner.invoke(app, ["turn", "watch", turn, "--after", "4", "--json"])
+    assert response.exit_code == 0, response.output
+    frames = [json.loads(line) for line in response.stdout.splitlines()]
+    assert frames[0]["sequence"] == 5 and frames[0]["events"][0]["approval_wait_us"] == 1_000_000
+    launched, again = [event for row in frames[:-1] for event in row["events"] if event["type"] == "tool.started"]
+    assert launched["approval_to_effect_us"] == 1_000_000 and "approval_to_effect_us" not in again
+    assert all(literal not in response.stdout for literal in ("private watch", "private shell result"))
+    assert frames[-1]["state"] == "closed" and frames[-1]["through_seq"] == len(rows)
+
+
 EXECUTED_SHELL = {"name": "run_command", "approved": True, "ok": True, "exit_code": 0, "timed_out": False}
 
 

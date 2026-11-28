@@ -159,6 +159,17 @@ def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervi
                 until(lambda: has_live_bytes() or process.poll() is not None)
                 assert process.poll() is None and len(model.requests) == 1, (frames(), model.failures)
                 assert not any(row["type"] == "tool.settled" for row in frames())
+                if not supervised:
+                    [opened] = [row for row in frames() if row["type"] == "turn.opened"]
+                    code, expired, watched, error = fixture.invoke(
+                        entry, ["turn", "watch", opened["turn_id"], "--once", "--json"], env, workspace, 20,
+                    )
+                    assert code == 0 and not expired, error
+                    events = [json.loads(line) for line in watched.splitlines()]
+                    assert events[-1]["state"] == "active"
+                    assert any(row["type"] == "tool.started" and row["name"] == "run_command"
+                               for event in events[:-1] for row in event["events"])
+                    assert b"private-out" not in watched
                 release.touch()
                 assert process.wait(timeout=20) == 0, process.stderr.read()
             finally:

@@ -73,6 +73,27 @@ def show_turn(turn_id: str, events: bool = False) -> None:
         raise typer.BadParameter(str(exc)) from exc
 
 
+@app.command("watch")
+def turn_watch(
+    turn_id: str,
+    after: int = typer.Option(0, "--after", min=0, help="Continue after this committed journal sequence."),
+    once: bool = typer.Option(False, "--once", help="Read through the current committed cursor and exit."),
+    json_output: bool = typer.Option(False, "--json", help="Emit versioned JSON Lines."),
+) -> None:
+    """Follow committed model, approval and tool activity in this workspace."""
+    from wairu.cli.turn_watch import format_watch_record, watch_turn
+
+    def emit(record):
+        typer.echo(json.dumps(record, ensure_ascii=True) if json_output else format_watch_record(record))
+
+    try:
+        watch_turn(default_journal(), str(Path.cwd().resolve()), turn_id, emit, after=after, once=once)
+    except KeyboardInterrupt:
+        raise typer.Exit(130) from None
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 @app.command("diff")
 def turn_diff(
     turn_id: str,

@@ -3639,6 +3639,14 @@ no failure is recorded.
 Press `r` to refresh the same turn while keeping the selected receipt.
 The classic REPL prints the same timeline. A separate capture is optional.
 
+Use `wairu turn watch TURN_ID` from another terminal in the same workspace to
+follow committed model, approval, and tool activity. Add `--json` for JSON Lines
+with one record per displayed journal sequence, or `--once` for the current
+committed snapshot. `--after SEQ` continues after a saved cursor. The watch
+stays open while a turn is idle, follows a resumed coordinator, and ends when
+the turn closes, archives, or finishes cancelling. It shows receipt timings
+and outcomes while keeping prompt text, tool arguments, and output private.
+
 Use `/trace capture on` to collect provider attempts and timings from upcoming
 recorded Lite turns. `/trace capture http` also records supported redacted HTTP
 exchange metadata. `/trace capture context` adds prepared-context measurements

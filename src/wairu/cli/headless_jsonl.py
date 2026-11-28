@@ -144,10 +144,8 @@ class HeadlessJsonl:
         self.broken = False
         self.attempt = None
         self.visible = VisibleResponse()
-        self._legacy_steps = {}
-        self._request_starts = {}
         self._worker_requests = {}
-        self._pin_task = False
+        self.coding_frames = CodingFrames(self.emit)
 
     def emit(self, kind, **fields):
         if self.broken:
@@ -303,7 +301,7 @@ class HeadlessJsonl:
             })
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             self.emit("swarm.model.settled", step=step, attempt_at=attempt_at, recovered=kind == "attempt.reconciled",
-                      **origin, **self._observations(body, "worker_context_observation"))
+                      **origin, **_observations(body, "worker_context_observation"))
             for call in body["calls"]:
                 self.emit("swarm.tool.proposed", step=step, call_id=call["id"], name=call["name"], **origin)
         elif kind == "feedback.compacted":
@@ -315,14 +313,31 @@ class HeadlessJsonl:
             self.emit("swarm.tool.settled", step=step, call_id=result["call_id"], name=result["tool_name"],
                       executed=body["executed"], ok=tool_outcome_ok(result["tool_name"], result), **origin)
 
-    @staticmethod
-    def _observations(body, context_field):
-        return {output: body[receipt] for output, receipt in (
-            ("finish_reason", "stream_finish_reason"), ("usage", "model_usage"), ("context", context_field),
-        ) if receipt in body}
-
     def receipt(self, turn_id, kind, body, at, *, replayed=False):
         self.turn_id = turn_id
+        if kind == "attempt.started" and not replayed:
+            self.attempt = at
+            self.visible = VisibleResponse()
+        self.coding_frames.receipt(kind, body, at, replayed=replayed)
+
+
+def _observations(body, context_field):
+    return {output: body[receipt] for output, receipt in (
+        ("finish_reason", "stream_finish_reason"), ("usage", "model_usage"), ("context", context_field),
+    ) if receipt in body}
+
+
+
+class CodingFrames:
+    """Project durable coding receipts without including their private bodies."""
+
+    def __init__(self, emit):
+        self.emit = emit
+        self._legacy_steps = {}
+        self._request_starts = {}
+        self._pin_task = False
+
+    def receipt(self, kind, body, at, *, replayed=False):
         origin = {"at": at, "replayed": replayed}
         if kind == "turn.opened":
             route = body.get("headless_route")
@@ -340,9 +355,6 @@ class HeadlessJsonl:
             self.emit(kind, step=body["step"], reason=body["reason"], **origin)
         elif kind == "attempt.started":
             self._request_starts[body["step"]] = at
-            if not replayed:
-                self.attempt = at
-                self.visible = VisibleResponse()
             self.emit("model.started", step=body["step"], **origin,
                       **({"task_pinned": True} if self._pin_task and body["step"] > 0 else {}))
         elif kind == "attempt.not_sent":
@@ -371,12 +383,14 @@ class HeadlessJsonl:
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             step = body["step"]
             self.emit("model.settled", step=step, recovered=kind == "attempt.reconciled",
-                      **origin, **self._request_link(body), **self._observations(body, "headless_context_observation"))
+                      **origin, **self._request_link(body), **_observations(body, "context_observation" if "context_observation" in body else "headless_context_observation"))
             if rejected := body.get("tool_rejection"):
                 self.emit("tools.rejected", step=step, **rejected, **origin)
             for call in body["calls"]:
                 self._legacy_steps[call["id"]] = step
                 self.emit("tool.proposed", step=step, call_id=call["id"], name=call["name"], **origin)
+        elif kind == "approval.requested":
+            self.emit("tool.approval_requested", step=self._step(body, body["call_id"]), call_id=body["call_id"], **origin)
         elif kind == "approval.decided":
             self.emit("tool.approval", step=self._step(body, body["call_id"]), call_id=body["call_id"],
                       approved=body["approved"], **origin)

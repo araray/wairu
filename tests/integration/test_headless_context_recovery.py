@@ -6,6 +6,7 @@ import multiprocessing
 import re
 import shlex
 import signal
+import subprocess
 import sys
 from base64 import b64decode
 from pathlib import Path
@@ -16,6 +17,7 @@ import pytest
 from typer.testing import CliRunner
 
 from tests.integration.test_interactive_handoff import _command
+from tests.integration.test_process_jobs import until
 from tests.integration.test_shared_spending import create
 from tests.integration.test_shared_spending import routes as sdk_routes
 from wairu.sessions.journal import JournalWriter
@@ -98,9 +100,40 @@ next_main()
         started = [json.loads(line) for line in stdout.splitlines()]
         [opening] = [row for row in started if row["type"] == "turn.opened"]
         assert opening["pin_task"] and prompt not in stdout.decode() and len(script.requests) == 1
-        code, expired, stdout, stderr = fixture.invoke(
-            entry, [*common, "--resume-turn", opening["turn_id"]], env, workspace, 40,
+        capture = tmp_path / "watch.jsonl"
+        watch_args = ["turn", "watch", opening["turn_id"], "--json"]
+        with capture.open("wb") as output, subprocess.Popen(
+            [str(entry), *watch_args], cwd=workspace, env=env, stdout=output, stderr=subprocess.PIPE,
+        ) as watch:
+            try:
+                until(lambda: '"state": "idle"' in capture.read_text() or watch.poll() is not None)
+                assert watch.poll() is None, watch.stderr.read()
+                code, expired, stdout, stderr = fixture.invoke(
+                    entry, [*common, "--resume-turn", opening["turn_id"]], env, workspace, 40,
+                )
+                assert watch.wait(timeout=12) == 0, watch.stderr.read()
+            finally:
+                if watch.poll() is None:
+                    watch.kill()
+        watched = [json.loads(line) for line in capture.read_text().splitlines()]
+        receipts = [record for record in watched if record["type"] == "receipt"]
+        assert watched[-1]["state"] == "closed" and receipts[-1]["events"] == [{"type": "turn.closed"}]
+        assert all(record["turn_id"] == opening["turn_id"] for record in watched)
+        sequences = [record["sequence"] for record in receipts]
+        assert sequences == sorted(set(sequences))
+        [effect] = [event for receipt in receipts for event in receipt["events"] if event["type"] == "tool.settled"]
+        assert effect["name"] == "run_command" and effect["exit_code"] == 0 and effect["effect_to_result_us"] > 0
+        assert all(text not in capture.read_text() for text in (prompt, guidance, "verified-build", "printf"))
+        last_tool = next(receipt for receipt in receipts if effect in receipt["events"])["sequence"]
+        watch_code, deadline, continued, error = fixture.invoke(
+            entry, [*watch_args, "--once", "--after", str(last_tool - 1)], env, workspace, 20,
         )
+        assert watch_code == 0 and not deadline, error
+        assert [json.loads(line) for line in continued.splitlines()][0]["events"] == [effect]
+        foreign = tmp_path / "foreign"
+        foreign.mkdir()
+        denied, deadline, output, error = fixture.invoke(entry, [*watch_args, "--once"], env, foreign, 20)
+        assert denied == 2 and not deadline and not output and b"Unknown recorded turn in this workspace" in error
     assert code == 0 and not expired, (stdout, stderr, script.failures)
     frames = [json.loads(line) for line in stdout.splitlines()]
     [new_request] = [row for row in frames if row["type"] == "model.started" and not row["replayed"]]
