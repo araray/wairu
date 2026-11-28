@@ -178,6 +178,17 @@ def test_mapped_model_effects_preserve_exact_item_admissions(tmp_path, monkeypat
         store = Workflows(journal, workspace)
         graph = workflow_graph(store, run, shared=True)
         assert graph["steps"]["assess:1"]["item_budget_nusd"] == cap
+        if not council:
+            watched = cli("workflow", "watch", run, "--step", "assess", "--once", "--json")["steps"]
+            assert "model_activity" not in watched[0]
+            children = {row["step"]: row["model_activity"] for row in watched[1:]}
+            assert {sid: value["call_id"] for sid, value in children.items()} == {
+                "assess:1": first["call_id"], "assess:2": second["call_id"],
+            }
+            assert len({value["start_sequence"] for value in children.values()}) == 2
+            for sid, value in children.items():
+                assert graph["steps"][sid]["model_activity"] == value
+                assert value["provider"]["routes"][0]["http"]["exchanges"][0]["status_code"] == 200
         if council:
             child = first["call_id"]
             report = workflow_timeline(store, run, "assess:1", child)["report"]
