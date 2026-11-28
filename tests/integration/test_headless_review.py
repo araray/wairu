@@ -5,6 +5,7 @@ import shlex
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from functools import partial
 from pathlib import Path
 from threading import Lock
@@ -13,7 +14,7 @@ import pytest
 
 from benchmarks import replacement
 from tests.integration.test_openrouter_stream_recovery import MODEL, configure, stream_response
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import SessionJournal, UninitializedJournal
 
 
 @pytest.mark.parametrize("case", ["paused-shell", "denied-edit", "stale-edit"])
@@ -70,10 +71,11 @@ def test_installed_headless_tool_review_is_bound_to_its_proposal(tmp_path, monke
                 journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
                 deadline = time.monotonic() + 20
                 while True:
-                    if journal.path.exists() and (streams := journal.streams(str(workspace), "coding")):
-                        events = list(journal.replay(str(workspace), "coding", streams[0]["id"]))
-                        if events[-1]["kind"] == "approval.requested":
-                            break
+                    with suppress(FileNotFoundError, UninitializedJournal):
+                        if streams := journal.streams(str(workspace), "coding"):
+                            events = list(journal.replay(str(workspace), "coding", streams[0]["id"]))
+                            if events[-1]["kind"] == "approval.requested":
+                                break
                     if owner.poll() is not None:
                         pytest.fail(owner.communicate()[1])
                     assert time.monotonic() < deadline
