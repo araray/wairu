@@ -31,6 +31,11 @@ from wairu.sessions.recorded_http import (
     valid_wire_transfers,
     wire_transfers,
 )
+from wairu.sessions.trace_context import (
+    context_packing_fields,
+    context_packing_rows,
+    valid_context_packing,
+)
 from wairu.sessions.trace_http import HttpProjection, http_fields
 from wairu.sessions.trace_provider import _PHASE_ORDER, provider_fields
 
@@ -41,6 +46,12 @@ _LIMIT = 8
 _TRANSFER_INTERVAL = 1.0
 _MAX_PHASES = max(_PHASE_ORDER.values()) + 1
 _PREPARED_COUNTS = {"messages", "tools", "estimated_input_tokens", "context_capacity_tokens"}
+_ROUTE_ATTACHMENTS = {
+    "wire_transfers": "http_transfers",
+    "dispatch_timing": "dispatch_timing",
+    "context_packing": "context_packing",
+}
+_ATTACHED_FIELDS = frozenset(_ROUTE_ATTACHMENTS.values())
 TURN_ATTEMPTS_SCHEMA = "wairu.turn.attempts.v1"
 _LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+#-]{0,199}")
 _OUTCOMES = {
@@ -104,18 +115,16 @@ class ProviderObservation:
             return
         active = self.resolved and self.resolved[0] == identity
         if phase != "finished":
-            if active:
+            if active and self._advance_phase(phase, stamp):
                 if phase == "adapter_entered":
                     self._wire_capability = fields.get("http_observation")
                     if counts := _prepared_counts(fields, event):
                         self._current["prepared_context"] = counts
-                advanced = self._advance_phase(phase, stamp)
-                if advanced and phase == "adapter_entered" and "dispatch_timing" in self._current:
-                    self._current["dispatch_timing"] = {
-                        **self._current["dispatch_timing"], "adapter_entered_ns": monotonic_ns() - self.started_ns,
-                    }
-                if advanced or phase == "adapter_entered":
-                    self._publish()
+                    if packing := context_packing_fields(getattr(event, "context_manifest", None), fields.get("messages")):
+                        self._current["context_packing"] = packing
+                    if timing := self._current.get("dispatch_timing"):
+                        self._current["dispatch_timing"] = {**timing, "adapter_entered_ns": monotonic_ns() - self.started_ns}
+                self._publish()
             return
         route = {
             "instance": fields.get("configured_instance") or fields.get("provider"),
@@ -125,6 +134,8 @@ class ProviderObservation:
             route["duration_ns"] = stamp - self.resolved[1]
             if self._advance_phase(phase, stamp):
                 route["phases"] = self._current["phases"]
+                if "context_packing" in self._current:
+                    route["context_packing"] = self._current["context_packing"]
             if "prepared_context" in self._current:
                 route["prepared_context"] = self._current["prepared_context"]
             if "phases" in route and "dispatch_timing" in self._current:
@@ -204,6 +215,11 @@ def _valid_dispatch_timing(timing, phases):
     )
 
 
+def _valid_route_packing(packing, route):
+    return (any(row["phase"] == "adapter_entered" for row in route.get("phases", ()))
+            and valid_context_packing(packing, route.get("prepared_context", {}).get("messages")))
+
+
 def _valid_prepared_counts(value):
     return (isinstance(value, dict) and bool(value) and value.keys() <= _PREPARED_COUNTS
             and all(type(count) is int and 0 <= count < 2**63 for count in value.values()))
@@ -230,8 +246,8 @@ def _valid_route(route):
     return (
         isinstance(route, dict)
         and required <= route.keys() <= required | {
-            "duration_ns", "status_code", "http", "phases", "prepared_context", "http_transfers", "dispatch_timing",
-        }
+            "duration_ns", "status_code", "http", "phases", "prepared_context",
+        } | _ATTACHED_FIELDS
         and all(isinstance(route[key], str) and _LABEL.fullmatch(route[key]) and "://" not in route[key]
                 for key in ("instance", "model"))
         and isinstance(route["outcome"], str) and route["outcome"] in _OUTCOMES
@@ -242,6 +258,7 @@ def _valid_route(route):
         and ("prepared_context" not in route or _valid_prepared_counts(route["prepared_context"]))
         and ("phases" not in route or _valid_phases(route["phases"], route.get("duration_ns"), route["outcome"]))
         and ("dispatch_timing" not in route or _valid_dispatch_timing(route["dispatch_timing"], route.get("phases")))
+        and ("context_packing" not in route or _valid_route_packing(route["context_packing"], route))
     )
 
 
@@ -470,13 +487,9 @@ def _record(journal, workspace, turn_id, sequence, result, *, category="coding",
     failure = result.get("failure")
     serialized = json.dumps({
         **{key: value for key, value in result.items() if key not in ("failure", "routes")},
-        "routes": [{key: value for key, value in route.items() if key not in ("http_transfers", "dispatch_timing")}
+        "routes": [{key: value for key, value in route.items() if key not in _ATTACHED_FIELDS}
                    for route in result["routes"]],
     })
-    evidence_rows = (
-        ("wire_transfers", [route.get("http_transfers") for route in result["routes"]]),
-        ("dispatch_timing", [route.get("dispatch_timing") for route in result["routes"]]),
-    )
     # A workflow can reuse its step start after an interrupted, unadmitted send.
     # The coordinator holds its workflow lease through observation publication.
     reusable = category == "workflow" and start_kind == "step.started"
@@ -504,7 +517,8 @@ def _record(journal, workspace, turn_id, sequence, result, *, category="coding",
             if saved.rowcount:
                 basis = sha256(serialized.encode()).hexdigest()
                 columns = {row["name"] for row in db.execute("PRAGMA table_info(coding_provider_outcomes)")}
-                for column, values in evidence_rows:
+                for column, field in _ROUTE_ATTACHMENTS.items():
+                    values = [route.get(field) for route in result["routes"]]
                     recorded = any(values)
                     if column not in columns:
                         if not recorded:
@@ -576,6 +590,10 @@ def _read_outcome(row, attempt_sequence, step):
             for route, values in _evidence_items(result, raw, row["dispatch_timing"]):
                 if _valid_dispatch_timing(values, route.get("phases")):
                     route["dispatch_timing"] = values
+        if "context_packing" in columns:
+            for route, values in _evidence_items(result, raw, row["context_packing"]):
+                if _valid_route_packing(values, route):
+                    route["context_packing"] = values
     return result
 
 
@@ -803,6 +821,10 @@ def turn_attempt_rows(report):
                 rows.append(("Provider route", format_route_outcome(route, transport=True)))
                 if route.get("phases"):
                     rows.append(("Provider phases", _format_route_phases(route)))
+                if timing := format_dispatch_timing(route.get("dispatch_timing")):
+                    rows.append(("Dispatch timing", " · ".join(timing)))
+                if packing := route.get("context_packing"):
+                    rows.extend(context_packing_rows(packing))
         if not outcome or not outcome["routes"]:
             rows.append(("Provider route", "No saved transport observation"))
         if "first_stream_text_ns" in request:
@@ -854,6 +876,8 @@ def provider_activity_fields(summary):
         fields["dispatch_timing"] = timing
     if context := route.get("prepared_context"):
         fields["prepared_context"] = context
+    if packing := route.get("context_packing"):
+        fields["context_packing"] = packing
     if http := route.get("http"):
         fields["http_state"] = http["state"]
         if exchanges := http["exchanges"]:

@@ -404,6 +404,8 @@ async def test_real_fallback_explains_native_exchange_budget_pruning(routes, mon
     from llmcore.providers.kimi_provider import KimiProvider
 
     from wairu.cli.commands.print_cmd import _create_llmcore
+    from wairu.sessions.journal import JournalWriter, SessionJournal
+    from wairu.sessions.recorded_provider import provider_outcomes_in, record_provider_outcomes
     from wairu.sessions.tool_dispatch import ToolDispatcher
     from wairu.sessions.trace import TraceRecorder
 
@@ -435,11 +437,16 @@ async def test_real_fallback_explains_native_exchange_budget_pruning(routes, mon
     feedback = Message(role="tool", content="x " * 800, tool_call_id="private-fixture-tool-id")
     backend = await _create_llmcore(config, None, None)
     trace_file = config.parent / "provenance.jsonl"
+    journal = SessionJournal(config.parent / "preparation-journal")
+    writer = JournalWriter(journal, str(config.parent), "prep-fixture", "coding")
+    await writer.record("open", "turn.opened", {})
+    sequence = await writer.record("start", "attempt.started", {"step": 0})
     recorder = TraceRecorder(trace_file, provider_attempts=True, trace_context=True)
     try:
         dispatcher = ToolDispatcher(backend, "prep-fixture", recorder=recorder, continuation_instruction="")
-        reply = await dispatcher._chat_once(message="pressure-first", system_message=None, tools=None,
-                                            save_session=False, extra_messages=[native, feedback])
+        async with record_provider_outcomes(writer, 0, sequence):
+            reply = await dispatcher._chat_once(message="pressure-first", system_message=None, tools=None,
+                                                save_session=False, extra_messages=[native, feedback])
         assert reply.startswith("Checked.")
     finally:
         recorder.close(0)
@@ -465,6 +472,16 @@ async def test_real_fallback_explains_native_exchange_budget_pruning(routes, mon
     cli(["trace", "export", str(trace_file), "--output", str(exported)])
     assert "private-fixture-tool-id" not in trace_file.read_text()
     assert "history_budget" not in exported.read_text() and "tool_exchange" not in exported.read_text()
+    trace_file.unlink()
+    with journal.transaction() as db:
+        checkpoint = provider_outcomes_in(db, writer.id, attempt_sequence=sequence, step=0)
+    first, second = (route["context_packing"] for route in checkpoint["routes"])
+    assert first["preparation"] == before and second["preparation"] == after
+    assert first["truncation_observed"] is False and second["truncation_observed"] is True
+    assert first["estimated_budget"]["max_tokens_for_model"] == 8192
+    assert second["estimated_budget"]["max_tokens_for_model"] == 1200
+    assert "private-fixture-tool-id" not in json.dumps(checkpoint)
+    assert "positions" not in json.dumps((first, second))
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)

@@ -74,6 +74,7 @@ from wairu.sessions.recorded_provider import (
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.swarm_broadcast import format_broadcast
 from wairu.sessions.tool_outcomes import recorded_reply_notices
+from wairu.sessions.trace_context import context_packing_rows
 from wairu.sessions.turn_cancellation import describe_cancellation, queue_cancel
 from wairu.sessions.turn_steering import describe_steering, queue_steering, steering_status
 from wairu.sessions.user_questions import (
@@ -192,6 +193,8 @@ class _ModelRequest:
         if "exchange" in fields:
             transfer = format_wire_transfer(fields.get("http_transfer"), outcome=fields.get("http_outcome"))
             rows.append(("HTTP transfer", " · ".join([f"exchange {fields['exchange']}", *transfer])))
+        if packing := fields.get("context_packing"):
+            rows.extend(context_packing_rows(packing))
         return tuple(rows)
 
 

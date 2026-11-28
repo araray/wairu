@@ -9021,6 +9021,14 @@ measurements.
 Trace context and retained request text remain available through the private
 trace inspector when enabled.
 
+When llmcore supplies a context manifest, `/status` also shows the prepared
+request's estimated token budget, message sources, and packing changes such
+as history dropped to fit the budget. Scroll the report to see the details.
+The `context_packing` field in JSON progress, watch and request history
+preserves the same counts and reasons. The report still has those measurements
+if the trace file disappears. `--trace-context` or `/trace capture context`
+enables these observations for recorded coding requests.
+
 `model.preflight_refused` reports the required and available input tokens
 when a request failed local context preflight before reaching the provider.
 `context.feedback_compacted` records how many tool results were projected for

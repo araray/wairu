@@ -196,6 +196,9 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                 assert route["prepared_context"]["messages"] >= 2 and route["prepared_context"]["tools"] > 0
                 timing = route["dispatch_timing"]
                 assert 0 <= timing["resolved_ns"] <= timing["adapter_entered_ns"]
+                packing = route["context_packing"]
+                assert packing["estimated_budget"]["tool_schema_tokens"] > 0
+                assert sum(packing["preparation"]["source_counts"].values()) == route["prepared_context"]["messages"]
                 [transfer] = route["http_transfers"]
                 assert transfer["request_bytes"] > 0 and transfer["response_bytes"] > 0
                 assert transfer["response_fragments"] > 0 and transfer["body_sample_after_request_ns"] >= 0

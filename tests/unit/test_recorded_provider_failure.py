@@ -133,7 +133,10 @@ async def test_observation_sidecars_are_keyed_to_the_original_status_row(tmp_pat
         "state": "observed", "exchanges": [{"exchange": 1, "outcome": "unconfirmed", "status_code": 200}],
         "missing": 0, "limited": False,
     }, "http_transfers": [transfer], "dispatch_timing": {"resolved_ns": 11, "adapter_entered_ns": 23},
-        "phases": [{"phase": "resolved", "elapsed_ns": 0}, {"phase": "adapter_entered", "elapsed_ns": 12}]}
+        "phases": [{"phase": "resolved", "elapsed_ns": 0}, {"phase": "adapter_entered", "elapsed_ns": 12}],
+        "prepared_context": {"messages": 1},
+        "context_packing": {"estimated_budget": {"final_token_count": 17, "available_context_tokens": 99},
+                            "preparation": {"source_counts": {"query": 1}, "changes": []}}}
     _record(journal, writer.workspace, writer.id, at, {
         "attempt_sequence": at, "step": 0, "observed_routes": 1, "routes": [route],
     })
@@ -142,7 +145,14 @@ async def test_observation_sidecars_are_keyed_to_the_original_status_row(tmp_pat
         assert current["routes"] == [route]
         [raw] = db.execute("SELECT result FROM coding_provider_outcomes WHERE turn_id=?", (writer.id,)).fetchone()
         core = json.loads(raw)
-        assert {"http_transfers", "dispatch_timing"}.isdisjoint(core["routes"][0])
+        assert {"http_transfers", "dispatch_timing", "context_packing"}.isdisjoint(core["routes"][0])
+        [attachment] = db.execute("SELECT context_packing FROM coding_provider_outcomes").fetchone()
+        tampered = json.loads(attachment)
+        tampered["routes"][0]["preparation"]["source_counts"]["query"] = 2
+        db.execute("UPDATE coding_provider_outcomes SET context_packing=?", (json.dumps(tampered),))
+        checked = provider_outcomes_in(db, writer.id, attempt_sequence=at, step=0)["routes"][0]
+        assert "context_packing" not in checked and checked["http_transfers"] == [transfer]
+        db.execute("UPDATE coding_provider_outcomes SET context_packing=?", (attachment,))
         # Simulate a later checkpoint from a writer that only knows the status format.
         core["routes"][0]["http"]["exchanges"][0]["status_code"] = 503
         db.execute("UPDATE coding_provider_outcomes SET result=? WHERE turn_id=?", (json.dumps(core), writer.id))

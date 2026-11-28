@@ -348,6 +348,9 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
                 peer.terminal(b"Prepared input")
                 peer.terminal(b"tool declarations")
                 peer.terminal(b"HTTP transfer")
+                peer.send(b"\t\x1b[6~")
+                peer.terminal(b"Estimated context tokens")
+                peer.terminal(b"Prepared message sources")
                 send_more.set()
                 latest = wait_for_prefix(len(prefix) + len(heartbeat))
                 peer.terminal(f"{len(prefix) + len(heartbeat):,} B".encode())
@@ -365,6 +368,9 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
                 assert reading["coordinator_active"] and reading["http_transfer"] == latest
                 assert reading["prepared_context"]["messages"] >= 2
                 assert reading["prepared_context"]["tools"] > 0
+                packing = reading["context_packing"]
+                assert packing["estimated_budget"]["tool_schema_tokens"] > 0
+                assert sum(packing["preparation"]["source_counts"].values()) == reading["prepared_context"]["messages"]
                 deadline = time.monotonic() + 5
                 while True:
                     trace = inspect_trace(capture)
@@ -430,6 +436,7 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
     assert request["provider_outcome"] == "unconfirmed" and headers["trace"]["status_code"] == 200
     assert request["http_outcome"] == "unconfirmed" and request["http_transfer"] == latest
     assert request["dispatch_timing"] == reading["dispatch_timing"]
+    assert request["context_packing"] == reading["context_packing"]
     assert not request["coordinator_active"]
     assert watched[-1]["type"] == "watch.trace_state" and watched[-1]["state"] == "interrupted"
     assert all(private not in watch.stdout for private in (replacement.KEY, replacement.PROMPT, answer))

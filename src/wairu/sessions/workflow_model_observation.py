@@ -17,6 +17,7 @@ from wairu.sessions.recorded_provider import (
     valid_provider_summary,
 )
 from wairu.sessions.trace_catalog import workflow_model_captures_in
+from wairu.sessions.trace_context import context_packing_rows
 from wairu.sessions.workflow_maps import workflow_call_id
 from wairu.sessions.workflow_parent import workflow_effect, workflow_start_receipts
 from wairu.sessions.workflow_plan import ASK
@@ -132,6 +133,8 @@ def format_workflow_model_activity(activity):
                 lines.append(" · ".join(transfer))
             if prepared := format_prepared_context(latest.get("prepared_context", {})):
                 lines.append(" · ".join(["Prepared input", *prepared]))
+            if packing := latest.get("context_packing"):
+                lines.extend(f"{name} · {value}" for name, value in context_packing_rows(packing))
         if failure := summary.get("failure"):
             from wairu.sessions.provider_failure import format_provider_failure
 

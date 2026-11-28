@@ -163,13 +163,19 @@ def _validate_preparation(preparation, messages):
     if not isinstance(preparation, dict) or preparation.keys() != {"source_counts", "positions", "changes"}:
         raise ValueError("Invalid context preparation shape")
     counts, positions, changes = (preparation[key] for key in ("source_counts", "positions", "changes"))
+    _validate_preparation_counts(counts, changes, messages["total"])
+    if (not isinstance(positions, list) or len(positions) != len(messages["blocks"])
+            or not all(isinstance(label, str) and label in counts for label in positions)
+            or any(value > counts[label] for label, value in Counter(positions).items())):
+        raise ValueError("Invalid context preparation coverage")
+    return preparation
+
+
+def _validate_preparation_counts(counts, changes, total):
     if (
         not isinstance(counts, dict) or counts.keys() - _SOURCE_LABELS.keys()
         or not all(_count(value) and value > 0 for value in counts.values())
-        or sum(counts.values()) != messages["total"]
-        or not isinstance(positions, list) or len(positions) != len(messages["blocks"])
-        or not all(isinstance(label, str) and label in counts for label in positions)
-        or any(value > counts[label] for label, value in Counter(positions).items())
+        or not _count(total) or sum(counts.values()) != total
     ):
         raise ValueError("Invalid context preparation coverage")
     if not isinstance(changes, list) or len(changes) > len(_ACTION_LABELS) * len(_SOURCE_LABELS):
@@ -186,7 +192,49 @@ def _validate_preparation(preparation, messages):
         ):
             raise ValueError("Invalid context preparation action")
         seen.add((action, label))
-    return preparation
+
+
+def _valid_estimated_budget(budget):
+    return (isinstance(budget, dict) and budget.keys() <= _BUDGET_LABELS.keys()
+            and all(_count(value) for value in budget.values()))
+
+
+def context_packing_fields(manifest, messages):
+    """Project observed packing counts, without any block positions or identities."""
+    if manifest is None:
+        return {}
+    try:
+        evidence = manifest_fields(manifest)
+    except (AttributeError, TypeError, ValueError):
+        return {}
+    packing = {}
+    if budget := evidence["estimated_budget"]:
+        packing["estimated_budget"] = budget
+    if (truncated := evidence["truncation_observed"]) is not None:
+        packing["truncation_observed"] = truncated
+    if preparation := (evidence.get("preparation_v2") or evidence.get("preparation")):
+        if _count(messages) and messages == evidence["messages"]["total"]:
+            packing["preparation"] = {key: preparation[key] for key in ("source_counts", "changes")}
+    return packing
+
+
+def valid_context_packing(packing, messages):
+    if not (isinstance(packing, dict) and packing
+            and packing.keys() <= {"estimated_budget", "truncation_observed", "preparation"}):
+        return False
+    if "estimated_budget" in packing and not _valid_estimated_budget(packing["estimated_budget"]):
+        return False
+    if "truncation_observed" in packing and type(packing["truncation_observed"]) is not bool:
+        return False
+    if "preparation" in packing:
+        preparation = packing["preparation"]
+        if not isinstance(preparation, dict) or preparation.keys() != {"source_counts", "changes"}:
+            return False
+        try:
+            _validate_preparation_counts(preparation["source_counts"], preparation["changes"], messages)
+        except ValueError:
+            return False
+    return True
 
 
 def _validate_handoff(handoff, messages, preparation):
@@ -217,9 +265,7 @@ def validate_manifest(manifest):
     if not isinstance(manifest, dict) or type(manifest.get("version")) is not int or manifest["version"] != 1:
         raise ValueError("Invalid context manifest version")
     budget = manifest.get("estimated_budget")
-    if not isinstance(budget, dict) or set(budget) - _BUDGET_LABELS.keys() or not all(
-        _count(value) for value in budget.values()
-    ):
+    if not _valid_estimated_budget(budget):
         raise ValueError("Invalid context estimate")
     truncation = manifest.get("truncation_observed")
     if truncation is not None and type(truncation) is not bool:
@@ -577,6 +623,25 @@ def format_preparation_changes(preparation):
         f"{_ACTION_LABELS[action]} · {count} message{'s' if count != 1 else ''} · {_SOURCE_LABELS[source]}"
         for action, source, count in preparation["changes"]
     ]
+
+
+def context_packing_rows(packing):
+    rows = []
+    if budget := packing.get("estimated_budget"):
+        values = [f"{label} {budget[key]:,}" for key, label in _BUDGET_LABELS.items() if key in budget]
+        if {"available_context_tokens", "final_token_count"} <= budget.keys():
+            headroom = budget["available_context_tokens"] - budget["final_token_count"]
+            values.append(f"headroom {headroom:,}")
+        rows.append(("Estimated context tokens", " · ".join(values)))
+    if "truncation_observed" in packing:
+        rows.append(("Preparation truncated input", "Yes" if packing["truncation_observed"] else "No"))
+    if preparation := packing.get("preparation"):
+        if sources := preparation["source_counts"]:
+            rows.append(("Prepared message sources", " · ".join(
+                f"{_SOURCE_LABELS[key]} {count:,}" for key, count in sources.items()
+            )))
+        rows.extend(("Context packing", change) for change in format_preparation_changes(preparation))
+    return rows
 
 
 def format_context_diff(report):

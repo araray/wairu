@@ -357,6 +357,7 @@ runpy.run_path(entry, run_name="__main__")
         assert progress[-1]["state"] == "wait_ended" and progress[-1]["provider_outcome"] == "returned"
         assert progress[-1]["status_code"] == 200 and progress[-1]["http_outcome"] in ("eof", "closed")
         prepared = next(row for row in progress if "http_transfer" in row)
+        assert "context_packing" not in prepared  # The plain request has no context manifest.
         assert prepared["prepared_context"]["messages"] >= 2
         assert progress[-1]["prepared_context"] == prepared["prepared_context"]
         timing = prepared["dispatch_timing"]
