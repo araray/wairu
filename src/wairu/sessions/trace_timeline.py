@@ -55,6 +55,7 @@ from wairu.sessions.trace_worker_inputs import (
 _RECEIPT_TARGETS = {
     "attempt.reconciled": "attempt.reconciled",
     "feedback.compacted": "feedback.compacted",
+    "feedback.offloaded": "feedback.offloaded",
     "tools.stalled": "tools.stalled",
     "turn.suspended": "recovery.blocked",
     "turn.replayed": "turn.closed",
@@ -71,6 +72,7 @@ _CODING_LABELS = {
     "attempt.settled": "Model response settled",
     "attempt.reconciled": "Saved model response adopted",
     "feedback.compacted": "Feedback compacted",
+    "feedback.offloaded": "Shell feedback offloaded",
     "context.pressure": "History compaction decision",
     "context.retry.prepared": "Context retry prepared",
     "context.retry.stopped": "Context retry stopped",

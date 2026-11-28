@@ -1301,6 +1301,16 @@ def format_tool_result_content(tool_result: dict[str, Any], *, include_error_cod
     return f"Error: {prefix}{tool_result.get('error') or 'unknown error'}"
 
 
+def _append_output_references(content, artifacts):
+    for name, record in artifacts.items():
+        if artifact_id := record.get("artifact_id"):
+            content += (
+                f"\n[Use read_tool_output with artifact {artifact_id} for {name}. "
+                f"Retained {record['retained_bytes']} of {record['observed_bytes']} bytes.]"
+            )
+    return content
+
+
 def _format_result_value(tool_name: str, result: Any) -> str:
     """Format a single tool result for LLM consumption.
 
@@ -3503,7 +3513,7 @@ class ToolDispatcher:
         *, output_reader: bool, file_reader: bool, runtime_digest: str, peer_input: dict | None = None,
         tool_inventory: list[dict] | None = None, review_jobs=None, mcp_reader=None, output_redraft=False,
     ) -> Any:
-        """Admit an exact request, using a smaller projection after a proved no-send."""
+        """Admit an exact request with its durable feedback projections."""
         if receipts.saved_answer_only:
             raise SavedAnswerNeedsReview
         from wairu.sessions.recorded_provider import record_provider_outcomes
@@ -3528,6 +3538,27 @@ class ToolDispatcher:
                     if not guidance:
                         options = {**options, "request_guidance": "Continue the original task with the available evidence."}
         projection = receipts.compact_feedback.get(step)
+        offloaded = receipts.offloaded_feedback.get(step)
+        if (
+            not offloaded and receipts.opened.get("offload_shell_feedback") and output_reader
+            and options.get("required_tool_result_ids") and (receipts.provider_attempt or {}).get("step") != step
+            and any(tool.name == OUTPUT_READER_TOOL for tool in options.get("tools") or ())
+        ):
+            feedback = await asyncio.to_thread(
+                self._compact_recorded_feedback, receipts, step, options,
+                output_reader=True, file_reader=False, complete_shell_only=True,
+            )
+            if feedback:
+                original_bytes = sum(len(message.content.encode()) for message in options["extra_messages"][1:]
+                                     if message.tool_call_id in feedback)
+                await receipts.add("feedback.offloaded", str(step), step=step, feedback=feedback,
+                                   original_bytes=original_bytes,
+                                   projected_bytes=sum(len(content.encode()) for content in feedback.values()))
+                offloaded = receipts.offloaded_feedback[step]
+        if offloaded:
+            options = self._project_feedback(options, offloaded["feedback"])
+            if self._recorder:
+                self._recorder.receipt("feedback.offloaded", offloaded["sequence"])
         refusal = None
         reactive = receipts.reactive_context
         if reactive:
@@ -4079,14 +4110,15 @@ class ToolDispatcher:
 
     def _compact_recorded_feedback(
         self, receipts: CodingReceipts, step: int, options: dict[str, Any],
-        *, output_reader: bool, file_reader: bool, mcp_reader=None,
+        *, output_reader: bool, file_reader: bool, mcp_reader=None, complete_shell_only=False,
     ) -> dict[str, str]:
         projected = {}
         for message in options["extra_messages"][1:]:
             saved = receipts.results[receipts.call_key(step - 1, message.tool_call_id)]["result"]
             compact = None
             if saved.get("output_artifacts"):
-                compact = self._compact_shell_result(receipts, saved, output_reader=output_reader)
+                compact = self._compact_shell_result(receipts, saved, output_reader=output_reader,
+                                                     complete_only=complete_shell_only)
             elif mcp_reader and (record := saved.get("mcp_output") or saved.get("mcp_inline_output")):
                 scope = {**record, "tool": saved["tool_name"]}
                 if mcp_reader.allowed(scope):
@@ -4107,10 +4139,15 @@ class ToolDispatcher:
                 projected[message.tool_call_id] = compact
         return projected
 
-    def _compact_shell_result(self, receipts: CodingReceipts, saved: dict, *, output_reader: bool) -> str:
+    def _compact_shell_result(
+        self, receipts: CodingReceipts, saved: dict, *, output_reader: bool, complete_only=False,
+    ) -> str | None:
         command = dict(saved["result"])
+        remaining = dict(saved["output_artifacts"])
         for name, record in saved["output_artifacts"].items():
             if "artifact_id" not in record:
+                continue
+            if complete_only and record["retained_bytes"] != record["observed_bytes"]:
                 continue
             try:
                 read_artifact(receipts.output_directory, record, 0, 1)
@@ -4122,7 +4159,13 @@ class ToolDispatcher:
                 f"[{continuation} artifact {record['artifact_id']}. "
                 f"Retained {record['retained_bytes']} of {record['observed_bytes']} bytes.]"
             )
-        return format_tool_result_content({**saved, "result": command})
+            del remaining[name]
+        content = format_tool_result_content({**saved, "result": command})
+        if complete_only:
+            if len(remaining) == len(saved["output_artifacts"]):
+                return None
+            content = _append_output_references(content, remaining)
+        return content
 
     def _project_feedback(self, options: dict[str, Any], projection: dict[str, str]) -> dict[str, Any]:
         messages = options.get("extra_messages") or []
@@ -6057,12 +6100,7 @@ class ToolDispatcher:
             for tr in round_results:
                 content = format_tool_result_content(tr, include_error_code=include_error_code)
                 if output_reader:
-                    for name, record in tr.get("output_artifacts", {}).items():
-                        if artifact_id := record.get("artifact_id"):
-                            content += (
-                                f"\n[Use read_tool_output with artifact {artifact_id} for {name}. "
-                                f"Retained {record['retained_bytes']} of {record['observed_bytes']} bytes.]"
-                            )
+                    content = _append_output_references(content, tr.get("output_artifacts", {}))
                 messages.append(
                     Message(
                         role=Role.TOOL,

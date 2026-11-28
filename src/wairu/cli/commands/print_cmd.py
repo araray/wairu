@@ -308,6 +308,10 @@ def print_command(
     if tool_round_limit is not None:
         round_settings = {"max_tool_rounds": tool_round_limit}
     try:
+        offload_policy = protocol_section.get("offload_shell_feedback", False) if isinstance(protocol_section, dict) else False
+        if type(offload_policy) is not bool:
+            raise ValueError("wairu.protocol.offload_shell_feedback must be a boolean")
+        offload_shell_feedback = record_turn and offload_policy
         tool_schema_budget = tool_schema_budget_from_config(protocol_section)
         max_tool_rounds = max_tool_rounds_from_config(round_settings)
     except ValueError as exc:
@@ -481,6 +485,7 @@ def print_command(
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
                 swarm_scope = receipts.opened.get("swarm_scope")
                 pin_task = receipts.opened.get("pin_task") is True
+                offload_shell_feedback = receipts.opened.get("offload_shell_feedback") is True
                 if capture_workers and not swarm_scope:
                     raise ValueError("Headless worker tracing requires a recorded swarm")
                 if (swarm_scope and swarm_scope["budget_id"] and not receipts.pool_name
@@ -561,6 +566,7 @@ def print_command(
                     **({"headless_route": asdict(saved_route)} if saved_route else {}),
                     **({"swarm_scope": swarm_scope} if swarm_scope is not None else {}),
                     **({"pin_task": True} if pin_task else {}),
+                    **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
                 }
                 binding = contract_digest(binding_fields)
                 if resume_turn is not None:
@@ -615,6 +621,7 @@ def print_command(
                         **({"response_schema": response_schema.record} if response_schema else {}),
                         **({"required_check": require_check} if require_check is not None else {}),
                         **({"pin_task": True} if pin_task else {}),
+                        **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
                         **({"output_reader": SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
                             "mcp_output": MCP_OUTPUT_VERSION}
@@ -676,6 +683,7 @@ def print_command(
                         "recorded": journaled, "show_text": context_text, "swarm_scope": swarm_scope,
                         "required_check": require_check, "budget_id": budget, "pool_name": pool,
                         "pin_task": pin_task,
+                        "offload_shell_feedback": offload_shell_feedback,
                         "recall": bool(isinstance(memory_section, dict) and memory_section.get("long_term")),
                     }} if preview_context else {}),
                     **({"direct_route": True, "effort": effort, "saved_route": saved_route,

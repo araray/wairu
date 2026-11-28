@@ -267,7 +267,7 @@ class HeadlessJsonl:
             route = body.get("headless_route")
             self._pin_task = body.get("pin_task") is True
             self.emit("turn.opened", **origin, **({"route": route["choice"]} if route else {}),
-                      **({"pin_task": True} if self._pin_task else {}))
+                      **{key: True for key in ("pin_task", "offload_shell_feedback") if body.get(key) is True})
         elif kind == "program.admitted":
             profile = body["profile"]
             self.emit("program.admitted", available=profile is not None, bindings=profile["bindings"] if profile else [],
@@ -291,6 +291,9 @@ class HeadlessJsonl:
             })
         elif kind == "feedback.compacted":
             self.emit("context.feedback_compacted", step=body["step"], projected_results=len(body["feedback"]), **origin)
+        elif kind == "feedback.offloaded":
+            self.emit("context.feedback_offloaded", step=body["step"], projected_results=len(body["feedback"]),
+                      original_bytes=body["original_bytes"], projected_bytes=body["projected_bytes"], **origin)
         elif kind == "attempt.throttled_retry":
             self.emit("model.retry_scheduled", step=body["step"], status_code=429,
                       retry_at_ms=body["retry_at_ms"], previous_attempt=body["attempt_sequence"], **origin)

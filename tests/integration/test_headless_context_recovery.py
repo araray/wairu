@@ -109,6 +109,91 @@ next_main()
     assert (workspace / "checks").read_text() == "once\n" and len(script.requests) == 2 and not script.failures
 
 
+def test_shell_feedback_offload_is_saved_before_the_provider_uses_the_artifact(tmp_path):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.trace import inspect_trace
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    needle = "MIDDLE_BUILD_FAILURE"
+    (workspace / "verifier.py").write_text(
+        "from pathlib import Path\n"
+        "with Path('checks').open('a') as file: file.write('once\\n')\n"
+        f"print('BUILD_START\\n' + 'a' * 9000 + {needle!r} + 'b' * 9000 + '\\nBUILD_END')\n"
+    )
+    command = shlex.join([sys.executable, "-B", "verifier.py"])
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if len(self.requests) == 1:
+                return "verify", "run_command", {"command": command}
+            [call, reply] = fixture.native_feedback(messages, "verify")
+            assert call == ("call", "run_command")
+            assert "BUILD_START" in reply[1] and "BUILD_END" in reply[1]
+            assert needle not in reply[1] and len(reply[1]) < 1100
+            if len(self.requests) == 2:
+                artifact = re.search(r"Use read_tool_output with artifact ([a-f0-9]{32})", reply[1])[1]
+                return "read-check", "read_tool_output", {"artifact_id": artifact, "find": needle, "limit": len(needle)}
+            [_, page] = fixture.native_feedback(messages, "read-check")
+            result = json.loads(page[1])
+            assert result["data"] == needle and result["match_start"] == 9012
+            return "Found the named error in the retained build log."
+
+    terminate_after_projection = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add
+
+async def cut(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    if kind == 'feedback.offloaded':
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = cut
+next_main()
+"""
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            'default_provider="deepseek"', 'default_provider="openrouter"',
+        ).replace("[providers.deepseek]", "[providers.openrouter]") + 'offload_shell_feedback=true\n')
+        common = [*flags[:2], "--output-format", "jsonl", "--allowed-tools", "run_command,read_tool_output"]
+        code, expired, stdout, stderr = fixture.invoke(
+            sys.executable, ["-c", terminate_after_projection, *common, "--pin-task",
+                             "--model", f"openrouter:{fixture.MODEL}", "-p", "Run the build and examine its error."],
+            env, workspace, 40,
+        )
+        assert code == -signal.SIGKILL and not expired and len(script.requests) == 1, (stdout, stderr, script.failures)
+        before = [json.loads(line) for line in stdout.splitlines()]
+        [offload] = [row for row in before if row["type"] == "context.feedback_offloaded"]
+        assert offload["original_bytes"] > 18000 and offload["projected_bytes"] < 1100
+        assert needle not in stdout.decode()
+        profile.write_text(profile.read_text().replace("offload_shell_feedback=true", "offload_shell_feedback=false"))
+        capture = tmp_path / "resumed.jsonl"
+        code, expired, stdout, stderr = fixture.invoke(
+            entry, [*common, "--resume-turn", offload["turn_id"], "--trace-file", str(capture)], env, workspace, 40,
+        )
+    assert code == 0 and not expired, (stdout, stderr, script.failures)
+    after = [json.loads(line) for line in stdout.splitlines()]
+    [saved] = [row for row in after if row["type"] == "context.feedback_offloaded"]
+    assert saved["replayed"] and saved["at"] == offload["at"] and saved["projected_bytes"] == offload["projected_bytes"]
+    assert len(script.requests) == 3 and not script.failures
+    assert (workspace / "checks").read_text() == "once\n"
+    assert inspect_trace(capture)["counts"]["feedback.offloaded"] == 1
+
+
 def _invoke(config, args, *, expected=0):
     from wairu.cli.main import app
 

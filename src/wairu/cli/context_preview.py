@@ -66,6 +66,8 @@ async def show_opening_context(
         omissions.append("Long-term memory recall runs at send time.")
     if options["pin_task"]:
         omissions.append("Later native requests carry the original task as required input.")
+    if options["offload_shell_feedback"]:
+        omissions.append("Later requests can use excerpts backed by complete shell output artifacts.")
     if attachments:
         omissions.append("Image token costs require provider accounting.")
     if effort not in (None, "default"):
@@ -77,6 +79,8 @@ async def show_opening_context(
               "recorded_profile": options["recorded"], "requested_effort": effort, "omissions": omissions}
     if options["pin_task"]:
         report["pin_task"] = True
+    if options["offload_shell_feedback"]:
+        report["offload_shell_feedback"] = True
     if balance is not None:
         report["budget"] = {"id": options["budget_id"], "available_nusd": balance["available"],
                             "held_nusd": balance["held"], "output_token_limit": balance["output_token_limit"],

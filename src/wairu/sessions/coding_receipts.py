@@ -501,6 +501,7 @@ class CodingReceipts(JournalWriter):
         self.rejections: dict[int, int] = {}
         self.compact_feedback: dict[int, dict[str, str]] = {}
         self.compact_sequences: dict[int, int] = {}
+        self.offloaded_feedback: dict[int, dict[str, Any]] = {}
         self.last_preflight: dict[str, Any] | None = None
         self.last_preflight_sequence: int | None = None
         self.session_hook: str | None = None
@@ -750,6 +751,12 @@ class CodingReceipts(JournalWriter):
                 or self.parent or body.get("parent_session")
             ):
                 raise ValueError("Invalid recorded headless task pin")
+            if "offload_shell_feedback" in body and (
+                body["offload_shell_feedback"] is not True or self.stream_category != "coding"
+                or version == 1 or self.parent or body.get("parent_session")
+                or body.get("output_reader") != SEARCH_OUTPUT_READER_VERSION
+            ):
+                raise ValueError("Invalid recorded shell feedback policy")
             if "local_skills" in body and (
                 (body["local_skills"] is not True and (
                     type(body["local_skills"]) is not int or body["local_skills"] != GRIMOIRE_SKILLDOC_PROFILE
@@ -1250,6 +1257,20 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded automatic compaction decision")
             self.context_pressure = {**body, "sequence": sequence}
+        elif kind == "feedback.offloaded":
+            step, projected = body.get("step"), body.get("feedback")
+            original_bytes, projected_bytes = body.get("original_bytes"), body.get("projected_bytes")
+            if (
+                not self.opened.get("offload_shell_feedback") or self.inflight is not None or self.closed
+                or not self._has_compact_feedback_sources(step, projected) or step in self.offloaded_feedback
+                or (self.provider_attempt or {}).get("step") == step
+                or type(original_bytes) is not int or type(projected_bytes) is not int
+                or not 0 < projected_bytes < original_bytes
+                or sum(len(content.encode()) for content in projected.values()) != projected_bytes
+                or not all(self._has_complete_shell_output(step - 1, call_id) for call_id in projected)
+            ):
+                raise ValueError("Invalid recorded shell feedback offload")
+            self.offloaded_feedback[step] = {**body, "sequence": sequence}
         elif kind == "feedback.compacted":
             step = body.get("step")
             projected = body.get("feedback")
@@ -2442,6 +2463,13 @@ class CodingReceipts(JournalWriter):
                 return False
         return True
 
+    def _has_complete_shell_output(self, step, call_id):
+        result = self.results[self.call_key(step, call_id)]["result"]
+        return result.get("tool_name") == "run_command" and any(
+            record.get("artifact_id") and record["observed_bytes"] == record["retained_bytes"]
+            for record in result.get("output_artifacts", {}).values()
+        )
+
     def require_context_retry_member(self, spending, step):
         retry = self.context_retry
         if retry and retry["step"] == step:
@@ -2871,6 +2899,7 @@ class CodingReceipts(JournalWriter):
             **({"output_truncated": True} if self.closed and self.closed.get("output_truncated") else {}),
             **({"headless_route": self.opened["headless_route"]["choice"]} if "headless_route" in self.opened else {}),
             **({"pin_task": True} if self.opened.get("pin_task") is True else {}),
+            **({"offload_shell_feedback": True} if self.opened.get("offload_shell_feedback") is True else {}),
             **({"max_tool_rounds": self.opened["max_tool_rounds"]} if "max_tool_rounds" in self.opened else {}),
             **({"tool_round_limit_reached": limit_reached} if limit_reached is not None else {}),
             **({"tool_schema_budget": self.opened["tool_schema_budget"]} if "tool_schema_budget" in self.opened else {}),
