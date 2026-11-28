@@ -214,8 +214,9 @@ class TraceRecorder:
             raise ValueError("Context comparison and HTTP capture require provider attempt tracing")
         self._context_key = secrets.token_bytes(32) if trace_context else None
         self._http_key = secrets.token_bytes(32) if trace_http else None
+        self.path = Path(path).absolute()
         self._file = os.fdopen(
-            os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
+            os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
             "w",
             encoding="utf-8",
             buffering=1,

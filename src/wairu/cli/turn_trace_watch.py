@@ -82,8 +82,17 @@ class TurnTraceWatch:
 
     def _attach(self, path, *, binding=None):
         path = Path(path).expanduser().absolute()
-        if path not in self.sources:
-            self.sources[path] = _CaptureFeed(path, len(self.sources) + 1, self.turn.id, self.emit, binding=binding)
+        key = path, binding.run_id if binding else None
+        if key in self.sources:
+            return
+        if binding and (explicit := self.sources.get((path, None))) is not None:
+            identity = binding.device, binding.inode
+            if explicit.follower.identity in (None, identity) and explicit.run_id in (None, binding.run_id):
+                explicit.follower.binding = binding
+                del self.sources[(path, None)]
+                self.sources[key] = explicit
+                return
+        self.sources[key] = _CaptureFeed(path, len(self.sources) + 1, self.turn.id, self.emit, binding=binding)
 
     def poll(self, cursor, requests, *, snapshot, terminal):
         now = monotonic()
@@ -92,7 +101,7 @@ class TurnTraceWatch:
             for item in reversed(captures):
                 self._attach(item.path, binding=item.binding)
             self.last_discovery = now
-        for source in self.sources.values():
+        for source in sorted(self.sources.values(), key=lambda feed: feed.number):
             source.poll(cursor, requests, snapshot=snapshot, terminal=terminal)
         return any(source.state in {"following", "catching up"} or source.frames for source in self.sources.values())
 

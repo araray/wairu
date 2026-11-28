@@ -36,7 +36,8 @@ def watch_trial(run, capture, workspace, emit):
     from wairu.cli.turn_watch import watch_turn
 
     journal, turn_id = _trial_turn(run, workspace)
-    watch_turn(journal, str(workspace), turn_id, emit, captures=[capture / "native" / "trace.jsonl"])
+    watch_turn(journal, str(workspace), turn_id, emit, captures=[capture / "native" / "trace.jsonl"],
+               recorded_captures=True)
 
 
 def steer_trial(run, workspace, at, text, command_id=None):

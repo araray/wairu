@@ -3669,9 +3669,10 @@ counts. A direct call reports its receipt stage and age. A settled result
 removes the call from subsequent samples.
 
 To see provider preparation and HTTP activity beside those receipts, attach
-the trace from the original run. Pass `--capture` again for a continuation
-capture, or use `--recorded-captures` to discover captures saved by interactive
-sessions, including captures registered after the watch starts.
+the trace from the original run. Use `--recorded-captures` to follow private
+captures saved by the turn, including captures that a resumed interactive or
+headless owner opens after the watch starts. Pass `--capture` for an older
+capture or any file you want to select explicitly.
 
 ```sh
 wairu turn watch TURN_ID --capture native/trace.jsonl --json

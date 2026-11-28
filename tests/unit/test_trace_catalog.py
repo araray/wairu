@@ -51,6 +51,36 @@ async def test_lookup_scopes_recent_and_exact_captures_and_keeps_receipt_cursors
             conversation_trace(f"open {other}", "owner")
 
 
+async def test_headless_capture_is_bound_to_its_admitted_turn_and_original_file(tmp_path):
+    from wairu.cli.turn_watch import watch_turn
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.trace import TraceRecorder
+    from wairu.sessions.trace_catalog import recorded_turn_captures, remember_capture
+
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    turn = CodingReceipts(journal, workspace)
+    path = tmp_path / "trace.jsonl"
+    recorder = TraceRecorder(path, turn_id=turn.id, provider_attempts=True)
+    try:
+        with pytest.raises(ValueError, match="no recorded headless turn"):
+            remember_capture(turn, path, recorder)
+        await turn.add("turn.opened", "", version=2, prompt="Work", binding="profile")
+        remember_capture(turn, path, recorder)
+    finally:
+        recorder.close(0)
+
+    [capture] = recorded_turn_captures(journal, workspace, turn.id, limit=2)
+    assert capture.path == path and turn.tail == 1
+    with pytest.raises(ValueError, match="in this conversation"):
+        recorded_turn_captures(journal, workspace, turn.id, parent="other-conversation", limit=2)
+    original = path.rename(tmp_path / "original.jsonl")
+    shutil.copy2(original, path)
+    records = []
+    watch_turn(journal, workspace, turn.id, records.append, once=True, captures=[path], recorded_captures=True)
+    [source] = [row for row in records if row["type"] == "watch.trace_state"]
+    assert source["state"] == "unavailable" and source["capture"] == 1
+
+
 @pytest.mark.parametrize("change", ["missing", "symlink", "copy", "header", "mode"])
 async def test_lookup_checks_saved_file_before_showing_or_following(tmp_path, monkeypatch, change):
     journal = SessionJournal(tmp_path / "journal")
@@ -76,5 +106,5 @@ async def test_lookup_checks_saved_file_before_showing_or_following(tmp_path, mo
 
     assert run in conversation_trace("recent", "owner")
     for read in (saved.show, saved.follow, saved.timing, saved.context, lambda: saved.http(None)):
-        with pytest.raises(ValueError, match="unavailable|replaced|header does not match|no longer private"):
+        with pytest.raises(ValueError, match=r"unavailable|replaced|header does not match|no longer private"):
             read()

@@ -1,9 +1,11 @@
-"""Locate opt-in recorded turn captures in the conversation that opened them."""
+"""Locate opt-in captures of recorded turns and conversations."""
 
 from __future__ import annotations
 
 import json
+import logging
 import re
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,20 +16,35 @@ from wairu.sessions.trace_follow import TraceBinding, open_capture, start_trace_
 
 _CATEGORY = "trace-capture"
 _OPENED = "capture.opened"
+logger = logging.getLogger(__name__)
 
 
 def remember_capture(receipts, path, recorder):
     run, device, inode = recorder.capture_identity()
     journal = receipts.journal
     with journal.transaction(write=True) as db:
-        parent = conversation_parent(db, receipts.workspace, receipts.id)
-        if parent is None or parent != receipts.parent:
-            raise ValueError("Trace capture has no recorded conversation")
+        parent = receipts.parent
+        if parent:
+            if conversation_parent(db, receipts.workspace, receipts.id) != parent:
+                raise ValueError("Trace capture has no recorded conversation")
+        elif not db.execute("""
+            SELECT 1 FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+            WHERE s.workspace=? AND s.id=? AND s.parent='' AND s.category='coding'
+              AND e.kind='turn.opened' AND json_type(e.body,'$.parent_session') IS NULL
+        """, (receipts.workspace, receipts.id)).fetchone():
+            raise ValueError("Trace capture has no recorded headless turn")
         journal.append_in_transaction(
             db, stream=run, workspace=receipts.workspace, parent=parent, category=_CATEGORY,
             expected_tail=0, command="open", kind=_OPENED,
-            body={"path": str(path), "turn": receipts.id, "device": device, "inode": inode},
+            body={"path": str(Path(path).absolute()), "turn": receipts.id, "device": device, "inode": inode},
         )
+
+
+def index_capture(receipts, path, recorder):
+    try:
+        remember_capture(receipts, path, recorder)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        logger.warning("Could not index private turn trace (%s)", type(exc).__name__)
 
 
 @dataclass(frozen=True)

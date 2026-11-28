@@ -114,7 +114,30 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                 if boundary == "model-proposal":
                     steering = cli("turn", "steer", identifier, correction, "--at", str(snapshot["through_seq"]))
                     assert steering["state"] == "queued"
-                resumed = cli(*options, "--resume-turn", identifier, "--trace-file", str(resume_capture), jsonl=True)
+                watch_output = tmp_path / "watched.jsonl"
+                watch_command = [*base, "turn", "watch", identifier, "--json", "--recorded-captures",
+                                 "--capture", str(capture)]
+                with watch_output.open("w") as output, subprocess.Popen(
+                    watch_command, cwd=workspace, env=env, stdout=output, stderr=subprocess.PIPE, text=True,
+                ) as watcher:
+                    try:
+                        deadline = time.monotonic() + 10
+                        while '"type": "watch.trace"' not in watch_output.read_text():
+                            assert watcher.poll() is None and time.monotonic() < deadline
+                            time.sleep(.02)
+                        assert not resume_capture.exists()
+                        resumed = cli(*options, "--resume-turn", identifier, "--trace-file", str(resume_capture), jsonl=True)
+                        _, error = watcher.communicate(timeout=10)
+                        assert watcher.returncode == 0, error
+                    finally:
+                        if watcher.poll() is None:
+                            watcher.kill()
+                            watcher.communicate(timeout=10)
+                watched = [json.loads(line) for line in watch_output.read_text().splitlines()]
+                started = [row for row in watched if row.get("trace", {}).get("phase") == "adapter_entered"]
+                assert [row["capture"] for row in started] == [1, 2]
+                assert all(row["link"] == "verified" for row in started)
+                assert started[0]["attempt_at"] < started[1]["attempt_at"]
                 assert resumed[-1]["status"] == "ok" and resumed[-1]["result"]["response"] == "Verifier completed."
                 assert cli(*pause)["state"] == "resumed"
             finally:

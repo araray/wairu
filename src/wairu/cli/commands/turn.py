@@ -86,7 +86,7 @@ def turn_watch(
     once: bool = typer.Option(False, "--once", help="Read through the current committed cursor and exit."),
     json_output: bool = typer.Option(False, "--json", help="Emit versioned JSON Lines."),
     capture: list[Path] | None = typer.Option(None, "--capture", help="Follow provider and context metadata from this trace. Repeat for recovery traces."),
-    recorded_captures: bool = typer.Option(False, "--recorded-captures", help="Also find captures recorded by interactive turns."),
+    recorded_captures: bool = typer.Option(False, "--recorded-captures", help="Also follow private captures saved by this turn."),
 ) -> None:
     """Follow committed model, approval and tool activity in this workspace."""
     from wairu.cli.turn_watch import format_watch_record, watch_turn

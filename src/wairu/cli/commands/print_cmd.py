@@ -980,6 +980,10 @@ async def _run_headless(
                     **opening, "headless_route_profile_version": opening["version"], "version": HEADLESS_ROUTE_TURN_VERSION,
                     "headless_route": route, "binding": binding,
                 })
+        if receipts and recorder and receipts.opened:
+            from wairu.sessions.trace_catalog import index_capture
+
+            await asyncio.to_thread(index_capture, receipts, recorder.path, recorder)
         enrollment = {}
         capacity = None
         if receipts and receipts.pool_name:
