@@ -16,6 +16,7 @@ from wairu.sessions.trace_follow import TraceBinding, open_capture, start_trace_
 
 _CATEGORY = "trace-capture"
 _WORKER_CATEGORY = "worker-trace-capture"
+_COUNCIL_CATEGORY = "council-trace-capture"
 _OPENED = "capture.opened"
 logger = logging.getLogger(__name__)
 
@@ -79,6 +80,23 @@ def index_worker_capture(receipts, path, recorder, worker):
             )
     except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
         logger.warning("Could not index private worker trace (%s)", type(exc).__name__)
+
+
+def index_workflow_council_capture(writer, effect, recorder):
+    """Register a private file under the approved workflow's native council."""
+    from wairu.sessions.workflow_council_binding import require_parent
+
+    try:
+        run, device, inode = recorder.capture_identity()
+        with writer.journal.transaction(write=True) as db:
+            require_parent(db, writer, effect)
+            writer.journal.append_in_transaction(
+                db, stream=run, workspace=writer.workspace, parent=writer.id, category=_COUNCIL_CATEGORY,
+                expected_tail=0, command="open", kind=_OPENED,
+                body={"path": str(recorder.path), "device": device, "inode": inode},
+            )
+    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
+        logger.warning("Could not index private workflow council trace (%s)", type(exc).__name__)
 
 
 @dataclass(frozen=True)
@@ -222,6 +240,18 @@ def find_worker_capture(journal, workspace, batch, member, run) -> RecordedTrace
     return captures[0]
 
 
+def recorded_council_captures(journal, workspace, council, *, limit, run=None):
+    with journal.transaction() as db:
+        return _catalog(db, workspace, council, run=run, limit=limit, category=_COUNCIL_CATEGORY)
+
+
+def find_council_capture(journal, workspace, council, run) -> RecordedTrace:
+    captures = recorded_council_captures(journal, workspace, council, run=run, limit=1)
+    if not captures:
+        raise ValueError("The registered capture is unavailable for this council and workspace")
+    return captures[0]
+
+
 def _catalog(db, workspace, parent, *, run=None, turn=None, limit, category=_CATEGORY, members=()):
     rows = db.execute(
         """SELECT s.id,e.at,e.body FROM streams s
@@ -237,6 +267,8 @@ def _catalog(db, workspace, parent, *, run=None, turn=None, limit, category=_CAT
     for row in rows:
         body = json.loads(row["body"])
         worker = _worker_scope(body["worker"]) if category == _WORKER_CATEGORY else None
-        binding = TraceBinding(row["id"], body["turn"], body["device"], body["inode"], worker)
+        council = parent if category == _COUNCIL_CATEGORY else None
+        turn = None if council is not None else body["turn"]
+        binding = TraceBinding(row["id"], turn, body["device"], body["inode"], worker, council)
         captures.append(RecordedTrace(Path(body["path"]), binding, row["at"]))
     return captures

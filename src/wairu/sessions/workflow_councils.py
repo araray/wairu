@@ -14,6 +14,7 @@ from wairu.sessions.council_review import CouncilReview
 from wairu.sessions.council_roles import facilitator_system, voter_roles, voter_system
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.spending import require_guarded_chat
+from wairu.sessions.trace_catalog import index_workflow_council_capture
 from wairu.sessions.workflow_council_binding import WORKFLOW_EVIDENCE_GUIDANCE, require_parent
 from wairu.sessions.workflow_parent import workflow_effect
 from wairu.sessions.worktree_advice import reviewer_prompts_digest
@@ -124,6 +125,8 @@ async def run_council(client_factory, runtime_factory, workflow_writer, step, ca
             }
         try:
             async with capture(call_id) if capture else nullcontext() as trace:
+                if trace is not None:
+                    await asyncio.to_thread(index_workflow_council_capture, writer, effect, trace)
                 if sealed:
                     memo = previous.report(previous.seals, awaiting=False)
                     sequence = await writer.record(

@@ -197,8 +197,7 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
             summary = project_timeline_capture(
                 number, report, marks, entries, receipts, input_origin=trace_inputs,
             )
-            summaries.append({**summary, "worker": scope, "batch_start_sequence": start["sequence"],
-                              **({"path": report["registered_path"]} if "registered_path" in report else {})})
+            summaries.append({**summary, "worker": scope, "batch_start_sequence": start["sequence"]})
         events.extend({**entry, "member": ordinal, "origin": origin, "iteration": iteration, "turn_id": stream}
                       for entry in entries.values())
     if captures:

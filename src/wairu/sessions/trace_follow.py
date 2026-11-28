@@ -42,6 +42,7 @@ class TraceBinding:
     device: int
     inode: int
     worker: dict | None = None
+    council_id: str | None = None
 
     def verify(self, stream, info):
         if (info.st_dev, info.st_ino) != (self.device, self.inode):
@@ -50,7 +51,9 @@ class TraceBinding:
             raise TraceSourceChanged("Recorded trace file is no longer private")
         header = TraceProjection()
         header.accept_line(stream.readline(_RECORD_LIMIT + 1))
-        if (header.run_id, header.turn_id, header.worker) != (self.run_id, self.turn_id, self.worker):
+        if (header.run_id, header.turn_id, header.worker, header.council_id) != (
+            self.run_id, self.turn_id, self.worker, self.council_id,
+        ):
             raise TraceSourceChanged("Recorded trace header does not match the saved capture")
         stream.seek(0)
 

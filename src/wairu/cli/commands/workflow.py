@@ -351,6 +351,29 @@ def inspect_approval(
         _operate(_companion(socket_path, workflow).approval, step, approval, review=review)
 
 
+@app.command("timeline")
+def timeline(
+    workflow: str,
+    step: str,
+    capture: list[Path] | None = typer.Option(None, "--capture", help="Select explicit private child captures."),
+    tree: bool = typer.Option(False, "--tree", help="Render the admitted child timeline as text."),
+) -> None:
+    """Inspect a workflow step's approved review or council and its registered traces."""
+    from wairu.sessions.swarm_timeline import format_swarm_timeline
+    from wairu.sessions.trace_timeline import format_timeline
+    from wairu.sessions.workflow_views import workflow_timeline
+
+    try:
+        evidence = workflow_timeline(_store(), workflow, step, captures=capture or (), recorded_captures=True)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if tree:
+        formatter = format_timeline if evidence["kind"] == "council" else format_swarm_timeline
+        typer.echo(formatter(evidence["report"]))
+    else:
+        typer.echo(json.dumps(evidence, ensure_ascii=False))
+
+
 @app.command("attach")
 def attach(
     workflow: str,

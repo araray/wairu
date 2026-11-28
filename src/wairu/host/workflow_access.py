@@ -30,7 +30,7 @@ class LocalWorkflowAccess:
 
     async def timeline(self, step, child):
         return await asyncio.to_thread(
-            workflow_timeline, self.store, self.run_id, step, child, captures=self.captures,
+            workflow_timeline, self.store, self.run_id, step, child, captures=self.captures, recorded_captures=True,
         )
 
 

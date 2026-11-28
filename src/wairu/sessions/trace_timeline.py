@@ -34,7 +34,7 @@ from wairu.sessions.tool_outcomes import (
     tool_error_summary,
     tool_outcome_ok,
 )
-from wairu.sessions.trace_catalog import recorded_turn_captures
+from wairu.sessions.trace_catalog import recorded_council_captures, recorded_turn_captures
 from wairu.sessions.trace_context import PUBLIC_TOOLS, context_pressure_fields
 from wairu.sessions.trace_council_timeline import (
     COUNCIL_LABELS,
@@ -426,6 +426,7 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
     counts = report.get("provider_capture")
     return {
         "number": number, "run": report["run"], "closed": report["closed"],
+        **({"path": report["registered_path"]} if "registered_path" in report else {}),
         **({"exit_code": report["exit_code"]} if "exit_code" in report else {}),
         "missing_file_events": report["missing_events"],
         "missing_provider_observations": counts["missing_observations"] if counts is not None else None,
@@ -454,6 +455,23 @@ def inspect_timeline(paths: list[Path], *, journal: SessionJournal, workspace: s
     captures = [read_timeline_capture(path) for path in paths]
     return _inspect_timeline(captures, journal=journal, workspace=workspace, stream=council_id,
                              category="council" if council_id is not None else None)
+
+
+def inspect_registered_council_timeline(journal, workspace, council):
+    limit = 16
+    saved = recorded_council_captures(journal, workspace, council, limit=limit + 1)
+    captures, unavailable = [], []
+    for item in reversed(saved[:limit]):
+        try:
+            report, marks = read_timeline_capture(item.path, binding=item.binding)
+        except (OSError, ValueError) as exc:
+            unavailable.append({"run": item.binding.run_id,
+                                "state": "missing" if isinstance(exc, FileNotFoundError) else "unavailable"})
+        else:
+            captures.append(({**report, "registered_path": str(item.path)}, marks))
+    report = _inspect_timeline(captures, journal=journal, workspace=workspace, stream=council, category="council")
+    report["catalog"] = {"unavailable": unavailable, "truncated": len(saved) > limit}
+    return report
 
 
 def _inspect_timeline(captures, *, journal, workspace, stream=None, category=None):

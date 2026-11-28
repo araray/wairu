@@ -122,21 +122,28 @@ def _shared_graph(run):
     return view
 
 
-def workflow_timeline(store, run_id, step, child, *, captures=()):
+def workflow_timeline(store, run_id, step, child=None, *, captures=(), recorded_captures=False):
     run = store.show(run_id)
     record = run["steps"].get(step, {})
     parent_step = record.get("map_step", step)
     spec = next((spec for spec in run["plan"]["steps"] if spec["id"] == parent_step), None)
-    if spec is None or record.get("call_id") != child:
+    child = record.get("call_id") if child is None else child
+    if spec is None or child is None or record.get("call_id") != child:
         raise ValueError("The child does not belong to the selected workflow step")
     if spec["tool"] == REVIEW:
-        report = inspect_swarm_timeline(store.journal, store.workspace, child, captures=captures)
+        report = inspect_swarm_timeline(store.journal, store.workspace, child,
+                                        captures=captures, recorded_captures=recorded_captures)
         parent = report["parent"] or {}
         if (parent.get("kind"), parent.get("run_id"), parent.get("step")) != ("workflow", run_id, step):
             raise ValueError("The review batch belongs to another workflow step")
         return {"kind": "review", "report": report}
     if spec["tool"] == COUNCIL:
-        report = inspect_timeline(list(captures), journal=store.journal, workspace=store.workspace, council_id=child)
+        if recorded_captures and not captures:
+            from wairu.sessions.trace_timeline import inspect_registered_council_timeline
+
+            report = inspect_registered_council_timeline(store.journal, store.workspace, child)
+        else:
+            report = inspect_timeline(list(captures), journal=store.journal, workspace=store.workspace, council_id=child)
         parent = report.get("workflow") or {}
         if (parent.get("run"), parent.get("step")) != (run_id, step):
             raise ValueError("The council belongs to another workflow step")
