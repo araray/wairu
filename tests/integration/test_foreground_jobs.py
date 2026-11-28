@@ -5,7 +5,10 @@ import json
 import os
 import shlex
 import subprocess
+import sys
+import time
 from pathlib import Path
+from threading import Lock
 
 import pytest
 
@@ -22,6 +25,85 @@ from wairu.sessions.tool_outcomes import tool_outcome_ok
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
 PROFILE = "\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\n"
+
+
+@pytest.mark.parametrize("supervised", [False, True], ids=["pipe", "supervisor"])
+def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervised):
+    from benchmarks import replacement as fixture
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    release = workspace / "finish"
+    script = (
+        "import sys,time\nfrom pathlib import Path\n"
+        "print('private-out', flush=True)\nprint('private-error', file=sys.stderr, flush=True)\n"
+        "while not Path('finish').exists(): time.sleep(.025)\n"
+        "print('final-output', flush=True)\n"
+    )
+    command = shlex.join([sys.executable, "-B", "-c", script])
+
+    class Model:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            if fixture.native_feedback(body["messages"], "shell-progress"):
+                return "Build checked."
+            return "shell-progress", "run_command", {"command": command, "timeout": 35}
+
+    model = Model()
+    capture = tmp_path / "events.jsonl"
+
+    def frames():
+        return [json.loads(line) for line in capture.read_bytes().splitlines(keepends=True) if line.endswith(b"\n")]
+
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        flags[flags.index("--output-format") + 1] = "jsonl"
+        trace_flag = flags.index("--trace-file")
+        del flags[trace_flag:trace_flag + 2]
+        if supervised:
+            with Path(flags[1]).open("a") as profile:
+                profile.write(PROFILE)
+        with capture.open("wb") as output, subprocess.Popen(
+            [str(entry), *flags], cwd=workspace, env=env, stdout=output, stderr=subprocess.PIPE,
+        ) as process:
+            try:
+                def has_live_bytes():
+                    return any(row["type"] == "tool.shell_progress" and row["stdout_bytes"] == 12
+                               and row["stderr_bytes"] == 14 for row in frames())
+
+                until(lambda: has_live_bytes() or process.poll() is not None)
+                assert process.poll() is None and len(model.requests) == 1, (frames(), model.failures)
+                assert not any(row["type"] == "tool.settled" for row in frames())
+                release.touch()
+                assert process.wait(timeout=20) == 0, process.stderr.read()
+            finally:
+                release.touch()
+                if process.poll() is None:
+                    process.kill()
+
+    rows = frames()
+    [admission] = [row for row in rows if row["type"] == "tool.started"]
+    [settlement] = [row for row in rows if row["type"] == "tool.settled"]
+    progress = [row for row in rows if row["type"] == "tool.shell_progress"]
+    assert progress and all(
+        admission["seq"] < row["seq"] < settlement["seq"] and row["effect_at"] == admission["at"]
+        and row["call_id"] == settlement["call_id"] and row["turn_id"] == admission["turn_id"]
+        and row["output_basis"] == ("retained" if supervised else "received") and not row["replayed"]
+        for row in progress
+    )
+    assert sorted(row["stdout_bytes"] for row in progress) == [row["stdout_bytes"] for row in progress]
+    assert progress[-1]["stdout_bytes"] == 25 and progress[-1]["stderr_bytes"] == 14
+    assert progress[-1]["state"] == ("exited" if supervised else "capture_ended")
+    assert progress[-1].get("job_id") == settlement.get("job_id")
+    assert len(model.requests) == 2 and not model.failures
+    assert not any(text in capture.read_text() for text in ("private-out", "private-error", "final-output"))
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)

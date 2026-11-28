@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import time
 from contextlib import suppress
 from contextvars import ContextVar
 
@@ -46,9 +47,17 @@ class ForegroundCommand:
     def inspect(self):
         return self.jobs.foreground(self.job_id, self.turn_id)
 
-    async def collect(self):
+    async def collect(self, observe=None):
+        start = time.monotonic()
+        last_state, next_sample = None, start
         while True:
             state = await asyncio.to_thread(self.inspect)
+            if observe is not None:
+                now = time.monotonic()
+                phase = state["attachment"], state["state"]
+                if phase != last_state or now >= next_sample:
+                    observe(state, int((now - start) * 1000))
+                    last_state, next_sample = phase, now + 1
             if state["attachment"] == "detached":
                 reason = state.get("detach_reason")
                 return {

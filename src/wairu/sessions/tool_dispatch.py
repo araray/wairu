@@ -1653,6 +1653,7 @@ class ToolDispatcher:
         self._on_tool_activity = on_tool_activity
         self._on_provider_wait = on_provider_wait
         self.start_shell_output = None
+        self.observe_foreground_shell = None
         self.editor_buffer_check = None
         self.editor_document_reader = None
         self.editor_handoff = None
@@ -4635,7 +4636,7 @@ class ToolDispatcher:
                     )
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise UnsettledTurn("outcome_unknown", f"Could not recover foreground job {job_id}. {exc}") from exc
-                payload = await self._collect_foreground(foreground, step, call_id)
+                payload = await self._collect_foreground(foreground, step, call_id, receipts.effect_sequences[key])
                 result = {"tool_name": call["name"], "call_id": call_id, "success": True, "result": payload}
                 if self._recorder:
                     self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
@@ -5480,7 +5481,10 @@ class ToolDispatcher:
                     approved_index_launch.reset(launch_token)
                     job_binding.reset(token)
             elif foreground:
-                exec_result = await self._execute_foreground(tool_def, execution_arguments, foreground, step, call["id"])
+                effect_at = receipts.effect_sequences[receipts.call_key(step, call["id"])]
+                exec_result = await self._execute_foreground(
+                    tool_def, execution_arguments, foreground, step, call["id"], effect_at,
+                )
             elif tool_source is None and receipts and call["name"] == "run_command":
                 exec_result = await self._execute_recorded_shell(
                     tool_def, execution_arguments, receipts, tool_retry, step=step, call_id=call["id"],
@@ -5638,7 +5642,7 @@ class ToolDispatcher:
             detach_after_seconds=shell.detach_after_seconds, env=shell.command_environment(),
         )
 
-    async def _execute_foreground(self, tool, arguments, foreground, step, call_id):
+    async def _execute_foreground(self, tool, arguments, foreground, step, call_id, effect_at):
         from wairu.sessions.foreground_jobs import foreground_command
 
         token = foreground_command.set(foreground)
@@ -5647,17 +5651,18 @@ class ToolDispatcher:
         finally:
             foreground_command.reset(token)
         if admission["success"] and admission["result"].get("job_id") == foreground.job_id:
-            result = await self._collect_foreground(foreground, step, call_id)
+            result = await self._collect_foreground(foreground, step, call_id, effect_at)
             return {"success": True, "result": result}
         return admission
 
-    async def _collect_foreground(self, foreground, step, call_id):
+    async def _collect_foreground(self, foreground, step, call_id, effect_at):
         try:
             row = await asyncio.to_thread(foreground.inspect)
             activity = {"job_id": foreground.job_id, "step": step, "call_id": call_id}
             if row["attachment"] == "foreground" and row["state"] in ("queued", "running"):
                 await self._emit_tool_activity("run_command", activity, "foreground")
-            result = await foreground.collect()
+            observer = partial(self.observe_foreground_shell, step, call_id, effect_at) if self.observe_foreground_shell else None
+            result = await foreground.collect(observer)
             if result["status"] == "detached":
                 if reason := result.get("detach_reason"):
                     activity["detach_reason"] = reason
@@ -5679,10 +5684,13 @@ class ToolDispatcher:
             return await execute_tool(tool, arguments, retry_policy=retry_policy)
         key = receipts.call_key(step, call_id)
         saw_exit = False
+        preview = None
 
         async def record_exit(payload: dict[str, Any]) -> None:
             nonlocal saw_exit
             saw_exit = True
+            if preview is not None:
+                preview.finish()
             result = self._with_shell_outputs({"success": True, "result": payload})
             await receipts.add_call(
                 "tool.result", step, call_id,
@@ -5697,9 +5705,8 @@ class ToolDispatcher:
         minimum = MODEL_SPILL_MINIMUM if receipts.output_reader_enabled else None
         quota = WorkspaceOutputQuota(receipts.journal, receipts.workspace)
         async with ShellOutputSpill(receipts.output_directory, minimum=minimum, quota=quota).open() as spill:
-            preview = None
             if eligible and self.start_shell_output is not None and (sequence := receipts.effect_sequences.get(key)):
-                preview = self.start_shell_output(receipts, step, sequence)
+                preview = self.start_shell_output(receipts, step, sequence, call_id)
                 if preview is not None:
                     spill.observe = preview.append
             token = shell_output_sink.set(spill)
@@ -5712,7 +5719,7 @@ class ToolDispatcher:
                 shell_exit_receipt.reset(exit_token)
                 shell_output_sink.reset(token)
                 if preview is not None:
-                    preview.finished = True
+                    preview.finish()
         if saw_exit:
             if key not in receipts.results:
                 raise UnsettledTurn("outcome_unknown", "Could not commit the observed shell exit for this call")

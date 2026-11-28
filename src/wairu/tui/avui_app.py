@@ -343,7 +343,7 @@ class WairuAvui:
         if owner is not None and owner is self.turn:
             self._recorded_turn = _RecordedTurn(owner, receipts, asyncio.get_running_loop().create_future())
 
-    def start_shell_output(self, receipts, step, effect_sequence):
+    def start_shell_output(self, receipts, step, effect_sequence, _call_id):
         from wairu.sessions.local_process import LiveShellOutput
 
         target = self._active_recorded_turn()

@@ -45,6 +45,9 @@ class LiveShellOutput:
         tail = self._tails[descriptor]
         return bytes(tail), self._observed[descriptor] - len(tail)
 
+    def finish(self) -> None:
+        self.finished = True
+
 
 class _OutputPreview:
     """Keep bounded UTF-8 text while draining the entire pipe."""

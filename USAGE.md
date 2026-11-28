@@ -3563,6 +3563,13 @@ to recover that same job. When its supervisor never started the queued command,
 resume launches the supervisor against the saved command and working directory.
 A command whose supervisor disappeared after it started stays uncertain.
 
+Recorded headless JSONL emits `tool.shell_progress` during an approved local
+`run_command`. Join `effect_at` to `tool.started.at`. `stdout_bytes` and
+`stderr_bytes` count received pipe bytes for direct commands and retained bytes
+for supervised jobs. `output_basis` identifies the measurement. The stream
+reports the observation's elapsed time and shell state even during quiet
+periods. The final `tool.settled` frame reports the actual result.
+
 ### Inspect a lite run offline
 
 ```sh

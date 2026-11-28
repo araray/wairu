@@ -928,6 +928,9 @@ async def _run_headless(
             program_config=program_config,
             **enrollment,
         )
+        if stream and receipts:
+            dispatcher.start_shell_output = stream.start_shell_output
+            dispatcher.observe_foreground_shell = stream.foreground_shell_progress
 
         try:
             if receipts and (scope := receipts.opened.get("swarm_scope")):

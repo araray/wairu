@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 import sqlite3
 import sys
+import time
 from contextlib import contextmanager, redirect_stdout, suppress
+from functools import partial
 
 from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
 from wairu.sessions.live_response import VisibleResponse
@@ -52,6 +55,34 @@ def jsonl_stdout():
     finally:
         with suppress(BrokenPipeError):
             output.close()
+
+
+class _ShellProgress:
+    """Measure pipe activity without rendering or buffering command output."""
+
+    def __init__(self, emit):
+        self.emit = emit
+        self.started = time.monotonic()
+        self.output_bytes = {1: 0, 2: 0}
+        self.timer = None
+        self._tick()
+
+    def append(self, descriptor, data):
+        self.output_bytes[descriptor] += len(data)
+
+    def _sample(self, state):
+        self.emit(state=state, output_basis="received", stdout_bytes=self.output_bytes[1],
+                  stderr_bytes=self.output_bytes[2], elapsed_ms=int((time.monotonic() - self.started) * 1000))
+
+    def _tick(self):
+        self._sample("capturing")
+        self.timer = asyncio.get_running_loop().call_later(1, self._tick)
+
+    def finish(self):
+        if self.timer is not None:
+            self.timer.cancel()
+            self.timer = None
+            self._sample("capture_ended")
 
 
 class HeadlessJsonl:
@@ -138,6 +169,18 @@ class HeadlessJsonl:
 
     def tool_outcome(self, outcome):
         self.emit("tool.activity", status=tool_outcome_status(outcome), **outcome)
+
+    def _shell_progress(self, step, call_id, effect_at, **fields):
+        self.emit("tool.shell_progress", name="run_command", step=step, call_id=call_id,
+                  effect_at=effect_at, replayed=False, **fields)
+
+    def start_shell_output(self, _receipts, step, effect_at, call_id):
+        return _ShellProgress(partial(self._shell_progress, step, call_id, effect_at))
+
+    def foreground_shell_progress(self, step, call_id, effect_at, job, elapsed_ms):
+        self._shell_progress(step, call_id, effect_at, output_basis="retained", job_id=job["id"],
+                             state=job["state"], attachment=job["attachment"], elapsed_ms=elapsed_ms,
+                             stdout_bytes=job["stdout_bytes"], stderr_bytes=job["stderr_bytes"])
 
     def replay(self, turn):
         with turn.journal.transaction() as db:
