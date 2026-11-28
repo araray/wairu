@@ -1,5 +1,6 @@
 """Qualify workflow review batches through the installed CLI and native SDK."""
 
+import importlib.util
 import inspect
 import json
 import os
@@ -275,6 +276,10 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
         assert joined["parent"] == {"kind": "workflow", "run_id": run, "step": "review",
                                     "approval_sequence": receipts["step.decided"],
                                     "start_sequence": receipts["step.started"]}
+        owned = cli("workflow", "timeline", run, "review")
+        assert owned["kind"] == "review" and owned["report"]["parent"] == joined["parent"]
+        assert {Path(source["path"]) for source in owned["report"]["captures"]} == set(originals) | set(paths)
+        assert all(not source["unavailable_links"] for source in owned["report"]["captures"])
         assert not any(source["unavailable_links"] or source["unlinked_routes"] for source in joined["captures"])
         from wairu.sessions.trace_explain import explain_trace_call
 
@@ -334,14 +339,23 @@ def test_workflow_swarm_reuses_native_reviews_and_checks_file_scope(tmp_path, mo
         config.write_text(enrolled_config)
         patch = recovered["steps"]["save"]
         assert patch["state"] == "awaiting_approval" and report.read_text() == "Pending\n"
-        if cut == "saved_reply" and not scheduled:
+        if cut == "saved_reply" and importlib.util.find_spec("avui") is not None:
             from tests.unit.test_avui_app import run_terminal_case
 
+            actions = [(b"Awaiting approval", b"l"), ((b"Workflow step review", b"F4 Trace"), b"\x1bOS")]
+            if retain_worker_bodies:
+                actions.extend([
+                    ((b"Saved trace", b"F9 request text"), b"\x1b[20~"),
+                    (b"Private request text", b"\x1b"),
+                    (b"request text", b"\x1b"),
+                ])
+            else:
+                actions.append((b"Saved trace", b"\x1b"))
+            actions.extend([(b"Workflow step review", b"\x1b"),
+                            (b"Awaiting approval", b"\x11")])
             run_terminal_case(
-                [str(harness), "--config", str(config), "workflow", "attach", run, *flags],
-                {**env, "TERM": "xterm-256color"},
-                [(b"Awaiting approval", b"l"), (b"Capture 2", b"\x1b"),
-                 (b"Awaiting approval", b"\x11")],
+                [str(harness), "--config", str(config), "workflow", "attach", run],
+                {**env, "TERM": "xterm-256color"}, actions,
                 cwd=root, dimensions=(28, 80), line_input=False,
             )
             assert cli("workflow", "show", run)["steps"]["save"] == patch

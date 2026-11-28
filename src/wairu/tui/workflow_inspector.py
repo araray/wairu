@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 
 from avui import Application
 from avui.commands import CommandResult
+from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
 from avui.widgets import (
@@ -30,11 +31,10 @@ from avui.widgets import (
 from wairu.host.protocol import HostError
 from wairu.host.workflow_access import LocalWorkflowAccess, SocketWorkflowAccess
 from wairu.sessions.schedule_rules import format_due
-from wairu.sessions.swarm_timeline import format_swarm_timeline
 from wairu.sessions.tool_artifacts import ArtifactExpired
-from wairu.sessions.trace_timeline import format_timeline
 from wairu.sessions.workflow_plan import COUNCIL, PATCH, REVIEW
 from wairu.sessions.workflows import Workflows
+from wairu.tui.trace_timeline_view import TraceTimelineView
 
 _STATES = {
     "pending": AgentTaskState.PENDING,
@@ -179,6 +179,8 @@ class WorkflowInspector(AgentTaskActionService):
         self.run_snapshot: dict | None = None
         self.read_error = False
         self.operation: asyncio.Task | None = None
+        self.timeline: TraceTimelineView | None = None
+        self.capture_scope = (store.journal, store.workspace) if socket_path is None else None
         self.graph = AgentGraph(WidgetConfig("workflow-steps", tab_index=1))
         self.title = Label("")
         self.progress = Label("")
@@ -203,9 +205,11 @@ class WorkflowInspector(AgentTaskActionService):
             agent_task_action_service=self,
         )
         hints = Label("↑↓ Step · Enter Detail · a Review · l Preview · Ctrl+Q Close")
-        root = Stack(self.title, self.graph, self.progress, self.feedback, hints, self.dialog)
-        root.set_tracks([Length.cells(1), Length.fill(), *[Length.cells(1)] * 3, Length.cells(0)])
-        self.app.set_root(root)
+        self.panel = Stack(self.title, self.graph, self.progress, self.feedback, hints, self.dialog)
+        self.panel.set_tracks([Length.cells(1), Length.fill(), *[Length.cells(1)] * 3, Length.cells(0)])
+        self.surface = Stack(self.panel)
+        self.surface.set_tracks([Length.fill()])
+        self.app.set_root(self.surface)
 
     def _show(self, run: dict) -> None:
         if self.run_snapshot is not None:
@@ -271,6 +275,7 @@ class WorkflowInspector(AgentTaskActionService):
             not self.read_error
             and self.operation is None
             and self.offer is None
+            and self.timeline is None
             and not self.dialog.is_open
             and self.graph.selected_node == node
             and len(self.graph.selected_task_ids) <= 1
@@ -396,15 +401,33 @@ class WorkflowInspector(AgentTaskActionService):
     async def _open_timeline(self, step: str, child: str) -> None:
         try:
             evidence = await self.access.timeline(step, child)
-            report = evidence["report"]
-            if evidence["kind"] == "council":
-                self._open_dialog("Council timeline", _visible(format_timeline(report)), [_BACK])
-            else:
-                self._open_dialog("Review timeline", _visible(format_swarm_timeline(report)), [_BACK])
+            tree = self.surface.tree
+            if tree is None:
+                return
+            view = TraceTimelineView(evidence["report"], self._close_timeline, return_label="Return to workflow",
+                                     capture_scope=self.capture_scope)
+            tree.mount(self.surface, view)
+            self.timeline = view
+            self.panel.set_visibility(Visibility.HIDDEN)
+            self.surface.set_tracks([Length.cells(0), Length.fill()])
+            tree.focus_manager.request_focus(view.selection, "workflow-timeline")
         except _LOCAL_ERRORS as exc:
             self.feedback.set_text(_visible(f"Cannot inspect step timeline · {exc}"))
         finally:
             self.operation = None
+
+    def _close_timeline(self):
+        asyncio.get_running_loop().call_soon(self._restore_workflow)
+
+    def _restore_workflow(self):
+        tree, view = self.surface.tree, self.timeline
+        if tree is None or view is None:
+            return
+        tree.unmount(view.identifier)
+        self.timeline = None
+        self.panel.set_visibility(Visibility.VISIBLE)
+        self.surface.set_tracks([Length.fill()])
+        self.graph.focus_graph()
 
     async def _refresh(self) -> None:
         while True:

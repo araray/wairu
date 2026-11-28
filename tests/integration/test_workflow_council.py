@@ -287,6 +287,19 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
         [start] = [event["seq"] for event in events
                    if event["kind"] == "step.started" and event["body"]["step"] == "vote"]
         assert timeline["workflow"] == {"run": run, "step": "vote", "approval_sequence": approval, "started_sequence": start}
+        owned = cli("workflow", "timeline", run, "vote")
+        assert owned["kind"] == "council" and owned["report"]["workflow"] == timeline["workflow"]
+        assert [source["path"] for source in owned["report"]["captures"]] == list(captures)
+        assert owned["report"]["events"] == timeline["events"]
+        cli("workflow", "timeline", run, "record", status=2)
+        moved = recovered_capture.with_suffix(".saved")
+        recovered_capture.rename(moved)
+        try:
+            partial = cli("workflow", "timeline", run, "vote")["report"]
+            assert partial["catalog"]["unavailable"] == [{"run": timeline["captures"][1]["run"], "state": "missing"}]
+            assert len(partial["captures"]) == 1 and partial["events"][-1]["kind"] == "council.closed"
+        finally:
+            moved.rename(recovered_capture)
         if not pooled and hasattr(socket, "SO_PEERCRED"):
             from tests.integration.test_shared_workflow import companion_child
 
@@ -316,10 +329,10 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
             from tests.unit.test_avui_app import run_terminal_case
 
             run_terminal_case(
-                [str(harness), "--config", str(config), "workflow", "attach", run,
-                 "--capture", captures[0], "--capture", captures[1]],
+                [str(harness), "--config", str(config), "workflow", "attach", run],
                 {**env, "TERM": "xterm-256color"},
-                [(b"Awaiting approval", b"\x1b[Bl"), (b"Workflow step vote", b"\x1b"),
+                [(b"Awaiting approval", b"\x1b[Bl"), ((b"Workflow step vote", b"F4 Trace"), b"\x1bOS"),
+                 ((b"Saved trace", b"Seat start"), b"\x1b"), (b"Workflow step vote", b"\x1b"),
                  (b"Awaiting approval", b"\x11")],
                 cwd=workspace, dimensions=(28, 80), line_input=False,
             )

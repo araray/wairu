@@ -57,6 +57,7 @@ class TraceTimelineView(Stack):
         self.swarm = schema == "wairu.swarm.timeline.v1"
         self.lineage = schema == "wairu.swarm.lineage.v1"
         self.swarm_tree = schema == SWARM_TREE_SCHEMA
+        self.council = report.get("council_id")
         self.count = len(report.get("captures", ()))
         if self.swarm_tree:
             self.count = len(report["nodes"])
@@ -70,6 +71,12 @@ class TraceTimelineView(Stack):
         else:
             self.count += len(report["events"])
             title = timeline_title(report)
+        workflow = report.get("workflow")
+        if self.swarm and (parent := report.get("parent")) and parent["kind"] == "workflow":
+            workflow = {**parent, "started_sequence": parent["start_sequence"]}
+        if workflow:
+            title = (f"Workflow step {workflow['step']} · approval #{workflow['approval_sequence']} · "
+                     f"start #{workflow['started_sequence']} · {title}")
         self.key_handlers = []
         self.selection = TraceEntryList(self.activate, identifier="trace-timeline-entries")
         self.details = TextView(WidgetConfig("trace-timeline-detail", focusable=True, tab_index=2), TextBuffer())
@@ -205,12 +212,14 @@ class TraceTimelineView(Stack):
                 return report["batch_id"], event, receipts
 
     def _capture_target(self, key):
-        if not self.capture_scope or not (self.swarm or self.lineage) or type(key) is not int:
+        if not self.capture_scope or not (self.swarm or self.lineage or self.council) or type(key) is not int:
             return None
         captures = self.report["captures"]
         if key < len(captures):
             capture = captures[key]
             if capture.get("path") and "source_state" not in capture:
+                if self.council:
+                    return self.council, None, capture["run"], None
                 worker = capture["worker"]
                 return worker["batch"], worker["member"], capture["run"], None
             return None
@@ -220,21 +229,25 @@ class TraceTimelineView(Stack):
             index -= 1
         else:
             report = self.report
-        if (event := self._worker_at(report, index)) is None:
+        event = report["events"][index] if self.council else self._worker_at(report, index)
+        if event is None:
             return None
         available = {row["number"]: row for row in captures if row.get("path") and "source_state" not in row}
         for observation in event.get("observed_in", ()):
             if (capture := available.get(observation["capture"])) and (routes := observation.get("routes")):
+                if self.council:
+                    return self.council, None, capture["run"], routes[0]["number"]
                 return report["batch_id"], event["member"], capture["run"], routes[0]["number"]
 
     async def _open_capture(self, batch, member, run, attempt):
-        from wairu.sessions.trace_catalog import find_worker_capture
+        from wairu.sessions.trace_catalog import find_council_capture, find_worker_capture
         from wairu.tui.trace_browser import TraceBrowser, read_browser_snapshot
 
         journal, workspace = self.capture_scope
 
         def read():
-            source = find_worker_capture(journal, workspace, batch, member, run)
+            source = (find_council_capture(journal, workspace, batch, run) if member is None
+                      else find_worker_capture(journal, workspace, batch, member, run))
             report, checkpoint = read_browser_snapshot(source.path, binding=source.binding)
             if attempt is not None and not 1 <= attempt <= len(report.get("provider_attempts", ())):
                 raise ValueError("The selected provider attempt is no longer available")
@@ -243,7 +256,8 @@ class TraceTimelineView(Stack):
         try:
             path, report, checkpoint = await asyncio.to_thread(read)
         except (OSError, ValueError, sqlite3.Error):
-            self.instructions.set_text("Registered worker capture unavailable · Esc back")
+            subject = "council" if self.council else "worker"
+            self.instructions.set_text(f"Registered {subject} capture unavailable · Esc back")
         else:
             if self.tree is not None:
                 browser = TraceBrowser(report, workspace, self._close_capture, attempt=attempt,

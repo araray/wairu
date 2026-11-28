@@ -6613,15 +6613,17 @@ same options apply to `wairu workflow schedule worker` and
 
 ```sh
 wairu workflow run "$run" --worker-trace-dir ./private-traces --trace-http
-wairu swarm timeline "$batch" --capture ORIGINAL.jsonl --capture RESUMED.jsonl --tree
-wairu workflow attach "$run" --capture ORIGINAL.jsonl --capture RESUMED.jsonl
+wairu workflow timeline "$run" review --tree
+wairu workflow attach "$run"
 ```
 
-In the workflow inspector, select the review step and press `l` to view
-the trace and receipt timeline. The source row identifies the exact workflow
-approval and step start. Use files from that review batch. Esc returns to
-the workflow graph. The worker capture records provider metadata and excludes
-retained HTTP bodies.
+Use the actual step ID in `workflow timeline`. The local timeline discovers
+its registered worker captures and verifies the approval and step start. In
+AVUI, select the review step and press **l** for the timeline and **F4** to open
+a registered capture or linked request. **Esc** returns to the timeline and
+then to the workflow graph. Use `--trace-worker-http-bodies MINUTES` while
+capturing if you want **F9** to open retained request text. Repeat `--capture
+FILE` to select specific private captures, including earlier unregistered files.
 
 #### Discover a review roster at runtime
 
@@ -7074,16 +7076,17 @@ exchange metadata. Each invocation can choose independently.
 
 ```sh
 wairu workflow run "$run" --council-trace-dir ./private-traces --trace-context
-wairu trace timeline ORIGINAL.jsonl --capture RECOVERED.jsonl --tree
+wairu workflow timeline "$run" vote --tree
 wairu trace inputs ORIGINAL.jsonl ATTEMPT --tree
-wairu workflow attach "$run" --capture ORIGINAL.jsonl --capture RECOVERED.jsonl
+wairu workflow attach "$run"
 ```
 
-In AVUI, select the council step and press `l`. Use captures from that
-council. The timeline verifies the original workflow approval and step start
-in the original workspace. The prepared input inspector can open a private
-capture offline. A running or interrupted capture may cover only part of
-the council, so include the earlier files when investigating a resumed vote.
+In AVUI, select the council step and press **l**. The local timeline verifies
+the workflow approval and step start and discovers registered captures from
+earlier and resumed processes. Press **F4** on a capture or linked request to
+open its private trace. The CLI accepts the actual step ID and optionally
+repeatable `--capture FILE` to inspect selected files. The prepared-input
+inspector also works offline on a private capture.
 
 #### Present a deliverable
 
