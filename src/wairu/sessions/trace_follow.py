@@ -53,9 +53,11 @@ class TraceBinding:
 
 
 @contextmanager
-def open_capture(path, *, binding: TraceBinding | None = None):
+def open_capture(path, *, binding: TraceBinding | None = None, nofollow=False):
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
-    if binding is not None:
+    if nofollow and not hasattr(os, "O_NOFOLLOW"):
+        raise ValueError("This platform cannot open captures without following symlinks")
+    if binding is not None or nofollow:
         flags |= getattr(os, "O_NOFOLLOW", 0)
     descriptor = os.open(path, flags)
     try:
@@ -84,7 +86,8 @@ class TraceFollowUpdate:
 class TraceFollower:
     """Keep one projection and byte cursor, with only a short-lived read descriptor."""
 
-    def __init__(self, path: Path, *, binding: TraceBinding | None = None, include_context=True, on_record=None):
+    def __init__(self, path: Path, *, binding: TraceBinding | None = None, include_context=True, on_record=None,
+                 nofollow=False):
         try:
             self.path = path.expanduser().absolute()
         except RuntimeError as exc:
@@ -94,6 +97,7 @@ class TraceFollower:
         self.prefix = TracePrefix()
         self.timing = TraceTiming()
         self.binding = binding
+        self.nofollow = nofollow
         self.identity: tuple[int, int] | None = None
         self.header = b""
         self.tail: tuple[int, bytes] | None = None
@@ -104,7 +108,7 @@ class TraceFollower:
         self.published_timing = False
 
     def poll(self, *, include_timing=False, include_report=True) -> TraceFollowUpdate:
-        with open_capture(self.path, binding=self.binding) as (stream, info):
+        with open_capture(self.path, binding=self.binding, nofollow=self.nofollow) as (stream, info):
             identity = (info.st_dev, info.st_ino)
             if self.identity is None:
                 self.identity = identity
@@ -203,12 +207,12 @@ def _follow_record(row, projection):
     return frame
 
 
-def follow_trace(path, emit, *, stopped=None):
+def follow_trace(path, emit, *, stopped=None, nofollow=False):
     """Emit each validated trace record's metadata as it becomes available."""
     def observe(row):
         emit(_follow_record(row, follower.projection))
 
-    follower = TraceFollower(path, include_context=False, on_record=observe)
+    follower = TraceFollower(path, include_context=False, on_record=observe, nofollow=nofollow)
     state = None
     while True:
         final_poll = stopped is not None and stopped.is_set()

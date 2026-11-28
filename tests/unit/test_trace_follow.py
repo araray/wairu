@@ -1,6 +1,8 @@
 """Incremental validation and capture identity across trace updates."""
 
+import errno
 import json
+import os
 
 import pytest
 
@@ -72,6 +74,19 @@ def test_follow_rejects_changed_source(tmp_path, change):
     with pytest.raises(TraceSourceChanged):
         follower.poll()
     assert before["provider_attempts"][-1]["configured_instance"] == "fallback-seat"
+
+
+@pytest.mark.skipif(not hasattr(os, "O_NOFOLLOW"), reason="requires no-follow opens")
+def test_follow_can_require_a_direct_capture_file(tmp_path):
+    original = tmp_path / "source.jsonl"
+    write_provider_trace(original)
+    alias = tmp_path / "alias.jsonl"
+    alias.symlink_to(original)
+    assert TraceFollower(alias).poll().terminal
+    with pytest.raises(OSError) as rejected:
+        TraceFollower(alias, nofollow=True).poll()
+    assert rejected.value.errno == errno.ELOOP
+    assert TraceFollower(original, nofollow=True).poll().terminal
 
 
 def test_follow_legacy_open_header_and_bounded_backlog(tmp_path, monkeypatch):
