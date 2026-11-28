@@ -15,7 +15,7 @@ from wairu.sessions.trace_export import _PREFIXES
 from wairu.sessions.trace_links import model_start_link
 from wairu.sessions.trace_liveness import writer_lock_held
 from wairu.sessions.trace_timing import TraceTiming
-from wairu.sessions.trace_tool_calls import observed_call
+from wairu.sessions.trace_tool_calls import TOOL_CALL_LABELS, observed_call
 
 _RECORDS_PER_POLL = 256
 _FOLLOW_SCHEMA = "wairu.trace.follow.v1"
@@ -41,6 +41,7 @@ class TraceBinding:
     turn_id: str | None
     device: int
     inode: int
+    worker: dict | None = None
 
     def verify(self, stream, info):
         if (info.st_dev, info.st_ino) != (self.device, self.inode):
@@ -49,7 +50,7 @@ class TraceBinding:
             raise TraceSourceChanged("Recorded trace file is no longer private")
         header = TraceProjection()
         header.accept_line(stream.readline(_RECORD_LIMIT + 1))
-        if (header.run_id, header.turn_id, header.worker) != (self.run_id, self.turn_id, None):
+        if (header.run_id, header.turn_id, header.worker) != (self.run_id, self.turn_id, self.worker):
             raise TraceSourceChanged("Recorded trace header does not match the saved capture")
         stream.seek(0)
 
@@ -223,6 +224,15 @@ def _follow_record(row, projection):
     return frame
 
 
+def is_watch_activity(frame):
+    kind = frame["type"]
+    return (
+        kind.startswith("provider.")
+        or kind in ("attempt.started", "attempt.reconciled", "effect.reconciled", "round.rejected", "trace.state")
+        or (kind in TOOL_CALL_LABELS and frame.get("call", 0) > 0)
+    )
+
+
 class TraceMetadataFollower(TraceFollower):
     """Incrementally project the metadata stream shared by the terminal watchers."""
 
@@ -235,7 +245,8 @@ class TraceMetadataFollower(TraceFollower):
 
     def _observe(self, row):
         projection = self.projection
-        if self.expected_turn is not None and (projection.turn_id != self.expected_turn or projection.worker is not None):
+        expected_worker = self.binding.worker if self.binding is not None else None
+        if self.expected_turn is not None and (projection.turn_id != self.expected_turn or projection.worker != expected_worker):
             raise TraceSourceChanged("Trace capture belongs to a different recorded coding stream")
         frame = _follow_record(row, projection)
         if link := model_start_link(row, turn_bound=projection.turn_id is not None):

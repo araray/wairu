@@ -11,10 +11,11 @@ from pathlib import Path
 
 from wairu.sessions.conversation_index import conversation_parent
 from wairu.sessions.journal import UninitializedJournal, default_journal
-from wairu.sessions.trace import format_trace, inspect_trace
+from wairu.sessions.trace import _worker_scope, format_trace, inspect_trace
 from wairu.sessions.trace_follow import TraceBinding, open_capture, start_trace_follow
 
 _CATEGORY = "trace-capture"
+_WORKER_CATEGORY = "worker-trace-capture"
 _OPENED = "capture.opened"
 logger = logging.getLogger(__name__)
 
@@ -45,6 +46,39 @@ def index_capture(receipts, path, recorder):
         remember_capture(receipts, path, recorder)
     except (OSError, ValueError, sqlite3.Error) as exc:
         logger.warning("Could not index private turn trace (%s)", type(exc).__name__)
+
+
+def index_worker_capture(receipts, path, recorder, worker):
+    """Bind a worker capture to its original workspace, turn and admitted generation."""
+    try:
+        worker = _worker_scope(worker)
+        run, device, inode = recorder.capture_identity()
+        journal = receipts.journal
+        with journal.transaction(write=True) as db:
+            row = db.execute("""
+                SELECT t.tail, o.body AS opening, e.body AS start FROM streams t
+                JOIN events o ON o.stream=t.id AND o.seq=1 AND o.kind='turn.opened'
+                JOIN streams b ON b.id=? AND b.category='swarm' AND b.parent=t.parent AND b.workspace=t.workspace
+                JOIN events e ON e.stream=b.id AND e.command=? AND e.kind='member.started'
+                WHERE t.id=? AND t.workspace=? AND t.parent=? AND t.category='swarm-turn'
+            """, (worker["batch"], f"{worker['generation']}:start-{worker['member']}",
+                  receipts.id, receipts.workspace, receipts.parent)).fetchone()
+            if row is None or row["tail"] < worker["after"]:
+                raise ValueError("Trace capture has no recorded worker turn")
+            opening, start = json.loads(row["opening"])["worker"], json.loads(row["start"])
+            if (any(opening[key] != worker[key] for key in ("batch", "member", "origin", "iteration"))
+                    or (start["ordinal"], start["stream_origin"], start.get("generation", 1)) != (
+                        worker["member"], worker["origin"], worker["generation"],
+                    )):
+                raise ValueError("Trace capture differs from its worker admission")
+            journal.append_in_transaction(
+                db, stream=run, workspace=receipts.workspace, parent=worker["batch"], category=_WORKER_CATEGORY,
+                expected_tail=0, command="open", kind=_OPENED,
+                body={"path": str(Path(path).absolute()), "turn": receipts.id, "device": device, "inode": inode,
+                      "worker": worker},
+            )
+    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
+        logger.warning("Could not index private worker trace (%s)", type(exc).__name__)
 
 
 @dataclass(frozen=True)
@@ -171,18 +205,26 @@ def recorded_turn_captures(journal, workspace, turn, *, parent=None, limit):
     raise ValueError(f"Unknown recorded coding turn in this {scope}")
 
 
-def _catalog(db, workspace, parent, *, run=None, turn=None, limit):
+def recorded_worker_captures(journal, workspace, batch, *, members=(), limit=256):
+    with journal.transaction() as db:
+        return _catalog(db, workspace, batch, limit=limit, category=_WORKER_CATEGORY, members=members)
+
+
+def _catalog(db, workspace, parent, *, run=None, turn=None, limit, category=_CATEGORY, members=()):
     rows = db.execute(
         """SELECT s.id,e.at,e.body FROM streams s
            JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind=?
            WHERE s.workspace=? AND s.parent IS ? AND s.category=?
              AND (? IS NULL OR s.id=?) AND (? IS NULL OR json_extract(e.body,'$.turn')=?)
+             AND (? IS NULL OR json_extract(e.body,'$.worker.member') IN (SELECT value FROM json_each(?)))
            ORDER BY e.rowid DESC LIMIT ?""",
-        (_OPENED, workspace, parent, _CATEGORY, run, run, turn, turn, limit),
+        (_OPENED, workspace, parent, category, run, run, turn, turn, 1 if members else None,
+         json.dumps(tuple(members)), limit),
     )
     captures = []
     for row in rows:
         body = json.loads(row["body"])
-        binding = TraceBinding(row["id"], body["turn"], body["device"], body["inode"])
+        worker = _worker_scope(body["worker"]) if category == _WORKER_CATEGORY else None
+        binding = TraceBinding(row["id"], body["turn"], body["device"], body["inode"], worker)
         captures.append(RecordedTrace(Path(body["path"]), binding, row["at"]))
     return captures
