@@ -73,6 +73,7 @@ from wairu.sessions.coding_receipts import (
     EDITOR_HANDOFF_DIFF_LIMIT,
     GRIMOIRE_SKILLDOC_PROFILE,
     OUTPUT_READER_TOOL,
+    SAVED_EDIT_DIFF_LIMIT,
     WORKER_REPEATABLE_READS,
     WORKER_SEARCH_TOOLS,
     CodingReceipts,
@@ -5197,6 +5198,7 @@ class ToolDispatcher:
                     expected_post = preview.proposed_revision
                 if recorder:
                     recorder.tool_event("approval.requested", ref)
+                reviewed = False
                 if receipts and receipts.interactive:
                     workspace_edits = (
                         self._workspace_edit_permission is not None
@@ -5211,6 +5213,30 @@ class ToolDispatcher:
                         workspace_edits=workspace_edits,
                         **review_binding,
                     )
+                elif receipts and receipts.opened.get("headless_review"):
+                    key = receipts.call_key(step, call["id"])
+                    automatic = key not in receipts.requests and await self._request_approval(tool_def, call["arguments"], context)
+                    if automatic:
+                        approved = True
+                        await receipts.approval(call["id"], approved, preview, step=step, **review_binding)
+                    else:
+                        if tool_source is None and local_edit(tool_def) and (
+                            not preview or preview.error or preview.revision is None or preview.proposed_revision is None
+                        ):
+                            round_results.append({"tool_name": call["name"], "call_id": call["id"], **tool_failure(
+                                "preview_unavailable", "A verified file preview is required for this review",
+                            )})
+                            continue
+                        if preview and preview.diff and len(preview.diff.encode()) > SAVED_EDIT_DIFF_LIMIT:
+                            round_results.append({"tool_name": call["name"], "call_id": call["id"], **tool_failure(
+                                "preview_too_large", "Propose a smaller edit that can be fully reviewed",
+                            )})
+                            continue
+                        reviewed = True
+                        approved = await receipts.headless_approval(
+                            call, step, preview, review_arguments=context.review_arguments, **review_binding,
+                        )
+                        context.approved_arguments_sha256 = contract_digest(call["arguments"])
                 else:
                     approved = await self._request_approval(tool_def, call["arguments"], context)
                     if receipts:
@@ -5227,6 +5253,10 @@ class ToolDispatcher:
                     recorder.tool_event("approval.granted" if approved else "approval.denied", ref, **link)
                 if not approved:
                     await self._emit_tool_activity(call["name"], call["arguments"], "denied")
+                    if reviewed:
+                        round_results.append({"tool_name": call["name"], "call_id": call["id"],
+                                              **tool_failure("denied", "The operator denied this tool invocation")})
+                        continue
                     if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.checkout:
                         round_results.append({
                             "tool_name": call["name"], "call_id": call["id"],

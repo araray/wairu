@@ -526,7 +526,8 @@ class CodingReceipts(JournalWriter):
         self.headless_context_binding: dict[str, Any] | None = None
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
-        if self.paused and kind in PAUSE_FENCED:
+        reviewed_decision = kind == "approval.decided" and self.opened.get("headless_review") and "request_id" in body
+        if self.paused and kind in PAUSE_FENCED and not reviewed_decision:
             raise ValueError("A paused turn requires a continuation receipt")
         if kind in {"attempt.started", "effect.started", "turn.closed"} and (
             body.get("editor_buffer_guard") is not self.opened.get("editor_buffer_guard")
@@ -770,6 +771,10 @@ class CodingReceipts(JournalWriter):
                 body["headless_pause"] is not True or body.get("headless_cancellation") is not True
             ):
                 raise ValueError("Invalid recorded headless pause profile")
+            if "headless_review" in body and (
+                body["headless_review"] is not True or body.get("headless_pause") is not True
+            ):
+                raise ValueError("Invalid recorded headless tool review profile")
             if "offload_shell_feedback" in body and (
                 body["offload_shell_feedback"] is not True or self.stream_category != "coding"
                 or version == 1 or "plan_policy" in body or body.get("output_reader") not in _SEARCH_OUTPUT_READERS
@@ -1450,6 +1455,10 @@ class CodingReceipts(JournalWriter):
             self.inflight = None
         elif kind == "approval.decided":
             key = self.call_key(body.get("step"), body["call_id"])
+            request = self.requests.get(key)
+            if self.opened.get("headless_review") and (request or "request_id" in body):
+                if (not request or key in self.approvals or not self._matches_review_decision(request, body, sequence)):
+                    raise ValueError("The recorded approval differs from its reviewed proposal")
             if "source" in body:
                 request = self.requests.get(key, {})
                 if (body["source"] != WORKSPACE_EDIT_PERMISSION or body["approved"] is not True
@@ -1487,8 +1496,10 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid approval for a managed job")
             self.approvals[key] = body
             self.approval_sequences[key] = sequence
-        elif kind == "approval.requested" and self.interactive:
+        elif kind == "approval.requested" and (self.interactive or self.opened.get("headless_review")):
             key = self.call_key(body["step"], body["call_id"])
+            if self.opened.get("headless_review") and (key in self.requests or self._reviewed_call(body) is None):
+                raise ValueError("Unknown proposal for recorded headless approval")
             if "index_job" in body and (body["tool"] != START_CODE_INDEX or not _valid_index_review(body["index_job"])):
                 raise ValueError("Invalid review for a background code index")
             if "swarm_job" in body and (body["tool"] not in SWARM_JOB_START_TOOLS or self._swarm_job_launch(body) is None):
@@ -2614,8 +2625,8 @@ class CodingReceipts(JournalWriter):
             return
         await self.add("approval.decided", key, **decision)
 
-    async def interactive_approval(self, call, step: int, preview, prompt, *, index_job=None, managed_job=None,
-                                   swarm_job=None, swarm_message=None, workspace_edits=False) -> bool:
+    async def _offer_approval(self, call, step, preview, *, index_job=None, managed_job=None,
+                              swarm_job=None, swarm_message=None, review_arguments=None):
         key = self.call_key(step, call["id"])
         identity = {"turn_id": self.id, "step": step, "call_id": call["id"]}
         files = getattr(preview, "files", None)
@@ -2630,6 +2641,7 @@ class CodingReceipts(JournalWriter):
             **({"managed_job": managed_job} if managed_job is not None else {}),
             **({"swarm_job": swarm_job} if swarm_job is not None else {}),
             **({"swarm_message": swarm_message} if swarm_message is not None else {}),
+            **({"review_arguments": review_arguments} if review_arguments is not None else {}),
             "diff": preview.diff if preview else None,
         }
         if saved := self.requests.get(key):
@@ -2637,6 +2649,43 @@ class CodingReceipts(JournalWriter):
                 raise UnsettledTurn("approval_changed", "The recorded approval or its preview changed")
         else:
             await self.add("approval.requested", key, **request)
+        return self.requests[key], saved is not None
+
+    def _reviewed_call(self, request):
+        step = request["step"]
+        identity = {"turn_id": self.id, "step": step, "call_id": request["call_id"]}
+        if request.get("turn_id") != self.id or request.get("request_id") != contract_digest(identity):
+            return None
+        return next((call for call in self.steps.get(step, {}).get("calls", ())
+                     if call["id"] == request["call_id"] and call["name"] == request["tool"]
+                     and contract_digest(call["arguments"]) == request["arguments_sha256"]), None)
+
+    @staticmethod
+    def _matches_review_decision(request, decision, sequence):
+        return (
+            type(decision.get("approved")) is bool and type(decision.get("reviewed_at")) is int
+            and request["sequence"] <= decision["reviewed_at"] < sequence
+            and all(decision.get(key) == request.get(key) for key in (
+                "request_id", "file", "files", "index_job", "managed_job", "swarm_job", "swarm_message",
+            ))
+        )
+
+    async def headless_approval(self, call, step, preview, *, review_arguments=None, **bindings):
+        from wairu.sessions.turn_pausing import require_effect_continuation
+
+        request, _ = await self._offer_approval(call, step, preview, review_arguments=review_arguments, **bindings)
+        key = self.call_key(step, call["id"])
+        while key not in self.approvals:
+            await asyncio.to_thread(require_effect_continuation, self)
+            if not await self.adopt_approval_decision(request):
+                await asyncio.sleep(0.15)
+        return self.approvals[key]["approved"]
+
+    async def interactive_approval(self, call, step: int, preview, prompt, *, index_job=None, managed_job=None,
+                                   swarm_job=None, swarm_message=None, workspace_edits=False) -> bool:
+        request, saved = await self._offer_approval(call, step, preview, index_job=index_job, managed_job=managed_job,
+                                                    swarm_job=swarm_job, swarm_message=swarm_message)
+        key = self.call_key(step, call["id"])
         if key in self.approvals:
             return self.approvals[key]["approved"]
         permitted = workspace_edits and not saved and workspace_edit_review(self, request)
@@ -2950,6 +2999,10 @@ class CodingReceipts(JournalWriter):
             **({"headless_cancellation": True} if self.opened.get("headless_cancellation") else {}),
             **({"cancelled": self.cancelled} if self.cancelled else {}),
             **({"paused": self.paused} if self.paused and not self.cancelled else {}),
+            **({"headless_review": True, "pending_approvals": [
+                {field: request[field] for field in ("request_id", "sequence", "tool", "step")}
+                for request in self.pending_approval_requests()
+            ]} if self.opened.get("headless_review") else {}),
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),
             **({"output_truncated": True} if self.closed and self.closed.get("output_truncated") else {}),
             **({"headless_route": self.opened["headless_route"]["choice"]} if "headless_route" in self.opened else {}),
@@ -3156,6 +3209,50 @@ def decide_interactive_approval(
     turn.load()
     if not turn.interactive or turn.opened["parent_session"] != parent:
         raise ValueError("This approval belongs to a different interactive session")
+    return _decide_recorded_approval(turn, request_id, cursor, approved, arguments_sha256=arguments_sha256, source=source)
+
+
+def _review_turn(journal, workspace, turn_id):
+    turn = CodingReceipts(journal, workspace, turn_id)
+    turn.load()
+    if not turn.opened.get("headless_review"):
+        raise ValueError("This recorded headless turn has no external tool review")
+    return turn
+
+
+def read_headless_approval(journal, workspace, turn_id, request_id=None):
+    turn = _review_turn(journal, workspace, turn_id)
+    if request_id is None:
+        requests = list(turn.pending_approval_requests())
+        if len(requests) != 1:
+            raise ValueError("Select an approval request from turn watch or turn show")
+        [request] = requests
+    else:
+        request = next((item for item in turn.requests.values() if item["request_id"] == request_id), None)
+        if request is None:
+            raise ValueError("Unknown approval request in this turn")
+    call = turn._reviewed_call(request)
+    if call is None:
+        raise ValueError("The reviewed proposal is unavailable")
+    key = turn.call_key(request["step"], request["call_id"])
+    decision = turn.approvals.get(key)
+    state = "pending"
+    if decision:
+        state = "allowed" if decision["approved"] else "denied"
+    elif turn.closed or turn.cancelled or key in turn.results:
+        state = "unavailable"
+    return {**request, "through_seq": turn.tail, "workspace": turn.workspace, "state": state,
+            "arguments": call["arguments"], **({"decision_sequence": turn.approval_sequences[key]} if decision else {})}
+
+
+def decide_headless_approval(journal, workspace, turn_id, request_id, cursor, approved):
+    if type(cursor) is not int or cursor < 1 or type(approved) is not bool:
+        raise ValueError("A tool decision requires a current journal cursor and an allow or deny choice")
+    return _decide_recorded_approval(_review_turn(journal, workspace, turn_id), request_id, cursor, approved)
+
+
+def _decide_recorded_approval(turn, request_id, cursor, approved, *, arguments_sha256=None, source=None):
+    journal, workspace, parent = turn.journal, turn.workspace, turn.parent
     match = next(
         ((key, request) for key, request in turn.requests.items() if request["request_id"] == request_id),
         None,

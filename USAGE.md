@@ -8696,6 +8696,32 @@ ACP editor turns. In AVUI, `/tools live` still shows running output and
 `/usage last` reports the recorded projection bytes. `wairu turn usage TURN`
 shows the same counts from the journal.
 
+### Review one tool call in a headless run
+
+Start with `--review-tools` to wait for an operator decision on gated calls
+that the active policy leaves unapproved. This enables recording. In another
+terminal, use the turn ID from the run or watch output.
+
+```sh
+wairu -p 'Implement and verify the change' --review-tools --output-format jsonl
+wairu turn approval TURN_ID
+wairu turn approval TURN_ID REQUEST_ID
+wairu turn decide TURN_ID REQUEST_ID allow --at SEQUENCE
+```
+
+`turn approval` displays private arguments and any recorded edit preview.
+With one pending request, the request ID is optional. `turn watch` shows the
+request ID and waiting stage. Use the current `through_seq` from the review
+and choose `allow` or `deny`. The running owner picks up the decision. A
+reopened owner uses the same proposal and checks the current file revision
+before an approved edit.
+
+The usual tool policy still applies. Calls covered by `--allowed-tools` or
+the permission mode keep their automatic approval. An explicit deny-all
+policy and `--review-tools` cannot be combined. You can inspect and decide
+an outstanding request while the turn is paused, then continue with
+`--resume-turn`.
+
 ### Steer a running headless turn
 
 Start a Lite run with `--allow-steering`. This enables recording. In another

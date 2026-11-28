@@ -289,6 +289,7 @@ def main_callback(
     ),
     pin_task: bool = typer.Option(False, "--pin-task", help="Keep the initial headless task in later native requests."),
     allow_steering: bool = typer.Option(False, "--allow-steering", help="Accept operator corrections during a recorded headless turn."),
+    review_tools: bool = typer.Option(False, "--review-tools", help="Wait for an exact review of headless tool calls that require approval."),
     swarm: bool = typer.Option(False, "--swarm", help="Expose a recorded read-only reviewer swarm to a new Lite prompt."),
     swarm_retry: str | None = typer.Option(
         None, "--swarm-retry", metavar="SELECTION", help="Recover a recorded headless swarm with BATCH --generation G and optional member flags.",
@@ -438,7 +439,9 @@ def main_callback(
         raise typer.BadParameter("--pin-task requires a new --print prompt.")
     if allow_steering and (print_prompt is None or resume_turn is not None):
         raise typer.BadParameter("--allow-steering requires a new --print prompt.")
-    record_turn |= swarm or pin_task or allow_steering
+    if review_tools and (print_prompt is None or resume_turn is not None):
+        raise typer.BadParameter("--review-tools requires a new --print prompt.")
+    record_turn |= swarm or pin_task or allow_steering or review_tools
     if record_turn and print_prompt is None:
         raise typer.BadParameter("--record-turn requires --print.")
     if budget is not None and (not record_turn or resume_turn is not None):
@@ -480,6 +483,7 @@ def main_callback(
                 **({"record_turn": True} if record_turn else {}),
                 **({"pin_task": True} if pin_task else {}),
                 **({"allow_steering": True} if allow_steering else {}),
+                **({"review_tools": True} if review_tools else {}),
                 **({"swarm": True} if swarm else {}),
                 **({"swarm_retry": swarm_retry} if swarm_retry is not None else {}),
                 **({"scoped_instructions_default": True} if ctx.obj.get("next_profile") else {}),

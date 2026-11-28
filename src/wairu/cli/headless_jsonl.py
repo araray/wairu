@@ -350,14 +350,17 @@ class CodingFrames:
         self._legacy_steps = {}
         self._request_starts = {}
         self._pin_task = False
+        self._headless_review = False
 
     def receipt(self, kind, body, at, *, replayed=False):
         origin = {"at": at, "replayed": replayed}
         if kind == "turn.opened":
             route = body.get("headless_route")
             self._pin_task = body.get("pin_task") is True
+            self._headless_review = body.get("headless_review") is True
             self.emit("turn.opened", **origin, **({"route": route["choice"]} if route else {}),
-                      **{key: True for key in ("pin_task", "offload_shell_feedback", "headless_steering", "headless_cancellation", "headless_pause")
+                      **{key: True for key in ("pin_task", "offload_shell_feedback", "headless_steering", "headless_cancellation",
+                                              "headless_pause", "headless_review")
                          if body.get(key) is True})
         elif kind in ("turn.cancelled", "turn.paused"):
             self.emit(kind, **origin, command_id=body["command_id"], requested_at=body["at"])
@@ -413,7 +416,8 @@ class CodingFrames:
                 self.emit("tool.proposed", step=step, call_id=call["id"], name=call["name"],
                           **origin, **self._request_link(body))
         elif kind == "approval.requested":
-            self.emit("tool.approval_requested", step=self._step(body, body["call_id"]), call_id=body["call_id"], **origin)
+            self.emit("tool.approval_requested", step=self._step(body, body["call_id"]), call_id=body["call_id"], **origin,
+                      **({"request_id": body["request_id"]} if self._headless_review else {}))
         elif kind == "approval.decided":
             self.emit("tool.approval", step=self._step(body, body["call_id"]), call_id=body["call_id"],
                       approved=body["approved"], **origin)

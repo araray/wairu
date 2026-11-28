@@ -63,6 +63,22 @@ def pause_trial(run, workspace, at, command_id=None):
                                            UUID(command_id).hex if command_id else uuid4().hex, at))
 
 
+def trial_approval(run, workspace, request_id=None):
+    from wairu.sessions.coding_receipts import read_headless_approval
+
+    journal, turn_id = _trial_turn(run, workspace)
+    return read_headless_approval(journal, str(workspace), turn_id, request_id)
+
+
+def decide_trial_approval(run, workspace, request_id, decision, at):
+    from wairu.sessions.coding_receipts import decide_headless_approval
+
+    if decision not in ("allow", "deny"):
+        raise ValueError("Choose allow or deny")
+    journal, turn_id = _trial_turn(run, workspace)
+    return decide_headless_approval(journal, str(workspace), turn_id, request_id, at, decision == "allow")
+
+
 def observe_shell_process_sample(call, sample):
     activity = call.setdefault("process_activity", {"samples": 0, "peak_sampled_rss_sum_kib": 0})
     activity["samples"] += 1

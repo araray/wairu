@@ -191,6 +191,7 @@ def print_command(
     context_text: bool = False,
     pin_task: bool = False,
     allow_steering: bool = False,
+    review_tools: bool = False,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -244,12 +245,14 @@ def print_command(
         return EXIT_FATAL
 
     try:
+        if review_tools and permission_mode == "deny-all":
+            raise ValueError("--review-tools requires a permission mode that allows explicit approval")
         approval_callback = build_approval_callback(permission_mode, allowed_tools)
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         return EXIT_FATAL
 
-    record_turn |= swarm or pin_task or allow_steering
+    record_turn |= swarm or pin_task or allow_steering or review_tools
     headless_cancellation = record_turn
     headless_pause = record_turn
     if resume_turn is not None and (record_turn or prompt or image):
@@ -507,6 +510,7 @@ def print_command(
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
                 headless_cancellation = receipts.cancellation_enabled
                 headless_pause = receipts.opened.get("headless_pause") is True
+                review_tools = receipts.opened.get("headless_review") is True
                 cancellation = pending_cancellation(receipts) if headless_cancellation else None
                 if receipts.cancelled or cancellation:
                     if stream:
@@ -607,6 +611,7 @@ def print_command(
                     **({"headless_steering": True} if allow_steering else {}),
                     **({"headless_cancellation": True} if headless_cancellation else {}),
                     **({"headless_pause": True} if headless_pause else {}),
+                    **({"headless_review": True} if review_tools else {}),
                     **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
                 }
                 binding = contract_digest(binding_fields)
@@ -665,6 +670,7 @@ def print_command(
                         **({"headless_steering": True} if allow_steering else {}),
                         headless_cancellation=True,
                         headless_pause=True,
+                        **({"headless_review": True} if review_tools else {}),
                         **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
                         **({"output_reader": SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,

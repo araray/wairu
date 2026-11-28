@@ -380,22 +380,40 @@ def clean_output() -> None:
     typer.echo(json.dumps(result))
 
 
+@app.command("approval")
+def review_approval(
+    turn_id: str,
+    request_id: str | None = typer.Argument(None, help="Request from turn watch or turn show."),
+) -> None:
+    """Inspect one headless tool proposal's private arguments and file preview."""
+    from wairu.sessions.coding_receipts import read_headless_approval
+
+    try:
+        result = read_headless_approval(default_journal(), str(Path.cwd().resolve()), UUID(turn_id).hex, request_id)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result, ensure_ascii=True, indent=2))
+
+
 @app.command("decide")
 def decide(
     turn_id: str,
     request_id: str,
     decision: str,
-    session: str = typer.Option(..., "--session", help="Parent session from the recorded turn."),
+    session: str | None = typer.Option(None, "--session", help="Parent session for an interactive turn."),
     at: int = typer.Option(..., "--at", min=1, help="Current through_seq from turn show."),
 ) -> None:
-    """Decide one pending interactive approval without starting a model or tool."""
+    """Decide one pending recorded approval without starting a model or tool."""
     if decision not in {"allow", "deny"}:
         raise typer.BadParameter("Choose allow or deny")
     try:
-        result = decide_interactive_approval(
-            default_journal(), str(Path.cwd().resolve()), turn_id, session, request_id, at,
-            decision == "allow",
-        )
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        if session is None:
+            from wairu.sessions.coding_receipts import decide_headless_approval
+
+            result = decide_headless_approval(journal, workspace, UUID(turn_id).hex, request_id, at, decision == "allow")
+        else:
+            result = decide_interactive_approval(journal, workspace, turn_id, session, request_id, at, decision == "allow")
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(result, ensure_ascii=True))

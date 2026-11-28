@@ -83,6 +83,8 @@ class _WatchFrames:
             fields["name"] = marks["name"]
         if boundary := _TOOL_BOUNDARIES.get(kind):
             marks[boundary] = self.recorded_at
+        if request_id := fields.get("request_id"):
+            marks["request_id"] = request_id
         stage = _TOOL_STAGES.get(kind)
         if kind == "tool.approval":
             if (elapsed := journal_elapsed_us(marks.get("approval_requested"), self.recorded_at)) is not None:
@@ -114,6 +116,8 @@ class _WatchFrames:
                    "stage_recorded_at": recorded_at}
             if "name" in marks:
                 row["name"] = marks["name"]
+            if stage == "awaiting_approval" and "request_id" in marks:
+                row["request_id"] = marks["request_id"]
             row.update(_owned_shell_job(jobs, turn_id, row, marks.get("job_id")))
             rows.append(row)
         return {"pending": rows, "pending_total": len(pending)}
@@ -350,6 +354,8 @@ def _format_pending_tools(record, plain_output):
         parts = [f"#{row['stage_at']} {row.get('name') or 'Tool'}", row["stage"].replace("_", " ")]
         if "stage_age_us" in row:
             parts.append(format_elapsed_us(row["stage_age_us"]))
+        if request_id := row.get("request_id"):
+            parts.append(f"review {request_id}")
         if "job_state" in row:
             parts.append(f"job {row['job_state']}")
             parts.append(f"{row['stdout_bytes']:,} stdout bytes · {row['stderr_bytes']:,} stderr bytes retained")
