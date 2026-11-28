@@ -382,6 +382,30 @@ def timeline(
         typer.echo(json.dumps(evidence, ensure_ascii=False))
 
 
+@app.command("watch")
+def watch(
+    workflow: str,
+    step: str | None = typer.Option(None, "--step", help="Focus on one step and its admitted children."),
+    once: bool = typer.Option(False, "--once", help="Read the current workflow and return."),
+    json_output: bool = typer.Option(False, "--json", help="Emit workflow snapshots and trace activity as JSON Lines."),
+    recorded_captures: bool = typer.Option(
+        False, "--recorded-captures", help="Follow the registered private traces of review and council steps.",
+    ),
+) -> None:
+    """Monitor the current workflow, its approvals and its native child requests."""
+    from wairu.sessions.workflow_watch import format_workflow_watch, watch_workflow
+
+    def emit(record):
+        typer.echo(json.dumps(record) if json_output else format_workflow_watch(record))
+
+    try:
+        watch_workflow(_store(), workflow, emit, step=step, once=once, recorded_captures=recorded_captures)
+    except KeyboardInterrupt:
+        raise typer.Exit(130) from None
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 @app.command("attach")
 def attach(
     workflow: str,

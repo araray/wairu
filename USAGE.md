@@ -6637,9 +6637,19 @@ same options apply to `wairu workflow schedule worker` and
 
 ```sh
 wairu workflow run "$run" --worker-trace-dir ./private-traces --trace-http
+wairu workflow watch "$run" --recorded-captures
+wairu workflow watch "$run" --step review --once --json
 wairu workflow timeline "$run" review --tree
 wairu workflow attach "$run"
 ```
+
+Run the watch from a second terminal in the original workspace. It shows
+step states, outstanding approvals and coordinator liveness. A review or
+council appears once its native child is admitted. Add `--recorded-captures`
+to see available model, tool, context and HTTP events as the child runs.
+Use `--step` to focus on a step and its admitted children. JSON Lines include
+the workflow step and the child's original request coordinates. Start the
+workflow with the capture flags for the child evidence you want to inspect.
 
 Use the actual step ID in `workflow timeline`. The local timeline discovers
 its registered worker captures and verifies the approval and step start. In

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 from pathlib import Path
 
@@ -171,6 +172,67 @@ async def test_unobserved_patch_is_never_reissued_after_a_claim(tmp_path, monkey
     result = await store.run(run_id, host)
     assert result["state"] == "failed" and result["steps"]["patch"]["state"] == "unconfirmed"
     assert target.read_text() == "before\n"
+
+
+async def test_workflow_watch_observes_approval_then_active_tool_and_exits_on_settlement(tmp_path, monkeypatch):
+    from wairu.sessions.workflow_watch import watch_workflow
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    path = root / "note.txt"
+    path.write_text("private-old-value\n")
+    host = await WorkflowTools.load(root, {})
+    store = Workflows(SessionJournal(tmp_path / "journal"), root)
+    run_id = store.open(plan(host, [step(
+        "patch", PATCH, {"path": path.name, "old_string": "private-old-value", "new_string": "private-new-value"},
+    )]))["id"]
+    offer = await store.run(run_id, host)
+    approval = offer["steps"]["patch"]["approval"]
+    loop = asyncio.get_running_loop()
+    reports = asyncio.Queue()
+    release = asyncio.Event()
+    invoke = host.invoke
+
+    async def wait_for_release(*args, **kwargs):
+        await release.wait()
+        return await invoke(*args, **kwargs)
+
+    monkeypatch.setattr(host, "invoke", wait_for_release)
+
+    def emit(row):
+        loop.call_soon_threadsafe(reports.put_nowait, row)
+
+    watcher = asyncio.create_task(asyncio.to_thread(watch_workflow, store, run_id, emit))
+    try:
+        pending = await asyncio.wait_for(reports.get(), 5)
+        [patch] = pending["steps"]
+        assert patch.pop("approval_requested_at")
+        assert patch == {"step": "patch", "tool": PATCH, "state": "awaiting_approval", "approval": approval}
+        assert not pending["coordinator_active"]
+        await store.decide(run_id, approval, True)
+        runner = asyncio.create_task(store.run(run_id, host))
+        try:
+            while True:
+                running = await asyncio.wait_for(reports.get(), 5)
+                if running["steps"][0]["state"] == "running":
+                    break
+            assert running["coordinator_active"] and path.read_text() == "private-old-value\n"
+        finally:
+            release.set()
+            await runner
+        finished = await asyncio.wait_for(reports.get(), 5)
+        assert finished["state"] == "completed" and finished["steps"][0]["state"] == "succeeded"
+        assert finished["steps"][0]["approval_wait_ms"] >= 0
+        assert finished["steps"][0]["step_wall_ms"] >= 0
+        assert pending["through_seq"] < running["through_seq"] < finished["through_seq"]
+        assert "private-old-value" not in json.dumps([pending, running, finished])
+        await asyncio.wait_for(watcher, 5)
+    finally:
+        if not watcher.done():
+            await store.cancel(run_id)
+            await asyncio.wait_for(watcher, 5)
+    with pytest.raises(ValueError, match="workspace"):
+        watch_workflow(Workflows(store.journal, tmp_path), run_id, pytest.fail, once=True)
 
 
 @pytest.mark.asyncio

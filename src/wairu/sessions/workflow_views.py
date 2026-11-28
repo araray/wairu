@@ -14,7 +14,8 @@ from wairu.sessions.workflows import ACTIVE_STATES
 WORKFLOW_VIEW_SCHEMA = "wairu.workflow.view.v1"
 
 
-def workflow_graph(store, run_id, *, shared=False):
+def observed_workflow(store, run_id):
+    """Apply the recorded coding owner boundary to read-only workflow views."""
     run = store.show(run_id)
     if run["state"] in ACTIVE_STATES and run["plan"].get("program_owner"):
         try:
@@ -25,6 +26,11 @@ def workflow_graph(store, run_id, *, shared=False):
             # The coding cancellation can advance without writing a
             # workflow event. Keep its child receipts visible and freeze actions.
             run.update(state="cancelled", owner_stopped=True)
+    return run
+
+
+def workflow_graph(store, run_id, *, shared=False):
+    run = observed_workflow(store, run_id)
     steps = []
     # Native member state can advance at the same workflow cursor.
     for step in run["plan"]["steps"]:

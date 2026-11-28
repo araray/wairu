@@ -67,10 +67,11 @@ def _participant_activity(entries, providers, times, number, revision, active):
 
 def council_watch_snapshot(journal, workspace, council_id):
     """Return metadata for one council in the current workspace without taking its lease."""
-    return _read_watch(journal, workspace, uuid.UUID(council_id).hex)[0]
+    return read_council_watch(journal, workspace, uuid.UUID(council_id).hex)[0]
 
 
-def _read_watch(journal, workspace, stream):
+def read_council_watch(journal, workspace, stream):
+    """Read one snapshot together with the receipt projection used to link its traces."""
     with journal.transaction() as db:
         db.execute("BEGIN")
         header = db.execute("SELECT parent FROM streams WHERE workspace=? AND category='council' AND id=?",
@@ -121,7 +122,7 @@ def watch_council(journal, workspace, council_id, emit, *, once=False, recorded_
             traces.read(fixed=once)
         # Producer records the dispatch receipt before its trace frame. Read
         # the journal after the files so even a new live frame can be linked.
-        snapshot, entries = _read_watch(journal, workspace, stream)
+        snapshot, entries = read_council_watch(journal, workspace, stream)
         if snapshot != previous and (previous is None or not once):
             emit(snapshot)
         if traces:
