@@ -272,6 +272,8 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
         {"index": 0, "delta": {"role": "assistant", "content": answer}, "finish_reason": None},
     ]}
     prefix = f"data: {json.dumps(frame)}\n\n".encode()
+    heartbeat = b": provider still working\n\n"
+    send_more = Event()
     release = Event()
     requests = []
 
@@ -284,10 +286,13 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
             requests.append((self.path, len(body), json.loads(body).get("stream")))
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Content-Length", str(len(prefix) + len(b"data: [DONE]\n\n")))
+            self.send_header("Content-Length", str(len(prefix) + len(heartbeat) + len(b"data: [DONE]\n\n")))
             self.end_headers()
             self.wfile.write(prefix)
             self.wfile.flush()
+            if send_more.wait(30):
+                self.wfile.write(heartbeat)
+                self.wfile.flush()
             release.wait(30)
 
     workspace = tmp_path / "checkout"
@@ -313,6 +318,40 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
                 peer.send(replacement.PROMPT.encode() + b"\r")
                 peer.terminal(answer.encode())
                 [capture] = captures.glob("*.jsonl")
+                journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+                [turn] = journal.streams(str(workspace), "coding")
+
+                def wait_for_prefix(size):
+                    from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
+
+                    deadline = time.monotonic() + 5
+                    while True:
+                        with journal.transaction() as db:
+                            matches = [
+                                transfer for result in provider_outcomes_for_turn_in(db, turn["id"]).values()
+                                for route in result["routes"] for transfer in route.get("http_transfers", ())
+                                if transfer.get("response_bytes") == size
+                            ]
+                        if matches:
+                            return matches[0]
+                        assert peer.process.poll() is None and time.monotonic() < deadline
+                        time.sleep(.02)
+
+                first = wait_for_prefix(len(prefix))
+                send_more.set()
+                latest = wait_for_prefix(len(prefix) + len(heartbeat))
+                assert latest["response_mode"] == "raw_stream"
+                assert first["request_bytes"] == latest["request_bytes"] == requests[0][1]
+                assert first["response_fragments"] < latest["response_fragments"]
+                assert latest["body_sample_after_request_ns"] == first["body_sample_after_request_ns"]
+                assert 0 <= latest["headers_after_request_ns"] <= latest["body_sample_after_request_ns"]
+                live_watch = subprocess.run(
+                    [str(entry), "turn", "watch", turn["id"], "--once", "--json"], cwd=workspace, env=env,
+                    text=True, capture_output=True, check=True, timeout=15,
+                )
+                [reading] = [row for line in live_watch.stdout.splitlines()
+                             if (row := json.loads(line))["type"] == "watch.model"]
+                assert reading["coordinator_active"] and reading["http_transfer"] == latest
                 deadline = time.monotonic() + 5
                 while True:
                     trace = inspect_trace(capture)
@@ -361,7 +400,7 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
     assert requests == [("/v1/chat/completions", exchange["request"]["byte_count"], True)]
     assert exchange["response"]["status_code"] == 200
     assert exchange["response"]["state"] == "unconfirmed"
-    assert exchange["response"]["byte_count"] == len(prefix)
+    assert exchange["response"]["byte_count"] == len(prefix) + len(heartbeat)
     assert "fingerprint" not in exchange["response"]
 
     journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
@@ -376,6 +415,8 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
     [headers] = [row for row in watched if row.get("trace", {}).get("http_phase") == "headers"]
     assert request["attempt_at"] == prepared["attempt_at"] == headers["attempt_at"]
     assert request["provider_outcome"] == "unconfirmed" and headers["trace"]["status_code"] == 200
+    assert request["http_outcome"] == "unconfirmed" and request["http_transfer"] == latest
+    assert not request["coordinator_active"]
     assert watched[-1]["type"] == "watch.trace_state" and watched[-1]["state"] == "interrupted"
     assert all(private not in watch.stdout for private in (replacement.KEY, replacement.PROMPT, answer))
 

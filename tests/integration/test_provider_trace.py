@@ -954,7 +954,9 @@ def test_killed_council_retains_the_live_http_checkpoint_without_a_trace(routes,
         while True:
             report = inspect_timeline([], journal=journal, workspace=workspace, council_id=stream["id"])
             [start] = [row for row in report["events"] if row["kind"] == "seat.started" and row["ordinal"] == 1]
-            if start.get("provider_diagnostics", {}).get("routes", [{}])[-1].get("http", {}).get("exchanges"):
+            route = start.get("provider_diagnostics", {}).get("routes", [{}])[-1]
+            transfers = route.get("http_transfers", ())
+            if transfers and transfers[-1].get("response_bytes", 0) > 0:
                 break
             assert time.monotonic() < deadline and child.is_alive()
             time.sleep(0.025)
@@ -964,6 +966,7 @@ def test_killed_council_retains_the_live_http_checkpoint_without_a_trace(routes,
         assert seat["state"] == "in_progress" and seat["start_sequence"] == start["sequence"]
         assert seat["exchange"] == 1 and seat["status_code"] == 200
         assert seat["provider_outcome"] == "unconfirmed"
+        assert seat["http_transfer"]["response_bytes"] > 0 and seat["http_transfer"]["response_fragments"] > 0
     finally:
         if child.is_alive():
             child.kill()

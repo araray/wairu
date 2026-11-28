@@ -329,6 +329,11 @@ def test_headless_model_reports_wait_and_http_boundary_without_a_trace(tmp_path)
         assert progress[0]["state"] == "waiting" and progress[0]["elapsed_ms"] >= 1000
         assert progress[-1]["state"] == "wait_ended" and progress[-1]["provider_outcome"] == "returned"
         assert progress[-1]["status_code"] == 200 and progress[-1]["http_outcome"] in ("eof", "closed")
+        sent = progress[0]["http_transfer"]["request_bytes"]
+        received = progress[-1]["http_transfer"]
+        assert sent == received["request_bytes"] > 0 and received["response_bytes"] > 0
+        assert received["response_fragments"] > 0 and received["headers_after_request_ns"] >= 0
+        assert any(row.get("http_transfer", {}).get("request_bytes") == sent for row in frames(watch_capture))
         assert 1000 <= progress[-1]["first_visible_ms"] <= progress[-1]["elapsed_ms"]
         assert all(row["attempt_at"] == start["at"] and start["seq"] < row["seq"] < settled["seq"] for row in progress)
         assert prompt not in capture.read_text()

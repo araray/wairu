@@ -192,6 +192,10 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             for request in (first, second):
                 usage = request["receipt"]["usage"]
                 assert usage["source"] == "provider-reported" and usage["fields"]["prompt_tokens"] == 20
+                [transfer] = request["provider_checkpoint"]["routes"][0]["http_transfers"]
+                assert transfer["request_bytes"] > 0 and transfer["response_bytes"] > 0
+                assert transfer["response_fragments"] > 0 and transfer["body_sample_after_request_ns"] >= 0
+            retained_transfer = first["provider_checkpoint"]
             assert after["cross_capture_context"]["from_capture"] == before["capture"]
             assert after["cross_capture_context"]["comparison"] == "cross_capture_structure"
             assert after["request_text_candidates"][0]["retention_state"] == "complete"
@@ -206,6 +210,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             gap = report_trial(tmp_path, workspace)
             first, second = gap["model_requests"]
             assert gap["captures"][0]["state"] == "missing" and not first["provider_attempts"]
+            assert first["provider_checkpoint"] == retained_transfer
             assert first["receipt"]["state"] == "settled" and gap["tool_outcomes"] == {"succeeded": 1}
             assert "cross_capture_context" not in second["provider_attempts"][0]
     assert len(script.requests) == 2 and not script.failures and calls.read_text() == "once\n"
