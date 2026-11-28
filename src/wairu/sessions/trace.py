@@ -1185,6 +1185,13 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
 
             return format_wire_diff(inspect_wire_diff(Path(path).expanduser(), left, right, against=against))
         return format_context_diff(inspect_context_diff(Path(path).expanduser(), left, right, against=against))
+    if parts[:1] == ["retention"]:
+        from wairu.sessions.trace_bodies import format_http_retention, inspect_http_retention
+
+        if len(parts) not in (2, 3):
+            raise ValueError("Use /trace retention FILE [ATTEMPT]")
+        _, path, *selected = parts
+        return format_http_retention(inspect_http_retention(Path(path).expanduser(), *selected))
     if parts[:1] == ["wire-tools"]:
         from wairu.sessions.trace_wire_diff import (
             WIRE_TOOLS_USAGE,

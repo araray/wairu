@@ -12,8 +12,10 @@ import stat
 import tempfile
 import threading
 import time
+from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 from wairu.sessions.journal import default_journal
@@ -362,8 +364,8 @@ def _body_name(attempt, exchange, direction):
     return f"{attempt}-{exchange}-{direction}.body"
 
 
-def _read_body(path, direction):
-    with os.fdopen(os.open(path, os.O_RDONLY | _OPEN), "rb") as stream:
+def _read_body(path, direction, *, directory_fd=None):
+    with os.fdopen(os.open(path, os.O_RDONLY | _OPEN, dir_fd=directory_fd), "rb") as stream:
         _private_file(stream.fileno())
         receipt = _json_line(stream)
         if receipt.keys() != {"retained", "observed", "outcome", "gap", "sha256"}:
@@ -380,12 +382,42 @@ def _read_body(path, direction):
         return receipt, data
 
 
-def _load_http_body(path, selector, exchange, direction, *, expected_run=None, include_run=False):
+def _read_body_trace(path):
     from wairu.sessions.trace import inspect_trace
 
     with os.fdopen(os.open(path, os.O_RDONLY | _OPEN), "rb") as stream:
         info = _private_file(stream.fileno())
-        trace = inspect_trace(stream, extent=info.st_size)
+        return inspect_trace(stream, extent=info.st_size), info
+
+
+@contextmanager
+def _open_retained_capture(trace, info, policy, *, workspace=None, state=None):
+    with ExitStack() as stack:
+        try:
+            run = _workspace_root(workspace=workspace, state=state) / trace["run"]
+            directory = stack.enter_context(_open_capture_directory(run))
+            binding = _read_binding(directory_fd=directory)
+        except FileNotFoundError:
+            yield None, "capture_unavailable"
+        else:
+            expected = {"device": info.st_dev, "inode": info.st_ino, "expires_at": policy["expires_at"]}
+            yield (directory, "bound") if binding == expected else (None, "different_trace")
+
+
+def _read_direction(directory, name, direction, observed):
+    try:
+        receipt, data = _read_body(name, direction, directory_fd=directory)
+    except FileNotFoundError:
+        if observed is None:
+            return {"state": "unobserved"}, None
+        state = "unsealed" if direction == "response" and observed["state"] == "unconfirmed" else "not_retained"
+        return {"state": state}, None
+    complete = receipt["outcome"] in ("buffered", "eof") and receipt["gap"] is None
+    return {**receipt, "state": "complete" if complete else "prefix" if data else "unavailable"}, data
+
+
+def _load_http_body(path, selector, exchange, direction, *, expected_run=None, include_run=False):
+    trace, info = _read_body_trace(path)
     if expected_run is not None and trace["run"] != expected_run:
         raise ValueError("The selected trace capture changed")
     if (policy := trace.get("http_bodies")) is None:
@@ -408,25 +440,13 @@ def _load_http_body(path, selector, exchange, direction, *, expected_run=None, i
     if direction == "response" and observed:
         result.update({key: observed["response"][key] for key in ("content_encoding", "response_mode")
                        if key in observed["response"]})
-    try:
-        run = _workspace_root() / trace["run"]
-        _private_directory(run)
-        if _read_binding(run) != {"device": info.st_dev, "inode": info.st_ino, "expires_at": policy["expires_at"]}:
-            return unavailable("different_trace")
-    except FileNotFoundError:
-        return unavailable("capture_unavailable")
-    try:
-        receipt, data = _read_body(run / name, direction)
-    except FileNotFoundError:
-        state = "unobserved" if observed is None else (
-            "unsealed" if direction == "response" and observed[direction]["state"] == "unconfirmed" else "not_retained"
-        )
-        return unavailable(state)
+    with _open_retained_capture(trace, info, policy) as (directory, state):
+        if directory is None:
+            return unavailable(state)
+        receipt, data = _read_direction(directory, name, direction, observed[direction] if observed else None)
     if time.time() >= policy["expires_at"]:
         return unavailable("expired")
-    complete = receipt["outcome"] in ("buffered", "eof") and receipt["gap"] is None
-    status = "complete" if complete else "prefix" if data else "unavailable"
-    result.update(receipt, state=status)
+    result.update(receipt)
     return result, data
 
 
@@ -442,3 +462,116 @@ def inspect_http_body(path, selector, exchange, direction, *, output=None, offse
         _publish(output, None, selected)
         result.update(offset=offset, written=len(selected))
     return result
+
+
+def _body_writer_active(directory):
+    import fcntl
+
+    try:
+        with os.fdopen(os.open("lease", os.O_RDONLY | _OPEN, dir_fd=directory), "rb") as lease:
+            _private_file(lease.fileno())
+            fcntl.flock(lease.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except (OSError, ValueError):
+        return None
+    return False
+
+
+def _audit_direction(directory, number, attempt, exchange, direction):
+    observed = exchange[direction]
+    row = {"attempt": number, "exchange": exchange["exchange"], "direction": direction,
+           "transport_state": observed["state"],
+           **({"transport_bytes": observed["byte_count"]} if "byte_count" in observed else {})}
+    name = _body_name(attempt, exchange["exchange"], direction)
+    try:
+        receipt, _ = _read_direction(directory, name, direction, observed)
+    except ValueError:
+        return {**row, "state": "corrupt"}
+    except OSError:
+        return {**row, "state": "unreadable"}
+    if "outcome" in receipt and observed["state"] not in ("unconfirmed", "unavailable"):
+        receipt["transport_matches"] = (
+            receipt["outcome"] == observed["state"] and receipt["observed"] == observed.get("byte_count")
+        )
+    return {**row, **receipt}
+
+
+def summarize_http_retention(trace, info, *, selector=None, workspace=None, state=None):
+    """Verify the retained bodies associated with one observed trace prefix."""
+    base = {"schema": "wairu.trace.retention.v1", "run": trace["run"], "capture_closed": trace["closed"]}
+    if (policy := trace.get("http_bodies")) is None:
+        return {**base, "state": "disabled"}
+    try:
+        _check_private_file(info)
+    except ValueError:
+        return {**base, "state": "trace_unreadable"}
+    base["expires_at"] = policy["expires_at"]
+    if time.time() >= policy["expires_at"]:
+        return {**base, "state": "expired"}
+    attempts = trace.get("provider_attempts", ())
+    if selector is None:
+        selected = enumerate(attempts, 1)
+    else:
+        selected = (_select_attempt(attempts, selector),)
+    candidates = []
+    http_states = Counter()
+    missing = total = 0
+    for number, attempt in selected:
+        http = attempt.get("http", {})
+        http_states[http.get("status", "unavailable")] += 1
+        missing += http.get("missing_observations", 0)
+        exchanges = http.get("exchanges", ())
+        total += 2 * len(exchanges)
+        for exchange in exchanges[:max(0, (_MAX_BODIES - len(candidates)) // 2)]:
+            candidates.extend((number, attempt["provider_attempt"], exchange, direction)
+                              for direction in ("request", "response"))
+    base.update(observed_directions=total, missing_http_observations=missing, attempt_http_states=dict(http_states))
+    if selector is None:
+        base["unlinked_exchanges"] = sum(len(row["exchanges"]) for row in trace.get("unlinked_http_attempts", ()))
+    try:
+        with _open_retained_capture(trace, info, policy, workspace=workspace, state=state) as (directory, status):
+            if directory is None:
+                return {**base, "state": status}
+            active = _body_writer_active(directory)
+            rows = [_audit_direction(directory, *candidate) for candidate in candidates]
+    except (OSError, ValueError):
+        return {**base, "state": "store_unreadable"}
+    if time.time() >= policy["expires_at"]:
+        return {**base, "state": "expired"}
+    return {**base, "state": "inspected", "writer_active": active,
+            "counts": dict(Counter(row["state"] for row in rows)), "omitted_directions": total - len(rows),
+            "mismatched_transport_directions": sum(row.get("transport_matches") is False for row in rows),
+            "directions": rows}
+
+
+def inspect_http_retention(path, selector=None):
+    trace, info = _read_body_trace(path)
+    return summarize_http_retention(trace, info, selector=selector)
+
+
+def format_http_retention(report):
+    lines = [f"Private HTTP retention · {report['state'].replace('_', ' ')}"]
+    if expires := report.get("expires_at"):
+        lines.append(f"Expires · {datetime.fromtimestamp(expires, UTC):%Y-%m-%d %H:%M:%S UTC}")
+    if "observed_directions" in report:
+        lines.append(f"Observed directions · {report['observed_directions']:,}")
+        if (missing := report["missing_http_observations"]) or report.get("unlinked_exchanges"):
+            lines.append(f"Transport coverage · {missing:,} missing observations · "
+                         f"{report.get('unlinked_exchanges', 0):,} unlinked exchanges")
+    if report["state"] != "inspected":
+        return "\n".join(lines)
+    active = report["writer_active"]
+    lines.append("Body writer · " + ("active" if active is True else "idle" if active is False else "unavailable"))
+    if counts := report["counts"]:
+        lines.append(" · ".join(f"{value:,} {state.replace('_', ' ')}" for state, value in sorted(counts.items())))
+    if omitted := report["omitted_directions"]:
+        lines.append(f"Additional directions · {omitted:,} · select an attempt to inspect")
+    for row in report["directions"]:
+        label = f"  Attempt {row['attempt']}.{row['exchange']} {row['direction']} · {row['state'].replace('_', ' ')}"
+        if "retained" in row:
+            label += f" · {row['retained']:,} of {row['observed']:,} bytes"
+        if row.get("transport_matches") is False:
+            label += " · transport differs"
+        lines.append(label)
+    return "\n".join(lines)

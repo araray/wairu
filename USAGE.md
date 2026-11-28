@@ -4233,6 +4233,25 @@ sweep of the current workspace. Normal traces, portable reports, approvals,
 tool results and spending records have their own lifetimes. After a system
 restart, a body-enabled capture starts the helper again.
 
+### Audit retention for a capture
+
+```sh
+wairu trace retention capture.jsonl --tree
+wairu trace retention capture.jsonl 2 --tree
+```
+
+Run in the original workspace. Use `/trace retention FILE [ATTEMPT]` in
+either composer. A single audit reads the observed exchanges, verifies the
+store binding and checks each retained body's checksum. It reports complete,
+prefix, unsealed, missing and corrupt directions, along with the body
+writer's observed lease status. A direction may still be publishing when
+the writer is active. Select an attempt to inspect beyond the first 128
+directions.
+
+The audit lists byte counts and whether each sealed body agrees with the
+transport's recorded length and terminal state. Use `trace prompt` for
+private request text or `trace body` for byte ranges.
+
 ### Compare two retained wire requests
 
 Use the attempt and exchange numbers from `trace http` or `trace find`.

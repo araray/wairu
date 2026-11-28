@@ -707,7 +707,14 @@ def trace(
             return
         if profile is not None or output is not None:
             raise ValueError("--profile and --output apply to trace export.")
-        if action == "show" and left is None and right is None:
+        if action == "retention":
+            from wairu.sessions.trace_bodies import format_http_retention, inspect_http_retention
+
+            if right is not None or limit is not None:
+                raise ValueError("Use wairu trace retention FILE [ATTEMPT] [--tree].")
+            report = inspect_http_retention(path, left)
+            typer.echo(format_http_retention(report) if tree else json.dumps(report, indent=2))
+        elif action == "show" and left is None and right is None:
             summary = read_trace_report(path)
             typer.echo(format_trace_report(summary) if tree else json.dumps(summary, indent=2))
         elif action == "follow" and left is None and right is None and not tree:

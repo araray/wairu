@@ -109,7 +109,7 @@ def observe_shell_process_sample(call, sample):
         activity["limited_samples"] = activity.get("limited_samples", 0) + 1
 
 
-def report_activity(frames, trace=None, starts=()):
+def report_activity(frames, trace=None, starts=(), *, retention=None):
     requests, tool_calls, context_events = {}, [], []
     current_calls = {}
     for frame in frames:
@@ -148,6 +148,8 @@ def report_activity(frames, trace=None, starts=()):
     unlinked = []
     trace_status = None
     if trace is not None:
+        request_bodies = {(row["attempt"], row["exchange"]): row for row in (retention or {}).get("directions", ())
+                          if row["direction"] == "request"}
         progression = context_progression(trace)
         trace_status = {key: trace[key] for key in ("run", "closed", "missing_events", "http_bodies") if key in trace}
         trace_status.update({key: progression[key] for key in ("missing_provider_observations", "unavailable_provider_calls")})
@@ -168,11 +170,23 @@ def report_activity(frames, trace=None, starts=()):
                         key: exchange["response"][key] for key in _HTTP_RESPONSE if key in exchange["response"]
                     }} for exchange in http["exchanges"]
                 ]
-            if retention := trace.get("http_bodies"):
-                route["request_text_candidates"] = [
-                    {"attempt": route["number"], "exchange": exchange["exchange"], "expires_at": retention["expires_at"]}
-                    for exchange in route.get("http", {}).get("requests", ()) if exchange.get("state") == "buffered"
-                ]
+            if policy := trace.get("http_bodies"):
+                candidates = []
+                for exchange in route.get("http", {}).get("requests", ()):
+                    if exchange.get("state") != "buffered":
+                        continue
+                    key = route["number"], exchange["exchange"]
+                    candidate = {"attempt": key[0], "exchange": key[1], "expires_at": policy["expires_at"]}
+                    if retention is not None:
+                        status = retention["state"]
+                        if evidence := request_bodies.get(key):
+                            candidate["retention_state"] = evidence["state"]
+                            if "transport_matches" in evidence:
+                                candidate["transport_matches"] = evidence["transport_matches"]
+                        else:
+                            candidate["retention_state"] = "uninspected" if status == "inspected" else status
+                    candidates.append(candidate)
+                route["request_text_candidates"] = candidates
             mark = marks.get(route["attempt"])
             request = requests.get((trace.get("turn_id"), mark["journal_seq"])) if mark is not None else None
             if request and not request["start"].get("replayed") and request["start"]["step"] == mark["step"]:
@@ -194,6 +208,7 @@ def report_activity(frames, trace=None, starts=()):
     return {
         "schema": "wairu.chess.activity.v1",
         "trace": trace_status,
+        **({"body_retention": retention} if retention is not None else {}),
         "model_requests": list(requests.values()),
         "unlinked_provider_attempts": unlinked,
         "context_events": context_events,

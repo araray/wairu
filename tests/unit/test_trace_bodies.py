@@ -205,6 +205,79 @@ def test_retention_declines_body_storage_when_the_reaper_cannot_start(tmp_path, 
     assert not (bodies._workspace_root(state=state) / writer.run).exists()
 
 
+def test_retention_snapshot_distinguishes_live_unsealed_prefix_and_corrupt_bodies(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "trace.jsonl"
+    path.touch(mode=0o600)
+    info = path.stat()
+    run, attempt = uuid4().hex, uuid4().hex
+    expiry = int(time.time()) + 60
+    exchange = {"exchange": 1, "request": {"state": "buffered", "byte_count": 10},
+                "response": {"state": "unconfirmed", "byte_count": 3}}
+    trace = {"run": run, "closed": False, "http_bodies": {"version": 1, "expires_at": expiry},
+             "provider_attempts": [{"provider_attempt": attempt, "http": {
+                 "status": "observed", "exchanges": [exchange], "missing_observations": 0,
+             }}]}
+    directory = bodies._workspace_root(create=True) / run
+    writer = bodies.HttpBodyWriter(run, info.st_dev, info.st_ino, expiry)
+    retained = directory / bodies._body_name(attempt, 1, "response")
+    try:
+        _wait_for(directory / "run.json")
+        _send(writer, attempt, 0, b"private payload")
+        current = bodies.summarize_http_retention(trace, info)
+        assert current["writer_active"] is True
+        assert current["counts"] == {"not_retained": 1, "unsealed": 1}
+        _send(writer, attempt, 15, None, "closed")
+        _wait_for(retained)
+        exchange["response"] = {"state": "closed", "byte_count": 16}
+        audit = bodies.summarize_http_retention(trace, info)
+        assert audit["counts"] == {"not_retained": 1, "prefix": 1}
+        response = audit["directions"][1]
+        assert response["transport_bytes"] == 16 and response["retained"] == response["observed"] == 15
+        assert audit["mismatched_transport_directions"] == 1
+        assert "private payload" not in json.dumps(audit)
+    finally:
+        writer.close()
+
+    with retained.open("ab") as body:
+        body.write(b"damage")
+    final = bodies.summarize_http_retention(trace, info, selector=attempt)
+    assert final["writer_active"] is False and final["counts"] == {"not_retained": 1, "corrupt": 1}
+    monkeypatch.setattr(bodies, "time", SimpleNamespace(time=lambda: expiry))
+    expired = bodies.summarize_http_retention(trace, info)
+    assert expired["state"] == "expired" and "directions" not in expired
+
+
+def test_retention_snapshot_caps_directions_and_reports_omissions(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "trace.jsonl"
+    path.touch(mode=0o600)
+    info = path.stat()
+    expiry = int(time.time()) + 60
+    run = uuid4().hex
+    writer = bodies.HttpBodyWriter(run, info.st_dev, info.st_ino, expiry)
+    writer.close()
+    attempts = [{
+        "provider_attempt": uuid4().hex,
+        "http": {"status": "observed", "exchanges": [
+            {"exchange": number, "request": {"state": "buffered"}, "response": {"state": "closed"}}
+            for number in range(1, bodies.MAX_EXCHANGES + 1)
+        ]},
+    } for _ in range(10)]
+    trace = {"run": run, "closed": True, "http_bodies": {"version": 1, "expires_at": expiry},
+             "provider_attempts": [*attempts, {"http": {"status": "unsupported"}}],
+             "unlinked_http_attempts": [{"exchanges": [{}]}]}
+    audit = bodies.summarize_http_retention(trace, info)
+    assert audit["observed_directions"] == 160 and audit["omitted_directions"] == 32
+    assert len(audit["directions"]) == 128 and audit["unlinked_exchanges"] == 1
+    assert audit["attempt_http_states"] == {"observed": 10, "unsupported": 1}
+    selected = bodies.summarize_http_retention(trace, info, selector="10")
+    assert len(selected["directions"]) == 16 and all(row["attempt"] == 10 for row in selected["directions"])
+    assert selected["omitted_directions"] == 0
+
+
 def test_prompt_excerpts_only_show_bounded_text_from_complete_requests(monkeypatch):
     from wairu.sessions import trace_prompts
 

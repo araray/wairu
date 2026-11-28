@@ -1092,6 +1092,7 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     from wairu.cli.main import app
     from wairu.sessions import trace_bodies
     from wairu.sessions.journal import default_journal
+    from wairu.sessions.trace import inspect_trace_command
     from wairu.sessions.trace_prompts import inspect_retained_prompt
 
     if "http_body_observer" not in inspect.signature(AttemptContextPolicy).parameters:
@@ -1141,6 +1142,15 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     assert pair["call_id"] == "edit-1" and pair["state"] == "paired"
     assert pair["calls"][0]["name"] == "patch_file" and pair["calls"][0]["message"] < pair["results"][0]["message"]
     assert secret not in json.dumps(inventory) and "example.py" not in json.dumps(inventory)
+    retention = cli(["trace", "retention", str(trace)])
+    assert retention["capture_closed"] and retention["writer_active"] is False
+    assert retention["counts"] == {"complete": 4}
+    assert retention["mismatched_transport_directions"] == 0
+    assert all(row["transport_matches"] for row in retention["directions"])
+    assert secret not in json.dumps(retention) and "example.py" not in json.dumps(retention)
+    tree = CliRunner().invoke(app, ["trace", "retention", str(trace), "2", "--tree"])
+    assert tree.exit_code == 0 and "Attempt 2.1 request · complete" in tree.stdout
+    assert inspect_trace_command(f'retention "{trace}"') == trace_bodies.format_http_retention(retention)
     rows = list(default_journal().replay(str(root), "coding", turn))
     assert any(row["kind"] == "tool.result" and row["body"]["result"]["tool_name"] == "patch_file" for row in rows)
 
@@ -1170,12 +1180,14 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     assert cli(["trace", "body", str(copy), "1", "1", "--direction", "request"])["state"] == "different_trace"
     assert inspect_retained_prompt(copy, "1", 1, expected_run=run)["state"] == "different_trace"
     assert cli(["trace", "wire-tools", str(copy), "2.1"])["state"] == "different_trace"
+    assert cli(["trace", "retention", str(copy)])["state"] == "different_trace"
     sibling = root / "other-workspace"
     sibling.mkdir()
     with monkeypatch.context() as current:
         current.chdir(sibling)
         assert cli([*body, "request"])["state"] == "capture_unavailable"
         assert inspect_retained_prompt(trace, "1", 1, expected_run=run)["state"] == "capture_unavailable"
+        assert cli(["trace", "retention", str(trace)])["state"] == "capture_unavailable"
     portable = root / "portable.jsonl"
     cli(["trace", "export", str(trace), "--output", str(portable)])
     assert all(literal not in portable.read_text() for literal in (secret, "http_bodies", "expires_at", "example.py"))
@@ -1184,6 +1196,8 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     assert cli([*body, "request"])["state"] == "expired"
     assert inspect_retained_prompt(trace, "1", 1, expected_run=run)["state"] == "expired"
     assert cli(["trace", "wire-tools", str(trace), "2.1"])["state"] == "expired"
+    expired = cli(["trace", "retention", str(trace)])
+    assert expired["state"] == "expired" and "directions" not in expired
     assert cli(["trace", "prune-bodies"]) == {"remaining_runs": 0, "removed_runs": 1}
     assert cli(["trace", "http", str(trace), "1"])["status"] == "observed"
     assert list(default_journal().replay(str(root), "coding", turn)) == rows
