@@ -4353,8 +4353,10 @@ async def test_council_evidence_keeps_claim_on_resize_and_only_drafts_refresh(mo
 
     fixture_config = Path("trusted-council.toml")
 
-    def load(council_id, against, allow_source, number, replace, *, recorded_only, against_index, config_path, stop):
+    def load(council_id, against, allow_source, number, replace, *,
+             recorded_only, sealed_sources, against_index, config_path, stop):
         assert not stop.is_set()
+        assert not sealed_sources
         assert config_path == fixture_config
         calls.append((council_id, against, allow_source, number, replace, recorded_only, against_index))
         return snapshot
@@ -4451,7 +4453,9 @@ async def test_competing_claims_use_the_same_grants_after_keyboard_selection_and
     withheld.update(entry_status="withdrawn", claim_status="withdrawn")
     opened = []
 
-    def load(council_id, against, allow_source, number, replace, *, recorded_only, against_index, config_path, stop):
+    def load(council_id, against, allow_source, number, replace, *,
+             recorded_only, sealed_sources, against_index, config_path, stop):
+        assert not sealed_sources
         opened.append(tuple(allow_source))
         return {
             "round": 1, "seal_seq": 9, "rows": [git, indexed if "index:rules.md" in allow_source else withheld],
