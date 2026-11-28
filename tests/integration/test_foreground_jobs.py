@@ -273,6 +273,26 @@ def test_headless_model_reports_wait_and_http_boundary_without_a_trace(tmp_path)
     model = Model()
     capture = tmp_path / "events.jsonl"
     watch_capture = tmp_path / "watch.jsonl"
+    allow_prepare = tmp_path / "allow-context-preparation"
+    launch = """
+import asyncio
+import runpy
+import sys
+from pathlib import Path
+from llmcore.memory.manager import MemoryManager
+
+allow_prepare = Path(sys.argv.pop(1))
+prepare_context = MemoryManager.prepare_context
+
+async def held_preparation(self, *args, **kwargs):
+    while not allow_prepare.is_file():
+        await asyncio.sleep(0.02)
+    return await prepare_context(self, *args, **kwargs)
+
+MemoryManager.prepare_context = held_preparation
+entry = sys.argv.pop(1)
+runpy.run_path(entry, run_name="__main__")
+"""
 
     def frames(path=capture):
         return [json.loads(line) for line in path.read_bytes().splitlines(keepends=True) if line.endswith(b"\n")]
@@ -285,11 +305,18 @@ def test_headless_model_reports_wait_and_http_boundary_without_a_trace(tmp_path)
         ).replace("[providers.deepseek]", "[providers.openrouter]"))
         common = [*flags[:2], "--output-format", "jsonl"]
         with capture.open("wb") as output, subprocess.Popen(
-            [str(entry), *common, "--record-turn", "--max-tool-rounds", "0", "--model", f"openrouter:{fixture.MODEL}",
+            [sys.executable, "-c", launch, str(allow_prepare), str(entry), *common,
+             "--record-turn", "--max-tool-rounds", "0", "--model", f"openrouter:{fixture.MODEL}",
              "-p", prompt],
             cwd=workspace, env=env, stdout=output, stderr=subprocess.PIPE,
         ) as process:
             try:
+                until(lambda: any(row["type"] == "model.progress" for row in frames()) or process.poll() is not None)
+                assert process.poll() is None and not model.requests
+                before_dispatch = [row for row in frames() if row["type"] == "model.progress"][-1]
+                assert "dispatch_timing" not in before_dispatch and "http_state" not in before_dispatch
+                allow_prepare.touch()
+
                 def pending_exchange():
                     return any(row["type"] == "model.progress" and row.get("http_state") == "observed"
                                for row in frames())
@@ -329,9 +356,14 @@ def test_headless_model_reports_wait_and_http_boundary_without_a_trace(tmp_path)
         assert progress[0]["state"] == "waiting" and progress[0]["elapsed_ms"] >= 1000
         assert progress[-1]["state"] == "wait_ended" and progress[-1]["provider_outcome"] == "returned"
         assert progress[-1]["status_code"] == 200 and progress[-1]["http_outcome"] in ("eof", "closed")
-        assert progress[0]["prepared_context"]["messages"] >= 2
-        assert progress[-1]["prepared_context"] == progress[0]["prepared_context"]
-        sent = progress[0]["http_transfer"]["request_bytes"]
+        prepared = next(row for row in progress if "http_transfer" in row)
+        assert prepared["prepared_context"]["messages"] >= 2
+        assert progress[-1]["prepared_context"] == prepared["prepared_context"]
+        timing = prepared["dispatch_timing"]
+        assert before_dispatch["elapsed_ms"] * 1_000_000 <= timing["resolved_ns"] <= timing["adapter_entered_ns"]
+        assert progress[-1]["dispatch_timing"] == timing
+        assert timing["adapter_entered_ns"] // 1_000_000 <= progress[-1]["first_visible_ms"]
+        sent = prepared["http_transfer"]["request_bytes"]
         received = progress[-1]["http_transfer"]
         assert sent == received["request_bytes"] > 0 and received["response_bytes"] > 0
         assert received["response_fragments"] > 0 and received["headers_after_request_ns"] >= 0
@@ -340,6 +372,7 @@ def test_headless_model_reports_wait_and_http_boundary_without_a_trace(tmp_path)
         assert all(row["attempt_at"] == start["at"] and start["seq"] < row["seq"] < settled["seq"] for row in progress)
         assert prompt not in capture.read_text()
         watched = frames(watch_capture)
+        assert any(row.get("dispatch_timing") == timing for row in watched)
         samples = [index for index, row in enumerate(watched) if row["type"] == "watch.model"
                    and row["attempt_at"] == start["at"] and row.get("provider_phase")]
         watch_settled = next(index for index, row in enumerate(watched) if row.get("sequence") == settled["at"])

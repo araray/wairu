@@ -10,6 +10,8 @@ from wairu.sessions.journal import JournalWriter
 from wairu.sessions.live_response import LIVE_BOUNDARY
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
+    format_dispatch_timing,
+    format_provider_phase,
     provider_activity_fields,
     provider_outcomes_in,
     read_first_stream_text_in,
@@ -164,7 +166,8 @@ def format_worker_activity(row):
         if "streaming" in row:
             details.append("streaming" if row["streaming"] else "buffered")
         if observed := row.get("provider_phase"):
-            details.append(observed.replace("_", " "))
+            details.append(format_provider_phase(observed))
+        details.extend(format_dispatch_timing(row.get("dispatch_timing")))
         if exchange := row.get("exchange"):
             details.append(f"exchange {exchange}")
         if code := row.get("status_code"):

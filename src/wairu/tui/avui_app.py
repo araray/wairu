@@ -65,7 +65,12 @@ from wairu.sessions.handoff_images import VisionRouteUnavailable
 from wairu.sessions.journal import JournalConflict, default_journal
 from wairu.sessions.process_jobs import ProcessJobs
 from wairu.sessions.recorded_http import format_wire_transfer
-from wairu.sessions.recorded_provider import format_prepared_context, format_provider_phase, provider_activity_fields
+from wairu.sessions.recorded_provider import (
+    format_dispatch_timing,
+    format_prepared_context,
+    format_provider_phase,
+    provider_activity_fields,
+)
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.swarm_broadcast import format_broadcast
 from wairu.sessions.tool_outcomes import recorded_reply_notices
@@ -178,6 +183,8 @@ class _ModelRequest:
         if phase := fields.get("provider_phase"):
             progress.append(f"last observed {format_provider_phase(phase)}")
         rows = [("Model request", " · ".join(progress))]
+        if timing := format_dispatch_timing(fields.get("dispatch_timing")):
+            rows.append(("Dispatch timing", " · ".join(timing)))
         if self.first_visible_ms is not None:
             rows.append(("First visible text", f"{self.first_visible_ms:,} ms"))
         if prepared := format_prepared_context(fields.get("prepared_context", {})):
@@ -3990,6 +3997,7 @@ class WairuAvui:
             await self._inspect_swarm_usage(scope[1] if len(scope) == 2 else "")
             return
         title, reader = ("Usage", usage_rows) if token == "usage" else (status_title(args), status_rows)
+        lines_visible = 8
         try:
             parts = args.split()
             if token != "usage" and len(parts) >= 2 and parts[0].casefold() == "attempts" and parts[1] == "--turn":
@@ -3997,6 +4005,8 @@ class WairuAvui:
                 return
             activity = self._terminal_activity()
             rows = await reader(self.session, args, activity=activity)
+            if any(name == "Dispatch timing" for name, _ in rows):
+                lines_visible = 9
         except ValueError as exc:
             report, report_status = str(exc), TranscriptStatus.FAILED
         except Exception:
@@ -4021,7 +4031,7 @@ class WairuAvui:
                         rows.append(row)
             lines = [title, *(f"{name} · {value}" for name, value in rows)]
             report, report_status = "\n".join(lines), TranscriptStatus.COMPLETE
-        self._show_report(report, report_status)
+        self._show_report(report, report_status, lines=lines_visible)
 
     async def _open_attempt_history(self, terms):
         from wairu.sessions.journal import default_journal
@@ -4403,13 +4413,13 @@ class WairuAvui:
         args = shlex.join(["--worktree", view.report["assignment"], "--base", base, "--head", head])
         self.inspection = asyncio.create_task(self._open_picker(draft_args=args, from_worktree=view))
 
-    def _show_report(self, report: str, status: TranscriptStatus = TranscriptStatus.COMPLETE) -> None:
+    def _show_report(self, report: str, status: TranscriptStatus = TranscriptStatus.COMPLETE, *, lines=8) -> None:
         if self.streaming_block is None:
             self._append(TranscriptRole.SYSTEM, report, status)
         else:
             # AVUI only accepts chunks for the last transcript block.
             self._stream_report = (report, status)
-            self._show_inline(f"Esc hides · Tab to scroll\n{report}", lines=8)
+            self._show_inline(f"Esc hides · Tab to scroll\n{report}", lines=lines)
 
     def _show_inline(self, text: str, *, lines: int) -> None:
         self.inline_view.set_text(text)

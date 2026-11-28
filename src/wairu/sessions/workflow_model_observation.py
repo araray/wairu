@@ -7,7 +7,9 @@ from contextlib import asynccontextmanager, nullcontext
 
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
+    format_dispatch_timing,
     format_prepared_context,
+    format_provider_phase,
     provider_activity_fields,
     provider_outcomes_in,
     provider_summary,
@@ -114,9 +116,11 @@ def format_workflow_model_activity(activity):
             lines.append(f"Model request #{activity['start_sequence']} · {latest['instance']}:{latest['model']}")
             parts = []
             if phase := latest.get("provider_phase"):
-                parts.append(phase.replace("_", " "))
+                parts.append(format_provider_phase(phase))
             parts.append(latest["provider_outcome"].replace("_", " "))
             lines.append(" · ".join(parts))
+            if timing := format_dispatch_timing(latest.get("dispatch_timing")):
+                lines.append(" · ".join(timing))
             transport = []
             if "exchange" in latest:
                 transport.append(f"Exchange {latest['exchange']}")

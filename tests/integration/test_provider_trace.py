@@ -967,6 +967,8 @@ def test_killed_council_retains_the_live_http_checkpoint_without_a_trace(routes,
         assert seat["exchange"] == 1 and seat["status_code"] == 200
         assert seat["provider_outcome"] == "unconfirmed"
         assert seat["http_transfer"]["response_bytes"] > 0 and seat["http_transfer"]["response_fragments"] > 0
+        timing = seat["dispatch_timing"]
+        assert timing == route["dispatch_timing"] and 0 <= timing["resolved_ns"] <= timing["adapter_entered_ns"]
     finally:
         if child.is_alive():
             child.kill()

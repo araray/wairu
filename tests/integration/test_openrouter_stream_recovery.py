@@ -342,6 +342,8 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
                 peer.send(b"/status\r")
                 peer.terminal(b"Model request")
                 peer.terminal(b"stream consumption started")
+                peer.terminal(b"Dispatch timing")
+                peer.terminal(b"dispatch to adapter")
                 peer.terminal(b"First visible text")
                 peer.terminal(b"Prepared input")
                 peer.terminal(b"tool declarations")
@@ -427,6 +429,7 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
     assert request["attempt_at"] == prepared["attempt_at"] == headers["attempt_at"]
     assert request["provider_outcome"] == "unconfirmed" and headers["trace"]["status_code"] == 200
     assert request["http_outcome"] == "unconfirmed" and request["http_transfer"] == latest
+    assert request["dispatch_timing"] == reading["dispatch_timing"]
     assert not request["coordinator_active"]
     assert watched[-1]["type"] == "watch.trace_state" and watched[-1]["state"] == "interrupted"
     assert all(private not in watch.stdout for private in (replacement.KEY, replacement.PROMPT, answer))

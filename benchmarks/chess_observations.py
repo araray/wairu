@@ -22,6 +22,7 @@ _SHELL_SAMPLE = (
 _MODEL_SAMPLE = (
     "state", "elapsed_ms", "observed_routes", "instance", "model", "provider_phase", "provider_outcome",
     "http_state", "http_outcome", "exchange", "status_code", "first_visible_ms", "http_transfer", "prepared_context",
+    "dispatch_timing",
 )
 _HTTP_RESPONSE = ("state", "status_code", "byte_count", "fragments", "headers_elapsed_ns", "elapsed_ns")
 _TRIAL_CAPTURE_LIMIT = 32

@@ -123,7 +123,7 @@ async def test_only_workflow_replaces_prior_closed_observation_on_new_dispatch(t
     assert PRIVATE not in json.dumps(latest)
 
 
-async def test_wire_sidecar_is_keyed_to_the_original_status_row(tmp_path):
+async def test_observation_sidecars_are_keyed_to_the_original_status_row(tmp_path):
     journal = SessionJournal(tmp_path / "journal")
     writer = JournalWriter(journal, str(tmp_path), "operator", "coding")
     await writer.record("open", "turn.opened", {})
@@ -132,7 +132,8 @@ async def test_wire_sidecar_is_keyed_to_the_original_status_row(tmp_path):
     route = {"instance": "fixture", "model": "model", "outcome": "unconfirmed", "http": {
         "state": "observed", "exchanges": [{"exchange": 1, "outcome": "unconfirmed", "status_code": 200}],
         "missing": 0, "limited": False,
-    }, "http_transfers": [transfer]}
+    }, "http_transfers": [transfer], "dispatch_timing": {"resolved_ns": 11, "adapter_entered_ns": 23},
+        "phases": [{"phase": "resolved", "elapsed_ns": 0}, {"phase": "adapter_entered", "elapsed_ns": 12}]}
     _record(journal, writer.workspace, writer.id, at, {
         "attempt_sequence": at, "step": 0, "observed_routes": 1, "routes": [route],
     })
@@ -141,7 +142,7 @@ async def test_wire_sidecar_is_keyed_to_the_original_status_row(tmp_path):
         assert current["routes"] == [route]
         [raw] = db.execute("SELECT result FROM coding_provider_outcomes WHERE turn_id=?", (writer.id,)).fetchone()
         core = json.loads(raw)
-        assert "http_transfers" not in core["routes"][0]
+        assert {"http_transfers", "dispatch_timing"}.isdisjoint(core["routes"][0])
         # Simulate a later checkpoint from a writer that only knows the status format.
         core["routes"][0]["http"]["exchanges"][0]["status_code"] = 503
         db.execute("UPDATE coding_provider_outcomes SET result=? WHERE turn_id=?", (json.dumps(core), writer.id))

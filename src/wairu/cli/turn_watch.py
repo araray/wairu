@@ -18,7 +18,9 @@ from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError, ProcessJobs
 from wairu.sessions.process_usage import format_resource_usage
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
+    format_dispatch_timing,
     format_prepared_context,
+    format_provider_phase,
     provider_activity_fields,
     provider_outcomes_in,
     read_first_stream_text_in,
@@ -319,7 +321,8 @@ def format_watch_record(record):
         if "instance" in record:
             parts.append(f"{record['instance']}:{record['model']}")
         if phase := record.get("provider_phase"):
-            parts.append(f"last observed {phase.replace('_', ' ')}")
+            parts.append(f"last observed {format_provider_phase(phase)}")
+        parts.extend(format_dispatch_timing(record.get("dispatch_timing")))
         if "status_code" in record:
             parts.append(f"HTTP {record['status_code']}")
         elif "exchange" in record:

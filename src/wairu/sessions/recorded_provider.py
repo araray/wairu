@@ -69,12 +69,13 @@ class RecordedProviderAttempt:
 class ProviderObservation:
     """Collect bounded observations for one dispatched model request."""
 
-    def __init__(self, checkpoint, *, first_text=None, prepared_counts=False):
+    def __init__(self, checkpoint, *, first_text=None, prepared_counts=False, started_ns=None):
         self.resolved = None
         self._current = None
         self._checkpoint = checkpoint
         self.first_text = first_text
         self.prepared_counts = prepared_counts
+        self.started_ns = started_ns
         self.routes = deque(maxlen=_LIMIT)
         self.count = 0
         self._wire = HttpProjection()
@@ -97,6 +98,8 @@ class ProviderObservation:
                 "model": fields.get("model"), "outcome": "unconfirmed",
                 "phases": [{"phase": phase, "elapsed_ns": 0}],
             }
+            if self.started_ns is not None:
+                self._current["dispatch_timing"] = {"resolved_ns": monotonic_ns() - self.started_ns}
             self._publish()
             return
         active = self.resolved and self.resolved[0] == identity
@@ -106,7 +109,12 @@ class ProviderObservation:
                     self._wire_capability = fields.get("http_observation")
                     if counts := _prepared_counts(fields, event):
                         self._current["prepared_context"] = counts
-                if self._advance_phase(phase, stamp) or phase == "adapter_entered":
+                advanced = self._advance_phase(phase, stamp)
+                if advanced and phase == "adapter_entered" and "dispatch_timing" in self._current:
+                    self._current["dispatch_timing"] = {
+                        **self._current["dispatch_timing"], "adapter_entered_ns": monotonic_ns() - self.started_ns,
+                    }
+                if advanced or phase == "adapter_entered":
                     self._publish()
             return
         route = {
@@ -119,6 +127,8 @@ class ProviderObservation:
                 route["phases"] = self._current["phases"]
             if "prepared_context" in self._current:
                 route["prepared_context"] = self._current["prepared_context"]
+            if "phases" in route and "dispatch_timing" in self._current:
+                route["dispatch_timing"] = self._current["dispatch_timing"]
         if "status_code" in fields:
             route["status_code"] = fields["status_code"]
         if active:
@@ -182,6 +192,18 @@ def _without_transfer(route):
     return {key: value for key, value in route.items() if key != "http_transfers"} if "http_transfers" in route else route
 
 
+def _valid_dispatch_timing(timing, phases):
+    if not isinstance(timing, dict) or not {"resolved_ns"} <= timing.keys() <= {"resolved_ns", "adapter_entered_ns"}:
+        return False
+    observed = "adapter_entered_ns" in timing
+    return (
+        all(type(value) is int and 0 <= value < 2**63 for value in timing.values())
+        and bool(phases)
+        and observed == any(row["phase"] == "adapter_entered" for row in phases)
+        and (not observed or timing["resolved_ns"] <= timing["adapter_entered_ns"])
+    )
+
+
 def _valid_prepared_counts(value):
     return (isinstance(value, dict) and bool(value) and value.keys() <= _PREPARED_COUNTS
             and all(type(count) is int and 0 <= count < 2**63 for count in value.values()))
@@ -208,7 +230,7 @@ def _valid_route(route):
     return (
         isinstance(route, dict)
         and required <= route.keys() <= required | {
-            "duration_ns", "status_code", "http", "phases", "prepared_context", "http_transfers",
+            "duration_ns", "status_code", "http", "phases", "prepared_context", "http_transfers", "dispatch_timing",
         }
         and all(isinstance(route[key], str) and _LABEL.fullmatch(route[key]) and "://" not in route[key]
                 for key in ("instance", "model"))
@@ -219,6 +241,7 @@ def _valid_route(route):
         and ("http_transfers" not in route or valid_wire_transfers(route["http_transfers"], route.get("http")))
         and ("prepared_context" not in route or _valid_prepared_counts(route["prepared_context"]))
         and ("phases" not in route or _valid_phases(route["phases"], route.get("duration_ns"), route["outcome"]))
+        and ("dispatch_timing" not in route or _valid_dispatch_timing(route["dispatch_timing"], route.get("phases")))
     )
 
 
@@ -357,7 +380,7 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
         ))
 
     observation = ProviderObservation(checkpoint, first_text=first_text if start_kind == "attempt.started" else None,
-                                      prepared_counts=prepared_counts)
+                                      prepared_counts=prepared_counts, started_ns=started_ns)
     token = _active.set(observation)
     failure = None
     try:
@@ -447,9 +470,13 @@ def _record(journal, workspace, turn_id, sequence, result, *, category="coding",
     failure = result.get("failure")
     serialized = json.dumps({
         **{key: value for key, value in result.items() if key not in ("failure", "routes")},
-        "routes": [_without_transfer(route) for route in result["routes"]],
+        "routes": [{key: value for key, value in route.items() if key not in ("http_transfers", "dispatch_timing")}
+                   for route in result["routes"]],
     })
-    transfers = [route.get("http_transfers") for route in result["routes"]]
+    evidence_rows = (
+        ("wire_transfers", [route.get("http_transfers") for route in result["routes"]]),
+        ("dispatch_timing", [route.get("dispatch_timing") for route in result["routes"]]),
+    )
     # A workflow can reuse its step start after an interrupted, unadmitted send.
     # The coordinator holds its workflow lease through observation publication.
     reusable = category == "workflow" and start_kind == "step.started"
@@ -474,12 +501,18 @@ def _record(journal, workspace, turn_id, sequence, result, *, category="coding",
                 WHERE ? OR CASE WHEN json_valid(coding_provider_outcomes.result)
                     THEN json_type(coding_provider_outcomes.result, '$.capture_open')='true' ELSE 0 END
             """, (serialized, turn_id, workspace, category, sequence, start_kind, reusable))
-            if saved.rowcount and any(transfers):
-                if not _has_outcome_column(db, "wire_transfers"):
-                    db.execute("ALTER TABLE coding_provider_outcomes ADD COLUMN wire_transfers TEXT")
-                evidence = json.dumps({"basis": sha256(serialized.encode()).hexdigest(), "routes": transfers})
-                db.execute("UPDATE coding_provider_outcomes SET wire_transfers=? WHERE turn_id=? AND attempt_seq=?",
-                           (evidence, turn_id, sequence))
+            if saved.rowcount:
+                basis = sha256(serialized.encode()).hexdigest()
+                columns = {row["name"] for row in db.execute("PRAGMA table_info(coding_provider_outcomes)")}
+                for column, values in evidence_rows:
+                    recorded = any(values)
+                    if column not in columns:
+                        if not recorded:
+                            continue
+                        db.execute(f"ALTER TABLE coding_provider_outcomes ADD COLUMN {column} TEXT")
+                    evidence = json.dumps({"basis": basis, "routes": values}) if recorded else None
+                    db.execute(f"UPDATE coding_provider_outcomes SET {column}=? WHERE turn_id=? AND attempt_seq=?",
+                               (evidence, turn_id, sequence))
             if saved.rowcount and (failure or (reusable and not result.get("capture_open"))):
                 # Store diagnoses alongside the original route payload so previous builds can still read it.
                 column = _has_outcome_column(db, "failure")
@@ -534,12 +567,19 @@ def _read_outcome(row, attempt_sequence, step):
     columns = row.keys()
     raw = row["result"]
     result = _decode_outcome(raw, attempt_sequence, step, row["failure"] if "failure" in columns else None)
-    if result is not None and "wire_transfers" in columns and row["wire_transfers"] is not None:
-        _attach_transfers(result, raw, row["wire_transfers"])
+    if result is not None:
+        if "wire_transfers" in columns:
+            for route, values in _evidence_items(result, raw, row["wire_transfers"]):
+                if valid_wire_transfers(values, route.get("http")):
+                    route["http_transfers"] = values
+        if "dispatch_timing" in columns:
+            for route, values in _evidence_items(result, raw, row["dispatch_timing"]):
+                if _valid_dispatch_timing(values, route.get("phases")):
+                    route["dispatch_timing"] = values
     return result
 
 
-def _attach_transfers(result, raw, evidence):
+def _evidence_items(result, raw, evidence):
     if not isinstance(raw, str) or not isinstance(evidence, str) or len(evidence) > 32_768:
         return
     try:
@@ -547,11 +587,9 @@ def _attach_transfers(result, raw, evidence):
     except (ValueError, RecursionError):
         return
     if (not isinstance(payload, dict) or payload.get("basis") != sha256(raw.encode()).hexdigest()
-            or not isinstance(transfers := payload.get("routes"), list) or len(transfers) != len(result["routes"])):
+            or not isinstance(values := payload.get("routes"), list) or len(values) != len(result["routes"])):
         return
-    for route, rows in zip(result["routes"], transfers, strict=True):
-        if valid_wire_transfers(rows, route.get("http")):
-            route["http_transfers"] = rows
+    yield from zip(result["routes"], values, strict=True)
 
 
 def _decode_outcome(raw, attempt_sequence, step, raw_failure=None):
@@ -812,6 +850,8 @@ def provider_activity_fields(summary):
               "instance": route["instance"], "model": route["model"]}
     if phases := route.get("phases"):
         fields["provider_phase"] = phases[-1]["phase"]
+    if timing := route.get("dispatch_timing"):
+        fields["dispatch_timing"] = timing
     if context := route.get("prepared_context"):
         fields["prepared_context"] = context
     if http := route.get("http"):
@@ -838,6 +878,15 @@ def format_prepared_context(context):
 
 def format_provider_phase(phase):
     return _PHASE_LABELS[phase]
+
+
+def format_dispatch_timing(timing):
+    if not timing:
+        return []
+    parts = [f"dispatch to route {format_elapsed_us(timing['resolved_ns'] // 1_000)}"]
+    if "adapter_entered_ns" in timing:
+        parts.append(f"dispatch to adapter {format_elapsed_us(timing['adapter_entered_ns'] // 1_000)}")
+    return parts
 
 
 def valid_provider_outcome(result, *, attempt_sequence, step):

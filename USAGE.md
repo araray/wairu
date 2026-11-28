@@ -8998,6 +8998,14 @@ of that wait. The settled receipt still supplies the outcome. These samples
 carry no request or response text, require no trace file, and do not replay.
 Swarm workers emit `swarm.model.progress` with their own worker-turn ID.
 
+`dispatch_timing.resolved_ns` and `dispatch_timing.adapter_entered_ns` are
+local monotonic offsets from the recorded model dispatch. They mark the
+observed route resolution and entry to the adapter. The adapter field is
+present only after that boundary. Dispatch to adapter can include session
+loading, context preparation, routing and admission. Compare it with
+the separate HTTP and first visible text measurements when diagnosing a wait.
+For a fallback, each route's offset uses the original dispatch as its origin.
+
 `http_transfer` reports the buffered request size, observed response bytes
 and fragments, and measured times from the request to headers or the first
 observed body sample. Available fields depend on the adapter's observations.
@@ -9008,7 +9016,8 @@ visible assistant text has its own timing.
 In recorded Lite AVUI chat, the activity line shows the current request's
 age, HTTP status and bytes received as observations arrive. Open `/status`
 during the request to see the journal step and sequence, route, phase,
-first visible text, prepared input counts and HTTP transfer measurements.
+dispatch timings, first visible text, prepared input counts and HTTP transfer
+measurements.
 Trace context and retained request text remain available through the private
 trace inspector when enabled.
 

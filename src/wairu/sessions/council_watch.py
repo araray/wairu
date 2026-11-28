@@ -11,7 +11,12 @@ from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
 from wairu.sessions.council_trace_watch import CouncilTraceWatch
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.recorded_http import format_wire_transfer
-from wairu.sessions.recorded_provider import provider_activity_fields, provider_outcomes_for_turn_in
+from wairu.sessions.recorded_provider import (
+    format_dispatch_timing,
+    format_provider_phase,
+    provider_activity_fields,
+    provider_outcomes_for_turn_in,
+)
 from wairu.sessions.trace_council_timeline import COUNCIL_LABELS, CouncilTimeline
 
 
@@ -161,7 +166,8 @@ def format_council_watch(snapshot):
         if "model" in row:
             details.append(f"{row['instance']}:{row['model']}")
         if "provider_phase" in row:
-            details.append(row["provider_phase"].replace("_", " "))
+            details.append(format_provider_phase(row["provider_phase"]))
+        details.extend(format_dispatch_timing(row.get("dispatch_timing")))
         if "exchange" in row:
             details.append(f"exchange {row['exchange']}")
         if "status_code" in row:
