@@ -4,16 +4,29 @@ from __future__ import annotations
 
 import os
 import stat
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from wairu.sessions.trace import _RECORD_LIMIT, TracePrefix, TraceProjection
+from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_export import _PREFIXES
 from wairu.sessions.trace_liveness import writer_lock_held
 from wairu.sessions.trace_timing import TraceTiming
 
 _RECORDS_PER_POLL = 256
+_FOLLOW_SCHEMA = "wairu.trace.follow.v1"
+_FOLLOW_NUMBERS = (
+    "elapsed_ns", "unix_time_ns", "attempt", "step", "journal_seq", "instruction_sequence", "pressure_sequence",
+    "retry_sequence",
+    "call", "proposal_sequence", "approval_sequence", "effect_sequence", "schemas", "feedback", "staged",
+    "first_stream_text_at_ns", "dropped", "exit_code", "round", "seat", "brief_revision", "route_ordinal",
+    "observation_sequence", "observed_ns", "dropped_before", "messages", "tools", "prompt_tokens",
+    "completion_tokens", "cached_prompt_tokens", "chunks", "status_code", "required_input_tokens",
+    "available_input_tokens", "http_sequence", "http_dropped_before", "http_elapsed_ns", "exchange", "byte_count",
+    "fragments",
+)
 
 
 class TraceSourceChanged(ValueError):
@@ -71,12 +84,13 @@ class TraceFollowUpdate:
 class TraceFollower:
     """Keep one projection and byte cursor, with only a short-lived read descriptor."""
 
-    def __init__(self, path: Path, *, binding: TraceBinding | None = None):
+    def __init__(self, path: Path, *, binding: TraceBinding | None = None, include_context=True, on_record=None):
         try:
             self.path = path.expanduser().absolute()
         except RuntimeError as exc:
             raise ValueError("Could not expand the trace path") from exc
-        self.projection = TraceProjection(include_context=True)
+        self.projection = TraceProjection(include_context=include_context)
+        self.on_record = on_record
         self.prefix = TracePrefix()
         self.timing = TraceTiming()
         self.binding = binding
@@ -89,7 +103,7 @@ class TraceFollower:
         self.published_sequence: int | None = None
         self.published_timing = False
 
-    def poll(self, *, include_timing=False) -> TraceFollowUpdate:
+    def poll(self, *, include_timing=False, include_report=True) -> TraceFollowUpdate:
         with open_capture(self.path, binding=self.binding) as (stream, info):
             identity = (info.st_dev, info.st_ino)
             if self.identity is None:
@@ -109,7 +123,7 @@ class TraceFollower:
             state = self._state(stream)
         report = None
         timed = include_timing or state in ("closed", "interrupted")
-        if self.published_sequence != self.projection.seq or (timed and not self.published_timing):
+        if include_report and (self.published_sequence != self.projection.seq or (timed and not self.published_timing)):
             report = self.projection.snapshot()
             if timed:
                 self.timing.augment(report)
@@ -136,6 +150,8 @@ class TraceFollower:
                 self.header = raw
             self.tail = self.offset, raw
             self.offset += len(raw)
+            if self.on_record is not None:
+                self.on_record(row)
         return self.offset < extent
 
     def _state(self, stream):
@@ -156,3 +172,63 @@ class TraceFollower:
 def start_trace_follow(path: Path, *, binding: TraceBinding | None = None) -> tuple[TraceFollower, TraceFollowUpdate]:
     follower = TraceFollower(path, binding=binding)
     return follower, follower.poll()
+
+
+def _follow_record(row, projection):
+    kind = row["kind"]
+    frame = {"schema": _FOLLOW_SCHEMA, "type": kind, "trace_seq": row["seq"], **{
+        key: row[key] for key in _FOLLOW_NUMBERS if type(row.get(key)) is int
+    }}
+    if isinstance(tool := row.get("tool"), str) and (tool in PUBLIC_TOOLS or tool == "other"):
+        frame["tool"] = tool
+    if kind == "run.started":
+        frame.update({key: value for key, value in (
+            ("run_id", projection.run_id), ("turn_id", projection.turn_id), ("council_id", projection.council_id),
+            ("worker", projection.worker),
+        ) if value is not None})
+    elif kind == "provider.observation":
+        frame.update({key: row[key] for key in (
+            "provider_request", "provider_attempt", "provider", "configured_instance", "model", "reported_model",
+            "requested_pool", "phase", "outcome", "streaming", "http_observation",
+        ) if key in row})
+        if source := row.get("required_context_source_v2", row.get("required_context_source")):
+            frame["required_context_source"] = source
+        if "context_manifest" in row:
+            frame["context"] = projection.provider_projection.attempts[row["provider_attempt"]]["context"]
+    elif kind == "provider.transport":
+        frame.update({key: row[key] for key in (
+            "provider_request", "provider_attempt", "http_phase", "outcome", "endpoint", "content_encoding",
+            "response_mode",
+        ) if key in row})
+    return frame
+
+
+def follow_trace(path, emit, *, stopped=None):
+    """Emit each validated trace record's metadata as it becomes available."""
+    def observe(row):
+        emit(_follow_record(row, follower.projection))
+
+    follower = TraceFollower(path, include_context=False, on_record=observe)
+    state = None
+    while True:
+        final_poll = stopped is not None and stopped.is_set()
+        try:
+            update = follower.poll(include_report=False)
+        except FileNotFoundError:
+            if stopped is None or follower.identity is not None:
+                raise
+        else:
+            if update.state != state:
+                state = update.state
+                emit({"schema": _FOLLOW_SCHEMA, "type": "trace.state", "state": state,
+                      "through_trace_seq": follower.projection.seq})
+            if update.terminal:
+                return
+            if follower.backlog:
+                continue
+        if final_poll:
+            return
+        if stopped is not None:
+            stopped.wait(.2)
+        else:
+            time.sleep(.2)

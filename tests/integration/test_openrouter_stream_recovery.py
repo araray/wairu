@@ -278,7 +278,7 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
             env, profile = configure(tmp_path, f"http://127.0.0.1:{server.server_port}", "openrouter", "native")
             launch = [str(entry), "--config", str(profile), "run", "--session", "owner",
                       "--provider", "openrouter", "--model", MODEL, "--trace-dir", str(captures),
-                      "--trace-http-bodies", "1"]
+                      "--trace-context", "--trace-http-bodies", "1"]
             with monkeypatch.context() as workspace_environment, Peer(
                 launch, env, workspace, 60, tmp_path / "held.log",
             ) as peer:
@@ -299,13 +299,38 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
                             break
                     assert peer.process.poll() is None and time.monotonic() < deadline
                     time.sleep(0.01)
-                peer.kill()
+                observed = tmp_path / "trace-live.jsonl"
+                command = [str(entry), "--config", str(profile), "trace", "follow", str(capture)]
+                with observed.open("wb") as output, subprocess.Popen(
+                    command, cwd=workspace, env=env, stdout=output, stderr=subprocess.PIPE,
+                ) as follower:
+                    try:
+                        deadline = time.monotonic() + 15
+                        while '"state": "following"' not in observed.read_text():
+                            assert follower.poll() is None and time.monotonic() < deadline
+                            time.sleep(.025)
+                        live = [json.loads(line) for line in observed.read_text().splitlines()]
+                        [prepared] = [row for row in live if row.get("phase") == "adapter_entered"]
+                        [headers] = [row for row in live if row.get("http_phase") == "headers"]
+                        assert prepared["context"]["messages"]["total"] >= 2
+                        assert headers["status_code"] == 200 and headers["provider_attempt"] == prepared["provider_attempt"]
+                        peer.kill()
+                        assert follower.wait(timeout=10) == 0, follower.stderr.read()
+                    finally:
+                        if follower.poll() is None:
+                            follower.kill()
         finally:
             release.set()
             server.shutdown()
             thread.join()
 
     [capture] = captures.glob("*.jsonl")
+    frames = [json.loads(line) for line in observed.read_text().splitlines()]
+    assert frames[-1]["type"] == "trace.state" and frames[-1]["state"] == "interrupted"
+    assert frames[-1]["through_trace_seq"] == max(row.get("trace_seq", 0) for row in frames)
+    assert all(row["schema"] == "wairu.trace.follow.v1" for row in frames)
+    assert all(private not in observed.read_text() for private in (replacement.KEY, replacement.PROMPT, answer))
+    assert not any({"fingerprint", "context_manifest"} & row.keys() for row in frames)
     report = inspect_trace(capture)
     assert not report["closed"]
     [exchange] = inspect_http(report, "1")["exchanges"]

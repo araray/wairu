@@ -3662,6 +3662,14 @@ whether the writer is active, closed, interrupted, or unavailable. Older files
 with an open capture can show **writer status unknown**. Esc stops following
 and returns to the current turn.
 
+From another terminal, `wairu trace follow FILE` emits versioned JSONL as the
+capture grows. The stream includes request and tool boundaries, prepared context
+counts, provider phases, and observed HTTP statuses and byte counts. Join
+provider and HTTP events by `provider_attempt`, and order capture records by
+`trace_seq`. A `trace.state` frame reports a sealed close or interrupted
+writer. Prompt text and wire bodies remain available through the original
+private evidence tools when captured.
+
 The browser opens both private and shareable traces. In a shareable report the
 routes have anonymous numbers and prepared-context comparisons are unavailable.
 A private effect link opens the exact receipt in the current workspace journal.

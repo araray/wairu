@@ -578,7 +578,7 @@ def trace(
     counterexample: str | None = typer.Option(None, "--counterexample", help="Counterexample or test for a trace note."),
     evidence: list[str] = typer.Option(None, "--evidence", help="Additional attempt cited by a trace note. Repeat as needed."),
 ) -> None:
-    """Inspect a trace, join captures of a recorded turn or council, or export shareable evidence."""
+    """Follow, inspect, compare, or export native trace evidence."""
     import json
     import sqlite3
 
@@ -674,6 +674,13 @@ def trace(
         if action == "show" and left is None and right is None:
             summary = read_trace_report(path)
             typer.echo(format_trace_report(summary) if tree else json.dumps(summary, indent=2))
+        elif action == "follow" and left is None and right is None and not tree:
+            from wairu.sessions.trace_follow import follow_trace
+
+            try:
+                follow_trace(path, lambda frame: typer.echo(json.dumps(frame, ensure_ascii=True, allow_nan=False)))
+            except KeyboardInterrupt:
+                raise typer.Exit(130) from None
         elif action == "timing" and left is None and right is None:
             from wairu.sessions.trace_timing import format_trace_timing, inspect_trace_timing
 
@@ -729,7 +736,7 @@ def trace(
             timeline = inspect_local_timeline(paths, turn_id=turn_id)
             typer.echo(format_timeline(timeline) if tree else json.dumps(timeline, indent=2))
         else:
-            raise ValueError("Choose a trace action such as show, timing, metrics, find, diff, loops, timeline, or export.")
+            raise ValueError("Choose a trace action such as show, follow, timing, metrics, find, diff, loops, or timeline.")
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
