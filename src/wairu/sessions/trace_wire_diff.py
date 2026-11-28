@@ -1,4 +1,4 @@
-"""Compare two explicitly selected, completely retained wire requests."""
+"""Inspect and compare explicitly selected, completely retained wire requests."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import time
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
 from difflib import SequenceMatcher
-from itertools import chain
+from itertools import islice
 from pathlib import Path
 
 from wairu.sessions.trace_bodies import _load_http_body
@@ -29,13 +29,14 @@ _FIELDS = frozenset({
 })
 _RECEIPT_FIELDS = ("attempt", "exchange", "state", "retained", "observed", "gap")
 WIRE_DIFF_USAGE = "Use trace wire-diff FILE ATTEMPT.EXCHANGE ATTEMPT.EXCHANGE [--against OTHER_FILE]."
+WIRE_TOOLS_USAGE = "Use trace wire-tools FILE ATTEMPT.EXCHANGE."
 
 
-def _selector(text):
+def _selector(text, usage=WIRE_DIFF_USAGE):
     attempt, dot, exchange = text.rpartition(".")
     if not (dot and attempt and len(exchange) <= 2 and exchange.isascii() and exchange.isdecimal()
             and 1 <= int(exchange) <= MAX_EXCHANGES):
-        raise ValueError(WIRE_DIFF_USAGE)
+        raise ValueError(usage)
     return attempt, int(exchange)
 
 
@@ -84,12 +85,16 @@ def _message_label(item):
 
 
 def _tool_label(item):
+    if isinstance(name := _tool_name(item), str):
+        return name if name in PUBLIC_TOOLS else "custom_tool"
+    return "other"
+
+
+def _tool_name(item):
     if isinstance(item, dict):
         function = item.get("function")
-        name = (function if isinstance(function, dict) else item).get("name")
-        if isinstance(name, str):
-            return name if name in PUBLIC_TOOLS else "custom_tool"
-    return "other"
+        return (function if isinstance(function, dict) else item).get("name")
+    return None
 
 
 def _ranges(before, after, label):
@@ -112,25 +117,38 @@ def _ranges(before, after, label):
 
 
 def _tool_markers(messages):
-    for row in messages:
+    for message, row in enumerate(messages, 1):
         if not isinstance(row, dict):
             continue
         if row.get("role") == "tool":
-            yield "result", row.get("tool_call_id"), row
+            yield "result", row.get("tool_call_id"), row, {"message": message}
         if isinstance(calls := row.get("tool_calls"), list):
-            for call in calls:
+            for index, call in enumerate(calls, 1):
                 if isinstance(call, dict):
-                    yield "declaration", call.get("id"), call
-        content = row.get("content")
-        for block in chain((row,), content if isinstance(content, list) else ()):
-            if isinstance(block, dict) and isinstance(kind := block.get("type"), str) and kind in _TOOL_BLOCKS:
-                role, key = _TOOL_BLOCKS[kind]
-                yield role, block.get(key), block
+                    yield "declaration", call.get("id"), call, {"message": message, "tool_calls": index}
+        if isinstance(kind := row.get("type"), str) and kind in _TOOL_BLOCKS:
+            role, key = _TOOL_BLOCKS[kind]
+            yield role, row.get(key), row, {"message": message}
+        if isinstance(content := row.get("content"), list):
+            for index, block in enumerate(content, 1):
+                if isinstance(block, dict) and isinstance(kind := block.get("type"), str) and kind in _TOOL_BLOCKS:
+                    role, key = _TOOL_BLOCKS[kind]
+                    yield role, block.get(key), block, {"message": message, "content": index}
+
+
+def _pair_state(calls, replies):
+    if len(calls) > 1 or len(replies) > 1:
+        return "ambiguous"
+    if not calls:
+        return "missing_call"
+    if not replies:
+        return "missing_result"
+    return "paired" if calls[0][0] < replies[0][0] else "out_of_order"
 
 
 def _tool_pairs(messages):
     declarations, results = defaultdict(list), defaultdict(list)
-    for ordinal, (kind, identifier, value) in enumerate(_tool_markers(messages)):
+    for ordinal, (kind, identifier, value, _) in enumerate(_tool_markers(messages)):
         if isinstance(identifier, str) and identifier:
             target = declarations if kind == "declaration" else results
             target[identifier].append((ordinal, value))
@@ -138,12 +156,12 @@ def _tool_pairs(messages):
     pairs, ambiguous, reversed_order = {}, 0, 0
     for identifier in declarations.keys() | results.keys():
         calls, replies = declarations.get(identifier, ()), results.get(identifier, ())
-        if len(calls) > 1 or len(replies) > 1:
-            ambiguous += 1
-        elif calls and replies:
-            if calls[0][0] < replies[0][0]:
+        match _pair_state(calls, replies):
+            case "ambiguous":
+                ambiguous += 1
+            case "paired":
                 pairs[identifier] = _value_key(calls[0][1]), _value_key(replies[0][1])
-            else:
+            case "out_of_order":
                 reversed_order += 1
     return pairs, {"declarations": sum(map(len, declarations.values())), "results": sum(map(len, results.values())),
                    "pairs": len(pairs), "ambiguous_ids": ambiguous, "out_of_order": reversed_order}
@@ -208,6 +226,107 @@ def inspect_wire_diff(path: Path, left: str, right: str, *, against: Path | None
     sizes = {"before": len(left_bytes), "after": len(right_bytes), "delta": len(right_bytes) - len(left_bytes)}
     return {**report, "state": "compared" if structure is not None else "bytes_only", "bytes": sizes,
             "bytes_equal": left_bytes == right_bytes, **(structure or {})}
+
+
+def _bounded_label(value):
+    return value if isinstance(value, str) and 1 <= len(value) <= 256 and value.isprintable() else None
+
+
+def _advertised_tools(tools):
+    if not isinstance(tools, list):
+        return {"state": "unrecognized_format"}
+    if len(tools) > _ROW_LIMIT:
+        return {"state": "row_limit", "total": len(tools)}
+    return {"state": "observed", "total": len(tools), "entries": [
+        {"position": index, "name": _bounded_label(_tool_name(tool)),
+         "type": _bounded_label(tool.get("type")) if isinstance(tool, dict) else None}
+        for index, tool in enumerate(tools, 1)
+    ]}
+
+
+def _native_tool_sites(messages):
+    if len(messages) > _ROW_LIMIT:
+        return {"state": "row_limit"}
+    sites = list(islice(_tool_markers(messages), _ROW_LIMIT + 1))
+    if len(sites) > _ROW_LIMIT:
+        return {"state": "row_limit"}
+    groups, unidentified = {}, []
+    for ordinal, (kind, identifier, block, coordinates) in enumerate(sites):
+        site = coordinates if kind == "result" else {**coordinates, "name": _bounded_label(_tool_name(block))}
+        if not isinstance(identifier, str) or not identifier:
+            unidentified.append({"kind": kind, **site})
+            continue
+        group = groups.setdefault(identifier, {"declaration": [], "result": []})
+        group[kind].append((ordinal, site))
+    entries = []
+    for identifier, group in groups.items():
+        calls, replies = group["declaration"], group["result"]
+        entries.append({"call_id": _bounded_label(identifier), "state": _pair_state(calls, replies),
+                        "calls": [site for _, site in calls], "results": [site for _, site in replies]})
+    return {"state": "observed", "counts": dict(Counter(row["state"] for row in entries)),
+            "entries": entries, "unidentified": unidentified}
+
+
+def inspect_wire_tools(path: Path, selector: str):
+    """Inspect the catalog and native tool sites of one verified retained request."""
+    attempt, exchange = _selector(selector, WIRE_TOOLS_USAGE)
+    receipt, data = _load_http_body(path, attempt, exchange, "request")
+    report = {"schema": "wairu.trace.wire-tools.v1", **{
+        key: receipt[key] for key in ("attempt", "exchange", "state", "expires_at")
+    }}
+    if receipt["state"] != "complete":
+        return report
+    try:
+        parsed = _request(data)
+    except (ValueError, RecursionError, InvalidOperation):
+        parsed = None
+    if parsed is not None:
+        body, field, messages = parsed
+        catalog = _advertised_tools(body.get("tools", []))
+        history = _native_tool_sites(messages)
+    if time.time() >= receipt["expires_at"]:
+        return {**report, "state": "expired"}
+    if parsed is None:
+        return {**report, "state": "unrecognized_format"}
+    return {**report, "state": "readable", "message_field": field, "message_count": len(messages),
+            "catalog": catalog, "history": history}
+
+
+def format_wire_tools(report):
+    lines = [f"Retained wire tools · attempt {report['attempt']} · exchange {report['exchange']}"]
+    if report["state"] != "readable":
+        return "\n".join([*lines, f"Request evidence · {report['state'].replace('_', ' ')}"])
+    catalog, history = report["catalog"], report["history"]
+    if catalog["state"] == "observed":
+        lines.append(f"Advertised tools · {catalog['total']}")
+        for row in catalog["entries"]:
+            label = json.dumps(row["name"] or row["type"]) if row["name"] or row["type"] else "unlabeled"
+            lines.append(f"  {row['position']}. {label}")
+    else:
+        lines.append(f"Advertised tools · {catalog['state'].replace('_', ' ')}")
+    if history["state"] != "observed":
+        lines.append(f"Native tool history · {history['state'].replace('_', ' ')}")
+        return "\n".join(lines)
+
+    def position(site):
+        if "content" in site:
+            return f"{site['message']}.content.{site['content']}"
+        if "tool_calls" in site:
+            return f"{site['message']}.tool_calls.{site['tool_calls']}"
+        return str(site["message"])
+
+    lines.append(f"Native tool history · {report['message_count']} {report['message_field']} rows")
+    for row in history["entries"]:
+        identity = json.dumps(row["call_id"]) if row["call_id"] else "ID withheld"
+        calls = ", ".join(position(site) + (f" {json.dumps(site['name'])}" if site["name"] else "")
+                          for site in row["calls"])
+        results = ", ".join(map(position, row["results"]))
+        lines.append(f"  {identity} · {row['state'].replace('_', ' ')} · calls {calls or 'none'} · results {results or 'none'}")
+    for site in history["unidentified"]:
+        lines.append(f"  {position(site)} · {site['kind']} without a call ID")
+    if not history["entries"] and not history["unidentified"]:
+        lines.append("  No native tool calls or results")
+    return "\n".join(lines)
 
 
 def format_wire_diff(report):

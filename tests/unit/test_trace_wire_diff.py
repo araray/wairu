@@ -71,12 +71,32 @@ def test_wire_diff_keeps_the_call_while_identifying_changed_feedback(tmp_path, m
     text = trace_wire_diff.format_wire_diff(comparison)
     assert "Native tool pairs · 1 → 1" in text
     assert "private" not in json.dumps(comparison) and "private" not in text
+    inventory = trace_wire_diff.inspect_wire_tools(path, "2.1")
+    assert inventory["state"] == "readable" and inventory["message_field"] == field
+    assert inventory["catalog"]["entries"] == [{"position": 1, "name": "private-tool", "type": None}]
+    [pair] = inventory["history"]["entries"]
+    assert pair["state"] == "paired" and pair["call_id"] == identifier
+    expected_call = {"message": 2, "name": "run_command"}
+    expected_result = {"message": 3}
     if api == "chat":
+        expected_call["tool_calls"] = 1
+    elif api == "messages":
+        expected_call["content"] = expected_result["content"] = 1
+    assert pair["calls"] == [expected_call] and pair["results"] == [expected_result]
+    assert "private args" not in json.dumps(inventory) and "private verbose feedback" not in json.dumps(inventory)
+    if api == "chat":
+        calls.clear()
         result = CliRunner().invoke(app, ["trace", "wire-diff", str(path), "2.1", "1.2", "--against",
                                           str(continuation), "--tree"])
         assert result.exit_code == 0 and result.output.strip() == text
         assert inspect_trace_command(shlex.join(["wire-diff", str(path), "2.1", "1.2", "--against",
                                                  str(continuation)])) == text
+        args = ["wire-tools", str(path), "2.1"]
+        expected = trace_wire_diff.format_wire_tools(inventory)
+        result = CliRunner().invoke(app, ["trace", *args, "--tree"])
+        assert result.exit_code == 0 and result.output.strip() == expected
+        calls.clear()
+        assert inspect_trace_command(shlex.join(args)) == expected
 
 
 def test_byte_equality_and_structure_preserve_json_numbers_and_object_order(tmp_path, monkeypatch):
@@ -113,3 +133,38 @@ def test_unknown_partial_expired_and_ambiguous_requests_have_bounded_evidence(tm
     assert trace_wire_diff._compare_pairs([{}] * 513, []) == {"state": "row_limit"}
     with pytest.raises(ValueError, match=r"ATTEMPT\.EXCHANGE"):
         trace_wire_diff.inspect_wire_diff(path, "1.0", "1.2")
+
+
+def test_wire_tools_reports_missing_duplicate_reversed_and_unidentified_calls(tmp_path, monkeypatch):
+    def call(identifier):
+        return {"type": "function_call", "call_id": identifier, "name": "private-function"}
+
+    def result(identifier):
+        return {"type": "function_call_output", "call_id": identifier, "output": "private output"}
+
+    request = {"input": [
+        result("orphan"), call("missing"), result("reversed"), call("reversed"),
+        call("duplicate"), call("duplicate"), result("duplicate"), call(None),
+        call("control\x1b"), result("control\x1b"),
+    ], "tools": [{"name": f"tool-{index}"} for index in range(27)]}
+    raw = json.dumps(request).encode()
+    path = tmp_path / "capture"
+    _loader(monkeypatch, raw, raw)
+    inventory = trace_wire_diff.inspect_wire_tools(path, "1.1")
+    assert inventory["catalog"]["entries"][14]["name"] == "tool-14" and inventory["catalog"]["total"] == 27
+    history = inventory["history"]
+    assert history["counts"] == {"missing_call": 1, "missing_result": 1, "out_of_order": 1, "ambiguous": 1, "paired": 1}
+    assert history["unidentified"] == [{"kind": "declaration", "name": "private-function", "message": 8}]
+    assert history["entries"][-1]["call_id"] is None
+    text = trace_wire_diff.format_wire_tools(inventory)
+    assert "ID withheld · paired" in text and "private output" not in text
+
+    huge = json.dumps({"messages": [{"tool_calls": [{"id": "x"}] * 513}], "tools": [{}] * 513}).encode()
+    _loader(monkeypatch, huge, huge)
+    limited = trace_wire_diff.inspect_wire_tools(path, "1.1")
+    assert limited["catalog"] == {"state": "row_limit", "total": 513}
+    assert limited["history"] == {"state": "row_limit"}
+
+    _loader(monkeypatch, raw, raw, expires_at=0)
+    late = trace_wire_diff.inspect_wire_tools(path, "1.1")
+    assert late["state"] == "expired" and "history" not in late and "catalog" not in late

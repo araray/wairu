@@ -1184,6 +1184,16 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
 
             return format_wire_diff(inspect_wire_diff(Path(path).expanduser(), left, right, against=against))
         return format_context_diff(inspect_context_diff(Path(path).expanduser(), left, right, against=against))
+    if parts[:1] == ["wire-tools"]:
+        from wairu.sessions.trace_wire_diff import (
+            WIRE_TOOLS_USAGE,
+            format_wire_tools,
+            inspect_wire_tools,
+        )
+
+        if len(parts) != 3:
+            raise ValueError(WIRE_TOOLS_USAGE)
+        return format_wire_tools(inspect_wire_tools(Path(parts[1]).expanduser(), parts[2]))
     if parts[:1] == ["tools"]:
         from wairu.sessions.trace_tools import format_tool_surfaces, inspect_tool_surfaces
 

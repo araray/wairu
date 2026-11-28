@@ -1132,6 +1132,15 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     assert wire["state"] == "compared" and wire["tool_pairs"]["added_pairs"] == 1
     assert (wire["bytes"]["before"], wire["bytes"]["after"]) == tuple(map(len, sends.raw_requests))
     assert secret not in json.dumps(wire) and "example.py" not in json.dumps(wire)
+    inventory = cli(["trace", "wire-tools", str(trace), "2.1"])
+    body = json.loads(sends.raw_requests[1])
+    assert [row["name"] for row in inventory["catalog"]["entries"]] == [
+        declaration["function"]["name"] for declaration in body["tools"]
+    ]
+    [pair] = inventory["history"]["entries"]
+    assert pair["call_id"] == "edit-1" and pair["state"] == "paired"
+    assert pair["calls"][0]["name"] == "patch_file" and pair["calls"][0]["message"] < pair["results"][0]["message"]
+    assert secret not in json.dumps(inventory) and "example.py" not in json.dumps(inventory)
     rows = list(default_journal().replay(str(root), "coding", turn))
     assert any(row["kind"] == "tool.result" and row["body"]["result"]["tool_name"] == "patch_file" for row in rows)
 
@@ -1160,6 +1169,7 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     shutil.copy(trace, copy)
     assert cli(["trace", "body", str(copy), "1", "1", "--direction", "request"])["state"] == "different_trace"
     assert inspect_retained_prompt(copy, "1", 1, expected_run=run)["state"] == "different_trace"
+    assert cli(["trace", "wire-tools", str(copy), "2.1"])["state"] == "different_trace"
     sibling = root / "other-workspace"
     sibling.mkdir()
     with monkeypatch.context() as current:
@@ -1173,6 +1183,7 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     monkeypatch.setattr(trace_bodies, "time", SimpleNamespace(time=lambda: expires + 1))
     assert cli([*body, "request"])["state"] == "expired"
     assert inspect_retained_prompt(trace, "1", 1, expected_run=run)["state"] == "expired"
+    assert cli(["trace", "wire-tools", str(trace), "2.1"])["state"] == "expired"
     assert cli(["trace", "prune-bodies"]) == {"remaining_runs": 0, "removed_runs": 1}
     assert cli(["trace", "http", str(trace), "1"])["status"] == "observed"
     assert list(default_journal().replay(str(root), "coding", turn)) == rows

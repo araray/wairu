@@ -4248,6 +4248,23 @@ ordered message and tool schema ranges, and continuity of native tool
 declarations and results. It requires two complete retained requests.
 Use `trace prompt FILE ATTEMPT EXCHANGE` to read a selected request's text.
 
+### Inspect the tools in one retained request
+
+Select a request with the attempt and exchange numbers from `trace http`,
+`trace find`, or the watch. Run from the workspace that retained the request.
+
+```sh
+wairu trace wire-tools capture.jsonl 2.1 --tree
+```
+
+Use `/trace wire-tools FILE ATTEMPT.EXCHANGE` in either composer. The private
+view lists the advertised tools in request order, including extension tool
+names. It shows where each native call and its result occur in the wire
+messages, keyed by the provider call ID. Duplicate IDs, missing counterparts,
+and results before their calls get separate states. The view shows names,
+IDs and positions. Use the private body inspector when you need payload bytes.
+Request retention, expiry and workspace checks apply to every read.
+
 ### Export a shareable trace
 
 ```sh
