@@ -8,7 +8,12 @@ import pytest
 
 from tests.unit.test_trace import write_provider_trace
 from wairu.sessions.trace import TraceProjection, TraceRecorder, inspect_trace
-from wairu.sessions.trace_follow import TraceFollower, TraceMetadataFollower, TraceSourceChanged
+from wairu.sessions.trace_follow import (
+    TraceBinding,
+    TraceFollower,
+    TraceMetadataFollower,
+    TraceSourceChanged,
+)
 from wairu.sessions.trace_http import HTTP_KIND
 from wairu.sessions.trace_liveness import WRITER_LOCK, hold_writer_lock
 from wairu.sessions.trace_timing import inspect_trace_timing
@@ -184,3 +189,22 @@ async def test_council_watch_drains_one_extent_and_rejects_a_wrong_receipt_and_r
     watch_council(journal, workspace, writer.id, frames.append, once=True, recorded_captures=True)
     [snapshot, replaced] = frames
     assert replaced["type"] == "watch.trace_state" and replaced["state"] == "unavailable"
+
+
+def test_model_trace_binding_refuses_changed_step_on_the_same_file(tmp_path):
+    path = tmp_path / "model.jsonl"
+    scope = {"workflow": "f" * 32, "call_id": "c" * 32, "step": "evaluate:1",
+             "approval_sequence": 8, "start_sequence": 11}
+    recorder = TraceRecorder(path, provider_attempts=True, workflow_model=scope)
+    run, device, inode = recorder.capture_identity()
+    with recorder.attempt(schemas=0, feedback=0, staged=0):
+        recorder.provider_options(lambda: None, attempt=1)
+    recorder.close(0)
+    binding = TraceBinding(run, None, device, inode, workflow_model=scope)
+    frames = []
+    assert TraceMetadataFollower(path, frames.append, binding=binding).poll_metadata().terminal
+    assert frames[0]["workflow_model"] == scope
+    # Keep the file identity and change only its claimed workflow step.
+    path.write_bytes(path.read_bytes().replace(b'"evaluate:1"', b'"evaluate:2"'))
+    with pytest.raises(TraceSourceChanged, match="header"):
+        TraceMetadataFollower(path, pytest.fail, binding=binding).poll_metadata()

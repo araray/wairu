@@ -32,8 +32,10 @@ from wairu.host.protocol import HostError
 from wairu.host.workflow_access import LocalWorkflowAccess, SocketWorkflowAccess
 from wairu.sessions.schedule_rules import format_due
 from wairu.sessions.tool_artifacts import ArtifactExpired
+from wairu.sessions.trace_follow import start_trace_follow
 from wairu.sessions.workflow_plan import COUNCIL, PATCH, REVIEW
 from wairu.sessions.workflows import Workflows
+from wairu.tui.trace_browser import TraceBrowser
 from wairu.tui.trace_timeline_view import TraceTimelineView
 
 _STATES = {
@@ -73,6 +75,8 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
         from wairu.sessions.workflow_model_observation import format_workflow_model_activity
 
         lines.extend(format_workflow_model_activity(activity))
+    if record.get("model_trace_available"):
+        lines.append("Press l to open the private model trace.")
     if call := record.get("call_id"):
         lines.append(f"Call {call}")
     if parent := record.get("map_step"):
@@ -183,7 +187,7 @@ class WorkflowInspector(AgentTaskActionService):
         self.run_snapshot: dict | None = None
         self.read_error = False
         self.operation: asyncio.Task | None = None
-        self.timeline: TraceTimelineView | None = None
+        self.timeline: TraceTimelineView | TraceBrowser | None = None
         self.capture_scope = (store.journal, store.workspace) if socket_path is None else None
         self.graph = AgentGraph(WidgetConfig("workflow-steps", tab_index=1))
         self.title = Label("")
@@ -254,6 +258,7 @@ class WorkflowInspector(AgentTaskActionService):
             )
             parent = record.get("map_step") or record.get("program_step")
             label = f"{sid} · {record.get('path') or record['program_path']}" if parent else f"{sid} · {step['tool']}"
+            model_trace = record["call_id"] if self.capture_scope and record.get("model_trace_available") else None
             node = AgentGraphNode(
                 sid,
                 label,
@@ -261,7 +266,7 @@ class WorkflowInspector(AgentTaskActionService):
                 delegated_by=parent,
                 dependencies=tuple(step["needs"]),
                 approval_id=approval,
-                log_link=artifact.get("artifact_id") or (review if step["tool"] == REVIEW else "") or council or "",
+                log_link=artifact.get("artifact_id") or (review if step["tool"] == REVIEW else "") or council or model_trace or "",
                 detail=_step_detail(step, record, roster, council),
             )
             if self.graph.model.node(sid) is None:
@@ -397,6 +402,8 @@ class WorkflowInspector(AgentTaskActionService):
         record = run["steps"][node.task_id]
         if artifact := record.get("artifact"):
             preview = self._open_artifact(node.log_link, artifact["sha256"])
+        elif self.capture_scope and record.get("model_trace_available"):
+            preview = self._open_model_trace(node.task_id, node.log_link)
         else:
             preview = self._open_timeline(node.task_id, node.log_link)
         self.operation = asyncio.create_task(preview)
@@ -405,20 +412,47 @@ class WorkflowInspector(AgentTaskActionService):
     async def _open_timeline(self, step: str, child: str) -> None:
         try:
             evidence = await self.access.timeline(step, child)
-            tree = self.surface.tree
-            if tree is None:
-                return
             view = TraceTimelineView(evidence["report"], self._close_timeline, return_label="Return to workflow",
                                      capture_scope=self.capture_scope)
-            tree.mount(self.surface, view)
-            self.timeline = view
-            self.panel.set_visibility(Visibility.HIDDEN)
-            self.surface.set_tracks([Length.cells(0), Length.fill()])
-            tree.focus_manager.request_focus(view.selection, "workflow-timeline")
+            self._mount_inspection(view)
         except _LOCAL_ERRORS as exc:
             self.feedback.set_text(_visible(f"Cannot inspect step timeline · {exc}"))
         finally:
             self.operation = None
+
+    async def _open_model_trace(self, step: str, call: str) -> None:
+        try:
+            captures = await self.access.model_traces(step, call)
+            for capture in captures:
+                try:
+                    follower, update = await asyncio.to_thread(
+                        start_trace_follow, capture.path, binding=capture.binding,
+                    )
+                except (OSError, ValueError):
+                    continue
+                view = TraceBrowser(
+                    update.report, self.capture_scope[1], self._close_timeline, path=capture.path,
+                    checkpoint=update.checkpoint, close_label="Return to workflow",
+                    follow_state=update.state if not update.terminal else None,
+                )
+                self._mount_inspection(view)
+                if self.timeline is view and not update.terminal:
+                    view.follow(follower)
+                return
+            self.feedback.set_text("Registered model trace unavailable")
+        except _LOCAL_ERRORS as exc:
+            self.feedback.set_text(_visible(f"Cannot inspect model trace · {exc}"))
+        finally:
+            self.operation = None
+
+    def _mount_inspection(self, view):
+        tree = self.surface.tree
+        if tree is not None:
+            tree.mount(self.surface, view)
+            self.timeline = view
+            self.panel.set_visibility(Visibility.HIDDEN)
+            self.surface.set_tracks([Length.cells(0), Length.fill()])
+            tree.focus_manager.request_focus(view.selection, "workflow-inspection")
 
     def _close_timeline(self):
         asyncio.get_running_loop().call_soon(self._restore_workflow)

@@ -260,7 +260,10 @@ def observe_provider_options(method, options, observation: ProviderObservation):
 
                 policy = (AttemptContextPolicy(secrets.token_bytes(32), capture_manifest=observation.prepared_counts,
                                                http_observer=observe_http)
-                          if policy is None else replace(policy, http_observer=observe_http))
+                          if policy is None else replace(
+                              policy, http_observer=observe_http,
+                              capture_manifest=policy.capture_manifest or observation.prepared_counts,
+                          ))
                 attached = True
 
     def observe(event):

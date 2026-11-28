@@ -40,7 +40,13 @@ from wairu.sessions.trace_context import (
     format_preparation_changes,
     manifest_fields,
 )
-from wairu.sessions.trace_council_wire import MAX_WIRE_REQUEST, WIRE_FIELDS, WIRE_FINDINGS, WIRE_PASSAGES, make_wire_probe
+from wairu.sessions.trace_council_wire import (
+    MAX_WIRE_REQUEST,
+    WIRE_FIELDS,
+    WIRE_FINDINGS,
+    WIRE_PASSAGES,
+    make_wire_probe,
+)
 from wairu.sessions.trace_http import (
     HTTP_KIND,
     HttpProjection,
@@ -60,7 +66,11 @@ from wairu.sessions.trace_links import (
 from wairu.sessions.trace_liveness import WRITER_LOCK, hold_writer_lock
 from wairu.sessions.trace_provider import ProviderProjection, provider_fields, validate_scope
 from wairu.sessions.trace_tool_calls import (
-    RECENT_TOOL_CALLS, ToolTraceCall, describe_tool_call, observed_call, tool_call_timings,
+    RECENT_TOOL_CALLS,
+    ToolTraceCall,
+    describe_tool_call,
+    observed_call,
+    tool_call_timings,
     validate_hook_observation,
 )
 from wairu.sessions.trace_worker_inputs import validate_worker_input_basis, worker_input_matches
@@ -171,6 +181,19 @@ def _trace_parameters(target, *, bound=False):
     return frozenset(inspect.signature(inspected).parameters)
 
 
+def _workflow_model_scope(value):
+    fields = {"workflow", "call_id", "step", "approval_sequence", "start_sequence"}
+    if (not isinstance(value, dict) or value.keys() != fields
+            or not all(isinstance(value[key], str) and re.fullmatch(r"[0-9a-f]{32}", value[key])
+                       for key in ("workflow", "call_id"))
+            or not isinstance(step := value["step"], str)
+            or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}(?::[1-9][0-9]{0,2})?", step)
+            or any(type(value[key]) is not int for key in ("approval_sequence", "start_sequence"))
+            or not 1 < value["approval_sequence"] < value["start_sequence"] < 2**63):
+        raise ValueError("Invalid workflow model trace binding")
+    return value.copy()
+
+
 class TraceRecorder:
     """One ordered producer on the host loop and one private file writer."""
 
@@ -182,6 +205,7 @@ class TraceRecorder:
         turn_id: str | None = None,
         council_id: str | None = None,
         worker: dict | None = None,
+        workflow_model: dict | None = None,
         provider_attempts: bool = False,
         trace_context: bool = False,
         trace_http: bool = False,
@@ -192,7 +216,10 @@ class TraceRecorder:
         turn = uuid.UUID(turn_id).hex if turn_id is not None else None
         if turn and council_id is not None:
             raise ValueError("Choose one trace boundary")
+        if workflow_model is not None and (turn or council_id is not None or not provider_attempts):
+            raise ValueError("Workflow model captures require their own provider trace")
         self.council_id = uuid.UUID(council_id).hex if council_id is not None else None
+        self.workflow_model = _workflow_model_scope(workflow_model) if workflow_model is not None else None
         self._turn = turn
         if worker is not None:
             if not turn or not provider_attempts:
@@ -237,15 +264,18 @@ class TraceRecorder:
         self._run = uuid.uuid4().hex
         self._start = time.monotonic_ns()
         self._http_bodies = None
+        boundary = ("workflow_model" if self.workflow_model else "model_council" if self.council_id else
+                    "agent_turn" if agent_turn else "lite_dispatcher")
         header = self._record(
             "run.started",
-            boundary="model_council" if self.council_id else "agent_turn" if agent_turn else "lite_dispatcher",
+            boundary=boundary,
             fidelity="semantic",
             unix_time_ns=unix_time_ns,
             **({"writer_liveness": WRITER_LOCK} if hold_writer_lock(self._file) else {}),
             **({"turn": turn} if turn else {}),
             **({"council": self.council_id} if self.council_id else {}),
             **({"worker": worker} if worker else {}),
+            **({"workflow_model": self.workflow_model} if self.workflow_model else {}),
             **({"context_comparison": True} if trace_context else {}),
             **({"http_bodies": retention} if retention else {}),
         )
@@ -692,7 +722,7 @@ class TraceProjection:
         self.closed = False
         self.exit_code = None
         self.run_id = self.turn_id = self.council_id = None
-        self.worker = None
+        self.worker = self.workflow_model = None
         self.outcomes: Counter = Counter()
         self.participants: dict[tuple[int, int, int], dict] = {}
         self.provider_projection = ProviderProjection(include_context=include_context)
@@ -751,6 +781,13 @@ class TraceProjection:
             if not self.turn_id or self.schema not in _ATTEMPT_SCHEMAS:
                 raise ValueError("Invalid worker trace boundary")
             self.worker = _worker_scope(row["worker"])
+        if "workflow_model" in row:
+            if (self.turn_id or self.council_id or self.schema not in _ATTEMPT_SCHEMAS
+                    or row.get("boundary") != "workflow_model"):
+                raise ValueError("Invalid workflow model trace boundary")
+            self.workflow_model = _workflow_model_scope(row["workflow_model"])
+        elif row.get("boundary") == "workflow_model":
+            raise ValueError("Missing workflow model trace binding")
 
     def accept(self, row):
         if self.run_id is None:
@@ -770,6 +807,11 @@ class TraceProjection:
                 if not isinstance(row["status"], str) or row["status"] not in _COUNCIL_STATUSES:
                     raise ValueError("Invalid council trace outcome")
                 self.outcomes[row["status"]] += 1
+        elif self.workflow_model:
+            allowed_kinds = {"run.started", "run.closed", "attempt.started", "attempt.returned", "attempt.failed"}
+            if kind in (_PROVIDER_KINDS | {HTTP_KIND, "attempt.started", "attempt.returned", "attempt.failed"}):
+                if type(row.get("attempt")) is not int or row["attempt"] != 1:
+                    raise ValueError("A workflow model capture has one logical request")
         else:
             allowed_kinds = _KINDS | _RECEIPT_KINDS if self.turn_id else _KINDS
         if self.schema in _ATTEMPT_SCHEMAS:
@@ -936,6 +978,7 @@ class TraceProjection:
             "run": self.run_id,
             **({"turn_id": self.turn_id} if self.turn_id else {}),
             **({"worker": self.worker.copy()} if self.worker else {}),
+            **({"workflow_model": self.workflow_model.copy()} if self.workflow_model else {}),
             **(
                 {
                     "council_id": self.council_id,
@@ -1023,6 +1066,9 @@ def format_trace(summary: dict) -> str:
     lines = [f"Trace {state} · {summary['missing_events']} missing file events"]
     if "exit_code" in summary:
         lines[0] += f" · exit {summary['exit_code']}"
+    if workflow := summary.get("workflow_model"):
+        lines.append(f"Workflow {workflow['workflow']} · step {workflow['step']} · "
+                     f"approval #{workflow['approval_sequence']} · start #{workflow['start_sequence']}")
     if retention := summary.get("http_bodies"):
         expiry = datetime.fromtimestamp(retention["expires_at"], UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
         lines.append(f"Private HTTP body retention requested · expires {expiry}")

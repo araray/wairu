@@ -139,3 +139,42 @@ class CouncilCapture:
             exit_code = 0
         finally:
             await recorder.aclose(exit_code)
+
+
+@dataclass(frozen=True)
+class WorkflowModelCapture:
+    directory: Path
+    context: bool = False
+    http: bool = False
+    http_bodies: int | None = None
+
+    @asynccontextmanager
+    async def __call__(self, writer, scope, effect):
+        from wairu.sessions.trace import TraceRecorder
+        from wairu.sessions.trace_catalog import index_workflow_model_capture
+
+        path = self.directory / f"model-{scope['call_id']}-{uuid.uuid4().hex}.jsonl"
+        try:
+            recorder = TraceRecorder(
+                path, workflow_model=scope, provider_attempts=True, trace_context=self.context,
+                trace_http=self.http, trace_http_bodies=self.http_bodies, body_workspace=writer.workspace,
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.warning("Could not open private workflow model trace (%s)", type(exc).__name__)
+            yield None
+            return
+        exit_code = 1
+        try:
+            indexed = await asyncio.to_thread(index_workflow_model_capture, writer, effect, recorder)
+            if indexed:
+                with recorder.attempt(schemas=0, feedback=0, staged=0):
+                    yield recorder
+            else:
+                yield None
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            exit_code = 130
+            raise
+        else:
+            exit_code = 0 if indexed else 1
+        finally:
+            await recorder.aclose(exit_code)

@@ -6603,6 +6603,25 @@ Settled token usage appears when the workflow verifies the saved reply.
 For a mapped model step, the parent filter shows each admitted item
 with its own request and approval coordinates.
 
+To inspect what a model step actually sent, enable private capture when
+running the workflow. Choose an existing directory and a retention window.
+
+```sh
+wairu workflow run "$run" --model-trace-dir ./private-traces \
+  --trace-context --trace-model-http-bodies 10
+wairu workflow watch "$run" --step summarize --recorded-captures
+wairu workflow traces "$run" summarize
+wairu trace prompt "$capture" "$attempt" "$exchange" --tree
+```
+
+The watch shows a request selector when the adapter observed the buffered
+request. `workflow traces` lists the registered paths for that step.
+In local AVUI, press **l** on the model step to open its latest available
+trace, then **F9** for retained request text. Read the request from the
+original workspace while the retention window is open. The same capture
+flags apply to `workflow schedule worker` and
+`daemon start --workflow-schedules`.
+
 #### Delegate a review swarm
 
 Use `swarm.review` to send a fixed roster of independent file reviews

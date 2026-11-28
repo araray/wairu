@@ -33,6 +33,14 @@ class LocalWorkflowAccess:
             workflow_timeline, self.store, self.run_id, step, child, captures=self.captures, recorded_captures=True,
         )
 
+    async def model_traces(self, step, call):
+        from wairu.sessions.workflow_model_observation import workflow_model_traces
+
+        scope, captures = await asyncio.to_thread(workflow_model_traces, self.store, self.run_id, step)
+        if scope["call_id"] != call:
+            raise ValueError("The model capture belongs to a different workflow call")
+        return captures
+
 
 class SocketWorkflowAccess:
     def __init__(self, path, workspace, run_id):

@@ -663,6 +663,7 @@ class Workflows:
         worker_cursor: int | None = None,
         worker_capture=None,
         council_capture=None,
+        model_capture=None,
         program_owner=None,
         program_editor=None,
     ) -> dict:
@@ -809,7 +810,7 @@ class Workflows:
                     run_id,
                     request,
                     recovering=recovering,
-                    observation=partial(record_workflow_model, writer, step["id"], record),
+                    observation=partial(record_workflow_model, writer, step["id"], record, capture=model_capture),
                     schedule=scheduler.bind(
                         run_id,
                         generation,

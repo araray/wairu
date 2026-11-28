@@ -4,11 +4,15 @@ from wairu.sessions.coding_program_contract import require_live_program
 from wairu.sessions.journal import JournalConflict
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+from wairu.sessions.trace_catalog import workflow_model_captures_in
 from wairu.sessions.trace_timeline import inspect_timeline
 from wairu.sessions.workflow_git import git_roster_summary
 from wairu.sessions.workflow_index import index_roster_summary
 from wairu.sessions.workflow_maps import mapped_ids
-from wairu.sessions.workflow_model_observation import workflow_model_activity_in
+from wairu.sessions.workflow_model_observation import (
+    workflow_model_activity_in,
+    workflow_model_scope_in,
+)
 from wairu.sessions.workflow_plan import ASK, COUNCIL, REVIEW
 from wairu.sessions.workflows import ACTIVE_STATES
 
@@ -67,9 +71,12 @@ def workflow_graph(store, run_id, *, shared=False):
             db.execute("BEGIN")
             for sid in model_steps:
                 record = run["steps"][sid]
-                activity = workflow_model_activity_in(db, store.workspace, run_id, sid, record, run["through_seq"])
-                if activity is not None:
-                    record["model_activity"] = activity
+                scope = workflow_model_scope_in(db, store.workspace, run_id, sid, record, run["through_seq"])
+                if scope is not None:
+                    if activity := workflow_model_activity_in(db, scope, record):
+                        record["model_activity"] = activity
+                    if not shared and workflow_model_captures_in(db, store.workspace, scope, limit=1):
+                        record["model_trace_available"] = True
     return _shared_graph(run) if shared else run
 
 

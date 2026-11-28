@@ -5,7 +5,7 @@ from typer.testing import CliRunner
 
 from wairu.cli.commands.daemon import daemon_command
 from wairu.cli.main import app
-from wairu.sessions.trace_capture import CouncilCapture, WorkerCapture
+from wairu.sessions.trace_capture import CouncilCapture, WorkerCapture, WorkflowModelCapture
 
 
 def test_daemon_start_uses_configured_execution_engine():
@@ -74,13 +74,21 @@ def test_scheduled_daemon_can_capture_workers_and_councils_independently(tmp_pat
         assert result.exit_code == 0, (result.output, result.exception)
     assert start.call_args.kwargs["worker_capture"].http_bodies == 3
     assert start.call_args.kwargs["council_capture"].http_bodies == 7
+    with patch("wairu.cli.commands.daemon._start_daemon") as start:
+        result = CliRunner().invoke(app, [
+            "daemon", "start", "--workflow-schedules", "--model-trace-dir", str(tmp_path),
+            "--trace-model-http-bodies", "9",
+        ])
+        assert result.exit_code == 0, (result.output, result.exception)
+    assert start.call_args.kwargs["model_capture"] == WorkflowModelCapture(tmp_path, http_bodies=9)
 
 
 @pytest.mark.parametrize("command", [
     ["workflow", "run", "missing"], ["workflow", "schedule", "worker", "--once"],
     ["daemon", "start", "--workflow-schedules"],
 ])
-def test_workflow_council_body_retention_requires_its_trace_directory(command, tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind", ["council", "model"])
+def test_workflow_body_retention_requires_its_trace_directory(command, kind, tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    result = CliRunner().invoke(app, [*command, "--worker-trace-dir", str(tmp_path), "--trace-council-http-bodies", "5"])
-    assert result.exit_code == 2 and "requires --council-trace-dir" in result.output
+    result = CliRunner().invoke(app, [*command, "--worker-trace-dir", str(tmp_path), f"--trace-{kind}-http-bodies", "5"])
+    assert result.exit_code == 2 and f"requires --{kind}-trace-dir" in result.output

@@ -43,6 +43,7 @@ class TraceBinding:
     inode: int
     worker: dict | None = None
     council_id: str | None = None
+    workflow_model: dict | None = None
 
     def verify(self, stream, info):
         if (info.st_dev, info.st_ino) != (self.device, self.inode):
@@ -51,8 +52,8 @@ class TraceBinding:
             raise TraceSourceChanged("Recorded trace file is no longer private")
         header = TraceProjection()
         header.accept_line(stream.readline(_RECORD_LIMIT + 1))
-        if (header.run_id, header.turn_id, header.worker, header.council_id) != (
-            self.run_id, self.turn_id, self.worker, self.council_id,
+        if (header.run_id, header.turn_id, header.worker, header.council_id, header.workflow_model) != (
+            self.run_id, self.turn_id, self.worker, self.council_id, self.workflow_model,
         ):
             raise TraceSourceChanged("Recorded trace header does not match the saved capture")
         stream.seek(0)
@@ -204,6 +205,7 @@ def _follow_record(row, projection):
         frame.update({key: value for key, value in (
             ("run_id", projection.run_id), ("turn_id", projection.turn_id), ("council_id", projection.council_id),
             ("worker", projection.worker),
+            ("workflow_model", projection.workflow_model),
         ) if value is not None})
     elif kind == "provider.observation":
         frame.update({key: row[key] for key in (

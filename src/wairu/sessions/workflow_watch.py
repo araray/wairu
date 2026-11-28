@@ -11,11 +11,14 @@ from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_parent import workflow_parent_start
 from wairu.sessions.swarm_trace_watch import SwarmTraceWatch
 from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
+from wairu.sessions.trace_catalog import workflow_model_captures_in
 from wairu.sessions.workflow_council_binding import council_workflow_receipts
 from wairu.sessions.workflow_model_observation import (
     format_workflow_model_activity,
     workflow_model_activity_in,
+    workflow_model_scope_in,
 )
+from wairu.sessions.workflow_model_trace_watch import WorkflowModelTraceWatch
 from wairu.sessions.workflow_plan import ASK, COUNCIL, REVIEW
 from wairu.sessions.workflow_views import observed_workflow
 from wairu.sessions.workflows import ACTIVE_STATES
@@ -73,13 +76,13 @@ def _child_binding(db, store, run, step, tool, child):
             "start_sequence": start}
 
 
-def _snapshot(store, run_id, step):
+def _snapshot(store, run_id, step, *, recorded_captures=False):
     run = observed_workflow(store, run_id)
     records = run["steps"]
     if step is not None and step not in records:
         raise ValueError("Choose an admitted workflow step or mapped child")
     tools = {spec["id"]: spec["tool"] for spec in run["plan"]["steps"]}
-    steps = []
+    steps, model_captures = [], []
     with store.journal.transaction() as db:
         db.execute("BEGIN")
         times = _step_times(db, run_id, run["through_seq"])
@@ -96,9 +99,12 @@ def _snapshot(store, run_id, step):
                 if "approval_expires_at" in record:
                     row["approval_expires_at"] = record["approval_expires_at"]
             if tool == ASK and "started_at" in row:
-                activity = workflow_model_activity_in(db, store.workspace, run_id, sid, record, run["through_seq"])
-                if activity is not None:
-                    row["model_activity"] = activity
+                scope = workflow_model_scope_in(db, store.workspace, run_id, sid, record, run["through_seq"])
+                if scope is not None:
+                    if activity := workflow_model_activity_in(db, scope, record):
+                        row["model_activity"] = activity
+                    if recorded_captures:
+                        model_captures.extend(reversed(workflow_model_captures_in(db, store.workspace, scope)))
             if tool in _CHILD_OPENINGS and (child := record.get("call_id")) is not None:
                 try:
                     binding = _child_binding(db, store, run_id, sid, tool, child)
@@ -108,10 +114,11 @@ def _snapshot(store, run_id, step):
                     if binding is not None and binding["start_sequence"] <= run["through_seq"]:
                         row["child"] = binding
             steps.append(row)
-    return {"schema": _SCHEMA, "type": "watch.workflow", "workflow_id": run_id,
-            "state": run["state"], "through_seq": run["through_seq"],
-            "coordinator_active": store._writer(run_id).claimed(), "steps": steps,
-            **({"scheduled": True} if "schedule" in run else {})}
+    snapshot = {"schema": _SCHEMA, "type": "watch.workflow", "workflow_id": run_id,
+                "state": run["state"], "through_seq": run["through_seq"],
+                "coordinator_active": store._writer(run_id).claimed(), "steps": steps,
+                **({"scheduled": True} if "schedule" in run else {})}
+    return snapshot, model_captures
 
 
 def watch_workflow(store, run_id, emit, *, step=None, once=False, recorded_captures=False):
@@ -119,8 +126,14 @@ def watch_workflow(store, run_id, emit, *, step=None, once=False, recorded_captu
     previous = None
     feeds = {}
     journal, workspace = store.journal, store.workspace
+
+    def emit_model_trace(scope, record):
+        emit({**record, "schema": _SCHEMA, "workflow_id": run_id, "workflow_step": scope["step"],
+              "call_id": scope["call_id"], "approval_sequence": scope["approval_sequence"], "child_kind": "model"})
+
+    models = WorkflowModelTraceWatch(emit_model_trace) if recorded_captures else None
     while True:
-        snapshot = _snapshot(store, run_id, step)
+        snapshot, model_captures = _snapshot(store, run_id, step, recorded_captures=recorded_captures)
         sources = []
         for row in snapshot["steps"]:
             if (child := row.get("child")) is None:
@@ -139,7 +152,7 @@ def watch_workflow(store, run_id, emit, *, step=None, once=False, recorded_captu
         if snapshot != previous:
             emit(snapshot)
         terminal = snapshot["state"] not in ACTIVE_STATES
-        active_trace = False
+        active_trace = models.poll(model_captures, drain=once or terminal) if models is not None else False
         if recorded_captures:
             for sid, child, entries in sources:
                 ident = child["id"]

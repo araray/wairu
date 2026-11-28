@@ -61,6 +61,8 @@ def daemon_command(
     council_trace_dir: Path | None = None,
     trace_worker_http_bodies: int | None = None,
     trace_council_http_bodies: int | None = None,
+    model_trace_dir: Path | None = None,
+    trace_model_http_bodies: int | None = None,
 ) -> None:
     """Dispatch daemon subcommand.
 
@@ -94,13 +96,15 @@ def daemon_command(
         raise typer.BadParameter("--workflow-schedules applies to daemon start")
     captures = {}
     if (worker_trace_dir is not None or council_trace_dir is not None or trace_http or trace_context
-            or trace_worker_http_bodies is not None or trace_council_http_bodies is not None):
+            or trace_worker_http_bodies is not None or trace_council_http_bodies is not None
+            or model_trace_dir is not None or trace_model_http_bodies is not None):
         if action != "start" or not workflow_schedules:
             raise typer.BadParameter("Workflow tracing requires daemon start --workflow-schedules")
         from wairu.cli.commands.workflow import workflow_captures
 
         captures = workflow_captures(worker_trace_dir, council_trace_dir, trace_http, trace_context,
-                                     trace_worker_http_bodies, trace_council_http_bodies=trace_council_http_bodies)
+                                     trace_worker_http_bodies, trace_council_http_bodies=trace_council_http_bodies,
+                                     model_dir=model_trace_dir, trace_model_http_bodies=trace_model_http_bodies)
     if action == "start":
         if not goal and not (worktree_handoffs or workflow_schedules):
             raise typer.BadParameter("Supply --goal, --worktree-handoffs or --workflow-schedules")
@@ -171,6 +175,7 @@ def _start_daemon(
     workflow_poll_seconds: int = 5,
     worker_capture=None,
     council_capture=None,
+    model_capture=None,
 ) -> None:
     """Start the daemon server."""
     from wairu.daemon.server import DaemonServer, is_daemon_running
@@ -216,6 +221,7 @@ def _start_daemon(
                 return await step_scheduled_workflow(
                     schedules.workflows, run, cursor, worker_config,
                     worker_capture=worker_capture, council_capture=council_capture,
+                    **({"model_capture": model_capture} if model_capture is not None else {}),
                 )
 
             workflow_worker = (schedules, run_workflow)

@@ -11,12 +11,13 @@ from pathlib import Path
 
 from wairu.sessions.conversation_index import conversation_parent
 from wairu.sessions.journal import UninitializedJournal, default_journal
-from wairu.sessions.trace import _worker_scope, format_trace, inspect_trace
+from wairu.sessions.trace import _worker_scope, _workflow_model_scope, format_trace, inspect_trace
 from wairu.sessions.trace_follow import TraceBinding, open_capture, start_trace_follow
 
 _CATEGORY = "trace-capture"
 _WORKER_CATEGORY = "worker-trace-capture"
 _COUNCIL_CATEGORY = "council-trace-capture"
+_MODEL_CATEGORY = "workflow-model-trace-capture"
 _OPENED = "capture.opened"
 logger = logging.getLogger(__name__)
 
@@ -119,6 +120,30 @@ def index_workflow_council_capture(writer, effect, recorder):
             _append_council_capture(db, writer, recorder)
     except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
         logger.warning("Could not index private workflow council trace (%s)", type(exc).__name__)
+
+
+def index_workflow_model_capture(writer, effect, recorder):
+    """Bind the opened file to the original live workflow approval and start."""
+    from wairu.sessions.workflow_parent import workflow_start_receipts
+    from wairu.sessions.workflow_plan import ASK
+
+    try:
+        with writer.journal.transaction(write=True, timeout=0.25) as db:
+            _, start, approval = workflow_start_receipts(db, writer.workspace, effect, tool=ASK, live=True)
+            scope = {key: effect[key] for key in ("workflow", "step", "call_id")}
+            scope.update(start_sequence=start, approval_sequence=approval)
+            if writer.category != "workflow" or scope["workflow"] != writer.id or recorder.workflow_model != scope:
+                raise ValueError("Trace does not belong to the approved workflow model call")
+            run, device, inode = recorder.capture_identity()
+            writer.journal.append_in_transaction(
+                db, stream=run, workspace=writer.workspace, parent=writer.id, category=_MODEL_CATEGORY,
+                expected_tail=0, command="open", kind=_OPENED,
+                body={"path": str(recorder.path), "device": device, "inode": inode, "workflow_model": scope},
+            )
+    except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
+        logger.warning("Could not index private workflow model trace (%s)", type(exc).__name__)
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -274,15 +299,21 @@ def find_council_capture(journal, workspace, council, run) -> RecordedTrace:
     return captures[0]
 
 
-def _catalog(db, workspace, parent, *, run=None, turn=None, limit, category=_CATEGORY, members=()):
+def workflow_model_captures_in(db, workspace, scope, *, limit=16):
+    candidates = _catalog(db, workspace, scope["workflow"], step=scope["step"], limit=limit, category=_MODEL_CATEGORY)
+    return [item for item in candidates if item.binding.workflow_model == scope]
+
+
+def _catalog(db, workspace, parent, *, run=None, turn=None, step=None, limit, category=_CATEGORY, members=()):
     rows = db.execute(
         """SELECT s.id,e.at,e.body FROM streams s
            JOIN events e ON e.stream=s.id AND e.seq=1 AND e.kind=?
            WHERE s.workspace=? AND s.parent IS ? AND s.category=?
              AND (? IS NULL OR s.id=?) AND (? IS NULL OR json_extract(e.body,'$.turn')=?)
+             AND (? IS NULL OR json_extract(e.body,'$.workflow_model.step')=?)
              AND (? IS NULL OR json_extract(e.body,'$.worker.member') IN (SELECT value FROM json_each(?)))
            ORDER BY e.rowid DESC LIMIT ?""",
-        (_OPENED, workspace, parent, category, run, run, turn, turn, 1 if members else None,
+        (_OPENED, workspace, parent, category, run, run, turn, turn, step, step, 1 if members else None,
          json.dumps(tuple(members)), limit),
     )
     captures = []
@@ -290,7 +321,8 @@ def _catalog(db, workspace, parent, *, run=None, turn=None, limit, category=_CAT
         body = json.loads(row["body"])
         worker = _worker_scope(body["worker"]) if category == _WORKER_CATEGORY else None
         council = parent if category == _COUNCIL_CATEGORY else None
-        turn = None if council is not None else body["turn"]
-        binding = TraceBinding(row["id"], turn, body["device"], body["inode"], worker, council)
+        model = _workflow_model_scope(body["workflow_model"]) if category == _MODEL_CATEGORY else None
+        turn = None if council is not None or model is not None else body["turn"]
+        binding = TraceBinding(row["id"], turn, body["device"], body["inode"], worker, council, model)
         captures.append(RecordedTrace(Path(body["path"]), binding, row["at"]))
     return captures

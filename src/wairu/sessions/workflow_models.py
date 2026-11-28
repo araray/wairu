@@ -220,9 +220,12 @@ async def _send(client, pin, request, guard, schedule, observation) -> str:
         native = route.request_options()
         if schedule is not None:
             require_guarded_chat(client, stream=True, scheduled=True)
-        async with observation() if observation is not None else nullcontext() as observer:
+        observation = observation() if observation is not None else nullcontext((None, None))
+        async with observation as (observer, trace):
             chat = client.chat_with_usage
-            options = observe_provider_options(chat, {}, observer) if observer is not None else {}
+            options = trace.provider_options(chat, attempt=1) if trace is not None else {}
+            if observer is not None:
+                options = observe_provider_options(chat, options, observer)
             await asyncio.wait_for(
                 chat(
                     "Follow the instruction in the supplied workflow input.",

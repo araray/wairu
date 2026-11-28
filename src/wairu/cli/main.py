@@ -1627,6 +1627,10 @@ def daemon(
         None, "--council-trace-dir", exists=True, file_okay=False, resolve_path=True,
         help="Capture private workflow council traces here.",
     ),
+    model_trace_dir: Path | None = typer.Option(
+        None, "--model-trace-dir", exists=True, file_okay=False, resolve_path=True,
+        help="Capture private workflow model.ask traces here.",
+    ),
     trace_http: bool = typer.Option(False, "--trace-http", help="Include native HTTP metadata in selected workflow traces."),
     trace_context: bool = typer.Option(False, "--trace-context", help="Include private prepared inputs in selected workflow traces."),
     trace_worker_http_bodies: int | None = typer.Option(
@@ -1636,6 +1640,10 @@ def daemon(
     trace_council_http_bodies: int | None = typer.Option(
         None, "--trace-council-http-bodies", min=1, max=1440, metavar="MINUTES",
         help="Retain private HTTP bodies for recorded workflow councils in --council-trace-dir.",
+    ),
+    trace_model_http_bodies: int | None = typer.Option(
+        None, "--trace-model-http-bodies", min=1, max=1440, metavar="MINUTES",
+        help="Retain private HTTP bodies for recorded model.ask steps in --model-trace-dir.",
     ),
     provider: Optional[str] = typer.Option(
         None,
@@ -1729,6 +1737,8 @@ def daemon(
         **({"council_trace_dir": council_trace_dir} if council_trace_dir else {}),
         **({"trace_worker_http_bodies": trace_worker_http_bodies} if trace_worker_http_bodies is not None else {}),
         **({"trace_council_http_bodies": trace_council_http_bodies} if trace_council_http_bodies is not None else {}),
+        **({"model_trace_dir": model_trace_dir} if model_trace_dir else {}),
+        **({"trace_model_http_bodies": trace_model_http_bodies} if trace_model_http_bodies is not None else {}),
     )
 
 

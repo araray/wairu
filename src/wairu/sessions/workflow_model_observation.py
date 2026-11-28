@@ -3,7 +3,7 @@
 import asyncio
 import logging
 import sqlite3
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 
 from wairu.sessions.recorded_provider import (
     provider_activity_fields,
@@ -12,6 +12,7 @@ from wairu.sessions.recorded_provider import (
     record_provider_outcomes,
     valid_provider_summary,
 )
+from wairu.sessions.trace_catalog import workflow_model_captures_in
 from wairu.sessions.workflow_maps import workflow_call_id
 from wairu.sessions.workflow_parent import workflow_effect, workflow_start_receipts
 from wairu.sessions.workflow_plan import ASK
@@ -40,30 +41,42 @@ async def _workflow_start(writer, step, record):
 
 
 @asynccontextmanager
-async def record_workflow_model(writer, step, record):
+async def record_workflow_model(writer, step, record, *, capture=None):
     """Observe a new dispatch. Local adoption never creates another observation."""
     try:
-        start, _ = await _workflow_start(writer, step, record)
+        start, approval = await _workflow_start(writer, step, record)
     except (KeyError, OSError, TypeError, ValueError, sqlite3.Error) as exc:
         logger.debug("Workflow model observation unavailable (%s)", type(exc).__name__)
-        yield None
+        yield None, None
         return
-    async with record_provider_outcomes(
-        writer, _REQUEST_POSITION, start, start_kind="step.started", prepared_counts=True,
-    ) as observer:
-        yield observer
+    scope = _scope(writer.id, step, record, start, approval)
+    target = capture(writer, scope, workflow_effect(writer.id, step, record["call_id"], record["request"])) if capture else nullcontext()
+    async with (
+        record_provider_outcomes(writer, _REQUEST_POSITION, start, start_kind="step.started", prepared_counts=True) as observer,
+        target as trace,
+    ):
+        yield observer, trace
 
 
-def workflow_model_activity_in(db, workspace, run, step, record, through):
+def _scope(run, step, record, start, approval):
+    return {"workflow": run, "step": step, "call_id": record["call_id"],
+            "approval_sequence": approval, "start_sequence": start}
+
+
+def workflow_model_scope_in(db, workspace, run, step, record, through):
     if record["state"] in {"pending", "awaiting_approval", "approved", "denied", "skipped"} or "call_id" not in record:
         return None
     try:
         start, approval = _receipts(db, workspace, run, step, record)
     except (KeyError, TypeError, ValueError):
         return None
-    if start > through:
-        return None
-    observed = provider_outcomes_in(db, run, attempt_sequence=start, step=_REQUEST_POSITION)
+    return _scope(run, step, record, start, approval) if start <= through else None
+
+
+def workflow_model_activity_in(db, scope, record):
+    observed = provider_outcomes_in(
+        db, scope["workflow"], attempt_sequence=scope["start_sequence"], step=_REQUEST_POSITION,
+    )
     service = record.get("service", {})
     usage = {}
     if isinstance(service, dict) and service.get("attempt") == record["call_id"]:
@@ -71,9 +84,22 @@ def workflow_model_activity_in(db, workspace, run, step, record, through):
                  if type(value := service.get(key)) is int and 0 <= value < 2**63}
     if observed is None and not usage:
         return None
-    return {"call_id": record["call_id"], "approval_sequence": approval, "start_sequence": start,
+    return {**{key: scope[key] for key in ("call_id", "approval_sequence", "start_sequence")},
             **({"provider": provider_summary(observed)} if observed is not None else {}),
             **({"settled_usage": usage} if usage else {})}
+
+
+def workflow_model_traces(store, run, step):
+    report = store.show(run)
+    record = report["steps"].get(step)
+    if record is None:
+        raise ValueError("Choose a recorded workflow model step")
+    with store.journal.transaction() as db:
+        db.execute("BEGIN")
+        scope = workflow_model_scope_in(db, store.workspace, run, step, record, report["through_seq"])
+        if scope is None:
+            raise ValueError("The selected workflow model call has no verified start")
+        return scope, workflow_model_captures_in(db, store.workspace, scope)
 
 
 def format_workflow_model_activity(activity):
