@@ -78,6 +78,7 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
     pytest.importorskip("openai")
     from wairu.sessions.journal import JournalWriter, SessionJournal
     from wairu.sessions.swarm_scheduling import RouteScheduler
+    from wairu.sessions.workflow_model_observation import format_workflow_model_activity
     from wairu.sessions.workflow_views import workflow_graph
     from wairu.sessions.workflows import Workflows
 
@@ -208,6 +209,9 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
                 prepared = route["prepared_context"]
                 assert prepared["messages"] > 0 and prepared["tools"] == 0
                 assert 0 < prepared["estimated_input_tokens"] < prepared["context_capacity_tokens"]
+                budget_fields = route["context_packing"]["estimated_budget"]
+                assert budget_fields["final_token_count"] == prepared["estimated_input_tokens"]
+                assert any("Estimated context tokens" in line for line in format_workflow_model_activity(activity))
                 graph = workflow_graph(store, run, shared=True)
                 assert graph["steps"]["ask"]["model_activity"] == activity
                 assert "model_trace_available" not in graph["steps"]["ask"]
@@ -234,6 +238,7 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
         saved_provider = ask["model_activity"]["provider"]
         [finished_route] = saved_provider["routes"]
         assert finished_route["outcome"] == "returned" and finished_route["http"]["exchanges"][0]["status_code"] == 200
+        assert finished_route["context_packing"] == route["context_packing"]
         body = cli("trace", "prompt", str(path), selector["attempt"], str(selector["exchange"]))
         assert body["state"] == "readable" and "The gate passed." in json.dumps(body)
         wire = tmp_path / "captured-request.json"
