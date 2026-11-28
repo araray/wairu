@@ -213,6 +213,9 @@ def test_scheduled_ritual_recovers_between_daemon_and_standalone_worker(tmp_path
     harness = tmp_path / "wairu"
     harness.write_text(f"#!{sys.executable}\n" + HOST)
     harness.chmod(0o700)
+    trace_dir = tmp_path / "private scheduled traces"
+    trace_dir.mkdir()
+    tracing = ("--model-trace-dir", str(trace_dir), "--trace-model-http-bodies", "10")
 
     script = Script()
     with (
@@ -289,7 +292,7 @@ def test_scheduled_ritual_recovers_between_daemon_and_standalone_worker(tmp_path
                     await asyncio.sleep(0.1)
             raise AssertionError("Daemon exited before offering the scheduled workflow")
 
-        argv = [str(harness), *flags, "daemon", "start", "--workflow-schedules"]
+        argv = [str(harness), *flags, "daemon", "start", "--workflow-schedules", *tracing]
         with subprocess.Popen(
             argv,
             cwd=root,
@@ -319,6 +322,7 @@ def test_scheduled_ritual_recovers_between_daemon_and_standalone_worker(tmp_path
                     and pending["claimed"]
                 )
                 assert not script.requests and note.read_text() == "Pending\n"
+                assert not list(trace_dir.iterdir())
                 assert asyncio.run(client.pause())
                 approved = cli(
                     "workflow", "decide", run, pending["steps"]["ask"]["approval"], "approve"
@@ -335,7 +339,12 @@ def test_scheduled_ritual_recovers_between_daemon_and_standalone_worker(tmp_path
                     os.killpg(process.pid, signal.SIGKILL)
 
         assert len(script.requests) == 1 and not script.failures
-        recovered = cli(*schedule, "worker", "--once")
+        captured = cli("workflow", "traces", run, "ask")
+        [available] = captured["captures"]
+        assert available["state"] == "available" and Path(available["path"]).parent == trace_dir
+        prompt = cli("trace", "prompt", available["path"], "1", "1")
+        assert prompt["state"] == "readable" and "Scheduled evidence." in json.dumps(prompt)
+        recovered = cli(*schedule, "worker", "--once", *tracing)
         assert recovered["id"] == run and recovered["steps"]["ask"]["state"] == "succeeded"
         patch = recovered["steps"]["write"]
         assert patch["state"] == "awaiting_approval" and note.read_text() == "Pending\n"
@@ -344,6 +353,7 @@ def test_scheduled_ritual_recovers_between_daemon_and_standalone_worker(tmp_path
         assert cli(*schedule, "worker", "--once")["state"] == "completed"
         assert note.read_text() == "Checked by the scheduled reviewer.\n"
         assert len(script.requests) == 1 and not script.failures
+        assert cli("workflow", "traces", run, "ask") == captured
         (attempt,) = cli("budget", "show", budget, "--attempts")["attempts"]
         assert attempt["state"] == "settled"
         assert [event["kind"] for event in cli(*schedule, "history", sid)] == [

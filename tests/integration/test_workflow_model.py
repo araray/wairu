@@ -1,5 +1,6 @@
 """Qualify typed model steps through the installed CLI, ledger and native SDK."""
 
+import importlib.util
 import json
 import os
 import signal
@@ -129,6 +130,9 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
     harness = tmp_path / "wairu"
     harness.write_text(f"#!{sys.executable}\n" + CLI)
     harness.chmod(0o700)
+    trace_dir = tmp_path / "private model traces"
+    trace_dir.mkdir()
+    tracing = ("--model-trace-dir", str(trace_dir), "--trace-context", "--trace-model-http-bodies", "10")
 
     script = Script()
     with fixture.serve(script) as endpoint:
@@ -139,12 +143,14 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
             stream.write(f"\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n")
         enrolled_config = config.read_text()
 
-        def cli(*args, status=0, cut=None):
+        def cli(*args, status=0, cut=None, cwd=root, json_lines=False):
             child = {**env, **({"MODEL_CUT": cut} if cut else {})}
             code, expired, stdout, stderr = fixture.invoke(
-                harness, ["--config", str(config), *args], child, root, 45
+                harness, ["--config", str(config), *args], child, cwd, 45
             )
             assert not expired and code == status, (stdout + stderr).decode(errors="replace")
+            if json_lines:
+                return [json.loads(line) for line in stdout.splitlines()]
             return json.loads(stdout) if stdout else None
 
         def open_model(budget, **kwargs):
@@ -161,7 +167,7 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
 
         def approve_model(budget):
             run = open_model(budget)["id"]
-            pending = cli("workflow", "run", run)
+            pending = cli("workflow", "run", run, *tracing)
             record = pending["steps"]["ask"]
             assert (
                 record["state"] == "awaiting_approval"
@@ -178,7 +184,7 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
         store = Workflows(journal, root)
         cli("workflow", "plan", "team/summarize", status=2)
         run, record = approve_model(budget)
-        assert not script.requests and note.read_text() == "Pending\n"
+        assert not script.requests and note.read_text() == "Pending\n" and not list(trace_dir.iterdir())
 
         def watch(workflow):
             report = cli("workflow", "watch", workflow, "--step", "ask", "--once", "--json")
@@ -186,7 +192,7 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
             return report, report["steps"][0]
 
         with ThreadPoolExecutor(max_workers=1) as executor:
-            host = executor.submit(cli, "workflow", "run", run, cut="after_reply", status=-signal.SIGKILL)
+            host = executor.submit(cli, "workflow", "run", run, *tracing, cut="after_reply", status=-signal.SIGKILL)
             try:
                 assert script.entered.wait(15)
                 live, ask = watch(run)
@@ -204,6 +210,22 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
                 assert 0 < prepared["estimated_input_tokens"] < prepared["context_capacity_tokens"]
                 graph = workflow_graph(store, run, shared=True)
                 assert graph["steps"]["ask"]["model_activity"] == activity
+                assert "model_trace_available" not in graph["steps"]["ask"]
+                [_, *frames] = cli("workflow", "watch", run, "--step", "ask", "--recorded-captures",
+                                   "--once", "--json", json_lines=True)
+                assert "The gate passed." not in json.dumps(frames)
+                [observed] = [row for row in frames if row["type"] == "watch.trace_state"]
+                assert observed["state"] == "following"
+                assert all(row["call_id"] == record["call_id"] and row["link"] == "verified"
+                           and row["attempt_at"] == activity["start_sequence"] for row in frames)
+                [selector] = [row["trace"]["request_text_candidate"] for row in frames
+                              if "request_text_candidate" in row.get("trace", {})]
+                path = Path(observed["path"])
+                assert path.parent == trace_dir and path.stat().st_mode & 0o777 == 0o600
+                catalog = cli("workflow", "traces", run, "ask")
+                [entry] = catalog["captures"]
+                assert entry["path"] == str(path) and entry["run_id"] == observed["run_id"]
+                assert catalog["call_id"] == record["call_id"] and catalog["approval_sequence"] == activity["approval_sequence"]
             finally:
                 script.release.set()
             host.result()
@@ -212,6 +234,21 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
         saved_provider = ask["model_activity"]["provider"]
         [finished_route] = saved_provider["routes"]
         assert finished_route["outcome"] == "returned" and finished_route["http"]["exchanges"][0]["status_code"] == 200
+        body = cli("trace", "prompt", str(path), selector["attempt"], str(selector["exchange"]))
+        assert body["state"] == "readable" and "The gate passed." in json.dumps(body)
+        wire = tmp_path / "captured-request.json"
+        receipt = cli("trace", "body", str(path), selector["attempt"], str(selector["exchange"]),
+                      "--direction", "request", "--output", str(wire))
+        assert receipt["state"] == "complete" and json.loads(wire.read_bytes()) == script.requests[0]["body"]
+        assert all(secret not in path.read_text() for secret in ("The gate passed.", fixture.KEY))
+        shared = tmp_path / "shared-model-trace.jsonl"
+        cli("trace", "export", str(path), "--output", str(shared))
+        assert all(private not in shared.read_text() for private in (
+            run, record["call_id"], str(path), "The gate passed.", fixture.KEY,
+        ))
+        cli("workflow", "traces", run, "ask", status=2, cwd=tmp_path)
+        other_workspace = cli("trace", "prompt", str(path), selector["attempt"], str(selector["exchange"]), cwd=tmp_path)
+        assert other_workspace["state"] == "capture_unavailable"
         [attempt] = cli("budget", "show", budget, "--attempts")["attempts"]
         assert (
             attempt["id"] == record["call_id"]
@@ -223,7 +260,7 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
         # A shifted endpoint prevents new sends but cannot erase already proved bytes.
         drift_run, _ = approve_model(budget)
         config.write_text(enrolled_config.replace(f"{endpoint}/v1", f"{endpoint}/moved/v1"))
-        recovered = cli("workflow", "run", run)
+        recovered = cli("workflow", "run", run, *tracing)
         model = recovered["steps"]["ask"]
         assert (
             model["recovery"] == "saved_completion" and model["outputs"]["text"] == "Verified gate."
@@ -242,6 +279,26 @@ def test_workflow_model_binds_spend_saved_response_destination_and_patch_approva
         _, ask = watch(run)
         assert ask["state"] == "succeeded" and ask["model_activity"]["provider"] == saved_provider
         assert ask["model_activity"]["settled_usage"]["completion_tokens"] == 5
+        assert list(trace_dir.iterdir()) == [path]
+        if importlib.util.find_spec("avui") is not None:
+            from tests.unit.test_avui_app import run_terminal_case
+
+            run_terminal_case(
+                [str(harness), "--config", str(config), "workflow", "attach", run],
+                {**env, "TERM": "xterm-256color"},
+                [(b"Awaiting approval", b"\x1b[Bl"), (b"F9 request text", b"\x1b[20~"),
+                 (b"The gate passed.", b"\x1b"), ((b"request text", b"buffered"), b"\x1b"),
+                 (b"Prepared input", b"\x11")],
+                cwd=root, dimensions=(32, 106), line_input=False,
+            )
+        original = path.rename(path.with_suffix(".original"))
+        try:
+            path.write_bytes(original.read_bytes())
+            path.chmod(0o600)
+            [replaced] = cli("workflow", "traces", run, "ask")["captures"]
+            assert replaced["run_id"] == entry["run_id"] and replaced["state"] == "unavailable"
+        finally:
+            original.replace(path)
         drift = cli("workflow", "run", drift_run, status=1)
         assert (
             drift["steps"]["ask"]["reason"] == "model_destination_changed"
