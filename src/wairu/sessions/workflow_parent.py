@@ -18,19 +18,25 @@ def workflow_effect(run, step, call_id, request):
 
 
 def require_workflow_effect(db, child, effect, *, tool):
-    request, _, _ = _workflow_effect_receipts(db, child, effect, tool=tool, live=True)
+    _require_child(child, effect)
+    request, _, _ = workflow_start_receipts(db, child.workspace, effect, tool=tool, live=True)
     return request
 
 
 def workflow_effect_receipts(db, child, effect, *, tool):
     """Verify a historical invocation after the workflow has advanced or settled."""
-    return _workflow_effect_receipts(db, child, effect, tool=tool, live=False)
+    _require_child(child, effect)
+    return workflow_start_receipts(db, child.workspace, effect, tool=tool)
 
 
-def _workflow_effect_receipts(db, child, effect, *, tool, live):
-    run, step, call_id = effect["workflow"], effect["step"], effect["call_id"]
-    if (child.parent, child.id) != (f"workflow-{run}", call_id):
+def _require_child(child, effect):
+    if (child.parent, child.id) != (f"workflow-{effect['workflow']}", effect["call_id"]):
         raise ValueError("Native child differs from the workflow's recorded parent")
+
+
+def workflow_start_receipts(db, workspace, effect, *, tool, live=False):
+    """Resolve an exact scoped approval and start, with or without a child stream."""
+    run, step, call_id = effect["workflow"], effect["step"], effect["call_id"]
     row = db.execute(
         """SELECT opening.body AS opening, started.body AS started, decision.body AS decision,
                   started.seq AS started_seq, decision.seq AS decision_seq
@@ -38,7 +44,7 @@ def _workflow_effect_receipts(db, child, effect, *, tool, live):
            JOIN events started ON started.stream=s.id AND started.command=? AND started.kind='step.started'
            JOIN events decision ON decision.stream=s.id AND decision.command=? AND decision.kind='step.decided'
            WHERE s.id=? AND s.workspace=? AND s.category='workflow' AND opening.kind='workflow.opened'""",
-        (f"started:{step}", f"decision:{step}", run, child.workspace),
+        (f"started:{step}", f"decision:{step}", run, workspace),
     ).fetchone()
     if (
         row is None

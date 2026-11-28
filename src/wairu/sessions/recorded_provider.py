@@ -18,7 +18,11 @@ from uuid import UUID
 
 from wairu.sessions.conversation_index import conversation_positions, conversation_turn
 from wairu.sessions.journal import UninitializedJournal, format_elapsed_us
-from wairu.sessions.provider_failure import format_provider_failure, provider_failure_metadata, valid_provider_failure
+from wairu.sessions.provider_failure import (
+    format_provider_failure,
+    provider_failure_metadata,
+    valid_provider_failure,
+)
 from wairu.sessions.recorded_http import format_wire, summarize_wire, valid_wire
 from wairu.sessions.trace_http import HttpProjection, http_fields
 from wairu.sessions.trace_provider import _PHASE_ORDER, provider_fields
@@ -28,6 +32,7 @@ _active: ContextVar[ProviderObservation | None] = ContextVar("recorded_provider_
 _activity = ContextVar("recorded_provider_activity", default=None)
 _LIMIT = 8
 _MAX_PHASES = max(_PHASE_ORDER.values()) + 1
+_PREPARED_COUNTS = {"messages", "tools", "estimated_input_tokens", "context_capacity_tokens"}
 TURN_ATTEMPTS_SCHEMA = "wairu.turn.attempts.v1"
 _LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+#-]{0,199}")
 _OUTCOMES = {
@@ -56,11 +61,12 @@ class RecordedProviderAttempt:
 class ProviderObservation:
     """Collect bounded observations for one dispatched model request."""
 
-    def __init__(self, checkpoint, *, first_text=None):
+    def __init__(self, checkpoint, *, first_text=None, prepared_counts=False):
         self.resolved = None
         self._current = None
         self._checkpoint = checkpoint
         self.first_text = first_text
+        self.prepared_counts = prepared_counts
         self.routes = deque(maxlen=_LIMIT)
         self.count = 0
         self._wire = HttpProjection()
@@ -90,6 +96,8 @@ class ProviderObservation:
             if active:
                 if phase == "adapter_entered":
                     self._wire_capability = fields.get("http_observation")
+                    if self.prepared_counts and (counts := _prepared_counts(fields, event)):
+                        self._current["prepared_context"] = counts
                 if self._advance_phase(phase, stamp) or phase == "adapter_entered":
                     self._publish()
             return
@@ -101,6 +109,8 @@ class ProviderObservation:
             route["duration_ns"] = stamp - self.resolved[1]
             if self._advance_phase(phase, stamp):
                 route["phases"] = self._current["phases"]
+            if "prepared_context" in self._current:
+                route["prepared_context"] = self._current["prepared_context"]
         if "status_code" in fields:
             route["status_code"] = fields["status_code"]
         if active and (wire := summarize_wire(self._wire.attempts.pop(identity[1], None), self._wire_capability)):
@@ -155,16 +165,39 @@ class ProviderObservation:
         return None
 
 
+def _valid_prepared_counts(value):
+    return (isinstance(value, dict) and bool(value) and value.keys() <= _PREPARED_COUNTS
+            and all(type(count) is int and 0 <= count < 2**63 for count in value.values()))
+
+
+def _prepared_counts(fields, event):
+    counts = {key: fields[key] for key in ("messages", "tools") if key in fields}
+    manifest = getattr(event, "context_manifest", None)
+    raw_budget = getattr(manifest, "estimated_budget", ())
+    try:
+        budget = dict(raw_budget) if isinstance(raw_budget, (dict, tuple)) and len(raw_budget) <= 8 else {}
+    except (TypeError, ValueError):
+        budget = {}
+    for original, name in (
+        ("final_token_count", "estimated_input_tokens"), ("available_context_tokens", "context_capacity_tokens"),
+    ):
+        if type(value := budget.get(original)) is int and 0 <= value < 2**63:
+            counts[name] = value
+    return counts
+
+
 def _valid_route(route):
     required = {"instance", "model", "outcome"}
     return (
-        isinstance(route, dict) and required <= route.keys() <= required | {"duration_ns", "status_code", "http", "phases"}
+        isinstance(route, dict)
+        and required <= route.keys() <= required | {"duration_ns", "status_code", "http", "phases", "prepared_context"}
         and all(isinstance(route[key], str) and _LABEL.fullmatch(route[key]) and "://" not in route[key]
                 for key in ("instance", "model"))
         and isinstance(route["outcome"], str) and route["outcome"] in _OUTCOMES
         and ("duration_ns" not in route or (type(route["duration_ns"]) is int and 0 <= route["duration_ns"] < 2**63))
         and ("status_code" not in route or (type(route["status_code"]) is int and 100 <= route["status_code"] <= 599))
         and ("http" not in route or valid_wire(route["http"]))
+        and ("prepared_context" not in route or _valid_prepared_counts(route["prepared_context"]))
         and ("phases" not in route or _valid_phases(route["phases"], route.get("duration_ns"), route["outcome"]))
     )
 
@@ -225,7 +258,8 @@ def observe_provider_options(method, options, observation: ProviderObservation):
                     observation.observe_http(event)
                     return prior_http(event) if prior_http is not None else None
 
-                policy = (AttemptContextPolicy(secrets.token_bytes(32), capture_manifest=False, http_observer=observe_http)
+                policy = (AttemptContextPolicy(secrets.token_bytes(32), capture_manifest=observation.prepared_counts,
+                                               http_observer=observe_http)
                           if policy is None else replace(policy, http_observer=observe_http))
                 attached = True
 
@@ -239,7 +273,7 @@ def observe_provider_options(method, options, observation: ProviderObservation):
 
 
 @asynccontextmanager
-async def record_provider_outcomes(writer, step, sequence, *, start_kind="attempt.started"):
+async def record_provider_outcomes(writer, step, sequence, *, start_kind="attempt.started", prepared_counts=False):
     """Persist the latest boundary without making the provider callback wait for disk."""
     pending = task = text_task = None
     started_ns = monotonic_ns()
@@ -274,7 +308,8 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
             category=writer.category,
         ))
 
-    observation = ProviderObservation(checkpoint, first_text=first_text if start_kind == "attempt.started" else None)
+    observation = ProviderObservation(checkpoint, first_text=first_text if start_kind == "attempt.started" else None,
+                                      prepared_counts=prepared_counts)
     token = _active.set(observation)
     failure = None
     try:
@@ -295,7 +330,20 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
         if summary is not None:
             checkpoint(summary, final=True)
         if task is not None:
-            await asyncio.shield(task)
+            if start_kind == "step.started" and writer.category == "workflow":
+                # A successor can replace an unadmitted dispatch's checkpoint.
+                # Finish this writer before cancellation releases the workflow lease.
+                cancelled = False
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                task.result()
+                if cancelled:
+                    raise asyncio.CancelledError
+            else:
+                await asyncio.shield(task)
         if text_task is not None:
             await asyncio.shield(text_task)
 
@@ -347,6 +395,9 @@ def read_first_stream_text_in(db, turn_id, sequences):
 def _record(journal, workspace, turn_id, sequence, result, *, category="coding", start_kind="attempt.started"):
     failure = result.get("failure")
     routes = {key: value for key, value in result.items() if key != "failure"} if failure else result
+    # A workflow can reuse its step start after an interrupted, unadmitted send.
+    # The coordinator holds its workflow lease through observation publication.
+    reusable = category == "workflow" and start_kind == "step.started"
     try:
         # A live update can be superseded by a later boundary. Keep its lock
         # wait short so it cannot delay final persistence under contention.
@@ -365,15 +416,19 @@ def _record(journal, workspace, turn_id, sequence, result, *, category="coding",
                 SELECT s.id, a.seq, ? FROM streams s JOIN events a ON a.stream=s.id
                 WHERE s.id=? AND s.workspace=? AND s.category=? AND a.seq=? AND a.kind=?
                 ON CONFLICT(turn_id, attempt_seq) DO UPDATE SET result=excluded.result
-                WHERE CASE WHEN json_valid(coding_provider_outcomes.result)
+                WHERE ? OR CASE WHEN json_valid(coding_provider_outcomes.result)
                     THEN json_type(coding_provider_outcomes.result, '$.capture_open')='true' ELSE 0 END
-            """, (json.dumps(routes), turn_id, workspace, category, sequence, start_kind))
-            if failure and saved.rowcount:
+            """, (json.dumps(routes), turn_id, workspace, category, sequence, start_kind, reusable))
+            if saved.rowcount and (failure or (reusable and not result.get("capture_open"))):
                 # Store diagnoses alongside the original route payload so previous builds can still read it.
-                if not db.execute("SELECT 1 FROM pragma_table_info('coding_provider_outcomes') WHERE name='failure'").fetchone():
+                column = db.execute(
+                    "SELECT 1 FROM pragma_table_info('coding_provider_outcomes') WHERE name='failure'"
+                ).fetchone()
+                if failure and not column:
                     db.execute("ALTER TABLE coding_provider_outcomes ADD COLUMN failure TEXT")
-                db.execute("UPDATE coding_provider_outcomes SET failure=? WHERE turn_id=? AND attempt_seq=?",
-                           (json.dumps(failure), turn_id, sequence))
+                if column or failure:
+                    db.execute("UPDATE coding_provider_outcomes SET failure=? WHERE turn_id=? AND attempt_seq=?",
+                               (json.dumps(failure) if failure else None, turn_id, sequence))
     except (OSError, sqlite3.Error, ValueError) as exc:
         logger.debug("Recorded provider outcome unavailable (%s)", type(exc).__name__)
 

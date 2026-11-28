@@ -72,6 +72,7 @@ from wairu.sessions.workflow_maps import (
     validate_child_event,
     workflow_call_id,
 )
+from wairu.sessions.workflow_model_observation import record_workflow_model
 from wairu.sessions.workflow_models import MODEL_TIMEOUT_SECONDS, prepare_model, run_model
 from wairu.sessions.workflow_plan import (
     ASK,
@@ -808,6 +809,7 @@ class Workflows:
                     run_id,
                     request,
                     recovering=recovering,
+                    observation=partial(record_workflow_model, writer, step["id"], record),
                     schedule=scheduler.bind(
                         run_id,
                         generation,

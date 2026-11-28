@@ -8,10 +8,17 @@ import pytest
 from httpx import ConnectError, ReadTimeout
 from llmcore.exceptions import NoTargetAvailableError, ProviderError, StreamCompletionUnconfirmed
 
-from wairu.sessions.journal import SessionJournal
-from wairu.sessions.provider_failure import format_provider_failure, provider_failure_metadata, valid_provider_failure
+from wairu.sessions.journal import JournalWriter, SessionJournal
+from wairu.sessions.provider_failure import (
+    format_provider_failure,
+    provider_failure_metadata,
+    valid_provider_failure,
+)
 from wairu.sessions.recorded_provider import (
-    provider_outcomes_in, record_provider_outcomes, turn_attempt_rows, valid_provider_outcome,
+    provider_outcomes_in,
+    record_provider_outcomes,
+    turn_attempt_rows,
+    valid_provider_outcome,
 )
 
 PRIVATE = "private provider response and account information"
@@ -87,3 +94,28 @@ async def test_failure_before_route_resolution_has_a_standalone_request_diagnosi
     assert rows["Step 1 · request #2"] == "unconfirmed"
     assert PRIVATE not in json.dumps(rows)
     assert not valid_provider_outcome({**result, "failure": {"kind": PRIVATE}}, attempt_sequence=2, step=0)
+
+
+@pytest.mark.parametrize("category", ["workflow", "coding"])
+async def test_only_workflow_replaces_prior_closed_observation_on_new_dispatch(tmp_path, category):
+    writer = JournalWriter(SessionJournal(tmp_path / "journal"), str(tmp_path), "operator", category)
+    start_kind = "step.started" if category == "workflow" else "attempt.started"
+    with writer.claim():
+        await writer.record("open", "workflow.opened" if category == "workflow" else "turn.opened", {})
+        start = await writer.record("start", start_kind, {})
+        with pytest.raises(ProviderError):
+            async with record_provider_outcomes(writer, 0, start, start_kind=start_kind):
+                raise ProviderError("fixture", PRIVATE, status_code=503)
+        fields = {"request_id": uuid4().hex, "attempt_id": uuid4().hex, "ordinal": 1, "streaming": True,
+                  "dropped_before": 0, "provider": "fixture", "model": "used-model"}
+        async with record_provider_outcomes(writer, 0, start, start_kind=start_kind) as observation:
+            observation.observe(SimpleNamespace(**fields, sequence=1, elapsed_ns=0, phase="resolved"))
+            observation.observe(SimpleNamespace(**fields, sequence=2, elapsed_ns=10, phase="finished", outcome="returned"))
+
+    with writer.journal.transaction() as db:
+        latest = provider_outcomes_in(db, writer.id, attempt_sequence=start, step=0)
+    if category == "workflow":
+        assert "failure" not in latest and latest["routes"][0]["outcome"] == "returned"
+    else:
+        assert not latest["routes"] and latest["failure"]["status_code"] == 503
+    assert PRIVATE not in json.dumps(latest)

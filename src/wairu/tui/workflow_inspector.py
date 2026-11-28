@@ -69,6 +69,10 @@ def _step_detail(step: dict, record: dict, roster: dict | None, council: str | N
         lines.append(str(reason))
     if recovery := record.get("recovery"):
         lines.append("Recovery " + recovery.replace("_", " "))
+    if activity := record.get("model_activity"):
+        from wairu.sessions.workflow_model_observation import format_workflow_model_activity
+
+        lines.extend(format_workflow_model_activity(activity))
     if call := record.get("call_id"):
         lines.append(f"Call {call}")
     if parent := record.get("map_step"):

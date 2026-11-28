@@ -5,12 +5,19 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+from contextlib import nullcontext
 
 from wairu.sessions.coding_archive import storage_binding
 from wairu.sessions.coding_pool import checked_destination
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.recorded_provider import observe_provider_options
 from wairu.sessions.spending import BudgetLedger, require_guarded_chat
-from wairu.sessions.swarm_routes import MemberRoute, canonical_worker_route, split_worker_route, worker_grant
+from wairu.sessions.swarm_routes import (
+    MemberRoute,
+    canonical_worker_route,
+    split_worker_route,
+    worker_grant,
+)
 
 DEFAULT_OUTPUT_TOKENS = 800
 MAX_OUTPUT_TOKENS = 1600
@@ -202,7 +209,7 @@ async def _saved(client, pin, request, guard):
     return {"state": "succeeded", "service": service, "value": {"text": text, **service}}
 
 
-async def _send(client, pin, request, guard, schedule) -> str:
+async def _send(client, pin, request, guard, schedule, observation) -> str:
     from llmcore.exceptions import LLMCoreError, RequiredContextOverflow
     from llmcore.routing.reservations import DestinationChanged, SpendError
 
@@ -213,27 +220,31 @@ async def _send(client, pin, request, guard, schedule) -> str:
         native = route.request_options()
         if schedule is not None:
             require_guarded_chat(client, stream=True, scheduled=True)
-        await asyncio.wait_for(
-            client.chat_with_usage(
-                "Follow the instruction in the supplied workflow input.",
-                system_message=_SYSTEM,
-                request_guidance=request["guidance"],
-                session_id=pin.session_id,
-                session_input_pin=pin,
-                completion_key=request["completion_key"],
-                target=model["target"],
-                expected_destinations=route.destination_bindings(),
-                **({"thinking": native["thinking"]} if "thinking" in native else {}),
-                max_tokens=model["output_limit"],
-                save_session=True,
-                stream=True,
-                spend_guard=guard,
-                **({"request_schedule": schedule} if schedule is not None else {}),
-                tools=None,
-                enable_rag=False,
-            ),
-            timeout=MODEL_TIMEOUT_SECONDS,
-        )
+        async with observation() if observation is not None else nullcontext() as observer:
+            chat = client.chat_with_usage
+            options = observe_provider_options(chat, {}, observer) if observer is not None else {}
+            await asyncio.wait_for(
+                chat(
+                    "Follow the instruction in the supplied workflow input.",
+                    system_message=_SYSTEM,
+                    request_guidance=request["guidance"],
+                    session_id=pin.session_id,
+                    session_input_pin=pin,
+                    completion_key=request["completion_key"],
+                    target=model["target"],
+                    expected_destinations=route.destination_bindings(),
+                    **({"thinking": native["thinking"]} if "thinking" in native else {}),
+                    max_tokens=model["output_limit"],
+                    save_session=True,
+                    stream=True,
+                    spend_guard=guard,
+                    **({"request_schedule": schedule} if schedule is not None else {}),
+                    tools=None,
+                    enable_rag=False,
+                    **options,
+                ),
+                timeout=MODEL_TIMEOUT_SECONDS,
+            )
     except DestinationChanged:
         return "model_destination_changed"
     except RequiredContextOverflow:
@@ -256,6 +267,7 @@ async def run_model(
     recovering: bool,
     schedule=None,
     owner_scope: str = "workflow",
+    observation=None,
 ) -> dict:
     from llmcore.exceptions import LLMCoreError
     from llmcore.sessions import SessionInputPin
@@ -296,7 +308,7 @@ async def run_model(
                 if previous is not None:
                     return _missing_reply(previous, "model_reply_missing")
             # An earlier process must have a durable reservation before it can send.
-            reason = await _send(client, pin, request, guard, schedule)
+            reason = await _send(client, pin, request, guard, schedule, observation)
             outcome = await _saved(client, pin, request, guard)
             if outcome is not None:
                 if recovering and outcome["state"] == "succeeded":

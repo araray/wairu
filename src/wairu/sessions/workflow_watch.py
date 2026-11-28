@@ -12,7 +12,11 @@ from wairu.sessions.swarm_parent import workflow_parent_start
 from wairu.sessions.swarm_trace_watch import SwarmTraceWatch
 from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
 from wairu.sessions.workflow_council_binding import council_workflow_receipts
-from wairu.sessions.workflow_plan import COUNCIL, REVIEW
+from wairu.sessions.workflow_model_observation import (
+    format_workflow_model_activity,
+    workflow_model_activity_in,
+)
+from wairu.sessions.workflow_plan import ASK, COUNCIL, REVIEW
 from wairu.sessions.workflow_views import observed_workflow
 from wairu.sessions.workflows import ACTIVE_STATES
 
@@ -91,6 +95,10 @@ def _snapshot(store, run_id, step):
                 row.update(approval=record["approval"])
                 if "approval_expires_at" in record:
                     row["approval_expires_at"] = record["approval_expires_at"]
+            if tool == ASK and "started_at" in row:
+                activity = workflow_model_activity_in(db, store.workspace, run_id, sid, record, run["through_seq"])
+                if activity is not None:
+                    row["model_activity"] = activity
             if tool in _CHILD_OPENINGS and (child := record.get("call_id")) is not None:
                 try:
                     binding = _child_binding(db, store, run_id, sid, tool, child)
@@ -183,6 +191,8 @@ def format_workflow_watch(record):
         if row.get("child_state") == "unavailable":
             parts.append("child unavailable")
         lines.append(" · ".join(parts))
+        if activity := row.get("model_activity"):
+            lines.extend("    " + line for line in format_workflow_model_activity(activity))
         if child := row.get("child"):
             formatter = format_council_watch if child["kind"] == "council" else format_swarm_watch
             lines.extend("    " + line for line in formatter(child["activity"]).splitlines())

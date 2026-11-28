@@ -8,7 +8,8 @@ from wairu.sessions.trace_timeline import inspect_timeline
 from wairu.sessions.workflow_git import git_roster_summary
 from wairu.sessions.workflow_index import index_roster_summary
 from wairu.sessions.workflow_maps import mapped_ids
-from wairu.sessions.workflow_plan import COUNCIL, REVIEW
+from wairu.sessions.workflow_model_observation import workflow_model_activity_in
+from wairu.sessions.workflow_plan import ASK, COUNCIL, REVIEW
 from wairu.sessions.workflows import ACTIVE_STATES
 
 WORKFLOW_VIEW_SCHEMA = "wairu.workflow.view.v1"
@@ -61,6 +62,14 @@ def workflow_graph(store, run_id, *, shared=False):
         if roster.get("workflow") == {"run": run_id, "step": step["id"]}:
             record["live_roster"] = roster
     run["plan"] = {**run["plan"], "steps": steps}
+    if model_steps := [spec["id"] for spec in steps if spec["tool"] == ASK]:
+        with store.journal.transaction() as db:
+            db.execute("BEGIN")
+            for sid in model_steps:
+                record = run["steps"][sid]
+                activity = workflow_model_activity_in(db, store.workspace, run_id, sid, record, run["through_seq"])
+                if activity is not None:
+                    record["model_activity"] = activity
     return _shared_graph(run) if shared else run
 
 
@@ -89,7 +98,7 @@ def _shared_graph(run):
         record = {key: source[key] for key in (
             "state", "call_id", "approval", "map_count", "map_source",
             "map_step", "ordinal", "path", "bound_revision", "git_roster", "index_roster", "item_budget_nusd",
-            "program_step", "program_path", "program_count",
+            "program_step", "program_path", "program_count", "model_activity",
         ) if key in source}
         for key in ("reason", "recovery"):
             if key in source:

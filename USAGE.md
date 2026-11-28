@@ -6595,6 +6595,14 @@ destination and spending receipt. An admitted attempt with no matching
 reply stays unconfirmed and keeps its hold or charge. A request interrupted
 before spending admission can resume with the original approval.
 
+Use `wairu workflow watch "$run" --step summarize` to see the approved
+model request's route, prepared message and tool counts, estimated input
+budget, and observed HTTP exchange. Use your actual step ID. In
+`wairu workflow attach "$run"`, select the model step for the same detail.
+Settled token usage appears when the workflow verifies the saved reply.
+For a mapped model step, the parent filter shows each admitted item
+with its own request and approval coordinates.
+
 #### Delegate a review swarm
 
 Use `swarm.review` to send a fixed roster of independent file reviews
