@@ -619,7 +619,8 @@ class SwarmInspector(AgentTaskActionService):
             elif self.connection is not None:
                 report = await self._action(_TIMELINE, {"batch_id": self.batch, "member": member})
             else:
-                report = await asyncio.to_thread(inspect_swarm_timeline, self.journal, self.workspace, self.batch, member)
+                report = await asyncio.to_thread(inspect_swarm_timeline, self.journal, self.workspace, self.batch, member,
+                                                 recorded_captures=True)
             tree = self.surface.tree
             if tree is None or (result is not None and (self.result_view is not result or result.page is not page)):
                 return
@@ -633,6 +634,7 @@ class SwarmInspector(AgentTaskActionService):
                 return_label="Return to result" if result is not None else "Return to roster",
                 tree_loader=self._read_tree if method == _TREE else None,
                 inbox_reader=self._read_timeline_inbox if self._permits(_TIMELINE_INBOX) else None,
+                capture_scope=(self.journal, self.workspace) if self.connection is None else None,
             )
             tree.mount(self.surface, view)
             previous = result if result is not None else self.root

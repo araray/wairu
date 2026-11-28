@@ -39,14 +39,14 @@ _PAGE_SIZE = 256
 _CONTEXT_WINDOW = 32
 
 
-def read_browser_snapshot(path: Path) -> tuple[dict, tuple[int, str]]:
+def read_browser_snapshot(path: Path, *, binding=None) -> tuple[dict, tuple[int, str]]:
     try:
         path = path.expanduser()
     except RuntimeError as exc:
         raise ValueError("Could not expand the trace path") from exc
     timing = TraceTiming()
     prefix = TracePrefix()
-    with open_capture(path) as (stream, info):
+    with open_capture(path, binding=binding) as (stream, info):
         snapshot = read_trace_report(stream, include_context=True, on_record=timing.observe,
                                      extent=info.st_size, prefix=prefix)
     return timing.augment(snapshot), prefix.checkpoint()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import sqlite3
 
+from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
 from avui.widgets import Label, Stack, TextBuffer, TextView, TextWrap
@@ -30,7 +31,7 @@ _TIMELINE_KEYS = "↑↓ Choose · Enter inspect · Tab read · Esc close"
 
 class TraceTimelineView(Stack):
     def __init__(self, report, close, *, selected=None, return_label="Return to chat", tree_loader=None,
-                 inbox_reader=None, open_roster=None, refresh=None):
+                 inbox_reader=None, open_roster=None, refresh=None, capture_scope=None):
         self.report = report
         self.close = close
         self.return_label = return_label
@@ -49,6 +50,9 @@ class TraceTimelineView(Stack):
         self.inbox_selection = None
         self.inbox_open = False
         self.inbox_load = None
+        self.capture_scope = capture_scope
+        self.capture_browser = None
+        self.capture_load = None
         schema = report["schema"]
         self.swarm = schema == "wairu.swarm.timeline.v1"
         self.lineage = schema == "wairu.swarm.lineage.v1"
@@ -67,16 +71,15 @@ class TraceTimelineView(Stack):
             self.count += len(report["events"])
             title = timeline_title(report)
         self.key_handlers = []
-        self.selection = TraceEntryList(self.activate)
+        self.selection = TraceEntryList(self.activate, identifier="trace-timeline-entries")
         self.details = TextView(WidgetConfig("trace-timeline-detail", focusable=True, tab_index=2), TextBuffer())
         self.details.set_wrap(TextWrap.WORD)
         self.details.set_selectable(True)
         self.title = Label(title)
         self.instructions = Label(self.timeline_keys)
-        super().__init__(
-            self.title, self.selection, self.instructions,
-            self.details, id="trace-timeline",
-        )
+        self.timeline = Stack(self.title, self.selection, self.instructions, self.details)
+        super().__init__(self.timeline, id="trace-timeline")
+        self.set_tracks([Length.fill()])
         if self.swarm_tree:
             selected = next(i for i, node in enumerate(report["nodes"]) if node["batch_id"] == report["selected_batch"])
         self._select(selected)
@@ -107,16 +110,23 @@ class TraceTimelineView(Stack):
             self.inbox_load.cancel()
         if self.refresh_task is not None:
             self.refresh_task.cancel()
+        if self.capture_load is not None:
+            self.capture_load.cancel()
         super().on_unmount()
 
     def _on_key(self, context):
         payload = context.event.payload
-        if not isinstance(payload, dict):
+        if self.capture_browser is not None or not isinstance(payload, dict):
             return
         key = payload.get("key")
         shortcut = key or payload.get("text")
         if key in ("Esc", "Escape"):
             self._close_inbox() if self.inbox_open else self.close()
+        elif key == "F4" and not self.inbox_open and self.capture_load is None:
+            target = self._capture_target(self.selection.cursor_key)
+            if target is None:
+                return
+            self.capture_load = asyncio.create_task(self._open_capture(*target))
         elif (self.swarm_tree and self.open_roster is not None and shortcut in ("o", "r")
               and self.tree_load is None):
             cursor = self.selection.cursor_key
@@ -168,23 +178,95 @@ class TraceTimelineView(Stack):
             return format_timeline_capture(captures[index]), None
         index -= len(captures)
         if self.lineage:
-            for position in self.report["positions"]:
-                count = 1 + swarm_event_count(position)
-                if index < count:
-                    return format_lineage_row(position, index), self._inbox_at(position, index - 1)
-                index -= count
-            raise IndexError("Lineage row outside the report")
+            position, index = self._lineage_at(index)
+            return format_lineage_row(position, index), self._inbox_at(position, index - 1)
         if self.swarm:
             return format_swarm_event(self.report, index), self._inbox_at(self.report, index)
         return format_timeline_entry(self.report["events"][index]), None
 
-    def _inbox_at(self, report, index):
+    def _lineage_at(self, index):
+        for position in self.report["positions"]:
+            count = 1 + swarm_event_count(position)
+            if index < count:
+                return position, index
+            index -= count
+        raise IndexError("Lineage row outside the report")
+
+    @staticmethod
+    def _worker_at(report, index):
         index -= len(report["batch_events"]) + len(report.get("tower_events", ()))
-        if self.inbox_reader and 0 <= index < len(report["worker_events"]):
-            event = report["worker_events"][index]
+        if 0 <= index < len(report["worker_events"]):
+            return report["worker_events"][index]
+
+    def _inbox_at(self, report, index):
+        if self.inbox_reader and (event := self._worker_at(report, index)) is not None:
             evidence = event.get("archived_inputs") or event.get("inbox_delivery")
             if evidence and (receipts := evidence.get("entries")):
                 return report["batch_id"], event, receipts
+
+    def _capture_target(self, key):
+        if not self.capture_scope or not (self.swarm or self.lineage) or type(key) is not int:
+            return None
+        captures = self.report["captures"]
+        if key < len(captures):
+            capture = captures[key]
+            if capture.get("path") and "source_state" not in capture:
+                worker = capture["worker"]
+                return worker["batch"], worker["member"], capture["run"], None
+            return None
+        index = key - len(captures)
+        if self.lineage:
+            report, index = self._lineage_at(index)
+            index -= 1
+        else:
+            report = self.report
+        if (event := self._worker_at(report, index)) is None:
+            return None
+        available = {row["number"]: row for row in captures if row.get("path") and "source_state" not in row}
+        for observation in event.get("observed_in", ()):
+            if (capture := available.get(observation["capture"])) and (routes := observation.get("routes")):
+                return report["batch_id"], event["member"], capture["run"], routes[0]["number"]
+
+    async def _open_capture(self, batch, member, run, attempt):
+        from wairu.sessions.trace_catalog import find_worker_capture
+        from wairu.tui.trace_browser import TraceBrowser, read_browser_snapshot
+
+        journal, workspace = self.capture_scope
+
+        def read():
+            source = find_worker_capture(journal, workspace, batch, member, run)
+            report, checkpoint = read_browser_snapshot(source.path, binding=source.binding)
+            if attempt is not None and not 1 <= attempt <= len(report.get("provider_attempts", ())):
+                raise ValueError("The selected provider attempt is no longer available")
+            return source.path, report, checkpoint
+
+        try:
+            path, report, checkpoint = await asyncio.to_thread(read)
+        except (OSError, ValueError, sqlite3.Error):
+            self.instructions.set_text("Registered worker capture unavailable · Esc back")
+        else:
+            if self.tree is not None:
+                browser = TraceBrowser(report, workspace, self._close_capture, attempt=attempt,
+                                       path=path, checkpoint=checkpoint, close_label="Return to timeline")
+                self.tree.mount(self, browser)
+                self.capture_browser = browser
+                self.timeline.set_visibility(Visibility.HIDDEN)
+                self.set_tracks([Length.cells(0), Length.fill()])
+                self.tree.focus_manager.request_focus(browser.selection, "open-worker-capture")
+        finally:
+            self.capture_load = None
+
+    def _close_capture(self):
+        asyncio.get_running_loop().call_soon(self._restore_timeline)
+
+    def _restore_timeline(self):
+        if self.capture_browser is None or self.tree is None:
+            return
+        self.tree.unmount(self.capture_browser.identifier)
+        self.capture_browser = None
+        self.timeline.set_visibility(Visibility.VISIBLE)
+        self.set_tracks([Length.fill()])
+        self.tree.focus_manager.request_focus(self.selection, "return-to-worker-timeline")
 
     def _populate(self):
         rows = [{"id": "previous", "label": "Previous entries"}] if self.start else []
@@ -204,7 +286,7 @@ class TraceTimelineView(Stack):
         self.selection.move_cursor_edge(False)
         if self.start:
             self.selection.move_cursor(1)
-        self.set_tracks([Length.cells(1), Length.cells(min(6, len(rows))), Length.cells(1), Length.fill()])
+        self.timeline.set_tracks([Length.cells(1), Length.cells(min(6, len(rows))), Length.cells(1), Length.fill()])
 
     def activate(self, key):
         if self.inbox_open:
@@ -225,9 +307,10 @@ class TraceTimelineView(Stack):
         elif type(key) is int:
             text, inbox = self._entry(key)
             self.inbox_selection = (key, *inbox) if inbox else None
-            self.instructions.set_text(
-                "R Open inbox · ↑↓ Choose · Enter inspect · Esc close" if inbox else self.timeline_keys,
-            )
+            keys = "R Open inbox · ↑↓ Choose · Enter inspect · Esc close" if inbox else self.timeline_keys
+            if self._capture_target(key) is not None:
+                keys = "F4 Trace · " + keys
+            self.instructions.set_text(keys)
             self.details.set_text(text)
             self.details.scroll_to_line(0)
 
@@ -239,7 +322,7 @@ class TraceTimelineView(Stack):
         self.inbox_open = True
         self.selection.model.replace_all(rows)
         self.selection.move_cursor_edge(False)
-        self.set_tracks([Length.cells(1), Length.cells(min(6, len(rows))), Length.cells(1), Length.fill()])
+        self.timeline.set_tracks([Length.cells(1), Length.cells(min(6, len(rows))), Length.cells(1), Length.fill()])
         self.instructions.set_text("↑↓ Choose receipt · Enter read · Tab select text · Esc back")
         self.details.set_text("Choose an inbox receipt to read its saved message.")
         self.details.scroll_to_line(0)

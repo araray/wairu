@@ -13,6 +13,7 @@ from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.swarm_streams import RecordedWorker
 from wairu.sessions.swarm_view import WorkerResultRef, read_worker_comparison
 from wairu.sessions.trace import TraceRecorder
+from wairu.sessions.trace_catalog import index_worker_capture
 from wairu.subagents import SubagentResult
 
 
@@ -59,10 +60,12 @@ def _capture(journal, worker, path):
                    body={"llmcore_session_id": worker.session, "worker": worker.turn_identity(0, None)})
     journal.append(**scope, expected_tail=1, command="start", kind="attempt.started",
                    body={"step": 0, "worker_generation": 1})
-    recorder = TraceRecorder(path, turn_id=stream, provider_attempts=True, worker={
+    worker_scope = {
         "batch": worker.batch, "member": worker.member, "generation": 1, "origin": 1, "iteration": 0, "after": 1,
-    })
+    }
+    recorder = TraceRecorder(path, turn_id=stream, provider_attempts=True, worker=worker_scope)
     try:
+        index_worker_capture(worker.turn(0), path, recorder, worker_scope)
         with recorder.bind_context_sequences(None, None, model_start=(0, 2)), recorder.attempt(0, 0, 0):
             recorder._event(
                 "provider.observation", attempt=1, phase="resolved", provider="fixture",
@@ -100,6 +103,75 @@ def test_chain_keeps_reviewed_cursor_and_resolves_captures_per_batch(tmp_path, l
         inspect_swarm_lineage(journal, workspace, f"{successor.batch}/1")
     with pytest.raises(ValueError, match="positions on this worker lineage"):
         inspect_swarm_lineage(journal, workspace, f"{source.batch}/1", captures=[new])
+    discovered = inspect_swarm_lineage(journal, workspace, stable, recorded_captures=True)
+    assert [(row["batch_number"], row["path"]) for row in discovered["captures"]] == [(1, str(old)), (2, str(new))]
+    old_request, new_request = [entry["worker_events"][-1] for entry in discovered["positions"]]
+    assert old_request["observed_in"][0]["capture"] == 1 and new_request["observed_in"][0]["capture"] == 2
+    new.unlink()
+    incomplete = inspect_swarm_lineage(journal, workspace, stable, recorded_captures=True)
+    assert incomplete["captures"][1]["source_state"] == "missing"
+    assert "observed_in" not in incomplete["positions"][1]["worker_events"][-1]
+    assert incomplete["positions"][1]["continued_from"] == followed["continued_from"]
+
+
+async def test_avui_opens_the_selected_worker_request_and_restores_the_timeline(tmp_path, lineage, monkeypatch):
+    pytest.importorskip("avui")
+    from avui.backend import HeadlessBackend, HeadlessConfig
+    from avui.core import Size
+    from avui.runtime import Event
+
+    from tests.unit.test_avui_app import ReviewSession, wait_for
+    from wairu.sessions.swarm_timeline import swarm_event_count
+    from wairu.tui.avui_app import WairuAvui
+
+    journal, workspace, stable, source, successor = lineage
+    first, next_path = tmp_path / "first.jsonl", tmp_path / "next.jsonl"
+    _capture(journal, source, first)
+    _capture(journal, successor, next_path)
+    report = inspect_swarm_lineage(journal, workspace, stable, recorded_captures=True)
+    selected = len(report["captures"]) + sum(swarm_event_count(position) + 1 for position in report["positions"]) - 1
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr("wairu.sessions.journal.default_journal", lambda: journal)
+    monkeypatch.setattr("wairu.sessions.swarm_lineage.default_journal", lambda: journal)
+    backend = HeadlessBackend(HeadlessConfig(Size(116, 26)))
+    host = WairuAvui(ReviewSession(), backend)
+    run = asyncio.create_task(host.run())
+    def press(key):
+        host.surface.tree.router.dispatch_input(Event("input.key.pressed", source="test", payload={"key": key}))
+
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        host.composer.set_text(f"/swarm lineage {stable}")
+        assert host.composer.submit()
+        await wait_for(lambda: "Swarm worker lineage" in backend.plain_text() and host.trace_browser is not None)
+        view = host.trace_browser
+        view.selection.move_cursor(selected)
+        view.selection.activate_cursor()
+        assert view.selection.cursor_key == selected and "F4 Trace" in view.instructions.text
+        await wait_for(lambda: view.tree.focused_widget is view.selection)
+        press("F4")
+        await wait_for(lambda: view.capture_browser is not None or "unavailable" in view.instructions.text)
+        assert view.capture_browser is not None, view.instructions.text
+        assert view.capture_browser.path == next_path
+        assert view.capture_browser.report["worker"]["batch"] == successor.batch
+        assert view.capture_browser.report["turn_id"] == successor.turn_id(0)
+        assert view.capture_browser.detail_attempt == ("attempt:" + "2" * 32, None)
+        press("Esc")
+        await wait_for(lambda: view.capture_browser is None)
+        assert host.trace_browser is view and view.selection.cursor_key == selected
+        assert view.tree.focused_widget is view.selection
+        replacement = tmp_path / "replacement.jsonl"
+        replacement.write_bytes(next_path.read_bytes())
+        replacement.chmod(0o600)
+        replacement.replace(next_path)
+        press("F4")
+        await wait_for(lambda: "Registered worker capture unavailable" in view.instructions.text)
+        assert view.capture_browser is None and view.selection.cursor_key == selected
+        press("Esc")
+        await wait_for(lambda: host.trace_browser is None)
+    finally:
+        host.app.stop(reason="timeline verified")
+        await asyncio.wait_for(run, timeout=5)
 
 
 @pytest.mark.parametrize(("field", "value", "diagnostic"), [

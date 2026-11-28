@@ -2946,15 +2946,20 @@ new attempts by resumed workers.
 
 ```sh
 wairu run --record-turns --trace-dir ./private-traces --trace-workers --trace-http
-wairu swarm timeline BATCH_ID --member 3 --capture ORIGINAL --capture RESUMED --tree
+wairu swarm timeline BATCH_ID --member 3 --tree
 ```
 
-Use the same repeatable `--capture FILE` option in AVUI. Files named
-`swarm-BATCH-MEMBER-gGENERATION-iITERATION-*.jsonl` represent worker turns.
-The timeline verifies each file's worker identity and request cursors against
-the original workspace journal. After a crash, an adopted response still
-points to the original request and its provider observations. Use
-`wairu trace show FILE --tree` for the standalone private capture.
+Local timelines discover registered captures for the selected worker or batch.
+In AVUI, select a capture or a request with an attached capture and press
+**F4** to open it. **F9** reads retained request text when available. **Esc**
+returns to the same timeline selection after closing the trace.
+
+Use repeatable `--capture FILE` in CLI or AVUI to select explicit files,
+including older unregistered captures. The timeline verifies the file's
+worker identity and request cursors against the workspace journal. Missing
+or replaced registered files keep their own status in the timeline. An
+adopted response still points to the original request and its observations.
+Use `wairu trace show FILE --tree` to inspect a standalone capture.
 
 Add `--trace-context` at capture time to inspect prepared worker inputs. The
 timeline identifies the archived system source and query, any bound inbox

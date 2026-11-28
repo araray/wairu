@@ -3353,7 +3353,8 @@ class WairuAvui:
 
         view = TraceTimelineView(report, self._close_trace_browser, selected=selected,
                                  tree_loader=load_tree if report["schema"] == SCHEMA else None,
-                                 inbox_reader=read_inbox, refresh=refresh)
+                                 inbox_reader=read_inbox, refresh=refresh,
+                                 capture_scope=(default_journal(), str(Path.cwd().resolve())))
         self._mount_view(view, view.selection)
         self.trace_browser = view
 

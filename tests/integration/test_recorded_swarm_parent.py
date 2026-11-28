@@ -227,6 +227,19 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             assert status == 0 and not expired, error.decode(errors="replace")
             return json.loads(output)
 
+        def worker_events(report, member):
+            runs = {row["number"]: row["run"] for row in report["captures"]}
+            rows = []
+            for event in report["worker_events"]:
+                if event["member"] != member:
+                    continue
+                if observations := event.get("observed_in"):
+                    ordered = sorted(({**row, "capture": runs[row["capture"]]} for row in observations),
+                                     key=lambda row: (row["capture"], row["trace_sequence"]))
+                    event = {**event, "observed_in": ordered}
+                rows.append(event)
+            return rows
+
         def warmup(peer, prompt, reply, number):
             peer.send(prompt.encode() + b"\r")
             peer.terminal(reply.encode())
@@ -578,7 +591,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 assert admitted["restart_members"] == [3] and admitted["owner_recovery"] is True
                 assert [member["stream_origin"] for member in roster["members"]] == [1, 1, 3]
             by_member = cli("swarm", "timeline", batch, "--member", "3")
-            assert by_member["worker_events"] == [row for row in timeline["worker_events"] if row["member"] == 3]
+            assert worker_events(by_member, 3) == worker_events(timeline, 3)
             assert {row["origin"] for row in by_member["worker_events"]} == (
                 {1, 3} if mixed else {1}
             )
@@ -597,6 +610,9 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
             paths = sorted(worker_traces.glob(f"swarm-{batch}-3-*.jsonl"))
             args = [argument for path in paths for argument in ("--capture", str(path))]
             joined = cli("swarm", "timeline", batch, "--member", "3", *args)
+            discovered = cli("swarm", "timeline", batch, "--member", "3")
+            assert {Path(row["path"]) for row in discovered["captures"]} == set(paths)
+            assert worker_events(discovered, 3) == worker_events(joined, 3)
             status, expired, output, error = fixture.invoke(
                 host, [*config, "swarm", "watch", batch, "--member", "3", "--once", "--json", "--recorded-captures"],
                 env, workspace, timeout,
@@ -664,6 +680,19 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                     public = report_file.read_text()
                     assert "http_bodies" not in public and ITEMS[PENDING[-1]] not in public
                     with tty("worker-body-viewer", "--session", "owner") as peer:
+                        peer.terminal(b"Enter sends")
+                        peer.send(f"/swarm timeline {batch} --member 3\r".encode())
+                        peer.terminal(b"F4 Trace")
+                        peer.send(b"\x1bOS")
+                        peer.terminal(b"Return to timeline")
+                        peer.send(b"\x1b[B" * (int(selector) - 1) + b"\r")
+                        peer.send(b"\x1b[20~")
+                        peer.terminal(b"Private request text")
+                        peer.send(b"\x1b")
+                        peer.terminal(b"Attempt")
+                        peer.send(b"\x1b")
+                        peer.terminal(b"F4 Trace")
+                        peer.send(b"\x1b")
                         peer.terminal(b"Enter sends")
                         peer.send(f'/trace body "{original_path}" {selector} 1 request\r'.encode())
                         peer.terminal(b"HTTP request body")
