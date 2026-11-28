@@ -478,14 +478,14 @@ def _body_writer_active(directory):
     return False
 
 
-def _audit_direction(directory, number, attempt, exchange, direction):
+def _audit_direction(directory, number, attempt, exchange, direction, *, summarize_requests):
     observed = exchange[direction]
     row = {"attempt": number, "exchange": exchange["exchange"], "direction": direction,
            "transport_state": observed["state"],
            **({"transport_bytes": observed["byte_count"]} if "byte_count" in observed else {})}
     name = _body_name(attempt, exchange["exchange"], direction)
     try:
-        receipt, _ = _read_direction(directory, name, direction, observed)
+        receipt, data = _read_direction(directory, name, direction, observed)
     except ValueError:
         return {**row, "state": "corrupt"}
     except OSError:
@@ -494,10 +494,15 @@ def _audit_direction(directory, number, attempt, exchange, direction):
         receipt["transport_matches"] = (
             receipt["outcome"] == observed["state"] and receipt["observed"] == observed.get("byte_count")
         )
+    if (summarize_requests and direction == "request" and receipt["state"] == "complete"
+            and receipt.get("transport_matches")):
+        from wairu.sessions.trace_prompts import summarize_retained_request
+
+        receipt["wire_summary"] = summarize_retained_request(data)
     return {**row, **receipt}
 
 
-def summarize_http_retention(trace, info, *, selector=None, workspace=None, state=None):
+def summarize_http_retention(trace, info, *, selector=None, workspace=None, state=None, summarize_requests=False):
     """Verify the retained bodies associated with one observed trace prefix."""
     base = {"schema": "wairu.trace.retention.v1", "run": trace["run"], "capture_closed": trace["closed"]}
     if (policy := trace.get("http_bodies")) is None:
@@ -534,7 +539,8 @@ def summarize_http_retention(trace, info, *, selector=None, workspace=None, stat
             if directory is None:
                 return {**base, "state": status}
             active = _body_writer_active(directory)
-            rows = [_audit_direction(directory, *candidate) for candidate in candidates]
+            rows = [_audit_direction(directory, *candidate, summarize_requests=summarize_requests)
+                    for candidate in candidates]
     except (OSError, ValueError):
         return {**base, "state": "store_unreadable"}
     if time.time() >= policy["expires_at"]:

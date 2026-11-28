@@ -143,6 +143,19 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                 assert [row["capture"] for row in started] == [1, 2]
                 assert all(row["link"] == "verified" for row in started)
                 assert started[0]["attempt_at"] < started[1]["attempt_at"]
+                prepared = [row["trace"] for row in watched if row.get("trace", {}).get("type") == "attempt.started"]
+                assert len(prepared) == 2 and prepared[1]["feedback"] == 2
+                [native] = [row for row in watched if row.get("trace", {}).get("type") == "effect.succeeded"]
+                invocation = native["trace"]
+                assert invocation["tool"] == "run_command" and invocation["invocation_ns"] >= 0
+                assert native["attempt_at"] == started[0]["attempt_at"] and native["link"] == "verified"
+                [sent] = [row for row in watched if row.get("capture") == 2 and
+                          "request_text_candidate" in row.get("trace", {})]
+                prompt = sent["trace"]["request_text_candidate"]
+                assert sent["attempt_at"] == started[1]["attempt_at"]
+                retained = cli("trace", "prompt", str(resume_capture), prompt["attempt"], str(prompt["exchange"]))
+                assert retained["state"] == "readable" and "verified shell receipt" in json.dumps(retained)
+                assert "verified shell receipt" not in json.dumps(watched)
                 assert resumed[-1]["status"] == "ok" and resumed[-1]["result"]["response"] == "Verifier completed."
                 assert cli(*pause)["state"] == "resumed"
             finally:
@@ -182,6 +195,12 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             assert after["cross_capture_context"]["from_capture"] == before["capture"]
             assert after["cross_capture_context"]["comparison"] == "cross_capture_structure"
             assert after["request_text_candidates"][0]["retention_state"] == "complete"
+            wire = after["request_text_candidates"][0]["wire_summary"]
+            assert wire["state"] == "measured" and wire["text_by_role"]["tool"]["text_messages"] == 1
+            assert wire["tool_history"]["counts"] == {"paired": 1}
+            assert "tool" not in before["request_text_candidates"][0]["wire_summary"]["text_by_role"]
+            declarations = before["normalized_tool_catalog"]["catalog"]["declarations"]
+            assert any(row["label"] == "run_command" for row in declarations)
             assert all(text not in json.dumps(trial) for text in ("Run the verifier.", correction, "verified shell receipt"))
             capture.rename(capture.with_suffix(".saved"))
             gap = report_trial(tmp_path, workspace)

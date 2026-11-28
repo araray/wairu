@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 from wairu.cli.headless_jsonl import QUESTION_REQUEST_EVENTS, QUESTION_RESOLUTION_EVENTS
 from wairu.sessions.trace_context import compare_contexts, context_progression
 from wairu.sessions.trace_links import model_start_link
+from wairu.sessions.trace_tools import inspect_tool_surfaces
 
 _CONTEXT_MARKS = {
     "model.preflight_refused", "model.context_rejected", "model.context_limit",
@@ -137,8 +138,11 @@ def read_activity_capture(run, capture, workspace, *, binding=None, turn_id=None
         report = inspect_trace(stream, extent=info.st_size, include_context=True, on_record=observe)
         if turn_id is not None and (report.get("turn_id") != turn_id or "worker" in report):
             raise ValueError("Capture belongs to another turn")
-        retention = (summarize_http_retention(report, info, workspace=workspace, state=_trial_journal_directory(run))
-                     if report.get("http_bodies") else None)
+        retention = None
+        if report.get("http_bodies"):
+            retention = summarize_http_retention(
+                report, info, workspace=workspace, state=_trial_journal_directory(run), summarize_requests=True,
+            )
     return timing.augment(report), starts, retention
 
 
@@ -150,6 +154,9 @@ def _provider_activity(trace, starts, retention):
     trace_status = {key: trace[key] for key in ("run", "closed", "missing_events", "http_bodies") if key in trace}
     trace_status.update({key: progression[key] for key in ("missing_provider_observations", "unavailable_provider_calls")})
     provider_attempts = {item["provider_attempt"]: item for item in trace.get("provider_attempts", ())}
+    tool_views = {}
+    if trace.get("context_comparison"):
+        tool_views = {item["number"]: item for item in inspect_tool_surfaces(trace)["attempts"]}
     marks = {}
     for row in starts:
         mark = model_start_link(row, turn_bound="turn_id" in trace)
@@ -161,6 +168,10 @@ def _provider_activity(trace, starts, retention):
         observed = provider_attempts[route["provider_attempt"]]
         route["streaming"] = observed["streaming"]
         route["duration_ns"] = observed["duration_ns"]
+        if view := tool_views.get(route["number"]):
+            route["normalized_tool_catalog"] = {key: view[key] for key in (
+                "catalog", "previous_attempt", "comparison", "changes",
+            )}
         if http := observed.get("http"):
             route["http"]["responses"] = [
                 {"exchange": exchange["exchange"], **{
@@ -178,8 +189,8 @@ def _provider_activity(trace, starts, retention):
                     status = retention["state"]
                     if evidence := request_bodies.get(key):
                         candidate["retention_state"] = evidence["state"]
-                        if "transport_matches" in evidence:
-                            candidate["transport_matches"] = evidence["transport_matches"]
+                        candidate.update({key: evidence[key] for key in ("transport_matches", "wire_summary")
+                                          if key in evidence})
                     else:
                         candidate["retention_state"] = "uninspected" if status == "inspected" else status
                 candidates.append(candidate)

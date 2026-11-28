@@ -317,3 +317,30 @@ def test_trace_prompt_cli_reads_only_the_selected_request(tmp_path, monkeypatch)
     response = CliRunner().invoke(app, ["trace", "prompt", str(path), "2", "1", "--tree"])
     assert response.exit_code == 0, response.output
     assert "Private request text" in response.stdout and "first rule" in response.stdout and "question" in response.stdout
+
+
+def test_retention_measures_only_complete_wire_requests(monkeypatch):
+    request = {"messages": [
+        {"role": "user", "content": [{"type": "text", "text": "caf\u00e9"},
+                                    {"type": "image_url", "image_url": "private image"}]},
+        {"role": "assistant", "tool_calls": [{"id": "private wire id"}]},
+        {"role": "tool", "tool_call_id": "private wire id", "content": "private result"},
+    ], "tools": [{"name": "private schema"}]}
+    data = json.dumps(request).encode()
+    receipt = {"state": "complete", "outcome": "buffered", "observed": len(data)}
+    monkeypatch.setattr(bodies, "_read_direction", lambda *args: (receipt.copy(), data))
+    exchange = {"exchange": 1, "request": {"state": "buffered", "byte_count": len(data)}}
+
+    def audit():
+        return bodies._audit_direction(None, 1, "1" * 32, exchange, "request", summarize_requests=True)
+
+    summary = audit()["wire_summary"]
+    assert summary["message_count"] == 3 and summary["advertised_tools"] == 1
+    assert summary["text_by_role"]["user"] == {"text_messages": 1, "text_utf8_bytes": 5}
+    assert summary["tool_history"]["counts"] == {"paired": 1}
+    assert "private" not in json.dumps(summary)
+    exchange["request"]["byte_count"] += 1
+    assert "wire_summary" not in audit()
+    exchange["request"]["byte_count"] = len(data)
+    receipt["state"] = "prefix"
+    assert "wire_summary" not in audit()

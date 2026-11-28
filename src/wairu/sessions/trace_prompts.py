@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from decimal import InvalidOperation
 
 from wairu.sessions.trace_bodies import _load_http_body
 
@@ -42,6 +43,29 @@ def _messages(body):
                 if text := _text(message.get("content")):
                     rows.append((role, text))
     return rows
+
+
+def summarize_retained_request(data):
+    """Measure complete wire input without returning prompt text or wire identifiers."""
+    from wairu.sessions.trace_wire_diff import _native_tool_sites, _request
+
+    try:
+        parsed = _request(data)
+        if parsed is None:
+            return {"state": "unrecognized_format"}
+        body, field, messages = parsed
+        roles = {}
+        for role, content in _messages(body):
+            entry = roles.setdefault(role, {"text_messages": 0, "text_utf8_bytes": 0})
+            entry["text_messages"] += 1
+            entry["text_utf8_bytes"] += len(content.encode("utf-8"))
+    except (ValueError, InvalidOperation, RecursionError):
+        return {"state": "unrecognized_format"}
+    tools = body.get("tools", [])
+    history = _native_tool_sites(messages)
+    return {"state": "measured", "message_field": field, "message_count": len(messages), "text_by_role": roles,
+            "advertised_tools": len(tools) if isinstance(tools, list) else None,
+            "tool_history": {key: history[key] for key in ("state", "counts", "unidentified") if key in history}}
 
 
 def _printable(text):
