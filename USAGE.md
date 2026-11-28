@@ -7072,10 +7072,13 @@ Give the process that executes or recovers the approved step an existing
 private directory. The same option works on `workflow run`,
 `workflow schedule worker` and `daemon start --workflow-schedules`.
 Add `--trace-context` for prepared input checks and `--trace-http` for
-exchange metadata. Each invocation can choose independently.
+exchange metadata. `--trace-council-http-bodies MINUTES` retains supported
+request and response bodies in a private workspace store and enables exchange
+metadata. Each invocation chooses its own capture and retention settings.
 
 ```sh
-wairu workflow run "$run" --council-trace-dir ./private-traces --trace-context
+wairu workflow run "$run" --council-trace-dir ./private-traces \
+  --trace-context --trace-council-http-bodies 30
 wairu workflow timeline "$run" vote --tree
 wairu trace inputs ORIGINAL.jsonl ATTEMPT --tree
 wairu workflow attach "$run"
@@ -7084,9 +7087,12 @@ wairu workflow attach "$run"
 In AVUI, select the council step and press **l**. The local timeline verifies
 the workflow approval and step start and discovers registered captures from
 earlier and resumed processes. Press **F4** on a capture or linked request to
-open its private trace. The CLI accepts the actual step ID and optionally
-repeatable `--capture FILE` to inspect selected files. The prepared-input
-inspector also works offline on a private capture.
+open its private trace and **F9** to read a retained request. The CLI timeline
+shows each capture's expiry and each route's HTTP exchanges. Use `wairu trace
+body FILE ATTEMPT EXCHANGE --direction request|response` for the retained
+bytes. The CLI accepts the actual step ID and optionally repeatable `--capture
+FILE` to inspect selected files. The prepared-input inspector also works
+offline on a private capture.
 
 #### Present a deliverable
 

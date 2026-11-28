@@ -155,7 +155,7 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
     harness.chmod(0o700)
     trace_dir = tmp_path / "council captures"
     trace_dir.mkdir()
-    tracing = ("--council-trace-dir", str(trace_dir), "--trace-context", "--trace-http")
+    tracing = ("--council-trace-dir", str(trace_dir), "--trace-context", "--trace-council-http-bodies", "10")
 
     script = Script()
     with fixture.serve(script) as endpoint:
@@ -310,9 +310,11 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
             assert any(row["kind"] == "facilitator.started" for row in remote["report"]["events"])
         assert [capture["closed"] for capture in timeline["captures"]] == [False, True]
         assert all(not capture["unavailable_links"] for capture in timeline["captures"])
+        assert all(capture["http_bodies"]["version"] == 1 for capture in owned["report"]["captures"])
         [facilitator] = [row for row in timeline["events"] if row["kind"] == "facilitator.started"]
         [observation] = facilitator["observed_in"]
         [attempt] = observation["routes"]
+        assert [exchange["status_code"] for exchange in attempt["http"]["exchanges"]] == [200]
         prepared = cli("trace", "inputs", captures[0], str(attempt["number"]))
         assert prepared["status"] == "observed" and prepared["basis"]["facilitator_started_sequence"] == facilitator["sequence"]
         assert prepared["basis"]["source_seal_sequence"] == facilitator["source_seal_sequence"]
@@ -320,6 +322,19 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
             "system": {"position": 1, "status": "matched"}, "query": {"position": 2, "status": "matched"},
         }
         assert all(row["state"] == "included" for row in prepared["basis"]["ballots"])
+        payload = tmp_path / "workflow-council-request.json"
+        body = cli("trace", "body", captures[0], str(attempt["number"]), "1", "--direction", "request",
+                   "--output", str(payload))
+        assert body["state"] == "complete"
+        request = json.loads(payload.read_bytes())
+        assert request in [entry["body"] for entry in script.requests]
+        assert "Recorded check passed." in json.dumps(request)
+        trace_status = cli("trace", "retention", captures[1])
+        assert trace_status["observed_directions"] == 0
+        exported = tmp_path / "shareable-workflow-council.json"
+        cli("trace", "export", captures[0], "--output", str(exported))
+        assert "Recorded check passed." not in exported.read_text()
+        assert "http_bodies" not in exported.read_text()
         assert cli("trace", "show", captures[1])["provider_attempts"] == []
         cli("trace", "timeline", *captures, cwd=tmp_path, status=2)
         for path in (initial_capture, recovered_capture):
@@ -332,7 +347,9 @@ def test_workflow_council_seals_independent_ballots_and_rejects_unknown_resends(
                 [str(harness), "--config", str(config), "workflow", "attach", run],
                 {**env, "TERM": "xterm-256color"},
                 [(b"Awaiting approval", b"\x1b[Bl"), ((b"Workflow step vote", b"F4 Trace"), b"\x1bOS"),
-                 ((b"Saved trace", b"Seat start"), b"\x1b"), (b"Workflow step vote", b"\x1b"),
+                 ((b"Saved trace", b"F9 request text"), b"\x1b[20~"),
+                 ((b"Private request text", b"Message 1"), b"\x1b"), (b"request text", b"\x1b"),
+                 (b"Workflow step vote", b"\x1b"),
                  (b"Awaiting approval", b"\x11")],
                 cwd=workspace, dimensions=(28, 80), line_input=False,
             )
