@@ -4174,6 +4174,22 @@ sweep of the current workspace. Normal traces, portable reports, approvals,
 tool results and spending records have their own lifetimes. After a system
 restart, a body-enabled capture starts the helper again.
 
+### Compare two retained wire requests
+
+Use the attempt and exchange numbers from `trace http` or `trace find`.
+Run from the workspace that retained the requests.
+
+```sh
+wairu trace wire-diff capture.jsonl 2.1 3.1 --tree
+wairu trace wire-diff before.jsonl 2.1 1.1 --against resumed.jsonl --tree
+```
+
+In either composer, use `/trace wire-diff` with the same selectors. The
+report shows byte equality and size changes, changed request field names,
+ordered message and tool schema ranges, and continuity of native tool
+declarations and results. It requires two complete retained requests.
+Use `trace prompt FILE ATTEMPT EXCHANGE` to read a selected request's text.
+
 ### Export a shareable trace
 
 ```sh

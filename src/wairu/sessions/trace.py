@@ -1166,14 +1166,23 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
         from wairu.sessions.trace_timeline import format_timeline, inspect_trace_timeline_command
 
         return format_timeline(inspect_trace_timeline_command(parts[1:], conversation=conversation))
-    if parts[:1] == ["diff"]:
+    if parts and parts[0] in ("diff", "wire-diff"):
+        action = parts[0]
         match parts:
             case [_, path, left, right]:
                 against = None
             case [_, path, left, right, "--against", target]:
                 against = Path(target).expanduser()
             case _:
-                raise ValueError("Use /trace diff FILE LEFT RIGHT [--against OTHER_FILE]")
+                if action == "diff":
+                    raise ValueError("Use /trace diff FILE LEFT RIGHT [--against OTHER_FILE]")
+                from wairu.sessions.trace_wire_diff import WIRE_DIFF_USAGE
+
+                raise ValueError(WIRE_DIFF_USAGE)
+        if action == "wire-diff":
+            from wairu.sessions.trace_wire_diff import format_wire_diff, inspect_wire_diff
+
+            return format_wire_diff(inspect_wire_diff(Path(path).expanduser(), left, right, against=against))
         return format_context_diff(inspect_context_diff(Path(path).expanduser(), left, right, against=against))
     if parts[:1] == ["tools"]:
         from wairu.sessions.trace_tools import format_tool_surfaces, inspect_tool_surfaces

@@ -580,7 +580,7 @@ def trace(
     limit: int | None = typer.Option(None, "--limit", min=1, max=16384, help="Limit body bytes, search matches or recent captures."),
     captures: list[Path] = typer.Option(None, "--capture", help="Additional capture for timeline, find or metrics."),
     against: Path | None = typer.Option(
-        None, "--against", exists=True, dir_okay=False, help="Read the right-hand attempt for trace diff from this capture.",
+        None, "--against", exists=True, dir_okay=False, help="Read the right-hand side of trace diff or wire-diff from this capture.",
     ),
     turn_id: str | None = typer.Option(None, "--turn", help="Recorded coding turn to inspect with trace timeline or loops."),
     session: str | None = typer.Option(None, "--session", help="Summarize this conversation's latest captures with trace metrics."),
@@ -623,8 +623,8 @@ def trace(
     from wairu.sessions.trace_tools import format_tool_surfaces, inspect_tool_surfaces
 
     try:
-        if against is not None and (action != "diff" or left is None or right is None):
-            raise ValueError("Use --against with trace diff FILE LEFT RIGHT.")
+        if against is not None and (action not in ("diff", "wire-diff") or left is None or right is None):
+            raise ValueError("Use --against with trace diff or wire-diff and two selectors.")
         if sources and action != "inputs":
             raise ValueError("Use --sources with trace inputs.")
         if (captures or more) and action not in ("timeline", "find", "metrics"):
@@ -725,6 +725,13 @@ def trace(
         elif action == "diff" and left is not None and right is not None:
             comparison = inspect_context_diff(path, left, right, against=against)
             typer.echo(format_context_diff(comparison) if tree else json.dumps(comparison, indent=2))
+        elif action == "wire-diff":
+            from wairu.sessions.trace_wire_diff import WIRE_DIFF_USAGE, format_wire_diff, inspect_wire_diff
+
+            if left is None or right is None:
+                raise ValueError(WIRE_DIFF_USAGE)
+            comparison = inspect_wire_diff(path, left, right, against=against)
+            typer.echo(format_wire_diff(comparison) if tree else json.dumps(comparison, indent=2))
         elif action == "context" and left is None and right is None:
             from wairu.sessions.trace_context import format_context_progression
 
@@ -765,7 +772,7 @@ def trace(
             timeline = inspect_local_timeline(paths, turn_id=turn_id)
             typer.echo(format_timeline(timeline) if tree else json.dumps(timeline, indent=2))
         else:
-            raise ValueError("Choose a trace action such as show, follow, context, prompt, timing, metrics, find, diff, or timeline.")
+            raise ValueError("Choose a trace action such as show, follow, context, prompt, find, diff, wire-diff, or timeline.")
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

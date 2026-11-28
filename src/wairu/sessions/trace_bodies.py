@@ -378,7 +378,7 @@ def _read_body(path, direction):
         return receipt, data
 
 
-def _load_http_body(path, selector, exchange, direction, *, expected_run=None):
+def _load_http_body(path, selector, exchange, direction, *, expected_run=None, include_run=False):
     from wairu.sessions.trace import inspect_trace
 
     with os.fdopen(os.open(path, os.O_RDONLY | _OPEN), "rb") as stream:
@@ -391,6 +391,8 @@ def _load_http_body(path, selector, exchange, direction, *, expected_run=None):
     number, attempt = _select_attempt(trace.get("provider_attempts", ()), selector)
     name = _body_name(attempt["provider_attempt"], exchange, direction)
     result = {"attempt": number, "exchange": exchange, "direction": direction, "expires_at": policy["expires_at"]}
+    if include_run:
+        result["run"] = trace["run"]
 
     def unavailable(state):
         return {**result, "state": state}, None

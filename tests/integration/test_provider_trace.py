@@ -1117,6 +1117,10 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     prompt = inspect_retained_prompt(trace, "1", 1, expected_run=run)
     assert prompt["state"] == "readable"
     assert any(row["role"] == "user" and row["text"] == secret for row in prompt["messages"])
+    wire = cli(["trace", "wire-diff", str(trace), "1.1", "2.1"])
+    assert wire["state"] == "compared" and wire["tool_pairs"]["added_pairs"] == 1
+    assert (wire["bytes"]["before"], wire["bytes"]["after"]) == tuple(map(len, sends.raw_requests))
+    assert secret not in json.dumps(wire) and "example.py" not in json.dumps(wire)
     rows = list(default_journal().replay(str(root), "coding", turn))
     assert any(row["kind"] == "tool.result" and row["body"]["result"]["tool_name"] == "patch_file" for row in rows)
 
