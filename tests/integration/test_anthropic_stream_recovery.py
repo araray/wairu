@@ -16,6 +16,7 @@ from wairu.sessions.journal import SessionJournal
 from wairu.sessions.trace import TraceRecorder, inspect_trace
 from wairu.sessions.trace_bodies import RANGE_LIMIT, inspect_http_body
 from wairu.sessions.trace_export import export_shareable_trace
+from wairu.sessions.trace_find import find_trace_attempts
 from wairu.sessions.trace_http import format_http, inspect_http
 
 MODEL = "claude-sonnet-4-6"
@@ -236,7 +237,7 @@ async def test_rejected_signed_calls_stay_out_of_the_next_request(tmp_path, stre
 
 
 @pytest.mark.parametrize(("transport", "statuses"), [
-    ("httpx", (200,)), ("httpx", (400,)), ("sdk", (200,)), ("sdk", (400,)), ("sdk", (503, 200)),
+    ("httpx", (200,)), ("httpx", (400,)), ("sdk", (200,)), ("sdk", (400,)), ("sdk", (503, 200)), ("sdk", (429, 200)),
 ])
 async def test_buffered_messages_trace_records_status_and_separate_sdk_retries(tmp_path, transport, statuses):
     pytest.importorskip("anthropic")
@@ -280,6 +281,18 @@ async def test_buffered_messages_trace_records_status_and_separate_sdk_retries(t
     if len(exchanges) > 1:
         first, second = exchanges
         assert first["request"]["fingerprint"] == second["request"]["fingerprint"]
+        portable = tmp_path / "shareable.jsonl"
+        export_shareable_trace(capture, portable)
+        where = ["http-rate-limits" if statuses[0] == 429 else "exchange-status>=500", "outcome=returned"]
+        report = find_trace_attempts([capture, portable], where)
+        assert report["matched"] == 2 and report["undetermined"] == 0
+        assert [row["matching_exchanges"] for row in report["matches"]] == [[1], [1]]
+        assert [row["fields"]["exchange-status"]["value"] for row in report["matches"]] == [[
+            {"exchange": 1, "value": statuses[0]}, {"exchange": 2, "value": 200},
+        ]] * 2
+        constrained = find_trace_attempts([capture, portable], [*where, "request-bytes>0"])
+        assert constrained["matched"] == 1 and constrained["undetermined"] == 1
+        assert constrained["coverage"]["request-bytes"] == {"observed": 1, "redacted": 1}
         assert first["response"]["fingerprint"] != second["response"]["fingerprint"]
     raw = capture.read_bytes()
     assert all(value not in raw for value in (replacement.KEY.encode(), answer.encode(), b"fixture-private-error-detail"))

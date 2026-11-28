@@ -3958,10 +3958,12 @@ and withholds the affected notes. Shareable trace exports omit notes.
 
 Pass native captures or shareable exports to `trace find`. Repeat `--where`
 to require every condition. Built-in predicates include `failures`,
-`rate-limits`, `fallbacks`, `unconfirmed`, and `context-refusals`.
+`rate-limits`, `http-rate-limits`, `fallbacks`, `unconfirmed`, and `context-refusals`.
 
 ```sh
 wairu trace find first.jsonl second.jsonl --where rate-limits --tree
+wairu trace find first.jsonl --where http-rate-limits --where outcome=returned --tree
+wairu trace find first.jsonl --where 'estimated-headroom-tokens<1024' --tree
 wairu trace find --where 'route>1' --where 'outcome=failed' --save failed-fallbacks
 wairu trace find first.jsonl second.jsonl --where @failed-fallbacks --limit 20 --tree
 wairu trace queries --tree
@@ -3976,6 +3978,20 @@ search snapshot. Esc returns to the results. Tab opens the coverage details,
 including unavailable or replaced captures. The classic terminal lists the
 capture IDs and commands to open them. Each `--recent` invocation selects
 the latest captures again.
+
+`http-rate-limits` finds exchanges with observed HTTP 429 headers, including
+retries within a provider attempt that eventually succeeded. `rate-limits`
+uses the adapter-level status. `exchange-status` and `request-bytes` accept
+equality and ordered comparisons. When both appear, a single exchange must
+satisfy both. Use the reported attempt and exchange numbers with
+`wairu trace prompt FILE ATTEMPT EXCHANGE --tree` for retained request text.
+In AVUI, F9 opens the first matching exchange for a search result when
+private body retention applies, then cycles through the other exchanges.
+
+With `--trace-context`, `estimated-input-tokens` and
+`estimated-capacity-tokens` search the prepared-input and available-capacity
+estimates recorded by llmcore. `estimated-headroom-tokens` subtracts the
+first from the second and can be negative.
 
 The `queries` command lists the supported fields and workspace presets.
 Use `trace queries --forget NAME` to remove a preset. Each saved query keeps

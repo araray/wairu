@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 import operator
 import re
-from collections import Counter
-from dataclasses import dataclass, field
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,6 +16,7 @@ from wairu.sessions.trace import TracePrefix
 from wairu.sessions.trace_catalog import RecordedTrace, recorded_traces
 from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
 from wairu.sessions.trace_follow import TraceSourceChanged, open_capture
+from wairu.sessions.trace_http import HTTP_KIND
 from wairu.sessions.trace_provider import _OUTCOMES, _PHASE_ORDER
 
 _BUILTINS = {
@@ -22,6 +24,7 @@ _BUILTINS = {
     "failures": ("outcome=failed",),
     "fallbacks": ("route>1",),
     "rate-limits": ("http-status=429",),
+    "http-rate-limits": ("exchange-status=429",),
     "unconfirmed": ("outcome=unconfirmed",),
 }
 _DIRECT = {
@@ -30,9 +33,14 @@ _DIRECT = {
     "input-tokens": "prompt_tokens", "output-tokens": "completion_tokens", "cache-tokens": "cached_prompt_tokens",
     "tools": "tools", "required-input-tokens": "required_input_tokens",
 }
-_PRIVATE = frozenset(_DIRECT) - {"outcome", "http-status", "route"} | {"duration-ms"}
-_NUMERIC = _PRIVATE - {"provider", "instance", "model"} | {"route", "http-status"}
-_FIELDS = frozenset(_DIRECT) | {"duration-ms", "phase"}
+_CONTEXT_BUDGET = {"estimated-input-tokens": "final_token_count", "estimated-capacity-tokens": "available_context_tokens"}
+_HEADROOM = "estimated-headroom-tokens"
+_WIRE = {"exchange-status", "request-bytes"}
+_PRIVATE = (frozenset(_DIRECT) - {"outcome", "http-status", "route"}) | _CONTEXT_BUDGET.keys() | {
+    "duration-ms", _HEADROOM, "request-bytes",
+}
+_NUMERIC = (_PRIVATE - {"provider", "instance", "model"}) | {"route", "http-status", "exchange-status"}
+_FIELDS = frozenset(_DIRECT) | _CONTEXT_BUDGET.keys() | _WIRE | {"duration-ms", "phase", _HEADROOM}
 _STATES = frozenset({"observed", "reconstructed", "unavailable", "redacted"})
 _OPS = {"=": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 _CLAUSE = re.compile(r"([a-z][a-z-]*)(<=|>=|!=|=|<|>)([^\s]+)")
@@ -49,7 +57,7 @@ _MAX_RESULTS = 500
 class TraceSearch:
     report: dict
     snapshots: dict[int, dict]
-    sources: dict[int, tuple[Path, tuple[int, str]]] = field(default_factory=dict)
+    sources: dict[int, tuple[Path, tuple[int, str]]] = dataclass_field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -81,8 +89,11 @@ def _condition(text):
     if operation == "=" and value.startswith("@") and value[1:] in _STATES:
         return _Condition(field, operation, value[1:], state=True)
     if field in _NUMERIC:
-        if not (value.isascii() and value.isdecimal() and len(value) <= 19 and int(value) <= 2**63 - 1):
-            raise ValueError(f"{field} requires a nonnegative integer")
+        digits = value.removeprefix("-") if field == _HEADROOM else value
+        if not (digits.isascii() and digits.isdecimal() and len(digits) <= 19 and abs(int(value)) <= 2**63 - 1):
+            raise ValueError(f"{field} requires {'an integer' if field == _HEADROOM else 'a nonnegative integer'}")
+        if field in _WIRE and operation == "!=":
+            raise ValueError(f"Use equality or an ordered comparison for {field} on a recorded exchange")
         return _Condition(field, operation, int(value))
     if not _VALUE.fullmatch(value) or "://" in value:
         raise ValueError(f"Use a literal value for {field}")
@@ -188,20 +199,70 @@ def _change_query(name, where, *, journal, workspace):
     return {key: value for key, value in body.items() if key != "version"} | {"revision": revision}
 
 
-def _observe(item, field, portable):
+def _observe(item, field, portable, exchanges):
     if portable and field in _PRIVATE:
         return "redacted", None
+    if field in _WIRE:
+        values = [{"exchange": number, "value": row[field]} for number, row in exchanges.items() if field in row]
+        return ("observed", values) if values else ("unavailable", None)
     if field == "phase":
         return "observed", item["phases"]
     if field == "duration-ms":
         elapsed = item.get("duration_ns")
         return ("reconstructed", elapsed // 1_000_000) if elapsed is not None else ("unavailable", None)
-    value = item.get(_DIRECT[field])
+    if field in _CONTEXT_BUDGET or field == _HEADROOM:
+        budget = item.get("context", {}).get("estimated_budget", {})
+        if field == _HEADROOM:
+            if all(key in budget for key in _CONTEXT_BUDGET.values()):
+                return "reconstructed", budget["available_context_tokens"] - budget["final_token_count"]
+            return "unavailable", None
+        value = budget.get(_CONTEXT_BUDGET[field])
+    else:
+        value = item.get(_DIRECT[field])
     if field == "tools" and value is None:
         value = item.get("context", {}).get("tools", {}).get("total")
     if value is None:
         return "unavailable", None
     return ("reconstructed" if field == "outcome" and not item["finished"] else "observed"), value
+
+
+def _portable_headers(report):
+    attempts = defaultdict(dict)
+    for event in report.get("events", ()):
+        if (event["kind"] == HTTP_KIND and event["http_phase"] == "headers"
+                and (attempt := event.get("provider_attempt")) is not None):
+            rows = attempts[attempt]
+            exchange = event["exchange"]
+            rows[exchange] = {} if exchange in rows else {"exchange-status": event["status_code"]}
+    return attempts
+
+
+def _native_exchanges(item, file_gaps):
+    transport = item.get("http", {})
+    rows = {}
+    for exchange in transport.get("exchanges", ()):
+        values = {
+            "exchange-status": exchange["response"].get("status_code"),
+            "request-bytes": exchange["request"].get("byte_count"),
+        }
+        rows[exchange["exchange"]] = {key: value for key, value in values.items() if value is not None}
+    partial = (not rows or not item["finished"] or file_gaps
+               or transport.get("exchange_limit") or transport.get("missing_observations")
+               or any(row["response"]["state"] == "unconfirmed" for row in transport.get("exchanges", ())))
+    return rows, bool(partial)
+
+
+def _match_exchanges(exchanges, conditions, partial):
+    matching, undecided = [], partial
+    for number, row in exchanges.items():
+        results = [condition.evaluate(("observed", row[condition.field])) if condition.field in row else None
+                   for condition in conditions]
+        if False not in results:
+            if None in results:
+                undecided = True
+            else:
+                matching.append(number)
+    return matching, (True if matching else None if undecided else False)
 
 
 def find_trace_attempts(paths, where=(), *, offset=0, limit=50, journal=None, workspace=None,
@@ -213,10 +274,13 @@ def find_trace_attempts(paths, where=(), *, offset=0, limit=50, journal=None, wo
     if any(clause.startswith("@") for clause in where):
         saved = {row["name"]: row for row in list_trace_queries(journal=journal, workspace=workspace)["queries"]}
     conditions = _resolve(where, saved)
+    wire_conditions = [condition for condition in conditions if condition.field in _WIRE and not condition.state]
+    attempt_conditions = [condition for condition in conditions if condition not in wire_conditions]
     fields = {condition.field for condition in conditions} | {"outcome", "http-status", "route", "model", "instance"}
     if recent:
         fields.add("duration-ms")
     fields = sorted(fields)
+    inspect_wire = bool(_WIRE.intersection(fields))
     coverage = {field: Counter() for field in fields}
     rows, captures = [], []
     matched = undetermined = 0
@@ -260,11 +324,23 @@ def find_trace_attempts(paths, where=(), *, offset=0, limit=50, journal=None, wo
         capture.update(state="read", kind="shareable" if portable else "native", attempts=len(attempts),
                        closed=report["closed"], missing_file_events=file_gaps, missing_provider_observations=provider_gaps,
                        provider_unavailable_calls=unavailable_calls)
+        public_exchanges = _portable_headers(report) if portable and "exchange-status" in fields else {}
         for number, item in enumerate(attempts, 1):
-            values = {field: _observe(item, field, portable) for field in fields}
+            exchanges, partial = {}, True
+            if inspect_wire:
+                if portable:
+                    # The portable export withholds transport lane sequence/gap evidence.
+                    exchanges = public_exchanges.get(number, {})
+                else:
+                    exchanges, partial = _native_exchanges(item, file_gaps)
+            values = {field: _observe(item, field, portable, exchanges) for field in fields}
             for field, (state, _) in values.items():
                 coverage[field][state] += 1
-            results = [condition.evaluate(values[condition.field]) for condition in conditions]
+            results = [condition.evaluate(values[condition.field]) for condition in attempt_conditions]
+            matching_exchanges = []
+            if wire_conditions:
+                matching_exchanges, wire_result = _match_exchanges(exchanges, wire_conditions, partial)
+                results.append(wire_result)
             if False in results:
                 continue
             if None in results:
@@ -278,7 +354,7 @@ def find_trace_attempts(paths, where=(), *, offset=0, limit=50, journal=None, wo
                     sources[source] = path, prefix.checkpoint()
                 rows.append({"capture": source, "attempt": number, "fields": {
                     field: {"state": state, "value": value} for field, (state, value) in values.items()
-                }})
+                }, **({"matching_exchanges": matching_exchanges} if matching_exchanges else {})})
     remaining = max(0, matched - offset - len(rows))
     result = {
         "schema": "wairu.trace.find.v1", "where": [condition.text() for condition in conditions],
@@ -349,10 +425,14 @@ def format_trace_query(report, *, include_matches=True):
         fields = []
         for name, evidence in row["fields"].items():
             value, state = evidence["value"], evidence["state"]
-            if isinstance(value, list):
+            if name in _WIRE and value:
+                value = ", ".join(f"#{item['exchange']}={item['value']}" for item in value)
+            elif isinstance(value, list):
                 value = ", ".join(value)
             detail = state if value is None else f"{value} ({state})" if state != "observed" else str(value)
             fields.append(f"{name} {detail}")
+        if exchanges := row.get("matching_exchanges"):
+            fields.insert(0, "Matched exchanges " + ", ".join(map(str, exchanges)))
         lines.append(f"  {row['capture']}/{row['attempt']} · " + " · ".join(fields))
     if report["next_offset"] is not None:
         lines.append(f"Next results · --offset {report['next_offset']}")

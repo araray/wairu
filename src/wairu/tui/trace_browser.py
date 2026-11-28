@@ -203,7 +203,7 @@ class _TraceNotes(Stack):
 
 class TraceBrowser(Stack):
     def __init__(self, report, workspace, close, *, follow_state=None, attempt=None, close_label="Return to chat",
-                 path=None, checkpoint=None):
+                 path=None, checkpoint=None, matching_exchanges=()):
         self._load_report(report)
         self.workspace = workspace
         self.close = close
@@ -212,6 +212,7 @@ class TraceBrowser(Stack):
         self.path, self.checkpoint = path, checkpoint
         self.notes = self.notes_return = None
         position = (attempt or 1) - 1
+        self.matched_exchanges = {self.row_keys[position]: tuple(matching_exchanges)} if matching_exchanges else {}
         self.page_start = position // _PAGE_SIZE * _PAGE_SIZE
         self.base: str | None = None
         self.detail_attempt: tuple[str, str | None] | None = None
@@ -487,8 +488,9 @@ class TraceBrowser(Stack):
 
     def _select_prompt(self, key):
         attempt = self.attempts[self.attempt_indices[key]]
-        requests = [row["exchange"] for row in reversed(attempt.get("http", {}).get("exchanges", ()))
-                    if row["request"]["state"] == "buffered"] or [1]
+        buffered = [row["exchange"] for row in reversed(attempt.get("http", {}).get("exchanges", ()))
+                    if row["request"]["state"] == "buffered"]
+        requests = list(dict.fromkeys([*self.matched_exchanges.get(key, ()), *buffered])) or [1]
         exchange = requests[0]
         if self.prompt_selection and self.prompt_selection[0] == key and self.prompt_selection[1] in requests:
             exchange = requests[(requests.index(self.prompt_selection[1]) + 1) % len(requests)]
@@ -574,6 +576,8 @@ class TraceBrowser(Stack):
         item = self.attempts[index]
         status = f" · HTTP {item['status_code']}" if item.get("status_code") else ""
         sections = [f"{self._route(index)}\nOutcome · {item['outcome']}{status}"]
+        if exchanges := self.matched_exchanges.get(self.row_keys[index]):
+            sections.append("Matching HTTP exchanges · " + ", ".join(map(str, exchanges)))
         if not self.portable and (duration := item.get("duration_ns")) is not None:
             sections.append(f"Elapsed · {duration / 1_000_000:,.1f} ms")
         if self.portable:
@@ -693,7 +697,10 @@ class TraceSearchView(Stack):
             route = f"{instance}:{model}" if instance else model
             status = fields["http-status"]["value"]
             duration = fields["duration-ms"]["value"]
-            label = [f"Capture {row['capture']} / Attempt {row['attempt']}", fields["outcome"]["value"], route]
+            label = [f"Capture {row['capture']} / Attempt {row['attempt']}"]
+            if exchanges := row.get("matching_exchanges"):
+                label.append("Exchanges " + ", ".join(map(str, exchanges)))
+            label.extend([fields["outcome"]["value"], route])
             if status is not None:
                 label.append(f"HTTP {status}")
             if duration is not None:
@@ -734,7 +741,7 @@ class TraceSearchView(Stack):
         path, checkpoint = self.search.sources.get(row["capture"], (None, None))
         self.browser = TraceBrowser(snapshot, self.workspace, self._return,
                                     attempt=row["attempt"], close_label="Return to search results",
-                                    path=path, checkpoint=checkpoint)
+                                    path=path, checkpoint=checkpoint, matching_exchanges=row.get("matching_exchanges", ()))
         self.tree.mount(self, self.browser)
         self.results.set_visibility(Visibility.HIDDEN)
         self.set_tracks([Length.cells(0), Length.fill()])

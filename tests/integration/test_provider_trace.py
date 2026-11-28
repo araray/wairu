@@ -259,6 +259,13 @@ def test_headless_trace_preserves_failed_and_serving_routes(routes, observations
     assert "context_manifest" not in failed
     if capture_context:
         assert report["context_comparison"] and "Attempt 2" in tree.stdout
+        budget = failed["context"]["estimated_budget"]
+        prepared = cli(["trace", "find", str(path), "--where", "http-status=429", "--where",
+                        f"estimated-input-tokens={budget['final_token_count']}", "--where",
+                        f"estimated-headroom-tokens={budget['available_context_tokens'] - budget['final_token_count']}"])
+        [prepared_match] = prepared["matches"]
+        assert prepared_match["fields"]["estimated-input-tokens"]["state"] == "observed"
+        assert prepared_match["fields"]["estimated-headroom-tokens"]["state"] == "reconstructed"
         assert failed["context"]["native_pairs_observed"] == 1 and returned["context"]["native_pairs_observed"] == 0
         comparison = cli(["trace", "diff", str(path), "1", returned["provider_attempt"]])
         removed = [row for row in comparison["messages"]["changes"] if row["changes"] == ["removed"]]

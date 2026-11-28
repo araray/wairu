@@ -12,7 +12,7 @@ from typer.testing import CliRunner
 from tests.unit.test_trace import write_provider_trace
 from wairu.cli.main import app
 from wairu.sessions.journal import SessionJournal, default_journal
-from wairu.sessions.trace import inspect_trace_command
+from wairu.sessions.trace import TraceRecorder, inspect_trace_command
 from wairu.sessions.trace_export import export_shareable_trace, read_trace_report
 from wairu.sessions.trace_find import (
     find_trace_attempts,
@@ -72,6 +72,88 @@ def test_three_valued_filters_keep_absence_redaction_and_reconstruction_distinct
     assert report["matched"] == 1 and report["coverage"]["duration-ms"] == {
         "reconstructed": 1, "unavailable": 1, "redacted": 2,
     }
+
+
+def _write_wire_capture(path):
+    recorder = TraceRecorder(path, provider_attempts=True, trace_context=True, trace_http=True)
+    scope = {"attempt": 1, "provider_request": "a" * 32, "provider_attempt": "b" * 32}
+    provider = {**scope, "route_ordinal": 1, "streaming": False, "dropped_before": 0}
+    manifest = {"version": 1, "estimated_budget": {"available_context_tokens": 4096, "final_token_count": 5000},
+                "truncation_observed": False,
+                **{kind: {"total": 0, "blocks": [], "omitted": []} for kind in ("messages", "tools")}}
+    try:
+        recorder._event("provider.observation", **provider, phase="adapter_entered", observation_sequence=1,
+                        observed_ns=0, http_observation="enabled", context_manifest=manifest)
+        for exchange, status, size in ((1, 429, 128), (2, 200, 512)):
+            start = (exchange - 1) * 3
+            for ordinal, (phase, fields) in enumerate((
+                ("request", {"byte_count": size, "fragments": 1}),
+                ("headers", {"status_code": status, "response_mode": "buffered"}),
+                ("end", {"outcome": "eof", "byte_count": 10, "fragments": 1}),
+            ), start + 1):
+                recorder._event("provider.transport", **scope, **fields, exchange=exchange, http_phase=phase,
+                                http_sequence=ordinal, http_elapsed_ns=ordinal, http_dropped_before=0)
+        recorder._event("provider.observation", **provider, phase="finished", observation_sequence=2, observed_ns=8,
+                        outcome="returned", status_code=200)
+    finally:
+        recorder.close(0)
+
+
+def test_search_keeps_exchange_conditions_on_the_same_request(tmp_path):
+    path = tmp_path / "retries.jsonl"
+    _write_wire_capture(path)
+    query = ["http-rate-limits", "request-bytes<=128", "estimated-headroom-tokens<0"]
+    report = find_trace_attempts([path], query)
+    assert report["matched"] == 1 and report["undetermined"] == 0, report
+    [match] = report["matches"]
+    assert match["matching_exchanges"] == [1]
+    assert match["fields"]["http-status"]["value"] == 200
+    assert match["fields"]["estimated-headroom-tokens"] == {"state": "reconstructed", "value": -904}
+    assert "Matched exchanges 1" in inspect_trace_command(f"find {path} --where http-rate-limits")
+    separated = find_trace_attempts([path], ["http-rate-limits", "request-bytes>128"])
+    assert (separated["matched"], separated["undetermined"]) == (0, 0)
+    assert find_trace_attempts([path], ["rate-limits"])["matched"] == 0
+
+    portable = tmp_path / "portable"
+    export_shareable_trace(path, portable)
+    report = find_trace_attempts([portable], ["exchange-status=503"])
+    assert (report["matched"], report["undetermined"]) == (0, 1)
+    assert find_trace_attempts([portable], ["estimated-input-tokens=@redacted"])["matched"] == 1
+
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    rows[-1]["dropped"] = 1
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows if not (
+        row.get("exchange") == 1 and row.get("http_phase") == "request"
+    )))
+    report = find_trace_attempts([path], query)
+    assert (report["matched"], report["undetermined"]) == (0, 1)
+    assert report["captures"][0]["missing_file_events"] == 1
+    assert find_trace_attempts([path], ["http-rate-limits"])["matched"] == 1
+    with pytest.raises(ValueError, match="Use equality or an ordered comparison"):
+        find_trace_attempts([path], ["exchange-status!=429"])
+
+
+async def test_avui_opens_the_matching_request_before_other_retries(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    from wairu.tui.trace_browser import TraceBrowser
+
+    path = tmp_path / "retries.jsonl"
+    _write_wire_capture(path)
+    search = find_trace_attempts([path], ["http-rate-limits"])
+    [match] = search["matches"]
+    browser = TraceBrowser(read_trace_report(path), str(tmp_path), lambda: None, path=path, attempt=match["attempt"],
+                           matching_exchanges=match["matching_exchanges"])
+    assert "Matching HTTP exchanges · 1" in browser._attempt_detail(0)
+    requests = []
+
+    async def inspect_prompt(self, attempt, exchange, run):
+        requests.append(exchange)
+
+    monkeypatch.setattr(TraceBrowser, "_read_prompt", inspect_prompt)
+    for _ in range(2):
+        browser._select_prompt(browser.row_keys[0])
+        await browser.lookup
+    assert requests == [1, 2]
 
 
 def test_saved_predicates_are_workspace_local_and_keep_their_resolved_meaning(tmp_path):
