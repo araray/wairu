@@ -9,12 +9,14 @@ from datetime import datetime, timezone
 from wairu.cli.headless_jsonl import CodingFrames
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import UninitializedJournal, format_elapsed_us, journal_elapsed_us
-from wairu.sessions.process_jobs import (
-    ACTIVE_JOB_STATES, JobError, ProcessJobs, format_job_resource_usage, recorded_job_id,
+from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError, ProcessJobs, recorded_job_id
+from wairu.sessions.process_usage import format_resource_usage
+from wairu.sessions.recorded_provider import (
+    provider_activity_fields,
+    provider_outcomes_in,
+    read_first_stream_text_in,
 )
-from wairu.sessions.recorded_provider import provider_activity_fields, provider_outcomes_in, read_first_stream_text_in
 from wairu.sessions.turn_usage import _REQUEST_BOUNDARIES
-
 
 _SCHEMA = "wairu.turn.watch.v1"
 _TERMINALS = {"turn.closed": "closed", "turn.archived": "archived", "turn.cancelled": "cancelled"}
@@ -267,7 +269,7 @@ def format_watch_record(record):
         if "exit_code" in event:
             label += f" · exit {event['exit_code']}"
         if usage := event.get("resource_usage"):
-            label += f" · {format_job_resource_usage(usage)}"
+            label += f" · {format_resource_usage(usage)}"
         if event["type"] == "context.pressure":
             for field in ("outcome", "summary_outcome"):
                 if value := event.get(field):
@@ -295,7 +297,7 @@ def _format_pending_tools(record, plain_output):
             parts.append(f"job {row['job_state']}")
             parts.append(f"{row['stdout_bytes']:,} stdout bytes · {row['stderr_bytes']:,} stderr bytes retained")
         if usage := row.get("resource_usage"):
-            parts.append(format_job_resource_usage(usage))
+            parts.append(format_resource_usage(usage))
         lines.append(plain_output(" · ".join(parts)))
     if omitted := record["pending_total"] - len(record["pending"]):
         lines.append(f"{omitted:,} more pending tools")

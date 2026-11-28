@@ -93,6 +93,9 @@ def report_activity(frames, trace=None, starts=()):
         result = next((event for event in reversed(call["events"]) if event["type"].endswith("tool.settled")), None)
         call["outcome"] = ("pending" if result is None else "succeeded" if result["ok"] else
                            "failed" if result["executed"] else "skipped")
+        usage = (result or {}).get("resource_usage") or call.get("latest_shell_sample", {}).get("resource_usage")
+        if usage:
+            call["resource_usage"] = usage
         if any(not event.get("replayed") for event in call["events"]):
             tool_outcomes[call["outcome"]] += 1
     return {

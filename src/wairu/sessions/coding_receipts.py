@@ -35,6 +35,7 @@ from wairu.sessions.journal import (
 )
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION, compact_mcp_feedback, valid_mcp_inline_output, valid_mcp_output
 from wairu.sessions.mcp_recovery import MCP_OWNER_RESULT, validate_mcp_owner_result
+from wairu.sessions.process_usage import valid_resource_usage
 from wairu.sessions.required_check import (
     CHECK_REMINDER_VERSIONS,
     HEADLESS_CHECK_TURN_VERSIONS,
@@ -1799,6 +1800,10 @@ class CodingReceipts(JournalWriter):
                     or (foreground_job and payload.get("status") not in FOREGROUND_EXIT_STATES)
                 ):
                     raise ValueError("Invalid recorded shell completion")
+            if "resource_usage" in body and (
+                "shell_completion" not in body or foreground_job or not valid_resource_usage(body["resource_usage"])
+            ):
+                raise ValueError("Invalid recorded shell resource usage")
             if target := body.get("file_instruction_target"):
                 if (
                     not self.tracks_file_instructions or not isinstance(target, str)
@@ -2874,6 +2879,8 @@ class CodingReceipts(JournalWriter):
                     item["shell_completion"] = {
                         "effect_sequence": saved["shell_completion"], "result_sequence": saved["sequence"],
                     }
+                if "resource_usage" in saved:
+                    item["resource_usage"] = saved["resource_usage"]
                 if "mcp_owner_result" in saved:
                     item["mcp_owner_result"] = {**saved["mcp_owner_result"], "result_sequence": self.result_sequences[key]}
                 if "shell_owner_result" in saved:

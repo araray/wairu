@@ -6,10 +6,15 @@ import asyncio
 import codecs
 import os
 import signal
+import subprocess
+import sys
 from collections.abc import Callable
+from contextlib import suppress
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Protocol
+
+from wairu.sessions.process_usage import encode_resource_usage, valid_resource_usage
 
 
 class ShellOutputSink(Protocol):
@@ -31,6 +36,7 @@ class LiveShellOutput:
         self.step = step
         self.effect_sequence = effect_sequence
         self.finished = False
+        self.resource_usage = None
         self._tails = {1: bytearray(), 2: bytearray()}
         self._observed = {1: 0, 2: 0}
 
@@ -45,7 +51,10 @@ class LiveShellOutput:
         tail = self._tails[descriptor]
         return bytes(tail), self._observed[descriptor] - len(tail)
 
-    def finish(self) -> None:
+    def finish(self, resource_usage=None) -> None:
+        if self.finished:
+            return
+        self.resource_usage = resource_usage
         self.finished = True
 
 
@@ -145,6 +154,100 @@ async def _terminate_command(
         await asyncio.shield(capture.closed)
 
 
+async def _await_child_exit(pid: int) -> None:
+    """Observe exit and leave the process waitable for wait4."""
+    try:
+        descriptor = os.pidfd_open(pid)
+    except (AttributeError, OSError):
+        # Older or restricted kernels can still check exit without blocking or reaping.
+        while os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is None:  # noqa: ASYNC110, ASYNC222
+            await asyncio.sleep(0.025)
+        return
+
+    loop = asyncio.get_running_loop()
+    exited = loop.create_future()
+
+    def ready():
+        loop.remove_reader(descriptor)
+        if not exited.done():
+            exited.set_result(None)
+
+    try:
+        loop.add_reader(descriptor, ready)
+        await exited
+    finally:
+        loop.remove_reader(descriptor)
+        os.close(descriptor)
+
+
+def _reap_with_usage(process):
+    _, status, usage = os.wait4(process.pid, 0)
+    process.returncode = os.waitstatus_to_exitcode(status)
+    return encode_resource_usage(usage)
+
+
+async def _run_accounted_shell(command, capture, options, timeout_seconds, on_usage):
+    # asyncio's subprocess watcher reaps with waitpid. Own the wait for this shell
+    # so concurrent children cannot either consume or inflate its measurements.
+    process = subprocess.Popen(command, shell=True, bufsize=0, **options)  # noqa: ASYNC220
+    loop = asyncio.get_running_loop()
+    pipes = ((1, process.stdout), (2, process.stderr))
+    readers = {}
+    timed_out = False
+    settled = False
+
+    def read_pipe(descriptor, fd, done):
+        if done.done():
+            return
+        try:
+            chunk = os.read(fd, 256 * 1024)
+            if chunk:
+                capture.pipe_data_received(descriptor, chunk)
+                return
+        except BlockingIOError:
+            return
+        except Exception as exc:
+            done.set_exception(exc)
+        else:
+            done.set_result(None)
+        loop.remove_reader(fd)
+
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            for descriptor, pipe in pipes:
+                fd = pipe.fileno()
+                os.set_blocking(fd, False)
+                done = loop.create_future()
+                loop.add_reader(fd, read_pipe, descriptor, fd, done)
+                readers[fd] = done
+            await asyncio.gather(*readers.values())
+            await _await_child_exit(process.pid)
+        settled = True
+    except TimeoutError:
+        timed_out = True
+    finally:
+        if not settled:
+            # Keep the leader waitable through kill to preserve the group identity
+            # even when a descendant has held a stdout or stderr descriptor open.
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+        for fd, done in readers.items():
+            loop.remove_reader(fd)
+            done.cancel()
+        for _, pipe in pipes:
+            pipe.close()
+        if settled:
+            usage = _reap_with_usage(process)
+        else:
+            usage = await asyncio.shield(asyncio.to_thread(_reap_with_usage, process))
+
+    if valid_resource_usage(usage):
+        on_usage(usage)
+    if timed_out:
+        return capture.result(-1, timeout_diagnostic=f"Command timed out after {timeout_seconds}s")
+    return capture.result(process.returncode)
+
+
 async def run_local_command(
     command: str | list[str],
     *,
@@ -156,6 +259,7 @@ async def run_local_command(
     stdin_data: bytes | None = None,
     termination_grace: float = 0,
     on_started: Callable[[], None] | None = None,
+    on_usage: Callable[[dict], None] | None = None,
 ) -> dict[str, Any]:
     """Run shell text or exact argv with bounded output and process-group cancellation."""
     capture = _CommandCapture(output_limit, excerpt=output_excerpt)
@@ -164,6 +268,9 @@ async def run_local_command(
         "cwd": cwd, "env": env, "stdout": asyncio.subprocess.PIPE, "stderr": asyncio.subprocess.PIPE,
         "start_new_session": os.name == "posix",
     }
+    if (sys.platform == "linux" and on_usage is not None and isinstance(command, str)
+            and stdin_data is None and on_started is None and not termination_grace):
+        return await _run_accounted_shell(command, capture, options, timeout_seconds, on_usage)
     stdin = asyncio.subprocess.PIPE if stdin_data is not None else None
     if isinstance(command, str):
         pending = loop.subprocess_shell(lambda: capture, command, stdin=stdin, **options)

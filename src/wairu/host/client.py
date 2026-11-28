@@ -35,7 +35,8 @@ from wairu.host.protocol import (
 )
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.live_response import valid_mcp_progress
-from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, COMPLETION_LIMIT, STREAMS, valid_job_resource_usage
+from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, COMPLETION_LIMIT, STREAMS
+from wairu.sessions.process_usage import valid_resource_usage
 from wairu.sessions.swarm_job_notices import valid_review_completion
 from wairu.sessions.swarm_usage import SWARM_USAGE, valid_swarm_provider_requests
 from wairu.sessions.tool_artifacts import TRANSFER_CHUNK, TURN_LIMIT, artifact_search_needle
@@ -59,7 +60,7 @@ def _validate_job(row, identifier=None):
         or not isinstance(row.get("label"), str) or not isinstance(row.get("owner"), str)
         or any(type(row.get(key)) is not int or row[key] < 0 for key in ("stdout_bytes", "stderr_bytes"))
         or ("resource_usage" in row and (
-            row["state"] not in _TERMINAL_JOBS or not valid_job_resource_usage(row["resource_usage"])
+            row["state"] not in _TERMINAL_JOBS or not valid_resource_usage(row["resource_usage"])
         ))
         or (row.get("returncode") is not None and type(row["returncode"]) is not int)
         or ("swarm_batch" in row and (

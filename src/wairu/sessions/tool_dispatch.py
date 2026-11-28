@@ -5736,24 +5736,32 @@ class ToolDispatcher:
         self, tool, arguments, receipts: CodingReceipts, retry_policy: RetryPolicy | None,
         *, step: int, call_id: str,
     ) -> dict[str, Any]:
-        from wairu.plugins.builtin.shell import shell_exit_receipt, shell_output_excerpt, shell_output_sink
+        from wairu.plugins.builtin.shell import (
+            shell_exit_receipt, shell_output_excerpt, shell_output_sink, shell_resource_usage,
+        )
 
         if not _is_builtin_shell(tool):
             return await execute_tool(tool, arguments, retry_policy=retry_policy)
         key = receipts.call_key(step, call_id)
         saw_exit = False
         preview = None
+        resource_usage = None
+
+        def observe_usage(usage):
+            nonlocal resource_usage
+            resource_usage = usage
 
         async def record_exit(payload: dict[str, Any]) -> None:
             nonlocal saw_exit
             saw_exit = True
             if preview is not None:
-                preview.finish()
+                preview.finish(resource_usage)
             result = self._with_shell_outputs({"success": True, "result": payload})
             await receipts.add_call(
                 "tool.result", step, call_id,
                 result={"tool_name": "run_command", "call_id": call_id, **result}, executed=True,
                 pending=None, shell_completion=receipts.effect_sequences[key],
+                **({"resource_usage": resource_usage} if resource_usage is not None else {}),
             )
 
         eligible = (
@@ -5770,9 +5778,11 @@ class ToolDispatcher:
             token = shell_output_sink.set(spill)
             exit_token = shell_exit_receipt.set(record_exit if eligible else None)
             excerpt_token = shell_output_excerpt.set(receipts.shell_output_excerpt)
+            usage_token = shell_resource_usage.set(observe_usage if eligible else None)
             try:
                 result = await execute_tool(tool, arguments, retry_policy=retry_policy if not eligible else None)
             finally:
+                shell_resource_usage.reset(usage_token)
                 shell_output_excerpt.reset(excerpt_token)
                 shell_exit_receipt.reset(exit_token)
                 shell_output_sink.reset(token)

@@ -12,6 +12,7 @@ from pathlib import Path
 from wairu.sessions.journal import CoordinatorBusy
 from wairu.sessions.local_process import run_local_command, shell_output_sink
 from wairu.sessions.process_jobs import RETAIN_BYTES, JobError, ProcessJobs
+from wairu.sessions.process_usage import encode_resource_usage
 
 
 class _RetainedOutput:
@@ -54,18 +55,7 @@ def _waited_child_usage():
         usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     except (ImportError, OSError):
         return None
-    return {
-        "basis": "waited_children",
-        "user_cpu_us": round(usage.ru_utime * 1_000_000),
-        "system_cpu_us": round(usage.ru_stime * 1_000_000),
-        "peak_child_rss_kib": usage.ru_maxrss,
-        "minor_faults": usage.ru_minflt,
-        "major_faults": usage.ru_majflt,
-        "block_inputs": usage.ru_inblock,
-        "block_outputs": usage.ru_oublock,
-        "voluntary_context_switches": usage.ru_nvcsw,
-        "involuntary_context_switches": usage.ru_nivcsw,
-    }
+    return encode_resource_usage(usage)
 
 
 async def supervise(jobs, job_id, row, output_connection):

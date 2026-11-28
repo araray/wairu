@@ -308,6 +308,8 @@ def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monk
                 assert len(model.requests) == 1 and not release.exists()
             finally:
                 release.touch()
+            if sys.platform == "linux":
+                peer.terminal(b"peak child RSS")
             peer.terminal(b"Preview ended")
             peer.send(b"\x1b")
             peer.terminal(b"The approved check completed")

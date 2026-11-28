@@ -7,6 +7,7 @@ from avui.widget import WidgetConfig
 from avui.widgets import Label, Stack, TextBuffer, TextBufferConfig, TextView, TextWrap
 
 from wairu.host.artifact_access import visible_artifact_text
+from wairu.sessions.process_usage import format_resource_usage
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.tui.trace_browser import TraceEntryList
 
@@ -19,9 +20,10 @@ class LiveShellOutputView(Stack):
                              TextBuffer(TextBufferConfig(max_lines=8192, max_line_bytes=32 * 1024)))
         self.body.set_wrap(TextWrap.CHAR)
         self.body.set_selectable(True)
+        self.resources = Label("")
         self.hint = Label("")
-        super().__init__(self.title, self.body, self.hint, id="live-shell-output")
-        self.set_tracks([Length.cells(1), Length.fill(), Length.cells(1)])
+        super().__init__(self.title, self.body, self.resources, self.hint, id="live-shell-output")
+        self.set_tracks([Length.cells(1), Length.fill(), Length.cells(0), Length.cells(1)])
         self.watch = self.router = self.handler = self.shown = None
 
     def on_mount(self):
@@ -73,6 +75,9 @@ class LiveShellOutputView(Stack):
         self.body.scroll_to_line(max(0, text.count("\n") - 1))
         stage = "Preview ended · /tools checks for the recorded result" if self.capture.finished else "Command running"
         self.hint.set_text(f"{stage} · ← stdout · → stderr · Esc chat")
+        if usage := self.capture.resource_usage:
+            self.resources.set_text(format_resource_usage(usage))
+            self.set_track(2, Length.cells(1))
 
     async def _follow(self):
         while True:

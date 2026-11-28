@@ -17,7 +17,8 @@ from pathlib import Path
 from threading import Thread
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, contract_digest, format_elapsed_us
+from wairu.sessions.journal import CoordinatorBusy, JournalWriter, SessionJournal, contract_digest
+from wairu.sessions.process_usage import valid_resource_usage
 
 START_JOB = "start_job"
 START_CODE_INDEX = "start_code_index"
@@ -48,10 +49,6 @@ COMPLETION_LIMIT = 24
 MAX_SWARM_INPUT_BYTES = 16 * 1024
 MAX_LARGE_SWARM_INPUT_BYTES = 1024 * 1024
 ACTIVE_JOB_STATES = frozenset(("queued", "running", "stopping"))
-_RESOURCE_COUNTERS = frozenset({
-    "user_cpu_us", "system_cpu_us", "peak_child_rss_kib", "minor_faults", "major_faults",
-    "block_inputs", "block_outputs", "voluntary_context_switches", "involuntary_context_switches",
-})
 _ID = re.compile(r"[a-f0-9]{32}")
 _ACTIVE = frozenset(("queued", "running"))
 
@@ -74,20 +71,6 @@ def job_command_digest(argv, cwd, label, timeout_seconds) -> str:
     return contract_digest({
         "argv": argv, "cwd": cwd, "label": label, "timeout_seconds": timeout_seconds,
     })
-
-
-def valid_job_resource_usage(value):
-    return (
-        isinstance(value, dict) and value.keys() == _RESOURCE_COUNTERS | {"basis"}
-        and value["basis"] == "waited_children"
-        and all(type(value[key]) is int and 0 <= value[key] < 2**63 for key in _RESOURCE_COUNTERS)
-        and value["peak_child_rss_kib"] > 0
-    )
-
-
-def format_job_resource_usage(usage):
-    cpu = format_elapsed_us(usage["user_cpu_us"] + usage["system_cpu_us"])
-    return f"CPU {cpu} · peak child RSS {usage['peak_child_rss_kib']:,} KiB"
 
 
 class ProcessJobs:
@@ -200,7 +183,7 @@ class ProcessJobs:
         if "resource_usage" in row.keys() and row["resource_usage"] is not None:
             with suppress(ValueError, TypeError, RecursionError):
                 usage = json.loads(row["resource_usage"])
-                if valid_job_resource_usage(usage):
+                if valid_resource_usage(usage):
                     data["resource_usage"] = usage
         if "terminal" in row.keys() and row["terminal"]:
             data["terminal"] = "pty"
@@ -658,7 +641,7 @@ class ProcessJobs:
             row = self._row(db, job_id)
             if row["state"] != expected:
                 return
-            encoded = json.dumps(resource_usage, separators=(",", ":")) if valid_job_resource_usage(resource_usage) else None
+            encoded = json.dumps(resource_usage, separators=(",", ":")) if valid_resource_usage(resource_usage) else None
             db.execute("""UPDATE local_jobs SET state=?, finished=?, returncode=?, detail=?, resource_usage=? WHERE id=?""",
                        (state, time.time(), returncode, detail, encoded, job_id))
             db.execute("""DELETE FROM local_job_bytes WHERE job IN (

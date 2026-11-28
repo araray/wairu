@@ -22,7 +22,13 @@ from wairu.sessions.process_jobs import (
     SWARM_REVIEW_RECONCILED,
     TERMINAL_ADOPTED,
 )
-from wairu.sessions.tool_outcomes import shell_detached, shell_exit_details, tool_effect_ok, tool_error_summary
+from wairu.sessions.process_usage import format_resource_usage, recorded_shell_usage
+from wairu.sessions.tool_outcomes import (
+    shell_detached,
+    shell_exit_details,
+    tool_effect_ok,
+    tool_error_summary,
+)
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
 _TITLES = {
@@ -185,7 +191,8 @@ def _reconciled(kind, body, sequence):
             raise ValueError("Receipt does not identify a reconciled effect")
     else:
         raise ValueError("Receipt does not identify a reconciled effect")
-    return {**({"step": step} if step is not None else {}), "tool": tool, "disposition": disposition}
+    return {**({"step": step} if step is not None else {}), "tool": tool, "disposition": disposition,
+            **recorded_shell_usage(body)}
 
 
 def inspect_effect_link(journal: SessionJournal, workspace: str, turn: str, link: dict) -> dict:
@@ -284,6 +291,8 @@ def verify_effect_link(event, link):
         if reason := payload.get("detach_reason"):
             detail["detach_reason"] = reason
     detail.update(shell_exit_details(name, result))
+    if body.get("shell_completion") == link.get("effect_sequence"):
+        detail.update(recorded_shell_usage(body))
     return detail
 
 
@@ -354,6 +363,8 @@ def format_effect_link(detail):
     if "exit_code" in detail:
         timeout = " · timed out" if detail["timed_out"] else ""
         lines.append(f"Shell exit code {detail['exit_code']}{timeout}")
+    if usage := detail.get("resource_usage"):
+        lines.append(format_resource_usage(usage))
     return "\n".join(lines)
 
 

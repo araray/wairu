@@ -19,6 +19,7 @@ from wairu.sessions.journal import (
     format_elapsed_us,
     journal_elapsed_us,
 )
+from wairu.sessions.process_usage import format_resource_usage, recorded_shell_usage
 from wairu.sessions.recorded_provider import (
     provider_diagnostic_lines,
     provider_outcomes_for_turn_in,
@@ -337,6 +338,8 @@ def _project_tool(entry, body, proposals, effect_starts, requests, decisions):
         if shell_detached(tool, result):
             entry.update(outcome="detached", job_id=payload["job_id"])
         entry.update(shell_exit_details(tool, result))
+        if body.get("shell_completion") == entry.get("effect_start_sequence"):
+            entry.update(recorded_shell_usage(body))
 
 
 def project_timeline_capture(number, report, marks, entries, receipts, *, input_origin=None):
@@ -653,6 +656,8 @@ def format_timeline_entry(entry):
     if "exit_code" in entry:
         title += f" · shell exit {entry['exit_code']}" + (" · timed out" if entry["timed_out"] else "")
     lines = [title]
+    if usage := entry.get("resource_usage"):
+        lines.append(f"  {format_resource_usage(usage)}")
     if "image_count" in entry and "offload_count" in entry:
         lines.append(f"  Image occurrences · {entry['image_count']} present · {entry['offload_count']} to offload")
     if entry["kind"] == "context.pressure":

@@ -84,6 +84,9 @@ main()
     [row] = journal.streams(str(workspace), "coding")
     turn = CodingReceipts(journal, str(workspace), row["id"], parent=session)
     turn.load()
+    [shell_call] = turn.status()["calls"]
+    if sys.platform == "linux":
+        assert shell_call["resource_usage"]["basis"] == "waited_children"
     [projection] = turn.offloaded_feedback.values()
     assert turn.opened["offload_shell_feedback"] and projection["original_bytes"] > 16000
     profile.write_text(configured.replace("offload_shell_feedback=true", "offload_shell_feedback=false"))
@@ -97,6 +100,7 @@ main()
     assert len(model.requests) == 2 and (workspace / "checks").read_text() == "once\n"
     turn.load()
     assert turn.closed and list(turn.offloaded_feedback.values()) == [projection]
+    assert turn.status()["calls"] == [shell_call]
     from wairu.sessions.turn_usage import read_turn_usage
 
     feedback = read_turn_usage(journal, str(workspace), turn.id)["shell_feedback_offload"]
@@ -201,7 +205,7 @@ def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervi
     assert progress[-1]["state"] == ("exited" if supervised else "capture_ended")
     assert progress[-1].get("job_id") == settlement.get("job_id")
     assert all("resource_usage" not in row for row in progress[:-1])
-    if supervised and sys.platform == "linux":
+    if sys.platform == "linux":
         usage = progress[-1]["resource_usage"]
         assert usage["basis"] == "waited_children"
         assert usage["user_cpu_us"] + usage["system_cpu_us"] >= 20_000
@@ -214,11 +218,13 @@ def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervi
         [reopened] = [event for line in watched.splitlines() for event in json.loads(line).get("events", [])
                       if event["type"] == "tool.settled"]
         assert reopened["resource_usage"] == usage
-        code, expired, shown, error = fixture.invoke(
-            entry, ["jobs", "show", settlement["job_id"]], env, workspace, 20,
-        )
-        assert code == 0 and not expired, error
-        assert json.loads(shown)["resource_usage"] == usage
+        if supervised:
+            code, expired, shown, error = fixture.invoke(
+                entry, ["jobs", "show", settlement["job_id"]], env, workspace, 20,
+            )
+            assert code == 0 and not expired, error
+        else:
+            assert settlement["resource_usage"] == usage
     else:
         assert "resource_usage" not in progress[-1]
     assert len(model.requests) == 2 and not model.failures

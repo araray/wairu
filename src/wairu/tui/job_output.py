@@ -10,7 +10,8 @@ from avui.widgets import Label, Stack, TextBuffer, TextBufferConfig, TextView, T
 
 from wairu.host.job_access import job_state, plain_output
 from wairu.host.protocol import HostError
-from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError, format_job_resource_usage
+from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError
+from wairu.sessions.process_usage import format_resource_usage
 
 
 class JobOutputView(Stack):
@@ -109,7 +110,7 @@ class JobOutputView(Stack):
             self.status.set_text(f"{job_state(row)} · byte {offset} of {page['total_bytes']}{dropped}")
             if final:
                 if resource_usage := row.get("resource_usage"):
-                    self.resources.set_text(format_job_resource_usage(resource_usage))
+                    self.resources.set_text(format_resource_usage(resource_usage))
                     self.set_track(3, Length.cells(1))
                 self.body.finish_stream()
                 return

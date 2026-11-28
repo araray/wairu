@@ -14,9 +14,9 @@ from functools import partial
 
 from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
 from wairu.sessions.live_response import VisibleResponse
+from wairu.sessions.process_usage import recorded_shell_usage
 from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE
-from wairu.sessions.trace_context import context_pressure_fields
 from wairu.sessions.tool_outcomes import (
     EXIT_OUTPUT_TRUNCATED,
     EXIT_TOOL_REJECTED,
@@ -26,6 +26,7 @@ from wairu.sessions.tool_outcomes import (
     tool_outcome_ok,
     tool_outcome_status,
 )
+from wairu.sessions.trace_context import context_pressure_fields
 
 logger = logging.getLogger(__name__)
 
@@ -71,19 +72,20 @@ class _ShellProgress:
     def append(self, descriptor, data):
         self.output_bytes[descriptor] += len(data)
 
-    def _sample(self, state):
+    def _sample(self, state, **fields):
         self.emit(state=state, output_basis="received", stdout_bytes=self.output_bytes[1],
-                  stderr_bytes=self.output_bytes[2], elapsed_ms=int((time.monotonic() - self.started) * 1000))
+                  stderr_bytes=self.output_bytes[2], elapsed_ms=int((time.monotonic() - self.started) * 1000),
+                  **fields)
 
     def _tick(self):
         self._sample("capturing")
         self.timer = asyncio.get_running_loop().call_later(1, self._tick)
 
-    def finish(self):
+    def finish(self, resource_usage=None):
         if self.timer is not None:
             self.timer.cancel()
             self.timer = None
-            self._sample("capture_ended")
+            self._sample("capture_ended", **({"resource_usage": resource_usage} if resource_usage else {}))
 
 
 class _ModelProgress:
@@ -304,7 +306,8 @@ class HeadlessJsonl:
         elif kind == "tool.result":
             result = body["result"]
             self.emit("swarm.tool.settled", step=step, call_id=result["call_id"], name=result["tool_name"],
-                      executed=body["executed"], ok=tool_outcome_ok(result["tool_name"], result), **origin)
+                      executed=body["executed"], ok=tool_outcome_ok(result["tool_name"], result), **origin,
+                      **recorded_shell_usage(body))
 
     def receipt(self, turn_id, kind, body, at, *, replayed=False):
         self.turn_id = turn_id
@@ -409,7 +412,7 @@ class CodingFrames:
                       name=result["tool_name"], executed=body["executed"],
                       ok=tool_outcome_ok(result["tool_name"], result), **origin,
                       **tool_error_summary(result),
-                      **shell_result_summary(result["tool_name"], result))
+                      **shell_result_summary(result["tool_name"], result), **recorded_shell_usage(body))
 
     def _step(self, body, call_id):
         return body.get("step", self._legacy_steps.get(call_id))
