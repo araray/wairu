@@ -962,7 +962,7 @@ async def test_classic_repl_run_and_offline_memo_reuse_the_parent(tmp_path, monk
     assert "> Recommendation · none recorded" in draft and "Run the migration fixture." in draft
     stats = dict(await usage_rows(host, "session"))
     assert stats["Saved councils"] == "1 council · Tokens unavailable · 2 records"
-    assert "Saved councils · p/a" in stats and "Saved councils · p/b" in stats
+    assert "Saved councils · p:a" in stats and "Saved councils · p:b" in stats
     with console.capture() as captured:
         assert await handler.handle('/council run --question "unclosed')
     assert "No closing quotation" in captured.get()

@@ -136,7 +136,7 @@ def test_unmetered_usage_keeps_unconfirmed_starts_when_a_revised_brief_returns(t
     assert rows["Saved councils"] == "1 council · 11 in / 3 out · 1/2 records"
     assert rows["Saved councils unresolved"] == "1 record"
     assert rows["Saved councils · Serving route unavailable"] == "Tokens unavailable · 1 record"
-    assert rows["Saved councils · lab/team/model:tag"] == "11 in / 3 out · 1/1 records · 1 from stored counts"
+    assert rows["Saved councils · lab:team/model:tag"] == "11 in / 3 out · 1/1 records · 1 from stored counts"
     assert _saved_council_rows(workspace, "other") == []
 
 
