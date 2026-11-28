@@ -82,6 +82,36 @@ def test_turn_watch_keeps_approval_timing_across_a_cursor_and_reused_call_ids(tm
     assert frames[-1]["state"] == "closed" and frames[-1]["through_seq"] == len(rows)
 
 
+def test_watch_once_labels_a_saved_unsettled_provider_checkpoint_as_idle(tmp_path, monkeypatch):
+    from wairu.sessions.journal import default_journal
+    from wairu.sessions.recorded_provider import _record, _record_first_stream_text
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    journal = default_journal()
+    workspace, turn = str(tmp_path), "e" * 32
+    identity = {"workspace": workspace, "stream": turn, "parent": "parent", "category": "coding"}
+    journal.append(**identity, expected_tail=0, command="open", kind="turn.opened", body={})
+    at = journal.append(**identity, expected_tail=1, command="request", kind="attempt.started", body={"step": 0})
+    _record(journal, workspace, turn, at, {
+        "step": 0, "attempt_sequence": at, "capture_open": True, "observed_routes": 1,
+        "routes": [{"instance": "openrouter", "model": "mock", "outcome": "unconfirmed",
+                    "phases": [{"phase": "resolved", "elapsed_ns": 0}, {"phase": "adapter_entered", "elapsed_ns": 20}]}],
+    })
+    _record_first_stream_text(journal, workspace, turn, at, 123_000_000, category="coding")
+    args = ["turn", "watch", turn, "--after", str(at), "--once", "--json"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0, result.output
+    pending, state = [json.loads(line) for line in result.stdout.splitlines()]
+    assert pending["type"] == "watch.model" and pending["attempt_at"] == at
+    assert pending["provider_phase"] == "adapter_entered" and pending["first_visible_ms"] == 123
+    assert pending["coordinator_active"] is False and state["state"] == "idle"
+    journal.append(**identity, expected_tail=at, command="settled", kind="attempt.settled",
+                   body={"step": 0, "attempt_sequence": at, "calls": []})
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0 and all(json.loads(line)["type"] != "watch.model" for line in result.stdout.splitlines())
+
+
 EXECUTED_SHELL = {"name": "run_command", "approved": True, "ok": True, "exit_code": 0, "timed_out": False}
 
 

@@ -97,21 +97,9 @@ class _ModelProgress:
         self.timer = asyncio.get_running_loop().call_later(1, self._tick)
 
     def observe(self, summary):
-        route = summary["routes"][-1]
-        fields = {"observed_routes": summary["observed_routes"], "provider_outcome": route["outcome"],
-                  "instance": route["instance"], "model": route["model"]}
-        if phases := route.get("phases"):
-            fields["provider_phase"] = phases[-1]["phase"]
-        if http := route.get("http"):
-            fields["http_state"] = http["state"]
-            if exchanges := http["exchanges"]:
-                latest = exchanges[-1]
-                fields.update(exchange=latest["exchange"], http_outcome=latest["outcome"])
-                if "status_code" in latest:
-                    fields["status_code"] = latest["status_code"]
-        if "status_code" not in fields and "status_code" in route:
-            fields["status_code"] = route["status_code"]
-        self.fields = fields
+        from wairu.sessions.recorded_provider import provider_activity_fields
+
+        self.fields = provider_activity_fields(summary)
 
     def first_visible(self, elapsed_ns):
         self.first_visible_ms = elapsed_ns // 1_000_000

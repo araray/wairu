@@ -665,6 +665,27 @@ def provider_summary(result):
     return {key: result[key] for key in ("observed_routes", "routes", "failure") if key in result}
 
 
+def provider_activity_fields(summary):
+    """Project the latest validated route as metadata for a running monitor."""
+    if not (routes := summary["routes"]):
+        return {}
+    route = routes[-1]
+    fields = {"observed_routes": summary["observed_routes"], "provider_outcome": route["outcome"],
+              "instance": route["instance"], "model": route["model"]}
+    if phases := route.get("phases"):
+        fields["provider_phase"] = phases[-1]["phase"]
+    if http := route.get("http"):
+        fields["http_state"] = http["state"]
+        if exchanges := http["exchanges"]:
+            latest = exchanges[-1]
+            fields.update(exchange=latest["exchange"], http_outcome=latest["outcome"])
+            if "status_code" in latest:
+                fields["status_code"] = latest["status_code"]
+    if "status_code" not in fields and "status_code" in route:
+        fields["status_code"] = route["status_code"]
+    return fields
+
+
 def valid_provider_outcome(result, *, attempt_sequence, step):
     required = {"step", "attempt_sequence", "observed_routes", "routes"}
     return (

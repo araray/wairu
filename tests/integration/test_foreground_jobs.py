@@ -218,9 +218,10 @@ def test_headless_model_reports_wait_and_http_boundary_without_a_trace(tmp_path)
 
     model = Model()
     capture = tmp_path / "events.jsonl"
+    watch_capture = tmp_path / "watch.jsonl"
 
-    def frames():
-        return [json.loads(line) for line in capture.read_bytes().splitlines(keepends=True) if line.endswith(b"\n")]
+    def frames(path=capture):
+        return [json.loads(line) for line in path.read_bytes().splitlines(keepends=True) if line.endswith(b"\n")]
 
     with fixture.serve(model) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
@@ -242,8 +243,26 @@ def test_headless_model_reports_wait_and_http_boundary_without_a_trace(tmp_path)
                 until(lambda: pending_exchange() or process.poll() is not None)
                 assert process.poll() is None and len(model.requests) == 1, (frames(), model.failures)
                 assert not any(row["type"] in ("response.delta", "model.settled") for row in frames())
-                release.set()
-                assert process.wait(timeout=15) == 0, process.stderr.read()
+                [opened] = [row for row in frames() if row["type"] == "turn.opened"]
+                with watch_capture.open("wb") as watch_output, subprocess.Popen(
+                    [str(entry), "turn", "watch", opened["turn_id"], "--json"], cwd=workspace, env=env,
+                    stdout=watch_output, stderr=subprocess.PIPE,
+                ) as watch:
+                    try:
+                        def watched_wait():
+                            return any(row["type"] == "watch.model" and row.get("http_state") == "observed"
+                                       and row["coordinator_active"] and row["instance"] == "openrouter"
+                                       for row in frames(watch_capture))
+
+                        until(lambda: watched_wait() or watch.poll() is not None)
+                        assert watched_wait() and watch.poll() is None and process.poll() is None
+                        assert not any(row["type"] == "response.delta" for row in frames())
+                        release.set()
+                        assert process.wait(timeout=15) == 0, process.stderr.read()
+                        assert watch.wait(timeout=10) == 0, watch.stderr.read()
+                    finally:
+                        if watch.poll() is None:
+                            watch.kill()
             finally:
                 release.set()
                 if process.poll() is None:
@@ -259,6 +278,12 @@ def test_headless_model_reports_wait_and_http_boundary_without_a_trace(tmp_path)
         assert 1000 <= progress[-1]["first_visible_ms"] <= progress[-1]["elapsed_ms"]
         assert all(row["attempt_at"] == start["at"] and start["seq"] < row["seq"] < settled["seq"] for row in progress)
         assert prompt not in capture.read_text()
+        watched = frames(watch_capture)
+        samples = [index for index, row in enumerate(watched) if row["type"] == "watch.model"
+                   and row["attempt_at"] == start["at"] and row.get("provider_phase")]
+        watch_settled = next(index for index, row in enumerate(watched) if row.get("sequence") == settled["at"])
+        assert samples and max(samples) < watch_settled and watched[-1]["state"] == "closed"
+        assert prompt not in watch_capture.read_text() and "Finished waiting." not in watch_capture.read_text()
         assert not (tmp_path / "trace.jsonl").exists()
         code, expired, stdout, stderr = fixture.invoke(
             entry, [*common, "--resume-turn", start["turn_id"]], env, workspace, 20,

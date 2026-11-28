@@ -3647,6 +3647,12 @@ stays open while a turn is idle, follows a resumed coordinator, and ends when
 the turn closes, archives, or finishes cancelling. It shows receipt timings
 and outcomes while keeping prompt text, tool arguments, and output private.
 
+While a model request is unsettled, the watch reports its age and the latest
+observed provider phase, HTTP exchange, and first visible text timing. Its
+`watch.model` samples use `attempt_at` to identify the request and `through_seq`
+to identify the observed journal cursor. A saved checkpoint still appears
+after an interruption, with the turn marked idle.
+
 Use `/trace capture on` to collect provider attempts and timings from upcoming
 recorded Lite turns. `/trace capture http` also records supported redacted HTTP
 exchange metadata. `/trace capture context` adds prepared-context measurements
