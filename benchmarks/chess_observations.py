@@ -7,7 +7,7 @@ from wairu.sessions.trace_links import model_start_link
 
 
 _CONTEXT_MARKS = {
-    "model.preflight_refused", "model.context_rejected",
+    "model.preflight_refused", "model.context_rejected", "model.context_limit",
     "model.context_retry_prepared", "model.context_retry_stopped", "model.retry_scheduled",
 }
 _TOOL_MARKS = {"tool.proposed", "tool.approval_requested", "tool.approval", "tool.started", "tool.settled"}

@@ -1023,6 +1023,14 @@ async def _run_headless(
         except UnsettledTurn:
             raise
         except Exception as e:
+            if stream is not None:
+                from llmcore.exceptions import ContextLengthError
+
+                if isinstance(e, ContextLengthError):
+                    stream.emit("model.context_limit", attempt_at=stream.attempt, **{
+                        key: value for key, value in (("limit_tokens", e.limit), ("reported_tokens", e.actual))
+                        if type(value) is int and 0 < value < 2**63
+                    })
             logger.exception("Headless turn failed")
             print(f"Error: {e}", file=sys.stderr)
             return EXIT_PROVIDER_UNAVAILABLE if _is_provider_error(e) else EXIT_FATAL
