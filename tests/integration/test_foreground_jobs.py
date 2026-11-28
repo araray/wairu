@@ -121,15 +121,18 @@ def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervi
     release = workspace / "finish"
     script = (
         "import sys,time\nfrom pathlib import Path\n"
-        "print('private-out', flush=True)\nprint('private-error', file=sys.stderr, flush=True)\n"
-        "while not Path('finish').exists(): time.sleep(.025)\n"
         "pages = bytearray(16 * 1024 * 1024)\n"
         "for offset in range(0, len(pages), 4096): pages[offset] = 1\n"
+        "print('private-out', flush=True)\nprint('private-error', file=sys.stderr, flush=True)\n"
+        "while not Path('finish').exists():\n"
+        "    until = time.process_time() + .02\n"
+        "    while time.process_time() < until: pass\n"
+        "    time.sleep(.025)\n"
         "until = time.process_time() + .025\n"
         "while time.process_time() < until: pass\n"
         "print('final-output', flush=True)\n"
     )
-    command = shlex.join([sys.executable, "-B", "-c", script])
+    command = shlex.join([sys.executable, "-B", "-c", script]) + "; exit $?"
 
     class Model:
         def __init__(self):
@@ -183,6 +186,18 @@ def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervi
                 else:
                     assert "job_id" not in tool and "stdout_bytes" not in tool
                 assert b"private-out" not in watched and b"private-error" not in watched
+                if not supervised and sys.platform == "linux":
+                    def sampled_cpu():
+                        return next((row for row in frames() if row.get("process_sample", {}).get("cpu_delta_us", 0) > 0), None)
+
+                    until(lambda: sampled_cpu() or process.poll() is not None)
+                    assert process.poll() is None
+                    live = sampled_cpu()
+                    assert (live["stdout_bytes"], live["stderr_bytes"]) == (12, 14)
+                    sample = live["process_sample"]
+                    assert sample["basis"] == "linux_proc_session" and sample["comparable_members"] >= 2
+                    assert sample["members"] == sum(sample["states"].values())
+                    assert sample["rss_sum_kib"] >= 16 * 1024 and sample["interval_ms"] >= 1000
                 release.touch()
                 assert process.wait(timeout=20) == 0, process.stderr.read()
             finally:
@@ -205,6 +220,7 @@ def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervi
     assert progress[-1]["state"] == ("exited" if supervised else "capture_ended")
     assert progress[-1].get("job_id") == settlement.get("job_id")
     assert all("resource_usage" not in row for row in progress[:-1])
+    assert "process_sample" not in progress[-1]
     if sys.platform == "linux":
         usage = progress[-1]["resource_usage"]
         assert usage["basis"] == "waited_children"
@@ -229,7 +245,7 @@ def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervi
         assert "resource_usage" not in progress[-1]
     assert len(model.requests) == 2 and not model.failures
     _, feedback = fixture.native_feedback(model.requests[-1]["body"]["messages"], "shell-progress")
-    assert "resource_usage" not in feedback[1] and "waited_children" not in feedback[1]
+    assert not any(name in feedback[1] for name in ("resource_usage", "waited_children", "process_sample"))
     assert not any(text in capture.read_text() for text in ("private-out", "private-error", "final-output"))
 
 

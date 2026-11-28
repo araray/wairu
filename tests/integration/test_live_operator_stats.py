@@ -303,6 +303,8 @@ def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monk
                 peer.terminal(b"Live shell stdout")
                 peer.terminal(b"earlier bytes omitted")
                 peer.terminal(b"Live check stdout ready")
+                if sys.platform == "linux":
+                    peer.terminal(b"RSS sum")
                 peer.send(b"\x1b[C")
                 peer.terminal(b"token=[REDACTED")
                 assert len(model.requests) == 1 and not release.exists()

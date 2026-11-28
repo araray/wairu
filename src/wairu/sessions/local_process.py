@@ -14,6 +14,7 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Protocol
 
+from wairu.sessions.live_process_usage import observe_shell_session
 from wairu.sessions.process_usage import encode_resource_usage, valid_resource_usage
 
 
@@ -37,6 +38,7 @@ class LiveShellOutput:
         self.effect_sequence = effect_sequence
         self.finished = False
         self.resource_usage = None
+        self.process_sample = None
         self._tails = {1: bytearray(), 2: bytearray()}
         self._observed = {1: 0, 2: 0}
 
@@ -50,6 +52,10 @@ class LiveShellOutput:
         descriptor = 1 if stream == "stdout" else 2
         tail = self._tails[descriptor]
         return bytes(tail), self._observed[descriptor] - len(tail)
+
+    def observe_process_sample(self, sample: dict) -> None:
+        if not self.finished:
+            self.process_sample = sample
 
     def finish(self, resource_usage=None) -> None:
         if self.finished:
@@ -186,7 +192,7 @@ def _reap_with_usage(process):
     return encode_resource_usage(usage)
 
 
-async def _run_accounted_shell(command, capture, options, timeout_seconds, on_usage):
+async def _run_accounted_shell(command, capture, options, timeout_seconds, on_usage, on_process_sample):
     # asyncio's subprocess watcher reaps with waitpid. Own the wait for this shell
     # so concurrent children cannot either consume or inflate its measurements.
     process = subprocess.Popen(command, shell=True, bufsize=0, **options)  # noqa: ASYNC220
@@ -195,6 +201,7 @@ async def _run_accounted_shell(command, capture, options, timeout_seconds, on_us
     readers = {}
     timed_out = False
     settled = False
+    sampler = asyncio.create_task(observe_shell_session(process.pid, on_process_sample)) if on_process_sample else None
 
     def read_pipe(descriptor, fd, done):
         if done.done():
@@ -226,6 +233,8 @@ async def _run_accounted_shell(command, capture, options, timeout_seconds, on_us
     except TimeoutError:
         timed_out = True
     finally:
+        if sampler is not None:
+            sampler.cancel()
         if not settled:
             # Keep the leader waitable through kill to preserve the group identity
             # even when a descendant has held a stdout or stderr descriptor open.
@@ -240,6 +249,8 @@ async def _run_accounted_shell(command, capture, options, timeout_seconds, on_us
             usage = _reap_with_usage(process)
         else:
             usage = await asyncio.shield(asyncio.to_thread(_reap_with_usage, process))
+        if sampler is not None:
+            await asyncio.gather(sampler, return_exceptions=True)
 
     if valid_resource_usage(usage):
         on_usage(usage)
@@ -260,6 +271,7 @@ async def run_local_command(
     termination_grace: float = 0,
     on_started: Callable[[], None] | None = None,
     on_usage: Callable[[dict], None] | None = None,
+    on_process_sample: Callable[[dict], None] | None = None,
 ) -> dict[str, Any]:
     """Run shell text or exact argv with bounded output and process-group cancellation."""
     capture = _CommandCapture(output_limit, excerpt=output_excerpt)
@@ -270,7 +282,7 @@ async def run_local_command(
     }
     if (sys.platform == "linux" and on_usage is not None and isinstance(command, str)
             and stdin_data is None and on_started is None and not termination_grace):
-        return await _run_accounted_shell(command, capture, options, timeout_seconds, on_usage)
+        return await _run_accounted_shell(command, capture, options, timeout_seconds, on_usage, on_process_sample)
     stdin = asyncio.subprocess.PIPE if stdin_data is not None else None
     if isinstance(command, str):
         pending = loop.subprocess_shell(lambda: capture, command, stdin=stdin, **options)

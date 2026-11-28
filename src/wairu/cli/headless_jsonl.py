@@ -62,6 +62,8 @@ def jsonl_stdout():
 class _ShellProgress:
     """Measure pipe activity without rendering or buffering command output."""
 
+    BYTE_SAMPLE_INTERVAL = 1.25
+
     def __init__(self, emit):
         self.emit = emit
         self.started = time.monotonic()
@@ -77,9 +79,14 @@ class _ShellProgress:
                   stderr_bytes=self.output_bytes[2], elapsed_ms=int((time.monotonic() - self.started) * 1000),
                   **fields)
 
-    def _tick(self):
-        self._sample("capturing")
-        self.timer = asyncio.get_running_loop().call_later(1, self._tick)
+    def _tick(self, **fields):
+        self._sample("capturing", **fields)
+        self.timer = asyncio.get_running_loop().call_later(self.BYTE_SAMPLE_INTERVAL, self._tick)
+
+    def observe_process_sample(self, sample):
+        if self.timer is not None:
+            self.timer.cancel()
+            self._tick(process_sample=sample)
 
     def finish(self, resource_usage=None):
         if self.timer is not None:

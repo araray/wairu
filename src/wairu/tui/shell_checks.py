@@ -7,6 +7,7 @@ from avui.widget import WidgetConfig
 from avui.widgets import Label, Stack, TextBuffer, TextBufferConfig, TextView, TextWrap
 
 from wairu.host.artifact_access import visible_artifact_text
+from wairu.sessions.live_process_usage import format_live_process_activity
 from wairu.sessions.process_usage import format_resource_usage
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.tui.trace_browser import TraceEntryList
@@ -58,6 +59,7 @@ class LiveShellOutputView(Stack):
         context.stop_propagation()
 
     def _refresh(self):
+        self._refresh_resources()
         data, omitted = self.capture.snapshot(self.stream)
         key = (self.stream, data, omitted, self.capture.finished)
         if key == self.shown:
@@ -75,9 +77,16 @@ class LiveShellOutputView(Stack):
         self.body.scroll_to_line(max(0, text.count("\n") - 1))
         stage = "Preview ended · /tools checks for the recorded result" if self.capture.finished else "Command running"
         self.hint.set_text(f"{stage} · ← stdout · → stderr · Esc chat")
+
+    def _refresh_resources(self):
         if usage := self.capture.resource_usage:
             self.resources.set_text(format_resource_usage(usage))
-            self.set_track(2, Length.cells(1))
+        elif not self.capture.finished and (sample := self.capture.process_sample):
+            self.resources.set_text(format_live_process_activity(sample))
+        else:
+            self.set_track(2, Length.cells(0))
+            return
+        self.set_track(2, Length.cells(1))
 
     async def _follow(self):
         while True:

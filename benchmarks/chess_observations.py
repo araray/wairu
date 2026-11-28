@@ -5,7 +5,6 @@ from collections import defaultdict
 from wairu.sessions.trace_context import context_progression
 from wairu.sessions.trace_links import model_start_link
 
-
 _CONTEXT_MARKS = {
     "model.preflight_refused", "model.context_rejected", "model.context_limit",
     "model.context_retry_prepared", "model.context_retry_stopped", "model.retry_scheduled",
@@ -16,6 +15,15 @@ _SHELL_SAMPLE = (
 )
 _MODEL_SAMPLE = ("state", "elapsed_ms", "provider_phase", "provider_outcome", "http_state", "exchange", "status_code")
 _HTTP_RESPONSE = ("state", "status_code", "byte_count", "fragments", "headers_elapsed_ns", "elapsed_ns")
+
+
+def observe_shell_process_sample(call, sample):
+    activity = call.setdefault("process_activity", {"samples": 0, "peak_sampled_rss_sum_kib": 0})
+    activity["samples"] += 1
+    activity["last_sample"] = sample
+    activity["peak_sampled_rss_sum_kib"] = max(activity["peak_sampled_rss_sum_kib"], sample["rss_sum_kib"])
+    if sample["scan_limited"]:
+        activity["limited_samples"] = activity.get("limited_samples", 0) + 1
 
 
 def report_activity(frames, trace=None, starts=()):
@@ -47,6 +55,8 @@ def report_activity(frames, trace=None, starts=()):
             if kind == "tool.shell_progress":
                 call["shell_samples"] = call.get("shell_samples", 0) + 1
                 call["latest_shell_sample"] = {key: frame[key] for key in _SHELL_SAMPLE if key in frame}
+                if sample := frame.get("process_sample"):
+                    observe_shell_process_sample(call, sample)
             else:
                 call["events"].append(frame)
             if kind == "tool.proposed" and (request := requests.get((turn, frame.get("attempt_at")))):

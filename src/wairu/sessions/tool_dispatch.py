@@ -5737,7 +5737,7 @@ class ToolDispatcher:
         *, step: int, call_id: str,
     ) -> dict[str, Any]:
         from wairu.plugins.builtin.shell import (
-            shell_exit_receipt, shell_output_excerpt, shell_output_sink, shell_resource_usage,
+            shell_exit_receipt, shell_output_excerpt, shell_output_sink, shell_process_sample, shell_resource_usage,
         )
 
         if not _is_builtin_shell(tool):
@@ -5779,9 +5779,11 @@ class ToolDispatcher:
             exit_token = shell_exit_receipt.set(record_exit if eligible else None)
             excerpt_token = shell_output_excerpt.set(receipts.shell_output_excerpt)
             usage_token = shell_resource_usage.set(observe_usage if eligible else None)
+            sample_token = shell_process_sample.set(getattr(preview, "observe_process_sample", None))
             try:
                 result = await execute_tool(tool, arguments, retry_policy=retry_policy if not eligible else None)
             finally:
+                shell_process_sample.reset(sample_token)
                 shell_resource_usage.reset(usage_token)
                 shell_output_excerpt.reset(excerpt_token)
                 shell_exit_receipt.reset(exit_token)
