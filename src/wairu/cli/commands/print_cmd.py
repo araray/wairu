@@ -43,8 +43,8 @@ import sys
 import uuid
 from collections.abc import Callable
 from contextlib import nullcontext
-from functools import partial
 from dataclasses import asdict
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional
@@ -91,7 +91,11 @@ from wairu.sessions.required_check import (
 )
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema
 from wairu.sessions.spending import BudgetLedger, bind_coding_spend, guarded_turn_schedule
-from wairu.sessions.swarm_parent import coding_swarm_effects, headless_swarm_scope, validate_headless_swarm_scope
+from wairu.sessions.swarm_parent import (
+    coding_swarm_effects,
+    headless_swarm_scope,
+    validate_headless_swarm_scope,
+)
 from wairu.sessions.swarm_retry import parse_retry_options
 from wairu.sessions.swarm_routes import worker_grant
 from wairu.sessions.swarm_scheduling import recorded_capacity_schedule
@@ -122,6 +126,12 @@ from wairu.sessions.tool_outcomes import (
     tool_limit_notice,
 )
 from wairu.sessions.trace import TraceRecorder
+from wairu.sessions.turn_cancellation import (
+    CancellationQueued,
+    pending_cancellation,
+    record_cancellation,
+    run_cancellable,
+)
 
 if TYPE_CHECKING:
     from wairu.cli.headless_jsonl import HeadlessJsonl
@@ -233,6 +243,7 @@ def print_command(
         return EXIT_FATAL
 
     record_turn |= swarm or pin_task or allow_steering
+    headless_cancellation = record_turn
     if resume_turn is not None and (record_turn or prompt or image):
         print("Error: --resume-turn takes its prompt and attachments from the journal", file=sys.stderr)
         return EXIT_FATAL
@@ -438,7 +449,10 @@ def print_command(
         response_schema = ResponseSchema.read(response_schema_path) if response_schema_path is not None else None
         workspace_instructions = None
         if effective_engine == "lite" and resume_turn is None:
-            from wairu.workspace_instructions import capture_workspace_instructions, scoped_instructions_enabled
+            from wairu.workspace_instructions import (
+                capture_workspace_instructions,
+                scoped_instructions_enabled,
+            )
 
             if scoped_instructions_enabled(wairu_config.get("project", {}), default=scoped_instructions_default):
                 workspace_instructions = capture_workspace_instructions(Path.cwd())
@@ -483,6 +497,14 @@ def print_command(
                 receipts.load()
                 if receipts.interactive:
                     raise ValueError("Resume an interactive turn with wairu run --resume-turn ID")
+                headless_cancellation = receipts.cancellation_enabled
+                cancellation = pending_cancellation(receipts) if headless_cancellation else None
+                if receipts.cancelled or cancellation:
+                    if stream:
+                        stream.replay(receipts)
+                        stream.replayed = bool(receipts.cancelled)
+                    exit_code = asyncio.run(_finish_headless_cancel(receipts, cancellation, recorder, stream, output_format))
+                    return exit_code
                 swarm_scope = receipts.opened.get("swarm_scope")
                 pin_task = receipts.opened.get("pin_task") is True
                 allow_steering = receipts.opened.get("headless_steering") is True
@@ -568,6 +590,7 @@ def print_command(
                     **({"swarm_scope": swarm_scope} if swarm_scope is not None else {}),
                     **({"pin_task": True} if pin_task else {}),
                     **({"headless_steering": True} if allow_steering else {}),
+                    **({"headless_cancellation": True} if headless_cancellation else {}),
                     **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
                 }
                 binding = contract_digest(binding_fields)
@@ -624,6 +647,7 @@ def print_command(
                         **({"required_check": require_check} if require_check is not None else {}),
                         **({"pin_task": True} if pin_task else {}),
                         **({"headless_steering": True} if allow_steering else {}),
+                        headless_cancellation=True,
                         **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
                         **({"output_reader": SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
@@ -651,48 +675,51 @@ def print_command(
                 worker_capture = WorkerCapture(
                     directory, context=trace_context, http=trace_http, http_bodies=trace_worker_http_bodies,
                 )
-            exit_code = asyncio.run(
-                _run_headless(
-                    prompt=resolved_prompt,
-                    config=config,
-                    provider=effective_provider,
-                    model=effective_model,
-                    output_format=output_format,
-                    **({"stream": stream} if stream else {}),
-                    **({"response_schema": response_schema} if response_schema else {}),
-                    approval_callback=approval_callback,
-                    tool_role=tool_role,
-                    coding_loop=journaled or coding_loop_from_config(protocol_section),
-                    **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
-                    **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
-                    **({"receipts": receipts} if receipts else {}),
-                    **({"request_guidance": workspace_instructions["text"]}
-                       if not receipts and workspace_instructions and workspace_instructions["text"] else {}),
-                    recorder=recorder,
-                    **({"worker_capture": worker_capture} if worker_capture else {}),
-                    plugin_config=plugin_config,
-                    hooks=hook_runner,
-                    moderation=moderation_guard,
-                    attachments=attachments,
-                    engine=effective_engine,
-                    permission_mode=permission_mode,
-                    darwin_config=darwin_section,
-                    grimoire_config=grimoire_section,
-                    persona_tool_allow=persona_tool_allow,
-                    mcp_sources=mcp_sources,
-                    **({"program_config": early_config} if program_opt_in else {}),
-                    **({"swarm_retry": swarm_recovery} if swarm_recovery else {}),
-                    **({"opening_preview": {
-                        "recorded": journaled, "show_text": context_text, "swarm_scope": swarm_scope,
-                        "required_check": require_check, "budget_id": budget, "pool_name": pool,
-                        "pin_task": pin_task,
-                        "offload_shell_feedback": offload_shell_feedback,
-                        "recall": bool(isinstance(memory_section, dict) and memory_section.get("long_term")),
-                    }} if preview_context else {}),
-                    **({"direct_route": True, "effort": effort, "saved_route": saved_route,
-                        "direct_opening": direct_opening} if direct_route else {}),
-                )
+            work = partial(
+                _run_headless,
+                prompt=resolved_prompt,
+                config=config,
+                provider=effective_provider,
+                model=effective_model,
+                output_format=output_format,
+                **({"stream": stream} if stream else {}),
+                **({"response_schema": response_schema} if response_schema else {}),
+                approval_callback=approval_callback,
+                tool_role=tool_role,
+                coding_loop=journaled or coding_loop_from_config(protocol_section),
+                **({"tool_schema_budget": tool_schema_budget} if tool_schema_budget else {}),
+                **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
+                **({"receipts": receipts} if receipts else {}),
+                **({"request_guidance": workspace_instructions["text"]}
+                   if not receipts and workspace_instructions and workspace_instructions["text"] else {}),
+                recorder=recorder,
+                **({"worker_capture": worker_capture} if worker_capture else {}),
+                plugin_config=plugin_config,
+                hooks=hook_runner,
+                moderation=moderation_guard,
+                attachments=attachments,
+                engine=effective_engine,
+                permission_mode=permission_mode,
+                darwin_config=darwin_section,
+                grimoire_config=grimoire_section,
+                persona_tool_allow=persona_tool_allow,
+                mcp_sources=mcp_sources,
+                **({"program_config": early_config} if program_opt_in else {}),
+                **({"swarm_retry": swarm_recovery} if swarm_recovery else {}),
+                **({"opening_preview": {
+                    "recorded": journaled, "show_text": context_text, "swarm_scope": swarm_scope,
+                    "required_check": require_check, "budget_id": budget, "pool_name": pool,
+                    "pin_task": pin_task,
+                    "offload_shell_feedback": offload_shell_feedback,
+                    "recall": bool(isinstance(memory_section, dict) and memory_section.get("long_term")),
+                }} if preview_context else {}),
+                **({"direct_route": True, "effort": effort, "saved_route": saved_route,
+                    "direct_opening": direct_opening} if direct_route else {}),
             )
+            if receipts and headless_cancellation:
+                exit_code = asyncio.run(_run_cancellable_headless(receipts, work, recorder, stream, output_format))
+            else:
+                exit_code = asyncio.run(work())
         return exit_code
     except ProgramApprovalRequired as exc:
         exit_code = EXIT_PROGRAM_APPROVAL_REQUIRED
@@ -743,6 +770,28 @@ def _headless_swarm_retry(selection, turn_id):
     if "generation" not in options:
         raise ValueError("Include the reviewed --generation in --swarm-retry.")
     return batch, options
+
+
+async def _finish_headless_cancel(receipts, request, recorder, stream, output_format):
+    if not receipts.cancelled:
+        await record_cancellation(receipts, request)
+    result = {"turn_id": receipts.id, "state": "cancelled", "cancellation": receipts.cancelled}
+    if recorder:
+        recorder.receipt("turn.cancelled", receipts.cancelled["sequence"])
+    if stream:
+        stream.cancellation = receipts.cancelled
+    elif output_format == "json":
+        print(json.dumps(result))
+    else:
+        print(f"Turn cancelled · journal #{receipts.cancelled['sequence']}", file=sys.stderr)
+    return 130
+
+
+async def _run_cancellable_headless(receipts, work, recorder, stream, output_format):
+    request, code = await run_cancellable(receipts, work)
+    if request:
+        return await _finish_headless_cancel(receipts, request, recorder, stream, output_format)
+    return code
 
 
 async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any]) -> None:
@@ -1042,7 +1091,7 @@ async def _run_headless(
                         if last_conflict == receipts.tail:
                             raise UnsettledTurn("steering_boundary", "The queued correction awaits a usable model step") from exc
                         last_conflict = receipts.tail
-        except UnsettledTurn:
+        except (UnsettledTurn, CancellationQueued):
             raise
         except Exception as e:
             if stream is not None:

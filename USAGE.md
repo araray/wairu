@@ -8720,6 +8720,29 @@ correction text. If the cursor moved, refresh it before submitting. Use
 cursor and text. `-` keeps the text off the command line and reads standard
 input. A recorded turn accepts up to eight corrections of 4,096 UTF-8 bytes each.
 
+### Stop a recorded headless turn
+
+Use the turn ID and current journal cursor from `wairu turn watch TURN_ID`
+or `wairu turn show TURN_ID`.
+
+```sh
+wairu turn cancel TURN_ID --at SEQUENCE
+```
+
+New recorded Lite runs support this command. The stop request immediately
+fences new model requests, tool invocations, and final answer publication.
+A live coordinator unwinds its foreground work and records `turn.cancelled`.
+If the coordinator has exited, the command acquires the idle turn's lease
+and records the stop without contacting the provider.
+
+`turn watch` shows `watch.cancel` with the requested cursor and the final
+stop receipt. An original headless JSONL stream ends with `status: cancelled`
+and exit code 130. Use `--command-id UUID` and the original cursor to safely
+retry a submission. A cancelled turn replays its terminal status with
+`--resume-turn ID`. The workspace retains completed changes and evidence of
+unconfirmed provider or tool effects. Independently supervised jobs retain
+their own lifecycle.
+
 ### Follow a headless turn as JSONL
 
 ```sh

@@ -17,6 +17,7 @@ from wairu.sessions.recorded_provider import (
     provider_outcomes_in,
     read_first_stream_text_in,
 )
+from wairu.sessions.turn_cancellation import cancellation_receipt
 from wairu.sessions.turn_steering import steering_receipts
 from wairu.sessions.turn_usage import _REQUEST_BOUNDARIES
 
@@ -55,6 +56,7 @@ class _WatchFrames:
         self.pending_request = None
         self.terminal = None
         self.headless_steering = False
+        self.headless_cancellation = False
         self.frames = []
         self.recorded_at = None
 
@@ -120,11 +122,13 @@ class _WatchFrames:
         kind, body = event["kind"], event["body"]
         if kind == "turn.opened":
             self.headless_steering = body.get("headless_steering") is True
+            self.headless_cancellation = body.get("headless_cancellation") is True
         self.projector.receipt(kind, body, event["seq"])
         self._track_request(kind, body, event["seq"])
         if kind in _TERMINALS:
             self.terminal = _TERMINALS[kind]
-            self.frames.append({"type": kind})
+            if kind != "turn.cancelled":
+                self.frames.append({"type": kind})
         elif kind == "recovery.blocked":
             self.frames.append({"type": kind, "state": body["state"]})
         elif kind in ("question.requested", "question.form.requested", "question.resolved", "question.form.resolved"):
@@ -184,6 +188,7 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False, captur
     previous_checkpoint, last_sample = None, 0.0
     previous_tools, last_tools_sample = None, 0.0
     previous_steering = []
+    previous_cancellation = None
     jobs = ProcessJobs(journal, workspace, stream["parent"] or f"headless-{turn.id}")
     trace_watch = None
     if captures or recorded_captures:
@@ -207,8 +212,18 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False, captur
                             if usage := job.get("resource_usage"):
                                 frame["resource_usage"] = usage
                     emit({**base, "type": "receipt", "sequence": cursor, "recorded_at": event["at"], "events": frames})
-        active = projection.terminal not in ("closed", "archived") and turn.claimed()
+        active = (projection.terminal not in ("closed", "archived")
+                  and not (projection.headless_cancellation and projection.terminal == "cancelled") and turn.claimed())
         state = "active" if active else projection.terminal or "idle"
+        if projection.headless_cancellation:
+            with journal.transaction() as db:
+                db.execute("BEGIN")
+                stop = cancellation_receipt(db, workspace, turn.id) if _stream_in(db, turn)["tail"] == cursor else None
+            if stop and stop != previous_cancellation:
+                emit({**base, "type": "watch.cancel", "through_seq": cursor, **stop})
+                previous_cancellation = stop
+            if stop and stop["state"] == "queued":
+                state = "stopping"
         observed = cursor, state
         if ((pending := projection.pending_request) is not None and state not in _TERMINALS.values()
                 and (active or observed != shown_state)):
@@ -261,6 +276,9 @@ def format_watch_record(record):
     if record["type"] == "watch.steering":
         return "\n".join(f"Steering {item['position']} · {item['state']} · "
                          f"{item['command_id']}" for item in record["commands"])
+    if record["type"] == "watch.cancel":
+        cursor = record["stop_seq"] or record["at"]
+        return f"Cancellation {record['state']} · journal #{cursor}"
     if record["type"] == "watch.state":
         return f"Turn {record['turn_id']} · {record['state']} · through #{record['through_seq']}"
     if record["type"] == "watch.model":

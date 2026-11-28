@@ -1,6 +1,7 @@
 """Join one chess trial's headless events and private trace metadata."""
 
 from collections import defaultdict
+from uuid import UUID, uuid4
 
 from wairu.sessions.trace_context import context_progression
 from wairu.sessions.trace_links import model_start_link
@@ -35,13 +36,21 @@ def watch_trial(run, capture, workspace, emit):
 
 
 def steer_trial(run, workspace, at, text, command_id=None):
-    from uuid import UUID, uuid4
-
     from wairu.sessions.turn_steering import queue_steering
 
     journal, turn_id = _trial_turn(run, workspace)
     return queue_steering(journal, str(workspace), turn_id,
                           UUID(command_id).hex if command_id else uuid4().hex, at, text, headless=True)
+
+
+def cancel_trial(run, workspace, at, command_id=None):
+    import asyncio
+
+    from wairu.sessions.turn_cancellation import cancel_headless_turn
+
+    journal, turn_id = _trial_turn(run, workspace)
+    return asyncio.run(cancel_headless_turn(journal, str(workspace), turn_id,
+                                            UUID(command_id).hex if command_id else uuid4().hex, at))
 
 
 def observe_shell_process_sample(call, sample):

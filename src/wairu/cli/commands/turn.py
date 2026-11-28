@@ -123,6 +123,23 @@ def steer(
     typer.echo(json.dumps(receipt))
 
 
+@app.command("cancel")
+def cancel(
+    turn_id: str,
+    at: int = typer.Option(..., "--at", min=1, help="Reviewed journal cursor from turn watch or turn show."),
+    command_id: str | None = typer.Option(None, "--command-id", help="Reuse this UUID to retry the same stop request."),
+) -> None:
+    """Stop a recorded headless turn at its observed cursor."""
+    from wairu.sessions.turn_cancellation import cancel_headless_turn
+
+    try:
+        result = asyncio.run(cancel_headless_turn(default_journal(), str(Path.cwd().resolve()), UUID(turn_id).hex,
+                                                  UUID(command_id).hex if command_id else uuid4().hex, at))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result))
+
+
 @app.command("diff")
 def turn_diff(
     turn_id: str,

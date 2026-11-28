@@ -15,7 +15,13 @@ from wairu.sessions.coding_receipts import (
 )
 from wairu.sessions.followups import ConversationFollowups
 from wairu.sessions.journal import JournalConflict, SessionJournal
-from wairu.sessions.turn_cancellation import cancel_status, queue_cancel, run_cancellable
+from wairu.sessions.turn_cancellation import (
+    CancellationQueued,
+    cancel_headless_turn,
+    cancel_status,
+    queue_cancel,
+    run_cancellable,
+)
 
 
 async def test_cancel_fences_approvals_and_drains_the_exact_worker(tmp_path):
@@ -136,3 +142,32 @@ async def test_owner_stop_and_its_followup_pause_commit_together(tmp_path):
     assert receipt["state"] == "queued"
     assert queue_cancel(journal, workspace, owner.id, command, None, pause_queue=True) == receipt
     assert [queue.entries()[0].state for queue in queues] == ["paused", "queued", "queued"]
+
+
+async def test_headless_cancellation_is_scoped_and_fences_future_work(tmp_path):
+    journal, workspace = SessionJournal(tmp_path / "journal"), str(tmp_path)
+    legacy = CodingReceipts(journal, workspace)
+    turn = CodingReceipts(journal, workspace)
+    opened = {"version": 2, "prompt": "Run the check", "binding": "profile"}
+    await legacy.add("turn.opened", "", **opened)
+    await turn.add("turn.opened", "", **opened, headless_cancellation=True)
+    await turn.add("attempt.started", "0", step=0)
+    command = uuid4().hex
+    for scope, identifier in ((workspace, legacy.id), ("/other", turn.id)):
+        with pytest.raises(ValueError, match="cancellable recorded headless turn"):
+            await cancel_headless_turn(journal, scope, identifier, command, 2)
+    with pytest.raises(JournalConflict, match="Refresh before cancelling"):
+        await cancel_headless_turn(journal, workspace, turn.id, command, 1)
+
+    with turn.claim():
+        queued = await cancel_headless_turn(journal, workspace, turn.id, command, 2)
+        assert queued["state"] == "queued" and queued["stop_seq"] is None
+        for kind, fields in (("attempt.started", {"step": 1}), ("effect.started", {}), ("turn.closed", {"response": "Premature"})):
+            with pytest.raises(CancellationQueued):
+                await turn.add(kind, "blocked", **fields)
+        assert turn.tail == 2
+    stopped = await cancel_headless_turn(journal, workspace, turn.id, command, 2)
+    assert stopped == {**queued, "state": "stopped", "stop_seq": 3}
+    assert await cancel_headless_turn(journal, workspace, turn.id, command, 2) == stopped
+    turn.load()
+    assert turn.status()["cancelled"]["sequence"] == 3 and not turn.closed

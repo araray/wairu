@@ -122,7 +122,7 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         phase = "archive_pending"
     elif turn.cancelled:
         phase = "cancelled"
-    elif turn.interactive and cancellation_requested_in(db, turn.workspace, turn.id):
+    elif turn.cancellation_enabled and cancellation_requested_in(db, turn.workspace, turn.id):
         phase = "stopping"
     elif approvals:
         phase = "approval"
@@ -173,6 +173,12 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
             snapshot["provider_not_sent"] = proof
         if (step := (archive.get("unconfirmed") or {}).get("model_step")) is not None:
             snapshot["unconfirmed_model_step"] = step
+    elif turn.cancelled and not turn.interactive and turn.inflight is not None:
+        if source := turn.provider_no_send_source(db):
+            snapshot["provider_not_sent"] = {"step": turn.inflight, "attempt_sequence": turn.provider_attempt["sequence"],
+                                             "source": source}
+        else:
+            snapshot["unconfirmed_model_step"] = turn.inflight
     if include_spending and turn.budget_id:
         balance = None
         with suppress(ValueError):

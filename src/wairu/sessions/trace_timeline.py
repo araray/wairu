@@ -59,6 +59,7 @@ _RECEIPT_TARGETS = {
     "feedback.offloaded": "feedback.offloaded",
     "tools.stalled": "tools.stalled",
     "turn.suspended": "recovery.blocked",
+    "turn.cancelled": "turn.cancelled",
     "turn.replayed": "turn.closed",
 }
 _CODING_LABELS = {
@@ -102,6 +103,7 @@ _OBSERVATIONS = {
     "effect.reconciled": "Effect reconciled",
     "approval.denied": "Approval denied",
     "turn.suspended": "Suspension observed",
+    "turn.cancelled": "Cancellation observed",
     "turn.replayed": "Saved answer replayed",
 }
 

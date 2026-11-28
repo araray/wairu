@@ -757,6 +757,11 @@ class CodingReceipts(JournalWriter):
                 or version not in _HEADLESS_CODING_VERSIONS or self.parent or body.get("parent_session")
             ):
                 raise ValueError("Invalid recorded headless steering profile")
+            if "headless_cancellation" in body and (
+                body["headless_cancellation"] is not True or self.stream_category != "coding"
+                or version not in _HEADLESS_CODING_VERSIONS or self.parent or body.get("parent_session")
+            ):
+                raise ValueError("Invalid recorded headless cancellation profile")
             if "offload_shell_feedback" in body and (
                 body["offload_shell_feedback"] is not True or self.stream_category != "coding"
                 or version == 1 or "plan_policy" in body or body.get("output_reader") not in _SEARCH_OUTPUT_READERS
@@ -1877,7 +1882,7 @@ class CodingReceipts(JournalWriter):
                 if body.get("response") != stalled_tool_response(expected_stop, final_step.get("text", "")):
                     raise ValueError("The closed response differs from the tool stall outcome")
             self.closed = body
-        elif kind == "turn.cancelled" and self.interactive:
+        elif kind == "turn.cancelled" and self.cancellation_enabled:
             if (
                 self.closed or self.cancelled or self.archive_request
                 or set(body) != {"command_id", "at"}
@@ -2121,7 +2126,7 @@ class CodingReceipts(JournalWriter):
             body["editor_edit_handoff"] = EDITOR_HANDOFF_VERSION
         if self.opened.get("editor_patch") and kind in _EDITOR_HANDOFF_EVENTS:
             body["editor_patch"] = self.opened["editor_patch"]
-        if self.interactive and kind in PROTECTED_ADMISSIONS:
+        if self.cancellation_enabled and kind in PROTECTED_ADMISSIONS:
             prior = before_insert
 
             def before_insert(db):
@@ -2374,6 +2379,10 @@ class CodingReceipts(JournalWriter):
     def steering_enabled(self) -> bool:
         return (self.attached_steering or (self.interactive and self.opened.get("owner_steering") is True)
                 or self.opened.get("headless_steering") is True)
+
+    @property
+    def cancellation_enabled(self) -> bool:
+        return self.interactive or self.opened.get("headless_cancellation") is True
 
     @property
     def interactive_questions(self) -> bool:
@@ -2916,6 +2925,8 @@ class CodingReceipts(JournalWriter):
             "turn_id": self.id,
             "through_seq": self.tail,
             "closed": self.closed is not None,
+            **({"headless_cancellation": True} if self.opened.get("headless_cancellation") else {}),
+            **({"cancelled": self.cancelled} if self.cancelled else {}),
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),
             **({"output_truncated": True} if self.closed and self.closed.get("output_truncated") else {}),
             **({"headless_route": self.opened["headless_route"]["choice"]} if "headless_route" in self.opened else {}),
@@ -2992,7 +3003,6 @@ class CodingReceipts(JournalWriter):
                 "parent_session": self.opened["parent_session"],
                 "archive_pending": self.archive_request is not None and self.archived is None,
                 "archived": self.archived,
-                **({"cancelled": self.cancelled} if self.cancelled else {}),
                 **({"background_reply": self.opened["background_reply"]} if "background_reply" in self.opened else {}),
                 **({"steering": [
                     {"step": step, "commands": [item["command_id"] for item in messages]}

@@ -1,9 +1,9 @@
-"""Durable stop requests for exact recorded interactive turns."""
+"""Durable stop requests for exact recorded coding turns."""
 
 import asyncio
 
 from wairu.sessions.conversation_index import conversation_parent
-from wairu.sessions.journal import JournalConflict
+from wairu.sessions.journal import CoordinatorBusy, JournalConflict, UninitializedJournal
 
 _BOUNDARIES = """
     SELECT kind,seq FROM events WHERE stream=? AND kind IN
@@ -16,6 +16,10 @@ PROTECTED_ADMISSIONS = frozenset({
     "approval.requested", "approval.decided", "question.requested", "question.form.requested",
     "question.background.requested", "plan.proposed", "turn.closed",
 })
+
+
+class CancellationQueued(JournalConflict):
+    """A durable stop request fenced off another admission."""
 
 
 def _installed(db):
@@ -55,13 +59,24 @@ def cancel_target(db, workspace, turn):
     return {"turn_id": turn, "at": tail, "state": "queued" if request else "ready"}
 
 
-def queue_cancel(journal, workspace, turn, command_id, at, *, pause_queue=False):
+def queue_cancel(journal, workspace, turn, command_id, at, *, pause_queue=False, headless=False):
     from wairu.sessions.followups import pause_followups
 
     with journal.transaction(write=True) as db:
-        parent = conversation_parent(db, workspace, turn)
-        if parent is None:
-            raise ValueError("Unknown recorded interactive turn")
+        if headless:
+            row = db.execute("""
+                SELECT s.tail FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+                WHERE s.workspace=? AND s.id=? AND s.category='coding' AND e.kind='turn.opened'
+                AND s.parent='' AND json_type(e.body,'$.headless_cancellation')='true'
+            """, (workspace, turn)).fetchone()
+            if row is None or at is None or pause_queue:
+                raise ValueError("Choose a cancellable recorded headless turn and its current journal cursor")
+            parent, tail = None, row["tail"]
+        else:
+            parent = conversation_parent(db, workspace, turn)
+            if parent is None:
+                raise ValueError("Unknown recorded interactive turn")
+            tail = db.execute("SELECT tail FROM streams WHERE id=?", (turn,)).fetchone()[0]
         boundaries = _boundaries(db, turn)
         if existing := _request(db, workspace, turn):
             if at is not None and (existing["command_id"], existing["at"]) != (command_id, at):
@@ -70,7 +85,6 @@ def queue_cancel(journal, workspace, turn, command_id, at, *, pause_queue=False)
             if pause_queue and receipt["state"] in ("queued", "stopped"):
                 pause_followups(db, workspace, parent)
             return receipt
-        tail = db.execute("SELECT tail FROM streams WHERE id=?", (turn,)).fetchone()[0]
         # A coordinator handling its own transport's cancellation uses its live
         # turn under this transaction. Companion callers still supply a cursor.
         if at is None:
@@ -108,7 +122,7 @@ def cancel_status(db, workspace, turn, command_id):
 
 def require_no_cancel(db, workspace, turn, kind):
     if kind in PROTECTED_ADMISSIONS and _request(db, workspace, turn):
-        raise JournalConflict("Cancellation is queued for this turn")
+        raise CancellationQueued("Cancellation is queued for this turn")
 
 
 def cancellation_requested_in(db, workspace, turn):
@@ -121,19 +135,56 @@ def confirm_cancel(db, workspace, turn, request):
         raise JournalConflict("The queued cancellation changed")
 
 
-def _pending(receipts):
-    with receipts.journal.transaction() as db:
-        db.execute("BEGIN")
-        if (request := _request(db, receipts.workspace, receipts.id)) and not (
-            {"turn.closed", "turn.archived"} & _boundaries(db, receipts.id).keys()
-        ):
-            return dict(request)
+def cancellation_receipt(db, workspace, turn):
+    if request := _request(db, workspace, turn):
+        return _receipt(turn, request, _boundaries(db, turn))
     return None
+
+
+def pending_cancellation(receipts):
+    try:
+        with receipts.journal.transaction() as db:
+            db.execute("BEGIN")
+            if (request := _request(db, receipts.workspace, receipts.id)) and not (
+                {"turn.closed", "turn.archived"} & _boundaries(db, receipts.id).keys()
+            ):
+                return dict(request)
+    except (FileNotFoundError, UninitializedJournal):
+        # Headless direct routes can still be preparing the opening receipt.
+        pass
+    return None
+
+
+async def record_cancellation(receipts, request):
+    """Reload after unwinding the active worker, while holding the turn lease."""
+    await asyncio.to_thread(receipts.load)
+    if not (receipts.closed or receipts.archived or receipts.cancelled):
+        def bind(db):
+            confirm_cancel(db, receipts.workspace, receipts.id, request)
+
+        await receipts.add("turn.cancelled", "", before_insert=bind, **request)
+
+
+async def cancel_headless_turn(journal, workspace, turn_id, command_id, at):
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    receipt = await asyncio.to_thread(queue_cancel, journal, workspace, turn_id, command_id, at, headless=True)
+    if receipt["state"] == "queued":
+        turn = CodingReceipts(journal, workspace, turn_id)
+        try:
+            with turn.claim():
+                await record_cancellation(turn, {key: receipt[key] for key in ("command_id", "at")})
+        except CoordinatorBusy:
+            pass  # The active coordinator observes the same durable request.
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            receipt = cancellation_receipt(db, workspace, turn_id)
+    return receipt
 
 
 async def run_cancellable(receipts, work):
     """Complete the normal worker or drain it before handing off to archive."""
-    if request := await asyncio.to_thread(_pending, receipts):
+    if request := await asyncio.to_thread(pending_cancellation, receipts):
         return request, ""
     task = asyncio.create_task(work())
     try:
@@ -141,7 +192,7 @@ async def run_cancellable(receipts, work):
             done, _ = await asyncio.wait({task}, timeout=0.15)
             # A guarded admission can see the request before the polling loop.
             # Only the durable request authorizes cancellation and recovery.
-            if request := await asyncio.to_thread(_pending, receipts):
+            if request := await asyncio.to_thread(pending_cancellation, receipts):
                 return request, ""
             if done:
                 return None, task.result()

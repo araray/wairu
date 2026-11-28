@@ -138,6 +138,7 @@ class HeadlessJsonl:
         self.state = None
         self.credential_failure = None
         self.program_approval = None
+        self.cancellation = None
         self.replayed = False
         self.broken = False
         self.attempt = None
@@ -180,6 +181,8 @@ class HeadlessJsonl:
             fields.update(result=self.payload, replayed=self.replayed)
         if exit_code == EXIT_PROGRAM_APPROVAL_REQUIRED:
             fields["approval"] = self.program_approval
+        if exit_code == 130 and self.cancellation is not None:
+            fields.update(status="cancelled", cancellation=self.cancellation, replayed=self.replayed)
         self.emit("result", **fields)
         return 1 if self.broken and exit_code == 0 else exit_code
 
@@ -350,7 +353,10 @@ class CodingFrames:
             route = body.get("headless_route")
             self._pin_task = body.get("pin_task") is True
             self.emit("turn.opened", **origin, **({"route": route["choice"]} if route else {}),
-                      **{key: True for key in ("pin_task", "offload_shell_feedback", "headless_steering") if body.get(key) is True})
+                      **{key: True for key in ("pin_task", "offload_shell_feedback", "headless_steering", "headless_cancellation")
+                         if body.get(key) is True})
+        elif kind == "turn.cancelled":
+            self.emit(kind, **origin, command_id=body["command_id"], requested_at=body["at"])
         elif kind == "program.admitted":
             profile = body["profile"]
             self.emit("program.admitted", available=profile is not None, bindings=profile["bindings"] if profile else [],
