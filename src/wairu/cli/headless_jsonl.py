@@ -85,6 +85,52 @@ class _ShellProgress:
             self._sample("capture_ended")
 
 
+class _ModelProgress:
+    """Sample a slow native request without sending its prompt or response."""
+
+    def __init__(self, emit, started_ns):
+        self.emit = emit
+        self.started_ns = started_ns
+        self.fields = {}
+        self.first_visible_ms = None
+        self.sampled = False
+        self.timer = asyncio.get_running_loop().call_later(1, self._tick)
+
+    def observe(self, summary):
+        route = summary["routes"][-1]
+        fields = {"observed_routes": summary["observed_routes"], "provider_outcome": route["outcome"],
+                  "instance": route["instance"], "model": route["model"]}
+        if phases := route.get("phases"):
+            fields["provider_phase"] = phases[-1]["phase"]
+        if http := route.get("http"):
+            fields["http_state"] = http["state"]
+            if exchanges := http["exchanges"]:
+                latest = exchanges[-1]
+                fields.update(exchange=latest["exchange"], http_outcome=latest["outcome"])
+                if "status_code" in latest:
+                    fields["status_code"] = latest["status_code"]
+        if "status_code" not in fields and "status_code" in route:
+            fields["status_code"] = route["status_code"]
+        self.fields = fields
+
+    def first_visible(self, elapsed_ns):
+        self.first_visible_ms = elapsed_ns // 1_000_000
+
+    def _sample(self, state):
+        self.emit(state=state, elapsed_ms=(time.monotonic_ns() - self.started_ns) // 1_000_000,
+                  **self.fields, **({"first_visible_ms": self.first_visible_ms} if self.first_visible_ms is not None else {}))
+
+    def _tick(self):
+        self.sampled = True
+        self._sample("waiting")
+        self.timer = asyncio.get_running_loop().call_later(1, self._tick)
+
+    def finish(self):
+        self.timer.cancel()
+        if self.sampled:
+            self._sample("wait_ended")
+
+
 class HeadlessJsonl:
     def __init__(self, output):
         self.output = output
@@ -142,10 +188,13 @@ class HeadlessJsonl:
         return 1 if self.broken and exit_code == 0 else exit_code
 
     def run(self, command, *, resume, **options):
+        from wairu.sessions.recorded_provider import observe_request_activity
+
         mode = "preview" if options.get("preview_context") else "resume" if resume else "print"
         self.emit("start", mode=mode)
         try:
-            code = command(**options, stream=self)
+            with observe_request_activity(self.model_request_activity):
+                code = command(**options, stream=self)
         except KeyboardInterrupt:
             print("Interrupted", file=sys.stderr)
             code = 130
@@ -183,6 +232,18 @@ class HeadlessJsonl:
         self._shell_progress(step, call_id, effect_at, output_basis="retained", job_id=job["id"],
                              state=job["state"], attachment=job["attachment"], elapsed_ms=elapsed_ms,
                              stdout_bytes=job["stdout_bytes"], stderr_bytes=job["stderr_bytes"])
+
+    def model_request_activity(self, receipts, step, attempt_at, started_ns):
+        if receipts.category not in ("coding", "swarm-turn"):
+            return None
+        fields = {"step": step, "attempt_at": attempt_at, "replayed": False}
+        kind = "model.progress"
+        if receipts.category == "swarm-turn":
+            kind = "swarm.model.progress"
+            worker = receipts.worker
+            fields.update(batch_id=worker.batch, ordinal=worker.member, generation=worker.generation,
+                          stream_origin=worker.origin, worker_turn_id=receipts.id, iteration=receipts.iteration)
+        return _ModelProgress(partial(self.emit, kind, **fields), started_ns)
 
     def replay(self, turn):
         with turn.journal.transaction() as db:

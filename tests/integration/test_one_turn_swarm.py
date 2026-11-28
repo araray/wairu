@@ -67,6 +67,18 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
                 return "Swarm approval denied."
             return super().answer_parent(messages, advertised)
 
+        def answer_worker(self, path, messages, advertised):
+            answer = super().answer_worker(path, messages, advertised)
+            if profile != "buffered" or path != next(iter(ITEMS)) or not callable(answer):
+                return answer
+
+            def slow_worker():
+                response = answer()
+                time.sleep(1.2)
+                return response
+
+            return slow_worker
+
     script = HeadlessSwarm("wairu", 45, "fresh")
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
@@ -120,7 +132,7 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
         def observations(frames, *, replayed):
             return sorted(
                 ({key: value for key, value in row.items() if key not in ("seq", "replayed")}
-                 for row in frames if row["type"].startswith("swarm.") and row["replayed"] is replayed),
+                 for row in frames if row["type"].startswith("swarm.") and "at" in row and row["replayed"] is replayed),
                 key=lambda row: (row.get("worker_turn_id", ""), row["at"], row["type"], row.get("call_id", "")),
             )
 
@@ -178,6 +190,12 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
                     assert start["worker_turn_id"] == settle["worker_turn_id"] != turn
                     assert settle["usage"]["source"] == "provider-reported"
                     assert settle["context"]["final_token_count"] > 0
+                if profile == "buffered" and ordinal == 1:
+                    waiting = [row for row in member if row["type"] == "swarm.model.progress"
+                               and row["attempt_at"] == starts[0]["at"]]
+                    assert any(row["state"] == "waiting" and row["http_state"] == "observed" for row in waiting)
+                    assert all(row["worker_turn_id"] == starts[0]["worker_turn_id"]
+                               and starts[0]["seq"] < row["seq"] < settles[0]["seq"] for row in waiting)
                 [proposed] = [row for row in member if row["type"] == "swarm.tool.proposed"]
                 [executed] = [row for row in member if row["type"] == "swarm.tool.settled"]
                 assert executed["ok"] and executed["executed"] and executed["name"] == fixture.TOOLS["wairu"][0]
@@ -187,6 +205,7 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
             assert len(script.requests) == 8
             assert reopened[-1]["replayed"] and reopened[-1]["result"] == frames[-1]["result"]
             all_progress = [dict(row, replayed=True) for row in frames if row["type"].startswith("swarm.")]
+            assert not any(row["type"] == "swarm.model.progress" for row in reopened)
             assert observations(reopened, replayed=True) == observations(all_progress, replayed=True)
             [feedback] = [row for row in reopened if row["type"] == "tool.settled" and row["name"] == "agent_swarm"]
             [after_batch] = [row for row in reopened if row["type"] == "swarm.batch.closed"]

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 
 import pytest
 
@@ -182,6 +182,78 @@ def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervi
     assert progress[-1].get("job_id") == settlement.get("job_id")
     assert len(model.requests) == 2 and not model.failures
     assert not any(text in capture.read_text() for text in ("private-out", "private-error", "final-output"))
+
+
+def test_headless_model_reports_wait_and_http_boundary_without_a_trace(tmp_path):
+    from benchmarks import replacement as fixture
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    release = Event()
+    prompt = "Private waiting fixture."
+
+    class Model:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests = []
+            self.failures = []
+
+        def answer(self, body):
+            assert release.wait(20)
+            return "Finished waiting."
+
+    model = Model()
+    capture = tmp_path / "events.jsonl"
+
+    def frames():
+        return [json.loads(line) for line in capture.read_bytes().splitlines(keepends=True) if line.endswith(b"\n")]
+
+    with fixture.serve(model) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text().replace(
+            'default_provider="deepseek"', 'default_provider="openrouter"',
+        ).replace("[providers.deepseek]", "[providers.openrouter]"))
+        common = [*flags[:2], "--output-format", "jsonl"]
+        with capture.open("wb") as output, subprocess.Popen(
+            [str(entry), *common, "--record-turn", "--max-tool-rounds", "0", "--model", f"openrouter:{fixture.MODEL}",
+             "-p", prompt],
+            cwd=workspace, env=env, stdout=output, stderr=subprocess.PIPE,
+        ) as process:
+            try:
+                def pending_exchange():
+                    return any(row["type"] == "model.progress" and row.get("http_state") == "observed"
+                               for row in frames())
+
+                until(lambda: pending_exchange() or process.poll() is not None)
+                assert process.poll() is None and len(model.requests) == 1, (frames(), model.failures)
+                assert not any(row["type"] in ("response.delta", "model.settled") for row in frames())
+                release.set()
+                assert process.wait(timeout=15) == 0, process.stderr.read()
+            finally:
+                release.set()
+                if process.poll() is None:
+                    process.kill()
+
+        rows = frames()
+        [start] = [row for row in rows if row["type"] == "model.started"]
+        [settled] = [row for row in rows if row["type"] == "model.settled"]
+        progress = [row for row in rows if row["type"] == "model.progress"]
+        assert progress[0]["state"] == "waiting" and progress[0]["elapsed_ms"] >= 1000
+        assert progress[-1]["state"] == "wait_ended" and progress[-1]["provider_outcome"] == "returned"
+        assert progress[-1]["status_code"] == 200 and progress[-1]["http_outcome"] in ("eof", "closed")
+        assert 1000 <= progress[-1]["first_visible_ms"] <= progress[-1]["elapsed_ms"]
+        assert all(row["attempt_at"] == start["at"] and start["seq"] < row["seq"] < settled["seq"] for row in progress)
+        assert prompt not in capture.read_text()
+        assert not (tmp_path / "trace.jsonl").exists()
+        code, expired, stdout, stderr = fixture.invoke(
+            entry, [*common, "--resume-turn", start["turn_id"]], env, workspace, 20,
+        )
+    assert code == 0 and not expired and not model.failures and len(model.requests) == 1, stderr
+    assert not any(json.loads(line)["type"] == "model.progress" for line in stdout.splitlines())
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)

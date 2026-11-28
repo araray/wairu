@@ -8616,6 +8616,14 @@ observed input occupancy, tool schema size, response reserve, safety margin,
 and whether llmcore shortened the context. A recovered reply can carry usage
 without a context measurement. Older turns can lack either field.
 
+During a slow recorded request, `model.progress` reports elapsed wait time
+about once a second. It includes the latest observed adapter phase, route,
+HTTP exchange state, and first visible text timing when available. Join it to
+`model.started` with the same `attempt_at` field. `wait_ended` marks the end
+of that wait. The settled receipt still supplies the outcome. These samples
+carry no request or response text, require no trace file, and do not replay.
+Swarm workers emit `swarm.model.progress` with their own worker-turn ID.
+
 `model.preflight_refused` reports the required and available input tokens
 when a request failed local context preflight before reaching the provider.
 `context.feedback_compacted` records how many tool results were projected for

@@ -10,7 +10,7 @@ import re
 import secrets
 import sqlite3
 from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from time import monotonic_ns
@@ -25,6 +25,7 @@ from wairu.sessions.trace_provider import _PHASE_ORDER, provider_fields
 
 logger = logging.getLogger(__name__)
 _active: ContextVar[ProviderObservation | None] = ContextVar("recorded_provider_observation", default=None)
+_activity = ContextVar("recorded_provider_activity", default=None)
 _LIMIT = 8
 _MAX_PHASES = max(_PHASE_ORDER.values()) + 1
 TURN_ATTEMPTS_SCHEMA = "wairu.turn.attempts.v1"
@@ -191,6 +192,16 @@ def recorded_provider_options(method, options):
     return observe_provider_options(method, options, observation) if observation is not None else options
 
 
+@contextmanager
+def observe_request_activity(factory):
+    """Install a volatile observer for native requests in one host operation."""
+    token = _activity.set(factory)
+    try:
+        yield
+    finally:
+        _activity.reset(token)
+
+
 def observe_provider_options(method, options, observation: ProviderObservation):
     prior = options.get("attempt_observer")
     try:
@@ -232,6 +243,9 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
     """Persist the latest boundary without making the provider callback wait for disk."""
     pending = task = text_task = None
     started_ns = monotonic_ns()
+    activity = None
+    if start_kind == "attempt.started" and (factory := _activity.get()) is not None:
+        activity = factory(writer, step, sequence, started_ns)
 
     async def flush():
         nonlocal pending
@@ -242,6 +256,8 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
 
     def checkpoint(summary, *, final=False):
         nonlocal pending, task
+        if activity is not None and not final:
+            activity.observe(summary)
         pending = {"step": step, "attempt_sequence": sequence, **summary}
         if not final:
             pending["capture_open"] = True
@@ -251,6 +267,8 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
     def first_text():
         nonlocal text_task
         elapsed = monotonic_ns() - started_ns
+        if activity is not None:
+            activity.first_visible(elapsed)
         text_task = asyncio.create_task(asyncio.to_thread(
             _record_first_stream_text, writer.journal, writer.workspace, writer.id, sequence, elapsed,
             category=writer.category,
@@ -269,6 +287,8 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
         raise
     finally:
         _active.reset(token)
+        if activity is not None:
+            activity.finish()
         summary = observation.summary()
         if failure is not None:
             summary = {**(summary or {"observed_routes": 0, "routes": []}), "failure": failure}
