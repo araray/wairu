@@ -308,7 +308,7 @@ def sandboxed_project(sandbox, workspace, scratch, argv):
             "--bind", scratch, "/tmp", "--chdir", str(workspace), "--", *argv]
 
 
-def exercise_chess_app(workspace, sandbox, scratch_parent, grade, *, launch_cli=False):
+def exercise_chess_app(workspace, sandbox, scratch_parent, grade, *, launch_cli=False, timeout=40):
     report = {"cases": []}
     try:
         interpreter, app, cli = read_contract(workspace)
@@ -340,11 +340,11 @@ def exercise_chess_app(workspace, sandbox, scratch_parent, grade, *, launch_cli=
             except ProcessLookupError:
                 pass
 
-        def timeout():
+        def expire():
             expired.set()
             stop()
 
-        guard = Timer(40, timeout)
+        guard = Timer(timeout, expire)
         guard.start()
         try:
             if (problem := _wait_for_server(process, address)) is not None:

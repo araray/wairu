@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from base64 import b64decode
 from contextlib import suppress
 import http.client
+from io import BytesIO
 import json
 from pathlib import Path
 import select
@@ -20,6 +22,32 @@ from urllib.request import urlopen
 from chess_api_grade import (
     GradeFailure, _AFTER_E4, _GameClient, _ID, _initial, _require, _unchanged, exercise_chess_app,
 )
+
+_RENDERERS = {
+    "webgl_disabled": ("--disable-webgl", "--disable-gpu"),
+    "webgl": ("--use-gl=angle", "--use-angle=swiftshader"),
+}
+_CANVAS = "canvas[data-chess-webgl]"
+_DRAW_OBSERVATION = """
+(() => {
+    const counts = new WeakMap();
+    Object.defineProperty(window, "__wairuChessDraws", {
+        value: canvas => counts.get(canvas) || 0
+    });
+    for (const gl of [window.WebGLRenderingContext, window.WebGL2RenderingContext]) {
+        for (const key of ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced"]) {
+            const prototype = gl?.prototype;
+            if (!prototype || !Object.hasOwn(prototype, key)) continue;
+            const original = prototype[key];
+            prototype[key] = function (...args) {
+                const result = Reflect.apply(original, this, args);
+                counts.set(this.canvas, (counts.get(this.canvas) || 0) + 1);
+                return result;
+            };
+        }
+    }
+})();
+"""
 
 
 class _Bridge(BaseRequestHandler):
@@ -66,14 +94,48 @@ class _Page:
 
     def click(self, selector):
         x, y = self.find(selector, """
-            if (!node || !node.getClientRects().length) return null;
+            if (!node || node.matches(':disabled, [aria-disabled="true"]') || !node.getClientRects().length) return null;
             node.scrollIntoView({block: 'center', inline: 'center'});
             const box = node.getBoundingClientRect();
             const x = box.left + box.width / 2, y = box.top + box.height / 2;
             return node.contains(document.elementFromPoint(x, y)) ? [x, y] : null;
         """, issue="click_target_not_visible")
+        self.click_at(x, y)
+
+    def click_at(self, x, y):
         for action in ("mousePressed", "mouseReleased"):
             self.call("Input.dispatchMouseEvent", type=action, x=x, y=y, button="left", clickCount=1)
+
+    def canvas_point(self, square):
+        return self.find(_CANVAS, f"""
+            if (!node || !node.getClientRects().length) return null;
+            let point;
+            try {{ point = JSON.parse(node.dataset.chessSquarePoints)[{json.dumps(square)}]; }}
+            catch {{ return null; }}
+            if (!Array.isArray(point) || point.length !== 2
+                || !point.every(value => Number.isFinite(value) && value > 0 && value < 1))
+                return null;
+            node.scrollIntoView({{block: 'center', inline: 'center'}});
+            const box = node.getBoundingClientRect();
+            const x = box.left + box.width * point[0], y = box.top + box.height * point[1];
+            return document.elementFromPoint(x, y) === node ? [x, y, scrollX, scrollY] : null;
+        """, issue=f"canvas_square_not_visible_{square}")
+
+    def canvas_draws(self, *, wait=False):
+        if wait:
+            return self.find(_CANVAS, "return node && window.__wairuChessDraws(node);",
+                             issue="visible_canvas_has_no_webgl_draws")
+        return self.evaluate(f'window.__wairuChessDraws(document.querySelector({json.dumps(_CANVAS)}))')
+
+    def screenshot_patch(self, point):
+        from PIL import Image
+
+        x, y, scroll_x, scroll_y = point
+        result = self.call("Page.captureScreenshot", clip={
+            "x": round(x + scroll_x) - 10, "y": round(y + scroll_y) - 10, "width": 20, "height": 20, "scale": 1,
+        })
+        with Image.open(BytesIO(b64decode(result["data"], validate=True))) as image:
+            return image.convert("RGB")
 
     def press_enter(self, selector):
         self.find(selector, """
@@ -90,22 +152,31 @@ def _square(square):
     return f'[data-chess-square="{square}"]'
 
 
-def _grade_page(page, client, origin):
+def _grade_page(page, client, origin, renderer):
     from websocket import WebSocketException
 
     checks = []
+    webgl = renderer == "webgl"
+    initial = None
+
+    if webgl:
+        _require(page.evaluate("""!!(document.createElement('canvas').getContext('webgl2')
+                                 || document.createElement('canvas').getContext('webgl'))"""), "software_webgl_unavailable")
+        page.call("Page.enable")
+        page.call("Page.addScriptToEvaluateOnNewDocument", source=_DRAW_OBSERVATION)
 
     def check(name, operation):
         started = time.monotonic()
         try:
-            result = operation()
-            case = {"passed": True}
+            observations = operation()
+            case = {"passed": True, **({"observations": observations} if observations else {})}
         except GradeFailure as exc:
             case = {"passed": False, "reason": str(exc)}
         except (OSError, ValueError, http.client.HTTPException, WebSocketException) as exc:
             case = {"passed": False, "reason": "browser_connection_failed", "detail": type(exc).__name__}
-        checks.append({"case": name, "elapsed_ms": round((time.monotonic() - started) * 1000, 1), **case})
-        return result if case["passed"] else None
+        checks.append({"case": name, "renderer": renderer, "elapsed_ms": round((time.monotonic() - started) * 1000, 1),
+                       **case})
+        return case["passed"]
 
     def open_game(previous=None):
         page.call("Page.navigate", url=origin)
@@ -117,37 +188,82 @@ def _grade_page(page, client, origin):
         _require(isinstance(ident, str) and _ID.fullmatch(ident), "invalid_browser_game_id")
         initial = client.get({"id": ident})
         _initial(initial)
-        page.find(_square("e2") + '[data-chess-piece="P"]', "return !!node?.getClientRects().length;",
-                  issue="initial_pawn_not_rendered")
+        if webgl:
+            _require(page.evaluate('typeof window.__wairuChessDraws === "function"'), "webgl_observer_unavailable")
+            page.canvas_draws(wait=True)
+            page.canvas_point("e2")
+        else:
+            page.find(_square("e2") + '[data-chess-piece="P"]', "return !!node?.getClientRects().length;",
+                      issue="initial_pawn_not_rendered")
         return initial
 
+    def start():
+        nonlocal initial
+        initial = open_game()
+        return {"draw_calls": page.canvas_draws()} if webgl else None
+
     def reject_illegal():
-        page.click(_square("e2"))
-        page.click(_square("e5"))
+        for square in ("e2", "e5"):
+            if webgl:
+                page.click_at(*page.canvas_point(square)[:2])
+            else:
+                page.click(_square(square))
         deadline = time.monotonic() + 0.75
         while time.monotonic() < deadline:
             _unchanged(client.get(initial), initial, "illegal_browser_move_changed_game")
             time.sleep(0.1)
-        page.find(_square("e2") + '[data-chess-piece="P"]', "return !!node?.getClientRects().length;",
-                  issue="illegal_move_changed_rendered_board")
-        return True
+        if not webgl:
+            page.find(_square("e2") + '[data-chess-piece="P"]', "return !!node?.getClientRects().length;",
+                      issue="illegal_move_changed_rendered_board")
+
+    def verify_move(fresh):
+        served = client.get(fresh)
+        return served["history"] == ["e2e4"] and served["fen"].split()[:2] == [_AFTER_E4, "b"]
 
     def play_legal():
         fresh = open_game(initial["id"])
+        if webgl:
+            observations = _play_canvas_move(page, lambda: verify_move(fresh))
+            _unchanged(client.get(initial), initial, "illegal_browser_move_changed_game")
+            return observations
         page.press_enter(_square("e2"))
         page.press_enter(_square("e4"))
         page.find(_square("e4") + '[data-chess-piece="P"]', "return !!node?.getClientRects().length;",
                   issue="legal_move_did_not_render")
-        served = client.get(fresh)
-        _require(served["history"] == ["e2e4"] and served["fen"].split()[:2] == [_AFTER_E4, "b"],
-                 "rendered_move_missing_from_backend")
+        _require(verify_move(fresh), "rendered_move_missing_from_backend")
         _unchanged(client.get(initial), initial, "illegal_browser_move_changed_game")
 
-    initial = check("start_local_game", open_game)
-    if initial:
+    if check("start_local_game", start):
         check("reject_illegal_square", reject_illegal)
-        check("play_move_by_keyboard", play_legal)
+        check("play_move_on_canvas" if webgl else "play_move_by_keyboard", play_legal)
     return checks
+
+
+def _play_canvas_move(page, verify_move):
+    from PIL import ImageChops
+
+    points = {square: page.canvas_point(square) for square in ("e2", "e4")}
+    page.call("Input.dispatchMouseEvent", type="mouseMoved", x=0, y=0)
+    before = {square: page.screenshot_patch(point) for square, point in points.items()}
+    first_draws = page.canvas_draws()
+    for square in points:
+        page.click_at(*page.canvas_point(square)[:2])
+    page.call("Input.dispatchMouseEvent", type="mouseMoved", x=0, y=0)
+    deadline = time.monotonic() + 4
+    server_committed = False
+    while time.monotonic() < deadline:
+        server_committed = server_committed or verify_move()
+        if server_committed and (draws := page.canvas_draws()) > first_draws:
+            changed = {
+                square: sum(max(pixel) >= 8 for pixel in ImageChops.difference(
+                    before[square], page.screenshot_patch(point),
+                ).getdata())
+                for square, point in points.items()
+            }
+            if min(changed.values()) >= 6 and verify_move():
+                return {"changed_pixels": changed, "new_draw_calls": draws - first_draws}
+        time.sleep(0.1)
+    raise GradeFailure("legal_move_did_not_render_on_canvas" if server_committed else "canvas_move_missing_from_backend")
 
 
 def _connect_chrome(profile, process):
@@ -169,7 +285,7 @@ def _connect_chrome(profile, process):
     raise GradeFailure("chrome_protocol_timeout")
 
 
-def _inside_sandbox(chrome, address):
+def _inside_sandbox(chrome, address, renderer):
     with ThreadingTCPServer(("127.0.0.1", 0), _Bridge) as proxy:
         proxy.daemon_threads = True
         proxy.upstream = address
@@ -179,7 +295,7 @@ def _inside_sandbox(chrome, address):
         try:
             with subprocess.Popen([
                 chrome, "--headless", "--no-sandbox", "--no-zygote", "--disable-dev-shm-usage",
-                "--disable-webgl", "--disable-gpu", "--disable-crash-reporter", "--disable-breakpad",
+                *_RENDERERS[renderer], "--disable-crash-reporter", "--disable-breakpad",
                 "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-extensions",
                 "--no-first-run", "--no-default-browser-check", "--metrics-recording-only", "--remote-debugging-port=0",
                 f"--user-data-dir={profile}", "--window-size=1000,800", "about:blank",
@@ -188,7 +304,7 @@ def _inside_sandbox(chrome, address):
                     connection = _connect_chrome(profile, process)
                     try:
                         origin = f"http://127.0.0.1:{proxy.server_address[1]}/"
-                        return _grade_page(_Page(connection), _GameClient(address), origin)
+                        return _grade_page(_Page(connection), _GameClient(address), origin, renderer)
                     finally:
                         connection.close()
                 finally:
@@ -199,27 +315,30 @@ def _inside_sandbox(chrome, address):
 
 
 def grade_chess_browser(workspace, sandbox, scratch_parent):
-    schema = {"schema": "wairu.chess.browser.v1", "renderer": "webgl_disabled"}
+    schema = {"schema": "wairu.chess.browser.v2", "renderers": list(_RENDERERS)}
     if not (chrome := shutil.which("google-chrome") or shutil.which("chromium")):
         return {**schema, "status": "browser_unavailable", "cases": []}
 
-    def grade(client):
+    def grade_renderer(client, renderer):
         with TemporaryDirectory(prefix=".browser-", dir=scratch_parent) as scratch:
             source = Path(__file__).resolve().parent
             command = [*sandbox, "--unshare-net", "--bind", scratch, "/tmp",
                        "--ro-bind", str(source / Path(__file__).name), "/grade/browser.py",
                        "--ro-bind", str(source / "chess_api_grade.py"), "/grade/chess_api_grade.py",
                        "--ro-bind", str(Path(client.address).parent), "/api", "--chdir", "/tmp", "--",
-                       sys.executable, "-B", "/grade/browser.py", chrome, "/api/chess.sock"]
+                       sys.executable, "-B", "/grade/browser.py", chrome, "/api/chess.sock", renderer]
             try:
                 completed = subprocess.run(command, check=True, capture_output=True, timeout=30,
                                            env={"HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8",
                                                 "PATH": "/usr/bin:/bin"})
                 return json.loads(completed.stdout)
             except (OSError, subprocess.SubprocessError, ValueError) as exc:
-                return [{"case": "open_browser", "passed": False, "reason": type(exc).__name__}]
+                return [{"case": "open_browser", "renderer": renderer, "passed": False, "reason": type(exc).__name__}]
 
-    return {**schema, **exercise_chess_app(workspace, sandbox, scratch_parent, grade)}
+    def grade(client):
+        return [case for renderer in _RENDERERS for case in grade_renderer(client, renderer)]
+
+    return {**schema, **exercise_chess_app(workspace, sandbox, scratch_parent, grade, timeout=75)}
 
 
 if __name__ == "__main__":
@@ -227,5 +346,5 @@ if __name__ == "__main__":
         cases = _inside_sandbox(*sys.argv[1:])
     except (GradeFailure, ImportError, OSError) as exc:
         reason = str(exc) if isinstance(exc, GradeFailure) else type(exc).__name__
-        cases = [{"case": "open_browser", "passed": False, "reason": reason}]
+        cases = [{"case": "open_browser", "renderer": sys.argv[-1], "passed": False, "reason": reason}]
     print(json.dumps(cases))
