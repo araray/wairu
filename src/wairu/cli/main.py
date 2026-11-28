@@ -666,6 +666,15 @@ def trace(
             return
         if path is None and action not in ("timeline", "loops"):
             raise ValueError("Choose a trace file, or use trace prune-bodies in the original workspace.")
+        if action == "prompt":
+            from wairu.sessions.trace_prompts import format_retained_prompt, inspect_retained_prompt
+
+            if (left is None or right is None or not right.isascii() or not right.isdecimal() or len(right) > 2
+                    or any(value is not None for value in (profile, output, direction, offset, limit))):
+                raise ValueError("Use wairu trace prompt FILE ATTEMPT EXCHANGE [--tree] to read private request text.")
+            prompt = inspect_retained_prompt(path, left, int(right))
+            typer.echo(format_retained_prompt(prompt) if tree else json.dumps(prompt, indent=2))
+            return
         if action == "body" and left is not None and right is not None and direction is not None and not tree:
             if profile is not None or (output is None and (offset is not None or limit is not None)):
                 raise ValueError("Give --output NEW_FILE with --offset or --limit for a body range.")
@@ -756,7 +765,7 @@ def trace(
             timeline = inspect_local_timeline(paths, turn_id=turn_id)
             typer.echo(format_timeline(timeline) if tree else json.dumps(timeline, indent=2))
         else:
-            raise ValueError("Choose a trace action such as show, follow, context, timing, metrics, find, diff, or timeline.")
+            raise ValueError("Choose a trace action such as show, follow, context, prompt, timing, metrics, find, diff, or timeline.")
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

@@ -16,6 +16,7 @@ from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRE
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE
+from wairu.sessions.trace_context import context_pressure_fields
 from wairu.sessions.tool_outcomes import (
     EXIT_OUTPUT_TRUNCATED,
     EXIT_TOOL_REJECTED,
@@ -279,9 +280,11 @@ class HeadlessJsonl:
         attempt_at = body.get("attempt_sequence") or self._worker_requests.get(key)
         if kind == "turn.opened":
             self.emit("swarm.turn.opened", **origin)
+        elif kind == "context.pressure":
+            self.emit("swarm.context.pressure", **origin, **context_pressure_fields(body))
         elif kind == "attempt.started":
             self._worker_requests[key] = at
-            self.emit("swarm.model.started", step=step, **origin)
+            self.emit("swarm.model.started", step=step, **origin, **_context_links(body))
         elif kind == "attempt.not_sent":
             self.emit("swarm.model.preflight_refused", step=step, attempt_at=attempt_at, **origin, **{
                 name: body[name] for name in ("required_input_tokens", "available_input_tokens", "context_source")
@@ -291,7 +294,8 @@ class HeadlessJsonl:
             self.emit("swarm.model.settled", step=step, attempt_at=attempt_at, recovered=kind == "attempt.reconciled",
                       **origin, **_observations(body, "worker_context_observation"))
             for call in body["calls"]:
-                self.emit("swarm.tool.proposed", step=step, call_id=call["id"], name=call["name"], **origin)
+                self.emit("swarm.tool.proposed", step=step, call_id=call["id"], name=call["name"],
+                          attempt_at=attempt_at, **origin)
         elif kind == "feedback.compacted":
             self.emit("swarm.context.feedback_compacted", step=step, projected_results=len(body["feedback"]), **origin)
         elif kind == "effect.started":
@@ -314,6 +318,10 @@ def _observations(body, context_field):
         ("finish_reason", "stream_finish_reason"), ("usage", "model_usage"), ("context", context_field),
     ) if receipt in body}
 
+
+def _context_links(body):
+    return {field: body[field] for field in ("pressure_sequence", "instruction_sequence", "context_retry_sequence")
+            if body.get(field) is not None}
 
 
 class CodingFrames:
@@ -343,8 +351,10 @@ class CodingFrames:
             self.emit(kind, step=body["step"], reason=body["reason"], **origin)
         elif kind == "attempt.started":
             self._request_starts[body["step"]] = at
-            self.emit("model.started", step=body["step"], **origin,
+            self.emit("model.started", step=body["step"], **origin, **_context_links(body),
                       **({"task_pinned": True} if self._pin_task and body["step"] > 0 else {}))
+        elif kind == "context.pressure":
+            self.emit("context.pressure", **origin, **context_pressure_fields(body))
         elif kind == "attempt.not_sent":
             self.emit("model.preflight_refused", **origin, **self._request_link(body), **{
                 key: body[key] for key in ("step", "required_input_tokens", "available_input_tokens", "context_source")
@@ -376,7 +386,8 @@ class CodingFrames:
                 self.emit("tools.rejected", step=step, **rejected, **origin)
             for call in body["calls"]:
                 self._legacy_steps[call["id"]] = step
-                self.emit("tool.proposed", step=step, call_id=call["id"], name=call["name"], **origin)
+                self.emit("tool.proposed", step=step, call_id=call["id"], name=call["name"],
+                          **origin, **self._request_link(body))
         elif kind == "approval.requested":
             self.emit("tool.approval_requested", step=self._step(body, body["call_id"]), call_id=body["call_id"], **origin)
         elif kind == "approval.decided":

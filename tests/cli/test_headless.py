@@ -43,6 +43,35 @@ assert "wairu.repl.session" not in sys.modules
     assert result.returncode == 0, result.stderr
 
 
+def test_headless_and_watch_link_compaction_and_tools_to_the_request():
+    from io import StringIO
+
+    from wairu.cli.headless_jsonl import HeadlessJsonl
+    from wairu.cli.turn_watch import _WatchFrames, format_watch_record
+
+    rows = (
+        ("context.pressure", {"outcome": "compacted", "summary_outcome": "validated",
+                              "before_tokens": 900, "after_tokens": 440, "watermark_tokens": 800,
+                              "handoff": {"summary": "private handoff"}}),
+        ("attempt.started", {"step": 0, "pressure_sequence": 1, "instruction_sequence": 2}),
+        ("attempt.settled", {"step": 0, "attempt_sequence": 2,
+                             "calls": [{"id": "one", "name": "run_command", "arguments": "private arguments"}]}),
+    )
+    output = StringIO()
+    headless, watch = HeadlessJsonl(output), _WatchFrames()
+    text = []
+    for seq, (kind, body) in enumerate(rows, 1):
+        headless.receipt("f" * 32, kind, body, seq)
+        frames = watch.consume({"at": f"2026-11-27T01:00:0{seq}+00:00", "seq": seq, "kind": kind, "body": body})
+        text.append(format_watch_record({"type": "receipt", "sequence": seq, "events": frames}))
+    pressure, start, _, proposal = map(json.loads, output.getvalue().splitlines())
+    assert pressure["type"] == "context.pressure" and pressure["after_tokens"] == 440
+    assert start["pressure_sequence"] == 1 and start["instruction_sequence"] == 2
+    assert proposal["attempt_at"] == 2
+    assert "compacted" in text[0] and "440 estimated tokens" in text[0]
+    assert "private" not in output.getvalue() + "\n".join(text)
+
+
 def test_turn_watch_keeps_approval_timing_across_a_cursor_and_reused_call_ids(tmp_path, monkeypatch):
     from wairu.sessions.journal import default_journal
 

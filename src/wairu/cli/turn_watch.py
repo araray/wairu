@@ -253,6 +253,14 @@ def format_watch_record(record):
             label += " · " + ("allowed" if event["approved"] else "denied")
         if "exit_code" in event:
             label += f" · exit {event['exit_code']}"
+        if event["type"] == "context.pressure":
+            for field in ("outcome", "summary_outcome"):
+                if value := event.get(field):
+                    label += f" · {value.replace('_', ' ')}"
+            for field, title in (("before_tokens", "before"), ("after_tokens", "after"),
+                                 ("watermark_tokens", "watermark")):
+                if field in event:
+                    label += f" · {title} {event[field]:,} estimated tokens"
         for field, title in (("request_elapsed_us", "request"), ("approval_wait_us", "approval"),
                              ("approval_to_effect_us", "approval to effect"),
                              ("effect_to_result_us", "effect to result")):

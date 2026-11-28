@@ -34,7 +34,7 @@ from wairu.sessions.tool_outcomes import (
     tool_outcome_ok,
 )
 from wairu.sessions.trace_catalog import recorded_turn_captures
-from wairu.sessions.trace_context import PUBLIC_TOOLS
+from wairu.sessions.trace_context import PUBLIC_TOOLS, context_pressure_fields
 from wairu.sessions.trace_council_timeline import (
     COUNCIL_LABELS,
     CouncilTimeline,
@@ -274,18 +274,7 @@ def project_coding_timeline(rows, needed=()):
                 if kind == "attempt.throttled_retry" and type(body.get("retry_at_ms")) is int:
                     entry["retry_at_ms"] = body["retry_at_ms"]
         if kind == "context.pressure":
-            for field in ("outcome", "summary_outcome"):
-                if body.get(field) in (
-                    "compacted", "below_watermark", "no_closed_source", "no_eligible_cut", "budget_unavailable",
-                    "compaction_unavailable", "no_reduction", "still_over_budget", "validated", "interrupted",
-                    "summary_unavailable", "timed_out", "provider_error", "input_limit_exceeded", "budget_denied",
-                    "no_additional_reduction", "projection_limit_exceeded", "context_refused", "budget_unconfirmed",
-                    "incompatible_route_request", "route_mismatch", "output_limit_exceeded", "invalid_citations_or_response",
-                ):
-                    entry[field] = body[field]
-            for field in ("before_tokens", "after_tokens", "watermark_tokens"):
-                if type(body.get(field)) is int and 0 <= body[field] <= 2**63 - 1:
-                    entry[field] = body[field]
+            entry.update(context_pressure_fields(body))
         if kind == "attempt.started":
             pressure = body.get("pressure_sequence")
             if type(pressure) is int and entries.get(pressure, {}).get("kind") == "context.pressure":

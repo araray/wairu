@@ -48,10 +48,27 @@ _ACTION_SOURCES = {
     "item_clipped": {"staged", "active_item", "retrieval"},
 }
 _USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "cached_prompt_tokens")
+_PRESSURE_OUTCOMES = frozenset({
+    "compacted", "below_watermark", "no_closed_source", "no_eligible_cut", "budget_unavailable",
+    "compaction_unavailable", "no_reduction", "still_over_budget", "validated", "interrupted",
+    "summary_unavailable", "timed_out", "provider_error", "input_limit_exceeded", "budget_denied",
+    "no_additional_reduction", "projection_limit_exceeded", "context_refused", "budget_unconfirmed",
+    "incompatible_route_request", "route_mismatch", "output_limit_exceeded", "invalid_citations_or_response",
+})
 
 
 def _count(value):
     return type(value) is int and 0 <= value <= 2**63 - 1
+
+
+def context_pressure_fields(body):
+    """Expose the compaction decision and estimates without the saved handoff."""
+    return {
+        **{key: value for key in ("outcome", "summary_outcome")
+           if isinstance(value := body.get(key), str) and value in _PRESSURE_OUTCOMES},
+        **{key: value for key in ("before_tokens", "after_tokens", "watermark_tokens", "media_tokens")
+           if _count(value := body.get(key))},
+    }
 
 
 def manifest_fields(manifest):

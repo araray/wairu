@@ -54,7 +54,7 @@ def _excerpt(text):
     return f"{_printable(text[:_EDGE_CHARS])}\n… text excerpt …\n{_printable(text[-_EDGE_CHARS:])}"
 
 
-def inspect_retained_prompt(path, selector, exchange, *, expected_run):
+def inspect_retained_prompt(path, selector, exchange, *, expected_run=None):
     receipt, data = _load_http_body(path, selector, exchange, "request", expected_run=expected_run)
     if receipt["state"] != "complete":
         return receipt

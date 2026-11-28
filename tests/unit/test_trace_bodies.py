@@ -187,3 +187,23 @@ def test_prompt_excerpts_only_show_bounded_text_from_complete_requests(monkeypat
     assert all(secret not in text for secret in ("private image payload", "hidden arguments", "private schema", "\x1b"))
     receipt["state"] = "prefix"
     assert trace_prompts.inspect_retained_prompt("fixture", "2", 1, expected_run="capture")["state"] == "prefix"
+
+
+def test_trace_prompt_cli_reads_only_the_selected_request(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+    from wairu.sessions import trace_prompts
+
+    path = tmp_path / "trace.jsonl"
+    path.touch()
+    receipt = {"state": "complete", "attempt": 2, "exchange": 1, "expires_at": int(time.time()) + 60}
+
+    def load(file, selector, exchange, direction, **_options):
+        assert (file, selector, exchange, direction) == (path, "2", 1, "request")
+        return receipt, b'{"messages":[{"role":"system","content":"first rule"},{"role":"user","content":"question"}]}'
+
+    monkeypatch.setattr(trace_prompts, "_load_http_body", load)
+    response = CliRunner().invoke(app, ["trace", "prompt", str(path), "2", "1", "--tree"])
+    assert response.exit_code == 0, response.output
+    assert "Private request text" in response.stdout and "first rule" in response.stdout and "question" in response.stdout

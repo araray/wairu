@@ -13,14 +13,15 @@ from wairu.sessions.trace import _RECORD_LIMIT, TracePrefix, TraceProjection
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_export import _PREFIXES
 from wairu.sessions.trace_liveness import writer_lock_held
+from wairu.sessions.trace_links import model_start_link
 from wairu.sessions.trace_timing import TraceTiming
 
 _RECORDS_PER_POLL = 256
 _FOLLOW_SCHEMA = "wairu.trace.follow.v1"
 _FOLLOW_NUMBERS = (
     "elapsed_ns", "unix_time_ns", "attempt", "step", "journal_seq", "instruction_sequence", "pressure_sequence",
-    "retry_sequence",
-    "call", "proposal_sequence", "approval_sequence", "effect_sequence", "schemas", "feedback", "staged",
+    "retry_sequence", "context_retry_sequence",
+    "call", "proposal_sequence", "invocation", "approval_sequence", "effect_sequence", "schemas", "feedback", "staged",
     "first_stream_text_at_ns", "dropped", "exit_code", "round", "seat", "brief_revision", "route_ordinal",
     "observation_sequence", "observed_ns", "dropped_before", "messages", "tools", "prompt_tokens",
     "completion_tokens", "cached_prompt_tokens", "chunks", "status_code", "required_input_tokens",
@@ -209,8 +210,17 @@ def _follow_record(row, projection):
 
 def follow_trace(path, emit, *, stopped=None, nofollow=False):
     """Emit each validated trace record's metadata as it becomes available."""
+    model_starts = {}
+
     def observe(row):
-        emit(_follow_record(row, follower.projection))
+        projection = follower.projection
+        frame = _follow_record(row, projection)
+        if link := model_start_link(row, turn_bound=projection.turn_id is not None):
+            model_starts[link["attempt"]] = (link["journal_seq"], link["step"])
+        if (row["kind"].startswith(("attempt.", "provider."))
+                and (start := model_starts.get(frame.get("attempt"))) is not None):
+            frame.update(attempt_at=start[0], step=start[1], turn_id=projection.turn_id)
+        emit(frame)
 
     follower = TraceFollower(path, include_context=False, on_record=observe, nofollow=nofollow)
     state = None
