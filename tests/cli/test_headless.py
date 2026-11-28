@@ -112,6 +112,43 @@ def test_watch_once_labels_a_saved_unsettled_provider_checkpoint_as_idle(tmp_pat
     assert result.exit_code == 0 and all(json.loads(line)["type"] != "watch.model" for line in result.stdout.splitlines())
 
 
+def test_watch_reports_each_pending_tool_stage_at_its_own_receipt(tmp_path, monkeypatch):
+    from wairu.sessions.journal import default_journal
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    journal = default_journal()
+    turn = "4" * 32
+    scope = {"workspace": str(tmp_path), "stream": turn, "parent": "parent", "category": "coding"}
+    coordinates = {"step": 0, "call_id": "one"}
+    rows = (
+        ("turn.opened", {}, None),
+        ("attempt.started", {"step": 0}, None),
+        ("attempt.settled", {"step": 0, "calls": [{"id": "one", "name": "run_command"}]}, "proposed"),
+        ("approval.requested", {**coordinates, "arguments": {"command": "private approval arguments"}}, "awaiting_approval"),
+        ("approval.decided", {**coordinates, "approved": True}, "awaiting_effect"),
+        ("effect.started", coordinates, "awaiting_result"),
+        ("tool.result", {**coordinates, "executed": True, "result": {"call_id": "one", "tool_name": "run_command",
+                                                                    "success": True, "result": {"returncode": 0}}}, None),
+    )
+    for tail, (kind, body, expected) in enumerate(rows):
+        sequence = journal.append(**scope, expected_tail=tail, command=str(tail), kind=kind, body=body)
+        if tail < 2:
+            continue
+        result = runner.invoke(app, ["turn", "watch", turn, "--once", "--after", str(sequence), "--json"])
+        assert result.exit_code == 0, result.output
+        frames = [json.loads(line) for line in result.stdout.splitlines()]
+        if expected is None:
+            assert frames == [{"schema": "wairu.turn.watch.v1", "turn_id": turn, "type": "watch.state",
+                               "through_seq": sequence, "state": "idle"}]
+            continue
+        checkpoint, state = frames
+        [pending] = checkpoint["pending"]
+        assert pending["stage"] == expected and pending["stage_at"] == sequence and pending["name"] == "run_command"
+        assert pending["stage_age_us"] >= 0 and checkpoint["coordinator_active"] is False and state["state"] == "idle"
+        assert "private approval arguments" not in result.stdout
+
+
 EXECUTED_SHELL = {"name": "run_command", "approved": True, "ok": True, "exit_code": 0, "timed_out": False}
 
 

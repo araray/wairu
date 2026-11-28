@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from datetime import datetime, timezone
 
 from wairu.cli.headless_jsonl import CodingFrames
 from wairu.sessions.coding_receipts import CodingReceipts
-from wairu.sessions.journal import format_elapsed_us, journal_elapsed_us
+from wairu.sessions.journal import UninitializedJournal, format_elapsed_us, journal_elapsed_us
+from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError, ProcessJobs, recorded_job_id
 from wairu.sessions.recorded_provider import provider_activity_fields, provider_outcomes_in, read_first_stream_text_in
 from wairu.sessions.turn_usage import _REQUEST_BOUNDARIES
 
@@ -21,6 +23,10 @@ _TOOL_BOUNDARIES = {
 _TOOL_TIMINGS = {
     "proposal_to_result_us": "proposed", "effect_to_result_us": "started",
 }
+_TOOL_STAGES = {
+    "tool.proposed": "proposed", "tool.approval_requested": "awaiting_approval", "tool.started": "awaiting_result",
+}
+_WATCH_TOOL_LIMIT = 24
 
 
 class _WatchFrames:
@@ -42,10 +48,10 @@ class _WatchFrames:
             if (elapsed := journal_elapsed_us(self.requests[request], self.recorded_at)) is not None:
                 fields["request_elapsed_us"] = elapsed
         elif "call_id" in fields and kind.startswith("tool."):
-            self._tool_frame(kind, fields)
+            self._tool_frame(kind, fields, sequence)
         self.frames.append({"type": kind, **fields})
 
-    def _tool_frame(self, kind, fields):
+    def _tool_frame(self, kind, fields, sequence):
         key = fields.get("step"), fields["call_id"]
         marks = self.tools.setdefault(key, {})
         if "name" in fields:
@@ -54,19 +60,46 @@ class _WatchFrames:
             fields["name"] = marks["name"]
         if boundary := _TOOL_BOUNDARIES.get(kind):
             marks[boundary] = self.recorded_at
+        stage = _TOOL_STAGES.get(kind)
         if kind == "tool.approval":
             if (elapsed := journal_elapsed_us(marks.get("approval_requested"), self.recorded_at)) is not None:
                 fields["approval_wait_us"] = elapsed
             if fields["approved"]:
                 marks["granted"] = self.recorded_at
+            stage = "awaiting_effect" if fields["approved"] else "denied"
         if kind == "tool.started":
             if (elapsed := journal_elapsed_us(marks.get("granted"), self.recorded_at)) is not None:
                 fields["approval_to_effect_us"] = elapsed
+            if "job_id" in fields:
+                marks["job_id"] = fields["job_id"]
+        if stage is not None:
+            marks["checkpoint"] = stage, sequence, self.recorded_at
         if kind == "tool.settled":
             for field, boundary in _TOOL_TIMINGS.items():
                 if (elapsed := journal_elapsed_us(marks.get(boundary), self.recorded_at)) is not None:
                     fields[field] = elapsed
             del self.tools[key]
+
+    def tool_checkpoints(self, turn_id, jobs):
+        pending = sorted(self.tools.items(), key=lambda item: (
+            item[1]["checkpoint"][0] != "awaiting_result", item[1]["checkpoint"][1],
+        ))
+        rows = []
+        for (step, call_id), marks in pending[:_WATCH_TOOL_LIMIT]:
+            stage, sequence, recorded_at = marks["checkpoint"]
+            row = {"step": step, "call_id": call_id, "stage": stage, "stage_at": sequence,
+                   "stage_recorded_at": recorded_at}
+            if "name" in marks:
+                row["name"] = marks["name"]
+            if (job := marks.get("job_id")) and row.get("name") == "run_command" and type(step) is int:
+                if job == recorded_job_id(turn_id, step, call_id):
+                    row["job_id"] = job
+                    try:
+                        row.update(jobs.observe_foreground(job, turn_id))
+                    except (OSError, JobError, UninitializedJournal, sqlite3.Error):
+                        pass
+            rows.append(row)
+        return {"pending": rows, "pending_total": len(pending)}
 
     def consume(self, event):
         self.frames = []
@@ -95,26 +128,26 @@ class _WatchFrames:
                 self.pending_request = None
 
 
-def _tail_in(db, turn):
+def _stream_in(db, turn):
     row = db.execute(
-        "SELECT tail FROM streams WHERE workspace=? AND category=? AND id=?",
+        "SELECT tail, parent FROM streams WHERE workspace=? AND category=? AND id=?",
         (turn.workspace, turn.category, turn.id),
     ).fetchone()
     if row is None:
         raise ValueError("Unknown recorded turn in this workspace")
-    return row["tail"]
+    return row
 
 
-def _tail(turn):
+def _stream(turn):
     with turn.journal.transaction() as db:
-        return _tail_in(db, turn)
+        return _stream_in(db, turn)
 
 
 def _model_checkpoint(turn, pending, cursor, *, active):
     attempt, step, _ = pending
     with turn.journal.transaction() as db:
         db.execute("BEGIN")
-        if _tail_in(db, turn) != cursor:
+        if _stream_in(db, turn)["tail"] != cursor:
             return None
         observed = provider_outcomes_in(db, turn.id, attempt_sequence=attempt, step=step)
         visible = read_first_stream_text_in(db, turn.id, [attempt]).get(attempt)
@@ -126,13 +159,16 @@ def _model_checkpoint(turn, pending, cursor, *, active):
 def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False):
     """Follow a bounded journal cursor without claiming the turn's lease."""
     turn = CodingReceipts(journal, workspace, turn_id)
-    tail = _tail(turn)
+    stream = _stream(turn)
+    tail = stream["tail"]
     if not 0 <= after <= tail:
         raise ValueError("Cursor is ahead of the committed turn")
     projection = _WatchFrames()
     base = {"schema": _SCHEMA, "turn_id": turn.id}
     cursor, shown_state = 0, None
     previous_checkpoint, last_sample = None, 0.0
+    previous_tools, last_tools_sample = None, 0.0
+    jobs = ProcessJobs(journal, workspace, stream["parent"] or f"headless-{turn.id}")
     while True:
         while cursor < tail:
             events = journal.events(workspace, turn.category, turn.id, after=cursor, limit=min(100, tail - cursor))
@@ -158,13 +194,26 @@ def watch_turn(journal, workspace, turn_id, emit, *, after=0, once=False):
                 emit({**base, "type": "watch.model", "through_seq": cursor, "sampled_at": sampled_at, **checkpoint,
                       **({"request_age_us": age} if age is not None else {})})
                 previous_checkpoint, last_sample = checkpoint, now
+        if projection.tools and state not in _TERMINALS.values():
+            checkpoint = {**projection.tool_checkpoints(turn.id, jobs), "coordinator_active": active}
+            running = active or any(row.get("job_state") in ACTIVE_JOB_STATES for row in checkpoint["pending"])
+            now = time.monotonic()
+            if (checkpoint != previous_tools or (running and now - last_tools_sample >= 1)) and _stream(turn)["tail"] == cursor:
+                sampled_at = datetime.now(timezone.utc).isoformat()
+                rows = []
+                for row in checkpoint["pending"]:
+                    age = journal_elapsed_us(row["stage_recorded_at"], sampled_at)
+                    rows.append({**row, **({"stage_age_us": age} if age is not None else {})})
+                emit({**base, "type": "watch.tools", "through_seq": cursor, "sampled_at": sampled_at,
+                      **checkpoint, "pending": rows})
+                previous_tools, last_tools_sample = checkpoint, now
         if observed != shown_state:
             emit({**base, "type": "watch.state", "through_seq": cursor, "state": state})
             shown_state = observed
         if once or state in _TERMINALS.values():
             return
         time.sleep(0.25)
-        tail = _tail(turn)
+        tail = _stream(turn)["tail"]
         if tail < cursor:
             raise ValueError("The recorded turn changed while following its journal")
 
@@ -189,6 +238,8 @@ def format_watch_record(record):
         if "first_visible_ms" in record:
             parts.append(f"first text {record['first_visible_ms']:,} ms")
         return plain_output(" · ".join(parts))
+    if record["type"] == "watch.tools":
+        return _format_pending_tools(record, plain_output)
     lines = []
     for event in record["events"]:
         label = f"#{record['sequence']} {event['type']}"
@@ -208,4 +259,19 @@ def format_watch_record(record):
             if field in event:
                 label += f" · {title} {format_elapsed_us(event[field])}"
         lines.append(plain_output(label))
+    return "\n".join(lines)
+
+
+def _format_pending_tools(record, plain_output):
+    lines = []
+    for row in record["pending"]:
+        parts = [f"#{row['stage_at']} {row.get('name') or 'Tool'}", row["stage"].replace("_", " ")]
+        if "stage_age_us" in row:
+            parts.append(format_elapsed_us(row["stage_age_us"]))
+        if "job_state" in row:
+            parts.append(f"job {row['job_state']}")
+            parts.append(f"{row['stdout_bytes']:,} stdout bytes · {row['stderr_bytes']:,} stderr bytes retained")
+        lines.append(plain_output(" · ".join(parts)))
+    if omitted := record["pending_total"] - len(record["pending"]):
+        lines.append(f"{omitted:,} more pending tools")
     return "\n".join(lines)

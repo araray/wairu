@@ -3653,6 +3653,12 @@ observed provider phase, HTTP exchange, and first visible text timing. Its
 to identify the observed journal cursor. A saved checkpoint still appears
 after an interruption, with the turn marked idle.
 
+`watch.tools` shows pending tool calls, the journal receipt for each current
+stage, and how long it has been there. When a shell call has a bound supervisor
+job, the watcher also shows the job state and retained stdout and stderr byte
+counts. A direct call reports its receipt stage and age. A settled result
+removes the call from subsequent samples.
+
 Use `/trace capture on` to collect provider attempts and timings from upcoming
 recorded Lite turns. `/trace capture http` also records supported redacted HTTP
 exchange metadata. `/trace capture context` adds prepared-context measurements

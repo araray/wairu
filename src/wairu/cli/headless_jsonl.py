@@ -389,6 +389,7 @@ class CodingFrames:
                 "tool.started", step=self._step(body, body["call_id"]), call_id=body["call_id"], **origin,
                 **({"workflow_id": program["workflow"]} if program else {}),
                 **({"batch_id": swarm["batch"]} if swarm else {}),
+                **({"job_id": job} if (job := proof.get("foreground_job")) else {}),
             )
         elif kind == "tool.result":
             result = body["result"]

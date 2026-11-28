@@ -172,7 +172,7 @@ class ProcessJobs:
         except CoordinatorBusy:
             return True
 
-    def _view(self, row, *, refresh=True):
+    def _view(self, row, *, refresh=True, alive=None):
         data = {key: row[key] for key in (
             "id", "owner", "label", "state", "created", "started", "finished", "returncode",
             "detail", "stdout_bytes", "stderr_bytes",
@@ -189,12 +189,13 @@ class ProcessJobs:
         state = row["state"]
         if state in _ACTIVE:
             launch_requested = self._launch_requested_at(row)
-            if (state == "running" or time.time() - launch_requested >= START_GRACE) and not self._alive(row["id"]):
+            probe_alive = alive or self._alive
+            if (state == "running" or time.time() - launch_requested >= START_GRACE) and not probe_alive(row["id"]):
                 if refresh:
                     with self._db() as latest_db:
                         latest = latest_db.execute("SELECT * FROM local_jobs WHERE id=?", (row["id"],)).fetchone()
                     if latest["state"] != state or self._launch_requested_at(latest) != launch_requested:
-                        return self._view(latest, refresh=False)
+                        return self._view(latest, refresh=False, alive=alive)
                 detail = "The supervising process is unavailable. The command outcome is unknown."
                 if self._unstarted_foreground(row):
                     detail = "The foreground command did not start. Resume the turn to recover it."
@@ -527,6 +528,22 @@ class ProcessJobs:
         if row.get("turn_id") != turn:
             raise JobError("The foreground command does not belong to this turn")
         return row
+
+    def observe_foreground(self, job_id, turn):
+        """Read one scoped supervisor checkpoint without acquiring a job lease."""
+        if not self.owner:
+            raise JobError("A foreground checkpoint requires the conversation owner")
+
+        def alive(job):
+            return JournalWriter(self.journal, "", "", "process_job", job).claimed()
+
+        with self._db() as db:
+            row = self._row(db, job_id)
+            if "foreground_turn" not in row.keys() or row["foreground_turn"] != turn:
+                raise JobError("The foreground command does not belong to this turn")
+        view = self._view(row, alive=alive)
+        return {"job_state": view["state"], "attachment": view["attachment"], "output_basis": "retained",
+                "stdout_bytes": view["stdout_bytes"], "stderr_bytes": view["stderr_bytes"]}
 
     def detach(self, job_id):
         self.admission(job_id)

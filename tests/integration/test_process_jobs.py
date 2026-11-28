@@ -22,6 +22,7 @@ from wairu.sessions.process_jobs import (
     JobCursorError,
     JobError,
     ProcessJobs,
+    recorded_job_id,
     wait_for_jobs,
 )
 
@@ -46,6 +47,53 @@ def settled(jobs, job_id):
         return row if row["state"] not in ACTIVE else None
 
     return until(terminal)
+
+
+def test_foreground_observation_checks_scope_without_claiming_a_lease(tmp_path, monkeypatch):
+    from wairu.cli.turn_watch import watch_turn
+
+    journal = SessionJournal(tmp_path / "journal")
+    jobs = ProcessJobs(journal, tmp_path, "owner")
+    turn = "d" * 32
+    job = recorded_job_id(turn, 0, "verify")
+    steps = ("turn.opened", "attempt.started", "attempt.settled", "effect.started")
+    bodies = ({}, {"step": 0}, {"step": 0, "calls": [{"id": "verify", "name": "run_command"}]},
+              {"step": 0, "call_id": "verify", "proof": {"foreground_job": job}})
+    for tail, (kind, body) in enumerate(zip(steps, bodies, strict=True)):
+        journal.append(stream=turn, workspace=str(tmp_path), parent="owner", category="coding", expected_tail=tail,
+                       command=kind, kind=kind, body=body)
+    row = jobs.start(["/bin/sh", "-c", "printf out; printf err >&2; while [ ! -f release ]; do sleep .05; done"],
+                     job_id=job, foreground_turn=turn, timeout_seconds=20)
+
+    def lease(*args):
+        pytest.fail("A watcher may only observe a supervisor lease")
+
+    try:
+        assert row["job_id"] == job
+        with monkeypatch.context() as patch:
+            patch.setattr(ProcessJobs, "worker_lease", lease)
+
+            def observed_bytes():
+                observation = jobs.observe_foreground(job, turn)
+                return observation if observation["stdout_bytes"] == observation["stderr_bytes"] == 3 else None
+
+            assert until(observed_bytes) == {"job_state": "running", "attachment": "foreground", "output_basis": "retained",
+                                              "stdout_bytes": 3, "stderr_bytes": 3}
+            frames = []
+            watch_turn(journal, str(tmp_path), turn, frames.append, after=len(steps), once=True)
+            checkpoint, state = frames
+            [pending] = checkpoint["pending"]
+            assert checkpoint["coordinator_active"] is False and state["state"] == "idle"
+            assert pending["job_state"] == "running" and pending["stdout_bytes"] == 3 and pending["job_id"] == job
+            with pytest.raises(JobError, match="does not belong"):
+                jobs.observe_foreground(job, "e" * 32)
+            with pytest.raises(JobError, match="Unknown local job"):
+                ProcessJobs(journal, tmp_path, "other owner").observe_foreground(job, turn)
+            with pytest.raises(JobError, match="requires the conversation owner"):
+                ProcessJobs(journal, tmp_path).observe_foreground(job, turn)
+    finally:
+        (tmp_path / "release").touch()
+    assert settled(jobs, job)["returncode"] == 0
 
 
 @pytest.mark.parametrize("classic", [False, True], ids=["avui", "classic"])

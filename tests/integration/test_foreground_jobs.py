@@ -159,17 +159,22 @@ def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervi
                 until(lambda: has_live_bytes() or process.poll() is not None)
                 assert process.poll() is None and len(model.requests) == 1, (frames(), model.failures)
                 assert not any(row["type"] == "tool.settled" for row in frames())
-                if not supervised:
-                    [opened] = [row for row in frames() if row["type"] == "turn.opened"]
-                    code, expired, watched, error = fixture.invoke(
-                        entry, ["turn", "watch", opened["turn_id"], "--once", "--json"], env, workspace, 20,
-                    )
-                    assert code == 0 and not expired, error
-                    events = [json.loads(line) for line in watched.splitlines()]
-                    assert events[-1]["state"] == "active"
-                    assert any(row["type"] == "tool.started" and row["name"] == "run_command"
-                               for event in events[:-1] for row in event["events"])
-                    assert b"private-out" not in watched
+                [opened] = [row for row in frames() if row["type"] == "turn.opened"]
+                code, expired, watched, error = fixture.invoke(
+                    entry, ["turn", "watch", opened["turn_id"], "--once", "--json"], env, workspace, 20,
+                )
+                assert code == 0 and not expired, error
+                events = [json.loads(line) for line in watched.splitlines()]
+                assert events[-1]["state"] == "active"
+                [checkpoint] = [row for row in events if row["type"] == "watch.tools"]
+                [tool] = checkpoint["pending"]
+                assert tool["name"] == "run_command" and tool["stage"] == "awaiting_result" and tool["stage_age_us"] >= 0
+                if supervised:
+                    assert tool["job_state"] == "running" and tool["output_basis"] == "retained"
+                    assert (tool["stdout_bytes"], tool["stderr_bytes"]) == (12, 14)
+                else:
+                    assert "job_id" not in tool and "stdout_bytes" not in tool
+                assert b"private-out" not in watched and b"private-error" not in watched
                 release.touch()
                 assert process.wait(timeout=20) == 0, process.stderr.read()
             finally:
