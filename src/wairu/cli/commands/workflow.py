@@ -73,6 +73,9 @@ WorkflowTraceContext = Annotated[bool, typer.Option(help="Include private prepar
 WorkerTraceBodies = Annotated[
     int | None, typer.Option(min=1, max=1440, metavar="MINUTES", help="Retain private worker HTTP bodies."),
 ]
+CouncilTraceBodies = Annotated[
+    int | None, typer.Option(min=1, max=1440, metavar="MINUTES", help="Retain private council HTTP bodies."),
+]
 WorkflowSocket = Annotated[
     Path | None, typer.Option("--socket", help="Use this companion host in the current workspace.")
 ]
@@ -264,9 +267,12 @@ def _require_preview(definition, expect):
         raise ValueError("Workflow plan changed since preview")
 
 
-def workflow_captures(worker_dir, council_dir, trace_http, trace_context, trace_worker_http_bodies=None):
+def workflow_captures(worker_dir, council_dir, trace_http, trace_context, trace_worker_http_bodies=None,
+                      *, trace_council_http_bodies=None):
     if trace_worker_http_bodies is not None and worker_dir is None:
         raise typer.BadParameter("--trace-worker-http-bodies requires --worker-trace-dir")
+    if trace_council_http_bodies is not None and council_dir is None:
+        raise typer.BadParameter("--trace-council-http-bodies requires --council-trace-dir")
     if worker_dir is None and council_dir is None:
         if trace_http or trace_context:
             flag = "--trace-http" if trace_http else "--trace-context"
@@ -280,7 +286,7 @@ def workflow_captures(worker_dir, council_dir, trace_http, trace_context, trace_
     if worker_dir is not None:
         captures["worker_capture"] = WorkerCapture(worker_dir, http_bodies=trace_worker_http_bodies, **options)
     if council_dir is not None:
-        captures["council_capture"] = CouncilCapture(council_dir, **options)
+        captures["council_capture"] = CouncilCapture(council_dir, http_bodies=trace_council_http_bodies, **options)
     return captures
 
 
@@ -313,12 +319,14 @@ def run(
     ctx: typer.Context, workflow: str, worker_trace_dir: WorkerTraceDir = None,
     council_trace_dir: CouncilTraceDir = None, trace_http: WorkflowTraceHttp = False,
     trace_context: WorkflowTraceContext = False, trace_worker_http_bodies: WorkerTraceBodies = None,
+    trace_council_http_bodies: CouncilTraceBodies = None,
 ) -> None:
     """Run ready steps and resume the same workflow after interruption or approval."""
 
     report = _operate(
         drive_workflow, _store(), workflow, _config(ctx), (ctx.obj or {}).get("config_path"),
-        **workflow_captures(worker_trace_dir, council_trace_dir, trace_http, trace_context, trace_worker_http_bodies),
+        **workflow_captures(worker_trace_dir, council_trace_dir, trace_http, trace_context, trace_worker_http_bodies,
+                            trace_council_http_bodies=trace_council_http_bodies),
     )
     if report["state"] in ("failed", "partial", "cancelled"):
         raise typer.Exit(1)
@@ -614,10 +622,12 @@ def schedule_worker(
     trace_http: WorkflowTraceHttp = False,
     trace_context: WorkflowTraceContext = False,
     trace_worker_http_bodies: WorkerTraceBodies = None,
+    trace_council_http_bodies: CouncilTraceBodies = None,
 ) -> None:
     """Run due workflows or advance occurrences after an operator decides."""
     config_path = (ctx.obj or {}).get("config_path")
-    captures = workflow_captures(worker_trace_dir, council_trace_dir, trace_http, trace_context, trace_worker_http_bodies)
+    captures = workflow_captures(worker_trace_dir, council_trace_dir, trace_http, trace_context, trace_worker_http_bodies,
+                                 trace_council_http_bodies=trace_council_http_bodies)
     schedules = local_schedules()
 
     async def drive(workflow, cursor):

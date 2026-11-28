@@ -1,5 +1,6 @@
 from unittest.mock import patch
 
+import pytest
 from typer.testing import CliRunner
 
 from wairu.cli.commands.daemon import daemon_command
@@ -53,7 +54,8 @@ def test_daemon_start_cli_warm_up_overrides_config():
     assert start.call_args.kwargs["warm_up"] is False
 
 
-def test_scheduled_daemon_can_capture_workers_and_councils_independently(tmp_path):
+def test_scheduled_daemon_can_capture_workers_and_councils_independently(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
     workers, councils = tmp_path / "workers", tmp_path / "councils"
     workers.mkdir()
     councils.mkdir()
@@ -66,3 +68,19 @@ def test_scheduled_daemon_can_capture_workers_and_councils_independently(tmp_pat
         assert result.exit_code == 0, (result.output, result.exception)
     assert start.call_args.kwargs["worker_capture"] == WorkerCapture(workers, context=True, http=True)
     assert start.call_args.kwargs["council_capture"] == CouncilCapture(councils, context=True, http=True)
+    with patch("wairu.cli.commands.daemon._start_daemon") as start:
+        result = CliRunner().invoke(app, [*args, "--workflow-schedules", "--worker-trace-dir", str(workers),
+                                          "--trace-worker-http-bodies", "3", "--trace-council-http-bodies", "7"])
+        assert result.exit_code == 0, (result.output, result.exception)
+    assert start.call_args.kwargs["worker_capture"].http_bodies == 3
+    assert start.call_args.kwargs["council_capture"].http_bodies == 7
+
+
+@pytest.mark.parametrize("command", [
+    ["workflow", "run", "missing"], ["workflow", "schedule", "worker", "--once"],
+    ["daemon", "start", "--workflow-schedules"],
+])
+def test_workflow_council_body_retention_requires_its_trace_directory(command, tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    result = CliRunner().invoke(app, [*command, "--worker-trace-dir", str(tmp_path), "--trace-council-http-bodies", "5"])
+    assert result.exit_code == 2 and "requires --council-trace-dir" in result.output

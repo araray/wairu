@@ -1633,6 +1633,10 @@ def daemon(
         None, "--trace-worker-http-bodies", min=1, max=1440, metavar="MINUTES",
         help="Retain private HTTP bodies for recorded workflow workers in --worker-trace-dir.",
     ),
+    trace_council_http_bodies: int | None = typer.Option(
+        None, "--trace-council-http-bodies", min=1, max=1440, metavar="MINUTES",
+        help="Retain private HTTP bodies for recorded workflow councils in --council-trace-dir.",
+    ),
     provider: Optional[str] = typer.Option(
         None,
         "--provider",
@@ -1724,6 +1728,7 @@ def daemon(
         **({"trace_context": True} if trace_context else {}),
         **({"council_trace_dir": council_trace_dir} if council_trace_dir else {}),
         **({"trace_worker_http_bodies": trace_worker_http_bodies} if trace_worker_http_bodies is not None else {}),
+        **({"trace_council_http_bodies": trace_council_http_bodies} if trace_council_http_bodies is not None else {}),
     )
 
 

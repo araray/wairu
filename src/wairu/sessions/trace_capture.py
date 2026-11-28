@@ -112,9 +112,10 @@ class CouncilCapture:
     directory: Path
     context: bool = False
     http: bool = False
+    http_bodies: int | None = None
 
     @asynccontextmanager
-    async def __call__(self, council_id):
+    async def __call__(self, council_id, *, workspace=None):
         from wairu.sessions.trace import TraceRecorder
 
         path = self.directory / f"council-{council_id}-{uuid.uuid4().hex}.jsonl"
@@ -122,6 +123,7 @@ class CouncilCapture:
             recorder = TraceRecorder(
                 path, council_id=council_id, provider_attempts=True,
                 trace_context=self.context, trace_http=self.http,
+                trace_http_bodies=self.http_bodies, body_workspace=workspace,
             )
         except (OSError, RuntimeError, ValueError) as exc:
             logger.warning("Could not open private council trace (%s)", type(exc).__name__)

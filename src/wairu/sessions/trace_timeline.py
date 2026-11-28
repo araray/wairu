@@ -369,7 +369,7 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
             **({key: attempt[key] for key in ("round", "brief_revision", "participant", "seat", "attempt")
                 if key in attempt} if council else {}),
             **({"status_code": attempt["status_code"]} if "status_code" in attempt else {}),
-            **({"http": _worker_http(attempt["http"])} if worker and "http" in attempt else {}),
+            **({"http": _timeline_http(attempt["http"])} if (worker or council) and "http" in attempt else {}),
         })
     unavailable, model_attempts, model_cursors = [], set(), set()
     for mark in marks:
@@ -434,11 +434,11 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
         "unlinked_routes": [route for group in routes.values() for route in group],
         "unavailable_links": unavailable,
         **({"unlinked_http_attempts": len(report.get("unlinked_http_attempts", ()))} if worker else {}),
-        **({"http_bodies": report["http_bodies"]} if worker and "http_bodies" in report else {}),
+        **({"http_bodies": report["http_bodies"]} if (worker or council) and "http_bodies" in report else {}),
     }
 
 
-def _worker_http(http):
+def _timeline_http(http):
     return {
         "status": http["status"], "missing_observations": http["missing_observations"],
         "exchange_limit": http["exchange_limit"],

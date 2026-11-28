@@ -60,6 +60,7 @@ def daemon_command(
     trace_context: bool = False,
     council_trace_dir: Path | None = None,
     trace_worker_http_bodies: int | None = None,
+    trace_council_http_bodies: int | None = None,
 ) -> None:
     """Dispatch daemon subcommand.
 
@@ -92,12 +93,14 @@ def daemon_command(
     if workflow_schedules and action != "start":
         raise typer.BadParameter("--workflow-schedules applies to daemon start")
     captures = {}
-    if worker_trace_dir is not None or council_trace_dir is not None or trace_http or trace_context or trace_worker_http_bodies is not None:
+    if (worker_trace_dir is not None or council_trace_dir is not None or trace_http or trace_context
+            or trace_worker_http_bodies is not None or trace_council_http_bodies is not None):
         if action != "start" or not workflow_schedules:
             raise typer.BadParameter("Workflow tracing requires daemon start --workflow-schedules")
         from wairu.cli.commands.workflow import workflow_captures
 
-        captures = workflow_captures(worker_trace_dir, council_trace_dir, trace_http, trace_context, trace_worker_http_bodies)
+        captures = workflow_captures(worker_trace_dir, council_trace_dir, trace_http, trace_context,
+                                     trace_worker_http_bodies, trace_council_http_bodies=trace_council_http_bodies)
     if action == "start":
         if not goal and not (worktree_handoffs or workflow_schedules):
             raise typer.BadParameter("Supply --goal, --worktree-handoffs or --workflow-schedules")
