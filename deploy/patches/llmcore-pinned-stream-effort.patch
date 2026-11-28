@@ -66,7 +66,7 @@
              and self._can_seal_native_stream(self._provider_manager.get_provider(provider_name))
 --- a/src/llmcore/providers/openai_provider.py
 +++ b/src/llmcore/providers/openai_provider.py
-@@ -1169,10 +1169,15 @@
+@@ -1169,17 +1169,22 @@
              # parameter this provider does not know.
              raise ValueError(f"Unsupported parameter '{unknown[0]}' for OpenAI provider.")
          stream_options = {"verify_stream_terminal": True} if verify_stream_terminal else {}
@@ -77,6 +77,13 @@
 +            or (isinstance(reasoning, Mapping) and reasoning.get("effort") is not None)
 +        )
 +        attempts = 3 if self._adaptive_params and not exact_effort else 1
+         if native_recovery is not None:
+             if stream or self._transport != "sdk" or self._use_responses(
+                 model_name, self._apply_model_rules(model_name, kwargs.copy()), context, prefer,
+             ):
+                 native_recovery.refuse_configuration("Context recovery requires buffered Chat Completions over the OpenAI SDK")
+             kwargs["_context_recovery"] = native_recovery
+             attempts = 1
          last_error: ProviderError | None = None
          for _attempt in range(attempts):
 -            call_kwargs = self._apply_model_rules(model_name, dict(kwargs))
@@ -84,12 +91,14 @@
              use_responses = self._use_responses(model_name, call_kwargs, context, prefer)
              try:
                  if use_responses:
-@@ -1197,7 +1202,7 @@
+@@ -1197,7 +1202,9 @@
                  raise
              except ProviderError as exc:
                  last_error = exc
--                if not self._learn_from_error(model_name, exc, call_kwargs, use_responses):
-+                if exact_effort or not self._learn_from_error(model_name, exc, call_kwargs, use_responses):
+-                if native_recovery is not None or not self._learn_from_error(model_name, exc, call_kwargs, use_responses):
++                if native_recovery is not None or exact_effort or not self._learn_from_error(
++                    model_name, exc, call_kwargs, use_responses,
++                ):
                      raise
          assert last_error is not None
          raise last_error

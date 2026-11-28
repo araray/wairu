@@ -160,10 +160,11 @@
 
      def _listed(self, model_id: str) -> dict[str, Any] | None:
          """The cached listing entry for ``model_id`` (indexed lazily)."""
-@@ -405,6 +411,7 @@
+@@ -405,7 +411,8 @@
          stream: bool = False,
          tools: list[Tool] | None = None,
          tool_choice: str | None = None,
+         context_recovery: ContextRecoveryDispatch | None = None,
 +        verify_stream_terminal: bool = False,
          **kwargs: Any,
      ) -> dict[str, Any] | AsyncGenerator[dict[str, Any], None]:
@@ -176,12 +177,12 @@
 +        kwargs = self._shape_request(model or self.default_model, kwargs, exact_effort=verify_stream_terminal)
 +        if verify_stream_terminal:
 +            kwargs["verify_stream_terminal"] = True
-         if self._backend == "sdk" and self._openrouter_client:
-             return await self._chat_completion_sdk(
-                 context, model, stream, tools, tool_choice, **kwargs
+         if context_recovery is not None:
+             if stream or not self.supports_native_context_recovery:
+                 context_recovery.refuse_configuration("OpenRouter context recovery requires buffered Chat Completions over the OpenAI SDK")
 @@ -439,7 +448,9 @@
-             context, model, stream, tools, tool_choice, **kwargs
-         )
+             **kwargs, "provider": {**preferences, "allow_fallbacks": False}, "transforms": [],
+         }
 
 -    def _shape_request(self, model_name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
 +    def _shape_request(

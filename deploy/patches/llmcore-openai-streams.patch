@@ -199,8 +199,8 @@
              raise ValueError(f"Unsupported parameter '{unknown[0]}' for OpenAI provider.")
 +        stream_options = {"verify_stream_terminal": True} if verify_stream_terminal else {}
          attempts = 3 if self._adaptive_params else 1
-         last_error: ProviderError | None = None
-         for _attempt in range(attempts):
+         if native_recovery is not None:
+             if stream or self._transport != "sdk" or self._use_responses(
 @@ -1163,11 +1177,11 @@
              try:
                  if use_responses:

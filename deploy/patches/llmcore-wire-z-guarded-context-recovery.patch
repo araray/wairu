@@ -56,7 +56,7 @@ index a1f12de..baa4165 100644
          selected = self.preview_chat_target(target)
          provider = self._provider_manager.resolve_target(selected, autoprovision=False)
          if (
-             not selected.instance or "context_recovery" not in inspect.signature(provider.chat_completion).parameters
+             not selected.instance or not supports_recovery_dispatch(provider)
              or getattr(provider, "responses_api", None) == "always"
 +            or (guarded and getattr(provider, "supports_guarded_context_recovery", False) is not True)
          ):
@@ -79,9 +79,10 @@ index 1dd1ad7..fec3405 100644
  @dataclass(frozen=True, slots=True)
  class ContextRecovery:
      """Opt in to rejection evidence and, optionally, pin a configured recovery route."""
-@@ -146,13 +152,9 @@ class ContextRecoveryDispatch:
-     prepared_media: tuple[tuple[int, Message], ...] = ()
-     prepared_sources: tuple[str, ...] = ()
+@@ -146,14 +152,10 @@ class ContextRecoveryDispatch:
+         if self.policy.retry_after is not None:
+             raise ContextRetryRefused(reason)
+         raise ConfigError(reason)
 
 -    async def send(self, client: Any, messages: list[dict], params: dict) -> Any:
 -        from openai import APIStatusError
