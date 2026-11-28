@@ -86,6 +86,13 @@ def max_tool_rounds_from_config(section: object) -> int:
     return rounds
 
 
+def offload_shell_feedback_from_config(section: object) -> bool:
+    policy = section.get("offload_shell_feedback", False) if isinstance(section, dict) else False
+    if type(policy) is not bool:
+        raise ValueError("wairu.protocol.offload_shell_feedback must be a boolean")
+    return policy
+
+
 def tool_limit_notice(limit: int) -> str:
     return f"Tool round limit reached ({limit}). The final request had tools disabled."
 

@@ -1432,6 +1432,9 @@ def _recorded_activity_rows(report) -> Rows:
         rows.extend((f"Tool · {name}", count_outcomes(counts)) for name, counts in sorted(tools["by_tool"].items()))
     if rejected := tools["rejected_groups"]:
         rows.append(("Rejected tool groups", f"{rejected:,}"))
+    if feedback := report.get("shell_feedback_offload"):
+        rows.append(("Shell feedback offload", f"{feedback['original_bytes']:,} → {feedback['projected_bytes']:,} bytes"
+                     f" · {feedback['results']:,} results"))
     for label, timing in (
         ("Request to receipt", report["model_request_timing"]),
         ("Approval wait", tools["timings"]["approval_wait_us"]),

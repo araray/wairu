@@ -85,8 +85,8 @@ from wairu.sessions.tool_dispatch import (
     tool_role_mode_from_config,
 )
 from wairu.sessions.tool_outcomes import (
-    DEFAULT_TOOL_ROUNDS, TOOL_LIMIT_SYNTHESIS_POLICY, max_tool_rounds_from_config, recorded_reply_notices, tool_limit_notice,
-    tool_outcome_status,
+    DEFAULT_TOOL_ROUNDS, TOOL_LIMIT_SYNTHESIS_POLICY, max_tool_rounds_from_config, offload_shell_feedback_from_config,
+    recorded_reply_notices, tool_limit_notice, tool_outcome_status,
 )
 from wairu.sessions.usage import UsageTally
 from wairu.tui.components import (
@@ -1476,6 +1476,8 @@ class REPLSession:
         project_context: ProjectContextSnapshot | None = None,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
         tool_limit_synthesis: int | None = None,
+        offload_shell_feedback: bool = False,
+        legacy_shell_feedback_config: bool = False,
     ) -> str:
         if project_context is None:
             project_context = ProjectContextSnapshot() if self._scoped_recorded_instructions() else self._project_snapshot
@@ -1488,10 +1490,13 @@ class REPLSession:
         config = self._config if config is None else config
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
-            if isinstance(protocol, dict) and "max_tool_rounds" in protocol:
-                # The limit is admitted in turn.opened and reused by the dispatcher.
+            frozen_keys = {"max_tool_rounds"}
+            if not legacy_shell_feedback_config:
+                frozen_keys.add("offload_shell_feedback")
+            if isinstance(protocol, dict) and frozen_keys.intersection(protocol):
+                # These policies are admitted in turn.opened and reused by the dispatcher.
                 wairu = dict(settings)
-                other = {key: value for key, value in protocol.items() if key != "max_tool_rounds"}
+                other = {key: value for key, value in protocol.items() if key not in frozen_keys}
                 if other:
                     wairu["protocol"] = other
                 else:
@@ -1518,6 +1523,7 @@ class REPLSession:
             **({"reference_dirs": self._reference_dirs} if self._reference_dirs else {}),
             **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
             **({"tool_limit_synthesis": tool_limit_synthesis} if tool_limit_synthesis is not None else {}),
+            **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
             "project_context": project,
             "engine": self.active_engine,
             "provider": self.provider, "model": self.model,
@@ -1532,6 +1538,10 @@ class REPLSession:
         protocol = wairu.get("protocol") if isinstance(wairu, dict) else None
         if not expected or not isinstance(protocol, dict):
             return False
+        # Earlier interactive hosts hashed this setting before their turns could use it.
+        legacy_shell_feedback = "offload_shell_feedback" in protocol and not options.get("offload_shell_feedback")
+        if legacy_shell_feedback and self._recorded_binding(policy, legacy_shell_feedback_config=True, **options) == expected:
+            return True
         # Recorded turns always use the coding loop and each provider attempt
         # binds its transport. Older configuration digests include these preferences.
         fixed = {key: value for key, value in protocol.items()
@@ -1541,6 +1551,10 @@ class REPLSession:
                            if value is not None}
             candidate = {**config, "wairu": {**wairu, "protocol": {**fixed, **preferences}}}
             if self._recorded_binding(policy, config=candidate, **options) == expected:
+                return True
+            if legacy_shell_feedback and self._recorded_binding(
+                policy, config=candidate, legacy_shell_feedback_config=True, **options,
+            ) == expected:
                 return True
         return False
 
@@ -1680,6 +1694,8 @@ class REPLSession:
             automatic_handoff = bool(compaction_policy(self._wairu_config_section("compaction")))
             if automatic_handoff:
                 omissions.append("Automatic compaction runs at send time. Published handoffs are included here.")
+            if not planning and offload_shell_feedback_from_config(self._wairu_config_section("protocol")):
+                omissions.append("Later requests can use excerpts backed by complete shell output artifacts.")
             if self._recorded_budget is not None and pool is None and not routes:
                 omissions.append("The recorded spend cap can reduce the context window at send time.")
         if routes and self._recorded_budget is not None:
@@ -1804,6 +1820,9 @@ class REPLSession:
             swarm_scope = self._swarm.recorded_scope() if self._swarm is not None and not planning else None
             frozen_swarm_preset = bool(swarm_scope and swarm_scope.get("worker_preset"))
             context_options = {}
+            offload = not planning and offload_shell_feedback_from_config(self._wairu_config_section("protocol"))
+            if offload:
+                context_options["offload_shell_feedback"] = True
             if compaction and compaction.get("reactive"):
                 from wairu.sessions.reactive_compaction import pin_retry_target, require_reactive_context
 
@@ -1858,7 +1877,8 @@ class REPLSession:
                    if not planning and self._tool_dispatcher.tool_schema_budget else {}),
                 **tool_limits,
                 binding=self._recorded_binding(
-                    RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset, **tool_limits,
+                    RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset,
+                    offload_shell_feedback=offload, **tool_limits,
                 ),
                 archive_history_digest=history.pop("archive_digest"), history=history,
                 **steering,
@@ -1875,7 +1895,8 @@ class REPLSession:
                 **({"swarm_scope": swarm_scope} if swarm_scope else {}),
                 **({"program_profile": program_profile} if program_profile else {}),
                 **({"managed_source_binding": self._recorded_binding(
-                    managed_source=True, frozen_swarm_preset=frozen_swarm_preset, **tool_limits,
+                    managed_source=True, frozen_swarm_preset=frozen_swarm_preset,
+                    offload_shell_feedback=offload, **tool_limits,
                 )}
                    if not planning and self._tool_dispatcher.supports_managed_source() else {}),
                 **({"plan_policy": planning} if planning else {}),
@@ -2162,7 +2183,8 @@ class REPLSession:
         frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
         binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
                            "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
-                           "tool_limit_synthesis": opened.get("tool_limit_synthesis")}
+                           "tool_limit_synthesis": opened.get("tool_limit_synthesis"),
+                           "offload_shell_feedback": opened.get("offload_shell_feedback") is True}
         # Receipt format identifies which project context contributed to the
         # binding. Launcher defaults can change between admission and resume.
         if "workspace_instructions" in opened:

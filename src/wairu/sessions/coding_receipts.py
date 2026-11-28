@@ -753,8 +753,7 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid recorded headless task pin")
             if "offload_shell_feedback" in body and (
                 body["offload_shell_feedback"] is not True or self.stream_category != "coding"
-                or version == 1 or self.parent or body.get("parent_session")
-                or body.get("output_reader") != SEARCH_OUTPUT_READER_VERSION
+                or version == 1 or "plan_policy" in body or body.get("output_reader") not in _SEARCH_OUTPUT_READERS
             ):
                 raise ValueError("Invalid recorded shell feedback policy")
             if "local_skills" in body and (
@@ -1262,6 +1261,7 @@ class CodingReceipts(JournalWriter):
             original_bytes, projected_bytes = body.get("original_bytes"), body.get("projected_bytes")
             if (
                 not self.opened.get("offload_shell_feedback") or self.inflight is not None or self.closed
+                or self.cancelled or self.archived or self.archive_request
                 or not self._has_compact_feedback_sources(step, projected) or step in self.offloaded_feedback
                 or (self.provider_attempt or {}).get("step") == step
                 or type(original_bytes) is not int or type(projected_bytes) is not int

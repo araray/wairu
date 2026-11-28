@@ -323,6 +323,12 @@ def turn_usage_in(db, journal, workspace, parent, turn_id):
     tools = tool_usage_observations(turn.results.values())
     check = snapshot.get("required_check")
     closing = turn.closed or {}
+    shell_feedback = None
+    if projections := turn.offloaded_feedback.values():
+        original = sum(row["original_bytes"] for row in projections)
+        projected = sum(row["projected_bytes"] for row in projections)
+        shell_feedback = {"steps": len(projections), "results": sum(len(row["feedback"]) for row in projections),
+                          "original_bytes": original, "projected_bytes": projected, "saved_bytes": original - projected}
     return {
         "turn_id": turn.id, "through_seq": turn.tail, "phase": describe_recovery_phase(snapshot),
         "closed": turn.closed is not None, "tool_stop": closing.get("tool_stop"),
@@ -334,6 +340,7 @@ def turn_usage_in(db, journal, workspace, parent, turn_id):
         "model_request_timing": model_timing, "journal_span_us": journal_span,
         "wall_timing": wall_timing, "first_stream_text_timing": _first_text_stats(db, turn, request_records),
         "tool_activity": tool_activity,
+        **({"shell_feedback_offload": shell_feedback} if shell_feedback else {}),
         **({"required_check": check} if check else {}),
         **({"tool_round_limit_reached": limit} if (limit := turn.tool_round_limit_reached) is not None else {}),
         "pending_reply": pending_saved_reply(turn, snapshot) if requests.get("unconfirmed") else None,

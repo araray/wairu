@@ -116,6 +116,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_REJECTED,
     TOOL_SYNTHESIS_EMPTY,
     max_tool_rounds_from_config,
+    offload_shell_feedback_from_config,
     shell_result_summary,
     tool_error_summary,
     tool_limit_notice,
@@ -308,9 +309,7 @@ def print_command(
     if tool_round_limit is not None:
         round_settings = {"max_tool_rounds": tool_round_limit}
     try:
-        offload_policy = protocol_section.get("offload_shell_feedback", False) if isinstance(protocol_section, dict) else False
-        if type(offload_policy) is not bool:
-            raise ValueError("wairu.protocol.offload_shell_feedback must be a boolean")
+        offload_policy = offload_shell_feedback_from_config(protocol_section)
         offload_shell_feedback = record_turn and offload_policy
         tool_schema_budget = tool_schema_budget_from_config(protocol_section)
         max_tool_rounds = max_tool_rounds_from_config(round_settings)

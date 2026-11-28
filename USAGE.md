@@ -8544,7 +8544,7 @@ JSONL shows `pin_task` at opening and `task_pinned` on each subsequent model
 request. `wairu turn show TURN` also shows the saved policy. Pinning works
 independently of provider-rejection recovery.
 
-### Keep large shell logs out of the headless prompt
+### Keep large shell logs out of the model prompt
 
 Set `offload_shell_feedback = true` under `[wairu.protocol]` in a recorded Lite
 profile. Before sending shell feedback, Wairu may replace a large stream with
@@ -8552,10 +8552,13 @@ head and tail excerpts plus a retained artifact reference. It verifies the
 complete artifact and checks that `read_tool_output` is advertised in that
 request. The original tool status and native call ID remain in the exchange.
 
-The saved turn keeps the chosen feedback across restart. JSONL emits
+The saved turn keeps the chosen feedback across restart. Headless JSONL emits
 `context.feedback_offloaded` with the original and projected byte counts.
 Open the complete log with `read_tool_output` or `wairu turn output` while the
-artifact is retained.
+artifact is retained. The policy also applies in recorded AVUI, classic, and
+ACP editor turns. In AVUI, `/tools live` still shows running output and
+`/usage last` reports the recorded projection bytes. `wairu turn usage TURN`
+shows the same counts from the journal.
 
 ### Follow a headless turn as JSONL
 

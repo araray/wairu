@@ -12,7 +12,7 @@ from threading import Lock
 
 import pytest
 
-from tests.integration.test_acp_recorded import EditorClient, _initialize, _new, _prompt
+from tests.integration.test_acp_recorded import EditorClient, _initialize, _new, _prompt, _wait_for_cut, acp
 from tests.integration.test_process_jobs import PYTHON, settled, until
 from tests.integration.test_reviewed_plan import plan_host as plan_host
 from wairu.host.protocol import HostError
@@ -25,6 +25,84 @@ from wairu.sessions.tool_outcomes import tool_outcome_ok
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="requires POSIX process groups")
 PROFILE = "\n[wairu.plugins.jobs]\nenabled=true\nforeground=true\n"
+
+
+async def test_editor_recovers_the_saved_shell_feedback_after_a_profile_change(plan_host):
+    workspace, connect, model, transport, command, env = plan_host
+    profile = Path(command[-1])
+    configured = profile.read_text().replace('[wairu.protocol]\n', '[wairu.protocol]\noffload_shell_feedback=true\n')
+    profile.write_text(configured)
+    (workspace / "verify.py").write_text(
+        "from pathlib import Path\n"
+        "with Path('checks').open('a') as file: file.write('once\\n')\n"
+        "print('START CHECK\\n' + 'x' * 8000 + 'hidden error' + 'y' * 8000 + '\\nEND CHECK')\n"
+    )
+    shell = shlex.join([PYTHON, "-B", "verify.py"])
+
+    def answer(body):
+        if feedback := transport.native_feedback(body["messages"], "verification"):
+            [(kind, tool), (_, text, _)] = feedback
+            assert (kind, tool) == ("call", "run_command")
+            assert "START CHECK" in text and "END CHECK" in text and "Use read_tool_output with artifact" in text
+            assert "hidden error" not in text and len(text) < 1100
+            return "The editor build check settled."
+        return "verification", "run_command", {"command": shell}
+
+    model.answer = answer
+    cut = """
+import asyncio
+from pathlib import Path
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+write = CodingReceipts.add
+
+async def hold_after_projection(self, kind, key, **body):
+    await write(self, kind, key, **body)
+    if kind == 'feedback.offloaded':
+        Path('projection-ready').touch()
+        await asyncio.Event().wait()
+
+CodingReceipts.add = hold_after_projection
+main()
+"""
+    editor = EditorClient(workspace)
+    async with acp.spawn_agent_process(
+        editor, sys.executable, "-B", "-c", cut, *command[1:], "acp", cwd=workspace, env=env, use_unstable_protocol=True,
+    ) as (connection, process):
+        session = await _new(connection, workspace)
+        work = asyncio.create_task(_prompt(connection, session, "Run the build check."))
+        try:
+            await _wait_for_cut(work, workspace / "projection-ready")
+            assert len(model.requests) == 1 and len(editor.permissions) == 1
+            process.kill()
+            await process.wait()
+        finally:
+            work.cancel()
+            await asyncio.gather(work, return_exceptions=True)
+
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    [row] = journal.streams(str(workspace), "coding")
+    turn = CodingReceipts(journal, str(workspace), row["id"], parent=session)
+    turn.load()
+    [projection] = turn.offloaded_feedback.values()
+    assert turn.opened["offload_shell_feedback"] and projection["original_bytes"] > 16000
+    profile.write_text(configured.replace("offload_shell_feedback=true", "offload_shell_feedback=false"))
+
+    reopened = EditorClient(workspace)
+    async with connect(reopened) as (connection, _):
+        await _initialize(connection)
+        await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+        result = await _prompt(connection, session, "resume")
+    assert result.stop_reason == "end_turn" and not reopened.permissions
+    assert len(model.requests) == 2 and (workspace / "checks").read_text() == "once\n"
+    turn.load()
+    assert turn.closed and list(turn.offloaded_feedback.values()) == [projection]
+    from wairu.sessions.turn_usage import read_turn_usage
+
+    feedback = read_turn_usage(journal, str(workspace), turn.id)["shell_feedback_offload"]
+    assert feedback == {"steps": 1, "results": 1, "original_bytes": projection["original_bytes"],
+                        "projected_bytes": projection["projected_bytes"],
+                        "saved_bytes": projection["original_bytes"] - projection["projected_bytes"]}
 
 
 @pytest.mark.parametrize("supervised", [False, True], ids=["pipe", "supervisor"])

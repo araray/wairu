@@ -146,6 +146,8 @@ def turn_usage(
             payload["tool_round_limit_reached"] = limit
         if check := report.get("required_check"):
             payload["required_check"] = check
+        if feedback := report.get("shell_feedback_offload"):
+            payload["shell_feedback_offload"] = feedback
         payload["rows"] = [{"metric": label, "value": value} for label, value in rows]
         typer.echo(json.dumps(payload, ensure_ascii=False))
     else:

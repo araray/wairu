@@ -245,7 +245,8 @@ def test_next_reports_failed_verification_through_the_repair_and_reports_the_pas
     assert verifier.read_text() == before and counter.read_text() == "verified\n"
 
 
-def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monkeypatch):
+@pytest.mark.parametrize("offload", [False, True], ids=["inline-feedback", "artifact-feedback"])
+def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monkeypatch, offload):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -272,13 +273,21 @@ def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monk
                 return "check", "run_command", {"command": command, "timeout": 45}
             exchange = fixture.native_feedback(body["messages"], "check")
             assert exchange[0] == ("call", "run_command")
-            assert "Check finished." in exchange[1][1]
+            content = exchange[1][1]
+            assert "Check finished." in content
+            if offload:
+                assert len(content) < 1100 and "Use read_tool_output with artifact" in content
+            else:
+                assert len(content) > 17000
             return "The approved check completed."
 
     model = Model("wairu", tmp_path)
     log = tmp_path / "live-shell.log"
     with fixture.serve(model) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        if offload:
+            with (tmp_path / "wairu.toml").open("a") as profile:
+                profile.write("offload_shell_feedback=true\n")
         env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
         launch = [str(entry), "--config", str(tmp_path / "wairu.toml"), "run", "--session", "owner"]
         with Peer(launch, env, tmp_path, 55, log) as peer:
@@ -302,6 +311,9 @@ def test_installed_avui_follows_approved_shell_output_before_exit(tmp_path, monk
             peer.terminal(b"Preview ended")
             peer.send(b"\x1b")
             peer.terminal(b"The approved check completed")
+            if offload:
+                peer.send(b"/usage last\r")
+                peer.terminal(b"Shell feedback offload")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
