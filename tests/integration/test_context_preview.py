@@ -157,6 +157,9 @@ main()
         snapshot = run(inspect_tasks)
         assert snapshot["at"] == 1 and snapshot["todos"] == [task]
         assert snapshot["source"] == {"turn": turn["id"], "step": 0, "call_id": "write-tasks"}
+        usage = run([str(entry), "turn", "usage", turn["id"], "--json"])
+        assert usage["task_list"] == {"revision": 1, "count": 1, "statuses": {"in_progress": 1}}
+        assert task["content"] not in json.dumps(usage)
         assert run([str(entry), "todos", "--session", turn["id"]])["todos"] == []
         missing = subprocess.run(inspect_tasks, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=35)
         assert missing.returncode != 0 and task["content"] not in missing.stdout + missing.stderr

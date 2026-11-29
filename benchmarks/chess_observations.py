@@ -500,6 +500,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
             "usage_sources", "metrics", "tool_stop", "output_truncated",
         )},
         "tools": usage["tool_activity"]["by_tool"], "slowest_tool_effect": slowest_tool,
+        **({"task_list": usage["task_list"]} if "task_list" in usage else {}),
         "request_transitions": usage["request_transitions"], "provider_latency": usage["provider_latency"],
         "tool_hooks": {"outcomes_by_phase": {phase: dict(counts) for phase, counts in hook_counts.items()},
                        "slowest_by_phase": slowest_hooks},
@@ -617,7 +618,7 @@ def report_trial(run, workspace, *, summary=False):
     usage_fields = ("phase", "closed", "recorded_route", "model_requests", "model_request_timing", "journal_span_us",
                     "wall_timing", "request_transitions", "first_stream_text_timing", "provider_latency", "tool_activity",
                     "output_truncated", "tool_stop", "steps",
-                    "shell_feedback_offload", "max_output_tokens")
+                    "shell_feedback_offload", "max_output_tokens", "task_list")
     return {
         "schema": "wairu.chess.trial.v1", "trial": run.name, "turn_id": turn_id, "through_seq": usage["through_seq"],
         "usage": {field: usage[field] for field in usage_fields if field in usage},

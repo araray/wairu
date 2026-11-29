@@ -466,6 +466,7 @@ In a recorded headless Lite run, ask Wairu to track the work in its task list.
 Use `wairu todos --turn TURN_ID` from the same workspace to read the latest
 revision while the run is active or afterwards. `--resume-turn TURN_ID`
 keeps the same list and returns any settled task write as native tool feedback.
+`wairu turn usage TURN_ID` shows the revision and counts by status.
 
 #### Complete a goal with worktree verification
 

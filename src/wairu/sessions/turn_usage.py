@@ -311,6 +311,10 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
     request_records = model_request_records(db, turn, snapshot, include_timing=True)
     first_text = read_first_stream_text_in(db, turn.id, [item["request_sequence"] for item in request_records])
     detail = {}
+    if turn.headless_task_profile and turn.task_policy is not None:
+        from wairu.sessions.session_tasks import headless_task_summary_in
+
+        detail["task_list"] = headless_task_summary_in(db, workspace, turn.id)
     if include_provider_latency or include_requests:
         from wairu.sessions.provider_latency import provider_latency_profile
         from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in

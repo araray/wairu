@@ -1391,6 +1391,9 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
         rows.append(("Requested output limit", f"{limit:,} tokens per model request"))
     if check := report.get("required_check"):
         rows.append(("Required shell check", required_check_summary(check)))
+    if tasks := report.get("task_list"):
+        status = ", ".join(f"{count} {state.replace('_', ' ')}" for state, count in sorted(tasks["statuses"].items()))
+        rows.append(("Task list", f"Revision {tasks['revision']} · {status or 'empty'}"))
     counts = report["model_requests"].copy()
     reply = await read_pending_model_usage(client, journal, workspace, parent, report["pending_reply"])
     if reply:

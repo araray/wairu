@@ -266,6 +266,8 @@ def turn_usage(
             payload["required_check"] = check
         if feedback := report.get("shell_feedback_offload"):
             payload["shell_feedback_offload"] = feedback
+        if task_list := report.get("task_list"):
+            payload["task_list"] = task_list
         payload["rows"] = [{"metric": label, "value": value} for label, value in rows]
         typer.echo(json.dumps(payload, ensure_ascii=False))
     else:

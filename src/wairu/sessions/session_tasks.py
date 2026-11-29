@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from collections import Counter
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.plugins.base import ToolDefinition
@@ -136,6 +137,12 @@ def read_tasks(journal, workspace, session, *, headless=False):
             return {**view, "count": len(view["todos"])} if headless else _project(db, workspace, session, view)
     except (FileNotFoundError, UninitializedJournal):
         return {"at": 0, "todos": [], "count": 0}
+
+
+def headless_task_summary_in(db, workspace, turn_id):
+    view = _tasks_in(db, workspace, turn_id, _HEADLESS_CATEGORY)
+    return {"revision": view["at"], "count": len(view["todos"]),
+            "statuses": dict(Counter(item["status"] for item in view["todos"]))}
 
 
 def _prepare(journal, workspace, session, category, arguments, limit):
