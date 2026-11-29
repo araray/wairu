@@ -2577,6 +2577,10 @@ class ToolDispatcher:
                 max_tool_rounds = DEFAULT_TOOL_ROUNDS
         if max_tool_rounds is None:
             max_tool_rounds = self.max_tool_rounds
+        ordinary_round_limit = max_tool_rounds
+        if check_reminder_enabled and receipts.ordinary_tool_round_limit < receipts.tool_round_limit:
+            ordinary_round_limit = receipts.ordinary_tool_round_limit
+        reserves_check = ordinary_round_limit < max_tool_rounds
         synthesis_policy = (receipts.opened.get("tool_limit_synthesis") if receipts else
                             TOOL_LIMIT_SYNTHESIS_POLICY if self._tool_limit_synthesis else None)
         worker_signal = worker_synthesis_signal(synthesis_policy)
@@ -3139,6 +3143,8 @@ class ToolDispatcher:
                 }
                 if original := next((tool for tool in llmcore_tools or () if tool.name == "run_command"), None):
                     check_tool = original.model_copy(update={"parameters": schema})
+        if reserves_check and check_tool is None:
+            raise UnsettledTurn("contract_changed", "A reserved check requires the built-in local shell tool")
         check_step = receipts.check_reminder_step if check_reminder_enabled else None
         for _round in range(start, round_limit):
             input_changed = False
@@ -3148,7 +3154,8 @@ class ToolDispatcher:
                     if check_tool is None or not self._is_tool_allowed("run_command"):
                         raise UnsettledTurn("contract_changed", "The recorded verifier tool is no longer available")
                     llmcore_tools = [check_tool]
-                    request_text, request_options = CHECK_REMINDER_PROMPT, {}
+                    if not receipts.steps[_round - 1]["calls"]:
+                        request_text, request_options = CHECK_REMINDER_PROMPT, {}
                     exclusive = {*exclusive, "run_command"}
             if tool_stall and _round > tool_stall["step"]:
                 llmcore_tools = None
@@ -3301,7 +3308,7 @@ class ToolDispatcher:
                 rejection = metadata.get(_TOOL_PROPOSAL_REJECTION)
                 if rejection in ("malformed", "rejected"):
                     tool_rejection = {"reason": rejection, "repair": (
-                        _round != check_step and not repaired_tool_proposal and _round + 1 < max_tool_rounds
+                        _round != check_step and not repaired_tool_proposal and _round + 1 < ordinary_round_limit
                     )}
                     response_text = "Tool round rejected before execution."
                     issue = metadata.get(_TOOL_PROPOSAL_ISSUE)
@@ -3371,7 +3378,7 @@ class ToolDispatcher:
                     rejected_round = True
                     if strict and host_validation_policy:
                         repair = (_round != check_step and repair_flat_proposal
-                                  and not repaired_tool_proposal and _round + 1 < max_tool_rounds)
+                                  and not repaired_tool_proposal and _round + 1 < ordinary_round_limit)
                         tool_rejection = {"reason": HOST_TOOL_REJECTION, "repair": repair}
                         if diagnose_proposals and isinstance(exc, _ToolProposalError) and valid_tool_proposal_issue(exc.issue):
                             tool_rejection["issue"] = exc.issue
@@ -3571,7 +3578,7 @@ class ToolDispatcher:
                         raise UnsettledTurn("steering_boundary", "The preceding native tool group was rejected")
                     request_text = CONTINUE_STEERED_TURN
                     request_options = {}
-                    if _round + 1 >= max_tool_rounds:
+                    if _round + 1 >= ordinary_round_limit:
                         llmcore_tools = None
                     continue
                 if response_schema:
@@ -3658,10 +3665,15 @@ class ToolDispatcher:
             ):
                 break
 
+            if (reserves_check and _round + 1 == ordinary_round_limit and check_step is None
+                    and tool_stall is None and check_reminder_needed(receipts)):
+                check_step = ordinary_round_limit
+                await receipts.add("check.reminder", str(check_step), step=check_step)
+
             # The legacy profile reserves feedback for the answer. A coding
             # turn can take dependent steps until its last execution round.
             # Honor any allowlist revocation since the previous advertisement.
-            if self.coding_loop and tool_stall is None and _round + 1 < max_tool_rounds and _round != check_step:
+            if self.coding_loop and tool_stall is None and _round + 1 < ordinary_round_limit and _round != check_step:
                 if deferred and deferred.observe(round_results):
                     llmcore_tools = [
                         tool for tool in llmcore_tools or [] if tool.name not in deferred.definitions
@@ -3714,6 +3726,8 @@ class ToolDispatcher:
             continuation = self._continuation
             if tool_stall:
                 continuation = TOOL_STALL_CONTINUATIONS[tool_stall.get("reason", TOOL_STALLED)]
+            elif _round + 1 == check_step:
+                continuation = CHECK_REMINDER_PROMPT
             elif limit_reached:
                 continuation = TOOL_LIMIT_SYNTHESIS
                 if worker_signal:

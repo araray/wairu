@@ -59,6 +59,7 @@ from wairu.sessions.required_check import (
     HEADLESS_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECK_TURN_VERSIONS,
     INTERACTIVE_REQUIRED_CHECK_TURN_VERSION,
+    RESERVED_HEADLESS_CHECK_TURN_VERSION,
     check_reminder_needed,
     matches_verifier_call,
     required_check_report,
@@ -597,6 +598,10 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = body.get("version")
+            if version == RESERVED_HEADLESS_CHECK_TURN_VERSION:
+                limit = body.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
+                if type(limit) is not int or limit < 2 or body.get("tool_limit_synthesis") not in TOOL_LIMIT_SYNTHESIS_POLICIES:
+                    raise ValueError("A reserved check requires ordinary tool rounds and final synthesis")
             if version in HEADLESS_CHECK_TURN_VERSIONS:
                 version = body.get("required_check_profile_version")
                 if (
@@ -1073,11 +1078,16 @@ class CodingReceipts(JournalWriter):
         elif kind == "check.reminder":
             step = body.get("step")
             previous = self.steps.get(max(self.steps, default=-1))
+            after_calls = previous and previous["calls"]
+            reserved_after_calls = (
+                after_calls and step == self.ordinary_tool_round_limit < self.tool_round_limit
+                and all(self.call_key(previous["step"], call["id"]) in self.results for call in after_calls)
+            )
             if (
                 self.opened.get("version") not in CHECK_REMINDER_VERSIONS or set(body) != {"step"}
                 or self.check_reminder_step is not None or self.inflight is not None or self.closed or self.tool_stall
                 or type(step) is not int or not 1 <= step < self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
-                or not previous or step != previous["step"] + 1 or previous["calls"]
+                or not previous or step != previous["step"] + 1 or (after_calls and not reserved_after_calls)
                 or previous.get("tool_round_rejected") or not check_reminder_needed(self)
             ):
                 raise ValueError("Invalid recorded required-check reminder")
@@ -1432,6 +1442,9 @@ class CodingReceipts(JournalWriter):
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             if self.tool_stall and body["calls"]:
                 raise ValueError("A stalled coding turn cannot admit more tools")
+            if (self.opened.get("version") == RESERVED_HEADLESS_CHECK_TURN_VERSION and body["calls"]
+                    and body["step"] >= self.ordinary_tool_round_limit and body["step"] != self.check_reminder_step):
+                raise ValueError("The reserved tool round requires a reminder for the exact verifier")
             if self.check_reminder_step is not None and body["step"] >= self.check_reminder_step and body["calls"]:
                 [call, *rest] = body["calls"]
                 if body["step"] != self.check_reminder_step or rest or not matches_verifier_call(call, self.opened["required_check"]):
@@ -1483,10 +1496,14 @@ class CodingReceipts(JournalWriter):
                 rejected = body["tool_rejection"]
                 step = body["step"]
                 prior = any(step.get("tool_rejection", {}).get("repair") for step in self.steps.values())
+                reservation_blocks_repair = (
+                    self.opened.get("version") == RESERVED_HEADLESS_CHECK_TURN_VERSION
+                    and type(step) is int and step + 1 >= self.ordinary_tool_round_limit
+                )
                 if (not isinstance(rejected, dict) or not {"reason", "repair"} <= rejected.keys() <= {"reason", "repair", "issue"}
                         or rejected["reason"] not in ("malformed", "rejected", HOST_TOOL_REJECTION)
                         or type(rejected["repair"]) is not bool
-                        or ((prior or step == self.check_reminder_step) and rejected["repair"])
+                        or ((prior or step == self.check_reminder_step or reservation_blocks_repair) and rejected["repair"])
                         or body["calls"] or not _valid_digest(body.get("history"))
                         or body.get("tool_round_rejected") is not True
                         or type(step) is not int or step != self.inflight):
@@ -2688,6 +2705,10 @@ class CodingReceipts(JournalWriter):
         if self.stream_category == "swarm-turn":
             return self.opened["rounds"]
         return self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
+
+    @property
+    def ordinary_tool_round_limit(self) -> int:
+        return self.tool_round_limit - (self.opened.get("version") == RESERVED_HEADLESS_CHECK_TURN_VERSION)
 
     @property
     def tool_round_limit_reached(self) -> int | None:

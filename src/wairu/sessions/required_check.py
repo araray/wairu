@@ -8,9 +8,12 @@ from wairu.sessions.journal import UninitializedJournal, contract_digest
 EXIT_REQUIRED_CHECK_FAILED = 9
 REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
-HEADLESS_CHECK_TURN_VERSIONS = (27, 29, REQUIRED_CHECK_TURN_VERSION)
+RESERVED_HEADLESS_CHECK_TURN_VERSION = 34
+HEADLESS_CHECK_TURN_VERSIONS = (27, 29, REQUIRED_CHECK_TURN_VERSION, RESERVED_HEADLESS_CHECK_TURN_VERSION)
 INTERACTIVE_CHECK_TURN_VERSIONS = (28, 30, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION)
-CHECK_REMINDER_VERSIONS = (REQUIRED_CHECK_TURN_VERSION, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION)
+CHECK_REMINDER_VERSIONS = (
+    REQUIRED_CHECK_TURN_VERSION, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, RESERVED_HEADLESS_CHECK_TURN_VERSION,
+)
 CHECK_REMINDER_PROMPT = (
     "The required check has no current passing result. Call run_command once with the exact command "
     "in its schema, then report the actual verification outcome. If you cannot run it, explain why."
@@ -84,6 +87,8 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     if command is None:
         return None
     report = {"command_sha256": contract_digest({"command": command}), "status": "pending" if pending else "missing"}
+    if turn.opened.get("version") == RESERVED_HEADLESS_CHECK_TURN_VERSION:
+        report["ordinary_round_limit"] = turn.ordinary_tool_round_limit
     matches = (
         (step, turn.call_key(step, call["id"]))
         for step in sorted(turn.steps, reverse=True) for call in reversed(turn.steps[step]["calls"])

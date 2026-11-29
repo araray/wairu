@@ -104,6 +104,7 @@ from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
 from wairu.sessions.required_check import (
     EXIT_REQUIRED_CHECK_FAILED,
     REQUIRED_CHECK_TURN_VERSION,
+    RESERVED_HEADLESS_CHECK_TURN_VERSION,
     required_check_report,
     valid_check_command,
 )
@@ -211,6 +212,7 @@ def print_command(
     route: str | None = None,
     tool_round_limit: int | None = None,
     require_check: str | None = None,
+    reserve_check_round: bool = False,
     scoped_instructions_default: bool = False,
     swarm: bool = False,
     swarm_retry: str | None = None,
@@ -269,6 +271,9 @@ def print_command(
             print("Error: --require-check requires a nonempty command of at most 8192 characters.", file=sys.stderr)
             return EXIT_FATAL
         record_turn |= resume_turn is None
+    if reserve_check_round and (require_check is None or resume_turn is not None or preview_context):
+        print("Error: --reserve-check-round requires a new Lite turn with --require-check.", file=sys.stderr)
+        return EXIT_FATAL
 
     if engine is not None and engine not in ENGINES:
         print(
@@ -397,6 +402,9 @@ def print_command(
             return EXIT_FATAL
         engine = "lite"
     effective_engine = engine or str(darwin_section.get("engine", "") or "").strip() or "lite"
+    if reserve_check_round and (effective_engine != "lite" or max_tool_rounds < 2):
+        print("Error: --reserve-check-round requires Lite and at least two tool rounds.", file=sys.stderr)
+        return EXIT_FATAL
     if key_from_dotenv is not None and (effective_engine != "lite" or budget is not None or preview_context):
         print("Error: --key-from-dotenv requires a direct headless Lite run or resume.", file=sys.stderr)
         return EXIT_FATAL
@@ -609,6 +617,7 @@ def print_command(
                 if require_check is not None and require_check != receipts.opened.get("required_check"):
                     raise UnsettledTurn("contract_changed", "Resume with the originally recorded required check")
                 require_check = receipts.opened.get("required_check")
+                reserve_check_round = receipts.opened["version"] == RESERVED_HEADLESS_CHECK_TURN_VERSION
                 if tool_round_limit is not None and tool_round_limit != receipts.opened.get(
                     "max_tool_rounds", DEFAULT_TOOL_ROUNDS,
                 ):
@@ -696,6 +705,7 @@ def print_command(
                     **({"headless_compaction": headless_compaction} if headless_compaction else {}),
                     **({"headless_local_stall": local_stall} if local_stall is not None else {}),
                     **({"required_check": require_check} if require_check is not None else {}),
+                    **({"reserve_check_round": True} if reserve_check_round else {}),
                     **tool_limits,
                     **({"mcp_sources": [source.server.binding_record() for source in mcp_sources]} if mcp_sources else {}),
                     **({"headless_route": asdict(saved_route)} if saved_route else {}),
@@ -775,6 +785,7 @@ def print_command(
                         **({"pool_name": pool} if pool is not None else {}),
                         **({"response_schema": response_schema.record} if response_schema else {}),
                         **({"required_check": require_check} if require_check is not None else {}),
+                        **({"reserve_check_round": True} if reserve_check_round else {}),
                         **({"pin_task": True} if pin_task else {}),
                         **({"headless_steering": True} if allow_steering else {}),
                         **({"headless_cancellation": True} if headless_cancellation else {}),
@@ -967,7 +978,9 @@ async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any])
     from wairu.sessions.turn_steering import install_steering_inbox
 
     if "required_check" in opening:
-        opening = {**opening, "required_check_profile_version": opening["version"], "version": REQUIRED_CHECK_TURN_VERSION}
+        opening = dict(opening)
+        version = RESERVED_HEADLESS_CHECK_TURN_VERSION if opening.pop("reserve_check_round", False) else REQUIRED_CHECK_TURN_VERSION
+        opening.update(required_check_profile_version=opening["version"], version=version)
     before_insert = partial(install_steering_inbox, headless=True) if opening.get("headless_steering") else None
     await receipts.add("turn.opened", "", before_insert=before_insert, **opening)
     print(f"Recorded coding turn {receipts.id}", file=sys.stderr, flush=True)

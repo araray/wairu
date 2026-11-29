@@ -613,11 +613,20 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             paired = context[context.index(last) - 1].tool_calls
             assert paired[0]["id"] == last.tool_call_id
             names = [m.tool_calls[0]["function"]["name"] for m in context if m.tool_calls]
+            if check_followup == "reserved-edit" and names[-2:] == ["patch_file", "run_command"] and len(names) == 5:
+                assert "Exit code: 0" in last.content and not tools
+                return {"message": {"role": "assistant", "content": "Verified the revised edit."}}
             if check_followup and names[-2:-1] == ["run_command"]:
-                assert names[-1] == ("patch_file" if check_followup == "edit" else "read_file_lines")
-                assert '"replaced": 1' in last.content if check_followup == "edit" else "value = 2" in last.content
-                return {"message": {"role": "assistant", "content": "Verified the edit."}}
-            if names[-1] == "read_file_lines":
+                if check_followup != "reserved-edit":
+                    assert names[-1] == ("patch_file" if check_followup == "edit" else "read_file_lines")
+                    assert '"replaced": 1' in last.content if check_followup == "edit" else "value = 2" in last.content
+                    return {"message": {"role": "assistant", "content": "Verified the edit."}}
+                assert names[-1] == "patch_file" and '"replaced": 1' in last.content
+                name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
+                [verifier_tool] = tools
+                assert verifier_tool.name == name and verifier_tool.parameters["properties"]["command"]["enum"] == [args["command"]]
+                assert context[-1].content.startswith("The required check has no current passing result.")
+            elif names[-1] == "read_file_lines":
                 assert "value = 1" in last.content
                 name = handoff_tool or "patch_file"
                 if name == "write_file":
@@ -692,6 +701,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     return {"message": {"role": "assistant", "content": "The verifier outcome remains unknown."}}
                 if Path("shell-operator-observed").exists():
                     assert "Operator observation of the original shell command." in last.content
+                if reminder_case == "denied":
+                    assert "denied" in last.content and not tools
+                    return {"message": {"role": "assistant", "content": "Verifier denied."}}
                 assert "file checked" in last.content
                 if crash == "provider-verifier":
                     reached.set()
@@ -710,7 +722,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 if spill_fixture:
                     assert len(last.content) < 1000 and "tail\n" in last.content
                     assert "Retained 60018 of 60018 bytes" in last.content
-                if check_followup == "edit":
+                if check_followup in ("edit", "reserved-edit"):
                     name, args = "patch_file", {"path": "answer.py", "old_string": "value = 2", "new_string": "value = 3"}
                 elif check_followup:
                     name, args = "read_file_lines", {"path": "answer.py"}
@@ -845,16 +857,17 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
     from wairu.cli.main import app
 
     install_coding_provider(workspace, crash, reached, legacy_feedback=legacy_feedback)
-    if crash == "check-reminder":
+    if crash in {"check-reminder", "check-result"}:
         original_add = CodingReceipts.add
 
-        async def stop_after_reminder(self, kind, *args, **kwargs):
+        async def stop_after_check_boundary(self, kind, *args, **kwargs):
             await original_add(self, kind, *args, **kwargs)
-            if kind == "check.reminder":
+            if ((crash == "check-reminder" and kind == "check.reminder")
+                    or (crash == "check-result" and kind == "tool.result" and "shell_completion" in kwargs)):
                 reached.set()
                 await asyncio.Event().wait()
 
-        CodingReceipts.add = stop_after_reminder
+        CodingReceipts.add = stop_after_check_boundary
     if (workspace / "legacy-check-profile").exists():
         from wairu.cli.commands import print_cmd
 
@@ -2228,6 +2241,70 @@ def test_required_check_reminds_once_with_the_exact_verifier(workspace, case):
         code, result, diagnostics = run_host(workspace, [*flags, "-p", PROMPT])
         assert code != 0 and result["required_check"]["status"] == "missing", (result, diagnostics)
         assert not (workspace / "checks").exists()
+
+
+@pytest.mark.parametrize("cut", ["check-reminder", "check-result"])
+def test_reserved_headless_tool_round_recovers_the_verifier_once(workspace, cut):
+    (workspace / "check-reminder").write_text("resume")
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    options = ["--require-check", command, "--reserve-check-round", "--max-tool-rounds", "3"]
+    turn = interrupted(workspace, cut, launch_options=options)
+    assert (turn.ordinary_tool_round_limit, turn.tool_round_limit, turn.check_reminder_step) == (2, 3, 2)
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    assert (workspace / "checks").exists() is (cut == "check-result")
+    resume = ["--resume-turn", turn.id]
+    code, result, diagnostics = run_host(workspace, resume)
+    assert code == 0 and result["response"] == "Verified the edit.", (result, diagnostics)
+    assert result["tool_round_limit_reached"] == 3
+    turn.load()
+    check = result["required_check"]
+    assert turn.status()["required_check"] == check
+    assert (check["status"], check["step"], check["exit_code"], check["ordinary_round_limit"]) == ("passed", 2, 0, 2)
+    [call] = turn.steps[2]["calls"]
+    assert call["arguments"] == {"command": command}
+    assert check["result_sequence"] == turn.result_sequences[turn.call_key(2, call["id"])]
+    assert not turn.steps[3]["calls"]
+    assert run_host(workspace, resume)[:2] == (code, result)
+    assert (workspace / "checks").read_text() == "file checked\n"
+
+
+@pytest.mark.parametrize("case", ["wrong", "denied", "already-passed"])
+def test_reserved_headless_round_preserves_exact_command_and_policy(workspace, case):
+    if case != "already-passed":
+        (workspace / "check-reminder").write_text(case)
+    rounds = 4 if case == "already-passed" else 3
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    options = ["--require-check", command, "--reserve-check-round", "--max-tool-rounds", str(rounds)]
+    if case == "denied":
+        options += ["--allowed-tools", "patch_file"]
+    code, result, diagnostics = run_host(workspace, [*options, "-p", PROMPT])
+    expected = {"wrong": "missing", "denied": "denied", "already-passed": "passed"}[case]
+    assert result["required_check"]["status"] == expected, (result, diagnostics)
+    assert result["required_check"]["ordinary_round_limit"] == rounds - 1
+    assert (code == 0) is (case == "already-passed"), (result, diagnostics)
+    assert (workspace / "checks").exists() is (case == "already-passed")
+    assert (workspace / "answer.py").read_text() == "value = 2\n"
+    if case == "already-passed":
+        journal = SessionJournal(workspace / ".local/share/wairu/journal")
+        turn = CodingReceipts(journal, str(workspace), result["turn_id"])
+        turn.load()
+        assert turn.check_reminder_step is None and len(turn.steps) == 4
+        assert "tool_round_limit_reached" not in result
+
+
+def test_reserved_headless_round_rechecks_after_a_later_edit(workspace):
+    (workspace / "after-check").write_text("reserved-edit")
+    script = workspace / "verify.py"
+    script.write_text(script.read_text().replace('== b"value = 2\\n"', 'in (b"value = 2\\n", b"value = 3\\n")'))
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    code, result, diagnostics = run_host(workspace, [
+        "--require-check", command, "--reserve-check-round", "--max-tool-rounds", "5", "-p", PROMPT,
+    ])
+    assert code == 0 and result["response"] == "Verified the revised edit.", (result, diagnostics)
+    assert result["required_check"]["step"] == 4 and result["required_check"]["status"] == "passed"
+    assert result["tool_round_limit_reached"] == 5
+    assert (workspace / "answer.py").read_text() == "value = 3\n"
+    assert (workspace / "checks").read_text() == "file checked\nfile checked\n"
 
 
 @pytest.mark.parametrize("exit_code", [0, 7])

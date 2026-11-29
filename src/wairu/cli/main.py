@@ -350,6 +350,9 @@ def main_callback(
         None, "--require-check", metavar="COMMAND",
         help="Require a successful recorded local shell exit for this exact command. Enables Lite recording.",
     ),
+    reserve_check_round: bool = typer.Option(
+        False, "--reserve-check-round", help="Keep the final tool round for --require-check in a new headless Lite turn.",
+    ),
     allowed_tools: Optional[str] = typer.Option(
         None,
         "--allowed-tools",
@@ -441,6 +444,8 @@ def main_callback(
         if ctx.invoked_subcommand is not None:
             raise typer.BadParameter("Place --require-check after the run subcommand, or use it with --print.")
         record_turn |= print_prompt is not None
+    if reserve_check_round and (require_check is None or print_prompt is None or resume_turn is not None or preview_context):
+        raise typer.BadParameter("Use --reserve-check-round with --require-check and a new --print prompt.")
 
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if swarm and print_prompt is None:
@@ -524,6 +529,7 @@ def main_callback(
                 output_format=output_format,
                 **({"response_schema_path": response_schema} if response_schema is not None else {}),
                 **({"require_check": require_check} if require_check is not None else {}),
+                **({"reserve_check_round": True} if reserve_check_round else {}),
                 allowed_tools=allowed_tools,
                 permission_mode=permission_mode,
                 image=image,
