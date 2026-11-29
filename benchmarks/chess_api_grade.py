@@ -44,6 +44,10 @@ class GradeFailure(Exception):
     """A named assertion failure with a candidate-independent reason."""
 
 
+class InvalidContract(ValueError):
+    """A validation failure identified without quoting candidate data."""
+
+
 def _require(condition, reason):
     if not condition:
         raise GradeFailure(reason)
@@ -53,21 +57,26 @@ def read_contract(workspace):
     descriptor = os.open(workspace / _CONTRACT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise ValueError("API contract must be a regular file")
+            raise InvalidContract("manifest_not_regular_file")
         raw = stream.read(4097)
     if len(raw) > 4096:
-        raise ValueError("API contract exceeds 4096 bytes")
+        raise InvalidContract("manifest_too_large")
     data = json.loads(raw)
-    if not isinstance(data, dict) or not {"python", "app"} <= data.keys() <= {"python", "app", "cli"}:
-        raise ValueError("Declare python and app in the API contract")
+    if not isinstance(data, dict):
+        raise InvalidContract("manifest_not_object")
+    if not {"python", "app"} <= data.keys():
+        raise InvalidContract("missing_python_or_app")
+    if data.keys() - {"python", "app", "cli"}:
+        raise InvalidContract("unexpected_fields")
     python, app = data["python"], data["app"]
     if (not isinstance(python, str) or not python or len(python) > 240 or "\0" in python
-            or Path(python).is_absolute() or ".." in Path(python).parts
-            or not isinstance(app, str) or len(app) > 240 or not _TARGET.fullmatch(app)):
-        raise ValueError("Declare a project-relative interpreter and an ASGI module:app target")
+            or Path(python).is_absolute() or ".." in Path(python).parts):
+        raise InvalidContract("invalid_python_path")
+    if not isinstance(app, str) or len(app) > 240 or not _TARGET.fullmatch(app):
+        raise InvalidContract("invalid_asgi_target")
     cli = data.get("cli")
     if "cli" in data and (not isinstance(cli, str) or len(cli) > 240 or not _MODULE.fullmatch(cli)):
-        raise ValueError("Declare a Python module for the project CLI")
+        raise InvalidContract("invalid_cli_module")
     return workspace / python, app, cli
 
 
@@ -314,6 +323,8 @@ def exercise_chess_app(workspace, sandbox, scratch_parent, grade, *, launch_cli=
         interpreter, app, cli = read_contract(workspace)
     except FileNotFoundError:
         return {**report, "status": "missing_contract"}
+    except InvalidContract as exc:
+        return {**report, "status": "invalid_contract", "detail": "ValueError", "reason": str(exc)}
     except (OSError, ValueError, RecursionError) as exc:
         return {**report, "status": "invalid_contract", "detail": type(exc).__name__}
     if launch_cli and cli is None:

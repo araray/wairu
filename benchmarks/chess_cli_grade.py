@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from chess_api_grade import (
-    GradeFailure, _PROJECT_ENV, _START, _grade_cases, _local_move, _require, _web_entry,
+    GradeFailure, InvalidContract, _PROJECT_ENV, _START, _grade_cases, _local_move, _require, _web_entry,
     exercise_chess_app, read_contract, sandboxed_project,
 )
 
@@ -107,6 +107,8 @@ def grade_chess_cli(workspace, sandbox, scratch_parent):
         interpreter, _, module = read_contract(workspace)
     except FileNotFoundError:
         return {**report, "status": "missing_contract"}
+    except InvalidContract as exc:
+        return {**report, "status": "invalid_contract", "detail": "ValueError", "reason": str(exc)}
     except (OSError, ValueError, RecursionError) as exc:
         return {**report, "status": "invalid_contract", "detail": type(exc).__name__}
     if module is None:
