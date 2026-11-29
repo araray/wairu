@@ -503,6 +503,107 @@ async def test_swarm_view_pages_freeze_full_roster_per_connection(tmp_path):
                 assert fresh["nodes"][-1]["id"] == f"{batch.id}/128"
 
 
+async def test_read_only_host_opens_exact_worker_tool_output(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from wairu.sessions.coding_receipts import CODING_RECEIPT_VERSION
+    from wairu.sessions.swarm_streams import RecordedWorker
+
+    workspace, home, reader_home = (tmp_path / name for name in ("project", "home", "reader"))
+    workspace.mkdir()
+    reader_home.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    secret = "sk-fixture_key_must_not_appear"
+
+    async def seed(root, results):
+        batch = SwarmReceipts(journal, str(root), "owner")
+        await batch.record("open", "batch.opened", {
+            "version": 1, "session_id": "owner", "description": "Review fixtures",
+            "items": [f"Member assignment {ordinal}" for ordinal in range(1, len(results) + 1)],
+        })
+        for ordinal, label in enumerate(results, 1):
+            await batch.member_event(ordinal, None, stream_origin=1)
+            worker = RecordedWorker(journal, str(root), "owner", batch.id, ordinal, 1, 1, None, None)
+            turn = worker.turn(0)
+            await turn.record("open", "turn.opened", {
+                "version": CODING_RECEIPT_VERSION, "worker": worker.turn_identity(0, None),
+                "llmcore_session_id": worker.session, "prompt": "Private worker prompt", "rounds": 3, "send_system": True,
+            })
+            await turn.record("proposal", "attempt.settled", {"step": 0, "calls": [{
+                "id": "shared-wire-id", "name": "read_file_lines", "arguments": {"path": "private-argument.txt"},
+            }], "worker_usage": dict.fromkeys(turn._USAGE_FIELDS)})
+            await turn.record("result", "tool.result", {
+                "step": 0, "executed": True, "pending": None,
+                "result": {"tool_name": "read_file_lines", "call_id": "shared-wire-id", "success": True,
+                           "result": {"api_key": secret, "text": label + " " + "x " * 2000 + "Last page for " + label}},
+            })
+        return batch
+
+    batch = await seed(workspace, ("First worker output", "Second worker output"))
+    foreign = await seed(workspace, ("Other batch output",))
+    launcher = Path(sys.executable).with_name("wairu")
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint, "--read-only", command=(str(launcher), "host")) as process:
+            async with ready_socket(process, endpoint, workspace, request_timeout=10) as client:
+                timeline = await client.read_swarm_timeline(batch.id)
+                left, right = [row for row in timeline["worker_events"] if row["kind"] == "tool.result"]
+                seq = right["sequence"]
+                assert left["sequence"] == seq and left["turn_id"] != right["turn_id"]
+                assert "Second worker output" not in json.dumps(timeline)
+                report = await client.read_swarm_tool_receipt(batch.id, right["turn_id"], seq)
+                assert report["worker"] == {"batch": batch.id, "member": 2, "origin": 1, "iteration": 0}
+                assert report["state"] == "succeeded" and "output" not in report
+                first = await client.read_swarm_tool_receipt(batch.id, right["turn_id"], seq, output=True)
+                page = first["output"]
+                assert page["next_offset"] == 4000
+                assert "Second worker output" in page["text"] and "[REDACTED]" in page["text"]
+                assert all(value not in page["text"] for value in (secret, "First worker output", "private-argument.txt"))
+                after = await client.read_swarm_tool_receipt(batch.id, right["turn_id"], seq, output=True,
+                                                             offset=page["next_offset"], expected=first)
+                assert "Last page for Second worker output" in after["output"]["text"]
+                with pytest.raises(HostConnectionError, match="differs from the original"):
+                    await client.read_swarm_tool_receipt(batch.id, left["turn_id"], seq, output=True, expected=first)
+                with pytest.raises(HostError, match="No matching recorded worker turn"):
+                    await client.read_swarm_tool_receipt(foreign.id, right["turn_id"], seq, output=True)
+                with pytest.raises(HostError, match="not a tool result"):
+                    await client.read_swarm_tool_receipt(batch.id, right["turn_id"], 1)
+                view = await client.read_swarm_timeline(batch.id, member=2)
+                index = len(view["batch_events"]) + view["worker_events"].index(right)
+
+                def drive():
+                    env = {**os.environ, "HOME": str(reader_home), "TERM": "xterm-256color"}
+                    command = [str(launcher), "swarm", "receipt", batch.id, right["turn_id"], str(seq), "--output", "--json"]
+                    remote = subprocess.run([*command, "--socket", str(endpoint)], cwd=workspace, env=env,
+                                            capture_output=True, text=True, timeout=16)
+                    assert remote.returncode == 0, remote.stderr
+                    assert json.loads(remote.stdout) == first
+                    local = subprocess.run(command, cwd=workspace, env={**env, "HOME": str(home)},
+                                           capture_output=True, text=True, timeout=16)
+                    assert local.returncode == 0 and json.loads(local.stdout) == first, local.stderr
+                    log = tmp_path / "worker-receipt-pty.log"
+                    with Peer([str(launcher), "swarm", "attach", batch.id, "--socket", str(endpoint)], env, workspace, 35, log) as peer:
+                        peer.terminal(b"/timeline")
+                        peer.send(b"\t/timeline 2\r")
+                        peer.terminal(b"Roster admitted")
+                        peer.send(b"\x1b[B" * index + b"\r")
+                        peer.terminal(b"F5 Tool output")
+                        peer.send(b"\x1b[15~")
+                        peer.terminal(b"Second worker output")
+                        peer.send(b"\x1b[15~")
+                        peer.terminal(b"Last page for Second worker output")
+                        peer.send(b"\x1b[17~")
+                        peer.terminal(b"Second worker output")
+                        peer.send(b"\x11")
+                        assert peer.process.wait(timeout=8) == 0
+                    assert secret.encode() not in log.read_bytes()
+
+                await asyncio.to_thread(drive)
+    assert not (reader_home / ".local/share/wairu/journal").exists()
+
+
 async def test_read_only_swarm_terminal_copies_exact_council_drafts(tmp_path):
     pytest.importorskip("avui")
     from tests.unit.test_avui_app import run_terminal_case

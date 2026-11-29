@@ -419,11 +419,20 @@ class HostClient:
         limit=None, expected: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Read the verified receipt at one scoped turn sequence or conversation position."""
+        selected = UUID(turn_id).hex
+        if conversation:
+            scope = expected_scope = {"anchor_turn_id": selected, "position": coordinate}
+        else:
+            scope = {"turn_id": selected, "seq": coordinate}
+            expected_scope = {"turn_id": selected, "receipt": coordinate}
+        return await self._read_tool_receipt("turn.receipt", scope, expected_scope, coordinate,
+                                             output=output, offset=offset, limit=limit, expected=expected)
+
+    async def _read_tool_receipt(self, method, scope, expected_scope, coordinate, *, output, offset, limit, expected):
         from wairu.sessions.tool_inventory_receipts import TOOL_OUTPUT_PAGE, TOOL_OUTPUT_PAGE_MAX
 
-        if "turn.receipt" not in self.hello["capabilities"]:
+        if method not in self.hello["capabilities"]:
             raise HostConnectionError("Tool receipt inspection is unavailable on this host")
-        selected = UUID(turn_id).hex
         if type(coordinate) is not int or not 1 <= coordinate < 2**63:
             raise ValueError("Tool receipt coordinate must be a positive journal cursor")
         if not output and (offset or limit is not None):
@@ -432,16 +441,17 @@ class HostClient:
         if (type(offset) is not int or not 0 <= offset < 2**63
                 or type(limit) is not int or not 1 <= limit <= TOOL_OUTPUT_PAGE_MAX):
             raise ValueError("Tool receipt output range is outside the supported bounds")
-        scope = {"anchor_turn_id": selected, "position": coordinate} if conversation else {"turn_id": selected, "seq": coordinate}
         page_options = {"output": True, "offset": offset, "limit": limit} if output else {}
-        report = await self.call("turn.receipt", **scope, **page_options)
+        report = await self.call(method, **scope, **page_options)
         turn, receipt, links = report.get("turn_id"), report.get("receipt"), report.get("receipts")
         if (report.get("schema") != "wairu.tool.result.v1" or not isinstance(turn, str) or not _HANDLE.fullmatch(turn)
                 or type(receipt) is not int or receipt < 1 or not isinstance(links, dict)
                 or type(links.get("result")) is not int or links["result"] != receipt
-                or (conversation and (report.get("anchor_turn_id") != selected or type(report.get("position")) is not int
-                                      or report["position"] != coordinate))
-                or (not conversation and (turn, receipt) != (selected, coordinate))
+                or type(report.get("proposal_sequence")) is not int or not 1 <= report["proposal_sequence"] < receipt
+                or type(report.get("tool_call")) is not int or report["tool_call"] < 1
+                or any(not isinstance(report.get(key), str) for key in ("tool", "state"))
+                or any(type(report.get(key)) is not type(value) or report[key] != value
+                       for key, value in expected_scope.items())
                 or ("output" in report) is not output):
             raise HostConnectionError("The host returned a different tool receipt")
         if output:
@@ -459,6 +469,7 @@ class HostClient:
                     or (len(text) == length and hashlib.sha256(text.encode()).hexdigest() != digest)):
                 raise HostConnectionError("Invalid tool result output range")
         if expected is not None and ((turn, receipt) != (expected["turn_id"], expected["receipt"])
+                                     or report.get("worker") != expected.get("worker")
                                      or (output and "output" in expected and
                                          expected["output"]["text_sha256"] != report["output"]["text_sha256"])):
             raise HostConnectionError("Tool result differs from the original receipt")
@@ -918,6 +929,21 @@ class HostClient:
                 or ("stop_requests" in report and not isinstance(report["stop_requests"], list))
                 or any(not isinstance(report.get(key), list) for key in ("batch_events", "worker_events"))):
             raise HostConnectionError("The host returned a different swarm timeline")
+        return report
+
+    async def read_swarm_tool_receipt(self, batch_id: str, turn_id: str, sequence: int, *, output=False, offset=0,
+                                      limit=None, expected: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Read one tool result in an admitted worker stream of this batch."""
+        batch, turn = UUID(batch_id).hex, UUID(turn_id).hex
+        report = await self._read_tool_receipt(
+            "swarm.receipt", {"batch_id": batch, "turn_id": turn, "seq": sequence},
+            {"turn_id": turn, "receipt": sequence}, sequence, output=output, offset=offset, limit=limit, expected=expected,
+        )
+        worker = report.get("worker")
+        if (not isinstance(worker, dict) or worker.keys() != {"batch", "member", "origin", "iteration"}
+                or worker["batch"] != batch or any(type(worker[key]) is not int for key in ("member", "origin", "iteration"))
+                or worker["member"] < 1 or worker["origin"] < 1 or worker["iteration"] < 0):
+            raise HostConnectionError("The host returned a different worker receipt")
         return report
 
     async def read_swarm_timeline_inbox(self, batch_id, event, receipt):

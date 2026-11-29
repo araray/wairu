@@ -95,6 +95,7 @@ _WORKER_MESSAGES = ("swarm.address", "swarm.steer", "swarm.wake")
 _TREE = "swarm.tree"
 _TIMELINE = "swarm.timeline"
 _TIMELINE_INBOX = "swarm.timeline.inbox"
+_TOOL_RECEIPT = "swarm.receipt"
 _USAGE = "swarm.usage"
 _USAGE_ROW_LIMIT = 512
 _READ_PAGE = "swarm.reads"
@@ -606,7 +607,7 @@ class SwarmInspector(AgentTaskActionService):
             self.read_error = True
             if field:
                 self._unconfirmed[key] = command_id
-            message = "Shared host disconnected" if method in (_TREE, _TIMELINE, _TIMELINE_INBOX, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
+            message = "Shared host disconnected" if method in (_TREE, _TIMELINE, _TIMELINE_INBOX, _TOOL_RECEIPT, _USAGE, _WAKE_HISTORY, WORKER_MESSAGE_HISTORY, _PEER_PREVIEW, _PEER_CANDIDATES,
                                                                _READ_PAGE, _READ_EVIDENCE, SWARM_LIVE, SWARM_RESULT_READ, SWARM_DIFF_READ) else (
                 "Shared host disconnected · action outcome unconfirmed"
             )
@@ -628,6 +629,12 @@ class SwarmInspector(AgentTaskActionService):
         from wairu.sessions.swarm_timeline import read_timeline_inbox_text
 
         return await asyncio.to_thread(read_timeline_inbox_text, self.journal, self.workspace, batch, event, receipt)
+
+    async def _read_tool_receipt(self, batch, turn, sequence, *, offset, expected):
+        return await self._action(_TOOL_RECEIPT, {
+            "batch_id": batch, "turn_id": turn, "sequence": sequence, "output": True,
+            "offset": offset, "expected": expected,
+        })
 
     async def _open_inspection(self, method, done, member, *, result=None):
         from wairu.sessions.swarm_timeline import inspect_swarm_timeline, swarm_result_event_index
@@ -654,6 +661,7 @@ class SwarmInspector(AgentTaskActionService):
                 return_label="Return to result" if result is not None else "Return to roster",
                 tree_loader=self._read_tree if method == _TREE else None,
                 inbox_reader=self._read_timeline_inbox if self._permits(_TIMELINE_INBOX) else None,
+                tool_reader=self._read_tool_receipt if self.connection is not None and self._permits(_TOOL_RECEIPT) else None,
                 capture_scope=(self.journal, self.workspace) if self.connection is None else None,
             )
             tree.mount(self.surface, view)

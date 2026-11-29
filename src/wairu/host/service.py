@@ -114,7 +114,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "question.pending", "question.read",
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
-         "swarm.list", "swarm.tree", "swarm.timeline", "swarm.timeline.page", "swarm.timeline.inbox",
+         "swarm.list", "swarm.tree", "swarm.timeline", "swarm.timeline.page", "swarm.timeline.inbox", "swarm.receipt",
          "swarm.read", SWARM_RESULT_READ, SWARM_DIFF_READ, SWARM_DIFF_PAGE,
          "swarm.retry.status", "swarm.usage", "swarm.usage.page",
          "swarm.address", "swarm.steer.status", WORKER_MESSAGE_HISTORY,
@@ -180,6 +180,16 @@ def _boolean(value, name):
     if type(value) is not bool:
         raise HostError("invalid_params", f"{name} must be a boolean")
     return value
+
+
+def _receipt_output_options(params):
+    from wairu.sessions.tool_inventory_receipts import TOOL_OUTPUT_PAGE, TOOL_OUTPUT_PAGE_MAX
+
+    output = _boolean(params.get("output", False), "output")
+    if not output and {"offset", "limit"} & params.keys():
+        raise HostError("invalid_params", "Select output before requesting a page")
+    return dict(output=output, offset=_number(params.get("offset", 0), "offset", 0),
+                limit=_number(params.get("limit", TOOL_OUTPUT_PAGE), "limit", 1, TOOL_OUTPUT_PAGE_MAX))
 
 
 def _member_batch(value):
@@ -372,8 +382,6 @@ class HostService:
                     return {**page, identity: selected, index: coordinate} if conversation else page
             case "turn.receipt":
                 from wairu.sessions.tool_inventory_receipts import (
-                    TOOL_OUTPUT_PAGE,
-                    TOOL_OUTPUT_PAGE_MAX,
                     ToolReceiptNotFound,
                     read_tool_receipt,
                 )
@@ -383,17 +391,12 @@ class HostService:
                 require_fields(params, (identity, index), ("output", "offset", "limit"))
                 selected = _stream_id(params[identity], identity)
                 coordinate = _number(params[index], index, 1)
-                output = _boolean(params.get("output", False), "output")
-                if not output and {"offset", "limit"} & params.keys():
-                    raise HostError("invalid_params", "Select output before requesting a page")
-                offset = _number(params.get("offset", 0), "offset", 0)
-                limit = _number(params.get("limit", TOOL_OUTPUT_PAGE), "limit", 1, TOOL_OUTPUT_PAGE_MAX)
+                options = _receipt_output_options(params)
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
                     turn, seq = text_source(db, self.workspace, selected, coordinate, conversation=conversation)
                     try:
-                        report = read_tool_receipt(self.journal, self.workspace, seq, turn_id=turn, output=output,
-                                                   offset=offset, limit=limit, db=db)
+                        report = read_tool_receipt(self.journal, self.workspace, seq, turn_id=turn, db=db, **options)
                     except ToolReceiptNotFound as exc:
                         raise HostError("not_found", str(exc)) from exc
                     return {**report, identity: selected, index: coordinate} if conversation else report
@@ -631,6 +634,19 @@ class HostService:
                 require_fields(params, ("snapshot_id", "offset"))
                 snapshot = _stream_id(params["snapshot_id"], "snapshot_id")
                 return self._view_page("swarm timeline", snapshot, _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
+            case "swarm.receipt":
+                from wairu.sessions.swarm_timeline import read_swarm_tool_receipt
+                from wairu.sessions.tool_inventory_receipts import ToolReceiptNotFound
+
+                require_fields(params, ("batch_id", "turn_id", "seq"), ("output", "offset", "limit"))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                turn = _stream_id(params["turn_id"], "turn_id")
+                seq = _number(params["seq"], "seq", 1)
+                options = _receipt_output_options(params)
+                try:
+                    return read_swarm_tool_receipt(self.journal, self.workspace, batch, turn, seq, **options)
+                except ToolReceiptNotFound as exc:
+                    raise HostError("not_found", str(exc)) from exc
             case "swarm.timeline.inbox":
                 require_fields(params, ("batch_id", "member", "turn_id", "at", "receipt", "expected"), ("handoff",))
                 batch = _stream_id(params["batch_id"], "batch_id")

@@ -1,12 +1,11 @@
 """Read saved edit receipts as they stood at one worker result."""
 
-from dataclasses import replace
 from pathlib import Path
 
 from wairu.sessions.journal import UninitializedJournal
-from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader, swarm_worker_turns
+from wairu.sessions.swarm_timeline import replay_worker_turn, swarm_batch_events, swarm_reader, swarm_worker_turns
 from wairu.sessions.swarm_view import WorkerResultRef
-from wairu.sessions.swarm_worktrees import WorkerCheckout, member_worktrees
+from wairu.sessions.swarm_worktrees import member_worktrees
 from wairu.sessions.turn_diff import format_turn_diff, select_edit_page, turn_edit_entries
 
 SWARM_DIFF_READ = "swarm.diff"
@@ -43,13 +42,7 @@ def _edit_snapshot(journal, workspace, batch, member, generation, receipt):
                 through = db.execute("SELECT max(seq) FROM events WHERE stream=? AND rowid<?", (stream, cutoff)).fetchone()[0]
                 if through is None:
                     continue
-                worker = replace(worker, generation=ref.generation, checkout=WorkerCheckout(None, binding),
-                                 steering=bool(opening.get("guarded_inputs") or (
-                                     opening.get("worker_checkpoint") and opening.get("steering") == 1
-                                 )),
-                                 peer_effects=bool(opening.get("guarded_peer_effects")),
-                                 compaction=opening.get("worker_compaction"))
-                turn = worker.turn(iteration)
+                turn = replay_worker_turn(worker, iteration, opening, ref.generation)
                 turn.load_in(db, through=through)
                 edits.extend(({**entry, "turn_id": stream, "iteration": iteration}, diff)
                              for entry, diff in turn_edit_entries(turn, offset=len(edits)))

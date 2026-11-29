@@ -3021,6 +3021,20 @@ unconfirmed. This view works without a trace capture. Select a request in AVUI
 and press `r` to open the exact saved message. Attached AVUI can read it from
 the workspace's shared host.
 
+Select a **Tool result recorded** row in AVUI and press **F5** to open the
+redacted saved output. **F5** advances a page, **F6** goes back a page, and
+**Esc** returns to the selected timeline row. From the shell, use the full
+worker turn ID and journal number on the result row.
+
+```sh
+wairu swarm receipt BATCH_ID WORKER_TURN_ID SEQUENCE
+wairu swarm receipt BATCH_ID WORKER_TURN_ID SEQUENCE --socket PATH --output
+```
+
+The first command shows the tool's outcome and linked receipts. Use
+`--offset` with `--output` to continue at the displayed character offset.
+The address keeps pointing to the original result after a retry or restart.
+
 For richer provider and prepared-input traces, add `--trace-workers` to a
 recorded or resumed lite run with an existing `--trace-dir`. Use `--trace-http`
 to include native exchange metadata. Use `--trace-worker-http-bodies MINUTES`

@@ -3940,6 +3940,7 @@ async def test_recorded_swarm_worker_runs_reads_in_parallel_and_recovers(
     from threading import Event
 
     from wairu.sessions.swarm_retry import needs_replay_authority, select_retry_members
+    from wairu.sessions.swarm_timeline import read_swarm_tool_receipt
     from wairu.sessions.swarm_submissions import OperatorSubmission, operator_parent
     from wairu.sessions.swarm_view import project_swarm_view, read_swarm_roster
 
@@ -4049,6 +4050,9 @@ async def test_recorded_swarm_worker_runs_reads_in_parallel_and_recovers(
         assert sorted(model_requests()) == ["deepseek-fixture", "kimi-fixture"]
         assert all(row["body"]["proof"] == {"local_read": True}
                    for row in journal.events(workspace, "swarm-turn", turn_id) if row["kind"] == "effect.started")
+        [settled] = [row["seq"] for row in journal.events(workspace, "swarm-turn", turn_id) if row["kind"] == "tool.result"]
+        saved = read_swarm_tool_receipt(journal, workspace, submission.batch, turn_id, settled, output=True)
+        assert saved["state"] == "succeeded" and saved["worker"]["origin"] == 1
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -4079,6 +4083,11 @@ async def test_recorded_swarm_worker_runs_reads_in_parallel_and_recovers(
         member = next(member for member in resumed["members"] if member["item"] == "two files")
         assert reads == {paths[0]: 2, paths[1]: 1 if fast_tool == "read_file_lines" else 2}
         assert tool_results(turn_id) == [paths[1], paths[0]]
+        assert read_swarm_tool_receipt(journal, workspace, submission.batch, turn_id, settled, output=True) == saved
+        [later] = [row["seq"] for row in journal.events(workspace, "swarm-turn", turn_id)
+                   if row["kind"] == "tool.result" and row["seq"] != settled]
+        resumed_receipt = read_swarm_tool_receipt(journal, workspace, submission.batch, turn_id, later)
+        assert resumed_receipt["worker"] == saved["worker"] and resumed_receipt["receipt"] == later
         if stale:
             assert not member["ok"] and "worker_source_changed" in member["error"]
         else:

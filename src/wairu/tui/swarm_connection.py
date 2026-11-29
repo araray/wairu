@@ -59,6 +59,8 @@ class SwarmConnection:
                     return await self._client.read_swarm_timeline(**params)
                 if method == "swarm.timeline.inbox":
                     return await self._client.read_swarm_timeline_inbox(**params)
+                if method == "swarm.receipt":
+                    return await self._client.read_swarm_tool_receipt(**params)
                 return await self._client.call(method, **params)
             except OSError:
                 await self._close()

@@ -6,10 +6,12 @@ import json
 import shlex
 import sqlite3
 from collections import defaultdict
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import UUID
 
-from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest, default_journal
+from wairu.sessions.journal import JournalWriter, SessionJournal, UninitializedJournal, contract_digest, default_journal
 from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in, provider_summary
 from wairu.sessions.swarm_continuations import continuation_records
 from wairu.sessions.swarm_control import member_stops_in
@@ -19,8 +21,9 @@ from wairu.sessions.swarm_nested import nested_child_in, nested_parent_start
 from wairu.sessions.swarm_parent import coding_parent_start, workflow_parent_start
 from wairu.sessions.swarm_roles import manifest_roles
 from wairu.sessions.swarm_routes import manifest_routes
-from wairu.sessions.swarm_streams import GUARDED_WAKE_INPUTS, RecordedWorker
-from wairu.sessions.swarm_worktrees import member_worktrees
+from wairu.sessions.swarm_streams import GUARDED_PEER_EFFECTS, GUARDED_WAKE_INPUTS, GUARDED_WORKER_INPUTS, RecordedWorker
+from wairu.sessions.swarm_worktrees import WorkerCheckout, member_worktrees
+from wairu.sessions.tool_inventory_receipts import TOOL_OUTPUT_PAGE, ToolReceiptNotFound, read_tool_receipt_in
 from wairu.sessions.trace_timeline import (
     format_timeline_capture,
     format_timeline_entry,
@@ -227,6 +230,48 @@ def _request_admission(starts, worker, body):
     if start.get("origin") != worker.origin:
         raise ValueError("Worker request is outside its admitted generation")
     return start
+
+
+def replay_worker_turn(worker, iteration, manifest, generation):
+    """Restore the recorded worker policy for a journal read without opening its checkout."""
+    worktrees = member_worktrees(manifest)
+    binding = worktrees[worker.member - 1] if worktrees else None
+    roles = manifest_roles(manifest)
+    role = roles[worker.member - 1] if roles else None
+    parent = manifest.get("parent_effect") or {}
+    return replace(
+        worker, generation=generation, checkout=WorkerCheckout(None, binding) if binding else None,
+        steering=manifest.get("guarded_inputs") == GUARDED_WORKER_INPUTS or bool(
+            manifest.get("worker_checkpoint") and manifest.get("steering") == 1
+        ),
+        peer_effects=manifest.get("guarded_peer_effects") == GUARDED_PEER_EFFECTS,
+        compaction=manifest.get("worker_compaction"), nested_reviewers=manifest.get("nested_reviewers"),
+        nested_depth=manifest.get("nested_depth"), nested_parent=parent if "root_batch" in parent else None,
+        role_reader_tools=tuple(role["reader_tools"]) if role and "reader_tools" in role else None,
+    ).turn(iteration)
+
+
+def read_swarm_tool_receipt(journal, workspace, batch, turn_id, sequence, *, output=False, offset=0, limit=TOOL_OUTPUT_PAGE):
+    """Read a worker's exact native tool result in its original batch."""
+    batch, turn_id = UUID(batch).hex, UUID(turn_id).hex
+    try:
+        with journal.transaction() as db:
+            db.execute("BEGIN")
+            owner = swarm_reader(journal, db, workspace, batch)
+            _, manifest, _, starts = swarm_batch_events(db, owner, None)
+            turns = swarm_worker_turns(journal, db, owner, manifest, starts, None, {}, turn_id=turn_id)
+            if not turns:
+                raise ToolReceiptNotFound("No matching recorded worker turn in this swarm.")
+            [(member, origin, iteration, _, _, worker)] = turns
+            generation = max(g for (m, g), start in starts.items() if m == member and start.get("origin") == origin)
+            turn = replay_worker_turn(worker, iteration, manifest, generation)
+            result = read_tool_receipt_in(db, turn, sequence, output=output, offset=offset, limit=limit)
+            for row in db.execute("SELECT body FROM events WHERE stream=? AND kind='attempt.started' AND seq<=?",
+                                  (turn_id, sequence)):
+                _request_admission(starts, worker, json.loads(row["body"]))
+            return {**result, "worker": {"batch": batch, "member": member, "origin": origin, "iteration": iteration}}
+    except (FileNotFoundError, UninitializedJournal):
+        raise ToolReceiptNotFound("No recorded swarm journal in this workspace.") from None
 
 
 def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
@@ -650,6 +695,8 @@ def format_swarm_worker_entry(entry):
     text = format_timeline_entry(entry)
     heading, sep, details = text.partition("\n")
     prefix = f"Member {entry['member']} · origin {entry['origin']} · iteration {entry['iteration']}"
+    if entry["kind"] == "tool.result":
+        details += ("\n" if details else "") + f"  Worker turn {entry['turn_id']}"
     if "generation" in entry:
         details += ("\n" if details else "") + f"  Generation {entry['generation']} · batch start #{entry['batch_start_sequence']}"
     if "nested_batch" in entry:

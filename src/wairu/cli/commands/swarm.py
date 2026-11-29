@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import shlex
 import sqlite3
 import uuid
 from pathlib import Path
@@ -781,6 +782,46 @@ def timeline(
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(format_swarm_timeline(report) if tree else json.dumps(report, indent=2))
+
+
+@app.command("receipt")
+def tool_receipt(
+    batch_id: str,
+    turn_id: str = typer.Argument(..., help="Full worker turn ID from the swarm timeline."),
+    sequence: int = typer.Argument(..., min=1, help="Tool result receipt in that worker turn."),
+    output: bool = typer.Option(False, "--output", help="Include redacted saved output."),
+    offset: int | None = typer.Option(None, "--offset", min=0, help="Start at this output character offset."),
+    limit: int | None = typer.Option(None, "--limit", min=1, help="Maximum characters of redacted output."),
+    json_output: bool = typer.Option(False, "--json"),
+    socket_path: Path | None = typer.Option(None, "--socket", help="Read from a shared local host."),
+) -> None:
+    """Open a settled tool result from one recorded swarm worker turn."""
+    from wairu.sessions.swarm_timeline import read_swarm_tool_receipt
+    from wairu.sessions.tool_inventory_receipts import TOOL_OUTPUT_PAGE, format_tool_receipt
+
+    if not output and (offset is not None or limit is not None):
+        raise typer.BadParameter("Use --output with --offset or --limit.")
+    command = "wairu swarm receipt"
+    workspace = Path.cwd().resolve()
+    try:
+        if socket_path is None:
+            report = read_swarm_tool_receipt(default_journal(), str(workspace), batch_id, turn_id, sequence, output=output,
+                                             offset=offset or 0, limit=limit if limit is not None else TOOL_OUTPUT_PAGE)
+        else:
+            from wairu.host.client import attach_host
+
+            async def read_attached():
+                async with attach_host(socket_path, workspace=workspace) as client:
+                    return await client.read_swarm_tool_receipt(batch_id, turn_id, sequence, output=output,
+                                                                offset=offset or 0, limit=limit)
+
+            report = asyncio.run(read_attached())
+            command += f" --socket {shlex.quote(str(socket_path))}"
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    coordinate = f"{report['worker']['batch']} {report['turn_id']} {sequence}"
+    typer.echo(json.dumps(report, ensure_ascii=False) if json_output else
+               format_tool_receipt(report, command=command, coordinate=coordinate))
 
 
 @app.command("lineage")

@@ -413,12 +413,7 @@ def read_tool_receipt(journal, workspace, sequence, *, turn_id=None, parent=None
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.conversation_index import INTERACTIVE_TURN
     from wairu.sessions.journal import UninitializedJournal
-    from wairu.sessions.session_redaction import redact_known_secrets
 
-    if type(sequence) is not int or not 1 <= sequence < 2**63:
-        raise ValueError("Enter a positive tool result receipt number.")
-    if type(offset) is not int or type(limit) is not int or not 0 <= offset < 2**63 or not 1 <= limit <= TOOL_OUTPUT_PAGE_MAX:
-        raise ValueError(f"Use a nonnegative output offset and a limit between 1 and {TOOL_OUTPUT_PAGE_MAX:,}.")
     prefix = _receipt_turn_id(turn_id)
     if prefix is None and parent is None:
         raise ValueError("Enter a recorded turn ID.")
@@ -440,31 +435,42 @@ def read_tool_receipt(journal, workspace, sequence, *, turn_id=None, parent=None
                 raise ValueError("The turn prefix matches multiple turns. Use a longer prefix.")
             stream = streams[0]
             turn = CodingReceipts(journal, workspace, stream["id"], parent=stream["parent"])
-            selected = connection.execute(
-                "SELECT kind, body, digest FROM events WHERE stream=? AND seq=? AND kind='tool.result'", (turn.id, sequence),
-            ).fetchone()
-            if selected is None:
-                raise ToolReceiptNotFound(f"Receipt #{sequence} is not a tool result in turn {turn.id}.")
-            _event_body(selected, label="tool result")
-            turn.load_in(connection, through=sequence)
-            matched = _tool_result_call(turn, sequence)
-            if matched is None:
-                raise ToolReceiptNotFound(f"Receipt #{sequence} is not a tool result in turn {turn.id}.")
-            step, ordinal, call = matched
-            record = _call_record(turn, step, call, live=False, ended=_ended(turn))
-            record["tool"] = redact_known_secrets(record["tool"])
-            linked = {turn.step_sequences[step], *record["receipts"].values()} - {sequence}
-            rows = connection.execute(
-                "SELECT kind, body, digest FROM events WHERE stream=? AND seq IN (SELECT value FROM json_each(?))",
-                (turn.id, json.dumps(sorted(linked))),
-            ).fetchall()
-            if len(rows) != len(linked):
-                raise ValueError("A linked tool receipt is missing.")
-            for event in rows:
-                _event_body(event, label="linked tool")
-            _add_tool_timings(connection, turn.id, [record])
+            return read_tool_receipt_in(connection, turn, sequence, output=output, offset=offset, limit=limit)
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError(f"No matching recorded turn in this {scope}.") from None
+
+
+def read_tool_receipt_in(db, turn, sequence, *, output=False, offset=0, limit=TOOL_OUTPUT_PAGE):
+    """Verify and project a result inside the snapshot that resolved its turn."""
+    from wairu.sessions.session_redaction import redact_known_secrets
+
+    if type(sequence) is not int or not 1 <= sequence < 2**63:
+        raise ValueError("Enter a positive tool result receipt number.")
+    if type(offset) is not int or type(limit) is not int or not 0 <= offset < 2**63 or not 1 <= limit <= TOOL_OUTPUT_PAGE_MAX:
+        raise ValueError(f"Use a nonnegative output offset and a limit between 1 and {TOOL_OUTPUT_PAGE_MAX:,}.")
+    selected = db.execute(
+        "SELECT kind, body, digest FROM events WHERE stream=? AND seq=? AND kind='tool.result'", (turn.id, sequence),
+    ).fetchone()
+    if selected is None:
+        raise ToolReceiptNotFound(f"Receipt #{sequence} is not a tool result in turn {turn.id}.")
+    _event_body(selected, label="tool result")
+    turn.load_in(db, through=sequence)
+    matched = _tool_result_call(turn, sequence)
+    if matched is None:
+        raise ToolReceiptNotFound(f"Receipt #{sequence} is not a tool result in turn {turn.id}.")
+    step, ordinal, call = matched
+    record = _call_record(turn, step, call, live=False, ended=_ended(turn))
+    record["tool"] = redact_known_secrets(record["tool"])
+    linked = {turn.step_sequences[step], *record["receipts"].values()} - {sequence}
+    rows = db.execute(
+        "SELECT kind, body, digest FROM events WHERE stream=? AND seq IN (SELECT value FROM json_each(?))",
+        (turn.id, json.dumps(sorted(linked))),
+    ).fetchall()
+    if len(rows) != len(linked):
+        raise ValueError("A linked tool receipt is missing.")
+    for event in rows:
+        _event_body(event, label="linked tool")
+    _add_tool_timings(db, turn.id, [record])
     report = {"schema": "wairu.tool.result.v1", "turn_id": turn.id, "receipt": sequence,
               "proposal_sequence": turn.step_sequences[step], "tool_call": ordinal, **record}
     if output:
@@ -501,6 +507,8 @@ def format_tool_receipt(report, *, command="/tools receipt", coordinate=None):
     receipt, turn = report["receipt"], report["turn_id"]
     lines = [f"Tool result receipt #{receipt} · turn {turn}",
              f"{report['tool']} · {report['state']} · proposal #{report['proposal_sequence']} · call {report['tool_call']}"]
+    if worker := report.get("worker"):
+        lines.insert(1, f"Member {worker['member']} · origin {worker['origin']} · iteration {worker['iteration']}")
     for key, label in (("approval_request", "Approval request"), ("approval_decision", "Approval decision"),
                        ("effect_start", "Effect started")):
         if key in report["receipts"]:
@@ -512,7 +520,9 @@ def format_tool_receipt(report, *, command="/tools receipt", coordinate=None):
         lines.append("Shell · " + shell_exit_label(report))
     if error := report.get("error_code"):
         lines.append("Error · " + error.replace("_", " "))
-    if coordinate is not None:
+    if not command:
+        open_output = None
+    elif coordinate is not None:
         open_output = f"{command} {coordinate} --output"
     elif command.startswith("/"):
         open_output = f"{command} {receipt} --turn {turn[:8]} --output"
@@ -520,9 +530,9 @@ def format_tool_receipt(report, *, command="/tools receipt", coordinate=None):
         open_output = f"{command} {turn} {receipt} --output"
     if page := report.get("output"):
         lines.extend([f"Redacted output · [{page['offset']}, {page['end']}) of {page['length']} characters", page["text"]])
-        if page["next_offset"] is not None:
+        if open_output and page["next_offset"] is not None:
             page_size = f" --limit {page['limit']}" if page["limit"] != TOOL_OUTPUT_PAGE else ""
             lines.append(f"Next page · {open_output} --offset {page['next_offset']}{page_size}")
-    else:
+    elif open_output:
         lines.append(open_output)
     return "\n".join(lines)

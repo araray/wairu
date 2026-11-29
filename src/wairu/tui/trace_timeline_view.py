@@ -13,11 +13,13 @@ from avui.widgets import Label, Stack, TextBuffer, TextView, TextWrap
 from wairu.sessions.swarm_lineage import format_lineage_row, swarm_lineage_title
 from wairu.sessions.swarm_timeline import (
     format_swarm_event,
+    read_swarm_tool_receipt,
     swarm_event_count,
     swarm_timeline_title,
 )
 from wairu.sessions.swarm_tree import SCHEMA as SWARM_TREE_SCHEMA
 from wairu.sessions.swarm_tree import format_swarm_tree_row, swarm_tree_title
+from wairu.sessions.tool_inventory_receipts import format_tool_receipt
 from wairu.sessions.trace_timeline import (
     format_timeline_capture,
     format_timeline_entry,
@@ -31,7 +33,7 @@ _TIMELINE_KEYS = "↑↓ Choose · Enter inspect · Tab read · Esc close"
 
 class TraceTimelineView(Stack):
     def __init__(self, report, close, *, selected=None, return_label="Return to chat", tree_loader=None,
-                 inbox_reader=None, open_roster=None, refresh=None, capture_scope=None):
+                 inbox_reader=None, tool_reader=None, open_roster=None, refresh=None, capture_scope=None):
         self.report = report
         self.close = close
         self.return_label = return_label
@@ -50,6 +52,8 @@ class TraceTimelineView(Stack):
         self.inbox_selection = None
         self.inbox_open = False
         self.inbox_load = None
+        self.tool_reader = tool_reader
+        self.tool_target = self.tool_report = self.tool_load = None
         self.capture_scope = capture_scope
         self.capture_browser = None
         self.capture_load = None
@@ -115,6 +119,8 @@ class TraceTimelineView(Stack):
             self.tree_load.cancel()
         if self.inbox_load is not None:
             self.inbox_load.cancel()
+        if self.tool_load is not None:
+            self.tool_load.cancel()
         if self.refresh_task is not None:
             self.refresh_task.cancel()
         if self.capture_load is not None:
@@ -128,7 +134,26 @@ class TraceTimelineView(Stack):
         key = payload.get("key")
         shortcut = key or payload.get("text")
         if key in ("Esc", "Escape"):
-            self._close_inbox() if self.inbox_open else self.close()
+            if self.tool_target is not None:
+                self._close_tool()
+            elif self.inbox_open:
+                self._close_inbox()
+            else:
+                self.close()
+        elif self.tool_target is not None:
+            if key not in ("F5", "F6"):
+                return
+            if self.tool_load is None and self.tool_report is not None:
+                page = self.tool_report["output"]
+                offset = page["next_offset"] if key == "F5" else max(0, page["offset"] - page["limit"])
+                if offset is not None and offset != page["offset"]:
+                    self.tool_load = asyncio.create_task(self._read_tool(offset))
+        elif key == "F5" and not self.inbox_open:
+            target = self._tool_at(self.selection.cursor_key)
+            if target is None:
+                return
+            self.tool_target = target
+            self.tool_load = asyncio.create_task(self._read_tool(0))
         elif key == "F4" and not self.inbox_open and self.capture_load is None:
             target = self._capture_target(self.selection.cursor_key)
             if target is None:
@@ -210,6 +235,69 @@ class TraceTimelineView(Stack):
             evidence = event.get("archived_inputs") or event.get("inbox_delivery")
             if evidence and (receipts := evidence.get("entries")):
                 return report["batch_id"], event, receipts
+
+    def _tool_at(self, key):
+        if (not (self.swarm or self.lineage) or (self.tool_reader is None and self.capture_scope is None)
+                or type(key) is not int):
+            return None
+        index = key - len(self.report["captures"])
+        if index < 0:
+            return None
+        if self.lineage:
+            report, index = self._lineage_at(index)
+            index -= 1
+        else:
+            report = self.report
+        if (event := self._worker_at(report, index)) is not None and event["kind"] == "tool.result":
+            return key, report["batch_id"], event
+
+    async def _read_tool(self, offset):
+        from wairu.repl.commands import _escape_terminal_controls
+
+        task = asyncio.current_task()
+        _, batch, event = self.tool_target
+        turn, sequence = event["turn_id"], event["sequence"]
+        expected = self.tool_report
+        self.instructions.set_text("Reading tool output · Esc return to timeline")
+        try:
+            if self.tool_reader is not None:
+                report = await self.tool_reader(batch, turn, sequence, offset=offset, expected=expected)
+            else:
+                journal, workspace = self.capture_scope
+                report = await asyncio.to_thread(read_swarm_tool_receipt, journal, workspace, batch, turn, sequence,
+                                                 output=True, offset=offset)
+            worker = {"batch": batch, **{key: event[key] for key in ("member", "origin", "iteration")}}
+            page = report["output"]
+            if (report["worker"] != worker or (report["turn_id"], report["receipt"]) != (turn, sequence)
+                    or (expected and page["text_sha256"] != expected["output"]["text_sha256"])):
+                raise ValueError("Saved tool output differs from the selected receipt")
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            self.details.set_text(_escape_terminal_controls(str(exc)))
+            self.instructions.set_text("Esc return to timeline")
+        else:
+            self.tool_report = report
+            keys = ["F5 Next page"] if page["next_offset"] is not None else []
+            if page["offset"]:
+                keys.append("F6 Previous page")
+            self.instructions.set_text(" · ".join([*keys, "Esc return to timeline"]))
+            self.details.set_text(format_tool_receipt(report, command=None))
+            if self.tree is not None:
+                self.tree.focus_manager.request_focus(self.details, "read-worker-tool-output")
+        finally:
+            if self.tool_load is task:
+                self.details.scroll_to_line(0)
+                self.tool_load = None
+
+    def _clear_tool(self):
+        if self.tool_load is not None:
+            self.tool_load.cancel()
+        self.tool_target = self.tool_report = self.tool_load = None
+
+    def _close_tool(self):
+        index = self.tool_target[0]
+        self._select(index)
+        if self.tree is not None:
+            self.tree.focus_manager.request_focus(self.selection, "return-to-worker-timeline")
 
     def _capture_target(self, key):
         if not self.capture_scope or not (self.swarm or self.lineage or self.council) or type(key) is not int:
@@ -303,6 +391,8 @@ class TraceTimelineView(Stack):
         self.timeline.set_tracks([Length.cells(1), Length.cells(min(6, len(rows))), Length.cells(1), Length.fill()])
 
     def activate(self, key):
+        if self.tool_target is not None:
+            self._clear_tool()
         if self.inbox_open:
             if key == "back":
                 self._close_inbox()
@@ -324,6 +414,8 @@ class TraceTimelineView(Stack):
             keys = "R Open inbox · ↑↓ Choose · Enter inspect · Esc close" if inbox else self.timeline_keys
             if self._capture_target(key) is not None:
                 keys = "F4 Trace · " + keys
+            if self._tool_at(key) is not None:
+                keys = "F5 Tool output · " + keys
             self.instructions.set_text(keys)
             self.details.set_text(text)
             self.details.scroll_to_line(0)
