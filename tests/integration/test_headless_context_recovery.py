@@ -372,6 +372,7 @@ def _call(ident, name, arguments):
 ], indirect=["routes"])
 @pytest.mark.skipif("fork" not in multiprocessing.get_all_start_methods(), reason="requires POSIX process kill")
 def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, monkeypatch, mode, budgeted):
+    from llmcore.memory import context_builder
     from llmcore.memory.manager import MemoryManager
 
     config, calls = routes
@@ -400,7 +401,7 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     verifier = workspace / "verifier.py"
     needle = "BUILD-ERROR-42"
     match_offset = 6 + 6 * 750
-    report = "noise " * (1500 if exhausted else 950) if history else "noise " * 750 + needle + " noise" * 750
+    report = "noise " * 950 if history else "noise " * 750 + needle + " noise" * 750
     verifier.write_text(
         'import sys\n'
         'from pathlib import Path\n'
@@ -457,6 +458,17 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     record = JournalWriter.record
     context = multiprocessing.get_context("fork")
     reached = context.Event()
+    build_context = context_builder.build_context_payload
+
+    async def exclude_old_exchange(**kwargs):
+        # Give the rejected request a deliberately stricter history policy.
+        # llmcore will omit the whole exchange while the session retains it.
+        messages = kwargs["session"].messages
+        required = kwargs["required_tool_result_ids"]
+        if any(row.id in required and row.tool_call_id == rejected_id for row in messages):
+            [old_result] = [row for row in messages if row.tool_call_id == "verifier"]
+            kwargs["message_inclusion_map"] = {**(kwargs["message_inclusion_map"] or {}), old_result.id: False}
+        return await build_context(**kwargs)
 
     async def stop_before_retry(self, command, kind, body, **kwargs):
         sequence = await record(self, command, kind, body, **kwargs)
@@ -468,6 +480,8 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
 
     with monkeypatch.context() as cut:
         cut.setattr(JournalWriter, "record", stop_before_retry)
+        if exhausted:
+            cut.setattr(context_builder, "build_context_payload", exclude_old_exchange)
         host = context.Process(target=_invoke, args=(config, flags))
         host.start()
         try:
@@ -477,6 +491,13 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
                 host.kill()
             host.join(10)
     assert host.exitcode == -9
+    original_wires = json.loads(rejected_path.read_text())
+    assert all(contains_task(wire) for wire in original_wires)
+    before = original_wires[-1]
+    if exhausted:
+        assert any(row.get("tool_call_id") == "verifier" for row in original_wires[-2]["messages"])
+        assert not any(row.get("tool_call_id") == "verifier" for row in before["messages"])
+        assert before["messages"][-2]["tool_call_id"] == rejected_id
     reject = False
     [turn] = _command(["turn", "list"])
     ident = turn["id"]
@@ -490,12 +511,15 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     if scoped:
         rules.write_text("Review every source file.")
     frames = _invoke(config, resume, expected=1 if exhausted else 0)
-    original_wires = json.loads(rejected_path.read_text())
-    assert all(contains_task(wire) for wire in original_wires)
-    before = original_wires[-1]
     if exhausted:
-        assert not any(row.get("tool_call_id") == "verifier" for row in before["messages"])
         assert frames[-1]["state"] == "context_recovery_stopped" and not calls
+        status = _command(["turn", "show", ident])
+        stop = status["context_retry_stop"]
+        assert stop["not_sent"] and "did not shrink" in stop["reason"]
+        attempts = _command(["budget", "show", budget, "--attempts"])["attempts"]
+        assert len(attempts) == len(original_wires)
+        again = _invoke(config, resume, expected=1)
+        assert again[-1]["state"] == "context_recovery_stopped" and not calls
         assert (workspace / "checks").read_text() == "once\n"
         return
     assert frames[-1]["result"]["response"] == "Verified the workspace."
