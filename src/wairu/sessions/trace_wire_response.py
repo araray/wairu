@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 from wairu.sessions.trace_bodies import BODY_LIMIT, _load_http_body
 from wairu.sessions.trace_context import PUBLIC_TOOLS
+from wairu.sessions.trace_response_timing import response_timing
 from wairu.sessions.trace_wire_diff import _non_json, _selector, _unique_object
 
 WIRE_RESPONSE_USAGE = "Use trace wire-response FILE ATTEMPT.EXCHANGE [--host]."
@@ -79,6 +80,7 @@ class _ToolCall:
             self.name.append(name)
         if function.get("arguments") is not None:
             self.arguments.append(arguments)
+        return bool(identifier or name or arguments)
 
     def project(self):
         name = "".join(self.name)
@@ -106,7 +108,7 @@ class _Choice:
     def observe(self, row, message, frame, streamed):
         if not isinstance(message, dict):
             raise ValueError("Invalid Chat Completions message")
-        content, refusal = (_text(message, key).encode() for key in ("content", "refusal"))
+        content, refusal = (_text(message, key) for key in ("content", "refusal"))
         reasoning = _text(message, "reasoning_content") or _text(message, "reasoning")
         details = message.get("reasoning_details")
         finish = _text(row, "finish_reason")
@@ -115,8 +117,8 @@ class _Choice:
             sites = []
         if not isinstance(sites, list) or details is not None and not isinstance(details, list):
             raise ValueError("Invalid Chat Completions content")
-        self.content_bytes += len(content)
-        self.refusal_bytes += len(refusal)
+        self.content_bytes += len(content.encode())
+        self.refusal_bytes += len(refusal.encode())
         self.reasoning_bytes += len(reasoning.encode())
         self.reasoning_detail_items += len(details or ())
         if finish:
@@ -124,6 +126,7 @@ class _Choice:
             self.finish_count += 1
             self.finish_frame = frame
         seen = set()
+        proposed_tool = False
         for position, site in enumerate(sites):
             if not isinstance(site, dict):
                 raise ValueError("Invalid tool call site")
@@ -131,7 +134,10 @@ class _Choice:
             if index in seen:
                 raise ValueError("Duplicate tool call index in one response frame")
             seen.add(index)
-            self.tools.setdefault(index, _ToolCall(index, frame, frame)).observe(site, frame)
+            fragment = self.tools.setdefault(index, _ToolCall(index, frame, frame)).observe(site, frame)
+            proposed_tool |= fragment
+        text = bool(content.strip())
+        return bool(text or refusal.strip() or reasoning.strip() or details or proposed_tool), text
 
     def project(self):
         return {
@@ -143,41 +149,48 @@ class _Choice:
         }
 
 
-def _sse_events(text):
+def _sse_events(text, counters):
     """Yield complete data events and indicate an unterminated final data event."""
     data = []
     start = 0
+    offset = 0
     for ending in _LINE_BREAK.finditer(text):
         line = text[start:ending.start()]
+        offset += len(text[start:ending.end()].encode())
         start = ending.end()
         if not line:
             if data:
-                yield "\n".join(data), True
+                yield "\n".join(data), offset
                 data.clear()
             continue
+        if line.startswith(":"):
+            counters["comments"] += 1
         key, _, value = line.partition(":")
         if key == "data":
             data.append(value.removeprefix(" "))
     if data or text[start:].partition(":")[0] == "data":
-        yield None, False
+        yield None, None
 
 
-def _project(text, *, prefix=False):
+def _project(text, *, prefix=False, marks, bom=0):
     streamed = bool(re.search(r"(?:\A|\r|\n)data(?=[:\r\n]|\Z)", text))
     if prefix and not streamed:
         return {"state": "prefix"}
-    events = _sse_events(text) if streamed else ((text, True),)
+    counters = {"comments": 0}
+    events = _sse_events(text, counters) if streamed else ((text, 0),)
     choices = {}
     frames = usage_frames = error_frames = malformed_frames = done_frames = tool_sites = after_done = 0
     unfinished_event = recognized = False
-    for value, complete in events:
-        if not complete:
+    for value, offset in events:
+        if offset is None:
             unfinished_event = True
             break
         frames += 1
         if frames > _MAX_FRAMES:
             return {"state": "observation_limit"}
         after_done += bool(done_frames)
+        if streamed:
+            marks.setdefault("first_sse_data", offset + bom)
         if streamed and value == "[DONE]":
             done_frames += 1
             continue
@@ -198,6 +211,7 @@ def _project(text, *, prefix=False):
             if len(rows) > _MAX_CHOICES:
                 return {"state": "observation_limit"}
             seen = set()
+            has_payload = has_text = False
             for position, row in enumerate(rows):
                 if not isinstance(row, dict):
                     raise ValueError("Invalid completion choice")
@@ -213,19 +227,31 @@ def _project(text, *, prefix=False):
                     tool_sites += len(sites)
                     if tool_sites > _MAX_TOOL_SITES:
                         return {"state": "observation_limit"}
-                choice.observe(row, message, frames, streamed)
+                payload, visible = choice.observe(row, message, frames, streamed)
+                has_payload |= payload
+                has_text |= visible
+            if streamed and not done_frames and has_payload:
+                marks.setdefault("first_sse_payload", offset + bom)
+                if has_text:
+                    marks.setdefault("first_sse_text", offset + bom)
         except (ValueError, RecursionError):
             malformed_frames += 1
     if not recognized:
         return {"state": "unrecognized_format"}
     if sum(len(choice.tools) for choice in choices.values()) > _MAX_CALLS:
         return {"state": "observation_limit"}
+    framing = {"sse_comment_lines": counters["comments"]} if streamed else {}
+    if not streamed:
+        leading = len(text) - len(text.lstrip(" \t\r\n"))
+        marks["first_json_byte"] = leading + bom + 1
+        framing["leading_json_whitespace_bytes"] = leading
     return {
         "state": "readable", "format": "chat_completions_sse" if streamed else "chat_completions_json",
         "frames": frames, "usage_frames": usage_frames, "error_frames": error_frames,
         "malformed_frames": malformed_frames,
         **({"done_frames": done_frames, "after_done": after_done, "unfinished_event": unfinished_event}
            if streamed else {}),
+        **framing,
         "choices": [choice.project() for choice in choices.values()],
     }
 
@@ -251,7 +277,8 @@ def inspect_wire_response(path, selector, *, host=False):
     """Read a sealed private body or SSE prefix matched to its transport receipt."""
     attempt, exchange = _selector(selector, WIRE_RESPONSE_USAGE)
     receipt, data = _load_http_body(
-        path, attempt, exchange, "response", require_transport=True, **({"include_host": True} if host else {}),
+        path, attempt, exchange, "response", require_transport=True, include_response_timing=True,
+        **({"include_host": True} if host else {}),
     )
     report = {"schema": "wairu.trace.wire-response.v1", **{
         key: receipt[key] for key in ("attempt", "exchange", "state", "expires_at")
@@ -279,7 +306,13 @@ def inspect_wire_response(path, selector, *, host=False):
                 try:
                     decoder = codecs.getincrementaldecoder("utf-8-sig")()
                     text = decoder.decode(decoded, final=not prefix)
-                    projection = {"decoded_bytes": len(decoded), **_project(text, prefix=prefix)}
+                    marks = {}
+                    bom = 3 if decoded.startswith(codecs.BOM_UTF8) else 0
+                    projection = {"decoded_bytes": len(decoded), **_project(text, prefix=prefix, marks=marks, bom=bom)}
+                    if projection["state"] == "readable" and (timing := response_timing(
+                        data, encoding, len(decoded), marks, receipt.get("response_clock"),
+                    )):
+                        projection["response_timing"] = timing
                 except UnicodeError:
                     projection = {"state": "prefix" if prefix else "unrecognized_format"}
     if time.time() >= receipt["expires_at"]:
@@ -304,6 +337,8 @@ def format_wire_response(report):
 
 
 def _format_wire_body(report):
+    from wairu.sessions.journal import format_elapsed_us
+
     mode = "Chat Completions SSE" if "done_frames" in report else "Chat Completions JSON"
     lines = [f"{mode} · {report['decoded_bytes']} decoded bytes · frames {report['frames']}"]
     if report["content_encoding"] != "identity":
@@ -316,6 +351,20 @@ def _format_wire_body(report):
     if "done_frames" in report:
         lines.append(f"Done markers {report['done_frames']} · after done {report['after_done']} · "
                      f"unfinished event {'yes' if report['unfinished_event'] else 'no'}")
+        if count := report["sse_comment_lines"]:
+            lines.append(f"SSE comment lines · {count:,}")
+    elif count := report["leading_json_whitespace_bytes"]:
+        lines.append(f"Leading JSON whitespace · {count:,} bytes")
+    if timing := report.get("response_timing"):
+        for key, label in (
+            ("first_json_byte", "First JSON byte"),
+            ("first_sse_data", "First complete SSE data event"),
+            ("first_sse_payload", "First complete assistant payload"),
+            ("first_sse_text", "First complete text delta"),
+        ):
+            if interval := timing.get(key):
+                after, by = (format_elapsed_us(interval[name] // 1_000) for name in ("after_ns", "by_ns"))
+                lines.append(f"{label} · after {after}, by {by} from HTTP request")
     for choice in report["choices"]:
         lines.append(f"Choice {choice['index']} · {choice['finish_reason'] or 'no finish'} · "
                      f"{choice['content_bytes']} text bytes · {choice['reasoning_bytes']} reasoning bytes")

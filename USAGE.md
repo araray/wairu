@@ -4602,6 +4602,13 @@ the assembled arguments form a JSON object. An SSE finish reason and a
 `[DONE]` marker are separate observations. The report describes the
 provider's response.
 
+The response view counts leading JSON whitespace and SSE comment lines.
+When the retained body matches cumulative HTTP observations, the view
+brackets arrival relative to the HTTP request. Buffered replies show the
+first JSON byte. SSE replies show the first complete data event, assistant
+payload and text delta when present. Wider brackets reflect the spacing
+between transport samples.
+
 Add `--host` to link the selected route to its recorded model attempt in
 the current workspace. The view includes a group rejection or the
 admitted calls with their approval, effect and result receipts. It

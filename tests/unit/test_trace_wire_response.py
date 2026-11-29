@@ -3,6 +3,8 @@ import json
 import zlib
 from types import SimpleNamespace
 
+import pytest
+
 from wairu.sessions import trace_wire_response as wire
 
 
@@ -37,7 +39,9 @@ def test_wire_response_projects_interleaved_calls_and_distinguishes_stream_bound
     path = tmp_path / "capture.jsonl"
 
     def load(*args, **kwargs):
-        assert args == (path, "2", 1, "response") and kwargs == {"require_transport": True}
+        assert args == (path, "2", 1, "response") and kwargs == {
+            "require_transport": True, "include_response_timing": True,
+        }
         return {"attempt": 2, "exchange": 1, "state": "complete", "expires_at": float("inf"),
                 "content_encoding": "gzip", "outcome": "eof"}, data
 
@@ -48,6 +52,7 @@ def test_wire_response_projects_interleaved_calls_and_distinguishes_stream_bound
     assert report["format"] == "chat_completions_sse"
     assert report["done_frames"] == 1 and report["after_done"] == 0 and report["unfinished_event"]
     assert (report["usage_frames"], report["malformed_frames"], report["error_frames"]) == (1, 1, 1)
+    assert report["sse_comment_lines"] == 1 and "response_timing" not in report
     first, second = report["choices"]
     assert first["index"] == 1 and first["finish_reason"] == "error" and first["finish_count"] == 2
     assert first["reasoning_bytes"] == len("private thought")
@@ -90,3 +95,50 @@ def test_wire_response_checks_bounds_encoding_and_expiry(tmp_path, monkeypatch):
     monkeypatch.setattr(wire, "time", SimpleNamespace(time=lambda: 10))
     report = wire.inspect_wire_response(path, "1.1")
     assert report["state"] == "expired" and "body_bytes" not in report
+
+
+@pytest.mark.parametrize("encoding", ["identity", "gzip", "gzip-members", "deflate", "raw-deflate"])
+@pytest.mark.parametrize("streamed", [False, True], ids=["json", "sse"])
+def test_wire_response_separates_transport_progress_from_payload_arrival(tmp_path, monkeypatch, encoding, streamed):
+    if streamed:
+        chunks = [
+            b": private keepalive\r\n\r\n",
+            b'data: {"choices":[{"index":0,"delta":{"role":"assistant"}}]}\r\n\r\n',
+            b'data: {"choices":[{"index":0,"delta":{"reasoning":"private reason"}}]}\r\n\r\n',
+            'data: {"choices":[{"index":0,"delta":{"content":"é"}}]}\r\n'.encode(),
+            b"\r\ndata: [DONE]\r\n\r\n",
+        ]
+    else:
+        chunks = [b"\xef\xbb\xbf \r\n ", b" \t", b"{",
+                  '{"choices":[{"message":{"content":"é"}}]}'.encode()[1:], b"\n"]
+    if encoding == "identity":
+        encoded = chunks
+    elif encoding == "gzip-members":
+        encoded = [gzip.compress(chunk) + b"\0" for chunk in chunks]
+    else:
+        window = {"gzip": 31, "deflate": 15, "raw-deflate": -15}[encoding]
+        compressor = zlib.compressobj(wbits=window)
+        encoded = [compressor.compress(chunk) + compressor.flush(zlib.Z_SYNC_FLUSH) for chunk in chunks]
+        encoded[-1] += compressor.flush()
+    positions = [sum(map(len, encoded[:index])) for index in range(1, len(encoded) + 1)]
+    receipt = {
+        "attempt": 1, "exchange": 1, "state": "complete", "expires_at": float("inf"),
+        "content_encoding": encoding.replace("-members", "").removeprefix("raw-"),
+        "response_clock": {"request_ns": 100, "headers_ns": 105,
+                           "samples": list(zip(positions, [110, 150, 190, 200, 210], strict=True))},
+    }
+    monkeypatch.setattr(wire, "_load_http_body", lambda *_args, **_kwargs: (receipt, b"".join(encoded)))
+    report = wire.inspect_wire_response(tmp_path / "capture.jsonl", "1.1")
+    assert report["state"] == "readable"
+    if streamed:
+        assert report["sse_comment_lines"] == 1 and report["response_timing"] == {
+            "clock": "http_request", "samples": 5,
+            "first_sse_data": {"after_ns": 10, "by_ns": 50},
+            "first_sse_payload": {"after_ns": 50, "by_ns": 90},
+            "first_sse_text": {"after_ns": 100, "by_ns": 110},
+        }
+    else:
+        assert report["leading_json_whitespace_bytes"] == 6 and report["response_timing"] == {
+            "clock": "http_request", "samples": 5, "first_json_byte": {"after_ns": 50, "by_ns": 90},
+        }
+    assert "private" not in json.dumps(report)

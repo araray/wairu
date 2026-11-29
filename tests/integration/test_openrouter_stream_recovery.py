@@ -206,6 +206,10 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                     assert response["format"] == "chat_completions_sse" and response["done_frames"] == 1
                     assert (response["body_state"], response["outcome"]) in {("prefix", "closed"), ("complete", "eof")}
                     assert response["usage_frames"] == 1 and response["malformed_frames"] == 0
+                    timing = response["response_timing"]
+                    assert timing["clock"] == "http_request"
+                    assert timing["first_sse_data"]["by_ns"] <= timing["first_sse_payload"]["by_ns"]
+                    assert "first_sse_text" not in timing
                     [choice] = response["choices"]
                     assert choice["finish_reason"] == "tool_calls" and choice["finish_count"] == 2
                     assert choice["reasoning_detail_items"] == 1 and choice["content_bytes"] == 0

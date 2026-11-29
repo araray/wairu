@@ -454,7 +454,7 @@ def _read_direction(directory, name, direction, observed):
 
 
 def _load_http_body(path, selector, exchange, direction, *, expected_run=None, include_run=False,
-                    require_transport=False, include_host=False):
+                    require_transport=False, include_host=False, include_response_timing=False):
     starts = {}
     if include_host:
         from wairu.sessions.trace_links import model_start_link
@@ -500,6 +500,18 @@ def _load_http_body(path, selector, exchange, direction, *, expected_run=None, i
     ):
         return unavailable("transport_mismatch" if observed else "transport_unobserved")
     result.update(receipt)
+    if include_response_timing and observed and direction == "response":
+        request_time = observed["request"].get("elapsed_ns")
+        if request_time is not None:
+            response = observed["response"]
+            # The reader needs times and cumulative byte positions, never the
+            # request or the text of a response frame.
+            result["response_clock"] = {
+                "headers_ns": response.get("headers_elapsed_ns"),
+                "request_ns": request_time,
+                "samples": [(row["byte_count"], row["elapsed_ns"])
+                            for row in (*observed["samples"], response) if "byte_count" in row],
+            }
     if include_host and trace.get("turn_id") and (link := starts.get(attempt["attempt"])):
         result["host_start"] = {
             "turn_id": trace["turn_id"], "step": link["step"], "sequence": link["journal_seq"],
