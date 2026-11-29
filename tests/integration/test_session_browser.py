@@ -19,6 +19,7 @@ def test_installed_avui_reopens_recorded_display_while_provider_is_unavailable(t
 
     from tests.unit.test_session_history import add_turn
     from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.session_history import show_session
 
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -50,6 +51,15 @@ def test_installed_avui_reopens_recorded_display_while_provider_is_unavailable(t
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PROMPT_TOOLKIT_NO_CPR="1", OFFLINE_TRANSCRIPT_FIXTURE_KEY=key)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+
+        def settled_reply(peer, answer, count):
+            peer.terminal(answer.encode())
+            deadline = monotonic() + 8
+            while show_session(journal, str(workspace), "orchid", limit=0)["settled_turns"] < count:
+                assert peer.process.poll() is None and monotonic() < deadline
+                sleep(.02)
+
         profile = tmp_path / "wairu.toml"
         profile.write_text(profile.read_text().replace(
             f'api_key="{fixture.KEY}"', 'api_key_env_var="OFFLINE_TRANSCRIPT_FIXTURE_KEY"',
@@ -60,10 +70,9 @@ def test_installed_avui_reopens_recorded_display_while_provider_is_unavailable(t
             peer.terminal(b"Enter sends")
             peer.send(f"/model deepseek:{model} --effort max\r".encode())
             peer.terminal(f"Route selected · deepseek:{model} · effort max".encode())
-            for prompt, answer in zip((first, second), answers[:2], strict=True):
+            for count, (prompt, answer) in enumerate(zip((first, second), answers[:2], strict=True), start=1):
                 peer.send(prompt.encode() + b"\r")
-                peer.terminal(answer.encode())
-                peer.terminal(b"COMPLETE]")
+                settled_reply(peer, answer, count)
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
 
@@ -82,7 +91,6 @@ def test_installed_avui_reopens_recorded_display_while_provider_is_unavailable(t
         assert len(script.requests) == before
         profile.write_bytes(original_profile)
 
-        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         add_turn(journal, "newer", "An unrelated task", "Unrelated answer", workspace=str(workspace))
         del env["OFFLINE_TRANSCRIPT_FIXTURE_KEY"]
         result = subprocess.run([str(entry), "--config", str(profile), "session", "search", "orchid reply", "--turns"],
@@ -123,8 +131,7 @@ def test_installed_avui_reopens_recorded_display_while_provider_is_unavailable(t
             peer.send(key.encode() + b"\r")
             peer.terminal(f"Restored deepseek:{model}".encode())
             peer.send(third.encode() + b"\r")
-            peer.terminal(answers[2].encode())
-            peer.terminal(b"COMPLETE]")
+            settled_reply(peer, answers[2], 3)
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
 
