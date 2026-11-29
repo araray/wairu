@@ -8908,6 +8908,25 @@ JSON output is a single object:
 }
 ```
 
+### Use a named dotenv key for one headless launch
+
+```sh
+wairu-next --config profile.toml --model openrouter:z-ai/glm-5.3-flash \
+  --key-from-dotenv /path/to/private.env OPENROUTER_API_KEY_NEW \
+  --record-turn -p 'Verify the project and report the results.'
+```
+
+Select a configured provider with `--provider`, `--model INSTANCE:MODEL`,
+or `--route`. Wairu reads that one literal entry and uses it in memory
+for the selected provider and endpoint. The launch skips automatic dotenv
+discovery. It leaves the process environment and keyring unchanged. If the
+provider already has a key from the inherited environment or configuration,
+clear that source before using the flag.
+
+Use the same flag with `--resume-turn ID` to supply the key again for
+the recorded provider route. A completed turn can be replayed without
+opening the source file. The option applies to direct headless Lite routes.
+
 ### Preview the opening headless context
 
 Use `--preview-context` with a new Lite prompt to estimate the opening native

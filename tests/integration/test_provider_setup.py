@@ -2,6 +2,8 @@
 
 import json
 import os
+import shlex
+import signal
 import subprocess
 import sys
 import tomllib
@@ -119,6 +121,125 @@ async def test_provider_remove_is_scoped_to_managed_gateways_in_this_profile(tmp
     assert tomllib.loads(profile.read_text()) == tomllib.loads(original)
     assert profile.stat().st_mode & 0o777 == 0o640
     assert list(tmp_path.iterdir()) == [profile]
+
+
+def test_headless_dotenv_key_is_bound_to_the_recorded_provider(tmp_path, monkeypatch):
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT launcher")
+    model = "team/chess"
+    key, ambient, unused = "fixture-named-key", "fixture-ambient-key", "fixture-unused-key"
+    received = []
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed:
+                received.append((self.path, self.headers.get("Authorization")))
+            return parsed
+
+    class ToolScript(Script):
+        def answer(self, body):
+            assert body["model"] == model
+            assert all(secret not in json.dumps(body) for secret in (key, ambient, unused))
+            if len(self.requests) == 1:
+                check = (
+                    "import os; assert not {'OPENROUTER_API_KEY', 'OPENROUTER_API_KEY_NEW', "
+                    "'UNRELATED_PRIVATE_VALUE'} & os.environ.keys(); print('child clear')"
+                )
+                command = shlex.join([sys.executable, "-B", "-c", check])
+                return "check", "run_command", {"command": command}
+            assert "child clear" in str(replacement.native_feedback(body["messages"], "check"))
+            return "Environment verified."
+
+    # Stop after a durable shell result so resumption must prepare a second request.
+    cut_after_tool = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+original = CodingReceipts.add
+
+async def cut(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    if kind == "tool.result" and body["result"]["tool_name"] == "run_command":
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = cut
+next_main()
+"""
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    with replacement.serve(script := ToolScript()) as base:
+        env, _ = replacement.configure("wairu", tmp_path, base)
+        workspace = tmp_path / "work"
+        workspace.mkdir()
+        profile = tmp_path / "wairu.toml"
+        profile.write_text(profile.read_text().split("[providers.deepseek]")[0].replace(
+            'default_provider="deepseek"', 'default_provider="openrouter"',
+        ) + (
+            f'[providers.openrouter]\ntype="openrouter"\nbase_url="{base}/admitted/v1"\n'
+            f'default_model="{model}"\n'
+            '[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+            f'path={json.dumps(str(tmp_path / "sessions"))}\n[embedding]\nenabled=false\n'
+        ))
+        (workspace / ".env").write_text(
+            f'OPENROUTER_API_KEY={ambient}\nLLMCORE_PROVIDERS__OPENROUTER__BASE_URL={base}/ambient/v1\n'
+        )
+        secret_file = tmp_path / "credentials.env"
+        secret_file.write_text(
+            f'OPENROUTER_API_KEY_NEW={key}\nUNRELATED_PRIVATE_VALUE={unused}\n'
+        )
+        common = ["--config", str(profile), "--output-format", "jsonl", "--allowed-tools", "run_command"]
+        source = ["--key-from-dotenv", str(secret_file), "OPENROUTER_API_KEY_NEW"]
+        new_turn = ["-p", "Check the tool environment.", "--model", f"openrouter:{model}", "--record-turn"]
+
+        def invoke(launcher, *flags, env=env):
+            code, timed_out, stdout, stderr = replacement.invoke(launcher, [*flags], env, workspace, 30)
+            assert not timed_out
+            assert all(secret.encode() not in stdout + stderr for secret in (key, ambient, unused))
+            return code, stdout, stderr
+
+        conflict, _, error = invoke(entry, *common, *new_turn, *source, env={**env, "OPENROUTER_API_KEY": unused})
+        assert conflict == 3 and b"environment credential" in error
+        wrong_variable, _, error = invoke(entry, *common, *new_turn, *source[:-1], "MISSING_KEY")
+        assert wrong_variable == 3 and b"missing or empty" in error
+        assert not received
+
+        killed, stdout, error = invoke(sys.executable, "-c", cut_after_tool, *common, *new_turn, *source)
+        assert killed == -signal.SIGKILL, error
+        records = [json.loads(line) for line in stdout.splitlines()]
+        turn_id = next(row["turn_id"] for row in records if row.get("turn_id"))
+        resume = ["--resume-turn", turn_id, *source]
+        before_resume = list(received)
+        assert [path for path, _ in received if path.endswith("/chat/completions")] == [
+            "/admitted/v1/chat/completions",
+        ]
+
+        original = profile.read_text()
+        profile.write_text(original.replace("/admitted/v1", "/changed/v1"))
+        changed, _, error = invoke(entry, *common, *resume)
+        assert changed == 3 and b"different provider configuration" in error
+        assert received == before_resume
+
+        profile.write_text(original)
+        trace = tmp_path / "resume-trace.jsonl"
+        resumed, stdout, error = invoke(
+            entry, *common, *resume, "--trace-file", str(trace), "--trace-context", "--trace-http",
+        )
+        assert resumed == 0, (stdout, error)
+        assert b"Environment verified." in stdout
+        assert [path for path, _ in received if path.endswith("/chat/completions")] == [
+            "/admitted/v1/chat/completions",
+        ] * 2
+        assert all(path.startswith("/admitted/v1/") and auth == f"Bearer {key}" for path, auth in received)
+        assert all(secret not in trace.read_text() for secret in (key, ambient, unused))
+
+        secret_file.unlink()
+        before_replay = list(received)
+        replayed, stdout, error = invoke(entry, *common, *resume)
+        assert replayed == 0, (stdout, error)
+        assert b"Environment verified." in stdout and received == before_replay
+        assert not script.failures
 
 
 def test_installed_status_reports_one_provider_offline(tmp_path):

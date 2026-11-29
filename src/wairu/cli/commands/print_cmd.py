@@ -45,10 +45,12 @@ from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import asdict
 from functools import partial
+from inspect import signature
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional
 
+from wairu.credentials import CredentialError, provider_instance_name
 from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 from wairu.plugins.mcp_bridge import build_mcp_sources, load_mcp_config
 from wairu.repl.model_catalog import EFFORTS, provider_config_scope
@@ -207,6 +209,7 @@ def print_command(
     allow_steering: bool = False,
     review_tools: bool = False,
     allow_questions: bool = False,
+    key_from_dotenv: tuple[Path, str] | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -282,12 +285,18 @@ def print_command(
     named_launch_route = None
     try:
         if route is None:
-            provider, model, qualified = parse_launch_model(config, provider, model)
+            provider, model, qualified = parse_launch_model(
+                config, provider, model, load_dotenv_file=key_from_dotenv is None,
+            )
         else:
             if any(value is not None for value in (provider, model, effort, resume_turn, budget, pool)):
                 raise ValueError("Use --route without --provider, --model, --effort, --resume-turn, --budget or --pool.")
             named_launch_route = read_named_launch_route(config, route)
             provider, model, qualified = named_launch_route.choice.provider, named_launch_route.choice.model, True
+        if key_from_dotenv is not None and resume_turn is None:
+            provider = provider_instance_name(provider)
+            if provider is None:
+                raise ValueError("--key-from-dotenv requires --provider, --model INSTANCE:MODEL or --route.")
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
@@ -370,6 +379,9 @@ def print_command(
             return EXIT_FATAL
         engine = "lite"
     effective_engine = engine or str(darwin_section.get("engine", "") or "").strip() or "lite"
+    if key_from_dotenv is not None and (effective_engine != "lite" or budget is not None or preview_context):
+        print("Error: --key-from-dotenv requires a direct headless Lite run or resume.", file=sys.stderr)
+        return EXIT_FATAL
     if preview_context and effective_engine != "lite":
         print("Error: --preview-context requires --engine lite", file=sys.stderr)
         return EXIT_FATAL
@@ -587,6 +599,8 @@ def print_command(
                         stream.replayed = True
                     exit_code = _emit_headless(receipts.closed, output_format, stream)
                     return exit_code
+                if key_from_dotenv is not None and ("headless_route" not in receipts.opened or receipts.budget_id):
+                    raise ValueError("--key-from-dotenv requires a recorded direct provider route to resume.")
                 if instructions := receipts.opened.get("workspace_instructions"):
                     from wairu.workspace_instructions import instruction_scope
 
@@ -756,6 +770,7 @@ def print_command(
                 mcp_sources=mcp_sources,
                 **({"program_config": early_config} if program_opt_in else {}),
                 **({"swarm_retry": swarm_recovery} if swarm_recovery else {}),
+                **({"key_from_dotenv": key_from_dotenv} if key_from_dotenv is not None else {}),
                 **({"opening_preview": {
                     "recorded": journaled, "show_text": context_text, "swarm_scope": swarm_scope,
                     "required_check": require_check, "budget_id": budget, "pool_name": pool,
@@ -921,6 +936,7 @@ async def _run_headless(
     swarm_retry: tuple[str, dict] | None = None,
     worker_capture=None,
     opening_preview: dict | None = None,
+    key_from_dotenv: tuple[Path, str] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
     session_id = f"headless-{receipts.id if receipts else uuid.uuid4().hex[:8]}"
@@ -938,12 +954,20 @@ async def _run_headless(
     startup_error = None
     try:
         llmcore = await _create_llmcore(
-            config, provider, model, **runtime.llmcore_options()
+            config, provider, model, **runtime.llmcore_options(),
+            **({"key_from_dotenv": key_from_dotenv, "saved_scope": saved_route.scope if saved_route else None}
+               if key_from_dotenv is not None else {}),
         )
+    except CredentialError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return EXIT_PROVIDER_UNAVAILABLE
     except Exception as exc:
         llmcore, startup_error = None, exc
     if llmcore is None:
-        from wairu.credentials import missing_provider_credential, provider_instance_name
+        if key_from_dotenv is not None:
+            print("Error: Unable to initialize the selected provider with its dotenv key.", file=sys.stderr)
+            return EXIT_PROVIDER_UNAVAILABLE
+        from wairu.credentials import missing_provider_credential
 
         instance = provider_instance_name(provider)
         requirement = await asyncio.to_thread(
@@ -1533,6 +1557,9 @@ async def _create_llmcore(
     model: Optional[str],
     grimoire_instance: Any = None,
     defer_grimoire_rune_requirement: Callable[[str, Any], bool] | None = None,
+    *,
+    key_from_dotenv: tuple[Path, str] | None = None,
+    saved_scope: str | None = None,
 ) -> Any:
     """Create the LLMCore instance (module-level indirection for tests).
 
@@ -1545,7 +1572,11 @@ async def _create_llmcore(
     from llmcore.api import LLMCore
 
     from wairu.config import llmcore_config_path
-    from wairu.credentials import check_selected_provider_key, llmcore_credential_options
+    from wairu.credentials import (
+        check_selected_provider_key,
+        llmcore_credential_options,
+        load_launch_provider_key,
+    )
 
     config_overrides: dict[str, Any] = {}
     if provider:
@@ -1553,14 +1584,37 @@ async def _create_llmcore(
     if model:
         config_overrides["llmcore.default_model"] = model
 
-    client = await LLMCore.create(
-        config_file_path=llmcore_config_path(config),
-        config_overrides=config_overrides or None,
-        grimoire_instance=grimoire_instance,
-        **llmcore_credential_options(LLMCore.create),
-        **({"defer_grimoire_rune_requirement": defer_grimoire_rune_requirement}
-           if defer_grimoire_rune_requirement is not None else {}),
-    )
+    keys = None
+    resolved_bindings = {}
+    dotenv_options = {}
+    if key_from_dotenv is not None:
+        if provider is None or not {"load_dotenv_file", "provider_api_key_resolver"}.issubset(
+            signature(LLMCore.create).parameters,
+        ):
+            raise CredentialError("--key-from-dotenv requires a selected provider and llmcore's isolated provider factory.")
+        keys = await asyncio.to_thread(
+            load_launch_provider_key, SimpleNamespace(config_path=config), provider, key_from_dotenv,
+            scope=saved_scope,
+        )
+        dotenv_options["load_dotenv_file"] = False
+        config_overrides["llmcore.provider_warm_up_enabled"] = False
+    try:
+        client = await LLMCore.create(
+            config_file_path=llmcore_config_path(config),
+            config_overrides=config_overrides or None,
+            grimoire_instance=grimoire_instance,
+            **llmcore_credential_options(LLMCore.create, session_keys=keys, resolved_bindings=resolved_bindings),
+            **dotenv_options,
+            **({"defer_grimoire_rune_requirement": defer_grimoire_rune_requirement}
+               if defer_grimoire_rune_requirement is not None else {}),
+        )
+        if keys is not None and (provider not in client.get_available_providers()
+                                 or not (binding := resolved_bindings.get(provider)) or not keys.has(binding)):
+            await client.close()
+            raise CredentialError("The selected provider could not use the dotenv key. Check its configuration.")
+    finally:
+        if keys is not None:
+            keys.clear()
     return await check_selected_provider_key(client, provider)
 
 

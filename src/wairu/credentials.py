@@ -491,10 +491,10 @@ def provider_inventory(session: Any, *, instance: str | None = None, config=None
     }
 
 
-def configured_providers(session: Any, *, config=None) -> dict[str, dict[str, str]]:
+def configured_providers(session: Any, *, config=None, load_dotenv_file: bool = True) -> dict[str, dict[str, str]]:
     """Names and default models from the effective config, even before a client starts."""
     try:
-        providers = _provider_settings(session, config=config)
+        providers = _provider_settings(session, config=config, load_dotenv_file=load_dotenv_file)
     except (CredentialError, ImportError):
         return {}
     return {
@@ -877,6 +877,29 @@ def _read_dotenv_key(path: Path, variable: str) -> str:
     if not key:
         raise CredentialError("The selected variable is missing or empty in the dotenv file.")
     return _validate_key(key)
+
+
+def load_launch_provider_key(
+    session: Any, instance: str, source: tuple[Path, str], *, scope: str | None = None,
+) -> SessionProviderKeys:
+    """Bind one headless launch key before constructing any provider."""
+    config = _load_provider_config(session, load_dotenv_file=False)
+    if scope is not None:
+        from wairu.repl.model_catalog import require_provider_scopes
+
+        try:
+            require_provider_scopes(config, {instance: scope})
+        except ValueError as exc:
+            raise CredentialError(str(exc)) from None
+    binding, settings = _require_binding(_provider_settings(session, config=config), instance)
+    if existing := _existing_source(binding, settings):
+        raise CredentialError(f"Clear the {existing} credential for {instance} before using --key-from-dotenv.")
+    key = _read_dotenv_key(*source)
+    if binding.provider_type == "vllm" and key == "EMPTY":
+        raise CredentialError("Enter the API key required by this endpoint.")
+    keys = SessionProviderKeys()
+    keys.put(binding, key)
+    return keys
 
 
 async def _register_session_key(session, binding: _Binding, settings) -> tuple[bool, str]:

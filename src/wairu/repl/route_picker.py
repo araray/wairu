@@ -549,7 +549,9 @@ def parse_model_reference(session, reference: str) -> tuple[str | None, str]:
     return provider, model
 
 
-def parse_launch_model(config_path, provider: str | None, model: str | None) -> tuple[str | None, str | None, bool]:
+def parse_launch_model(
+    config_path, provider: str | None, model: str | None, *, load_dotenv_file: bool = True,
+) -> tuple[str | None, str | None, bool]:
     """Resolve a configured instance prefix while preserving an adapter's slash IDs and tags."""
     from types import SimpleNamespace
 
@@ -557,7 +559,10 @@ def parse_launch_model(config_path, provider: str | None, model: str | None) -> 
 
     if model is None or (":" not in model and (provider is not None or "/" not in model)):
         return provider, model, False
-    providers = configured_providers(SimpleNamespace(config_path=config_path))
+    providers = configured_providers(
+        SimpleNamespace(config_path=config_path),
+        **({} if load_dotenv_file else {"load_dotenv_file": False}),
+    )
     instance, delimiter, reference = split_model_reference(model, providers)
     # An explicit provider makes a slash part of the adapter's model ID.
     if instance is None or (provider is not None and delimiter == "/"):
