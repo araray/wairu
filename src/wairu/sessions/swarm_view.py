@@ -198,8 +198,10 @@ def read_swarm_roster(journal, workspace, batch, *, include_result_sequences=Fal
         except (OSError, ValueError, sqlite3.Error) as exc:
             roster["budget_detail"] = f"Budget {budget_id} unavailable: {exc}"
     activity = observe_swarm_workers(journal, workspace, roster)
-    if activity["coordinator_active"]:
-        roster["worker_activity"] = activity["workers"]
+    if workers := activity["workers"]:
+        roster["worker_activity"] = workers if activity["coordinator_active"] else {
+            ordinal: {**row, "historical": True} for ordinal, row in workers.items()
+        }
     return roster
 
 
@@ -772,10 +774,12 @@ def project_swarm_view(batch, roster):
         elif state == "started":
             if ordinal in activity:
                 phase, route_detail = activity[ordinal]
-            if checkpoint := roster.get("worker_activity", {}).get(ordinal):
-                worker_phase, worker_detail = format_worker_activity(checkpoint)
-                if phase in (None, "request active"):
-                    phase = worker_phase
+        if checkpoint := roster.get("worker_activity", {}).get(ordinal):
+            worker_phase, worker_detail = format_worker_activity(checkpoint)
+            if checkpoint.get("historical") or display != "started":
+                worker_detail = "Last observed · " + worker_detail
+            elif phase in (None, "request active"):
+                phase = worker_phase
         retry_hint = ""
         if retry_available and retry_candidate(member):
             unknown = needs_replay_authority(member)

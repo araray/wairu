@@ -31,7 +31,7 @@ _PHASES = {
 _PENDING_LIMIT = 8
 
 
-def _tool_group(db, turn, boundary):
+def _tool_group(db, turn, boundary, *, through):
     step, sequence = boundary["step"], boundary["seq"]
     proposed = db.execute("""
         SELECT json_extract(item.value,'$.id') AS call_id,json_extract(item.value,'$.name') AS name
@@ -44,17 +44,35 @@ def _tool_group(db, turn, boundary):
         SELECT seq,kind,CASE WHEN kind='tool.result' THEN json_extract(body,'$.result.call_id')
                              ELSE json_extract(body,'$.call_id') END AS call_id,
                json_extract(body,'$.approved') AS approved
-        FROM events WHERE stream=? AND seq>? AND json_extract(body,'$.step')=?
+        FROM events WHERE stream=? AND seq>? AND seq<=? AND json_extract(body,'$.step')=?
             AND kind IN ('approval.requested','approval.decided','effect.started','tool.result')
         ORDER BY seq
-    """, (turn, sequence, step)):
+    """, (turn, sequence, through, step)):
         if (call := calls.get(event["call_id"])) is not None:
             stage = _TOOL_STAGES.get(event["kind"])
             call.update(stage=stage or ("approved" if event["approved"] == 1 else "denied"), at=event["seq"])
     pending = [call for call in calls.values() if call["stage"] != "settled"]
     pending.sort(key=lambda call: call["stage"] not in {"running", "awaiting_approval"})
+    saved = [{"tool": call["tool"], "at": call["at"]} for call in calls.values() if call["stage"] == "settled"]
     return {"phase": "tools" if pending else "between_requests", "calls": len(calls),
-            "settled": len(calls) - len(pending), "pending": pending[:_PENDING_LIMIT], "pending_total": len(pending)}
+            "settled": len(saved), "saved_results": saved[:_PENDING_LIMIT],
+            "pending": pending[:_PENDING_LIMIT], "pending_total": len(pending)}
+
+
+def _previous_tool_group(db, turn_id, request_at, step):
+    if not step:
+        return None
+    prior = db.execute("""
+        SELECT seq, json_extract(body,'$.step') AS step FROM events
+        WHERE stream=? AND seq<? AND kind IN ('attempt.settled','attempt.reconciled')
+          AND json_extract(body,'$.step')=? AND json_array_length(body,'$.calls')>0
+        ORDER BY seq DESC LIMIT 1
+    """, (turn_id, request_at, step - 1)).fetchone()
+    if prior is None:
+        return None
+    group = _tool_group(db, turn_id, prior, through=request_at - 1)
+    return {"proposal_at": prior["seq"], "step": prior["step"],
+            **{key: group[key] for key in ("calls", "settled", "saved_results")}}
 
 
 def _worker_activity(db, worker):
@@ -73,12 +91,14 @@ def _worker_activity(db, worker):
     if kind == "attempt.started" and "step" in common:
         provider = provider_activity_in(db, turn_id, attempt_sequence=sequence, step=step)
         visible = read_first_stream_text_in(db, turn_id, [sequence]).get(sequence)
+        previous = _previous_tool_group(db, turn_id, sequence, step)
         return {**common, "phase": "model_request",
                 **({"streaming": boundary["streaming"] == 1} if boundary["streaming"] in (0, 1) else {}),
                 **provider,
+                **({"previous_tool_group": previous} if previous is not None else {}),
                 **({"first_visible_ms": visible // 1_000_000} if visible is not None else {})}
     if kind in ("attempt.settled", "attempt.reconciled") and "step" in common:
-        return {**common, **_tool_group(db, turn_id, boundary)}
+        return {**common, **_tool_group(db, turn_id, boundary, through=turn["tail"])}
     if kind == "turn.closed":
         return {**common, "phase": "finalizing"}
     return {**common, "phase": "recovery"}
@@ -87,11 +107,10 @@ def _worker_activity(db, worker):
 def observe_swarm_workers(journal, workspace, roster, *, members=()):
     """Join current roster positions to generation-bound worker checkpoints."""
     batch, parent = roster["batch_id"], roster["session_id"]
-    if roster["state"] != "open":
-        return {"coordinator_active": False, "observation": "settled", "workers": {}}
+    open_batch = roster["state"] == "open"
     coordinator = JournalWriter(journal, workspace, parent, "swarm", batch)
-    active = coordinator.claimed()
-    result = {"coordinator_active": active, "observation": "observed", "workers": {}}
+    active = open_batch and coordinator.claimed()
+    result = {"coordinator_active": active, "observation": "observed" if open_batch else "settled", "workers": {}}
     with journal.transaction() as db:
         db.execute("BEGIN")
         header = db.execute("SELECT tail FROM streams WHERE id=? AND workspace=? AND parent=? AND category='swarm'",
@@ -102,13 +121,19 @@ def observe_swarm_workers(journal, workspace, roster, *, members=()):
             ordinal = member["ordinal"]
             if members and ordinal not in members:
                 continue
-            if (member["state"] != "started" or member.get("generation", 1) != roster["generation"]
-                    or "stream_origin" not in member or _stopped(db, batch, ordinal, roster["generation"])):
+            historical = not open_batch or member.get("generation", 1) != roster["generation"]
+            if "stream_origin" not in member or member["state"] not in {"started", "stop_unconfirmed"}:
+                continue
+            if not historical and (member["state"] != "started" or _stopped(db, batch, ordinal, roster["generation"])):
                 continue
             worker = roster_worker(journal, workspace, roster, member)
             if activity := _worker_activity(db, worker):
+                if historical:
+                    activity["historical"] = True
                 result["workers"][ordinal] = activity
     result["coordinator_active"] = active and coordinator.claimed()
+    if not open_batch and result["workers"]:
+        result["observation"] = "historical"
     return result
 
 
@@ -153,7 +178,7 @@ def watch_swarm(journal, workspace, batch, emit, *, members=(), once=False, reco
         snapshot = swarm_watch_snapshot(journal, workspace, batch, members)
         if snapshot != previous:
             emit(snapshot)
-        terminal = snapshot["state"] != "open"
+        terminal = snapshot["state"] != "open" and snapshot["observation"] != "roster_advanced"
         trace_active = trace_watch and trace_watch.poll(drain=once or terminal)
         if once or (terminal and not trace_active):
             return
@@ -171,6 +196,8 @@ def format_worker_activity(row):
             details.append("streaming" if row["streaming"] else "buffered")
         if observed := row.get("provider_phase"):
             details.append(format_provider_phase(observed))
+        if (outcome := row.get("provider_outcome")) and outcome != "unconfirmed":
+            details.append(f"route {outcome.replace('_', ' ')}")
         details.extend(format_dispatch_timing(row.get("dispatch_timing")))
         details.extend(format_stream_activity(row.get("stream_activity")))
         if change := format_prepared_change(row.get("context_change")):
@@ -182,6 +209,9 @@ def format_worker_activity(row):
         details.extend(format_wire_transfer(row.get("http_transfer"), outcome=row.get("http_outcome")))
         if (visible := row.get("first_visible_ms")) is not None:
             details.append(f"first text {visible:,} ms")
+        if previous := row.get("previous_tool_group"):
+            details.append(f"{previous['settled']}/{previous['calls']} preceding tool results recorded")
+            details.extend(f"{result['tool']} result #{result['at']}" for result in previous["saved_results"])
     elif "calls" in row:
         details.append(f"{row['settled']}/{row['calls']} tools settled")
         counts = Counter((call["tool"], call["stage"]) for call in row["pending"])
@@ -208,6 +238,7 @@ def format_swarm_watch(snapshot):
             label += f" · {scheduled['state']} · {scheduled['detail']}"
         if row := member.get("activity"):
             _, detail = format_worker_activity(row)
-            label += " · " + ("" if snapshot["coordinator_active"] else "Last observed · ") + detail
+            last_observed = row.get("historical") or not snapshot["coordinator_active"]
+            label += " · " + ("Last observed · " if last_observed else "") + detail
         lines.append(label)
     return plain_output("\n".join(lines))

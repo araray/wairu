@@ -187,8 +187,8 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
 
         original = observations(frames, replayed=False)
         if profile == "deadline":
-            from wairu.sessions.swarm_view import format_swarm_progress
-            from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
+            from wairu.sessions.swarm_view import format_swarm_progress, project_swarm_view, read_swarm_roster
+            from wairu.sessions.swarm_watch import format_swarm_watch
 
             assert frames[-1]["status"] == "unsettled" and frames[-1]["state"] == "swarm_pending"
             assert not any(row["type"] == "tool.settled" and row["name"] == "agent_swarm" for row in frames)
@@ -198,8 +198,37 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
             assert not before.get("coding_result_sealed")
             assert [row["state"] for row in before["members"]] == ["completed", "started", "started"]
             assert format_swarm_progress(before) == "Swarm · 1/3 completed · generation deadline reached · 2 unconfirmed"
-            watch = format_swarm_watch(swarm_watch_snapshot(journal, str(workspace), batch))
+            [snapshot] = run(entry, [*flags[:2], "swarm", "watch", batch, "--once", "--json"])
+            assert not snapshot["coordinator_active"] and snapshot["observation"] == "historical"
+            assert "activity" not in snapshot["members"][0]
+            checkpoints = {}
+            for row in snapshot["members"][1:]:
+                ordinal, observed = row["member"], row["activity"]
+                checkpoints[ordinal] = observed
+                assert observed["historical"] and observed["phase"] == "model_request"
+                assert observed["instance"] == "deepseek" and observed["http_state"] == "observed"
+                [sent] = [frame for frame in original if frame["type"] == "swarm.model.started"
+                          and frame["ordinal"] == ordinal and frame["step"] == 1]
+                [saved] = [frame for frame in original if frame["type"] == "swarm.tool.settled"
+                           and frame["ordinal"] == ordinal]
+                [proposal] = [frame for frame in original if frame["type"] == "swarm.model.settled"
+                              and frame["ordinal"] == ordinal and frame["step"] == 0]
+                assert observed["turn_id"] == sent["worker_turn_id"] and observed["at"] == sent["at"] > saved["at"]
+                assert observed["previous_tool_group"] == {
+                    "proposal_at": proposal["at"], "step": 0, "calls": 1, "settled": 1,
+                    "saved_results": [{"tool": "read_file_lines", "at": saved["at"]}],
+                }
+                assert saved["call_id"] not in json.dumps(observed)
+            assert all(secret not in json.dumps(snapshot) for secret in (*ITEMS, *ITEMS.values()))
+            watch = format_swarm_watch(snapshot)
             assert "timed_out · coordinator idle" in watch and watch.count("result unconfirmed") == 2
+            assert watch.count("Last observed · Provider request") == 2
+            assert watch.count("1/1 preceding tool results recorded") == 2
+            graph = project_swarm_view(batch, read_swarm_roster(journal, str(workspace), batch))
+            for ordinal in (2, 3):
+                [node] = [node for node in graph["nodes"] if node["id"] == f"{batch}/{ordinal}"]
+                assert node["state"] == "outcome unknown" and not node.get("activity")
+                assert "Last observed · Provider request" in node["detail"]
             assert script.ready.is_set() and len(script.requests) == 7 and not script.failures
             recovery = read_swarm_recovery(journal, str(workspace), batch)
             [choice] = recovery["choices"]
@@ -212,10 +241,19 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
             assert read_swarm(journal, str(workspace), batch)["generation"] == 1
 
             script.retry("owner", {row["item"]: row["agent_id"] for row in before["members"]})
-            recovered = run(entry, [*options, *action])
+            beta_only = [part.replace(" --member 3", "") for part in action]
+            partial = run(entry, [*options, *beta_only], expected=1)
+            assert partial[-1]["state"] == "swarm_pending" and len(script.requests) == 8
+            [middle] = run(entry, [*flags[:2], "swarm", "watch", batch, "--once", "--json", "--member", "3"])
+            assert middle["generation"] == 2 and middle["state"] == "partial"
+            assert middle["members"] == [{"member": 3, "generation": 1, "state": "started", "activity": checkpoints[3]}]
+            [next_retry] = read_swarm_recovery(journal, str(workspace), batch)["choices"]
+            assert next_retry["members"] == [3] and "--retry-unknown" in next_retry["command"]
+            _, *finish = shlex.split(next_retry["command"])
+            recovered = run(entry, [*options, *finish])
             assert FINAL in recovered[-1]["result"]["response"]
             after = read_swarm(journal, str(workspace), batch, include_result_sequences=True)
-            assert after["generation"] == 2 and after["coding_result_sealed"]
+            assert after["generation"] == 3 and after["coding_result_sealed"]
             assert after["members"][0] == before["members"][0]
             assert all(row["state"] == "completed" for row in after["members"])
             assert all(value == {"read": "retained", "exact": True, "finished": True} for value in script.retries.values())

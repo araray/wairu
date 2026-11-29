@@ -1577,6 +1577,10 @@ asyncio.run(SwarmInspector(default_journal(), {workspace!r}, {batch!r}).run())
         waiting = worker["activity"]
         assert waiting["phase"] == "model_request" and waiting["streaming"] is True
         assert waiting["at"] == report["attempt_seq"] and waiting["instance"] == "deepseek"
+        group = waiting["previous_tool_group"]
+        assert (group["proposal_at"], group["step"], group["calls"], group["settled"]) == (activity["proposal_seq"], 0, 1, 1)
+        [saved] = group["saved_results"]
+        assert saved["tool"] == "read_file_lines" and activity["through_seq"] < saved["at"] < waiting["at"]
         assert "A live finding" not in json.dumps(watch) and "Private draft" not in json.dumps(watch)
         native = []
         await asyncio.to_thread(watch_swarm, journal, workspace, batch, native.append,

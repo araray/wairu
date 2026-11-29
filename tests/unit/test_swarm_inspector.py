@@ -42,6 +42,19 @@ def test_progress_keeps_settled_siblings_and_counts_only_current_worker_activity
     assert format_swarm_progress(roster) == "Swarm g2 · 1/4 completed · 1 running · 1 queued · 1 unconfirmed"
 
 
+def test_watch_reads_again_when_recovery_advances_a_closed_roster(monkeypatch):
+    from wairu.sessions import swarm_watch
+
+    stale = {"state": "timed_out", "observation": "roster_advanced", "generation": 1}
+    successor = {"state": "partial", "observation": "historical", "generation": 2}
+    snapshots = iter((stale, successor))
+    monkeypatch.setattr(swarm_watch, "swarm_watch_snapshot", lambda *args: next(snapshots))
+    monkeypatch.setattr(swarm_watch, "sleep", lambda _: None)
+    seen = []
+    swarm_watch.watch_swarm(None, "workspace", "batch", seen.append)
+    assert seen == [stale, successor]
+
+
 async def test_scheduled_progress_refreshes_between_member_receipts(tmp_path, monkeypatch):
     from wairu.plugins import swarm
     from wairu.sessions.swarm_control import set_dispatch_hold
