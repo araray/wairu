@@ -3388,6 +3388,10 @@ class OutputNotLinked(ValueError):
     """No settled result in this turn names the requested artifact."""
 
 
+class RecordedOutputUnavailable(ValueError):
+    """The retained file cannot be read under its recorded binding."""
+
+
 class RecordedOutputReader:
     """A read-only native tool bound to one live dispatcher and its turn receipts."""
 
@@ -3455,7 +3459,7 @@ class RecordedOutputReader:
         try:
             record, start, data, match_fields = await asyncio.to_thread(self._read_output, artifact_id, offset, limit, find)
         except OSError:
-            raise ValueError("Stored tool output is unavailable") from None
+            raise RecordedOutputUnavailable("Stored tool output is unavailable") from None
         if not self.allowed():
             raise ValueError("Shell output access was withdrawn")
         try:

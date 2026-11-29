@@ -78,6 +78,7 @@ from wairu.sessions.coding_receipts import (
     WORKER_REPEATABLE_READS,
     CodingReceipts,
     RecordedOutputReader,
+    RecordedOutputUnavailable,
     SavedAnswerNeedsReview,
     UnsettledTurn,
     editor_handoff_result,
@@ -1285,6 +1286,8 @@ async def _run_tool_invocation(
     async def invoke_once():
         try:
             return {"success": True, "result": await invoke()}
+        except RecordedOutputUnavailable:
+            return tool_failure("unavailable", "Stored tool output is unavailable")
         except MCPCallUnconfirmed as exc:
             return tool_failure("outcome_unknown", str(exc))
 

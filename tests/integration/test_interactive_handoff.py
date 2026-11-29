@@ -297,7 +297,7 @@ def _install_handoff_provider(root, cut=None, reached=None):
                     "artifact_id": identifier, "offset": 30000, "limit": 4,
                 })
             if (root / "missing-artifact").exists():
-                assert "Stored tool output is unavailable" in feedback[-1].content
+                assert feedback[-1].content == "Error: [unavailable] Stored tool output is unavailable"
                 return {"message": {"role": "assistant", "content": "The retained range is unavailable."}}
             exact = json.loads(feedback[-1].content)
             assert exact["start"] == 30000 and b64decode(exact["data"]) == b"\xffMID"
