@@ -278,10 +278,11 @@ class OperatorSubmission:
     requires_reads: bool = False
     stream: bool = False
     verification: dict | None = None
+    recheck: bool = False
 
     @classmethod
     def bind(cls, workspace, request_id, args, budget, *, readers=None, destinations=None, source_pins=None,
-             continued_worktrees=(), verification=None):
+             continued_worktrees=(), verification=None, recheck=False):
         key = uuid.UUID(request_id).hex if request_id is not None else uuid.uuid4().hex
         batch = contract_digest({"parent": operator_parent(workspace), "request_id": key})[:32]
         ordered = {**args}
@@ -307,10 +308,14 @@ class OperatorSubmission:
                     or worktrees != (verification["assignment"],)):
                 raise ValueError("Verifier feedback requires one continued writable worker")
             request["verification"] = verification
+        if recheck:
+            if verification is None:
+                raise ValueError("--recheck requires --verification RUN_ID")
+            request["recheck"] = True
         return cls(batch, contract_digest(request), readers=readers, destinations=destinations, source_pins=source_pins,
                    worktrees=worktrees, compare_models=args.get("compare_models") is True,
                    expected_destinations=args.get("expected_destinations"), requires_reads="member_required_reads" in args,
-                   stream=stream, verification=verification)
+                   stream=stream, verification=verification, recheck=recheck)
 
     def record(self):
         if self.tower_plan is not None:
@@ -324,6 +329,7 @@ class OperatorSubmission:
         return {"version": 4 if self.worktrees else 1, "sha256": self.sha256,
                 **({"worktrees": list(self.worktrees)} if self.worktrees else {}),
                 **({"verification": self.verification} if self.verification is not None else {}),
+                **({"recheck": True} if self.recheck else {}),
                 **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **options}
 
 
@@ -356,7 +362,7 @@ def operator_admission(body, workspace):
         return marker
     extra = {1: set(), 3: {"readers", "destinations"}, 4: {"worktrees"}}
     if (not isinstance(marker, dict) or type(marker.get("version")) is not int or marker["version"] not in extra
-            or marker.keys() - {"source_pins", "key_destination", "requires_reads", "verification"} !=
+            or marker.keys() - {"source_pins", "key_destination", "requires_reads", "verification", "recheck"} !=
                 {"version", "sha256"} | extra[marker["version"]]
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
             or body.get("session_id") != operator_parent(workspace)
@@ -380,6 +386,8 @@ def operator_admission(body, workspace):
         assignments = [binding["assignment"] for binding in member_worktrees(body) if binding]
         if not assignments or assignments != marker["worktrees"]:
             raise ValueError("The writable swarm differs from its admitted worktree assignments")
+    if "recheck" in marker and (marker["recheck"] is not True or "verification" not in marker):
+        raise ValueError("Invalid writer recheck admission")
     if "verification" in marker:
         from wairu.sessions.worktree_verifiers import valid_failure_pin
 

@@ -399,6 +399,9 @@ def follow_worker(
     verification: str | None = typer.Option(
         None, "--verification", metavar="RUN_ID", help="Attach a failed check from the writer's pinned verification profile.",
     ),
+    recheck: bool = typer.Option(
+        False, "--recheck", help="Run the selected check after edit rounds in a detached draft checkout under your account.",
+    ),
     key_from_dotenv: _KeySource = None,
     trace_dir: _WorkerTraceDir = None,
     trace_http_bodies: _WorkerTraceBodies = None,
@@ -407,7 +410,9 @@ def follow_worker(
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         args = follow_arguments(worker, instruction)
-        budget, submission = bind_operator_follow(journal, workspace, args, request_id, verification=verification)
+        budget, submission = bind_operator_follow(
+            journal, workspace, args, request_id, verification=verification, recheck=recheck,
+        )
         report = _submit_operator(ctx, journal, workspace, args, budget, request_id, submission=submission,
                                   key_from_dotenv=key_from_dotenv, trace_dir=trace_dir, trace_http_bodies=trace_http_bodies)
     except (ValueError, OSError, sqlite3.Error) as exc:

@@ -3666,6 +3666,15 @@ class ToolDispatcher:
                 llmcore_tools = None
             if limit_synthesis and _round + 1 == max_tool_rounds:
                 limit_reached = max_tool_rounds
+            if worker_turn and worker_turn.worker.draft_check:
+                from wairu.sessions.swarm_draft_checks import with_draft_check
+
+                try:
+                    round_results = await asyncio.to_thread(
+                        with_draft_check, worker_turn, _round, tool_calls, round_results,
+                    )
+                except StopBeforeDispatch:
+                    raise asyncio.CancelledError(MEMBER_STOP) from None
             if receipts and receipts.step_scoped:
                 # The journal sorts object keys. Render the same arguments and
                 # results before and after reopening a recorded step.

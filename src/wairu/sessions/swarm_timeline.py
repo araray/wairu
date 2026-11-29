@@ -296,6 +296,9 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     children = {}
     archived = {}
     deliveries = {}
+    draft_checks = {}
+    operator = manifest.get("operator_submission", {})
+    draft_source = operator.get("verification") if operator.get("recheck") else None
 
     def bound_rows():
         for row in rows:
@@ -310,6 +313,12 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                 child = nested_child_in(db, owner, effect, member=worker.member, origin=worker.origin, turn=turn, start=row["seq"])
                 if child:
                     children[row["seq"]] = child
+            if draft_source and row["kind"] == "tool.result":
+                from wairu.sessions.swarm_draft_checks import draft_check_at
+
+                body = row["body"]
+                if check := draft_check_at(db, owner.workspace, turn, body["step"], body["result"]["call_id"], draft_source):
+                    draft_checks[row["seq"]] = check
             try:
                 evidence = _handoff_evidence(db, worker, manifest, turn, row["kind"], row["body"])
             except (KeyError, TypeError, ValueError, sqlite3.Error):
@@ -330,6 +339,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         entries[sequence]["archived_inputs"] = evidence
     for sequence, evidence in deliveries.items():
         entries[sequence]["inbox_delivery"] = evidence
+    for sequence, check in draft_checks.items():
+        entries[sequence]["draft_check"] = check
     return entries, receipts, tail
 
 
@@ -722,6 +733,9 @@ def format_swarm_worker_entry(entry):
     prefix = f"Member {entry['member']} · origin {entry['origin']} · iteration {entry['iteration']}"
     if entry["kind"] == "tool.result":
         details += ("\n" if details else "") + f"  Worker turn {entry['turn_id']}"
+    if check := entry.get("draft_check"):
+        details += ("\n" if details else "") + f"  Draft check {check['check']} · {check['state']}"
+        details += f"\n  Checked draft {check['draft_commit']}"
     if "generation" in entry:
         details += ("\n" if details else "") + f"  Generation {entry['generation']} · batch start #{entry['batch_start_sequence']}"
     if "nested_batch" in entry:

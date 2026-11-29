@@ -7869,6 +7869,13 @@ receipt coordinates. Open the recorded output with `wairu worktree
 verification ASSIGNMENT RUN`. Use the same `--request-id` to reopen the
 original submission.
 
+Add `--recheck` to run the selected check after a successful edit round.
+The verifier runs under your account in a detached copy of the edited
+files. Use a pinned command and candidate code you trust. Its bounded
+diagnostics go into the edit's feedback. The writer can settle as completed
+when the latest draft check passes for its current files. After committing,
+run `worktree verify-profile` for the exact commit you intend to review.
+
 In AVUI, open `/swarm watch BATCH`, select the writer, and press `o` for its
 result. Press `F` for **Failed checks**. Choose a check, preview the output,
 and enter the repair instruction. Enter queues the follow-up on the

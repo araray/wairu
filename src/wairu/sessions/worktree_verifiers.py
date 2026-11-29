@@ -156,3 +156,4 @@ def require_failure_pin(db, journal, binding, pin):
     run = failed_check(events, profile, pin["base"], pin["head"], pin["run"])
     if failure_pin(pin["assignment"], run) != pin:
         raise ValueError("The pinned verifier receipt changed before launch")
+    return run

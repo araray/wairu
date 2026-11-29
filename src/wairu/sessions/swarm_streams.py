@@ -109,6 +109,7 @@ class RecordedWorker:
     on_receipt: Callable[[RecordedWorker, int, str, str, dict, int], None] | None = None
     required_reads: tuple[dict, ...] = ()
     native_stream: bool = False
+    draft_check: dict | None = None
 
     @property
     def review_depth(self) -> int:
@@ -188,6 +189,9 @@ class RecordedWorker:
             "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (self.batch,),
         ).fetchone()
         manifest = json.loads(opened["body"])
+        operator = manifest.get("operator_submission", {})
+        if self.draft_check != (operator.get("verification") if operator.get("recheck") else None):
+            raise ValueError("The worker's draft check differs from admission")
         if manifest.get("worker_checkpoint", {}).get("transport") != (
             OPERATOR_WORKER_STREAM if self.native_stream else None
         ):

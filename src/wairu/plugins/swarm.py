@@ -1443,6 +1443,7 @@ class LocalSwarm:
                     checkout = checkout_mounts[1]
                     prompts[0] = await asyncio.to_thread(
                         verifier_feedback_prompt, checkout.worktrees, checkout.binding, pin, prompts[0],
+                        recheck=_operator_submission.recheck,
                     )
                 role_manifest = {}
                 if any(packets) or any(selected_roles):
@@ -1698,6 +1699,8 @@ class LocalSwarm:
                     checkouts=checkout_mounts,
                     worktree_scope=worktree_scope,
                     worktree_system=worktree_manifest.get("worktree_system"),
+                    draft_check=(_operator_submission.verification if _operator_submission and
+                                 _operator_submission.recheck else None),
                     tower_plan=_operator_submission.tower_plan if tower_launch else None,
                     tower_completed=_tower_completed if tower_launch else None,
                 )
@@ -2101,6 +2104,8 @@ class LocalSwarm:
                     checkouts=checkouts,
                     worktree_scope=worktree_scope,
                     worktree_system=manifest.get("worktree_system"),
+                    draft_check=(manifest["operator_submission"]["verification"]
+                                 if manifest.get("operator_submission", {}).get("recheck") else None),
                     retry_unknown=retry_unknown,
                     attached_retry=bool(attached or owner_recovery or (retry_request and parent_effect)),
                     recover_existing=attached is not None,
@@ -2430,6 +2435,7 @@ class LocalSwarm:
         checkouts: dict[int, WorkerCheckout] | None = None,
         worktree_scope: tuple[list, list[dict]] | None = None,
         worktree_system: str | None = None,
+        draft_check: dict | None = None,
         workflow_review: dict | None = None,
         tower_plan: dict | None = None,
         tower_completed=None,
@@ -2467,10 +2473,23 @@ class LocalSwarm:
                     logging.getLogger(__name__).debug(
                         "No closed worker history: %s", type(exc).__name__
                     )
+            if draft_check and result and result.ok and not result.transcript:
+                result.ok = False
+                result.error = "The checked writer has no settled transcript"
             if result and result.ok and result.transcript and (checkout := (checkouts or {}).get(ordinal)):
                 try:
-                    result.worktree_checkpoint = await asyncio.to_thread(checkout.worktrees.worker_checkpoint, checkout.binding)
+                    if draft_check:
+                        from wairu.sessions.swarm_draft_checks import verified_checkpoint
+
+                        result.worktree_checkpoint = await asyncio.to_thread(
+                            verified_checkpoint, checkout, receipt, ordinal, stream_origins[ordinal], draft_check,
+                        )
+                    else:
+                        result.worktree_checkpoint = await asyncio.to_thread(checkout.worktrees.worker_checkpoint, checkout.binding)
                 except (OSError, ValueError) as exc:
+                    if draft_check:
+                        result.ok = False
+                        result.error = "The writer could not seal a passing draft check"
                     logging.getLogger(__name__).debug("No settled writer checkout: %s", exc)
             await receipt.member_event(
                 ordinal, result, **({"stream_origin": stream_origins[ordinal]} if stream_origins else {}),
@@ -2549,6 +2568,7 @@ class LocalSwarm:
                     role_reader_tools=reader_tools[index],
                     on_receipt=self._on_worker_receipt,
                     native_stream=native_stream,
+                    draft_check=draft_check,
                 )
                 for index, (ordinal, route, prefix) in enumerate(zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,
