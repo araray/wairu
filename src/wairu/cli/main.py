@@ -351,7 +351,7 @@ def main_callback(
         help="Require a successful recorded local shell exit for this exact command. Enables Lite recording.",
     ),
     reserve_check_round: bool = typer.Option(
-        False, "--reserve-check-round", help="Keep the final tool round for --require-check in a new headless Lite turn.",
+        False, "--reserve-check-round", help="Keep the final tool round for --require-check in a new Lite turn.",
     ),
     allowed_tools: Optional[str] = typer.Option(
         None,
@@ -444,8 +444,8 @@ def main_callback(
         if ctx.invoked_subcommand is not None:
             raise typer.BadParameter("Place --require-check after the run subcommand, or use it with --print.")
         record_turn |= print_prompt is not None
-    if reserve_check_round and (require_check is None or print_prompt is None or resume_turn is not None or preview_context):
-        raise typer.BadParameter("Use --reserve-check-round with --require-check and a new --print prompt.")
+    if reserve_check_round and (require_check is None or resume_turn is not None or preview_context):
+        raise typer.BadParameter("Use --reserve-check-round with --require-check for new Lite turns.")
 
     # Headless one-shot mode (F11): wairu -p "PROMPT" [--output-format json]
     if swarm and print_prompt is None:
@@ -568,6 +568,7 @@ def main_callback(
             **({"route": route} if route is not None else {}),
             **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
             **({"required_check": require_check} if require_check is not None else {}),
+            **({"reserve_check_round": True} if reserve_check_round else {}),
             **({"continue_session": True} if continue_session else {}),
             **({"resume_session": resume_session} if resume_session is not None else {}),
         )
@@ -966,6 +967,9 @@ def run(
     require_check: str | None = typer.Option(
         None, "--require-check", metavar="COMMAND", help="Require this local verifier for new coding turns and enable recording.",
     ),
+    reserve_check_round: bool = typer.Option(
+        False, "--reserve-check-round", help="Keep the final tool round for --require-check in new Lite turns.",
+    ),
     continue_session: bool = typer.Option(
         False, "--continue", help="Reopen the latest recorded conversation in this workspace.",
     ),
@@ -1063,6 +1067,7 @@ def run(
         **({"tool_round_limit": max_tool_rounds} if max_tool_rounds is not None else {}),
         **({"response_schema": schema} if schema is not None else {}),
         **({"required_check": require_check} if require_check is not None else {}),
+        **({"reserve_check_round": True} if reserve_check_round else {}),
         **trace_options,
     )
 

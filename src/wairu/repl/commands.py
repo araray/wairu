@@ -1042,11 +1042,13 @@ class REPLCommandHandler:
         return True
 
     @command(
-        "verify", options=("default", "off", "save"),
+        "verify", options=("default", "off", "reserve", "save", "unreserve"),
         help=(
             "Choose the required shell check for new coding turns\n"
             "/verify           Show the current verifier\n"
             "/verify COMMAND   Use the exact shell command, with normal tool approval\n"
+            "/verify reserve   Keep the final tool round for this command\n"
+            "/verify unreserve Use the ordinary tool budget for this command\n"
             "/verify off       Turn verification off for new turns\n"
             "/verify save      Save the current selection as this checkout's default\n"
             "/verify default   Load this checkout's saved default"
@@ -1064,6 +1066,8 @@ class REPLCommandHandler:
                 console.print("Required shell check off for new turns.")
             else:
                 console.print(Text(f"Required shell check for new turns\n{_escape_terminal_controls(check)}"), soft_wrap=True)
+                if self.session.reserve_check_round:
+                    console.print("Final tool round reserved for verification.")
         return True
 
     @command(

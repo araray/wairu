@@ -5936,12 +5936,24 @@ turn with its saved verifier and approval. A recorded shell exit is reused on
 recovery. The command is sent to the model and stored in the private journal.
 
 In a recorded Lite terminal, `/verify` shows the current command and
-`/verify python -m pytest -q` changes it for new turns. Use `/verify save`
-to save the default for recorded Lite sessions in this working directory,
-including ACP. `--require-check` overrides that default for the terminal.
+`/verify python -m pytest -q` changes it for new turns. Use `/verify reserve`
+to keep the final tool round for that command, or `/verify unreserve` to
+restore the ordinary tool budget. For example, `/tools limit 4` with the
+reservation allows three ordinary rounds and one for verification. Normal
+tool approvals apply. Select the same policy at launch with this command.
+
+```sh
+wairu-next run --require-check 'python -m pytest -q' --reserve-check-round --max-tool-rounds 4
+```
+
+Use `/verify save` to save the command and reservation for this checkout's
+recorded Lite sessions, including ACP. `--require-check` supplies the command
+and `--reserve-check-round` opts into the reservation for this launch.
 Use `/verify default` to reload it, or `/verify off` to disable the check for
-this terminal. Saving while it is off clears the default.
-`/status` and `/usage last` show the latest recorded verifier outcome during
+this terminal. Saving while it is off clears the default. A resumed turn
+keeps its admitted command and round limit.
+`/status` shows the selection for new turns. `/status` and `/usage last`
+also show the latest recorded verifier outcome during
 a turn, including a failed check while the model is working on a repair.
 A passing check becomes superseded if a later tool may change the workspace.
 

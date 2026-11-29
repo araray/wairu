@@ -62,7 +62,8 @@ from wairu.sessions.required_check import (
     HEADLESS_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECK_TURN_VERSIONS,
     INTERACTIVE_REQUIRED_CHECK_TURN_VERSION,
-    RESERVED_HEADLESS_CHECK_TURN_VERSION,
+    RESERVED_CHECK_TURN_VERSIONS,
+    RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
     check_reminder_needed,
     matches_verifier_call,
     required_check_report,
@@ -603,7 +604,7 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = body.get("version")
-            if version == RESERVED_HEADLESS_CHECK_TURN_VERSION:
+            if version in RESERVED_CHECK_TURN_VERSIONS:
                 limit = body.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
                 if type(limit) is not int or limit < 2 or body.get("tool_limit_synthesis") not in TOOL_LIMIT_SYNTHESIS_POLICIES:
                     raise ValueError("A reserved check requires ordinary tool rounds and final synthesis")
@@ -1448,7 +1449,7 @@ class CodingReceipts(JournalWriter):
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             if self.tool_stall and body["calls"]:
                 raise ValueError("A stalled coding turn cannot admit more tools")
-            if (self.opened.get("version") == RESERVED_HEADLESS_CHECK_TURN_VERSION and body["calls"]
+            if (self.check_round_reserved and body["calls"]
                     and body["step"] >= self.ordinary_tool_round_limit and body["step"] != self.check_reminder_step):
                 raise ValueError("The reserved tool round requires a reminder for the exact verifier")
             if self.check_reminder_step is not None and body["step"] >= self.check_reminder_step and body["calls"]:
@@ -1503,7 +1504,7 @@ class CodingReceipts(JournalWriter):
                 step = body["step"]
                 prior = any(step.get("tool_rejection", {}).get("repair") for step in self.steps.values())
                 reservation_blocks_repair = (
-                    self.opened.get("version") == RESERVED_HEADLESS_CHECK_TURN_VERSION
+                    self.check_round_reserved
                     and type(step) is int and step + 1 >= self.ordinary_tool_round_limit
                 )
                 if (not isinstance(rejected, dict) or not {"reason", "repair"} <= rejected.keys() <= {"reason", "repair", "issue"}
@@ -2454,7 +2455,7 @@ class CodingReceipts(JournalWriter):
                     await self.add("recovery.blocked", str(self.tail), **diagnostic)
                 raise
 
-    async def open_interactive(self, *, submission=None, reference_dirs=None, **body) -> None:
+    async def open_interactive(self, *, submission=None, reference_dirs=None, reserve_check_round=False, **body) -> None:
         from wairu.sessions.background_questions import BackgroundFollowup, bind_background_followup
         from wairu.sessions.coding_handoff import handoff_pin
         from wairu.sessions.conversation_goals import ConversationGoal, GoalRound
@@ -2518,9 +2519,11 @@ class CodingReceipts(JournalWriter):
         if "response_schema" in body:
             body["response_schema_profile_version"] = version
             version = STRUCTURED_INTERACTIVE_TURN_VERSION
+        if reserve_check_round and "required_check" not in body:
+            raise ValueError("A reserved check round requires an exact verifier")
         if "required_check" in body:
             body["required_check_profile_version"] = version
-            version = INTERACTIVE_REQUIRED_CHECK_TURN_VERSION
+            version = RESERVED_INTERACTIVE_CHECK_TURN_VERSION if reserve_check_round else INTERACTIVE_REQUIRED_CHECK_TURN_VERSION
 
         followup = submission if isinstance(submission, BackgroundFollowup) else None
         local_followup = submission if isinstance(submission, Followup) else None
@@ -2731,8 +2734,12 @@ class CodingReceipts(JournalWriter):
         return self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
 
     @property
+    def check_round_reserved(self) -> bool:
+        return self.opened.get("version") in RESERVED_CHECK_TURN_VERSIONS
+
+    @property
     def ordinary_tool_round_limit(self) -> int:
-        return self.tool_round_limit - (self.opened.get("version") == RESERVED_HEADLESS_CHECK_TURN_VERSION)
+        return self.tool_round_limit - self.check_round_reserved
 
     @property
     def tool_round_limit_reached(self) -> int | None:

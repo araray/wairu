@@ -8,12 +8,12 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Literal
 from uuid import uuid4
 
 from wairu.sessions.conversation_index import INTERACTIVE_TURN
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 from wairu.sessions.legacy_session import LEGACY_CATEGORY
+from wairu.sessions.required_check import RequiredCheckOverride
 from wairu.sessions.session_forks import FORK_CATEGORY
 from wairu.sessions.transcript_tool_text import (
     TOOL_TEXT_ATTEMPT,
@@ -203,7 +203,7 @@ class SessionSelection:
     session_id: str
     turn_id: str | None
     draft: str = field(default="", repr=False)
-    required_check_override: str | Literal[False] | None = field(default=None, repr=False, compare=False)
+    required_check_override: RequiredCheckOverride = field(default=None, repr=False, compare=False)
 
 
 class UnknownRecordedSession(ValueError):

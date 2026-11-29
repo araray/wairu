@@ -198,6 +198,8 @@ async def test_verify_command_keeps_shell_quoting_and_saves_only_the_current_che
     journal = default_journal()
     assert await handler.handle("/verify")
     assert "off for new turns" in capsys.readouterr().out and not journal.path.exists()
+    assert await handler.handle("/verify reserve")
+    assert "Set a shell command" in capsys.readouterr().out
     command = "python -m pytest -k 'smoke and not slow'"
     assert await handler.handle(f"/verify {command}")
     assert command in capsys.readouterr().out and not journal.path.exists()
@@ -205,12 +207,21 @@ async def test_verify_command_keeps_shell_quoting_and_saves_only_the_current_che
     assert "Workspace verifier saved." in capsys.readouterr().out
     assert read_workspace_check(journal, str(tmp_path)) == command
     assert read_workspace_check(journal, str(tmp_path / "other")) is None
+    assert await handler.handle("/tools limit 1") and await handler.handle("/verify reserve")
+    assert "at least two tool rounds" in capsys.readouterr().out and not session.reserve_check_round
+    assert await handler.handle("/tools limit 3") and await handler.handle("/verify reserve")
+    assert "Final tool round reserved" in capsys.readouterr().out and session.reserve_check_round
+    assert await handler.handle("/tools limit 0")
+    assert "at least two tool rounds" in capsys.readouterr().out and session.tool_round_limit == 3
+    assert await handler.handle("/verify save")
     assert await handler.handle("/verify off")
     assert "off for new turns" in capsys.readouterr().out
     session.select_conversation(SessionSelection("different", None))
     assert session.session_selection.required_check_override is False
     assert await handler.handle("/verify default")
-    assert session.required_check == command
+    assert session.required_check == command and session.reserve_check_round
+    assert await handler.handle("/verify unreserve")
+    assert session.required_check == command and not session.reserve_check_round
     assert await handler.handle("/verify " + "x" * 8193)
     assert "8192" in capsys.readouterr().out and session.required_check == command
     assert await handler.handle("/verify off") and await handler.handle("/verify save")

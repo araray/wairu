@@ -1,6 +1,8 @@
 """Derive a verification outcome from the recorded local shell exit."""
 
 import json
+from dataclasses import dataclass
+from typing import Literal
 from uuid import NAMESPACE_URL, uuid5
 
 from wairu.sessions.journal import UninitializedJournal, contract_digest
@@ -9,16 +11,27 @@ EXIT_REQUIRED_CHECK_FAILED = 9
 REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
 RESERVED_HEADLESS_CHECK_TURN_VERSION = 34
+RESERVED_INTERACTIVE_CHECK_TURN_VERSION = 35
+RESERVED_CHECK_TURN_VERSIONS = (RESERVED_HEADLESS_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION)
 HEADLESS_CHECK_TURN_VERSIONS = (27, 29, REQUIRED_CHECK_TURN_VERSION, RESERVED_HEADLESS_CHECK_TURN_VERSION)
-INTERACTIVE_CHECK_TURN_VERSIONS = (28, 30, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION)
+INTERACTIVE_CHECK_TURN_VERSIONS = (28, 30, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION)
 CHECK_REMINDER_VERSIONS = (
-    REQUIRED_CHECK_TURN_VERSION, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, RESERVED_HEADLESS_CHECK_TURN_VERSION,
+    REQUIRED_CHECK_TURN_VERSION, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, *RESERVED_CHECK_TURN_VERSIONS,
 )
 CHECK_REMINDER_PROMPT = (
     "The required check has no current passing result. Call run_command once with the exact command "
     "in its schema, then report the actual verification outcome. If you cannot run it, explain why."
 )
 _WORKSPACE_CHECK = "workspace-required-check"
+
+
+@dataclass(frozen=True, slots=True)
+class RequiredCheckSelection:
+    command: str
+    reserve_round: bool = False
+
+
+RequiredCheckOverride = RequiredCheckSelection | str | Literal[False] | None
 
 
 def valid_check_command(value: object) -> bool:
@@ -32,17 +45,22 @@ def _workspace_check_row(db, workspace, stream):
     """, (stream, workspace, _WORKSPACE_CHECK)).fetchone()
 
 
-def _read_workspace_check(row):
+def _read_workspace_check(row) -> RequiredCheckSelection | None:
     if row is None:
         return None
     body = json.loads(row["body"])
-    if (not isinstance(body, dict) or body.keys() != {"command"}
-            or (body["command"] is not None and not valid_check_command(body["command"]))):
-        raise ValueError("Invalid saved workspace shell check")
-    return body["command"]
+    if isinstance(body, dict) and body.keys() == {"command"}:
+        if body["command"] is None:
+            return None
+        if valid_check_command(body["command"]):
+            return RequiredCheckSelection(body["command"])
+    if (isinstance(body, dict) and body.keys() == {"command", "reserve_round"}
+            and body["reserve_round"] is True and valid_check_command(body["command"])):
+        return RequiredCheckSelection(body["command"], reserve_round=True)
+    raise ValueError("Invalid saved workspace shell check")
 
 
-def read_workspace_check(journal, workspace: str) -> str | None:
+def read_workspace_check_selection(journal, workspace: str) -> RequiredCheckSelection | None:
     """Read the owner-selected verifier for this checkout without creating state."""
     stream = uuid5(NAMESPACE_URL, f"wairu:{_WORKSPACE_CHECK}:{workspace}").hex
     try:
@@ -52,20 +70,31 @@ def read_workspace_check(journal, workspace: str) -> str | None:
         return None
 
 
-def write_workspace_check(journal, workspace: str, command: str | None) -> None:
+def read_workspace_check(journal, workspace: str) -> str | None:
+    selection = read_workspace_check_selection(journal, workspace)
+    return selection.command if selection else None
+
+
+def write_workspace_check(journal, workspace: str, command: str | None, *, reserve_round: bool = False) -> None:
     if command is not None and not valid_check_command(command):
         raise ValueError("Enter a nonempty shell command of at most 8192 characters.")
+    if reserve_round and command is None:
+        raise ValueError("Select a shell command before reserving a round.")
     if command is None and not journal.path.is_file():
         return
+    selection = RequiredCheckSelection(command, reserve_round) if command is not None else None
+    body = {"command": command}
+    if reserve_round:
+        body["reserve_round"] = True
     stream = uuid5(NAMESPACE_URL, f"wairu:{_WORKSPACE_CHECK}:{workspace}").hex
     with journal.transaction(write=True) as db:
         row = _workspace_check_row(db, workspace, stream)
-        if _read_workspace_check(row) == command:
+        if _read_workspace_check(row) == selection:
             return
         tail = row["seq"] if row is not None else 0
         journal.append_in_transaction(
             db, stream=stream, workspace=workspace, parent="", category=_WORKSPACE_CHECK,
-            expected_tail=tail, command=f"check/{tail + 1}", kind="check.selected", body={"command": command},
+            expected_tail=tail, command=f"check/{tail + 1}", kind="check.selected", body=body,
         )
 
 
@@ -87,7 +116,7 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     if command is None:
         return None
     report = {"command_sha256": contract_digest({"command": command}), "status": "pending" if pending else "missing"}
-    if turn.opened.get("version") == RESERVED_HEADLESS_CHECK_TURN_VERSION:
+    if turn.opened.get("version") in RESERVED_CHECK_TURN_VERSIONS:
         report["ordinary_round_limit"] = turn.ordinary_tool_round_limit
     matches = (
         (step, turn.call_key(step, call["id"]))

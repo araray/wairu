@@ -337,7 +337,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     capacity, recovery, turn_phase, observed_route = None, None, None, None
     if recorded:
         if _text(getattr(session, "required_check", None)):
-            rows.append(("Verifier for new turns", "Required · /verify"))
+            policy = "Required · Final round reserved" if getattr(session, "reserve_check_round", False) is True else "Required"
+            rows.append(("Verifier for new turns", f"{policy} · /verify"))
         plan, pending = await asyncio.gather(
             _read(session, "_session_plan"), _read(session, "_pending_recorded_turn"),
         )
@@ -1392,8 +1393,6 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
         rows.append(("Tool round limit", f"Reached at step {limit} · tools disabled for the final response"))
     if limit := report.get("max_output_tokens"):
         rows.append(("Requested output limit", f"{limit:,} tokens per model request"))
-    if check := report.get("required_check"):
-        rows.append(("Required shell check", required_check_summary(check)))
     if tasks := report.get("task_list"):
         status = ", ".join(f"{count} {state.replace('_', ' ')}" for state, count in sorted(tasks["statuses"].items()))
         rows.append(("Task list", f"Revision {tasks['revision']} · {status or 'empty'}"))
@@ -1420,6 +1419,11 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
     rows.extend(_turn_spending_rows(report["budget_id"], report["spending"]))
     if parent:
         rows.extend(await asyncio.to_thread(_turn_swarm_rows, workspace, parent, report["turn_id"]))
+    if check := report.get("required_check"):
+        summary = required_check_summary(check)
+        if (ordinary := check.get("ordinary_round_limit")) is not None:
+            summary += f" · {ordinary} ordinary + 1 reserved round"
+        rows.append(("Required shell check", summary))
     return rows
 
 

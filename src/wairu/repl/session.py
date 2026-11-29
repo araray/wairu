@@ -31,7 +31,7 @@ from functools import partial
 from itertools import product
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import TYPE_CHECKING, Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.auto_suggest import AutoSuggestFromHistory
@@ -70,7 +70,9 @@ from wairu.sessions.deferred_tools import tool_schema_budget_from_config
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.reference_dirs import read_reference_dirs
 from wairu.sessions.required_check import (
-    read_workspace_check,
+    RequiredCheckOverride,
+    RequiredCheckSelection,
+    read_workspace_check_selection,
     required_check_failed,
     required_check_report,
     valid_check_command,
@@ -135,7 +137,7 @@ class FreshConversation:
     target_session: str | None = None
     reloading: bool = False
     tool_round_limit: int | None = None
-    required_check_override: str | Literal[False] | None = field(default=None, repr=False)
+    required_check_override: RequiredCheckOverride = field(default=None, repr=False)
 
 
 class _UnavailableReply(str):
@@ -269,7 +271,7 @@ class REPLSession:
         response_schema: ResponseSchema | None = None,
         scoped_instructions_default: bool = False,
         tool_round_limit: int | None = None,
-        required_check: str | Literal[False] | None = None,
+        required_check: RequiredCheckOverride = None,
         route_sources: dict[str, str] | None = None,
     ):
         from wairu.repl.recovery import TurnRecovery
@@ -278,7 +280,9 @@ class REPLSession:
         self.turn_recovery = TurnRecovery(self)
         self.response_schema = response_schema
         self._required_check_override = required_check
-        self.required_check = required_check or None
+        if isinstance(required_check, str):
+            required_check = RequiredCheckSelection(required_check) if required_check else False
+        self._required_check_selection = required_check or None
         self._tool_round_limit = (
             max_tool_rounds_from_config({"max_tool_rounds": tool_round_limit}) if tool_round_limit is not None else None
         )
@@ -489,7 +493,9 @@ class REPLSession:
         if self._engine_override is None:
             self._engine_override = self._config_default_engine()
         if self._record_coding_turns and self.active_engine == "lite" and self._required_check_override is None:
-            self.required_check = await asyncio.to_thread(read_workspace_check, default_journal(), str(Path.cwd().resolve()))
+            self._required_check_selection = await asyncio.to_thread(
+                read_workspace_check_selection, default_journal(), str(Path.cwd().resolve()),
+            )
 
         # F3: load the project context (WAIRU.md) once for this session.
         self._project_context_block = self._build_project_context_block()
@@ -1124,6 +1130,16 @@ class REPLSession:
         )
         return pending
 
+    @property
+    def required_check(self) -> str | None:
+        selection = self._required_check_selection
+        return selection.command if selection else None
+
+    @property
+    def reserve_check_round(self) -> bool:
+        selection = self._required_check_selection
+        return selection.reserve_round if selection else False
+
     async def select_required_check(self, value: str) -> str | None:
         """Set the exact verifier for subsequent turns or manage the checkout default."""
         if not value:
@@ -1133,15 +1149,27 @@ class REPLSession:
         action = value.casefold()
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         if action == "save":
-            await asyncio.to_thread(write_workspace_check, journal, workspace, self.required_check)
+            await asyncio.to_thread(
+                write_workspace_check, journal, workspace, self.required_check, reserve_round=self.reserve_check_round,
+            )
         elif action == "default":
-            self.required_check = await asyncio.to_thread(read_workspace_check, journal, workspace)
+            self._required_check_selection = await asyncio.to_thread(read_workspace_check_selection, journal, workspace)
             self._required_check_override = None
         elif action == "off":
-            self.required_check = None
+            self._required_check_selection = None
             self._required_check_override = False
+        elif action in {"reserve", "unreserve"}:
+            if not (selection := self._required_check_selection):
+                raise ValueError("Set a shell command with /verify COMMAND first.")
+            if action == "reserve" and self.tool_round_limit < 2:
+                raise ValueError("A reserved check needs at least two tool rounds. Use /tools limit to raise the cap.")
+            self._required_check_selection = self._required_check_override = replace(
+                selection, reserve_round=action == "reserve",
+            )
         elif valid_check_command(value):
-            self.required_check = self._required_check_override = value
+            self._required_check_selection = self._required_check_override = RequiredCheckSelection(
+                value, reserve_round=self.reserve_check_round,
+            )
         else:
             raise ValueError("Enter a nonempty shell command of at most 8192 characters.")
         return self.required_check
@@ -1835,7 +1863,15 @@ class REPLSession:
             plan = await self._session_plan(execution=True)
             planning = plan_pin(plan)
             accepted = plan.get("execution")
+            max_tool_rounds = self.tool_round_limit
             if self.required_check is not None and not planning:
+                if self.reserve_check_round:
+                    if max_tool_rounds < 2:
+                        raise UnsettledTurn(
+                            "invalid_tool_round_limit", "A reserved check needs at least two tool rounds. "
+                            "Use /tools limit to raise the cap or /verify unreserve.",
+                        )
+                    response_fields["reserve_check_round"] = True
                 runtime = self._require_grimoire_runtime()
                 system_prompt += "\n\n" + runtime.render("wairu/headless/required_check", command=json.dumps(self.required_check))
                 response_fields["required_check"] = self.required_check
@@ -1918,7 +1954,6 @@ class REPLSession:
                 steering["attached_steering" if attached else "owner_steering"] = True
             if callback := getattr(self._ui, "recorded_turn_preparing", None):
                 callback(receipts)
-            max_tool_rounds = self.tool_round_limit
             tool_limits = {"tool_limit_synthesis": TOOL_LIMIT_SYNTHESIS_POLICY}
             if max_tool_rounds != DEFAULT_TOOL_ROUNDS:
                 tool_limits["max_tool_rounds"] = max_tool_rounds
@@ -3707,6 +3742,8 @@ class REPLSession:
     def set_tool_round_limit(self, limit: int | None) -> None:
         settings = self._wairu_config_section("protocol") if limit is None else {"max_tool_rounds": limit}
         rounds = max_tool_rounds_from_config(settings)
+        if self.reserve_check_round and rounds < 2:
+            raise ValueError("A reserved check needs at least two tool rounds. Use /verify unreserve first.")
         self._tool_round_limit = limit
         if self._tool_dispatcher is not None:
             self._tool_dispatcher.max_tool_rounds = rounds

@@ -21,7 +21,7 @@ import logging
 import sqlite3
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from rich.console import Console
 from rich.markup import escape
@@ -30,7 +30,7 @@ from rich.text import Text
 from wairu.credentials import SessionProviderKeys
 from wairu.exceptions import ConfigurationError, SessionError
 from wairu.repl.session import FreshConversation, REPLSession, normalize_engine
-from wairu.sessions.required_check import valid_check_command
+from wairu.sessions.required_check import RequiredCheckOverride, RequiredCheckSelection, valid_check_command
 from wairu.sessions.session_history import SessionSelection
 from wairu.tui.components import display_error, display_welcome
 
@@ -131,6 +131,7 @@ def run_command(
     response_schema: "ResponseSchema | None" = None,
     tool_round_limit: int | None = None,
     required_check: str | None = None,
+    reserve_check_round: bool = False,
 ) -> None:
     """
     Start Wairu in interactive REPL mode.
@@ -158,6 +159,9 @@ def run_command(
         resume_session: Reopen a recorded conversation by ID in this workspace.
         next_profile: Default to Lite recording, scoped instructions and terminal AVUI.
     """
+    if reserve_check_round and required_check is None:
+        raise ConfigurationError("Use --reserve-check-round with --require-check.")
+    check_selection: RequiredCheckOverride = required_check
     if required_check is not None:
         if not valid_check_command(required_check):
             raise ConfigurationError("--require-check requires a nonempty command of at most 8192 characters.")
@@ -165,6 +169,10 @@ def run_command(
             raise ConfigurationError("--require-check requires recorded Lite.")
         if resume_turn is not None:
             raise ConfigurationError("Omit --require-check with --resume-turn. The pending turn uses its saved verifier.")
+        if reserve_check_round:
+            if tool_round_limit is not None and tool_round_limit < 2:
+                raise ConfigurationError("--reserve-check-round needs at least two tool rounds.")
+            check_selection = RequiredCheckSelection(required_check, reserve_round=True)
         engine, record_turns = "lite", True
     from wairu.router import is_auto_model
 
@@ -305,7 +313,7 @@ def run_command(
                 **({"budget": budget} if budget is not None else {}),
                 **({"pool": pool} if pool is not None else {}),
                 **({"response_schema": response_schema} if response_schema is not None else {}),
-                **({"required_check": required_check} if required_check is not None else {}),
+                **({"required_check": check_selection} if check_selection is not None else {}),
                 **({"tool_round_limit": tool_round_limit} if tool_round_limit is not None else {}),
                 **({"trace_dir": trace_dir, "trace_context": trace_context} if trace_dir is not None else {}),
                 **({"trace_workers": True} if trace_workers else {}),
@@ -384,7 +392,7 @@ async def _run_interactive(
     response_schema: "ResponseSchema | None" = None,
     scoped_instructions_default: bool = False,
     tool_round_limit: int | None = None,
-    required_check: str | Literal[False] | None = None,
+    required_check: RequiredCheckOverride = None,
 ) -> SessionSelection | FreshConversation | None:
     """
     Run the interactive session.

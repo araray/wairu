@@ -2377,8 +2377,8 @@ def test_reserved_headless_round_rechecks_after_a_later_edit(workspace):
     assert (workspace / "checks").read_text() == "file checked\nfile checked\n"
 
 
-@pytest.mark.parametrize("exit_code", [0, 7])
-def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, monkeypatch, exit_code):
+@pytest.mark.parametrize(("exit_code", "reservation"), [(0, None), (7, None), (0, "slash"), (7, "cli")])
+def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, monkeypatch, exit_code, reservation):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -2389,7 +2389,7 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
 
     from wairu.host.transcript import read_conversation
     from wairu.repl.transcript import recorded_turn_rows
-    from wairu.sessions.required_check import read_workspace_check, write_workspace_check
+    from wairu.sessions.required_check import RequiredCheckSelection, read_workspace_check_selection, write_workspace_check
     from wairu.sessions.session_history import recorded_transcript_ranges
 
     workspace = tmp_path / "checkout"
@@ -2400,7 +2400,22 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
             verifier.write(f"raise SystemExit({exit_code})\n")
     before = fixture.snapshot(workspace)
     before_git = fixture.git_state(workspace)
-    script = ApprovalScript("wairu", workspace, counter, "allow")
+    class VerifierScript(ApprovalScript):
+        def answer(self, body):
+            if reservation and fixture.TITLE not in json.dumps(body["messages"]):
+                if len(self.checks) == 2:
+                    [tool] = body.get("tools") or []
+                    function = tool["function"]
+                    assert function["name"] == "run_command"
+                    assert function["parameters"] == {
+                        "type": "object", "additionalProperties": False, "required": ["command"],
+                        "properties": {"command": {"type": "string", "enum": [verifier]}},
+                    }
+                elif len(self.checks) == 3:
+                    assert not body.get("tools")
+            return super().answer(body)
+
+    script = VerifierScript("wairu", workspace, counter, "allow")
     verifier = script.steps[2][1]["command"]
     outcome = "failed" if exit_code else "passed"
     line = f"{outcome} (exit {exit_code})".encode()
@@ -2418,6 +2433,10 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
         if exit_code:
             write_workspace_check(journal, str(workspace), next_verifier)
         launch_check = ["--require-check", verifier] if exit_code else []
+        if reservation:
+            launch_check.extend(["--max-tool-rounds", "3"])
+        if reservation == "cli":
+            launch_check.append("--reserve-check-round")
 
         with Peer([*command, *launch_check, "--session", "owner"], env, workspace, 65,
                   tmp_path / "required-check.log") as peer:
@@ -2426,9 +2445,14 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
             if not exit_code:
                 peer.send(f"/verify {verifier}\r".encode())
                 peer.terminal(b"Required shell check for new turns")
+                if reservation == "slash":
+                    peer.send(b"/verify reserve\r")
+                    peer.terminal(b"Final tool round reserved for verification.")
                 peer.send(b"/verify save\r")
                 peer.terminal(b"Workspace verifier saved.")
-                assert read_workspace_check(journal, str(workspace)) == verifier
+                assert read_workspace_check_selection(journal, str(workspace)) == RequiredCheckSelection(
+                    verifier, reserve_round=reservation == "slash",
+                )
                 assert not script.requests and not counter.exists()
             peer.send(f"/model deepseek:{fixture.MODEL}\r".encode())
             peer.terminal(b"Route selected")
@@ -2443,6 +2467,9 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
             pending.load()
             assert pending.opened["required_check"] == verifier
             assert pending.status()["required_check"]["status"] == "pending"
+            if reservation:
+                assert pending.ordinary_tool_round_limit == pending.check_reminder_step == 2
+                assert pending.tool_round_limit == 3
             [approval] = pending.pending_approval_requests()
             assert workspace.joinpath("quote.py").read_text() == fixture.EXPECTED and not counter.exists()
             if not exit_code:
@@ -2451,6 +2478,7 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
                 review_verifier(script, "/allow 2")
                 peer.send(b"/allow 2\r")
                 peer.terminal(b"Required shell check " + line)
+                peer.terminal(b"turn 1")
                 peer.send(b"/quit\r")
                 assert peer.process.wait(timeout=10) == 0
 
@@ -2464,9 +2492,12 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
                 review_verifier(script, "/allow 1")
                 peer.send(b"/allow 1\r")
                 peer.terminal(b"Required shell check " + line)
+                peer.terminal(b"turn 1")
                 peer.send(b"/usage last\r")
                 peer.terminal(b"Required shell check")
                 peer.terminal(line)
+                if reservation:
+                    peer.terminal(b"2 ordinary + 1 reserved round")
                 peer.send(b"/verify\r")
                 peer.terminal(b"Required shell check for new turns")
                 peer.terminal(next_verifier.encode())
@@ -2479,6 +2510,7 @@ def test_next_switches_route_edits_and_records_the_required_verifier(tmp_path, m
         [reply] = json.loads(output)["turns"]
         check = reply["required_check"]
         assert check == summary["required_check"] and check["status"] == outcome and check["exit_code"] == exit_code
+        assert check.get("ordinary_round_limit") == (2 if reservation else None)
         [history] = recorded_transcript_ranges(journal, str(workspace), "owner", pending.opened["llmcore_session_id"])
         restored = list(recorded_turn_rows(history))[-1]
         assert restored["required_check"] == check and (restored.get("kind") == "diagnostic") == bool(exit_code)
