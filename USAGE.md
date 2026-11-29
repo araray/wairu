@@ -5090,6 +5090,13 @@ selection before dispatch. The receipt cursor identifies the last result
 among the selected findings. Other workers can finish without changing the
 reviewed packet. The same flags work with `/council run` in AVUI.
 
+Combine `--blind-swarm` with `--cite-read SEAT=BATCH/READ_ID` to link a
+finding to a confirmed passage from the worker generation that produced it.
+The named voter sees the anonymous finding ID and its granted passage ID.
+`council inspect` shows the link alongside the passage comparison. When an
+approved refresh replaces or withdraws that passage, the affected voter
+sees which finding lost its source. Other eligible ballots carry forward.
+
 A blind council from a budgeted swarm uses that swarm's spending limit.
 The AVUI brief and CLI roster preview show the inherited budget. You can
 omit `--budget` or pass the source budget explicitly. Council seats and the

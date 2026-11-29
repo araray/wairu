@@ -659,6 +659,32 @@ def test_latest_ballots_keep_transitive_source_grants(tmp_path, monkeypatch):
         ]
 
 
+def test_blind_source_links_require_exact_generation_and_common_origin():
+    from wairu.sessions.council_blind import finding_origins, finding_source_links
+
+    batch, other = "a" * 32, "b" * 32
+    origins = finding_origins({"members": [
+        {"id": f"{batch}/1@2", "generation": 2, "finding_id": "finding-current"},
+        {"id": f"{other}/1@1", "generation": 1, "finding_id": "finding-other"},
+    ]})
+    read = {"batch": batch, "member": 1, "generation": 2, "confirmation": {"step": 1}}
+    packet = {"worker_reads": {
+        "reader": {"first": [read, read], "stale": [{**read, "generation": 1}], "private": [read]},
+        "critic": {"first": [{**read, "batch": other, "generation": 1}], "stale": [{**read, "confirmation": None}]},
+    }}
+    granted = ["first", "stale"]
+    assert finding_source_links(origins, packet, ["reader"], granted) == {"finding-current": ["first"]}
+    assert finding_source_links(origins, packet, ["critic"], granted) == {"finding-other": ["first"]}
+    assert finding_source_links(origins, packet, ["reader", "critic"], granted) == {}
+    recovered = {**read, "generation": 1, "confirmation": {
+        "request_generation": 1, "confirmed_generation": 2, "recovered": True,
+    }}
+    packet["worker_reads"]["reader"]["stale"] = [recovered]
+    assert finding_source_links(origins, packet, ["reader"], granted) == {"finding-current": ["first", "stale"]}
+    packet["worker_reads"]["critic"]["first"].append(read)
+    assert finding_source_links(origins, packet, ["critic", "reader"], granted) == {"finding-current": ["first"]}
+
+
 def test_blind_council_uses_exact_findings_from_multiple_batches(tmp_path, monkeypatch):
     from wairu.sessions.journal import default_journal
 

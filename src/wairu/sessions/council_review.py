@@ -6,7 +6,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 
-from wairu.sessions.council_blind import BLIND_SWARM_PROTOCOL, passage_protocol, validate_blind_swarm
+from wairu.sessions.council_blind import BLIND_SWARM_PROTOCOLS, LINKED_BLIND_SWARM_PROTOCOL, passage_protocol, validate_blind_swarm
 from wairu.sessions.council_decision import (
     active_seats,
     council_quorum,
@@ -236,15 +236,21 @@ class CouncilReview:
             ):
                 raise ValueError("Recorded council has an invalid ordered roster")
         wire_protocol = self.opened.get("source_protocol") if self.live else self.opened["version"]
-        if (wire_protocol == BLIND_SWARM_PROTOCOL) != ("blind_swarm" in self.opened):
+        if (wire_protocol in BLIND_SWARM_PROTOCOLS) != ("blind_swarm" in self.opened):
             raise ValueError("Invalid blind swarm council protocol")
         version = passage_protocol(self.opened) if self.live else wire_protocol
         if self.live and version not in range(3, WORKSPACE_SOURCE_PROTOCOL + 1):
             raise ValueError("Recorded council is missing its source protocol")
-        if wire_protocol == BLIND_SWARM_PROTOCOL:
+        if wire_protocol in BLIND_SWARM_PROTOCOLS:
             if not self.live or type(self.opened.get("pause_between_rounds")) is not bool:
                 raise ValueError("Blind swarm evidence requires a recorded review policy")
             validate_blind_swarm(self.opened.get("review_evidence"), self.opened["blind_swarm"])
+            if wire_protocol == LINKED_BLIND_SWARM_PROTOCOL:
+                packet = self.opened.get("source_packet") or {}
+                if not packet.get("worker_reads") or packet.get("sha256") != contract_digest({
+                    key: value for key, value in packet.items() if key != "sha256"
+                }):
+                    raise ValueError("Linked blind findings require an admitted worker read grant")
         if transport := self.stream_transport:
             roster = self.opened.get("roster_preview")
             if (

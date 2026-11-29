@@ -4484,7 +4484,8 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
         grants.extend(("--cite-read", f"{seat}={batch}/{seen[model]['id']}"))
     args = [*base, "run", "--question", "Ship?", "--option", "A", "--option", "B",
             "--seat", f"reader={KIMI}", "--seat", f"critic={DEEP}", "--budget", budget,
-            "--review-between-rounds", "--max-rounds", "2", *grants]
+            "--review-between-rounds", "--max-rounds", "2",
+            *(["--swarm-evidence", batch, "--blind-swarm"] if coding_loop else []), *grants]
     Path("kimi-fixture").write_text("replacement-only\n")
     git("commit", "-qam", "amended evidence")
     newer = git("rev-parse", "HEAD")
@@ -4569,19 +4570,32 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
     assert denied.exit_code == 2 and "evidence changed since preview" in denied.output
     assert len(calls) == 4 and cli([*base, "list"]) == []
 
+    links_seen = {}
+    withdrawn = []
+
     async def vote(payload, default):
         model = payload["model"]
         wire = payload["messages"][-1]["content"]
-        [entry] = json.loads(wire)["source_passages"]
+        brief = json.loads(wire)
+        [entry] = brief["source_passages"]
         other = next(key for key in markers if key != model)
         assert entry["source"] == model and markers[other] not in wire and other not in wire
         assert batch not in wire and "uncommitted work" not in wire
         if entry["text"] == "replacement-only\n":
             assert model == "kimi-fixture" and markers[model] not in wire
+            if coding_loop:
+                assert "finding_sources" not in brief
+                withdrawn.extend(brief["findings_with_withdrawn_sources"])
             quote = "replacement-only"
         else:
             assert entry["text"] == markers[model] + "\r\nend"
             assert entry["start"] == starts[model]
+            if coding_loop:
+                [(finding, keys)] = brief["finding_sources"].items()
+                assert keys == [entry["entry_id"]]
+                assert finding in {row["id"] for row in brief["review_evidence"]["findings"]}
+                assert "findings_with_withdrawn_sources" not in brief
+                links_seen[model] = finding
             quote = markers[model]
         ballot = json.loads(default["content"])
         ballot.update(rationale=quote, citations=[{"field": "rationale", "entry_id": entry["entry_id"], "quote": quote}])
@@ -4590,6 +4604,9 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
     calls.scripted_reply = vote
     first = cli([*args, *ref, *binding])
     assert first["source_commit"] == original and len(calls) == 6
+    if coding_loop:
+        by_member = {row["id"]: row["finding_id"] for row in first["blind_swarm"]["members"]}
+        assert links_seen == {model: by_member[f"{batch}/{seen[model]['member']}"] for model in markers}
     for seat, model in zip(first["seats"], markers, strict=True):
         [key] = seat["source_delivery"]["entries"]
         [origin] = seat["source_delivery"]["worker_reads"][key]
@@ -4606,6 +4623,12 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
         [read] = row["worker_reads"]
         assert read["id"] == seen[model]["id"] and read["commit"] == original
         assert row["quote"]["text"] == markers[model] and row["quote"]["start"] == starts[model]
+        if coding_loop:
+            assert row["blind_findings"] == [links_seen[model]]
+    if coding_loop:
+        narrow = cli([*base, "inspect", identifier, "--recorded", "--allow-source", "deepseek-fixture", "--json"])
+        assert "blind_findings" not in narrow["rows"][0]
+        assert narrow["rows"][1]["blind_findings"] == [links_seen["deepseek-fixture"]]
     first_row = evidence["rows"][0]
     [origin] = first_row["worker_reads"]
     assert inspect_claim_worker_read(first_row, origin)["lines"] == exact_rows
@@ -4623,7 +4646,7 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
         test_avui_app.run_terminal_case(
             [sys.executable, test_avui_app.__file__, *base, "inspect", identifier, "--recorded", "--round", "1", *selection[:4]],
             {**os.environ, "TERM": "xterm-256color"},
-            [(b"Open reader", b"\x1b[F\x1b[A\r"), (b"Verified from the sealed passage", b"\x1b"),
+            [(b"Linked finding", b"\x1b[F\x1b[A\r"), (b"Verified from the sealed passage", b"\x1b"),
              (b"Close evidence", b"\x1b[F\r")], cwd=config.parent, dimensions=(31, 115), line_input=False,
         )
     refresh = [*base, "review", identifier, "refresh", "--seal", str(first["boundary"]["seal_seq"]),
@@ -4641,6 +4664,9 @@ def test_native_worker_reads_become_private_council_votes_and_selective_refresh(
     evidence = cli([*base, "inspect", identifier, "--against", newer, *selection[:4], "--json"])
     replaced, carried = evidence["rows"]
     assert "worker_reads" not in replaced and "worker_reads" in carried
+    if coding_loop:
+        assert withdrawn == [links_seen["kimi-fixture"]]
+        assert "blind_findings" not in replaced and carried["blind_findings"] == [links_seen["deepseek-fixture"]]
     assert carried["carried_from"]["round"] == 1 and carried["in_successor"]
     assert evidence["refresh_arguments"] is None
     assert final["rounds"][0] == first["rounds"][0]

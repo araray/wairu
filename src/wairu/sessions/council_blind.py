@@ -6,15 +6,18 @@ from wairu.sessions.journal import contract_digest
 
 # Older hosts must refuse to replay a brief whose order they cannot reproduce.
 BLIND_SWARM_PROTOCOL = 11
+LINKED_BLIND_SWARM_PROTOCOL = 12
+BLIND_SWARM_PROTOCOLS = (BLIND_SWARM_PROTOCOL, LINKED_BLIND_SWARM_PROTOCOL)
 _SCHEMA = "wairu.council.blind-swarm.v1"
 _MULTI_SCHEMA = "wairu.council.blind-swarm.v2"
 _SAVED_ID = re.compile(r"([0-9a-f]{32})/[1-9][0-9]{0,2}@([1-9][0-9]{0,11})")
+_MEMBER_ID = re.compile(r"([0-9a-f]{32})/([1-9][0-9]{0,2})(?:@([1-9][0-9]{0,11}))?")
 _PROVENANCE = "Worker-reported findings. Refer to findings by ID. Source freshness is unverified."
 
 
 def passage_protocol(opening):
     version = opening.get("source_protocol", opening.get("version"))
-    return opening.get("passage_protocol") if version == BLIND_SWARM_PROTOCOL else version
+    return opening.get("passage_protocol") if version in BLIND_SWARM_PROTOCOLS else version
 
 
 def _finding_id(seed, member):
@@ -143,3 +146,42 @@ def blind_material(material, private, recipient):
         "seed": private["seed"], "recipient": recipient, "finding": row["id"],
     }))
     return {**material, "review_evidence": {**evidence, "findings": findings}}
+
+
+def finding_origins(private):
+    """Index the exact source generations of the sealed anonymous findings."""
+    origins = {}
+    for member in private["members"]:
+        if match := _MEMBER_ID.fullmatch(member["id"]):
+            batch, ordinal, selected = match.groups()
+            generation = member["generation"]
+            if selected is None or int(selected) == generation:
+                origins[batch, int(ordinal), generation] = member["finding_id"]
+    return origins
+
+
+def findings_for_reads(origins, reads):
+    findings = set()
+    for read in reads:
+        if confirmation := read.get("confirmation"):
+            generation = confirmation.get("confirmed_generation", read["generation"])
+            if finding := origins.get((read["batch"], read["member"], generation)):
+                findings.add(finding)
+    return sorted(findings)
+
+
+def finding_source_links(origins, packet, recipients, allowed):
+    """Project links common to the recipients and their granted entries."""
+    if not packet or not recipients:
+        return {}
+    allowed = set(allowed)
+    reads = packet.get("worker_reads", {})
+    pairs = set.intersection(*(
+        {(finding, entry) for entry, proofs in reads.get(seat, {}).items()
+         if entry in allowed for finding in findings_for_reads(origins, proofs)}
+        for seat in recipients
+    ))
+    links = {}
+    for finding, entry in sorted(pairs):
+        links.setdefault(finding, []).append(entry)
+    return links

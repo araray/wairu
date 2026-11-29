@@ -149,8 +149,9 @@ class CouncilEvidence:
             outcome = row.get("claim_status", row["entry_status"])
             origin = {"git": "Git", "workspace": "Workspace", "index": "Index"}.get(row.get("origin"))
             rank = ", ".join(f"rank {hit['rank']}" for hit in row.get("search_hits", []))
+            findings = "Linked finding" if row.get("blind_findings") else ""
             marker = "Pinned" if self.pinned_claim and self.pinned_claim == row.get("claim_id") else ""
-            label = " · ".join(part for part in (row["seat"], origin, field, outcome, rank, marker) if part)
+            label = " · ".join(part for part in (row["seat"], origin, field, outcome, rank, findings, marker) if part)
             items.append({"id": index, "label": _display(label)})
         items.extend(
             {"id": index, "label": label}
@@ -274,6 +275,8 @@ class CouncilEvidence:
             )
         if carried := row.get("carried_from"):
             details.append(f"Ballot carried from round {carried['round']}")
+        for finding in row.get("blind_findings", ()):
+            details.append(f"Finding · {finding}")
         for read in row.get("worker_reads", []):
             origin = f"Worker {read['member']} · generation {read['generation']}"
             address = f"{read['batch']}/{read['id']}"

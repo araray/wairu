@@ -19,7 +19,14 @@ from typing import Any
 
 from wairu.router import EFFORTS
 from wairu.sessions.coding_pool import CodingPool, checked_destination
-from wairu.sessions.council_blind import BLIND_SWARM_PROTOCOL, blind_material, validate_blind_swarm
+from wairu.sessions.council_blind import (
+    BLIND_SWARM_PROTOCOL,
+    LINKED_BLIND_SWARM_PROTOCOL,
+    blind_material,
+    finding_origins,
+    finding_source_links,
+    validate_blind_swarm,
+)
 from wairu.sessions.council_decision import (
     active_seats,
     council_quorum,
@@ -786,10 +793,22 @@ async def deliberate(
         quorum = council_quorum(quorum, [seat.name for seat in seats])
     decision_method = previous.opened.get("decision_method") if previous else decision_method
     blind_swarm = previous.opened.get("blind_swarm") if previous else blind_swarm
+    blind_protocol = None
+    blind_origins = {}
+    prior_source_packet = None
     if blind_swarm is not None:
         if writer is None:
             raise ValueError("Blind swarm evidence requires a recorded council")
         validate_blind_swarm(evidence, blind_swarm)
+        blind_protocol = previous.opened["source_protocol"] if previous else (
+            LINKED_BLIND_SWARM_PROTOCOL if source_packet and source_packet.get("worker_reads") else BLIND_SWARM_PROTOCOL
+        )
+        if blind_protocol == LINKED_BLIND_SWARM_PROTOCOL:
+            blind_origins = finding_origins(blind_swarm)
+            if source_refresh and previous and intent:
+                from wairu.sessions.council_sources import packet_at
+
+                prior_source_packet = packet_at(previous.events, intent["seal_seq"])
     evidence_requests = previous.opened.get("evidence_requests") == REQUEST_PROTOCOL if previous else evidence_requests
     if evidence_requests and writer is None:
         raise ValueError("Evidence requests require a recorded council")
@@ -1220,7 +1239,7 @@ async def deliberate(
                 **(
                     {
                         "owner_parent": writer.parent,
-                        "source_protocol": BLIND_SWARM_PROTOCOL if blind_swarm is not None else review_version,
+                        "source_protocol": blind_protocol if blind_swarm is not None else review_version,
                         "brief_encoding": "sorted-json-v1",
                         "seat_seconds": seat_seconds,
                         "voter_system": system,
@@ -1406,7 +1425,20 @@ async def deliberate(
         for seat in current_seats:
             scoped = blind_material(material, blind_swarm, f"seat/{seat.name}")
             if source_packet:
-                scoped = scoped_material(scoped, source_packet, source_packet["seats"][seat.name])
+                allowed = source_packet["seats"][seat.name]
+                scoped = scoped_material(scoped, source_packet, allowed)
+                if blind_origins:
+                    links = finding_source_links(blind_origins, source_packet, (seat.name,), allowed)
+                    if links:
+                        scoped["finding_sources"] = links
+                    if prior_source_packet:
+                        prior = finding_source_links(blind_origins, prior_source_packet, (seat.name,),
+                                                     prior_source_packet["seats"][seat.name])
+                        affected = [finding for finding, entries in prior.items() if any(
+                            source_refresh["mapping"].get(entry) not in links.get(finding, ()) for entry in entries
+                        )]
+                        if affected:
+                            scoped["findings_with_withdrawn_sources"] = affected
             seat_material[seat.name] = scoped
         if answer_request:
             name = answer_request["seat"]
@@ -1439,6 +1471,8 @@ async def deliberate(
                     if all(key in allowed for allowed in grants.values())
                 ]
                 moderator_material = scoped_material(moderator_material, source_packet, common)
+                if blind_origins and (links := finding_source_links(blind_origins, source_packet, tuple(grants), common)):
+                    moderator_material["finding_sources"] = links
             agenda = prior_agenda or await _facilitate(
                 llm,
                 facilitator,

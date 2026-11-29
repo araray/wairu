@@ -613,7 +613,7 @@ def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=N
 
 
 def packet_at(events, through):
-    from wairu.sessions.council_blind import passage_protocol
+    from wairu.sessions.council_blind import LINKED_BLIND_SWARM_PROTOCOL, passage_protocol
 
     packet = events[0]["body"].get("source_packet")
     for event in reversed(events):
@@ -626,6 +626,11 @@ def packet_at(events, through):
             break
     opening = events[0]["body"]
     version = passage_protocol(opening)
+    if opening.get("source_protocol") == LINKED_BLIND_SWARM_PROTOCOL:
+        if not isinstance(packet, dict) or packet.get("sha256") != contract_digest({
+            key: value for key, value in packet.items() if key != "sha256"
+        }):
+            raise ValueError("Recorded source packet differs from the admitted receipt")
     expected = {7: INDEX_SCHEMA, 8: MIXED_SCHEMA, WORKSPACE_SOURCE_PROTOCOL: WORKSPACE_SCHEMA}.get(version)
     schemas = {INDEX_SCHEMA, MIXED_SCHEMA, WORKSPACE_SCHEMA}
     if version == 9 or expected or (packet and packet.get("schema") in schemas):
@@ -799,6 +804,7 @@ def inspect_sources(
     recorded_only=False, sealed_sources=False, against_index=None, config_path=None, stop=None,
 ):
     """Project one sealed round, preserving the comparison's disclosure and approval scope."""
+    from wairu.sessions.council_blind import LINKED_BLIND_SWARM_PROTOCOL, finding_origins, findings_for_reads
     from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
 
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
@@ -810,6 +816,10 @@ def inspect_sources(
     packet = packet_at(events, report["seal_seq"])
     passages = _visible_passages(report, packet, successor["packet"])
     opening = events[0]["body"]
+    linked = opening.get("source_protocol") == LINKED_BLIND_SWARM_PROTOCOL
+    review = (CouncilReview(council_id, events)
+              if linked or (not recorded_only and opening.get("version") in OWNER_VERSIONS) else None)
+    origins = finding_origins(opening["blind_swarm"]) if linked else {}
     ballots = _sealed_ballots(events, report["round"], report["seal_seq"])
     entries = {e["entry_id"]: e for e in report["entries"]}
     roles = opening.get("voter_roles", {})
@@ -853,10 +863,14 @@ def inspect_sources(
         for key in basis:
             if key not in citations:
                 rows.append(_evidence_row(seat, record, roles.get(name), entries[key], passages))
+    if origins:
+        for row in rows:
+            if findings := findings_for_reads(origins, row.get("worker_reads", ())):
+                row["blind_findings"] = findings
     refresh = None
     replacement_preview = None
-    if not recorded_only and opening.get("version") in OWNER_VERSIONS:
-        live = CouncilReview(council_id, events).inspect()
+    if not recorded_only and review is not None:
+        live = review.inspect()
         if live.get("boundary", {}).get("seal_seq") == report["seal_seq"]:
             arguments = refresh_arguments(report, allow_source, replace)
             if all(arg.isprintable() for arg in arguments):
