@@ -682,7 +682,7 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
             peer.send(b"\x1b[B\r")
             peer.terminal(b"Recommendation")
             peer.send(f'/swarm commit {job["swarm_batch"]} 1\r'.encode())
-            peer.terminal(b"Committed ")
+            peer.terminal("Commit all settled worker changes · committed".encode())
             if create_in_picker:
                 provider_requests = len(script.requests)
                 (checkout / "source.txt").write_text("after\n")
@@ -789,11 +789,16 @@ def test_avui_launch_assigns_a_managed_worktree_and_keeps_a_changed_draft(tmp_pa
             batch = job["swarm_batch"]
 
             async def verify_host(process, endpoint):
-                async with ready_socket(process, endpoint, origin) as client:
+                async with ready_socket(process, endpoint, origin, request_timeout=10) as client:
                     assert SWARM_DIFF_READ in client.hello["capabilities"]
                     assert "swarm.stop" not in client.hello["capabilities"]
                     report = await client.read_swarm_diff(batch, 1, 1, receipt)
                     assert report["selected"] == selected
+                    saved = await client.read_swarm_tool_receipt(
+                        batch, selected["turn_id"], selected["result_sequence"], output=True,
+                    )
+                    assert saved["tool"] == "patch_file" and saved["state"] == "succeeded"
+                    assert "later owner edit" not in saved["output"]["text"]
                     with pytest.raises(HostError, match="refused the requested operation"):
                         await client.read_swarm_diff(batch, 1, 1, receipt + 1)
 
