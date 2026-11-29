@@ -247,6 +247,7 @@ from wairu.sessions.user_questions import (
     QUESTION_FORM_TOOL,
     QUESTION_TOOL,
     question_spec,
+    recorded_question_tools,
     wait_for_question,
 )
 
@@ -2217,7 +2218,7 @@ class ToolDispatcher:
     async def preview_context(
         self, message, system_prompt, *, workspace, recorded, planning, questions, swarm_scope,
         provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False, pool=None, routes=(),
-        fresh=False, pressure_preview=None, draft_context=None,
+        fresh=False, pressure_preview=None, draft_context=None, guarded_input_limit=None,
     ):
         """Build the opening Lite request with a local, inspection-only catalog."""
         from wairu.sessions.session_plans import CRITERIA_PLAN_TURN_VERSION, plan_proposal_tool, trusted_plan_read
@@ -2285,6 +2286,8 @@ class ToolDispatcher:
                 attachments=request["extra_messages"], handoff=handoff, pool=pool,
             )
         if pool is None and not routes:
+            if guarded_input_limit is not None and _accepts_kwarg(preview, "guarded_input_limit"):
+                request["guarded_input_limit"] = guarded_input_limit
             details = await preview(provider_name=provider, model_name=model, **request)
             if pin is not None and pin != await inspect_input(self._session_id):
                 raise ValueError("Conversation history changed during preview. Run /context again.")
@@ -2606,9 +2609,7 @@ class ToolDispatcher:
             tasks = {tool.name: tool for tool in (TASK_READ, TASK_WRITE)}
             tool_entries = [(tasks.get(td.name, td) if source is None else td, source) for td, source in tool_entries]
         if receipts and receipts.questions_enabled:
-            question_tools = (QUESTION_TOOL, QUESTION_FORM_TOOL) if receipts.question_forms else (QUESTION_TOOL,)
-            if receipts.background_questions:
-                question_tools += (BACKGROUND_QUESTION_TOOL,)
+            question_tools = recorded_question_tools(receipts)
             names = {tool.name for tool in question_tools}
             if not self.supports_interactive_questions() or any(td.name in names for td, _ in tool_entries):
                 raise UnsettledTurn("contract_changed", "The admitted question tool requires native feedback and no tool hooks or name collision")

@@ -64,7 +64,7 @@ async def test_installed_headless_lite_delivers_scoped_recall_to_deepseek(plan_h
         model.answer = lambda body: "Checked the project decision."
         flags = ["--provider", "deepseek", "--model", transport.MODEL, "--output-format", "jsonl"]
         if recorded:
-            flags.extend(("--record-turn", "--trace-context", "--trace-file", str(workspace / "recall.jsonl")))
+            flags.extend(("--trace-draft", "--trace-file", str(workspace / "recall.jsonl")))
         result = await asyncio.to_thread(
             subprocess.run, [*command, *flags, "-p", query], cwd=workspace, env=env, capture_output=True, text=True,
             timeout=30, check=True,
@@ -79,6 +79,8 @@ async def test_installed_headless_lite_delivers_scoped_recall_to_deepseek(plan_h
         frames = [json.loads(line) for line in result.stdout.splitlines()]
         reports = [frame for frame in frames if frame["type"] == "context.memory_recall"]
         if recorded:
+            from wairu.sessions.trace import inspect_trace
+            from wairu.sessions.trace_context import context_progression
             from wairu.sessions.trace_timeline import inspect_timeline
 
             [recall] = reports
@@ -87,6 +89,14 @@ async def test_installed_headless_lite_delivers_scoped_recall_to_deepseek(plan_h
             assert recall["seq"] < next(frame["seq"] for frame in frames if frame["type"] == "model.started")
             journal = SessionJournal(workspace / ".local/share/wairu/journal")
             capture = workspace / "recall.jsonl"
+            evidence = inspect_trace(capture, include_context=True)
+            assert evidence["draft_context_tracked"]
+            [attempt] = context_progression(evidence)["attempts"]
+            comparison = attempt["draft_context"]
+            assert comparison["status"] == "compared"
+            if hasattr(factory, "preview_sqlite_memory"):
+                assert comparison["counts"]["messages"]["draft"] == comparison["counts"]["messages"]["observed"]
+                assert "changed" not in comparison["block_changes"]["messages"]
             timeline = inspect_timeline([capture], journal=journal, workspace=str(workspace))
             [prompt] = [event for event in timeline["events"] if event["kind"] == "prompt.headless_admitted"]
             assert prompt["sequence"] == recall["at"] and prompt["memory_recall"]["selected_items"] == 1

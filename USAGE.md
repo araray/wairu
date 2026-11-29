@@ -8998,6 +8998,17 @@ generation, opening journal receipt, and session hooks. The preview uses local
 estimates and reports preparation that depends on live routing or tool
 discovery.
 
+Use `--trace-draft` with `--trace-file` to record and send a fresh Lite prompt
+and compare its locally prepared opening draft with each observed opening
+adapter attempt. Inspect the counts, changes and coverage with
+`wairu trace context PATH`. The draft is prepared after session startup and
+before live recall or tool admission. Draft text stays out of the trace.
+
+```sh
+wairu --model openrouter:namespace/model --trace-draft --trace-file opening.jsonl \
+  -p 'Verify the project and report the results.'
+```
+
 ### Preserve the task across headless tool rounds
 
 Use `--pin-task` with a fresh Lite prompt to record the turn and keep the

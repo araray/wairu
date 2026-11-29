@@ -106,6 +106,13 @@ BACKGROUND_QUESTION_TOOL = ToolDefinition(
 _VALIDATE_BACKGROUND = Draft202012Validator(BACKGROUND_QUESTION_TOOL.parameters)
 
 
+def recorded_question_tools(receipts):
+    if not receipts.questions_enabled:
+        return ()
+    tools = (QUESTION_TOOL, QUESTION_FORM_TOOL) if receipts.question_forms else (QUESTION_TOOL,)
+    return (*tools, BACKGROUND_QUESTION_TOOL) if receipts.background_questions else tools
+
+
 def question_event_prefix(tool):
     return {QUESTION_TOOL_NAME: "question", QUESTION_FORM_TOOL_NAME: "question.form",
             BACKGROUND_QUESTION_TOOL_NAME: "question.background"}.get(tool)

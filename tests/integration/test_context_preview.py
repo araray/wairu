@@ -228,6 +228,24 @@ def test_pool_context_preview_is_free_and_tracked_send_compares_each_reached_rou
             assert row["input"]["estimated_budget"]["max_tokens_for_model"] == member["quote"]["input_limit"]
         assert draft not in trace.read_text() and not script.failures
 
+        headless = tmp_path / "pool-headless.jsonl"
+        cli("--output-format", "json", "--engine", "lite", "--trace-draft", "--trace-file", str(headless),
+            "--budget", funded, "--pool", "review", "-p", draft)
+        report = cli("trace", "context", str(headless))
+        assert report["draft_context_tracked"]
+        assert [row["configured_instance"] for row in report["attempts"]] == ["deepseek", "preview-kimi"]
+        for row in report["attempts"]:
+            assert row["draft_context"]["status"] == "compared"
+            assert row["draft_context"]["estimate_delta"]["max_tokens_for_model"] == 0
+        assert draft not in headless.read_text() and not script.failures
+
+        exact = tmp_path / "exact-headless.jsonl"
+        cli("--output-format", "json", "--engine", "lite", "--trace-draft", "--trace-file", str(exact),
+            "--budget", funded, "--model", "preview-kimi:moonshot-v1-8k", "-p", draft)
+        [attempt] = cli("trace", "context", str(exact))["attempts"]
+        assert attempt["configured_instance"] == "preview-kimi"
+        assert attempt["draft_context"]["estimate_delta"]["max_tokens_for_model"] == 0
+
 
 @pytest.mark.parametrize("schema_budget", [0, 2304], ids=["regular", "bounded"])
 def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_path, monkeypatch, schema_budget):

@@ -27,14 +27,17 @@ def capture_headless_prompt(runtime, tools_text, command, schema, *, recall=None
         spells["schema"] = runtime.capture_spell(SCHEMA_SPELL, schema=schema.text)
         spells["repair"] = runtime.capture_spell(REPAIR_SPELL)
     body = {"version": HEADLESS_PROMPT_VERSION, "spells": spells, "tools_text": tools_text}
-    if recall is not None:
-        block, observation = recall
-        body.update(version=HEADLESS_RECALL_PROMPT_VERSION, memory_text=block, memory_recall=None)
-        body["memory_recall"] = bind_recall(
-            observation, block, "system_prompt", prompt="", system_prompt=headless_prompt_text(body),
-        )
-        if body["memory_recall"] is None:
-            body["memory_text"] = ""
+    return with_headless_recall(body, recall) if recall is not None else body
+
+
+def with_headless_recall(body, recall):
+    block, observation = recall
+    body = {**body, "version": HEADLESS_RECALL_PROMPT_VERSION, "memory_text": block, "memory_recall": None}
+    body["memory_recall"] = bind_recall(
+        observation, block, "system_prompt", prompt="", system_prompt=headless_prompt_text(body),
+    )
+    if body["memory_recall"] is None:
+        body["memory_text"] = ""
     return body
 
 

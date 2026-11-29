@@ -94,6 +94,7 @@ from wairu.sessions.headless_prompt import (
     SCHEMA_SPELL,
     capture_headless_prompt,
     headless_prompt_text,
+    with_headless_recall,
 )
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
@@ -189,6 +190,7 @@ def print_command(
     record_turn: bool = False,
     resume_turn: str | None = None,
     trace_context: bool = False,
+    trace_draft: bool = False,
     budget: str | None = None,
     pool: str | None = None,
     trace_http: bool = False,
@@ -250,6 +252,9 @@ def print_command(
     if preview_context and (resume_turn is not None or trace_file is not None):
         print("Error: --preview-context requires a new --print prompt without --trace-file", file=sys.stderr)
         return EXIT_FATAL
+    if trace_draft and (resume_turn is not None or preview_context or trace_file is None):
+        print("Error: --trace-draft requires a new Lite --print prompt and --trace-file", file=sys.stderr)
+        return EXIT_FATAL
     if require_check is not None:
         if not valid_check_command(require_check):
             print("Error: --require-check requires a nonempty command of at most 8192 characters.", file=sys.stderr)
@@ -271,7 +276,7 @@ def print_command(
         print(f"Error: {e}", file=sys.stderr)
         return EXIT_FATAL
 
-    record_turn |= swarm or pin_task or allow_steering or review_tools or allow_questions
+    record_turn |= swarm or pin_task or allow_steering or review_tools or allow_questions or trace_draft
     headless_cancellation = record_turn and CODING_RECEIPT_VERSION > 1
     headless_pause = headless_cancellation
     if resume_turn is not None and (record_turn or prompt or image):
@@ -527,11 +532,17 @@ def print_command(
             if journaled and not preview_context
             else None
         )
+        draft_context = None
+        if trace_draft:
+            from wairu.sessions.trace_draft import DraftContext
+
+            draft_context = DraftContext.start((receipts.workspace, "", receipts.id), "", resolved_prompt)
         if trace_file:
             recorder = TraceRecorder(
                 trace_file, turn_id=receipts.id if receipts else None, provider_attempts=True,
-                trace_context=trace_context, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
+                trace_context=trace_context or trace_draft, trace_http=trace_http, trace_http_bodies=trace_http_bodies,
                 agent_turn=effective_engine != "lite",
+                **({"draft_context": draft_context} if draft_context is not None else {}),
             )
         with receipts.coordinate() if receipts else nullcontext():
             if receipts and resume_turn is not None:
@@ -775,6 +786,7 @@ def print_command(
                 **({"program_config": early_config} if program_opt_in else {}),
                 **({"swarm_retry": swarm_recovery} if swarm_recovery else {}),
                 **({"key_from_dotenv": key_from_dotenv} if key_from_dotenv is not None else {}),
+                **({"draft_context": draft_context} if draft_context is not None else {}),
                 **({"opening_preview": {
                     "recorded": journaled, "show_text": context_text, "swarm_scope": swarm_scope,
                     "required_check": require_check, "budget_id": budget, "pool_name": pool,
@@ -940,6 +952,7 @@ async def _run_headless(
     swarm_retry: tuple[str, dict] | None = None,
     worker_capture=None,
     opening_preview: dict | None = None,
+    draft_context=None,
     key_from_dotenv: tuple[Path, str] | None = None,
 ) -> int:
     """Async core of the headless turn: wire llmcore + tools, run, print."""
@@ -1098,14 +1111,14 @@ async def _run_headless(
 
         command = receipts.opened.get("required_check") if receipts else (opening_preview or {}).get("required_check")
         saved_prompt = receipts.headless_prompt if receipts else None
-        profile = receipts.opened.get("headless_prompt_version") if receipts else None
+        prompt_profile = receipts.opened.get("headless_prompt_version") if receipts else None
         recall = None
-        if not opening_preview and (
-            (profile == HEADLESS_RECALL_PROMPT_VERSION and saved_prompt is None)
+        if not opening_preview and draft_context is None and (
+            (prompt_profile == HEADLESS_RECALL_PROMPT_VERSION and saved_prompt is None)
             or (receipts is None and (plugin_config or {}).get("memory", {}).get("long_term") is True)
         ):
             recall = await _headless_recall(registry, prompt)
-        if profile and saved_prompt is None:
+        if prompt_profile and saved_prompt is None:
             saved_prompt = capture_headless_prompt(
                 runtime, _headless_tools_prompt(tools), command, response_schema, recall=recall,
             )
@@ -1173,6 +1186,17 @@ async def _run_headless(
                 )
                 await asyncio.to_thread(swarm_source.restore_recorded_scope, swarm_scope)
                 dispatcher.add_source(swarm_source)
+            if draft_context is not None and saved_prompt is not None:
+                from wairu.cli.context_preview import capture_opening_draft
+
+                recall_enabled = prompt_profile == HEADLESS_RECALL_PROMPT_VERSION
+                await capture_opening_draft(
+                    draft_context, dispatcher, llmcore, registry, receipts, prompt, headless_prompt_text(saved_prompt),
+                    enrollment=enrollment, swarm_scope=swarm_scope, provider=provider, model=model,
+                    attachments=attachments, guidance=request_guidance, recall=recall_enabled,
+                )
+                if recall_enabled:
+                    saved_prompt = with_headless_recall(saved_prompt, await _headless_recall(registry, prompt))
             if receipts and receipts.headless_program:
                 if program_config is None:
                     raise UnsettledTurn("contract_changed", "Resume with the original headless program policy")

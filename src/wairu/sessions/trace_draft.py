@@ -1,4 +1,4 @@
-"""A single terminal draft's bounded, transient preparation evidence."""
+"""A single draft's bounded, transient preparation evidence."""
 
 from collections import Counter
 from dataclasses import dataclass, field
@@ -58,6 +58,8 @@ class DraftContext:
     def compare(self, attempt, manifest):
         from wairu.sessions.trace_context import draft_difference
 
+        if not self.routes:
+            return {"status": "draft_preparation_unavailable"}
         before = self.routes.get(self.route(attempt))
         if before is None:
             return {"status": "route_not_previewed"}

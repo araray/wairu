@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 from collections import Counter
 from pathlib import Path
 
@@ -9,6 +10,9 @@ from wairu.repl.context_view import _context_excerpt, format_context, format_poo
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import default_journal
 from wairu.sessions.spending import BudgetLedger
+from wairu.sessions.user_questions import recorded_question_tools
+
+logger = logging.getLogger(__name__)
 
 _MEASUREMENTS = (
     "provider", "configured_instance", "model", "max_context_length", "available_context_tokens", "final_token_count",
@@ -52,6 +56,40 @@ def _pool_candidate(candidate, show_text):
         if "context_overflow" in candidate:
             result["context_overflow"] = candidate["context_overflow"]
     return result
+
+
+async def capture_opening_draft(
+    draft, dispatcher, client, registry, receipts, prompt, system_prompt, *, enrollment, swarm_scope, provider, model,
+    attachments, guidance, recall,
+):
+    """Capture an opening estimate without invoking a model or a tool."""
+    try:
+        if recall:
+            from wairu.long_term_memory import preview_memory_from_registry
+
+            memory = await preview_memory_from_registry(registry, prompt)
+            if memory.block:
+                system_prompt += "\n\n" + memory.block
+        if instructions := receipts.opened.get("workspace_instructions"):
+            guidance = instructions["text"] or None
+        input_limit = None
+        if route := enrollment.get("member_route"):
+            from llmcore.routing.reservations import SpendQuote
+
+            provider, model = route.instance, route.model
+            adapter = client.get_provider(provider)
+            card = client.get_chat_model_card(adapter, model)
+            guard = enrollment["spend_guard"]
+            quote = SpendQuote.from_card(card.provider if card else adapter.get_name(), model, card, guard.output_limit)
+            input_limit = quote.input_limit
+        await dispatcher.preview_context(
+            prompt, system_prompt, workspace=Path(receipts.workspace), recorded=True, planning=None,
+            questions=recorded_question_tools(receipts), swarm_scope=swarm_scope, provider=provider, model=model,
+            attachments=attachments, handoff=None, guidance=guidance, omissions=[],
+            pool=enrollment.get("coding_pool"), guarded_input_limit=input_limit, fresh=True, draft_context=draft,
+        )
+    except Exception as exc:
+        logger.debug("Opening draft preparation unavailable (%s)", type(exc).__name__)
 
 
 async def show_opening_context(

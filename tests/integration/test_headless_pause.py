@@ -255,7 +255,8 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
 
         if boundary == "shell-result":
             provider_release.set()
-        argv = [*base, *options, "-p", "Run the verifier.", "--allow-steering", "--trace-file", str(capture)]
+        tracking = ["--trace-draft"] if boundary == "model-proposal" else []
+        argv = [*base, *options, *tracking, "-p", "Run the verifier.", "--allow-steering", "--trace-file", str(capture)]
         with (
             subprocess.Popen(argv, cwd=workspace, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as owner,
             ExitStack() as clients,
@@ -512,6 +513,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             assert visible["elapsed_ns"] == second["receipt"]["first_stream_text_ns"] > 0
             [before], [after] = first["provider_attempts"], second["provider_attempts"]
             assert before["capture"] == tmp_path.name and after["capture"] == "resume-01"
+            assert before["draft_context"]["status"] == "compared" and "draft_context" not in after
             if hasattr(AttemptContextPolicy, "stream_activity_observer"):
                 opening = first["provider_checkpoint"]["routes"][0]["stream_activity"]
                 closing = second["provider_checkpoint"]["routes"][0]["stream_activity"]
@@ -545,6 +547,12 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             summary = report_trial(tmp_path, workspace, summary=True)
             assert summary["through_seq"] == trial["through_seq"]
             assert summary["model_requests"] == {"settled": 2}
+            assert summary["draft_comparisons"] == {
+                "states": {"compared": 1},
+                "attempts": [{"capture": tmp_path.name, "attempt": before["number"], "step": 0,
+                              "request_sequence": first["receipt"]["request_sequence"], "instance": "openrouter",
+                              "model": MODEL, **before["draft_context"]}],
+            }
             assert summary["metrics"]["provider_input_tokens"] == {"value": 40, "measured": 2, "possible": 2}
             assert summary["first_visible_text"]["unmeasured"] == 1
             visible_sources = summary["first_visible_text"]["by_source"]
@@ -585,6 +593,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             assert "cross_capture_context" not in second["provider_attempts"][0]
             assert second["context_change"] == change
             gap_summary = report_trial(tmp_path, workspace, summary=True)
+            assert "draft_comparisons" not in gap_summary
             assert gap_summary["request_transitions"] == usage_timing
             assert gap_summary["provider_latency"] == latency
             assert gap_summary["metrics"] == summary["metrics"] and gap_summary["tools"] == summary["tools"]

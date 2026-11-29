@@ -569,7 +569,7 @@ def validate_draft_difference(row):
     if not isinstance(row, dict):
         raise ValueError("Invalid draft context comparison")
     status = row.get("status")
-    if status in ("route_not_previewed", "adapter_input_unavailable") and row.keys() == {"status"}:
+    if status in ("route_not_previewed", "adapter_input_unavailable", "draft_preparation_unavailable") and row.keys() == {"status"}:
         return row
     required = {"status", "counts", "estimate_delta", "block_changes"}
     if status != "compared" or not required <= row.keys() <= required | {"source_count_delta"}:
@@ -717,6 +717,8 @@ def format_context_progression(report, *, capture_state=None):
 
 def _format_draft_difference(draft):
     status = draft["status"]
+    if status == "draft_preparation_unavailable":
+        return ["  Tracked draft · local preparation unavailable"]
     if status == "route_not_previewed":
         return ["  Tracked draft · this route was outside the preview"]
     if status != "compared":

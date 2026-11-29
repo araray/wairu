@@ -319,6 +319,9 @@ def main_callback(
     trace_context: bool = typer.Option(
         False, "--trace-context", help="Include private context and tool comparison evidence."
     ),
+    trace_draft: bool = typer.Option(
+        False, "--trace-draft", help="Compare a new Lite turn's local draft with recorded adapter inputs."
+    ),
     trace_http: bool = typer.Option(False, "--trace-http", help="Record supported model HTTP exchanges."),
     trace_http_bodies: int | None = typer.Option(
         None, "--trace-http-bodies", min=1, max=1440, metavar="MINUTES",
@@ -452,7 +455,9 @@ def main_callback(
         raise typer.BadParameter("--review-tools requires a new --print prompt.")
     if allow_questions and (print_prompt is None or resume_turn is not None):
         raise typer.BadParameter("--allow-questions requires a new headless turn with -p")
-    record_turn |= swarm or pin_task or allow_steering or review_tools or allow_questions
+    if trace_draft and (print_prompt is None or resume_turn is not None or preview_context or trace_file is None):
+        raise typer.BadParameter("--trace-draft requires a new Lite --print prompt and --trace-file.")
+    record_turn |= swarm or pin_task or allow_steering or review_tools or allow_questions or trace_draft
     if record_turn and print_prompt is None:
         raise typer.BadParameter("--record-turn requires --print.")
     if budget is not None and (not record_turn or resume_turn is not None):
@@ -519,6 +524,7 @@ def main_callback(
                 early_config=ctx.obj["early_config"],
                 **({"trace_file": trace_file} if trace_file else {}),
                 **({"trace_context": True} if trace_context else {}),
+                **({"trace_draft": True} if trace_draft else {}),
                 **({"trace_http": True} if trace_http else {}),
                 **({"trace_http_bodies": trace_http_bodies} if trace_http_bodies is not None else {}),
                 **({"trace_workers": True} if trace_workers else {}),

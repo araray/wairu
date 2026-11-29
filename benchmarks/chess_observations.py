@@ -176,7 +176,9 @@ def _provider_activity(trace, marks, retention):
     request_bodies = {(row["attempt"], row["exchange"]): row for row in (retention or {}).get("directions", ())
                       if row["direction"] == "request"}
     progression = context_progression(trace)
-    trace_status = {key: trace[key] for key in ("run", "closed", "missing_events", "http_bodies") if key in trace}
+    trace_status = {key: trace[key] for key in (
+        "run", "closed", "missing_events", "http_bodies", "draft_context_tracked",
+    ) if key in trace}
     trace_status.update({key: progression[key] for key in ("missing_provider_observations", "unavailable_provider_calls")})
     provider_attempts = {item["provider_attempt"]: item for item in trace.get("provider_attempts", ())}
     tool_views = {}
@@ -395,6 +397,7 @@ def workspace_grade(capture):
 
 def _request_evidence(trial, requests):
     prepared, wire, waits, changes = [], [], [], []
+    drafts = []
     visible = {"journal_dispatch": [], "trace_host_attempt": []}
     retention_states, retention_gaps = Counter(), Counter()
     coverage = Counter(linked_requests=0, linked_attempts=0, prepared_attempts=0,
@@ -415,6 +418,8 @@ def _request_evidence(trial, requests):
             label = attempt["capture"]
             selector = {**coordinate, "capture": trial if label == trial else f"{trial}/{label}",
                         "attempt": attempt["number"]}
+            if draft := attempt.get("draft_context"):
+                drafts.append({**selector, "instance": attempt.get("configured_instance"), "model": attempt["model"], **draft})
             if attempt["adapter_entry_observed"] and (context := attempt.get("input")) is not None:
                 coverage["prepared_attempts"] += 1
                 budget = context["estimated_budget"]
@@ -462,6 +467,8 @@ def _request_evidence(trial, requests):
                                     key=lambda row: row["count_delta"]["estimated_input_tokens"], default=None),
         },
         "largest_wire_request": max(wire, key=lambda row: row["bytes"], default=None),
+        **({"draft_comparisons": {"states": dict(Counter(row["status"] for row in drafts)), "attempts": drafts}}
+           if drafts else {}),
     }
 
 
