@@ -1440,6 +1440,58 @@ def test_recorded_tool_effects_join_their_own_journal_and_export_without_private
         inspect_trace_command(f'effect "{portable_path}" {links[-1]["journal_seq"]}')
 
 
+@pytest.mark.parametrize("denied", [False, True])
+def test_saved_tool_hooks_are_visible_without_a_trace(workspace, monkeypatch, denied):
+    from wairu.cli.main import app
+
+    timeout = "0.2" if denied else "2"
+    guard = 'if [ "$WAIRU_TOOL_NAME" = patch_file ]; then exec sleep 10; fi' if denied else "exit 0"
+    observer = "echo observer-private-output; exit 17"
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write(
+            f'\n[wairu.hooks]\nrequire_pre_tool=true\ntimeout={timeout}\n'
+            f'pre_tool={json.dumps(["sh", "-c", guard])}\npost_tool={json.dumps(["sh", "-c", observer])}\n'
+        )
+    if denied:
+        (workspace / "deny-patch").touch()
+    code, completed, stderr = run_host(workspace, ["--record-turn", "-p", PROMPT])
+    assert code == 0, (completed, stderr)
+    assert (workspace / "answer.py").read_text() == f"value = {1 if denied else 2}\n"
+    assert completed["response"] == ("Edit was denied." if denied else "Verified the edit.")
+
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv("HOME", str(workspace))
+    runner = CliRunner()
+    turn_id = completed["turn_id"]
+    listed = runner.invoke(app, ["turn", "show", turn_id])
+    watched = runner.invoke(app, ["turn", "watch", turn_id, "--once", "--json"])
+    assert listed.exit_code == watched.exit_code == 0, (listed.output, watched.output)
+    assert "observer-private-output" not in listed.stdout + watched.stdout
+    [patch] = [call for call in json.loads(listed.stdout)["calls"] if call["name"] == "patch_file"]
+    guard = patch["hooks"][0]
+    assert (guard["phase"], guard["state"], guard["allowed"], guard["exit_code"]) == (
+        "pre_tool", "timeout" if denied else "passed", not denied, None if denied else 0,
+    )
+    assert guard["source_sequence"] < guard["started_sequence"] < guard["settled_sequence"]
+    if denied:
+        assert patch["hooks"] == [guard]
+        assert "patch_file" not in (workspace / "handlers").read_text().splitlines()
+    else:
+        [_, observed] = patch["hooks"]
+        assert (observed["phase"], observed["state"], observed["allowed"], observed["exit_code"]) == (
+            "post_tool", "nonzero", True, 17,
+        )
+        assert guard["settled_sequence"] < observed["source_sequence"] < observed["started_sequence"]
+    frames = [frame for line in watched.stdout.splitlines() for frame in json.loads(line).get("events", ())
+              if frame.get("call_id") == patch["id"] and frame.get("step") == patch["step"]]
+    assert [frame["type"] for frame in frames if frame["type"] in {"tool.hook.started", "tool.hook.settled", "tool.settled"}] == (
+        ["tool.hook.started", "tool.hook.settled", "tool.settled"]
+        + ([] if denied else ["tool.hook.started", "tool.hook.settled"])
+    )
+    [result] = [frame for frame in frames if frame["type"] == "tool.settled"]
+    assert (result["executed"], result["ok"]) == (not denied, not denied)
+
+
 def test_shell_spill_read_is_scoped_to_the_settled_turn(workspace, monkeypatch):
     from wairu.cli.main import app
 

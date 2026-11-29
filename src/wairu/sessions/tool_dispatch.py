@@ -103,7 +103,7 @@ from wairu.sessions.editor_line_reader import (
     EditorLineReader,
     is_editor_line_reader,
 )
-from wairu.sessions.hooks import check_pre_tool_hook, observe_post_tool_hook
+from wairu.sessions.hooks import HookRunner, check_pre_tool_hook, observe_post_tool_hook
 from wairu.sessions.mcp_output import (
     MCP_OUTPUT_VERSION, READ_MCP_OUTPUT, RecordedMCPOutputReader, compact_mcp_feedback, retain_mcp_output,
 )
@@ -4852,7 +4852,9 @@ class ToolDispatcher:
             "post_image_observed", PATCH_OBSERVED, TERMINAL_ADOPTED, TERMINAL_CONTROL_ADOPTED,
             MANAGED_ADOPTED, SWARM_REVIEW_RECONCILED,
         )
-        hook = await observe_post_tool_hook(self._hooks, *post_tool[0]) if post_tool else None
+        hook = await self._run_tool_hook(
+            receipts, step, call_id, "post_tool", observe_post_tool_hook, *post_tool[0],
+        ) if post_tool else None
         if recorder and ref is not None and saved_result["executed"] is True and saved_result["pending"] is None:
             link = {}
             if receipts.step_scoped and not reconciled:
@@ -4985,6 +4987,23 @@ class ToolDispatcher:
             self._recorder.tool_event("call.blocked", ref)
         await self._emit_tool_activity(call["name"], call["arguments"], "error")
         return {"tool_name": call["name"], "call_id": call["id"], **tool_failure("unavailable", message)}
+
+    async def _run_tool_hook(self, receipts, step, call_id, phase, invoke, *arguments):
+        if receipts is None or receipts.stream_category != "coding" or not receipts.step_scoped or not isinstance(
+            self._hooks, HookRunner
+        ):
+            return await invoke(self._hooks, *arguments)
+        key = receipts.call_key(step, call_id)
+        event_key = f"{step}/{phase}/{call_id}"
+        binding = {"step": step, "call_id": call_id, "phase": phase}
+        sources = receipts.effect_sequences if phase == "pre_tool" else receipts.result_sequences
+        await receipts.add("tool_hook.started", event_key, source_sequence=sources[key], **binding)
+        outcome = await invoke(self._hooks, *arguments)
+        await receipts.add(
+            "tool_hook.settled", event_key, started_sequence=receipts.tool_hooks[key, phase]["started_sequence"],
+            outcome=outcome.receipt_fields(), **binding,
+        )
+        return outcome
 
     async def _execute_tool_round(
         self,
@@ -5562,7 +5581,11 @@ class ToolDispatcher:
                 execution_arguments = {**execution_arguments, "wait_seconds": max(0, remaining)}
             name = str(tool_def.name)
             risk = str(getattr(tool_def, "risk_level", "unknown"))
-            guard = None if planning_read else await check_pre_tool_hook(self._hooks, name, risk, call["arguments"])
+            guard = None
+            if not planning_read and getattr(self._hooks, "has_pre_tool", False):
+                guard = await self._run_tool_hook(
+                    receipts, step, call["id"], "pre_tool", check_pre_tool_hook, name, risk, call["arguments"],
+                )
             pre_trace = {"hook": guard.trace_fields("pre_tool")} if guard is not None else {}
             if guard is not None and not guard.allowed:
                 if recorder:

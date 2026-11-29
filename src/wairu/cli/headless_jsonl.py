@@ -450,6 +450,22 @@ class CodingFrames:
                 **({"batch_id": swarm["batch"]} if swarm else {}),
                 **({"job_id": job} if (job := proof.get("foreground_job")) else {}),
             )
+        elif kind in {"tool_hook.started", "tool_hook.settled"}:
+            from wairu.sessions.hooks import valid_hook_outcome
+
+            phase = body.get("phase")
+            if phase not in ("pre_tool", "post_tool"):
+                return
+            if kind == "tool_hook.started":
+                fields = {"source_at": body["source_sequence"]}
+                event = "tool.hook.started"
+            else:
+                outcome = body.get("outcome")
+                if not valid_hook_outcome(phase, outcome):
+                    return
+                fields = {"started_at": body["started_sequence"], **outcome}
+                event = "tool.hook.settled"
+            self.emit(event, step=body["step"], call_id=body["call_id"], phase=phase, **origin, **fields)
         elif kind == "tool.result":
             result = body["result"]
             self.emit("tool.settled", step=self._step(body, result["call_id"]), call_id=result["call_id"],

@@ -337,11 +337,17 @@ class TestDispatcherHookWiring:
             resumed.load()
             saved = resumed.results[resumed.call_key(0, call["id"])]
             assert saved["executed"] and saved["result"]["result"] == {"written": True}
+            [reported] = resumed.status()["calls"]
+            [hook] = reported["hooks"]
+            assert hook["phase"] == "post_tool" and hook["state"] == "unconfirmed"
+            assert hook["source_sequence"] < hook["started_sequence"]
         finally:
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
-        assert await run(resumed) == saved["result"]
+        assert await asyncio.wait_for(run(resumed), timeout=3) == saved["result"]
+        resumed.load()
+        assert resumed.status()["calls"][0]["hooks"] == [hook]
         handler.assert_awaited_once()
 
     async def test_post_tool_receives_execution_summary(self, tmp_path):

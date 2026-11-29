@@ -84,7 +84,7 @@ class _WatchFrames:
                 self.proposals[sequence] = (request, fields["step"])
             if (elapsed := journal_elapsed_us(self.requests[request][1], self.recorded_at)) is not None:
                 fields["request_elapsed_us"] = elapsed
-        elif "call_id" in fields and kind.startswith(("tool.", "question.")):
+        elif "call_id" in fields and kind.startswith(("tool.", "question.")) and not kind.startswith("tool.hook."):
             self._tool_frame(kind, fields, sequence)
         self.frames.append({"type": kind, **fields})
 
@@ -345,6 +345,12 @@ def format_watch_record(record):
             label += f" · {name}"
         if (step := event.get("step")) is not None:
             label += f" · step {step}"
+        if event["type"].startswith("tool.hook."):
+            label += f" · {event['call_id']} · {event['phase']}"
+            if "elapsed_ns" in event:
+                label += f" · {event['state']} · {format_elapsed_us(event['elapsed_ns'] // 1000)}"
+                if event["phase"] == "pre_tool":
+                    label += " · " + ("allowed" if event["allowed"] else "denied")
         if question_id := event.get("question_id"):
             label += f" · {question_id}"
             if state := event.get("state"):
@@ -355,7 +361,7 @@ def format_watch_record(record):
             label += " · " + ("ok" if event["ok"] else "failed" if event["executed"] else "skipped")
         elif "approved" in event:
             label += " · " + ("allowed" if event["approved"] else "denied")
-        if "exit_code" in event:
+        if event.get("exit_code") is not None:
             label += f" · exit {event['exit_code']}"
         if usage := event.get("resource_usage"):
             label += f" · {format_resource_usage(usage)}"

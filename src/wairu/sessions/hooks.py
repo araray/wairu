@@ -142,8 +142,25 @@ class HookOutcome:
         return reason.get(self.state, PRE_TOOL_BLOCKED_ERROR)
 
     def trace_fields(self, phase):
-        return {"phase": phase, "state": self.state, "allowed": self.allowed,
-                "elapsed_ns": self.elapsed_ns, "exit_code": self.exit_code}
+        return {"phase": phase, **self.receipt_fields()}
+
+    def receipt_fields(self) -> dict[str, Any]:
+        return {"state": self.state, "allowed": self.allowed, "elapsed_ns": self.elapsed_ns, "exit_code": self.exit_code}
+
+
+def valid_hook_outcome(phase: str, outcome: Any) -> bool:
+    if not isinstance(outcome, dict) or outcome.keys() != {"state", "allowed", "elapsed_ns", "exit_code"}:
+        return False
+    state, allowed, elapsed, code = (outcome[field] for field in ("state", "allowed", "elapsed_ns", "exit_code"))
+    if type(allowed) is not bool or type(elapsed) is not int or elapsed < 0:
+        return False
+    if phase == "post_tool" and not allowed:
+        return False
+    if state == "passed":
+        return type(code) is int and code == 0 and allowed
+    if state == "nonzero":
+        return type(code) is int and code != 0 and allowed == (phase == "post_tool")
+    return state in ("timeout", "unavailable") and code is None
 
 
 class HookRunner:

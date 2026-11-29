@@ -499,6 +499,7 @@ class CodingReceipts(JournalWriter):
         self.blocked: dict[str, str] | None = None
         self.effects: dict[str, dict[str, Any]] = {}
         self.effect_sequences: dict[str, int] = {}
+        self.tool_hooks: dict[tuple[str, str], dict[str, Any]] = {}
         self.inflight: int | None = None
         self.provider_attempt: dict[str, Any] | None = None
         self.provider_retries: dict[int, dict[str, Any]] = {}
@@ -1713,6 +1714,8 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Recorded terminal dispatch differs from its approval")
             self.effects[key] = body
             self.effect_sequences[key] = sequence
+        elif kind in {"tool_hook.started", "tool_hook.settled"}:
+            self._apply_tool_hook(kind, body, sequence)
         elif kind == "tool.result":
             result = body["result"]
             key = self.call_key(body.get("step"), result["call_id"])
@@ -2005,6 +2008,49 @@ class CodingReceipts(JournalWriter):
             self.session_hook = kind
         else:
             raise ValueError("Unknown required coding turn transition")
+
+    def _apply_tool_hook(self, kind: str, body: dict[str, Any], sequence: int) -> None:
+        from wairu.sessions.hooks import valid_hook_outcome
+
+        step, phase, call_id = body.get("step"), body.get("phase"), body.get("call_id")
+        if (
+            self.stream_category != "coding" or not self.step_scoped or self.planning
+            or self.closed or self.cancelled or self.paused or self.inflight is not None
+            or type(step) is not int or step < 0 or step != max(self.steps, default=-1)
+            or phase not in ("pre_tool", "post_tool") or not isinstance(call_id, str)
+            or not any(call["id"] == call_id for call in self.steps[step]["calls"])
+        ):
+            raise ValueError("Invalid coding tool hook binding")
+        key = self.call_key(step, call_id)
+        coordinate = key, phase
+        binding = {"step", "call_id", "phase"}
+        if kind == "tool_hook.started":
+            source = body.get("source_sequence")
+            if phase == "pre_tool":
+                matched = key not in self.results and source == self.effect_sequences.get(key)
+            else:
+                result = self.results.get(key, {})
+                matched = (
+                    result.get("executed") is True and result.get("pending") is None
+                    and source == self.result_sequences.get(key)
+                )
+            if (
+                body.keys() != binding | {"source_sequence"} or type(source) is not int
+                or not matched or coordinate in self.tool_hooks
+            ):
+                raise ValueError("Invalid coding tool hook start")
+            self.tool_hooks[coordinate] = {"phase": phase, "state": "unconfirmed", "started_sequence": sequence,
+                                           "source_sequence": source}
+            return
+        started = self.tool_hooks.get(coordinate, {})
+        if (
+            body.keys() != binding | {"started_sequence", "outcome"}
+            or type(body["started_sequence"]) is not int or body["started_sequence"] != started.get("started_sequence")
+            or started["state"] != "unconfirmed" or (phase == "pre_tool" and key in self.results)
+            or not valid_hook_outcome(phase, body["outcome"])
+        ):
+            raise ValueError("Invalid coding tool hook settlement")
+        started.update(body["outcome"], settled_sequence=sequence)
 
     def has_step_input(self, step: int) -> bool:
         return bool(self.steering_steps.get(step))
@@ -3027,6 +3073,10 @@ class CodingReceipts(JournalWriter):
                 item = {"id": call["id"], "name": call["name"], "state": state}
                 if self.step_scoped:
                     item["step"] = step["step"]
+                hooks = [self.tool_hooks[key, phase].copy()
+                         for phase in ("pre_tool", "post_tool") if (key, phase) in self.tool_hooks]
+                if hooks:
+                    item["hooks"] = hooks
                 proof = self.effects.get(key, {}).get("proof") or {}
                 if swarm := proof.get("swarm"):
                     item["swarm_batch"] = swarm["batch"]

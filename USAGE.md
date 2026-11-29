@@ -10552,11 +10552,17 @@ timeout = 10
 With `require_pre_tool = true`, Lite and Darwin require an exit code of zero
 from the guard before invoking a tool. A missing guard, startup failure,
 or timeout blocks the call. Ordinary pre-tool hooks allow the call after
-a startup failure or timeout. Recorded Lite saves the tool result before
-starting its post-tool hook, so recovery can reuse the result after an
-interruption. Native traces show hook status, duration, exit code when
-available, and the guard's decision. Hook output and arguments stay out
-of that trace metadata.
+a startup failure or timeout. Recorded Lite saves each native hook's start
+and outcome in the turn journal. Use `wairu turn watch <turn-id>` to follow
+hook activity, or `wairu turn show <turn-id>` to read the saved hook status
+for each call. The outcome includes duration, exit code when available,
+and whether a pre-tool guard allowed the call. A hook with a recorded start
+and no settled outcome appears as `unconfirmed`.
+
+Lite saves the tool result before starting its post-tool observer. If the
+observer is interrupted, recovery reuses the tool result and leaves the
+observer's recorded outcome unconfirmed. Hook commands, arguments and
+output stay out of the journal's hook records and native trace metadata.
 
 ## Configuration Reference
 
