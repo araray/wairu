@@ -21,8 +21,10 @@ from wairu.sessions.process_jobs import (
     wait_for_job_output,
     wait_for_jobs,
 )
+from wairu.sessions.turn_pausing import HeadlessPauseQueued
 
 job_binding: ContextVar[str | None] = ContextVar("background_job_binding", default=None)
+# A recorded coordinator can also stop the observation at its pause boundary.
 job_wait_steering: ContextVar[Callable[[], bool] | None] = ContextVar("job_wait_steering", default=None)
 
 PRE_MIXED_SWARM_DESCRIPTION = (
@@ -268,6 +270,8 @@ class ProcessJobsPlugin(WairuPlugin):
                 self.journal, self.jobs, job_id, members, wait_seconds, generation=generation, mode=mode,
                 steering_pending=job_wait_steering.get(),
             )
+        except HeadlessPauseQueued:
+            raise
         except ValueError as exc:
             return {"error": str(exc)}
 

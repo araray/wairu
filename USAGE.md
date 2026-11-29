@@ -9030,6 +9030,11 @@ enabled. Resume reuses recorded tool results and keeps unresolved requests
 subject to the usual recovery checks. A correction queued while paused can
 join the next model request when the turn enabled steering.
 
+A recorded native job wait without tool hooks can park at its next status
+poll. The background jobs keep running. Resume continues the same wait
+with its original deadline. If the deadline elapsed while paused, Wairu
+checks the jobs once and sends that result to the model.
+
 `--command-id UUID` makes a retry of the same pause and cursor idempotent.
 If the coordinator already exited, the command can park the turn offline
 under its lease. New recorded Lite turns support pause.

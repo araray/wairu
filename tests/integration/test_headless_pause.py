@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import sys
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -20,7 +20,7 @@ from benchmarks.chess_observations import report_trial
 from tests.integration.test_openrouter_stream_recovery import MODEL, configure, stream_response
 from tests.unit.test_grimoire_runtime import _scaffold_user_repo, _write_spell
 from wairu.sessions.headless_prompt import BASE_SPELL, CONTINUATION_SPELL, HEADLESS_PROMPT_EVENT
-from wairu.sessions.journal import SessionJournal
+from wairu.sessions.journal import SessionJournal, UninitializedJournal
 from wairu.sessions.turn_pausing import EXIT_HEADLESS_PAUSED, pause_receipt_in
 
 
@@ -40,6 +40,117 @@ def lose_pause_reply(self, frame):
 HostConnection.reply = lose_pause_reply
 main()
 """
+
+
+def test_installed_headless_pause_parks_a_native_job_wait(tmp_path, monkeypatch):
+    from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, ProcessJobs
+
+    pytest.importorskip("openrouter")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+    monkeypatch.setattr(replacement, "completion", partial(stream_response, fault=None))
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    release = workspace / "release-background"
+    (workspace / "background.py").write_text(
+        "from pathlib import Path\nfrom time import monotonic, sleep\n"
+        "Path('background-started').touch()\n"
+        "deadline = monotonic() + 45\n"
+        "while not Path('release-background').exists():\n"
+        "    if monotonic() >= deadline: raise TimeoutError('fixture release')\n"
+        "    sleep(.02)\n"
+        "Path('background-finished').touch()\n"
+    )
+
+    class Script:
+        def __init__(self):
+            self.lock, self.requests, self.failures = Lock(), [], []
+            self.job = None
+
+        def answer(self, body):
+            if len(self.requests) == 1:
+                return "background", "start_job", {
+                    "argv": [sys.executable, "-B", "background.py"], "label": "Pause fixture", "timeout_seconds": 50,
+                }
+            if len(self.requests) == 2:
+                exchange = replacement.native_feedback(body["messages"], "background")
+                self.job = json.loads(exchange[1][1])["job_id"]
+                return "wait", "wait_jobs", {"job_ids": [self.job], "wait_seconds": 10}
+            if len(self.requests) == 3:
+                exchange = replacement.native_feedback(body["messages"], "wait")
+                if len(exchange) != 2:
+                    raise ValueError("The original native wait result did not reach the model")
+                report = json.loads(exchange[1][1])
+                if not report["timed_out"] or [row["id"] for row in report["jobs"]] != [self.job]:
+                    raise ValueError("The resumed wait lost its original deadline or job")
+                if report["jobs"][0]["state"] not in ACTIVE_JOB_STATES:
+                    raise ValueError("Pausing the wait changed the background job")
+                return "The background job is still running."
+            raise ValueError("Unexpected model request")
+
+    script = Script()
+    with replacement.serve(script) as endpoint:
+        env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        with profile.open("a") as config:
+            config.write("\n[wairu.plugins.jobs]\nenabled=true\n")
+        base = [str(entry), "--config", str(profile)]
+        options = ["--engine", "lite", "--provider", "openrouter", "--model", MODEL,
+                   "--allowed-tools", "start_job,wait_jobs", "--output-format", "jsonl"]
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        parent = [*base, *options, "--record-turn", "-p", "Start a job and wait for it."]
+        turn_id = None
+        with subprocess.Popen(parent, cwd=workspace, env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as owner:
+            try:
+                deadline = time.monotonic() + 20
+                wait = None
+                while not wait or not (workspace / "background-started").exists():
+                    assert owner.poll() is None and time.monotonic() < deadline, script.failures
+                    with suppress(FileNotFoundError, UninitializedJournal):
+                        turns = journal.streams(str(workspace), "coding", limit=1)
+                        if turns:
+                            turn_id = turns[0]["id"]
+                            wait = next((row for row in journal.replay(str(workspace), "coding", turn_id)
+                                         if row["kind"] == "effect.started" and row["body"]["call_id"] == "wait"), None)
+                    time.sleep(.02)
+                job_deadline = wait["body"]["proof"]["job_wait_until"]
+                jobs = ProcessJobs(journal, workspace, f"headless-{turn_id}")
+                assert jobs.inspect(script.job)["state"] == "running"
+                pause = subprocess.run([*base, "turn", "pause", turn_id, "--at", str(wait["seq"])], cwd=workspace,
+                                       env=env, capture_output=True, text=True, timeout=5)
+                assert pause.returncode == 0, pause.stderr
+                output, error = owner.communicate(timeout=4)
+                assert owner.returncode == EXIT_HEADLESS_PAUSED, error
+                assert json.loads(output.splitlines()[-1])["status"] == "paused"
+                assert time.time() < job_deadline and len(script.requests) == 2
+                paused = list(journal.replay(str(workspace), "coding", turn_id))
+                assert paused[-1]["kind"] == "turn.paused"
+                assert not any(row["kind"] == "tool.result" and row["body"]["result"]["call_id"] == "wait"
+                               for row in paused)
+                assert jobs.inspect(script.job)["state"] == "running"
+
+                time.sleep(max(0, job_deadline - time.time()) + .05)
+                resumed = subprocess.run([*base, *options, "--resume-turn", turn_id], cwd=workspace, env=env,
+                                         capture_output=True, text=True, timeout=6)
+                assert resumed.returncode == 0, (resumed.stderr, script.failures)
+                final = json.loads(resumed.stdout.splitlines()[-1])
+                assert final["result"]["response"] == "The background job is still running."
+                history = list(journal.replay(str(workspace), "coding", turn_id))
+                assert [row for row in history if row["kind"] == "effect.started" and row["body"]["call_id"] == "wait"] == [wait]
+                assert len(jobs.list()) == 1 and len(script.requests) == 3 and not script.failures
+            finally:
+                release.touch()
+                if owner.poll() is None:
+                    owner.kill()
+                    owner.wait(timeout=5)
+                if script.job and turn_id:
+                    jobs = ProcessJobs(journal, workspace, f"headless-{turn_id}")
+                    deadline = time.monotonic() + 6
+                    while jobs.inspect(script.job)["state"] in ACTIVE_JOB_STATES and time.monotonic() < deadline:
+                        time.sleep(.02)
+        assert (workspace / "background-finished").exists()
 
 
 @pytest.mark.parametrize("boundary", ["model-proposal", "shell-result"])

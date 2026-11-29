@@ -1115,8 +1115,8 @@ async def execute_tool(
     """Execute a tool handler and return the result.
 
     Calls the tool's async handler with the provided arguments.
-    Catches exceptions and returns them as error results rather
-    than letting them propagate.
+    Returns handler failures as error results. Recorded pause signals
+    propagate to the coordinator.
 
     Retries are strictly opt-in: when ``retry_policy`` is given and the
     handler RAISES an exception that classifies as transient (network
@@ -1218,6 +1218,8 @@ async def _run_tool_invocation(
         # (idempotent tools only); retry_call's own default would retry.
         policy = retry_policy if retry_policy is not None else _NO_RETRY_POLICY
         return await retry_call(invoke_once, policy=policy)
+    except HeadlessPauseQueued:
+        raise  # The coordinator owns this boundary, so there is no tool result.
     except TimeoutError:
         logger.warning("Tool %s timed out", tool_name)
         return tool_failure("timeout", f"Tool {tool_name} timed out while executing.")
@@ -5695,10 +5697,15 @@ class ToolDispatcher:
                 exec_result = await self._execute_recorded_shell(
                     tool_def, execution_arguments, receipts, tool_retry, step=step, call_id=call["id"],
                 )
-            elif job_wait_until is not None and receipts.steering_enabled:
+            elif job_wait_until is not None and (receipts.steering_enabled or receipts.opened.get("headless_pause")):
                 from wairu.plugins.builtin.jobs import job_wait_steering
 
-                token = job_wait_steering.set(lambda: has_queued_steering(receipts))
+                def wait_checkpoint():
+                    if receipts.opened.get("headless_pause"):
+                        require_effect_continuation(receipts)
+                    return receipts.steering_enabled and has_queued_steering(receipts)
+
+                token = job_wait_steering.set(wait_checkpoint)
                 try:
                     exec_result = await execute_tool(tool_def, execution_arguments)
                 finally:

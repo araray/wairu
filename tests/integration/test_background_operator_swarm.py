@@ -981,6 +981,10 @@ def test_avui_launch_mixes_fresh_and_saved_reviewers_and_fences_stale_drafts(tmp
 
 @pytest.mark.parametrize("mode", ["manifest", "inline", "guided"])
 def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp_path, monkeypatch, mode):
+    from wairu.plugins.builtin.jobs import ProcessJobsPlugin, job_wait_steering
+    from wairu.sessions.tool_dispatch import execute_tool
+    from wairu.sessions.turn_pausing import HeadlessPauseQueued
+
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -1115,6 +1119,24 @@ def test_avui_background_swarm_transfers_no_parent_context_and_survives_quit(tmp
                     journal, jobs, job["id"], [2], 8, steering_pending=lambda: True,
                 ))
                 assert interrupted["interrupted"] == "steering" and not interrupted["timed_out"]
+
+                def pause_checkpoint():
+                    raise HeadlessPauseQueued("Pause requested for this wait")
+
+                async def pause_swarm_wait():
+                    plugin = ProcessJobsPlugin({"enabled": True})
+                    await plugin.initialize()
+                    plugin.journal, plugin.jobs = journal, jobs
+                    wait_tool = next(tool for tool in plugin.get_tools() if tool.name == "wait_swarm")
+                    token = job_wait_steering.set(pause_checkpoint)
+                    try:
+                        await execute_tool(wait_tool, {"job_id": job["id"], "members": [2]})
+                    finally:
+                        job_wait_steering.reset(token)
+
+                with pytest.raises(HeadlessPauseQueued, match="Pause requested"):
+                    asyncio.run(pause_swarm_wait())
+                assert jobs.inspect(job["id"])["state"] == "running"
                 stale = asyncio.run(wait_for_swarm(journal, jobs, job["id"], [1], 0, generation=2))
                 assert stale["batch_state"] == "generation_changed" and stale["generation"] == 1 and not stale["members"]
 
