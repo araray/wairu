@@ -974,17 +974,17 @@ OpenAI-compatible SDK, direct HTTP, or the OpenRouter SDK. For example, use
 available for the selected provider instance. Wairu replays the provider's
 reasoning details with their original tool calls and results when you resume.
 
-If resume reports `provider_outcome_unknown`, inspect `turn show`. When it
-reports `provider_retry_eligible`, authorize a resend at the displayed
-`through_seq`. The provider may have billed the unanswered attempt. The
-authorization commits locally and makes no model request.
+If resume reports `provider_outcome_unknown`, inspect `turn recovery`.
+When it offers a resend, use the displayed cursor with the original options.
+The provider may have billed the unanswered attempt.
 
 ```bash
-wairu turn show TURN_ID
-wairu turn retry-provider TURN_ID --at THROUGH_SEQ
-wairu --resume-turn TURN_ID --allowed-tools patch_file,run_command --output-format json
+wairu turn recovery TURN_ID
+wairu --resume-turn TURN_ID --retry-provider-at THROUGH_SEQ --allowed-tools patch_file,run_command --output-format json
 ```
 
+To authorize a resend for later, use `wairu turn retry-provider TURN_ID --at
+THROUGH_SEQ`. This saves the authorization without contacting the provider.
 For a recorded REPL or AVUI turn, use `wairu run --resume-turn TURN_ID` after
 authorizing. Recovery reuses the settled tool results and verifies the recorded
 history, tool catalog, input and provider configuration before sending. This

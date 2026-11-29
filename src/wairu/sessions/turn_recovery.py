@@ -434,13 +434,17 @@ def format_turn_recovery(snapshot, *, surface, can_authorize=False):
         else:
             lines.append("Workspace spending evidence unavailable")
     if can_authorize and resend_cursor(snapshot):
-        if surface == "cli":
+        action = "authorizes one resend"
+        if surface == "cli" and snapshot.get("interactive") is False:
+            command = f"wairu --resume-turn {ident} --retry-provider-at {at}"
+            action = "authorizes one resend and resumes"
+        elif surface == "cli":
             command = f"wairu turn retry-provider {ident} --at {at}"
         elif surface == "acp":
             command = f"`retry-provider {ident} {at}`"
         else:
             command = f"/retry-provider {at}"
-        lines.append(f"{command} authorizes one resend. The earlier request may have incurred charges.")
+        lines.append(f"{command} {action}. The earlier request may have incurred charges.")
         if surface == "owner":
             lines.append("Add --resume to reopen the turn after authorization.")
     if live:

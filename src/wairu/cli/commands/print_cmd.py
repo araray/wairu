@@ -221,6 +221,7 @@ def print_command(
     review_tools: bool = False,
     allow_questions: bool = False,
     key_from_dotenv: tuple[Path, str] | None = None,
+    retry_provider_at: int | None = None,
 ) -> int:
     """Run one headless agentic turn and return a process exit code.
 
@@ -289,6 +290,9 @@ def print_command(
     headless_pause = headless_cancellation
     if resume_turn is not None and (record_turn or prompt or image):
         print("Error: --resume-turn takes its prompt and attachments from the journal", file=sys.stderr)
+        return EXIT_FATAL
+    if retry_provider_at is not None and resume_turn is None:
+        print("Error: --retry-provider-at requires --resume-turn", file=sys.stderr)
         return EXIT_FATAL
     if budget is not None and (not record_turn or image):
         print("Error: --budget requires a new recorded text-only coding turn", file=sys.stderr)
@@ -716,6 +720,18 @@ def print_command(
                             "contract_changed",
                             "Resume with the original configuration, route and approval policy",
                         )
+                    if retry_provider_at is not None:
+                        try:
+                            asyncio.run(receipts.authorize_coordinated_provider_retry(retry_provider_at))
+                        except ValueError as exc:
+                            state = "provider_retry_refused"
+                            if stream:
+                                stream.state = state
+                            if output_format == "json":
+                                print(json.dumps({"turn_id": receipts.id, "state": state, "detail": str(exc)}))
+                            else:
+                                print(f"Error: {exc}", file=sys.stderr)
+                            return EXIT_FATAL
                     receipts.check_pending(allow_saved_completion=True)
                     resolved_prompt = receipts.opened["prompt"]
                     attachments = receipts.opened["attachments"]

@@ -1445,8 +1445,10 @@ def test_repaired_proposal_breaks_the_repeated_failure_sequence(workspace, cut):
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * 3
 
 
-def test_owner_can_retry_an_interrupted_tool_correction_without_repeating_the_edit(workspace):
+@pytest.mark.parametrize("inline", [False, True])
+def test_owner_can_retry_an_interrupted_tool_correction_without_repeating_the_edit(workspace, inline):
     from llmcore.api import LLMCore
+    from wairu.sessions.turn_recovery import format_turn_recovery, read_turn_recovery
 
     if not getattr(LLMCore, "supports_tool_proposal_validation", False):
         pytest.skip("requires saved native tool proposal validation")
@@ -1465,8 +1467,20 @@ def test_owner_can_retry_an_interrupted_tool_correction_without_repeating_the_ed
     code, refused, _ = run_host(workspace, resume)
     assert (code, refused["state"]) == (1, "provider_outcome_unknown")
     turn.load()
-    code, authorization, _ = run_host(workspace, ["turn", "retry-provider", turn.id, "--at", str(turn.tail)])
-    assert code == 0 and authorization["step"] == 3
+    reviewed = turn.tail
+    if inline:
+        report = read_turn_recovery(turn.journal, turn.workspace, turn.id)
+        assert f"wairu --resume-turn {turn.id} --retry-provider-at {reviewed}" in format_turn_recovery(
+            report, surface="cli", can_authorize=True,
+        )
+        code, stale, _ = run_host(workspace, [*resume, "--retry-provider-at", str(reviewed - 1)])
+        assert (code, stale["state"]) == (1, "provider_retry_refused")
+        turn.load()
+        assert turn.tail == reviewed and not turn.provider_retries
+        resume += ["--retry-provider-at", str(reviewed)]
+    else:
+        code, authorization, _ = run_host(workspace, ["turn", "retry-provider", turn.id, "--at", str(reviewed)])
+        assert code == 0 and authorization["step"] == 3
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
 
     code, settled, stderr = run_host(workspace, resume)
@@ -1478,6 +1492,10 @@ def test_owner_can_retry_an_interrupted_tool_correction_without_repeating_the_ed
     assert (workspace / "checks").read_text() == "file checked\n"
     turn.load()
     assert turn.closed == settled and turn.pending_provider_retry is None
+    assert turn.provider_retries[reviewed]["step"] == 3
+    if inline:
+        assert run_host(workspace, resume)[:2] == (code, settled)
+        assert (workspace / "requests").read_text().splitlines() == ["request"] * 6
 
 
 def test_unrecorded_lite_also_repairs_a_rejected_group(workspace):
@@ -3366,10 +3384,9 @@ def test_recover_a_saved_model_reply_without_resending_or_repeating_tools(worksp
     assert len((workspace / "requests").read_text().splitlines()) == step + 1
     session_file = workspace / "sessions" / f"headless-{turn.id}.json"
     assistant_id = ChatSession.model_validate_json(session_file.read_text()).messages[-1].id
-    if authorized:
-        assert run_host(workspace, ["turn", "retry-provider", turn.id, "--at", str(turn.tail)])[0] == 0
-
     resume = ["--resume-turn", turn.id]
+    if authorized:
+        resume += ["--retry-provider-at", str(turn.tail)]
     if step == 0:
         # Lose the successor immediately after it commits the adopted reply.
         run_host(workspace, [*resume, "--trace-file", "after-adoption.jsonl"], crash="attempt.reconciled")

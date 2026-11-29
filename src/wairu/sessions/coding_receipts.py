@@ -3041,23 +3041,27 @@ class CodingReceipts(JournalWriter):
         """Retire an unanswered attempt under the coordinator lease."""
         with self.claim():
             self.load()
-            parent = self.opened.get("parent_session", "")
-            if self.parent and self.parent != parent:
-                raise ValueError("This turn belongs to a different interactive session")
-            self.parent = parent
-            if observed_sequence not in self.provider_retries:
-                if self.tail != observed_sequence:
-                    raise JournalConflict("Turn changed. Inspect its current through_seq.")
-                if not self.provider_retry_eligible:
-                    raise ValueError("No unanswered model step with a verifiable saved input")
-                attempt = self.provider_attempt
-                assert attempt is not None
-                asyncio.run(self.add(
-                    "attempt.owner_retry", str(observed_sequence), step=self.inflight,
-                    attempt_sequence=attempt["sequence"], replay_pin=attempt["replay_pin"],
-                    observed_sequence=observed_sequence,
-                ))
-            return _public_provider_retry(self.provider_retries[observed_sequence])
+            return asyncio.run(self.authorize_coordinated_provider_retry(observed_sequence))
+
+    async def authorize_coordinated_provider_retry(self, observed_sequence: int) -> dict[str, Any]:
+        """Authorize one resend after loading the turn under a held coordinator lease."""
+        parent = self.opened.get("parent_session", "")
+        if self.parent and self.parent != parent:
+            raise ValueError("This turn belongs to a different interactive session")
+        self.parent = parent
+        if observed_sequence not in self.provider_retries:
+            if self.tail != observed_sequence:
+                raise JournalConflict("Turn changed. Inspect its current through_seq.")
+            if not self.provider_retry_eligible:
+                raise ValueError("No unanswered model step with a verifiable saved input")
+            attempt = self.provider_attempt
+            assert attempt is not None
+            await self.add(
+                "attempt.owner_retry", str(observed_sequence), step=self.inflight,
+                attempt_sequence=attempt["sequence"], replay_pin=attempt["replay_pin"],
+                observed_sequence=observed_sequence,
+            )
+        return _public_provider_retry(self.provider_retries[observed_sequence])
 
     def throttle_retry_used(self, step: int) -> bool:
         return any(retry.get("source") == "rate_limit" and retry["step"] == step for retry in self.provider_retries.values())
