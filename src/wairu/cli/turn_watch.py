@@ -378,6 +378,8 @@ def format_watch_record(record):
         if usage := event.get("resource_usage"):
             label += f" · {format_resource_usage(usage)}"
         if event["type"] in ("context.pressure", HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED):
+            if "saved_text_read_count" in event:
+                label += f" · {event['saved_text_read_count']} saved text reads"
             for field in ("outcome", "summary_outcome"):
                 if value := event.get(field):
                     label += f" · {value.replace('_', ' ')}"

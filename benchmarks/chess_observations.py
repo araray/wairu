@@ -527,7 +527,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
                                         "step": call["step"], **hook}
     observation = turn_usage_observation(usage)
     pressure_fields = ("at", "step", "before_tokens", "after_tokens", "watermark_tokens",
-                       "before_bytes", "after_bytes", "watermark_bytes")
+                       "before_bytes", "after_bytes", "watermark_bytes", "saved_text_read_count")
     headless_cuts = [{key: event[key] for key in pressure_fields if key in event}
                      for event in activity["context_events"] if event["type"] == HEADLESS_COMPACTION_EVENT]
     headless_skips = [{key: event[key] for key in (*pressure_fields, "outcome") if key in event}

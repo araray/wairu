@@ -5,6 +5,10 @@ import json
 import re
 from itertools import product
 
+from wairu.sessions.saved_text_reads import (
+    MAX_SAVED_TEXT_READS, SAVED_TEXT_READ_POLICY, SAVED_TEXT_READ_TOOL, match_saved_text_reads, saved_text_reads_enabled,
+)
+
 HEADLESS_COMPACTION_EVENT = "context.headless_compacted"
 HEADLESS_COMPACTION_SKIPPED = "context.headless_compaction_skipped"
 WORKER_COMPACTION_EVENT = "context.worker_compacted"
@@ -24,12 +28,15 @@ def headless_compaction_policy(settings):
         f"threshold_{unit}": settings[key]
         for unit in _WATERMARK_UNITS if (key := f"headless_threshold_{unit}") in settings
     }
+    reopen = settings.get("headless_reopen_text_reads", False)
+    if type(reopen) is not bool or (reopen and not thresholds):
+        raise ValueError("headless_reopen_text_reads requires a boolean and an enabled headless watermark")
     if not thresholds:
         return None
     from wairu.sessions.coding_handoff import DEFAULT_KEEP_RECENT
 
     policy = {**thresholds, "keep_recent": settings.get("keep_recent", DEFAULT_KEEP_RECENT),
-              "rolling_read_evidence": ROLLING_READ_EVIDENCE}
+              "rolling_read_evidence": SAVED_TEXT_READ_POLICY if reopen else ROLLING_READ_EVIDENCE}
     if not valid_headless_compaction_policy(policy):
         raise ValueError("Headless compaction watermarks and keep_recent must be positive integers")
     return policy
@@ -41,7 +48,7 @@ def valid_headless_compaction_policy(policy):
     base = dict(policy)
     version = base.pop("rolling_read_evidence", ROLLING_READ_EVIDENCE)
     thresholds = base.keys() - {"keep_recent"}
-    return (type(version) is int and version == ROLLING_READ_EVIDENCE
+    return (type(version) is int and version in (ROLLING_READ_EVIDENCE, SAVED_TEXT_READ_POLICY)
             and "keep_recent" in base and bool(thresholds) and thresholds <= {"threshold_tokens", "threshold_bytes"}
             and all(type(value) is int and 0 < value < 2**53 for value in base.values()))
 
@@ -104,6 +111,8 @@ def valid_rolling_cut(body, policy, previous, *, worker=False):
         fields.add("exact_read_pages")
         if type(count := body.get("exact_read_pages")) is not int or not 0 <= count < 2**53:
             return False
+    if not worker and saved_text_reads_enabled(policy):
+        fields.add("saved_text_reads")
     if body.keys() != fields or body["outcome"] != "compacted":
         return False
     before = {unit: body[f"before_{unit}"] for unit in units}
@@ -154,7 +163,7 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         diagnostic = not worker and "threshold_bytes" in policy and (receipts.rolling_skip or {}).get("step") != step
         decision = await _prepare_cut(
             session, policy, current, receipts.opened["prompt"], request, options,
-            worker=worker, checkout=checkout, diagnose_skip=diagnostic,
+            worker=worker, checkout=checkout, diagnose_skip=diagnostic, receipts=receipts,
         )
         if decision and decision["outcome"] == "compacted":
             kind = WORKER_COMPACTION_EVENT if worker else HEADLESS_COMPACTION_EVENT
@@ -197,7 +206,8 @@ def _replay_bytes(messages):
     return size
 
 
-async def _prepare_cut(session, policy, current, task, request, options, *, worker=False, checkout=None, diagnose_skip=False):
+async def _prepare_cut(session, policy, current, task, request, options, *, worker=False, checkout=None, diagnose_skip=False,
+                       receipts=None):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, history_handoff_digest, resolve_history_handoff
     from llmcore.exceptions import ContextError
     from llmcore.models import Message, Role
@@ -263,22 +273,31 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         exact_pages = await asyncio.to_thread(
             active_worktree_read_pages, checkout, [*messages[:-1], *options["extra_messages"]], {m.id for m in sources},
         )
+    text_policy = not worker and saved_text_reads_enabled(policy)
+    matched_reads = {}
+    if text_policy and receipts is not None and any(tool.name == SAVED_TEXT_READ_TOOL for tool in options.get("tools") or ()):
+        matched_reads = await asyncio.to_thread(match_saved_text_reads, receipts, sources)
     digest = history_handoff_digest(covered)
     line_formats = (True, False) if "rolling_read_evidence" in policy else (False,)
     excerpt_sizes = ((96, 192), (32, 64)) if "bytes" in watermarks else ((96, 192),)
     declined = "compaction_unavailable"
     for (head_chars, tail_chars), line_evidence in product(excerpt_sizes, line_formats):
+        text_roster = [matched_reads[msg.id] for msg in sources
+                       if msg.id in matched_reads and len(msg.content) > head_chars + tail_chars][-MAX_SAVED_TEXT_READS:]
         try:
             text, _ = await asyncio.to_thread(
                 _literal_extract, sources, MAX_HANDOFF_BYTES - len(prefix.encode()),
                 head_chars=head_chars, tail_chars=tail_chars, native_calls=True, worker_evidence=worker, line_evidence=line_evidence,
                 worktree_read_pages=exact_pages,
+                saved_text_refs={entry["source"]: entry["ref"] for entry in text_roster},
             )
             cut = {"source_ids": ids, "source_digest": digest, "text": prefix + text}
             if worker:
                 cut["retain_assignment"] = retain_assignment
             if exact_pages is not None:
                 cut["exact_read_pages"] = len(exact_pages)
+            if text_policy:
+                cut["saved_text_reads"] = text_roster
             candidate = resolve_history_handoff(session, _handoff(cut))
         except (ValueError, ContextError):
             continue

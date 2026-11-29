@@ -20,6 +20,7 @@ import os
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
 from io import TextIOWrapper
+from pathlib import Path
 from stat import S_ISREG
 from threading import Event
 from typing import Any, ClassVar
@@ -52,6 +53,17 @@ shell_exit_receipt: ContextVar[Callable[[dict[str, Any]], Awaitable[None]] | Non
 shell_output_excerpt: ContextVar[bool] = ContextVar("shell_output_excerpt", default=False)
 shell_resource_usage: ContextVar[Callable[[dict], None] | None] = ContextVar("shell_resource_usage", default=None)
 shell_process_sample: ContextVar[Callable[[dict], None] | None] = ContextVar("shell_process_sample", default=None)
+
+
+observe_text_read_source: ContextVar[bool] = ContextVar("observe_text_read_source", default=False)
+
+
+class LocalTextRead(dict):
+    """The text payload and the canonical source opened by the native reader."""
+
+    def __init__(self, content: str, size: int, source: Path):
+        super().__init__(content=content, size=size)
+        self.source = source
 
 
 class ShellPlugin(WairuPlugin):
@@ -218,6 +230,8 @@ class ShellPlugin(WairuPlugin):
             content = "".join(parts)
             if len(content) > limit:
                 content = content[:limit] + f"\n... (truncated at {limit} chars)"
+            if observe_text_read_source.get():
+                return LocalTextRead(content, file_size, file_path)
             return {"content": content, "size": file_size}
 
         except Exception as e:

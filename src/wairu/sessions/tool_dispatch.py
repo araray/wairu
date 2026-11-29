@@ -97,6 +97,7 @@ from wairu.sessions.context_window import (
     elision_marker,
 )
 from wairu.sessions.deferred_tools import EAGER_CODING_TOOLS, FIND_TOOLS, DeferredTools, tool_schema_budget_from_config
+from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL, SavedTextReader, saved_text_reads_enabled
 from wairu.sessions.editor_edit import EDITOR_EDIT_CONFLICT, prepare_editor_apply
 from wairu.sessions.editor_line_reader import (
     EDITOR_READER_VERSION,
@@ -2213,6 +2214,39 @@ class ToolDispatcher:
         allowed = self._output_reader_guard(entries)
         return RecordedOutputReader(receipts, allowed) if allowed else None
 
+    def _saved_text_reader(self, receipts, entries):
+        if not receipts or not saved_text_reads_enabled(receipts.opened.get("headless_compaction")):
+            return None
+        from wairu.plugins.workspace import resolve_workspace_path
+
+        reader, source = self._resolve_tool("read_file", entries)
+        if (source is not None or reader is None or not _is_builtin_whole_file_reader(reader)
+                or not self._retains_tool_requests() or not self._supports_required_feedback()
+                or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
+                or any(tool.name == SAVED_TEXT_READ_TOOL for tool, _ in entries)):
+            raise UnsettledTurn("saved_text_reader_unavailable", "Saved text requires the direct native file reader without hooks")
+        session, workspace = self._session_id, Path(receipts.workspace)
+
+        def allowed(path):
+            if (self._session_id != session or not self._is_tool_allowed("read_file")
+                    or not self._is_tool_allowed(SAVED_TEXT_READ_TOOL)
+                    or next((tool for tool in self._tools if tool.name == "read_file"), None) is not reader
+                    or not _is_builtin_whole_file_reader(reader)
+                    or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))):
+                return False
+            if path is None:
+                return True
+            target = workspace / path
+            try:
+                return (Path.cwd().resolve() == workspace
+                        and resolve_workspace_path(str(target), reader.handler.__self__.allowed_dirs) == target)
+            except (OSError, RuntimeError, ValueError):
+                return False
+
+        if not allowed(None):
+            raise UnsettledTurn("saved_text_reader_unavailable", "The saved and live file readers require the active persona grant")
+        return SavedTextReader(receipts, allowed)
+
     def _mcp_output_sources(self, entries):
         if not self._is_tool_allowed(READ_MCP_OUTPUT) or any(td.name == READ_MCP_OUTPUT for td, _ in entries):
             return {}
@@ -2788,6 +2822,8 @@ class ToolDispatcher:
         output_reader = None if planning else self._output_reader(receipts, tool_entries)
         if output_reader:
             tool_entries.append((output_reader.definition(), None))
+        if saved_reader := self._saved_text_reader(receipts, tool_entries):
+            tool_entries.append((saved_reader.definition(), None))
         mcp_reader = None
         if receipts and not planning and receipts.opened.get("mcp_output") == MCP_OUTPUT_VERSION:
             mcp_sources = self._mcp_output_sources(tool_entries)
@@ -5792,7 +5828,7 @@ class ToolDispatcher:
                     recorded_swarm = swarm_effect(receipts, step, call)
             # A scoped read can restart before its result receipt if no external hook ran.
             pure_output_read = (
-                tool_source is None and type(handler_owner) in (RecordedOutputReader, RecordedMCPOutputReader)
+                tool_source is None and type(handler_owner) in (RecordedOutputReader, RecordedMCPOutputReader, SavedTextReader)
                 and handler_owner.turn is receipts and not has_tool_hooks
             )
             pure_catalog_read = (
@@ -6060,6 +6096,15 @@ class ToolDispatcher:
                     observer = partial(self._emit_mcp_progress, call["name"], step, call["id"], effect_at, publish)
                     with observe_mcp_progress(observer) if publish or self._on_tool_activity else nullcontext():
                         exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
+            elif (tool_source is None and receipts and call["name"] == "read_file"
+                  and saved_text_reads_enabled(receipts.opened.get("headless_compaction")) and _is_builtin_whole_file_reader(tool_def)):
+                from wairu.plugins.builtin.shell import observe_text_read_source
+
+                token = observe_text_read_source.set(True)
+                try:
+                    exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
+                finally:
+                    observe_text_read_source.reset(token)
             elif tool_source is None:
                 exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
             elif isinstance(tool_source, PeerMessenger):
@@ -6099,6 +6144,12 @@ class ToolDispatcher:
                 and valid_local_text_result(exec_result["result"])
             ):
                 exec_result["local_text_read"] = True
+                if saved_text_reads_enabled(receipts.opened.get("headless_compaction")):
+                    from wairu.plugins.builtin.shell import LocalTextRead
+
+                    result = exec_result["result"]
+                    if type(result) is LocalTextRead and result.source.is_relative_to(receipts.workspace):
+                        exec_result["local_text_source"] = result.source.relative_to(receipts.workspace).as_posix()
             if undo_snapshot is not None and not _mutation_succeeded(exec_result):
                 # The tool failed (or reported an error): usually nothing
                 # was mutated and the snapshot would make /undo a no-op

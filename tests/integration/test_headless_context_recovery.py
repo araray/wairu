@@ -415,6 +415,178 @@ main()
         assert script.handoff not in trace.read_text()
 
 
+def test_saved_text_matching_uses_the_assistant_occurrence_for_reused_call_ids():
+    from types import SimpleNamespace
+
+    from llmcore.models import Message
+
+    from wairu.sessions.saved_text_reads import match_saved_text_reads
+    from wairu.sessions.tool_dispatch import format_tool_result_content
+
+    turn = SimpleNamespace(id="f" * 32, steps={}, results={}, result_sequences={}, call_key=lambda step, call: (step, call))
+    covered = []
+    for step, content in enumerate(("old evidence", "new evidence")):
+        declaration = {"id": "read-again", "type": "function", "function": {
+            "name": "read_file", "arguments": '{"path":"evidence.txt"}',
+        }}
+        execution = {"tool_name": "read_file", "local_text_read": True, "local_text_source": "evidence.txt", "success": True,
+                     "result": {"content": content, "size": len(content)}}
+        assistant = Message(role="assistant", content="", tool_calls=[declaration])
+        result = Message(role="tool", tool_call_id="read-again", content=format_tool_result_content(execution))
+        covered.extend((assistant, result))
+        turn.steps[step] = {"request_id": assistant.id, "calls": [
+            {"id": "read-again", "name": "read_file", "arguments": {"path": "evidence.txt"}},
+        ]}
+        turn.results[step, "read-again"] = {"executed": True, "result": execution}
+        turn.result_sequences[step, "read-again"] = step + 10
+
+    matched = match_saved_text_reads(turn, covered)
+    assert [matched[message.id]["receipt"] for message in covered[1::2]] == [10, 11]
+    assert {entry["assistant"] for entry in matched.values()} == {covered[0].id, covered[2].id}
+    assert len({entry["ref"] for entry in matched.values()}) == 2
+    assert match_saved_text_reads(turn, [covered[0], covered[3], covered[2], covered[1]]) == {}
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, reopen):
+    from benchmarks import replacement as fixture
+    from benchmarks.chess_observations import report_trial
+    from wairu.sessions.coding_receipts import CodingReceipts
+    from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.saved_text_reads import SavedTextReader
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    middle = "ORIGINAL-MIDDLE-κ"
+    original = "archived page " * 340 + middle + " archived page" * 330
+    (workspace / "evidence.txt").write_text(original)
+    (workspace / "task-state.txt").write_text("The historical field is in the middle.\n")
+    task = "Read the evidence and locate the recorded middle field. Check whether the working copy changed."
+    crash = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+mode = MODE
+original = CodingReceipts.add
+async def stop(self, kind, *args, **kwargs):
+    if mode == 'before' and kind == 'context.headless_compacted':
+        os._exit(72)
+    await original(self, kind, *args, **kwargs)
+    if mode == 'after' and kind == 'context.headless_compacted':
+        os._exit(73)
+    if mode == 'range' and kind == 'tool.result' and kwargs['result']['call_id'] == 'historical-range':
+        os._exit(74)
+
+CodingReceipts.add = stop
+main()
+"""
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.selector = self.archived = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            if current := fixture.native_feedback(messages, "current-lines"):
+                assert "CHANGED-WORKING-COPY" in current[-1][1]
+                return "Compared the recorded and current evidence."
+            if historic := fixture.native_feedback(messages, "historical-range"):
+                page = json.loads(historic[-1][1])
+                expected = self.archived.encode()[self.offset:self.offset + 160]
+                assert page["data"].encode() == expected and middle in page["data"]
+                assert page["ref"] == self.selector and page["next_offset"] == self.offset + 160
+                return "current-lines", "read_file_lines", {"path": "evidence.txt", "limit": 1}
+            if current := fixture.native_feedback(messages, "fresh-read"):
+                assert "CHANGED-WORKING-COPY" in current[-1][1] and middle not in current[-1][1]
+                return "Compared the recorded and current evidence."
+            if invalid := fixture.native_feedback(messages, "foreign-ref"):
+                assert invalid[-1][1].startswith("Error:") and middle not in invalid[-1][1]
+                return "historical-range", "read_saved_text", {"ref": self.selector, "offset": self.offset, "limit": 160}
+            if fixture.native_feedback(messages, "latest-read"):
+                assert not fixture.native_feedback(messages, "original-read")
+                handoff, = [message["content"] for message in messages if message["role"] == "assistant"
+                            and (message.get("content") or "").startswith("Handoff from settled conversation history")]
+                assert middle not in handoff
+                quote, = [row for line in handoff.splitlines() if line.startswith("{")
+                          and (row := json.loads(line)).get("result_for") == "original-read"]
+                if reopen:
+                    self.selector = quote["saved_text"]
+                    names = {tool["function"]["name"] for tool in body["tools"]}
+                    assert "read_saved_text" in names
+                    return "foreign-ref", "read_saved_text", {"ref": "0" * 32, "limit": 160}
+                assert "saved_text" not in quote
+                return "fresh-read", "read_file", {"path": "evidence.txt"}
+            if old := fixture.native_feedback(messages, "original-read"):
+                self.archived = old[-1][1]
+                self.offset = self.archived.encode().index(middle.encode()) - 15
+                return "latest-read", "read_file_lines", {"path": "task-state.txt", "limit": 1}
+            return "original-read", "read_file", {"path": "evidence.txt"}
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + '\n[wairu.compaction]\nheadless_threshold_bytes=6500\nkeep_recent=2\n'
+                           f'headless_reopen_text_reads={str(reopen).lower()}\n')
+        common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--max-tool-rounds", "7"]
+
+        def run(arguments, mode=None, expected=0):
+            launch = [str(entry)] if mode is None else [sys.executable, "-B", "-c", crash.replace("MODE", repr(mode))]
+            code, expired, stdout, stderr = fixture.invoke(launch[0], [*launch[1:], *common, *arguments], env, workspace, 40)
+            assert code == expected and not expired, (stderr, script.failures, stdout[-1500:])
+            return [json.loads(line) for line in stdout.splitlines()]
+
+        opened = run(["--record-turn", "-p", task], mode="before", expected=72)
+        assert len(script.requests) == 2 and not any(row["type"] == HEADLESS_COMPACTION_EVENT for row in opened)
+        turn_id = next(row["turn_id"] for row in opened if row["type"] == "turn.opened")
+        resume = ["--resume-turn", turn_id]
+        cut_frames = run(resume, mode="after", expected=73)
+        [cut] = [row for row in cut_frames if row["type"] == HEADLESS_COMPACTION_EVENT]
+        assert cut["step"] == 2 and cut["before_bytes"] > 6500 > cut["after_bytes"]
+        assert cut.get("saved_text_read_count") == (1 if reopen else None)
+        assert len(script.requests) == 2
+        (workspace / "evidence.txt").write_text("CHANGED-WORKING-COPY\n")
+        if reopen:
+            interrupted = run(resume, mode="range", expected=74)
+            assert sum(row["type"] == "tool.settled" and row["name"] == "read_saved_text" for row in interrupted) == 2
+        frames = run(resume)
+    assert frames[-1]["status"] == "ok" and not script.failures
+    assert frames[-1]["result"]["response"] == "Compared the recorded and current evidence."
+    assert len(script.requests) == (6 if reopen else 4)
+
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+    turn = CodingReceipts(journal, str(workspace), turn_id)
+    turn.load()
+    summaries = report_trial(tmp_path, workspace, summary=True)
+    assert summaries["tools"]["read_file"] == {"succeeded": 1 if reopen else 2}
+    if reopen:
+        assert summaries["tools"]["read_saved_text"] == {"failed": 1, "succeeded": 1}
+        assert summaries["headless_compaction"][0]["saved_text_read_count"] == 1
+        assert middle not in json.dumps(summaries) and script.selector not in json.dumps(summaries)
+        reads = [saved for saved in turn.results.values() if saved["result"]["call_id"] == "historical-range"]
+        assert len(reads) == 1 and reads[0]["executed"]
+        calls = []
+
+        def revoke_before_delivery(source):
+            calls.append(source)
+            return len(calls) < 3
+
+        with pytest.raises(ValueError, match="access was withdrawn"):
+            asyncio.run(SavedTextReader(turn, revoke_before_delivery).read(script.selector, script.offset, 160))
+        assert calls == [None, "evidence.txt", "evidence.txt"]
+        unicode_tail = script.archived.encode().index("κ".encode()) + 1
+        byte_page = asyncio.run(SavedTextReader(turn, lambda _: True).read(script.selector, unicode_tail, 1))
+        assert byte_page["encoding"] == "base64" and byte_page["next_offset"] == unicode_tail + 1
+        assert b64decode(byte_page["data"]) == script.archived.encode()[unicode_tail:unicode_tail + 1]
+
+
 @pytest.mark.parametrize("watermark", ["tokens", "bytes", "both", "keep-recent"])
 def test_headless_compaction_tracks_reasoning_replay_without_losing_the_verifier(tmp_path, monkeypatch, watermark):
     from benchmarks import replacement as fixture

@@ -1,0 +1,167 @@
+"""Reopen text already sent from a trusted reader in the current headless turn."""
+
+import asyncio
+import json
+import re
+from base64 import b64encode
+from hashlib import sha256
+from pathlib import PurePosixPath
+
+from wairu.plugins.base import ToolDefinition
+from wairu.sessions.journal import contract_digest
+from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
+
+SAVED_TEXT_READ_TOOL = "read_saved_text"
+SAVED_TEXT_READ_POLICY = 3
+MAX_SAVED_TEXT_READS = 32
+_DIGEST = re.compile(r"[a-f0-9]{64}")
+
+
+def saved_text_reads_enabled(policy):
+    return (policy or {}).get("rolling_read_evidence") == SAVED_TEXT_READ_POLICY
+
+
+def valid_saved_text_source(source):
+    if not isinstance(source, str) or not source or "\0" in source:
+        return False
+    path = PurePosixPath(source)
+    return bool(path.parts and not path.is_absolute() and ".." not in path.parts and path.as_posix() == source)
+
+
+def _selector(turn, message_id, sequence):
+    return contract_digest({"turn": turn.id, "message": message_id, "receipt": sequence, "kind": "saved_text"})[:32]
+
+
+def _verified_result(turn, step, call_id):
+    key = turn.call_key(step, call_id)
+    saved = turn.results.get(key, {})
+    execution = saved.get("result", {})
+    if (saved.get("executed") is True and execution.get("tool_name") == "read_file"
+            and execution.get("local_text_read") is True and valid_saved_text_source(execution.get("local_text_source"))):
+        return execution
+    return None
+
+
+def match_saved_text_reads(turn, covered):
+    """Bind covered native result messages to the original assistant and host receipt."""
+    from llmcore.context.tool_feedback import response_tool_calls
+
+    from wairu.sessions.tool_dispatch import format_tool_result_content
+
+    by_assistant = {body["request_id"]: (step, body) for step, body in turn.steps.items() if body.get("request_id")}
+    matched, active = {}, {}
+    for message in covered:
+        if message.role == "assistant":
+            active = {}
+            if message.id not in by_assistant:
+                continue
+            step, proposal = by_assistant[message.id]
+            declared = response_tool_calls({"message": {
+                "tool_calls": message.tool_calls or message.metadata.get("tool_calls"),
+            }}) or []
+            calls = {call["id"]: call for call in declared}
+            for call in proposal["calls"]:
+                call_id = call["id"]
+                if call["name"] != "read_file" or not (execution := _verified_result(turn, step, call_id)):
+                    continue
+                function = calls.get(call_id, {}).get("function", {})
+                if function.get("name") != "read_file" or json.loads(function["arguments"]) != call["arguments"]:
+                    continue
+                sequence = turn.result_sequences[turn.call_key(step, call_id)]
+                active[call_id] = (step, sequence, message.id, format_tool_result_content(execution))
+        elif message.role == "tool":
+            call_id = message.tool_call_id or message.metadata.get("tool_call_id")
+            if (entry := active.pop(call_id, None)) is not None and message.content == entry[3]:
+                step, sequence, assistant, _ = entry
+                matched[message.id] = {
+                    "ref": _selector(turn, message.id, sequence), "source": message.id,
+                    "assistant": assistant, "step": step, "call_id": call_id, "receipt": sequence,
+                    "sha256": sha256(message.content.encode()).hexdigest(),
+                }
+        else:
+            active = {}
+    return matched
+
+
+def valid_saved_text_roster(turn, cut):
+    roster = cut.get("saved_text_reads")
+    if not isinstance(roster, list) or len(roster) > MAX_SAVED_TEXT_READS:
+        return False
+    try:
+        quotes = [json.loads(line) for line in cut["text"].split("\n") if line.startswith("{")]
+    except (ValueError, RecursionError):
+        return False
+    rendered = [(quote.get("source"), quote["saved_text"]) for quote in quotes
+                if isinstance(quote, dict) and "saved_text" in quote]
+    fields = {"ref", "source", "assistant", "step", "call_id", "receipt", "sha256"}
+    positions = {source: index for index, source in enumerate(cut["source_ids"])}
+    seen, last = set(), -1
+    for entry in roster:
+        if (not isinstance(entry, dict) or entry.keys() != fields
+                or not all(isinstance(entry[field], str) for field in ("ref", "source", "assistant", "call_id", "sha256"))
+                or not _DIGEST.fullmatch(entry["sha256"])):
+            return False
+        source, assistant = positions.get(entry["source"]), positions.get(entry["assistant"])
+        step, call_id, sequence = entry["step"], entry["call_id"], entry["receipt"]
+        if (source is None or assistant is None or assistant >= source or source <= last
+                or type(step) is not int or not 0 <= step < cut["step"] - 1
+                or type(sequence) is not int or sequence in seen
+                or turn.steps.get(step, {}).get("request_id") != entry["assistant"]
+                or turn.result_sequences.get(turn.call_key(step, call_id)) != sequence
+                or not _verified_result(turn, step, call_id)
+                or _selector(turn, entry["source"], sequence) != entry["ref"]):
+            return False
+        seen.add(sequence)
+        last = source
+    return rendered == [(entry["source"], entry["ref"]) for entry in roster]
+
+
+class SavedTextReader:
+    def __init__(self, turn, allowed):
+        self.turn = turn
+        self.allowed = allowed
+
+    def definition(self):
+        return ToolDefinition(
+            name=SAVED_TEXT_READ_TOOL,
+            description="Reopen bytes of historical read_file feedback using a saved_text selector from this turn's handoff.",
+            parameters={"type": "object", "properties": {
+                "ref": {"type": "string", "pattern": "^[a-f0-9]{32}$", "maxLength": 32},
+                "offset": {"type": "integer", "minimum": 0, "default": 0},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MODEL_RANGE_LIMIT, "default": 1024},
+            }, "required": ["ref"], "additionalProperties": False},
+            handler=self.read, idempotent=True,
+        )
+
+    async def read(self, ref: str, offset: int = 0, limit: int = 1024):
+        from wairu.sessions.tool_dispatch import format_tool_result_content
+
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MODEL_RANGE_LIMIT:
+            raise ValueError("Invalid saved text page offset or size")
+        cut = self.turn.rolling_cut or {}
+        entry = next((item for item in cut.get("saved_text_reads", ()) if item["ref"] == ref), None)
+        execution = _verified_result(self.turn, entry["step"], entry["call_id"]) if entry else None
+        if execution is None or not self.allowed(None):
+            raise ValueError("Saved text selector is unavailable")
+        # The cut is projected on the wire only after the next request starts.
+        if (self.turn.provider_attempt or {}).get("pressure_sequence") != cut["sequence"]:
+            raise ValueError("Saved text selector is unavailable")
+        source = execution["local_text_source"]
+        if not await asyncio.to_thread(self.allowed, source):
+            raise ValueError("Saved text access was withdrawn")
+        text = format_tool_result_content(execution).encode()
+        if sha256(text).hexdigest() != entry["sha256"]:
+            raise ValueError("Saved text differs from its recorded feedback")
+        if offset > len(text):
+            raise ValueError("Saved text page offset exceeds the available range")
+        data = text[offset:offset + limit]
+        try:
+            content, encoding = data.decode(), "utf-8"
+        except UnicodeDecodeError:
+            content, encoding = b64encode(data).decode("ascii"), "base64"
+        end = offset + len(data)
+        if self.turn.rolling_cut is not cut or not await asyncio.to_thread(self.allowed, source):
+            raise ValueError("Saved text access was withdrawn")
+        return {"ref": ref, "scope": "historical read_file feedback", "encoding": encoding, "data": content,
+                "start": offset, "end": end, "next_offset": end if end < len(text) else None,
+                "available_bytes": len(text)}

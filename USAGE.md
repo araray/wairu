@@ -9354,6 +9354,14 @@ When the byte policy reaches a watermark and cannot use a cut, the same
 watch shows `context.headless_compaction_skipped` with its reason and size
 estimates. The turn continues with its active history projection.
 
+Set `headless_reopen_text_reads = true` in the same section to let a new
+native Lite turn reopen abbreviated `read_file` feedback. The handoff can
+publish up to 32 `saved_text` references from trusted reads inside the
+workspace. Wairu provides `read_saved_text` to page the exact historical
+feedback through the active read permissions. Use a live reader to check
+current file contents. The recorded policy and references survive restart.
+JSONL and `turn watch` show the number of references without their contents.
+
 ### Keep large shell logs out of the model prompt
 
 Set `offload_shell_feedback = true` under `[wairu.protocol]` in a recorded Lite

@@ -151,7 +151,8 @@ def _review_state(db, turn, *, admission=None):
 
 
 def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
-                     worker_evidence=False, native_calls=False, line_evidence=False, worktree_read_pages=None):
+                     worker_evidence=False, native_calls=False, line_evidence=False, worktree_read_pages=None,
+                     saved_text_refs=None):
     lines = [
         "Handoff from settled conversation history.",
         "Each JSON line quotes a saved message by occurrence. Some assistant and tool text is abbreviated.",
@@ -160,6 +161,8 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
         lines.append(WORKER_EVIDENCE)
     if worktree_read_pages:
         lines.append(WORKTREE_PAGE_NOTICE)
+    if saved_text_refs:
+        lines.append("Use read_saved_text with a saved_text selector to reopen historical feedback from this turn.")
     excerpts = []
     calls_in_group = {}
     remaining = byte_limit - len("\n".join(lines).encode())
@@ -200,6 +203,8 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                          omitted_chars=len(content) - head_chars - tail_chars)
         else:
             quote["text"] = content
+        if saved_text_refs and message.id in saved_text_refs:
+            quote["saved_text"] = saved_text_refs[message.id]
         line = json_line(quote)
         remaining -= 1 + len(line.encode())
         if remaining < 0:

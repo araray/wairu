@@ -35,6 +35,7 @@ from wairu.sessions.headless_compaction import (
     valid_rolling_skip,
     worker_rolling_policy,
 )
+from wairu.sessions.saved_text_reads import saved_text_reads_enabled, valid_saved_text_roster, valid_saved_text_source
 from wairu.sessions.headless_prompt import (
     HEADLESS_COMPACT_PROMPT_VERSIONS,
     HEADLESS_PROMPT_EVENT,
@@ -1402,7 +1403,8 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid rolling context skip receipt")
                 self.rolling_skip = {**body, "sequence": sequence}
             else:
-                if not valid_rolling_cut(body, policy, self.rolling_cut, worker=worker):
+                if (not valid_rolling_cut(body, policy, self.rolling_cut, worker=worker)
+                        or (not worker and saved_text_reads_enabled(policy) and not valid_saved_text_roster(self, body))):
                     raise ValueError("Invalid rolling context compaction receipt")
                 self.rolling_cut = {**body, "sequence": sequence}
         elif kind == "feedback.offloaded":
@@ -1843,6 +1845,12 @@ class CodingReceipts(JournalWriter):
                            for call in self.steps.get(body.get("step"), {}).get("calls", ()))
             ):
                 raise ValueError("Recorded text read does not match a settled local read_file invocation")
+            if "local_text_source" in result and (
+                result.get("local_text_read") is not True
+                or not saved_text_reads_enabled(self.opened.get("headless_compaction"))
+                or not valid_saved_text_source(result["local_text_source"])
+            ):
+                raise ValueError("Invalid saved text read source")
             if "terminal_control" in proof or result.get("recovery") == TERMINAL_CONTROL_ADOPTED:
                 step = body.get("step")
                 call = next((row for row in self.steps.get(step, {}).get("calls", ()) if row["id"] == result["call_id"]), None)

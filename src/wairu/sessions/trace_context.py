@@ -73,6 +73,7 @@ def context_pressure_fields(body):
         **{key: value for key in ("before_tokens", "after_tokens", "watermark_tokens", "media_tokens", "exact_read_pages",
                                   "before_bytes", "after_bytes", "watermark_bytes")
            if _count(value := body.get(key))},
+        **({"saved_text_read_count": len(reads)} if isinstance(reads := body.get("saved_text_reads"), list) else {}),
     }
 
 
