@@ -277,10 +277,11 @@ class OperatorSubmission:
     key_destination: str | None = None
     requires_reads: bool = False
     stream: bool = False
+    verification: dict | None = None
 
     @classmethod
     def bind(cls, workspace, request_id, args, budget, *, readers=None, destinations=None, source_pins=None,
-             continued_worktrees=()):
+             continued_worktrees=(), verification=None):
         key = uuid.UUID(request_id).hex if request_id is not None else uuid.uuid4().hex
         batch = contract_digest({"parent": operator_parent(workspace), "request_id": key})[:32]
         ordered = {**args}
@@ -299,10 +300,17 @@ class OperatorSubmission:
         stream = args.get("stream") is True
         if stream and (budget or worktrees or readers is not None or args.get("resume_agent_ids")):
             raise ValueError("--stream requires fresh read-only operator assignments without a workspace budget")
+        if verification is not None:
+            from wairu.sessions.worktree_verifiers import valid_failure_pin
+
+            if (not valid_failure_pin(verification) or args.get("items") or len(source_pins or ()) != 1
+                    or worktrees != (verification["assignment"],)):
+                raise ValueError("Verifier feedback requires one continued writable worker")
+            request["verification"] = verification
         return cls(batch, contract_digest(request), readers=readers, destinations=destinations, source_pins=source_pins,
                    worktrees=worktrees, compare_models=args.get("compare_models") is True,
                    expected_destinations=args.get("expected_destinations"), requires_reads="member_required_reads" in args,
-                   stream=stream)
+                   stream=stream, verification=verification)
 
     def record(self):
         if self.tower_plan is not None:
@@ -315,6 +323,7 @@ class OperatorSubmission:
                     **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **options}
         return {"version": 4 if self.worktrees else 1, "sha256": self.sha256,
                 **({"worktrees": list(self.worktrees)} if self.worktrees else {}),
+                **({"verification": self.verification} if self.verification is not None else {}),
                 **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **options}
 
 
@@ -347,7 +356,7 @@ def operator_admission(body, workspace):
         return marker
     extra = {1: set(), 3: {"readers", "destinations"}, 4: {"worktrees"}}
     if (not isinstance(marker, dict) or type(marker.get("version")) is not int or marker["version"] not in extra
-            or marker.keys() - {"source_pins", "key_destination", "requires_reads"} !=
+            or marker.keys() - {"source_pins", "key_destination", "requires_reads", "verification"} !=
                 {"version", "sha256"} | extra[marker["version"]]
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
             or body.get("session_id") != operator_parent(workspace)
@@ -371,6 +380,16 @@ def operator_admission(body, workspace):
         assignments = [binding["assignment"] for binding in member_worktrees(body) if binding]
         if not assignments or assignments != marker["worktrees"]:
             raise ValueError("The writable swarm differs from its admitted worktree assignments")
+    if "verification" in marker:
+        from wairu.sessions.worktree_verifiers import valid_failure_pin
+
+        pin = marker["verification"]
+        bindings = member_worktrees(body)
+        if (not valid_failure_pin(pin) or len(bindings) != 1 or not (binding := bindings[0])
+                or binding["assignment"] != pin["assignment"]
+                or (binding.get("checkpoint") or {}).get("head") != pin["head"]
+                or len(continuation_records(body)) != 1):
+            raise ValueError("Invalid verifier evidence for a continued writer")
     if marker["version"] == 3:
         if not valid_reader_grants(workspace, marker["readers"]) or body.get("policy", {}).get("readers") != marker["readers"]:
             raise ValueError("The background swarm exceeds its admitted reader scope")

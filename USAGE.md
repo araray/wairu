@@ -7850,6 +7850,24 @@ your account. A configured build or test command can execute the
 candidate's code with your environment and OS permissions. Use a profile
 whose executables and candidate code you trust.
 
+#### Send a failed check back to its writer
+
+After committing a swarm writer's candidate and running its pinned verifier,
+copy the failed check's `run` ID from `worktree verify-profile`.
+
+```sh
+wairu swarm follow "$worker" "Repair the regression reported by the check." \
+  --verification "$run"
+```
+
+Wairu checks that the receipt belongs to the latest verification round for
+the exact committed worktree and that the checkout matches the writer's
+settled result. The model receives the check name, exit code, and up to
+2 KiB from each recorded output stream. Wairu redacts recognized secrets.
+Select a receipt whose diagnostic output you want to share with that model.
+The roster shows the attached receipt coordinates. Use the same
+`--request-id` to reopen the original submission.
+
 #### Ask a model council to review a worktree
 
 Send the exact verified candidate to independent model seats. A worktree

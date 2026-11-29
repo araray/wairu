@@ -130,6 +130,10 @@ class SwarmReceipts(JournalWriter):
         def admit(db):
             if kind == "member.result":
                 verify_member_read_result(db, self, body)
+            if kind == "batch.opened" and (pin := body.get("operator_submission", {}).get("verification")):
+                from wairu.sessions.worktree_verifiers import require_failure_pin
+
+                require_failure_pin(db, self.journal, worktrees[0], pin)
             if kind == "batch.opened" and "parent_effect" in body:
                 require_parent_effect(db, self, body["parent_effect"], opened=body)
             if kind == "batch.opened" and body.get("operator_submission", {}).get("version") == 2:
@@ -780,6 +784,7 @@ def read_swarm(
         **({"dispatch_paused_at": dispatch_paused_at} if dispatch_paused_at is not None else {}),
         **({"code_index_grant": index} if index else {}),
         **({"submission": "tower" if operator.get("tower") else "operator"} if operator else {}),
+        **({"verification_feedback": operator["verification"]} if operator and "verification" in operator else {}),
         **({"worker_preset": opened["worker_preset"]} if profiles else {}),
         **({"workflow": {"run": workflow, "step": opened["parent_effect"]["step"]}} if workflow else {}),
         **({"goal": {"id": effect["goal"], "round": effect["ordinal"], "at": effect["at"]}} if "goal" in effect else {}),

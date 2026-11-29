@@ -116,3 +116,43 @@ def check_profile_receipts(events, profile, base, head, sequences, *, approving,
     if not set(sequences) <= eligible.keys():
         raise ValueError("Verification is stale for the latest verifier profile round")
     return [eligible[seq] for seq in sorted(sequences or (eligible if required else ()))]
+
+
+def failed_check(events, profile, base, head, run_id):
+    run = verifier_runs(events).get(run_id, {})
+    if run.get("state") != "failed" or run.get("timed_out") is not False or "seq" not in run:
+        raise ValueError("Choose a finished failed check from the pinned verifier profile")
+    [selected] = check_profile_receipts(events, profile, base, head, [run["seq"]], approving=False, required=False)
+    spec = next((check for check in profile["checks"] if check["name"] == selected["check"]), None)
+    if (not spec or selected["argv"] != spec["argv"] or selected["timeout_seconds"] != spec["timeout_seconds"]
+            or type(selected.get("returncode")) is not int or selected["returncode"] == 0):
+        raise ValueError("The failed receipt differs from its pinned check")
+    return selected
+
+
+def failure_pin(assignment, run):
+    return {"assignment": assignment, **{key: run[key] for key in (
+        "run", "round", "base", "head", "seq", "check", "profile_sha256",
+    )}, "receipt_sha256": contract_digest(run)}
+
+
+def valid_failure_pin(value):
+    lengths = {"assignment": (32,), "run": (32,), "round": (32,), "head": (40, 64), "base": (40, 64),
+               "profile_sha256": (64,), "receipt_sha256": (64,)}
+    return (isinstance(value, dict) and value.keys() == lengths.keys() | {"seq", "check"}
+            and type(value["seq"]) is int and value["seq"] > 0 and valid_check_name(value["check"])
+            and all(isinstance(text := value[key], str) and len(text) in size and re.fullmatch(r"[0-9a-f]+", text)
+                    for key, size in lengths.items()))
+
+
+def require_failure_pin(db, journal, binding, pin):
+    row = db.execute("SELECT category FROM streams WHERE id=? AND workspace=?",
+                     (pin["assignment"], binding["common"])).fetchone()
+    if row is None:
+        raise ValueError("The pinned verifier assignment is unavailable")
+    events = list(journal.replay_in(db, binding["common"], row["category"], pin["assignment"]))
+    profile = events[0]["body"].get("verification_profile") if events else None
+    validate_profile(profile)
+    run = failed_check(events, profile, pin["base"], pin["head"], pin["run"])
+    if failure_pin(pin["assignment"], run) != pin:
+        raise ValueError("The pinned verifier receipt changed before launch")

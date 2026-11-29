@@ -39,6 +39,8 @@ from wairu.sessions.worktree_verifiers import (
     VERIFIER_FINISHED,
     VERIFIER_STARTED,
     check_profile_receipts,
+    failed_check,
+    failure_pin,
     profile_rounds,
     round_summary,
     validate_profile,
@@ -775,6 +777,17 @@ class Worktrees:
         if run not in runs:
             raise ValueError("Unknown verifier run for this assignment")
         return runs[run]
+
+    def failed_writer_check(self, assignment, checkpoint, run_id):
+        """Prove that a failed check applies to the settled, committed writer result."""
+        with self.coordinator.claim(wait_seconds=10):
+            events = self._events(assignment)
+            manifest = events[0]["body"]
+            if not (profile := manifest.get("verification_profile")):
+                raise ValueError("Verifier feedback requires a pinned profile for the writer's worktree")
+            base, head, _, _ = self._committed_submission(manifest, checkpoint)
+            run = failed_check(events, profile, base, head, run_id)
+            return failure_pin(assignment, run), run
 
     def seal_task_submission(self, binding):
         assignment = binding["assignment"]

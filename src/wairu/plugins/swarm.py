@@ -1435,6 +1435,15 @@ class LocalSwarm:
                         receipt, writers, member_worktrees if assignments else [], len(items), len(sources), worker_store,
                         target=target, goal_handoff=_goal_handoff,
                     )
+                if _operator_submission and (pin := _operator_submission.verification):
+                    from wairu.sessions.swarm_follow_up import verifier_feedback_prompt
+
+                    if len(checkout_mounts) != 1 or 1 not in checkout_mounts or len(sources) != 1 or len(prompts) != 1:
+                        raise ValueError("Verifier feedback requires one continued writable worker")
+                    checkout = checkout_mounts[1]
+                    prompts[0] = await asyncio.to_thread(
+                        verifier_feedback_prompt, checkout.worktrees, checkout.binding, pin, prompts[0],
+                    )
                 role_manifest = {}
                 if any(packets) or any(selected_roles):
                     from wairu.subagents import subagent_system_prompt
