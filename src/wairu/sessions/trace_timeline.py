@@ -849,6 +849,8 @@ def format_timeline_entry(entry):
         for field, label in (("watermark_tokens", "Watermark"), ("before_tokens", "Before"), ("after_tokens", "After")):
             if field in entry:
                 lines.append(f"  {label} · {entry[field]} estimated tokens")
+        if "exact_read_pages" in entry:
+            lines.append(f"  Exact numbered pages · {entry['exact_read_pages']}")
     if "job_id" in entry:
         lines.append(f"  Job ID · {entry['job_id']}")
     if "recovery_state" in entry:

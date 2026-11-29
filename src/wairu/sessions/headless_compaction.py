@@ -8,6 +8,7 @@ WORKER_COMPACTION_EVENT = "context.worker_compacted"
 ROLLING_COMPACTION_EVENTS = (HEADLESS_COMPACTION_EVENT, WORKER_COMPACTION_EVENT)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 ROLLING_READ_EVIDENCE = 1
+WORKTREE_ROLLING_READ_EVIDENCE = 2
 
 
 def headless_compaction_policy(settings):
@@ -39,6 +40,9 @@ def worker_rolling_policy(opened):
         return {
             "threshold_tokens": policy["rolling_threshold_tokens"], "keep_recent": policy["keep_recent"],
             **({"rolling_read_evidence": policy["rolling_read_evidence"]} if "rolling_read_evidence" in policy else {}),
+            **({"preserve_worktree_reads": True} if (
+                policy.get("rolling_read_evidence") == WORKTREE_ROLLING_READ_EVIDENCE and opened.get("worker", {}).get("worktree")
+            ) else {}),
         }
     return None
 
@@ -51,6 +55,10 @@ def valid_rolling_cut(body, policy, previous, *, worker=False):
         if (type(body.get("retain_assignment")) is not bool
                 or ((previous or {}).get("retain_assignment") and not body["retain_assignment"])):
             return False
+    if policy.get("preserve_worktree_reads"):
+        fields.add("exact_read_pages")
+        if type(count := body.get("exact_read_pages")) is not int or not 0 <= count < 2**53:
+            return False
     if body.keys() != fields or body["outcome"] != "compacted":
         return False
     before, after, watermark = (body[key] for key in ("before_tokens", "after_tokens", "watermark_tokens"))
@@ -60,6 +68,7 @@ def valid_rolling_cut(body, policy, previous, *, worker=False):
         all(type(value) is int for value in (before, after, watermark))
         and watermark == policy["threshold_tokens"] <= before < 2**53 and 0 < after < before
         and isinstance(ids, list) and len(old) < len(ids)
+        and body.get("exact_read_pages", 0) <= len(ids)
         and all(isinstance(ident, str) and ident for ident in ids) and len(set(ids)) == len(ids)
         and ids[:len(old)] == old
         and isinstance(digest, str) and digest.startswith("sha256:") and _DIGEST.fullmatch(digest[7:]) is not None
@@ -93,7 +102,9 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
             raise UnsettledTurn("history_unavailable", "Could not read settled history for rolling compaction") from exc
         if history_receipt(session.messages)["digest"] != receipts.steps[step - 1]["history"]:
             raise UnsettledTurn("history_changed", "The settled history changed before rolling compaction")
-        cut = await _prepare_cut(session, policy, current, receipts.opened["prompt"], request, options, worker=worker)
+        checkout = receipts.worker.checkout if policy.get("preserve_worktree_reads") else None
+        cut = await _prepare_cut(session, policy, current, receipts.opened["prompt"], request, options,
+                                 worker=worker, checkout=checkout)
         if cut is not None:
             kind = WORKER_COMPACTION_EVENT if worker else HEADLESS_COMPACTION_EVENT
             await receipts.add(kind, str(step), step=step, store=store, **cut)
@@ -116,7 +127,7 @@ def _assignment_guidance(guidance, task):
     return f"{guidance}\n\n{assignment}" if guidance else assignment
 
 
-async def _prepare_cut(session, policy, current, task, request, options, *, worker=False):
+async def _prepare_cut(session, policy, current, task, request, options, *, worker=False, checkout=None):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, history_handoff_digest, resolve_history_handoff
     from llmcore.exceptions import ContextError
     from llmcore.models import Message, Role
@@ -163,6 +174,13 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
         return None
     prefix = base.text + "\n\n" if base else ""
     sources = covered[len(base.source_message_ids):] if base else covered
+    exact_pages = None
+    if checkout is not None:
+        from wairu.sessions.worktree_read_context import active_worktree_read_pages
+
+        exact_pages = await asyncio.to_thread(
+            active_worktree_read_pages, checkout, [*messages[:-1], *options["extra_messages"]], {m.id for m in sources},
+        )
     digest = history_handoff_digest(covered)
     formats = (True, False) if "rolling_read_evidence" in policy else (False,)
     for line_evidence in formats:
@@ -170,10 +188,13 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             text, _ = await asyncio.to_thread(
                 _literal_extract, sources, MAX_HANDOFF_BYTES - len(prefix.encode()),
                 head_chars=96, tail_chars=192, native_calls=True, worker_evidence=worker, line_evidence=line_evidence,
+                worktree_read_pages=exact_pages,
             )
             cut = {"source_ids": ids, "source_digest": digest, "text": prefix + text}
             if worker:
                 cut["retain_assignment"] = retain_assignment
+            if exact_pages is not None:
+                cut["exact_read_pages"] = len(exact_pages)
             candidate = resolve_history_handoff(session, _handoff(cut))
         except (ValueError, ContextError):
             continue

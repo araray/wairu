@@ -182,6 +182,119 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
     assert not script.failures
 
 
+def test_writer_recovers_exact_patch_source_from_a_rolling_handoff(tmp_path):
+    from benchmarks import replacement as fixture
+
+    from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
+    from wairu.sessions.journal import SessionJournal
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    anchor = "    parámetro = 'old value'"
+    source = "header\n" + "line of code\n" * 19 + anchor + "\n" + "another line\n" * 19
+    (origin / "owned.txt").write_text(source)
+    reference = "Long read-only reference " * 250 + "UNOWNED_MIDDLE" + " reference footer" * 250
+    (origin / "reference.txt").write_text(reference + "\n")
+    (origin / "marker.txt").write_text("A small current read\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            step = len(self.requests) - 1
+            if step < 3:
+                path = ("owned.txt", "reference.txt", "marker.txt")[step]
+                return path, "read_file_lines", {"path": path}
+            if step == 3:
+                pair = fixture.native_feedback(messages, "marker.txt")
+                assert json.loads(pair[-1][1])["lines"] == ["1|A small current read"]
+                assert not fixture.native_feedback(messages, "owned.txt")
+                [self.handoff] = [row["content"] for row in messages if (row.get("content") or "").startswith(
+                    "Handoff from settled conversation history",
+                )]
+                assert "UNOWNED_MIDDLE" not in self.handoff
+                rows = [json.loads(line) for line in self.handoff.splitlines() if line.startswith("{")]
+                [quote] = [row for row in rows if "numbered_read" in row]
+                assert quote["result_for"] == "owned.txt"
+                page = quote["numbered_read"]
+                assert page["path"] == str(checkout / "owned.txt")
+                assert page["lines"] == [f"{i}|{line}" for i, line in enumerate(source.splitlines(), 1)]
+                [non_owned] = [row for row in rows if row.get("result_for") == "reference.txt"]
+                assert non_owned["read_again"]["path"] == str(checkout / "reference.txt")
+                return "patch", "patch_file", {"path": "owned.txt", "old_string": anchor,
+                                              "new_string": anchor.replace("old", "new"),
+                                              "expected_revision": page["revision"]}
+            assert step == 4
+            pair = fixture.native_feedback(messages, "patch")
+            assert json.loads(pair[-1][1])["replaced"] == 1
+            assert not any('"numbered_read"' in (row.get("content") or "") for row in messages)
+            return "Applied the assigned revision. GOAL_COMPLETE"
+
+    cutoff = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop_after_cut(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == WORKER_COMPACTION_EVENT and kwargs['step'] == 3:
+        os._exit(74)
+
+RecordedWorkerTurn.add = stop_after_cut
+main()
+"""
+    script = Writer()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        config = Path(flags[1])
+        config.write_text(config.read_text() + f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
+                          '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\nrolling_threshold_tokens=1300\n')
+        cli = Path(sys.executable).with_name("wairu")
+        code, expired, output, error = fixture.invoke(
+            cli, [*flags[:2], "worktree", "create", str(checkout), "--target", "main", "--owns", "owned.txt"],
+            env, origin, 45,
+        )
+        assert code == 0 and not expired, error
+        assignment = json.loads(output)["assignment"]
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-B", "-c", cutoff, *flags[:2], "swarm", "run", "--task", "Repair the assignment.",
+                             "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}"],
+            env, origin, 45,
+        )
+        assert code == 74 and not expired and len(script.requests) == 3, (error, output, script.failures)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [batch] = journal.streams(str(origin), "swarm")
+        [turn] = journal.streams(str(origin), "swarm-turn")
+        before = list(journal.replay(str(origin), "swarm-turn", turn["id"]))
+        [cut] = [row for row in before if row["kind"] == WORKER_COMPACTION_EVENT and row["body"]["step"] == 3]
+        assert cut["body"]["exact_read_pages"] == 1
+        assert cut["body"]["after_tokens"] < cut["body"]["before_tokens"]
+        code, expired, output, error = fixture.invoke(
+            cli, [*flags[:2], "swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown"],
+            env, origin, 45,
+        )
+        assert code == 0 and not expired and not script.failures, (error.decode(), output.decode(), script.failures)
+        assert json.loads(output)["state"] == "completed" and len(script.requests) == 5
+        assert script.handoff == cut["body"]["text"]
+        assert (checkout / "owned.txt").read_text() == source.replace(anchor, anchor.replace("old", "new"))
+        assert (origin / "owned.txt").read_text() == source
+        code, expired, output, error = fixture.invoke(
+            cli, [*flags[:2], "swarm", "timeline", batch["id"]], env, origin, 45,
+        )
+        assert code == 0 and not expired, error
+        timeline = json.loads(output)["worker_events"]
+        assert next(row for row in timeline if row["sequence"] == cut["seq"])["exact_read_pages"] == 1
+        assert anchor not in output.decode()
+
+
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
 def test_managed_worker_recovers_a_move_after_the_destination_link(tmp_path, monkeypatch, guarded):
     pytest.importorskip("avui")

@@ -150,13 +150,15 @@ def _review_state(db, turn, *, admission=None):
 
 
 def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
-                     worker_evidence=False, native_calls=False, line_evidence=False):
+                     worker_evidence=False, native_calls=False, line_evidence=False, worktree_read_pages=None):
     lines = [
         "Handoff from settled conversation history.",
         "Each JSON line quotes a saved message by occurrence. Some assistant and tool text is abbreviated.",
     ]
     if worker_evidence:
         lines.append(WORKER_EVIDENCE)
+    if worktree_read_pages:
+        lines.append("numbered_read gives the saved page in full. Use its revision and numbered source for edits.")
     excerpts = []
     calls_in_group = {}
     remaining = byte_limit - len("\n".join(lines).encode())
@@ -187,7 +189,9 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
                     read_page = line_page_handoff(content)
             else:
                 calls_in_group = {}
-        if read_page and len(json_line(read_page).encode()) < len(content.encode()):
+        if worktree_read_pages and message.id in worktree_read_pages:
+            quote["numbered_read"] = worktree_read_pages[message.id]
+        elif read_page and len(json_line(read_page).encode()) < len(content.encode()):
             quote.update(read_page)
             included_read = True
         elif message.role != "user" and len(content) > head_chars + tail_chars:

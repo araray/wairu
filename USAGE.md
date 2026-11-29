@@ -3047,6 +3047,11 @@ worker's tool loop. The first request after a read still gets the exact
 result. Later requests can carry a shorter extract of that exchange while
 the saved tool receipt retains the full result.
 
+Writable worktrees keep the full numbered pages for their owned files inside
+rolling handoffs. The page includes its saved revision. A recorded write or
+a read of a newer revision retires the older pages from that selection.
+`swarm timeline` shows how many exact pages the cut carried.
+
 ```toml
 [wairu.swarm_compaction]
 auto = "literal"
