@@ -88,7 +88,20 @@ class _UnixHTTP(http.client.HTTPConnection):
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(self.timeout)
-        self.sock.connect(self.path)
+        _connect_unix(self.sock, self.path)
+
+
+def _connect_unix(connection, address):
+    # Linux's sockaddr_un includes a terminator within its 108-byte pathname.
+    if len(os.fsencode(address)) < 108:
+        connection.connect(address)
+        return
+    parent, name = os.path.split(address)
+    directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        connection.connect(f"/proc/self/fd/{directory}/{name}")
+    finally:
+        os.close(directory)
 
 
 class _GameClient:
@@ -283,7 +296,7 @@ def _wait_for_server(process, address):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as readiness:
             readiness.settimeout(0.25)
             try:
-                readiness.connect(address)
+                _connect_unix(readiness, address)
                 return None
             except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
                 time.sleep(0.05)
