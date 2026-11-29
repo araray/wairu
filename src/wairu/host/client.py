@@ -27,6 +27,7 @@ from wairu.host.protocol import (
     MAX_FRAME,
     MAX_VIEW_BYTES,
     MINOR,
+    TRANSCRIPT_TEXT_LIMIT,
     TRANSCRIPT_WINDOW_LIMIT,
     TURN_PROVIDER_PHASES,
     TURN_RECEIPT_TIMING,
@@ -320,6 +321,82 @@ class HostClient:
                 raise HostConnectionError("Invalid pending approval header")
             previous = ordinal
         return view
+
+    async def transcript_text_range(
+        self, turn_id: str, coordinate: int, *, conversation: bool = False, offset: int = 0,
+        limit: int = TRANSCRIPT_TEXT_LIMIT, expected: Mapping[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], bytes]:
+        """Read visible journal text by turn sequence or conversation position."""
+        selected = UUID(turn_id).hex
+        if type(coordinate) is not int or not 1 <= coordinate < 2**63:
+            raise ValueError("Transcript coordinate must be a positive journal cursor")
+        if (type(offset) is not int or not 0 <= offset < 2**63
+                or type(limit) is not int or not 1 <= limit <= TRANSCRIPT_TEXT_LIMIT):
+            raise ValueError("Transcript byte range is outside the supported bounds")
+        method, scope = "session.transcript.text", {"turn_id": selected, "seq": coordinate}
+        capabilities = self.hello["capabilities"]
+        if conversation and "conversation.transcript.text" in capabilities:
+            method = "conversation.transcript.text"
+            scope = {"anchor_turn_id": selected, "position": coordinate}
+        elif conversation:
+            # An older host can resolve the conversation position through its
+            # established replay method before opening that exact source row.
+            records = [row async for page in self.conversation_pages(
+                selected, after_position=coordinate - 1, through_position=coordinate, limit=1, include_tool_text=True,
+            ) for row in page["records"]]
+            if not records or "text_bytes" not in records[0]:
+                raise HostError("not_found", "No transcript text at this conversation position")
+            scope = {"turn_id": records[0]["turn_id"], "seq": records[0]["seq"]}
+        if method not in capabilities:
+            raise HostConnectionError("Transcript text is unavailable on this host")
+        options = {"include_tool_text": True} if self.hello.get("transcript_tool_text") == 1 else {}
+        page = await self.call(method, **scope, offset=offset, limit=limit, **options)
+        try:
+            data = b64decode(page["base64"], validate=True)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HostConnectionError("Invalid transcript text bytes") from exc
+        total, seq, source = page.get("text_bytes"), page.get("seq"), page.get("turn_id")
+        next_offset = page.get("next_offset")
+        if (any(page.get(field) != value for field, value in scope.items())
+                or not isinstance(source, str) or not _HANDLE.fullmatch(source)
+                or type(seq) is not int or seq < 1 or type(total) is not int or not 0 <= offset <= total
+                or ("position" in scope and type(page.get("position")) is not int)
+                or type(page.get("offset")) is not int or page["offset"] != offset
+                or len(data) != min(limit, total - offset)
+                or (next_offset is not None and type(next_offset) is not int)
+                or next_offset != (offset + len(data) if offset + len(data) < total else None)):
+            raise HostConnectionError("Invalid transcript text range")
+        if self.hello.get("transcript_text_integrity") == 1:
+            digest = page.get("text_sha256")
+            page_digest = hashlib.sha256(data).hexdigest()
+            if (not isinstance(digest, str) or not _SHA256.fullmatch(digest)
+                    or page.get("page_sha256") != page_digest or (len(data) == total and digest != page_digest)):
+                raise HostConnectionError("Transcript text checksum does not match")
+        if expected is not None and any(page.get(field) != expected[field] for field in (
+            "turn_id", "seq", "text_bytes", "text_sha256",
+        ) if field in expected):
+            raise HostConnectionError("Transcript text differs from the original receipt")
+        return page, data
+
+    async def transcript_text_chunks(
+        self, turn_id: str, coordinate: int, *, conversation: bool = False,
+    ) -> AsyncIterator[bytes]:
+        """Stream the complete visible UTF-8 bytes in order, checking the receipt between ranges."""
+        offset, origin = 0, None
+        digest = hashlib.sha256()
+        while True:
+            page, data = await self.transcript_text_range(
+                turn_id, coordinate, conversation=conversation, offset=offset, expected=origin,
+            )
+            if origin is None:
+                origin = page
+            digest.update(data)
+            offset = page["next_offset"]
+            if offset is None and "text_sha256" in origin and digest.hexdigest() != origin["text_sha256"]:
+                raise HostConnectionError("Complete transcript text checksum does not match")
+            yield data
+            if offset is None:
+                return
 
     async def turn_tools(self, turn_id: str, *, attempt: int | None = None) -> dict[str, Any]:
         """Read prepared tool definitions and source readiness for a saved model attempt."""

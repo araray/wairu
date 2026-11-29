@@ -11,6 +11,7 @@ MAJOR = 1
 MINOR = 0
 MAX_FRAME = 256 * 1024
 TRANSCRIPT_WINDOW_LIMIT = 100
+TRANSCRIPT_TEXT_LIMIT = 64 * 1024
 MAX_VIEW_BYTES = 8 * 1024 * 1024
 VIEW_CHUNK = 128 * 1024
 TURN_TOOLS_TRANSPORT = "turn.tools.transport"
@@ -104,6 +105,7 @@ class HostConnection:
                     "max_frame": MAX_FRAME, "capabilities": self.service.capabilities,
                     "workspace": self.service.workspace,
                     "transcript_tool_text": 1,
+                    "transcript_text_integrity": 1,
                     "transcript_headless": 1,
                     "response_schema": 1,
                 }

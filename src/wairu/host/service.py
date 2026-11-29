@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from wairu.host.artifacts import CATALOG_LIMIT, ArtifactTransfer, artifact_catalog, artifact_find, artifact_range
 from wairu.host.protocol import (
     MAX_VIEW_BYTES,
+    TRANSCRIPT_TEXT_LIMIT,
     TRANSCRIPT_WINDOW_LIMIT,
     TURN_PROVIDER_PHASES,
     TURN_RECEIPT_TIMING,
@@ -20,7 +21,7 @@ from wairu.host.protocol import (
     HostError,
     require_fields,
 )
-from wairu.host.transcript import TEXT_RANGE_LIMIT, read_conversation, read_text, window_approvals
+from wairu.host.transcript import read_conversation, read_text, text_source, window_approvals
 from wairu.host.transcript import read_page as read_transcript_page
 from wairu.sessions.background_questions import (
     MAX_VISIBLE_QUESTIONS,
@@ -97,7 +98,7 @@ from wairu.sessions.turn_submissions import queue_submission, submission_status,
 from wairu.sessions.user_questions import question_status, resolve_question
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
-         "transcript.window", "transcript.window.page",
+         "transcript.window", "transcript.window.page", "conversation.transcript.text",
          "job.list", "job.read", "job.completions", "job.review-completions",
          "artifact.list", "artifact.open", "artifact.find", "artifact.transfer", "artifact.transfer.page",
          "workflow.view", "workflow.view.page",
@@ -342,17 +343,20 @@ class HostService:
                 require_fields(params, ("snapshot_id", "offset"))
                 return self._view_page("conversation usage", _stream_id(params["snapshot_id"], "snapshot_id"),
                                        _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
-            case "session.transcript.text":
-                require_fields(params, ("turn_id", "seq"), ("offset", "limit", "include_tool_text"))
-                turn = _stream_id(params["turn_id"], "turn_id")
-                seq = _number(params["seq"], "seq", 1)
+            case "session.transcript.text" | "conversation.transcript.text":
+                conversation = method == "conversation.transcript.text"
+                identity, index = ("anchor_turn_id", "position") if conversation else ("turn_id", "seq")
+                require_fields(params, (identity, index), ("offset", "limit", "include_tool_text"))
+                selected = _stream_id(params[identity], identity)
+                coordinate = _number(params[index], index, 1)
                 offset = _number(params.get("offset", 0), "offset", 0)
-                limit = _number(params.get("limit", TEXT_RANGE_LIMIT), "limit", 1, TEXT_RANGE_LIMIT)
+                limit = _number(params.get("limit", TRANSCRIPT_TEXT_LIMIT), "limit", 1, TRANSCRIPT_TEXT_LIMIT)
+                tools = _boolean(params.get("include_tool_text", False), "include_tool_text")
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    self._scope_in(db, "coding", turn)
-                    return read_text(db, turn, seq, offset, limit,
-                                     include_tool_text=_boolean(params.get("include_tool_text", False), "include_tool_text"))
+                    turn, seq = text_source(db, self.workspace, selected, coordinate, conversation=conversation)
+                    page = read_text(db, turn, seq, offset, limit, include_tool_text=tools)
+                    return {**page, identity: selected, index: coordinate} if conversation else page
             case "session.live" if live_response_supported():
                 require_fields(params, optional=("turn_id", "anchor_turn_id"))
                 if len(params) != 1:

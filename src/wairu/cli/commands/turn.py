@@ -59,6 +59,37 @@ def list_turns(limit: int = typer.Option(50, min=1, max=500)) -> None:
     typer.echo(json.dumps(rows))
 
 
+@app.command("text")
+def turn_text(
+    turn_id: str,
+    coordinate: int = typer.Argument(..., min=1, max=2**63 - 1, help="Turn sequence or conversation position."),
+    conversation: bool = typer.Option(False, "--conversation", help="Use a conversation position under this anchor."),
+    socket_path: ArtifactSocket = None,
+) -> None:
+    """Write the exact saved transcript text as UTF-8 bytes, suitable for redirection."""
+    from wairu.host.client import attach_host
+    from wairu.host.transcript import text_bytes, text_source
+
+    workspace = Path.cwd().resolve()
+    try:
+        selected = UUID(turn_id).hex
+        if socket_path is None:
+            with default_journal().transaction() as db:
+                db.execute("BEGIN")
+                source, seq = text_source(db, str(workspace), selected, coordinate, conversation=conversation)
+                data = text_bytes(db, source, seq, include_tool_text=True)
+            sys.stdout.buffer.write(data)
+        else:
+            async def write_attached():
+                async with attach_host(socket_path, workspace=workspace) as client:
+                    async for data in client.transcript_text_chunks(selected, coordinate, conversation=conversation):
+                        sys.stdout.buffer.write(data)
+
+            asyncio.run(write_attached())
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
 @app.command("show")
 def show_turn(turn_id: str, events: bool = False) -> None:
     """Show committed call states. Include private prompt and tool content with --events."""

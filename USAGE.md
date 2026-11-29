@@ -9650,6 +9650,10 @@ and the saved final response. It opens on the latest 100 committed events with
 current hosts. Enter `/history` to browse a captured transcript. Use `]` for
 older pages, `[` for newer pages, and Esc to return to the live view. Pending
 approvals stay available even when the original request is on an older page.
+In history, scroll a saved prompt or reply to the top and press Enter to open
+its complete text. From the composer, `/text SEQUENCE` opens the same reader.
+Use `/text POSITION` in a conversation attachment. In the reader, `]` and `[` move
+through the entry's text and Esc returns to the previous view.
 On Linux socket hosts, an MCP tool's latest numeric progress appears above the
 composer while the call runs.
 Use `/review` for the only pending approval, or
@@ -9855,9 +9859,15 @@ from the same module. Set `socket_path` to the running host's path.
 `HostClient.transcript_pages(turn_id, after_seq=cursor, follow=True)` replays
 the committed transcript and then polls for new rows until the turn closes or
 is archived. Store each consumed page's `next_after` for reconnect. Read
-truncated prompt and response previews with `session.transcript.text`, passing
-`turn_id`, the record's `seq`, and a byte `offset`. Decode and concatenate
-the Base64 ranges before decoding the resulting text as UTF-8.
+complete display text using `HostClient.transcript_text_range(turn_id, seq,
+offset=offset)` for one byte range or `HostClient.transcript_text_chunks(turn_id,
+seq)` for consecutive raw UTF-8 chunks. Pass `conversation=True` and the
+conversation position to locate text under an anchor. Raw chunks can split a
+UTF-8 character. Concatenate them as bytes or use an incremental decoder.
+For scripts, use `wairu turn text TURN_ID SEQUENCE` or
+`wairu turn text ANCHOR_ID POSITION --conversation --socket PATH`. The command
+writes just the saved UTF-8 bytes, preserving any final newline exactly. Check
+the exit status before using redirected output from a socket transfer.
 `HostClient.conversation_pages(anchor_turn_id, after_position=cursor,
 follow=True)` continues across turns until cancelled. Save the latest
 `next_after` as a conversation cursor. Each record also carries its source

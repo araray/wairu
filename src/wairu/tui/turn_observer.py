@@ -68,6 +68,7 @@ class TurnObserver:
         self.opened_transcript = False
         self.opening_through = None
         self.history_view = None
+        self.text_view = None
         self.pending = {}
         self.approval_notices = {}
         self.approval_view = None
@@ -226,7 +227,7 @@ class TurnObserver:
                 model.append_block(TranscriptRole.USER, f"Steer · {entry['text']}", timestamp)
             text = row["text"]
             if len(text.encode("utf-8")) < row["text_bytes"]:
-                text += f"\n[Preview · {row['text_bytes']} bytes · turn {turn_id[:8]} · sequence {row['seq']}]"
+                text += f"\n[Preview · {row['text_bytes']} bytes · /text {position}]"
         elif kind == "approval.requested":
             if historical:
                 text = f"{row['tool']} requested approval · {position}"
@@ -247,10 +248,11 @@ class TurnObserver:
         else:
             text = _SYSTEM_ROWS[kind]
         timestamp = int(datetime.fromisoformat(row["at"]).timestamp() * 1000)
-        model.append_block(role, text, timestamp, status)
+        block = model.append_block(role, text, timestamp, status)
         if kind == "turn.closed":
             for notice in recorded_reply_notices(row):
                 model.append_block(TranscriptRole.SYSTEM, notice, timestamp)
+        return block
 
     def _sync_approval_notices(self):
         for position in self.approval_notices.keys() - self.pending.keys():
@@ -389,6 +391,9 @@ class TurnObserver:
                 self.client = None
 
     def _interrupt_foreground(self):
+        if self.text_view is not None:
+            asyncio.get_running_loop().call_soon(self._close_text)
+            return True
         if self.history_view is not None:
             asyncio.get_running_loop().call_soon(self._close_history)
             return True
@@ -431,6 +436,11 @@ class TurnObserver:
                     raise ValueError("Notification history unavailable")
             elif command == "/history" and not rest:
                 await self._open_history()
+            elif command == "/text":
+                if len(rest) != 1 or not re.fullmatch(r"[1-9][0-9]{0,18}", rest[0]):
+                    coordinate = "POSITION" if self.conversation else "SEQUENCE"
+                    raise ValueError(f"Use /text {coordinate}, or open /history and press Enter on saved text")
+                await self._open_text(int(rest[0]))
             elif command == "/usage":
                 if rest or not self.conversation:
                     raise ValueError("Use /usage when attached with --conversation")
@@ -533,18 +543,16 @@ class TurnObserver:
     async def _open_history(self):
         from wairu.tui.transcript_history import TranscriptHistoryView
 
-        method = "conversation.transcript" if self.conversation else "session.transcript"
-        self._connected(method)
-
         async def read(after, through):
-            client = self._connected(method)
-            return [row async for page in self._pages(client, after, through, follow=False) for row in page["records"]]
+            async with attach_host(self.endpoint, workspace=self.workspace) as client:
+                return [row async for page in self._pages(client, after, through, follow=False) for row in page["records"]]
 
         through = self.ready_position
         after = max(0, through - TRANSCRIPT_WINDOW_LIMIT)
         records = await read(after, through)
         view = TranscriptHistoryView(
-            records, through, read, self._append_record, self._close_history, conversation=self.conversation,
+            records, through, read, self._append_record, self._open_text, self._close_history,
+            conversation=self.conversation,
         )
         tree = self.surface.tree
         tree.mount(self.surface, view)
@@ -560,6 +568,40 @@ class TurnObserver:
             tree.unmount(self.history_view.identifier)
             self.surface.set_tracks([Length.fill(), Length.cells(0)])
             self.history_view = None
+
+    async def _open_text(self, coordinate, record=None):
+        from wairu.tui.transcript_text import TEXT_PAGE_REQUEST, TranscriptTextView
+
+        async def read(offset, expected):
+            async with attach_host(self.endpoint, workspace=self.workspace) as client:
+                return await client.transcript_text_range(
+                    self.turn_id, coordinate, conversation=self.conversation, offset=offset,
+                    limit=TEXT_PAGE_REQUEST, expected=expected,
+                )
+
+        page, data = await read(0, record)
+        title = f"Transcript text · sequence {page['seq']}"
+        if self.conversation:
+            title += f" · position {coordinate} · turn {page['turn_id'][:8]}"
+        view = TranscriptTextView(page, data, title, read, self._close_text)
+        tree = self.surface.tree
+        tree.mount(self.surface, view)
+        self.text_view = view
+        previous = self.history_view or self.root
+        previous.set_visibility(Visibility.HIDDEN)
+        self.surface.set_tracks([Length.cells(0)] * (3 if self.history_view else 2) + [Length.fill()])
+        tree.focus_manager.request_focus(view.body, "transcript-text")
+
+    def _close_text(self):
+        if self.text_view is not None and (tree := self.surface.tree) is not None:
+            previous = self.history_view or self.root
+            previous.set_visibility(Visibility.VISIBLE)
+            target = self.history_view.transcript if self.history_view else self.composer
+            tree.focus_manager.request_focus(target, "close-transcript-text")
+            tree.unmount(self.text_view.identifier)
+            tracks = [Length.cells(0), Length.cells(0), Length.fill()] if self.history_view else [Length.fill(), Length.cells(0)]
+            self.surface.set_tracks(tracks)
+            self.text_view = None
 
     async def _open_attempts(self, terms):
         from wairu.sessions.recorded_provider import parse_turn_attempt_options

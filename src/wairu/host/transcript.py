@@ -2,6 +2,7 @@
 
 import json
 from base64 import b64encode
+from hashlib import sha256
 
 from wairu.host.protocol import MAX_FRAME, HostError
 from wairu.sessions.conversation_index import (
@@ -23,7 +24,6 @@ from wairu.sessions.transcript_tool_text import (
 )
 from wairu.sessions.turn_steering import delivered_steering
 
-TEXT_RANGE_LIMIT = 64 * 1024
 _PREVIEW_LIMIT = 8 * 1024
 _PAGE_BUDGET = MAX_FRAME - 4096
 
@@ -249,7 +249,24 @@ def _project(db, workspace, rows, cursor, end, through, *, turn=None, include_to
     return {"next_after": cursor, "has_more": cursor < through, "records": records}
 
 
-def read_text(db, turn, seq, offset, limit, *, include_tool_text=False):
+def text_source(db, workspace, selected, coordinate, *, conversation=False):
+    """Resolve a display coordinate through the same scope as transcript replay."""
+    if not conversation:
+        if db.execute("SELECT 1 FROM streams WHERE workspace=? AND category='coding' AND id=?",
+                      (workspace, selected)).fetchone() is None:
+            raise HostError("not_found", "Unknown stream in this workspace")
+        return selected, coordinate
+    parent = conversation_parent(db, workspace, selected)
+    if parent is None:
+        raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
+    positions, scope = conversation_positions(db, workspace, parent)
+    row = db.execute(f"SELECT stream,seq FROM ({positions}) WHERE position=?", (*scope, coordinate)).fetchone()
+    if row is None:
+        raise HostError("not_found", "No transcript text at this conversation position")
+    return row["stream"], row["seq"]
+
+
+def text_bytes(db, turn, seq, *, include_tool_text=False):
     row = db.execute(
         f"SELECT {_RECORD_COLUMNS} FROM events e WHERE stream=? AND seq=? "
         f"AND (kind IN ('turn.opened','turn.closed') OR (? AND ({TOOL_TEXT_EVENT})))", (turn, seq, include_tool_text),
@@ -261,12 +278,17 @@ def read_text(db, turn, seq, offset, limit, *, include_tool_text=False):
         text = visible_tool_text(text)
         if not text or row["attempt_seq"] is None:
             raise HostError("not_found", "No transcript text at this sequence")
-    raw = text.encode("utf-8") if isinstance(text, str) else b""
+    return text.encode("utf-8") if isinstance(text, str) else b""
+
+
+def read_text(db, turn, seq, offset, limit, *, include_tool_text=False):
+    raw = text_bytes(db, turn, seq, include_tool_text=include_tool_text)
     if offset > len(raw):
         raise HostError("invalid_params", "Offset exceeds transcript text length", text_bytes=len(raw))
     data = raw[offset:offset + limit]
     end = offset + len(data)
     return {
         "turn_id": turn, "seq": seq, "offset": offset, "text_bytes": len(raw),
+        "text_sha256": sha256(raw).hexdigest(), "page_sha256": sha256(data).hexdigest(),
         "next_offset": end if end < len(raw) else None, "base64": b64encode(data).decode("ascii"),
     }

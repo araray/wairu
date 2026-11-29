@@ -642,3 +642,110 @@ async def test_attachment_pages_older_history_without_replaying_live_controls(tm
                 final = await client.transcript_window(anchor, conversation=True)
                 assert final["through"] == 223 and final["pending_approvals"] == []
     assert not (observer_home / ".local/share/wairu/journal").exists()
+
+
+async def test_saved_transcript_text_opens_from_history_and_exports_exact_bytes(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from wairu.tui.transcript_text import TEXT_PAGE_BYTES, text_page
+
+    workspace, home, observer_home = (tmp_path / name for name in ("project", "home", "observer"))
+    workspace.mkdir()
+    observer_home.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    anchor, later, neighbor = (uuid4().hex for _ in range(3))
+    marker = "Visible first prompt.\n"
+    prefix = marker + "x" * (TEXT_PAGE_BYTES - len(marker.encode()) - 1)
+    prompt = prefix + "😀\nPage two begins.\n" + "y" * 70_000 + "\nLast exact line.\n"
+    raw = prompt.encode()
+    for glyph in "é€😀":
+        crossing = (prefix + glyph + "rest").encode()
+        first, start, end = text_page(crossing[:TEXT_PAGE_BYTES + 3], 0)
+        second, continuation, last = text_page(crossing[TEXT_PAGE_BYTES:], TEXT_PAGE_BYTES)
+        assert first + second == crossing.decode() and (start, end, continuation, last) == (
+            0, TEXT_PAGE_BYTES - 1 + len(glyph.encode()), TEXT_PAGE_BYTES - 1 + len(glyph.encode()), len(crossing),
+        )
+
+    def add(turn, seq, kind, body, *, parent="owner"):
+        journal.append(stream=turn, workspace=str(workspace), category="coding", parent=parent,
+                       expected_tail=seq - 1, command=f"{kind}/{seq}", kind=kind, body=body)
+
+    add(anchor, 1, "turn.opened", {"parent_session": "owner", "display_prompt": prompt,
+                                  "prompt": "Hidden expanded user input", "system_prompt": "Hidden system prompt"})
+    add(anchor, 2, "turn.closed", {"response": "Visible saved answer."})
+    add(neighbor, 1, "turn.opened", {"parent_session": "neighbor", "prompt": "Unrelated prompt"}, parent="neighbor")
+    add(later, 1, "turn.opened", {"parent_session": "owner", "prompt": "Second user prompt."})
+    add(later, 2, "attempt.started", {"step": 0})
+    add(later, 3, "attempt.settled", {"step": 0, "stream_finish_reason": "tool_calls", "text": (
+        "<thinking>Hidden tool reasoning</thinking>Visible settled tool text."
+    ), "calls": [{"arguments": "Hidden tool arguments"}]})
+    add(later, 4, "turn.closed", {"response": "Visible later answer.\x1b[31m"})
+
+    launcher = Path(sys.executable).with_name("wairu")
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint, "--read-only", command=(str(launcher), "host")) as process:
+            async with ready_socket(process, endpoint, workspace) as client:
+                first, data = await client.transcript_text_range(anchor, 1, conversation=True, limit=3)
+                assert data == raw[:3] and first["next_offset"] == 3 and first["seq"] == 1
+                assert first["text_bytes"] == len(raw) and first["position"] == 1
+                with pytest.raises(HostConnectionError, match="differs from the original"):
+                    await client.transcript_text_range(anchor, 1, conversation=True, offset=3,
+                                                       expected={**first, "text_sha256": "0" * 64})
+                for coordinate in (4, 7):
+                    with pytest.raises(HostError, match="No transcript text"):
+                        await client.transcript_text_range(anchor, coordinate, conversation=True)
+                tool, text = await client.transcript_text_range(anchor, 5, conversation=True)
+                assert (tool["turn_id"], tool["seq"], tool["position"]) == (later, 3, 5)
+                assert text == b"Visible settled tool text."
+                _, answer = await client.transcript_text_range(anchor, 6, conversation=True)
+                assert answer == b"Visible later answer.\x1b[31m"
+                client.hello["capabilities"].remove("conversation.transcript.text")
+                _, legacy_text = await client.transcript_text_range(anchor, 5, conversation=True)
+                assert legacy_text == text
+
+                def drive():
+                    log = tmp_path / "exact-text-pty.log"
+                    cli = [str(launcher), "turn", "attach", anchor, "--socket", str(endpoint), "--conversation"]
+                    env = {**os.environ, "HOME": str(observer_home), "TERM": "xterm-256color"}
+                    with Peer(cli, env, workspace, 32, log) as peer:
+                        peer.terminal(b"Shared host connected")
+                        peer.send(b"/history\r")
+                        peer.terminal(b"Open text at top")
+                        peer.send(b"\r")
+                        peer.terminal(b"sequence 1")
+                        peer.terminal(b"] Next")
+                        peer.send(b"]")
+                        peer.terminal(b"Page two begins.")
+                        peer.send(b"[")
+                        peer.terminal(b"Visible first prompt.")
+                        peer.send(b"\x1b")
+                        peer.terminal(b"Open text at top")
+                        peer.send(b"\x1b")
+                        peer.terminal(b"watching conversation")
+                        peer.send(b"/text 6\r")
+                        peer.terminal(b"position 6")
+                        peer.terminal(b"Visible later answer.\\x1b[31m")
+                        peer.send(b"\x1b")
+                        peer.terminal(b"watching conversation")
+                        peer.send(b"\x11")
+                        assert peer.process.wait(timeout=8) == 0
+                    assert b"Hidden " not in log.read_bytes()
+
+                await asyncio.to_thread(drive)
+
+                async def export(user_home, *options):
+                    process = await asyncio.create_subprocess_exec(
+                        str(launcher), "turn", "text", anchor, "1", *options, cwd=workspace,
+                        env={**os.environ, "HOME": str(user_home)}, stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    output, error = await asyncio.wait_for(process.communicate(), timeout=10)
+                    assert process.returncode == 0, error.decode(errors="replace")
+                    return output
+
+                assert await export(home) == raw
+                assert await export(observer_home, "--conversation", "--socket", str(endpoint)) == raw
+    assert not (observer_home / ".local/share/wairu/journal").exists()
