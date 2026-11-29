@@ -97,7 +97,7 @@ from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
-    DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
+    DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FLAT_TOOL_REPAIR_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ORDERED_READ_CYCLE_POLICY, REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
@@ -1464,7 +1464,7 @@ class CodingReceipts(JournalWriter):
                     policy = self.opened.get("host_tool_validation")
                     limit = self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
                     if not policy or (rejected["repair"] and (
-                        policy != HOST_TOOL_VALIDATION_POLICY or step + 1 >= limit
+                        policy not in FLAT_TOOL_REPAIR_POLICIES or step + 1 >= limit
                     )):
                         raise ValueError("Invalid host tool rejection receipt")
             if "swarm_service" in body:

@@ -185,6 +185,7 @@ from wairu.sessions.tool_artifacts import (
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS,
     EMPTY_SYNTHESIS_NOTICE,
+    FLAT_TOOL_REPAIR_POLICIES,
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_REDRAFT_POLICY,
@@ -2801,8 +2802,8 @@ class ToolDispatcher:
             and getattr(self._llmcore, "supports_tool_proposal_validation", False) is True
         )
         host_validation_policy = receipts.opened.get("host_tool_validation") if receipts else HOST_TOOL_VALIDATION_POLICY
-        include_error_code = host_validation_policy in (TYPED_HOST_TOOL_VALIDATION_POLICY, HOST_TOOL_VALIDATION_POLICY)
-        repair_flat_proposal = (self.coding_loop and host_validation_policy == HOST_TOOL_VALIDATION_POLICY
+        include_error_code = host_validation_policy in (TYPED_HOST_TOOL_VALIDATION_POLICY, *FLAT_TOOL_REPAIR_POLICIES)
+        repair_flat_proposal = (self.coding_loop and host_validation_policy in FLAT_TOOL_REPAIR_POLICIES
                                 and not self.supports_native_tool_feedback())
         start = 0
         output_redraft = bool(receipts and receipts.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY)
@@ -3359,6 +3360,15 @@ class ToolDispatcher:
                         previous_failure = None
                         repaired_tool_proposal = True
                         request_text, request_options = _TOOL_REPAIR_PROMPT, {}
+                        if host_validation_policy == HOST_TOOL_VALIDATION_POLICY:
+                            available_exclusive = sorted(tool.name for tool in llmcore_tools or () if tool.name in exclusive)
+                            if available_exclusive:
+                                names = ", ".join(f"`{name}`" for name in available_exclusive)
+                                request_text += (
+                                    " Send exactly one native tool call in the correction. "
+                                    f"The following tools require their own round. {names}. "
+                                    "Wait for the result before calling another tool."
+                                )
                         if tool_rejection["reason"] == HOST_TOOL_REJECTION:
                             request_text += f"\n{response_text}"
                         continue

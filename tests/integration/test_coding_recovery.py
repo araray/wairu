@@ -220,6 +220,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     noisy_case = noisy.read_text() if noisy.exists() else None
     reject = workspace / "proposal-repair"
     reject_case = reject.read_text() if reject.exists() else None
+    if reject_case == "exclusive-legacy" and crash:
+        from wairu.cli.commands import print_cmd
+        from wairu.sessions.tool_outcomes import FLAT_TOOL_REPAIR_POLICY
+
+        print_cmd.HOST_TOOL_VALIDATION_POLICY = FLAT_TOOL_REPAIR_POLICY
     host_proposal = workspace / "host-proposal"
     host_rejection_case = host_proposal.read_text() if host_proposal.exists() else None
     if host_rejection_case == "legacy" and crash:
@@ -472,11 +477,21 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             assert any(tool.name == "read_file_lines" for tool in tools)
             assert all(not row.tool_calls for row in context)
             if repair and reject_case != "again":
+                if reject_case in {"exclusive", "exclusive-legacy"}:
+                    if reject_case == "exclusive":
+                        assert "Send exactly one native tool call" in context[-1].content
+                        assert "`todo_write`" in context[-1].content
+                        assert "must-not-edit" not in context[-1].content
+                    else:
+                        assert "Send exactly one native tool call" not in context[-1].content
                 calls = [("fixed", "read_file_lines", '{"path":"answer.py"}')]
             else:
                 argument = '{"path":42}' if reject_case == "schema" else "{malformed"
                 calls = [("must-not-edit", "patch_file", '{"path":"answer.py","old_string":"1","new_string":"2"}'),
                          ("broken", "read_file_lines", argument)]
+                if reject_case in {"exclusive", "exclusive-legacy"}:
+                    assert any(tool.name == "todo_write" for tool in tools)
+                    calls[1] = ("task-update", "todo_write", '{"expected_at":0,"todos":[]}')
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": key, "type": "function", "function": {"name": name, "arguments": args},
             } for key, name, args in calls]}}
@@ -1125,7 +1140,7 @@ def test_local_read_loop_uses_completed_results_in_live_and_recorded_turns(works
     assert (workspace / "requests").read_text().splitlines() == ["request"] * (rounds + 1)
 
 
-@pytest.mark.parametrize("case", ["malformed", "schema", "again"])
+@pytest.mark.parametrize("case", ["malformed", "schema", "again", "exclusive", "exclusive-legacy"])
 def test_invalid_native_group_recovers_after_saved_reply_and_repairs_once(workspace, case):
     from llmcore.api import LLMCore
 
@@ -1137,7 +1152,8 @@ def test_invalid_native_group_recovers_after_saved_reply_and_repairs_once(worksp
     code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
     assert (workspace / "answer.py").read_text() == "value = 1\n"
     turn.load()
-    assert turn.steps[0]["tool_rejection"] == {"reason": "rejected" if case == "schema" else "malformed", "repair": True}
+    reason = "rejected" if case in {"schema", "exclusive", "exclusive-legacy"} else "malformed"
+    assert turn.steps[0]["tool_rejection"] == {"reason": reason, "repair": True}
     assert not turn.steps[0]["calls"]
     if case == "again":
         assert code == 7 and result["tool_stop"] == "invalid_tool_proposal", (result, stderr)
