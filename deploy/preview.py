@@ -158,8 +158,12 @@ def _qualify(destination: Path, manifest: dict, clean: Path) -> dict:
         "PATH": os.defpath,
         "HOME": str(clean),
         "USERPROFILE": str(clean),
+        "TMPDIR": str(clean),
+        "TEMP": str(clean),
         "XDG_CONFIG_HOME": str(clean / "config"),
         "XDG_DATA_HOME": str(clean / "data"),
+        "XDG_CACHE_HOME": str(clean / "cache"),
+        "XDG_STATE_HOME": str(clean / "state"),
     }
     report = subprocess.run(
         [target, "-I", "-m", "wairu.preview_check"],
