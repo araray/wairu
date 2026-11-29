@@ -201,7 +201,7 @@ def _provider_activity(trace, starts, retention):
                     status = retention["state"]
                     if evidence := request_bodies.get(key):
                         candidate["retention_state"] = evidence["state"]
-                        candidate.update({key: evidence[key] for key in ("transport_matches", "wire_summary")
+                        candidate.update({key: evidence[key] for key in ("transport_matches", "wire_summary", "gap")
                                           if key in evidence})
                     else:
                         candidate["retention_state"] = "uninspected" if status == "inspected" else status
@@ -356,7 +356,92 @@ def workspace_grade(capture):
     return {"state": state, "graders": graders}
 
 
-def report_trial(run, workspace):
+def _request_evidence(trial, requests):
+    prepared, wire, waits = [], [], []
+    retention_states, retention_gaps = Counter(), Counter()
+    coverage = Counter(linked_requests=0, linked_attempts=0, prepared_attempts=0,
+                       wire_request_sizes=0, matching_retained_requests=0, measured_wire_summaries=0)
+    for request in requests:
+        receipt = request["receipt"]
+        coordinate = {"request_sequence": receipt["request_sequence"], "step": receipt["step"]}
+        if (elapsed := receipt.get("receipt_elapsed_us")) is not None:
+            waits.append({**coordinate, "state": receipt["state"], "elapsed_us": elapsed})
+        attempts = request["provider_attempts"]
+        coverage["linked_requests"] += bool(attempts)
+        coverage["linked_attempts"] += len(attempts)
+        for attempt in attempts:
+            label = attempt["capture"]
+            selector = {**coordinate, "capture": trial if label == trial else f"{trial}/{label}",
+                        "attempt": attempt["number"]}
+            if attempt["adapter_entry_observed"] and (context := attempt.get("input")) is not None:
+                coverage["prepared_attempts"] += 1
+                budget = context["estimated_budget"]
+                if (tokens := budget.get("final_token_count")) is not None:
+                    prepared.append({**selector, "estimated_input_tokens": tokens,
+                                     "available_context_tokens": budget.get("available_context_tokens"),
+                                     "messages": context["messages"]["total"], "tools": context["tools"]["total"]})
+            candidates = {row["exchange"]: row for row in attempt.get("request_text_candidates", ())}
+            for exchange in attempt.get("http", {}).get("requests", ()):
+                if exchange["state"] != "buffered" or "byte_count" not in exchange:
+                    continue
+                number = exchange["exchange"]
+                candidate = candidates.get(number, {})
+                retention = candidate.get("retention_state", "uninspected") if candidate else "policy_unobserved"
+                gap = candidate.get("gap")
+                retention_states[retention] += 1
+                if gap is not None:
+                    retention_gaps[gap] += 1
+                coverage["wire_request_sizes"] += 1
+                coverage["matching_retained_requests"] += (
+                    retention == "complete" and candidate.get("transport_matches") is True
+                )
+                coverage["measured_wire_summaries"] += candidate.get("wire_summary", {}).get("state") == "measured"
+                wire.append({**selector, "exchange": number, "bytes": exchange["byte_count"], "retention_state": retention,
+                             **({"retention_gap": gap} if gap is not None else {})})
+    return {
+        "coverage": {**coverage, "prepared_estimates": len(prepared)},
+        "wire_request_retention": {"states": dict(retention_states), "gaps": dict(retention_gaps)},
+        "slowest_model_request": max(waits, key=lambda row: row["elapsed_us"], default=None),
+        "prepared_context": {
+            "first": prepared[0] if prepared else None,
+            "peak": max(prepared, key=lambda row: row["estimated_input_tokens"], default=None),
+            "last": prepared[-1] if prepared else None,
+        },
+        "largest_wire_request": max(wire, key=lambda row: row["bytes"], default=None),
+    }
+
+
+def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
+    from wairu.sessions.turn_comparison import turn_usage_observation
+
+    slowest_tool = None
+    for call in activity["tool_calls"]:
+        proposal = next((row for row in call["events"] if row["type"] == "tool.proposed"), {})
+        result = next((row for row in call["events"] if row["type"] == "tool.settled"), {})
+        if (elapsed := result.get("effect_to_result_us")) is not None and (
+            slowest_tool is None or elapsed > slowest_tool["elapsed_us"]
+        ):
+            slowest_tool = {"name": proposal.get("name"), "call_id": call["call_id"], "step": call["step"],
+                            "outcome": call["outcome"], "result_sequence": result["at"], "elapsed_us": elapsed}
+    observation = turn_usage_observation(usage)
+    return {
+        "schema": "wairu.chess.trial-summary.v1", "trial": trial,
+        **{field: observation[field] for field in (
+            "turn_id", "through_seq", "phase", "closed", "recorded_route", "serving_routes", "model_requests",
+            "usage_sources", "metrics", "tool_stop", "output_truncated",
+        )},
+        "tools": usage["tool_activity"]["by_tool"], "slowest_tool_effect": slowest_tool,
+        "context_events": dict(Counter(event["type"] for event in activity["context_events"])),
+        **_request_evidence(trial, activity["model_requests"]),
+        "observed_provider_outcomes": dict(outcomes), "omitted_captures": omitted,
+        "captures": [{field: capture[field] for field in (
+            "capture", "state", "workspace_grade", "missing_events", "missing_provider_observations",
+            "linked_attempts", "unlinked_attempts", "duplicate_attempts",
+        ) if field in capture} for capture in captures],
+    }
+
+
+def report_trial(run, workspace, *, summary=False):
     """Join one workspace's durable turn and its original and successor observations."""
     from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in, provider_summary
     from wairu.sessions.trace_catalog import recorded_turn_captures
@@ -433,6 +518,8 @@ def report_trial(run, workspace):
             else:
                 unlinked.append(route)
                 capture["unlinked_attempts"] += 1
+    if summary:
+        return _trial_summary(run.name, usage, activity, captures, omitted, outcomes)
     _compare_trial_context(activity["model_requests"], traces)
     usage_fields = ("phase", "closed", "recorded_route", "model_requests", "model_request_timing", "journal_span_us",
                     "wall_timing", "first_stream_text_timing", "tool_activity", "output_truncated", "tool_stop", "steps",

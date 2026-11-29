@@ -76,7 +76,7 @@ def read_turn_usage_history(journal, workspace, parent, *, limit=8, before=None)
                     report = turn_usage_in(db, journal, workspace, parent, turn_id)
                     if report is None or not report["closed"]:
                         raise ValueError("Missing verified closed turn")
-                    turns.append(_observation(report))
+                    turns.append(turn_usage_observation(report))
                 except (ValueError, KeyError, TypeError, OSError):
                     turns.append({"turn_id": turn_id, "unavailable": True})
     except (FileNotFoundError, UninitializedJournal):
@@ -228,7 +228,7 @@ def read_turn_comparison(journal, workspace, turn_ids=(), *, parent=None):
     if any(report is None for report in reports):
         scope = "conversation" if parent else "workspace"
         raise ValueError(f"Both recorded turns must belong to this {scope}.")
-    left, right = [_observation(report) for report in reports]
+    left, right = [turn_usage_observation(report) for report in reports]
     deltas = {}
     if left["closed"] and right["closed"]:
         for key, before in left["metrics"].items():
@@ -247,7 +247,8 @@ def _total(fields, key, possible, *, reduce=sum):
     return _sample(reduce(values) if values else None, len(values), possible)
 
 
-def _observation(report):
+def turn_usage_observation(report):
+    """Summarize one usage snapshot with the coverage of every measured total."""
     steps = report["steps"]
     requests = report["model_requests"]
     gap = sum(count for state, count in requests.items() if state not in ("settled", "not sent"))

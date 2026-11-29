@@ -245,6 +245,31 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             declarations = before["normalized_tool_catalog"]["catalog"]["declarations"]
             assert any(row["label"] == "run_command" for row in declarations)
             assert all(text not in json.dumps(trial) for text in ("Run the verifier.", correction, "verified shell receipt"))
+            summary = report_trial(tmp_path, workspace, summary=True)
+            assert summary["through_seq"] == trial["through_seq"]
+            assert summary["model_requests"] == {"settled": 2}
+            assert summary["metrics"]["provider_input_tokens"] == {"value": 40, "measured": 2, "possible": 2}
+            assert summary["coverage"] == {
+                "linked_requests": 2, "linked_attempts": 2, "prepared_attempts": 2, "prepared_estimates": 2,
+                "wire_request_sizes": 2, "matching_retained_requests": 2, "measured_wire_summaries": 2,
+            }
+            assert summary["wire_request_retention"] == {"states": {"complete": 2}, "gaps": {}}
+            assert summary["captures"][0]["workspace_grade"] == grade
+            assert summary["tools"] == {"run_command": {"succeeded": 1}}
+            assert summary["slowest_tool_effect"]["call_id"] == "shell-call"
+            assert summary["slowest_tool_effect"]["result_sequence"] == call["events"][-1]["at"]
+            assert summary["slowest_model_request"]["elapsed_us"] == max(
+                request["receipt"]["receipt_elapsed_us"] for request in (first, second)
+            )
+            assert summary["prepared_context"]["first"]["capture"] == tmp_path.name
+            assert summary["prepared_context"]["last"]["capture"] == f"{tmp_path.name}/resume-01"
+            body = summary["largest_wire_request"]
+            assert (body["capture"], body["attempt"], body["exchange"]) == (f"{tmp_path.name}/resume-01", 1, 1)
+            assert body["bytes"] == after["http"]["requests"][0]["byte_count"]
+            assert body["retention_state"] == "complete"
+            assert all(text not in json.dumps(summary) for text in (
+                "Run the verifier.", correction, "verified shell receipt", "private grader details",
+            ))
             capture.rename(capture.with_suffix(".saved"))
             gap = report_trial(tmp_path, workspace)
             first, second = gap["model_requests"]
@@ -253,6 +278,11 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             assert first["provider_checkpoint"] == retained_transfer
             assert first["receipt"]["state"] == "settled" and gap["tool_outcomes"] == {"succeeded": 1}
             assert "cross_capture_context" not in second["provider_attempts"][0]
+            gap_summary = report_trial(tmp_path, workspace, summary=True)
+            assert gap_summary["metrics"] == summary["metrics"] and gap_summary["tools"] == summary["tools"]
+            assert gap_summary["coverage"]["linked_requests"] == 1
+            assert gap_summary["coverage"]["matching_retained_requests"] == 1
+            assert gap_summary["prepared_context"]["first"] == gap_summary["prepared_context"]["last"]
     assert len(script.requests) == 2 and not script.failures and calls.read_text() == "once\n"
     events = list(journal.replay(str(workspace), "coding", identifier))
     assert sum(event["kind"] == "effect.started" for event in events) == 1
