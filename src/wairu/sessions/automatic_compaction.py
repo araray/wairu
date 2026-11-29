@@ -176,16 +176,16 @@ async def _closed_source(journal, workspace, parent, source, latest):
     return None
 
 
-def _above_watermark(policy, measure, *, worker_iteration=None):
+def _above_watermark(policy, measure, *, continuation=False):
     from llmcore.context.budgeting import should_compress_prompt
 
     ceiling = measure["budget"]["prompt_tokens_available"]
     threshold = policy["threshold"]
     measure["watermark_tokens"] = int(threshold * ceiling)
-    continuation = policy.get("continuation_threshold_tokens") if worker_iteration else None
-    if continuation is not None and continuation <= measure["watermark_tokens"]:
-        measure["watermark_tokens"] = continuation
-        return measure["before_tokens"] >= continuation
+    watermark = policy.get("continuation_threshold_tokens") if continuation else None
+    if watermark is not None and watermark <= measure["watermark_tokens"]:
+        measure["watermark_tokens"] = watermark
+        return measure["before_tokens"] >= watermark
     return should_compress_prompt(
         prompt_tokens=measure["before_tokens"], prompt_budget_tokens=ceiling, threshold=threshold,
     )
@@ -305,9 +305,16 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
         if worker is None and history_receipt(session.messages) != receipts.opened["history"]:
             raise JournalConflict("The saved llmcore history changed during compaction")
         compact_worker_reads = worker is not None and receipts.iteration > 0 and "continuation_threshold_tokens" in policy
+        exact_pages = None
+        if worker is not None and worker.checkout is not None and "worktree_continuation_evidence" in policy:
+            from wairu.sessions.worktree_read_context import active_worktree_read_pages
+
+            exact_pages = await asyncio.to_thread(
+                active_worktree_read_pages, worker.checkout, session.messages, {message.id for message in covered},
+            )
         body, excerpts = await _literal_proposal(
             session, covered, review, coding_turn=closed if worker is None else None, worker_evidence=worker_evidence,
-            compact_worker_reads=compact_worker_reads,
+            compact_worker_reads=compact_worker_reads or exact_pages is not None, worktree_read_pages=exact_pages,
         )
     except JournalConflict:
         raise
@@ -336,6 +343,8 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
     outcome = _replacement_outcome(result)
     if outcome != "compacted":
         return {"outcome": outcome, **result}
+    if exact_pages is not None:
+        result["exact_read_pages"] = len(exact_pages)
     if (
         storage_binding(client) != store
         or history_handoff_digest((await client.get_session(source)).messages) != review["reviewed_history"]
@@ -408,9 +417,13 @@ async def record_context_pressure(
             )
         except (ValueError, LLMCoreError):
             measure = None
+        continuation = bool(worker and (receipts.iteration > 0 or (
+            worker.forked and worker.checkout is not None and "checkpoint" in worker.checkout.binding
+            and "worktree_continuation_evidence" in policy
+        )))
         if measure is None:
             decision = {"outcome": "budget_unavailable"}
-        elif _above_watermark(policy, measure, worker_iteration=receipts.iteration if worker else None):
+        elif _above_watermark(policy, measure, continuation=continuation):
             decision = await _automatic_candidate(client, receipts, policy, measure, source, state, session=session)
         else:
             decision = {"outcome": "below_watermark", **measure}

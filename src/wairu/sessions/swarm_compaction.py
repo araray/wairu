@@ -8,6 +8,7 @@ from wairu.sessions.automatic_compaction import compaction_policy
 from wairu.sessions.headless_compaction import ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE
 
 HISTORICAL_EVIDENCE = 1
+WORKTREE_CONTINUATION_EVIDENCE = 1
 STREAMING_CONTINUATION_TOKENS = 6000
 
 
@@ -30,7 +31,8 @@ def worker_compaction_policy(settings):
         return None
     if "rolling_threshold_tokens" in policy:
         policy["rolling_read_evidence"] = WORKTREE_ROLLING_READ_EVIDENCE
-    return {**policy, "history_evidence": HISTORICAL_EVIDENCE}
+    return {**policy, "history_evidence": HISTORICAL_EVIDENCE,
+            "worktree_continuation_evidence": WORKTREE_CONTINUATION_EVIDENCE}
 
 
 def streaming_worker_compaction_policy(client):
@@ -48,6 +50,10 @@ def validate_worker_compaction_policy(policy):
         raise ValueError("Invalid recorded swarm compaction policy")
     base = dict(policy)
     version = base.pop("history_evidence", HISTORICAL_EVIDENCE)
+    if "worktree_continuation_evidence" in base:
+        evidence = base.pop("worktree_continuation_evidence")
+        if type(evidence) is not int or evidence != WORKTREE_CONTINUATION_EVIDENCE:
+            raise ValueError("Invalid recorded worktree continuation evidence policy")
     if "rolling_read_evidence" in base:
         read_version = base.pop("rolling_read_evidence")
         if (type(read_version) is not int or read_version not in (ROLLING_READ_EVIDENCE, WORKTREE_ROLLING_READ_EVIDENCE)

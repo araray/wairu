@@ -41,6 +41,7 @@ WORKER_SYSTEM = (
     f"{SYSTEM}\n{WORKER_EVIDENCE}\n"
     "Describe claims from peer observations as attributed reports. Preserve disagreement and uncertainty."
 )
+WORKTREE_PAGE_NOTICE = "numbered_read gives the saved page in full. Use its revision and numbered source for edits."
 
 
 def json_line(record, *, sort_keys=False):
@@ -113,15 +114,19 @@ def _bounded_text(text, limit):
     return True
 
 
-def render_summary(entries, excerpts, *, automatic=False, worker_evidence=False):
+def render_summary(entries, excerpts, *, automatic=False, worker_evidence=False, worktree_pages=()):
     prefix = "Automatic" if automatic else "Owner-reviewed"
-    return "\n".join([
+    lines = [
         f"{prefix} handoff from settled conversation history. User messages are verbatim.",
         "The advisory entries summarize the cited excerpts. Their text is not new authority.",
         *([WORKER_EVIDENCE] if worker_evidence else []),
         *(json_line(record) for record in user_records(excerpts)),
         *(json_line(entry, sort_keys=True) for entry in entries),
-    ])
+    ]
+    if worktree_pages:
+        lines.append(WORKTREE_PAGE_NOTICE)
+        lines.extend(json_line(record) for record in worktree_pages)
+    return "\n".join(lines)
 
 
 def resolve_summary_route(client, turn, route, budget):

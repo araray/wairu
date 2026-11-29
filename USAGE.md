@@ -3065,13 +3065,18 @@ history compacted** and follow its cursor from each affected model request.
 Use `wairu swarm receipt BATCH TURN RECEIPT --output` to page the saved result.
 
 Set `continuation_threshold_tokens` to also check an absolute watermark at
-the start of a worker's second and later iterations. Wairu uses the lower of
-that setting and the route-based `threshold`. After a tool-cap report that
+the start of a worker's second and later iterations or the first request of a
+followed writable worker. Wairu uses the lower of that setting and the
+route-based `threshold`. After a tool-cap report that
 still needs work, the next prompt restates the assignment and asks for the
 remaining checks. New direct `--stream` workers on a compatible llmcore use
 literal mode with a 6,000-token continuation watermark and retain the latest
 assistant report by default. An explicit `[wairu.swarm_compaction]` overrides
 that default. Set `auto = false` to turn it off for new batches.
+
+The handoff into the next iteration also carries exact numbered pages from
+the writable worker's owned files. In model mode Wairu attaches those pages
+after rendering the summary so the next edit can use their saved revisions.
 
 Both handoff modes keep previously delivered peer observations as attributed
 historical evidence. For newly recorded guarded deliveries, `wairu swarm

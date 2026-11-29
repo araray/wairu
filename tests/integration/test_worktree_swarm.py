@@ -295,6 +295,165 @@ main()
         assert anchor not in output.decode()
 
 
+@pytest.mark.parametrize("mode", ["literal", "model"])
+def test_writer_continuation_keeps_exact_pages_after_process_cut(tmp_path, mode):
+    from benchmarks import replacement as fixture
+
+    from wairu.sessions.journal import SessionJournal
+
+    origin, checkout = tmp_path / "origin", tmp_path / "writer"
+    origin.mkdir()
+    anchor = "    parameter = 'uncompacted middle of the owned page'"
+    source = "line of code\n" * 16 + anchor + "\n" + "another line\n" * 16
+    (origin / "owned.txt").write_text(source)
+    for i in range(5):
+        (origin / f"reference-{i}.txt").write_text(f"{i} " + "long reference line " * 650 + "\n")
+    fixture.git(origin, "init", "-q", "-b", "main")
+    fixture.git(origin, "add", ".")
+    fixture.git(origin, "-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base")
+    task = "Repair the assignment after examining its references."
+    partial = "The references are verified. Apply the pending change to the owned file."
+
+    class Writer:
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.requests, self.failures = [], []
+            self.worker_calls = self.summary_calls = 0
+            self.following = False
+
+        def answer(self, body):
+            messages = body["messages"]
+            if any("Prepare an advisory handoff" in (row.get("content") or "") for row in messages):
+                self.summary_calls += 1
+                assert not body.get("tools")
+                serial = "\n".join(row["content"] or "" for row in messages)
+                assert anchor not in serial and '"numbered_read"' not in serial
+                [assignment] = [json.loads(line) for line in serial.splitlines() if line.startswith('{"source":')
+                                and json.loads(line).get("text") == f"Task: {task}"]
+                return json.dumps({"entries": [{"kind": "objective", "text": "Repair the assigned file",
+                                                "citations": [{"source": assignment["source"], "quote": task}]}]})
+            step = self.worker_calls
+            self.worker_calls += 1
+            if self.following:
+                assert step == 10
+                [handoff] = [row["content"] for row in messages if (row.get("content") or "").startswith(
+                    "Handoff from settled conversation history",
+                )]
+                [quote] = [json.loads(line) for line in handoff.splitlines() if line.startswith('{"source":')
+                           and "numbered_read" in json.loads(line)]
+                assert quote["result_for"] == "verify-patch"
+                assert "17|updated" in quote["numbered_read"]["lines"]
+                assert not fixture.native_feedback(messages, "verify-patch")
+                return "Verified the current page from the handoff. GOAL_COMPLETE"
+            if step < 6:
+                return f"read-{step}", "read_file_lines", {"path": "owned.txt" if step == 0 else f"reference-{step-1}.txt"}
+            if step == 6:
+                assert not body.get("tools")
+                return partial
+            if step == 7:
+                assert messages[-2]["content"] == partial and task in messages[-1]["content"]
+                [handoff] = [row["content"] for row in messages if "handoff from settled conversation history"
+                             in (row.get("content") or "").lower()]
+                assert handoff.startswith("Automatic handoff" if mode == "model" else "Handoff from settled")
+                [quote] = [json.loads(line) for line in handoff.splitlines() if line.startswith('{"source":')
+                           and "numbered_read" in json.loads(line)]
+                assert quote["result_for"] == "read-0"
+                page = quote["numbered_read"]
+                assert page["lines"] == [f"{i}|{line}" for i, line in enumerate(source.splitlines(), 1)]
+                return "patch", "patch_file", {"path": "owned.txt", "old_string": anchor, "new_string": "updated",
+                                              "expected_revision": page["revision"]}
+            if mode == "literal" and step == 9:
+                pair = fixture.native_feedback(messages, "verify-patch")
+                assert "17|updated" in json.loads(pair[-1][1])["lines"]
+                return "Applied and verified the assigned revision. GOAL_COMPLETE"
+            assert step == 8
+            pair = fixture.native_feedback(messages, "patch")
+            assert json.loads(pair[-1][1])["replaced"] == 1
+            if mode == "literal":
+                return "verify-patch", "read_file_lines", {"path": "owned.txt"}
+            return "Applied the assigned revision. GOAL_COMPLETE"
+
+    cutoff = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop_after_pressure(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == 'context.pressure' and kwargs.get('outcome') == 'compacted':
+        os._exit(74)
+
+RecordedWorkerTurn.add = stop_after_pressure
+main()
+"""
+    script = Writer()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        config = Path(flags[1])
+        cli = Path(sys.executable).with_name("wairu")
+        settings = (f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n'
+                    f'\n[wairu.swarm_compaction]\nauto="{mode}"\nkeep_recent=1\ncontinuation_threshold_tokens=1500\n')
+        if mode == "model":
+            code, expired, output, error = fixture.invoke(
+                cli, [*flags[:2], "budget", "create", "--usd", "1", "--max-output-tokens", "320"], env, origin, 45,
+            )
+            assert code == 0 and not expired, error
+            budget = json.loads(output)["budget_id"]
+            settings += f'summary_budget="{budget}"\nsummary_route="deepseek:{fixture.MODEL}"\n'
+        config.write_text(config.read_text() + settings)
+        code, expired, output, error = fixture.invoke(
+            cli, [*flags[:2], "worktree", "create", str(checkout), "--target", "main", "--owns", "owned.txt"],
+            env, origin, 45,
+        )
+        assert code == 0 and not expired, error
+        assignment = json.loads(output)["assignment"]
+        code, expired, output, error = fixture.invoke(
+            sys.executable, ["-B", "-c", cutoff, *flags[:2], "swarm", "run", "--task", task,
+                             "--model", f"deepseek:{fixture.MODEL}", "--worktree", f"1={assignment}"],
+            env, origin, 45,
+        )
+        assert code == 74 and not expired and script.worker_calls == 7, (error.decode(), output.decode(), script.failures)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [batch] = journal.streams(str(origin), "swarm")
+        turns = journal.streams(str(origin), "swarm-turn")
+        [(turn_id, cut)] = [(turn["id"], row) for turn in turns
+                            for row in journal.replay(str(origin), "swarm-turn", turn["id"])
+                            if row["kind"] == "context.pressure" and row["body"]["outcome"] == "compacted"]
+        assert cut["body"]["exact_read_pages"] == 1
+        assert cut["body"]["after_tokens"] < cut["body"]["before_tokens"]
+        code, expired, output, error = fixture.invoke(
+            cli, [*flags[:2], "swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown"],
+            env, origin, 45,
+        )
+        assert code == 0 and not expired and not script.failures, (error.decode(), output.decode(), script.failures)
+        recovered = json.loads(output)
+        assert recovered["state"] == "completed" and script.worker_calls == (10 if mode == "literal" else 9)
+        assert script.summary_calls == (1 if mode == "model" else 0)
+        rows = list(journal.replay(str(origin), "swarm-turn", turn_id))
+        assert next(row["body"]["pressure_sequence"] for row in rows if row["kind"] == "attempt.started") == cut["seq"]
+        assert (checkout / "owned.txt").read_text() == source.replace(anchor, "updated")
+        assert (origin / "owned.txt").read_text() == source
+        if mode == "literal":
+            script.following = True
+            agent = recovered["members"][0]["agent_id"]
+            code, expired, output, error = fixture.invoke(
+                cli, [*flags[:2], "swarm", "follow", agent, "Check the owned page at its current revision."],
+                env, origin, 45,
+            )
+            assert code == 0 and not expired and not script.failures, (error.decode(), output.decode(), script.failures)
+            followed = json.loads(output)
+            assert followed["state"] == "completed" and script.worker_calls == 11
+            assert followed["members"][0]["agent_id"] == agent
+            code, expired, output, error = fixture.invoke(
+                cli, [*flags[:2], "swarm", "timeline", followed["batch_id"]], env, origin, 45,
+            )
+            assert code == 0 and not expired, error
+            [pressure] = [row for row in json.loads(output)["worker_events"] if row["kind"] == "context.pressure"]
+            assert pressure["outcome"] == "compacted" and pressure["exact_read_pages"] == 1
+            assert pressure["watermark_tokens"] == 1500
+
+
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
 def test_managed_worker_recovers_a_move_after_the_destination_link(tmp_path, monkeypatch, guarded):
     pytest.importorskip("avui")

@@ -27,6 +27,7 @@ from wairu.sessions.handoff_summary import (
     TIMEOUT_SECONDS,
     WORKER_EVIDENCE,
     WORKER_SYSTEM,
+    WORKTREE_PAGE_NOTICE,
     ask_for_summary,
     json_line,
     render_summary,
@@ -158,7 +159,7 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
     if worker_evidence:
         lines.append(WORKER_EVIDENCE)
     if worktree_read_pages:
-        lines.append("numbered_read gives the saved page in full. Use its revision and numbered source for edits.")
+        lines.append(WORKTREE_PAGE_NOTICE)
     excerpts = []
     calls_in_group = {}
     remaining = byte_limit - len("\n".join(lines).encode())
@@ -460,6 +461,7 @@ async def _model_proposal(
     rendered_footer = render_footer(footer) + render_images(baseline.get("offloaded_images"))
     evidence = baseline["text"]
     scope_cut = baseline
+    worktree_pages = [row for row in excerpts if "numbered_read" in row]
     if rendered_footer:
         # Use the original excerpts for the summary request and identity. A
         # log expiring while the host is down must not initiate another call.
@@ -468,6 +470,12 @@ async def _model_proposal(
         scope_cut.update(text=evidence, estimate=await _local_estimate(
             covered, evidence, source_tokens=baseline["estimate"]["source_tokens"],
         ))
+    elif worktree_pages:
+        # The host attaches exact pages independently of the advisory summary.
+        evidence, excerpts = await asyncio.to_thread(
+            _literal_extract, covered, MAX_HANDOFF_BYTES, head_chars=96, tail_chars=192,
+            worker_evidence=worker_evidence, native_calls=True, line_evidence=True,
+        )
     system = WORKER_SYSTEM if worker_evidence else SYSTEM
     request = summary_request(target, cap, evidence, budget, system=system, focus=summary_focus)
     if admission is not None:
@@ -528,6 +536,7 @@ async def _model_proposal(
         if result["outcome"] == "validated":
             text = render_summary(
                 result["entries"], excerpts, automatic=admission is not None, worker_evidence=worker_evidence,
+                worktree_pages=worktree_pages,
             ) + rendered_footer
             if len(text.encode()) > MAX_HANDOFF_BYTES:
                 result["outcome"] = "projection_limit_exceeded"
@@ -568,7 +577,7 @@ async def _model_proposal(
 
 
 async def _literal_proposal(session, covered, review, *, coding_turn=None, worker_evidence=False,
-                            compact_worker_reads=False):
+                            compact_worker_reads=False, worktree_read_pages=None):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
 
     footer = await asyncio.to_thread(capture_footer, coding_turn) if coding_turn is not None else None
@@ -580,7 +589,8 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
     if compact_worker_reads:
         excerpt_limits = {"head_chars": 96, "tail_chars": 192, "native_calls": True, "line_evidence": True}
     literal, excerpts = _literal_extract(
-        covered, MAX_HANDOFF_BYTES - len(suffix.encode()), worker_evidence=worker_evidence, **excerpt_limits,
+        covered, MAX_HANDOFF_BYTES - len(suffix.encode()), worker_evidence=worker_evidence,
+        worktree_read_pages=worktree_read_pages, **excerpt_limits,
     )
     literal += suffix
     estimate = await _local_estimate(covered, literal, images=len(images))
