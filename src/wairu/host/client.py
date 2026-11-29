@@ -947,6 +947,13 @@ class HostClient:
                 or worker["batch"] != batch or any(type(worker[key]) is not int for key in ("member", "origin", "iteration"))
                 or worker["member"] < 1 or worker["origin"] < 1 or worker["iteration"] < 0):
             raise HostConnectionError("The host returned a different worker receipt")
+        if "draft_check" in report:
+            from wairu.sessions.swarm_draft_checks import valid_draft_check_summary
+
+            if not valid_draft_check_summary(report["draft_check"]):
+                raise HostConnectionError("Invalid draft check receipt from the host")
+        if expected is not None and expected.get("draft_check") != report.get("draft_check"):
+            raise HostConnectionError("The host returned a different draft check receipt")
         return report
 
     async def read_swarm_timeline_inbox(self, batch_id, event, receipt):

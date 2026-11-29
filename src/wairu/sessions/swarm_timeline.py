@@ -255,8 +255,10 @@ def replay_worker_turn(worker, iteration, manifest, generation):
     roles = manifest_roles(manifest)
     role = roles[worker.member - 1] if roles else None
     parent = manifest.get("parent_effect") or {}
+    operator = manifest.get("operator_submission", {})
     return replace(
         worker, generation=generation, checkout=WorkerCheckout(None, binding) if binding else None,
+        draft_check=operator.get("verification") if operator.get("recheck") else None,
         steering=manifest.get("guarded_inputs") == GUARDED_WORKER_INPUTS or bool(
             manifest.get("worker_checkpoint") and manifest.get("steering") == 1
         ),

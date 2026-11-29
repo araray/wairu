@@ -3157,6 +3157,11 @@ wairu swarm receipt BATCH_ID WORKER_TURN_ID SEQUENCE
 wairu swarm receipt BATCH_ID WORKER_TURN_ID SEQUENCE --socket PATH --output
 ```
 
+When the edit has a draft check, **F5** opens the saved exit code and
+diagnostic tails with the tool output. The shell shows the same text with
+`--output`. The check name, state and checked draft are visible before
+opening the text.
+
 The first command shows the tool's outcome and linked receipts. Use
 `--offset` with `--output` to continue at the displayed character offset.
 The address keeps pointing to the original result after a retry or restart.

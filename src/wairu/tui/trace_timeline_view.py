@@ -271,6 +271,9 @@ class TraceTimelineView(Stack):
             if (report["worker"] != worker or (report["turn_id"], report["receipt"]) != (turn, sequence)
                     or (expected and page["text_sha256"] != expected["output"]["text_sha256"])):
                 raise ValueError("Saved tool output differs from the selected receipt")
+            if (shown := event.get("draft_check")) and (check := report.get("draft_check")):
+                if any(shown[key] != check[key] for key in ("run", "check", "draft_commit")):
+                    raise ValueError("Saved draft check differs from the selected receipt")
         except (OSError, ValueError, sqlite3.Error) as exc:
             self.details.set_text(_escape_terminal_controls(str(exc)))
             self.instructions.set_text("Esc return to timeline")
@@ -414,8 +417,8 @@ class TraceTimelineView(Stack):
             keys = "R Open inbox · ↑↓ Choose · Enter inspect · Esc close" if inbox else self.timeline_keys
             if self._capture_target(key) is not None:
                 keys = "F4 Trace · " + keys
-            if self._tool_at(key) is not None:
-                keys = "F5 Tool output · " + keys
+            if target := self._tool_at(key):
+                keys = ("F5 Draft check output · " if target[2].get("draft_check") else "F5 Tool output · ") + keys
             self.instructions.set_text(keys)
             self.details.set_text(text)
             self.details.scroll_to_line(0)

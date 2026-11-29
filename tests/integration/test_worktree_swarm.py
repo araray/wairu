@@ -208,6 +208,7 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatc
         "    print('The committed text should be verified.')\n"
         f"    print('authorization: Bearer {secret}', file=__import__('sys').stderr)\n"
         "    raise SystemExit(9)\n"
+        "print('The edited assertion is verified.')\n"
     )
     profile = tmp_path / "checks.toml"
     profile.write_text('version=1\n[[checks]]\nname="candidate"\ntimeout_seconds=10\n'
@@ -405,6 +406,10 @@ main()
             fixed = run("swarm", "status", job["swarm_batch"])
             assert len(checks.read_text().splitlines()) == checks_before_submit + 1
             command = (*follow, "--verification", script.selection, "--recheck", "--request-id", request)
+            view = run("swarm", "timeline", fixed["batch_id"], "--member", "1")
+            selected = len(view["batch_events"]) + next(
+                index for index, event in enumerate(view["worker_events"]) if "draft_check" in event
+            )
             with Peer(terminal, env, origin, 45, tmp_path / "verify-follow-replay.log") as peer:
                 peer.terminal(b"Enter sends")
                 peer.send(f'/swarm follow {agent} "Repair the failed check" --recheck\r'.encode())
@@ -412,6 +417,12 @@ main()
                 peer.send(f'/swarm follow {agent} "Repair the failed check" --verification {script.selection} '
                           f'--request-id {request} --recheck\r'.encode())
                 peer.terminal(b"is already admitted")
+                peer.send(f'/swarm timeline {fixed["batch_id"]} --member 1\r'.encode())
+                peer.terminal(b"Swarm timeline")
+                peer.send(b"\x1b[B" * selected + b"\r")
+                peer.terminal(b"F5 Draft check output")
+                peer.send(b"\x1b[15~")
+                peer.terminal(b"The edited assertion is verified.")
             assert len(jobs.list()) == 1 and len(script.requests) == 6
         assert fixed["members"][0]["agent_id"] == agent
         assert fixed["verification_feedback"]["head"] == head and fixed["verification_feedback"]["run"] == script.selection
@@ -420,8 +431,27 @@ main()
         assert timeline["batch_events"][0]["verification_feedback"] == fixed["verification_feedback"]
         assert secret not in json.dumps(timeline) and "The committed text should be verified" not in json.dumps(timeline)
         if recheck:
-            [check] = [entry["draft_check"] for entry in timeline["worker_events"] if "draft_check" in entry]
+            [event] = [entry for entry in timeline["worker_events"] if "draft_check" in entry]
+            check = event["draft_check"]
             assert check == {key: script.draft[key] for key in ("check", "state", "run", "draft_commit")}
+            inspect = ("swarm", "receipt", fixed["batch_id"], event["turn_id"], str(event["sequence"]), "--json")
+            metadata = run(*inspect)
+            assert metadata["draft_check"] == check and "output" not in metadata
+            assert "stdout" not in json.dumps(metadata)
+            first = run(*inspect, "--output", "--limit", "300")
+            page = first["output"]
+            assert page["next_offset"] == 300
+            after = run(*inspect, "--output", "--offset", "300", "--limit", "12000")["output"]
+            assert page["text_sha256"] == after["text_sha256"] and after["next_offset"] is None
+            text = page["text"] + after["text"]
+            saved = json.loads(text)["draft_check"]
+            assert (saved["check"], saved["state"]) == (check["check"], check["state"]) and secret not in text
+            if surface == "recheck-failed":
+                assert saved["exit_code"] == 9 and saved["stdout_truncated"]
+                assert saved["stdout"].endswith("The committed text should be verified.\n")
+                assert "[REDACTED]" in saved["stderr"]
+            else:
+                assert saved["exit_code"] == 0 and saved["stdout"] == "The edited assertion is verified.\n"
         if surface == "recheck-failed":
             assert fixed["state"] == "partial" and fixed["members"][0]["state"] == "failed"
             assert "passing draft check" in fixed["members"][0]["result"]["error"]

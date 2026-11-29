@@ -489,9 +489,18 @@ def read_tool_receipt_in(db, turn, sequence, *, output=False, offset=0, limit=TO
     _add_tool_timings(db, turn.id, [record])
     report = {"schema": "wairu.tool.result.v1", "turn_id": turn.id, "receipt": sequence,
               "proposal_sequence": turn.step_sequences[step], "tool_call": ordinal, **record}
+    draft_output = None
+    source = getattr(getattr(turn, "worker", None), "draft_check", None)
+    if source and record["state"] == "succeeded":
+        from wairu.sessions.swarm_draft_checks import draft_check_at
+
+        if check := draft_check_at(db, turn.workspace, turn.id, step, call["id"], source, output=output):
+            diagnostics = check.pop("diagnostics", {})
+            report["draft_check"] = check
+            draft_output = {"check": check["check"], "state": check["state"], **diagnostics}
     if output:
         result = turn.results[turn.call_key(step, call["id"])]["result"]
-        report["output"] = _tool_output_page(result, offset, limit)
+        report["output"] = _tool_output_page(result, offset, limit, draft_check=draft_output)
     return report
 
 
@@ -503,12 +512,14 @@ def _tool_result_call(turn, sequence):
     return None
 
 
-def _tool_output_page(result, offset, limit):
+def _tool_output_page(result, offset, limit, *, draft_check=None):
     from llmcore.bridge.redact import redact
 
     from wairu.sessions.session_redaction import redact_known_secrets
 
     payload = {key: result[key] for key in ("result", "error", "output_artifacts", "recovery") if key in result}
+    if draft_check is not None:
+        payload["draft_check"] = draft_check
     text = redact(redact_known_secrets(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)))
     text = re.sub(r"[\x7f-\x9f]", lambda m: f"\\u{ord(m[0]):04x}", text)
     if offset > len(text):
@@ -525,6 +536,8 @@ def format_tool_receipt(report, *, command="/tools receipt", coordinate=None):
              f"{report['tool']} · {report['state']} · proposal #{report['proposal_sequence']} · call {report['tool_call']}"]
     if worker := report.get("worker"):
         lines.insert(1, f"Member {worker['member']} · origin {worker['origin']} · iteration {worker['iteration']}")
+    if check := report.get("draft_check"):
+        lines.extend((f"Draft check {check['check']} · {check['state']}", f"Checked draft {check['draft_commit']}"))
     for key, label in (("approval_request", "Approval request"), ("approval_decision", "Approval decision"),
                        ("effect_start", "Effect started")):
         if key in report["receipts"]:

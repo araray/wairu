@@ -1,6 +1,7 @@
 """Run a writer's selected check against an unpublished copy of its edits."""
 
 import json
+import re
 from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
@@ -9,34 +10,63 @@ from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_follow_up import verifier_output
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
+from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.worktree_commits import WorkerCommit
 from wairu.sessions.worktree_retirement import worktree_owner
-from wairu.sessions.worktree_verifiers import require_failure_pin
-from wairu.sessions.worktrees import _exact_oid, _git
+from wairu.sessions.worktree_verifiers import require_failure_pin, valid_check_name
+from wairu.sessions.worktrees import _OID, _exact_oid, _git
 
 _CATEGORY = "swarm-draft-check"
 _EDITS = WORKTREE_EDITS | {PATCH_FILES}
+_STATES = frozenset({"passed", "failed", "timed_out", "snapshot_changed", "unavailable", "unconfirmed"})
+_STREAMS = ("stdout", "stderr")
+_DIAGNOSTIC_FIELDS = {"state", "exit_code", *_STREAMS, *(f"{name}_truncated" for name in _STREAMS)}
 
 
 def _run_id(turn_id, step):
     return uuid5(NAMESPACE_URL, f"wairu:swarm-draft-check:{turn_id}:{step}").hex
 
 
-def draft_check_at(db, workspace, turn_id, step, call_id, source):
-    """Join a check to its exact tool result without disclosing diagnostic output."""
+def valid_draft_check_summary(check):
+    return (isinstance(check, dict) and check.keys() == {"run", "check", "draft_commit", "state"}
+            and valid_check_name(check["check"])
+            and isinstance(check["run"], str) and re.fullmatch(r"[0-9a-f]{32}", check["run"]) is not None
+            and isinstance(check["draft_commit"], str) and _OID.fullmatch(check["draft_commit"]) is not None
+            and isinstance(check["state"], str) and check["state"] in _STATES)
+
+
+def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=False):
+    """Join a check to its exact tool result and optionally read its saved text."""
     run_id = _run_id(turn_id, step)
-    row = db.execute("""SELECT admitted.body, json_extract(settled.body,'$.state') AS state
+    row = db.execute("""SELECT admitted.body, admitted.digest, json_extract(settled.body,'$.state') AS state,
+               CASE WHEN ? THEN settled.body END AS settlement, settled.digest AS settlement_digest
         FROM streams s JOIN events admitted ON admitted.stream=s.id AND admitted.seq=1
         LEFT JOIN events settled ON settled.stream=s.id AND settled.seq=2 AND settled.kind='draft_check.settled'
         WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category=? AND admitted.kind='draft_check.admitted'""",
-        (run_id, workspace, turn_id, _CATEGORY)).fetchone()
+        (output, run_id, workspace, turn_id, _CATEGORY)).fetchone()
     if row:
-        admitted = json.loads(row["body"])
-        if (admitted["turn"], admitted["step"], admitted["calls"][-1], admitted["source"]) == (
-            turn_id, step, call_id, source,
-        ):
-            return {"run": run_id, "check": source["check"], "draft_commit": admitted["head"],
-                    "state": row["state"] or "unconfirmed"}
+        admitted = _event_body({"kind": "draft_check.admitted", "digest": row["digest"], "body": row["body"]},
+                               label="draft check admission")
+        calls = admitted.get("calls")
+        if calls and (admitted["turn"], admitted["step"], calls[-1], admitted["source"]) == (turn_id, step, call_id, source):
+            state = row["state"] if row["settlement_digest"] is not None else "unconfirmed"
+            check = {"run": run_id, "check": source["check"], "draft_commit": admitted["head"], "state": state}
+            if not valid_draft_check_summary(check):
+                raise ValueError("Invalid draft check coordinates or state")
+            if row["settlement"] is not None:
+                diagnostics = _event_body({"kind": "draft_check.settled", "digest": row["settlement_digest"],
+                                           "body": row["settlement"]}, label="draft check settlement")
+                if (not isinstance(diagnostics, dict) or diagnostics.keys() - _DIAGNOSTIC_FIELDS
+                        or not {"state", "exit_code"} <= diagnostics.keys()
+                        or diagnostics["state"] != state
+                        or (diagnostics["exit_code"] is not None and type(diagnostics["exit_code"]) is not int)
+                        or any(not isinstance(diagnostics[name], str) or len(diagnostics[name].encode()) > 2048
+                               for name in _STREAMS if name in diagnostics)
+                        or any(diagnostics[f"{name}_truncated"] is not True or name not in diagnostics
+                               for name in _STREAMS if f"{name}_truncated" in diagnostics)):
+                    raise ValueError("Invalid saved draft check diagnostics")
+                check["diagnostics"] = diagnostics
+            return check
     return None
 
 
