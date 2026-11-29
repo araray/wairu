@@ -1,5 +1,8 @@
 """Join one chess trial's headless events and private trace metadata."""
 
+import json
+import os
+import stat
 from collections import Counter, defaultdict
 from uuid import UUID, uuid4
 
@@ -26,6 +29,11 @@ _MODEL_SAMPLE = (
 )
 _HTTP_RESPONSE = ("state", "status_code", "byte_count", "fragments", "headers_elapsed_ns", "elapsed_ns")
 _TRIAL_CAPTURE_LIMIT = 32
+_GRADE_REPORTS = {
+    "engine": "wairu.chess.perft.v1", "api": "wairu.chess.api.v1",
+    "browser": "wairu.chess.browser.v2", "cli": "wairu.chess.cli.v1",
+}
+_GRADE_REPORT_LIMIT = 64 * 1024
 
 
 def _trial_turn(run, workspace):
@@ -308,6 +316,46 @@ def _compare_trial_context(requests, traces):
             previous = route
 
 
+def _read_grade_result(path, schema):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return {"state": "unavailable"}
+            content = stream.read(_GRADE_REPORT_LIMIT + 1)
+        if len(content) > _GRADE_REPORT_LIMIT:
+            return {"state": "unavailable"}
+        data = json.loads(content)
+    except FileNotFoundError:
+        return {"state": "missing"}
+    except (OSError, ValueError, RecursionError):
+        return {"state": "unavailable"}
+    if not isinstance(data, dict) or data.get("schema") != schema:
+        return {"state": "unavailable"}
+    status, cases = data.get("status"), data.get("cases")
+    if (not isinstance(status, str) or len(status) > 40 or not status.isascii() or not status.isidentifier()
+        or not isinstance(cases, list) or not all(isinstance(case, dict) and type(case.get("passed")) is bool for case in cases)):
+        return {"state": "unavailable"}
+    passed = sum(case["passed"] for case in cases)
+    if status == "passed" and (not cases or passed != len(cases)):
+        return {"state": "unavailable"}
+    return {"state": status, "cases": len(cases), "passed": passed}
+
+
+def workspace_grade(capture):
+    """Summarize evaluator-owned outcomes without reading case or model text."""
+    graders = {kind: _read_grade_result(capture / f"{kind}-grade.json", schema)
+               for kind, schema in _GRADE_REPORTS.items()}
+    states = {report["state"] for report in graders.values()}
+    if states == {"passed"}:
+        state = "passed"
+    elif states == {"missing"}:
+        state = "not_run"
+    else:
+        state = "failed" if "failed" in states else "incomplete"
+    return {"state": state, "graders": graders}
+
+
 def report_trial(run, workspace):
     """Join one workspace's durable turn and its original and successor observations."""
     from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in, provider_summary
@@ -325,7 +373,7 @@ def report_trial(run, workspace):
     omitted = max(0, len(continuations) + 1 - _TRIAL_CAPTURE_LIMIT)
     for directory in [run, *continuations[omitted:]]:
         label = directory.name
-        capture = {"capture": label}
+        capture = {"capture": label, "workspace_grade": workspace_grade(directory)}
         captures.append(capture)
         binding = bindings.get(directory / "native" / "trace.jsonl")
         try:

@@ -190,11 +190,24 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             duplicate = tmp_path / "resume-04" / "native" / "trace.jsonl"
             duplicate.parent.mkdir(parents=True)
             shutil.copy2(resume_capture, duplicate)
+            for grade, schema, passed in (
+                ("engine", "wairu.chess.perft.v1", True), ("api", "wairu.chess.api.v1", True),
+                ("cli", "wairu.chess.cli.v1", True), ("browser", "wairu.chess.browser.v2", False),
+            ):
+                (tmp_path / f"{grade}-grade.json").write_text(json.dumps({
+                    "schema": schema, "status": "passed" if passed else "failed",
+                    "cases": [{"passed": passed, "detail": "private grader details"}],
+                }))
             trial = report_trial(tmp_path, workspace)
             assert trial["usage"]["model_requests"] == {"settled": 2}
             assert trial["usage"]["max_output_tokens"] == 8192
             assert trial["observed_provider_outcomes"] == {"returned": 2}
             assert [source["state"] for source in trial["captures"]] == ["read", "read", "read", "missing", "duplicate"]
+            grade = trial["captures"][0]["workspace_grade"]
+            assert grade["state"] == "failed"
+            assert grade["graders"]["browser"] == {"state": "failed", "cases": 1, "passed": 0}
+            assert all(source["workspace_grade"]["state"] == "not_run" for source in trial["captures"][1:])
+            assert "private grader details" not in json.dumps(trial)
             assert trial["tool_outcomes"] == {"succeeded": 1}
             [call] = trial["tool_calls"]
             assert call["call_id"] == "shell-call" and "resource_usage" in call
@@ -236,6 +249,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             gap = report_trial(tmp_path, workspace)
             first, second = gap["model_requests"]
             assert gap["captures"][0]["state"] == "missing" and not first["provider_attempts"]
+            assert gap["captures"][0]["workspace_grade"] == grade
             assert first["provider_checkpoint"] == retained_transfer
             assert first["receipt"]["state"] == "settled" and gap["tool_outcomes"] == {"succeeded": 1}
             assert "cross_capture_context" not in second["provider_attempts"][0]
