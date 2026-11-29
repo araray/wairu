@@ -828,6 +828,38 @@ def test_blind_council_uses_exact_findings_from_multiple_batches(tmp_path, monke
     assert refused.exit_code == 2 and "different spending budgets" in refused.output and not provider.calls
 
 
+def test_checked_finding_keeps_the_previously_approved_blind_brief(tmp_path, monkeypatch):
+    from wairu.cli.commands import council
+    from wairu.sessions.council_blind import freeze_blind_swarm
+
+    batch = "a" * 32
+    member = {
+        "id": f"{batch}/1@2", "item": "Private task", "state": "completed",
+        "generation": 2, "result_sequence": 4, "summary": "The saved read supports this finding.",
+    }
+    old = council._seal_swarm_packet({
+        "batch_id": batch, "through_seq": 4, "members": [member],
+        "provenance": "worker-reported; source freshness unverified",
+    })
+    evidence, private = freeze_blind_swarm(old)
+    reviewed = council.preview_evidence(evidence, None, blind_swarm=private)["sha256"]
+    current = council._seal_swarm_packet({
+        **{key: value for key, value in old.items() if key != "sha256"},
+        "members": [{**member, "required_read_receipts": ["b" * 64]}],
+    })
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(council, "read_swarm_evidence", lambda *args, **kwargs: (current, None))
+    result, provider = run_council(
+        tmp_path, monkeypatch, ["one=p/a", "two=q/b"],
+        {"p:a#p": ("A", "a"), "q:b#q": ("A", "b")},
+        "--blind-swarm", "--finding", f"{batch}:1@2#4", "--expect-evidence", reviewed,
+    )
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert json.loads(result.stdout)["blind_swarm"] == private and len(provider.calls) == 2
+    assert all(json.loads(raw)["review_evidence"] == evidence for raw, _, _ in provider.calls)
+
+
 def test_council_uses_selected_swarm_evidence_and_sealed_previous_round(tmp_path, monkeypatch):
     import asyncio
     import shlex

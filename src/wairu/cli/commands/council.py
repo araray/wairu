@@ -31,6 +31,7 @@ from wairu.sessions.council import (
 from wairu.sessions.council_blind import (
     bind_swarm_budget,
     completed_finding,
+    required_read_grants,
     freeze_blind_swarm,
     swarm_finding,
 )
@@ -254,10 +255,13 @@ def _seal_swarm_packet(packet: dict) -> dict:
     return {**packet, "sha256": hashlib.sha256(encoded).hexdigest()}
 
 
-def _legacy_selected_swarm_packet(packet: dict) -> dict:
+def _legacy_selected_swarm_packet(packet: dict, *, keep_sequences=False) -> dict:
     legacy = {key: value for key, value in packet.items() if key != "sha256"}
+    omitted = {"required_read_receipts"}
+    if not keep_sequences:
+        omitted.add("result_sequence")
     legacy["members"] = [
-        {key: value for key, value in row.items() if key != "result_sequence"} for row in packet["members"]
+        {key: value for key, value in row.items() if key not in omitted} for row in packet["members"]
     ]
     return _seal_swarm_packet(legacy)
 
@@ -985,6 +989,7 @@ async def consult_options(
     cite: list[str] | None = None,
     cite_json: list[str] | None = None,
     cite_read: list[str] | None = None,
+    cite_required_reads: list[str] | None = None,
     cite_index: list[str] | None = None,
     cite_search: list[str] | None = None,
     cite_receipt: list[str] | None = None,
@@ -1023,6 +1028,8 @@ async def consult_options(
         raise ValueError("--blind-swarm requires --swarm-evidence or a qualified --finding")
     if finding and (not blind_swarm or member):
         raise ValueError("Use --finding with --blind-swarm and without --member.")
+    if cite_required_reads and not blind_swarm:
+        raise ValueError("--cite-required-reads requires --blind-swarm and a selected finding.")
     if swarm_edit and (swarm or finding or worktree):
         raise ValueError("Choose a recorded swarm edit, swarm findings, or a verified worktree candidate.")
     if trace_context and (trace_file is None or preview_only):
@@ -1107,10 +1114,11 @@ async def consult_options(
         raise ValueError("Review between rounds requires two or three rounds")
     if cite_receipt and source_ref is not None:
         raise ValueError("Search receipts select verified working-tree bytes. Omit --source-ref.")
-    if source_ref is not None and not (cite or cite_read or cite_json):
-        raise ValueError("--source-ref requires --cite, --cite-read or --cite-json")
-    if source_workspace and (source_ref is not None or not (cite or cite_read or cite_json or cite_receipt)):
-        raise ValueError("Use --source-workspace with --cite, --cite-read or --cite-json and without --source-ref")
+    file_passages = cite or cite_read or cite_required_reads or cite_json
+    if source_ref is not None and not file_passages:
+        raise ValueError("--source-ref requires a file citation grant")
+    if source_workspace and (source_ref is not None or not (file_passages or cite_receipt)):
+        raise ValueError("Use --source-workspace with a file citation grant and without --source-ref")
     anonymous_sources = worktree_evidence = None
     evidence, source_budget = None, None
     try:
@@ -1123,6 +1131,10 @@ async def consult_options(
             record = True
         if blind_swarm:
             swarm_packet = evidence
+            if cite_required_reads:
+                explicit = cite_read or []
+                expanded = required_read_grants(evidence["members"], cite_required_reads, {seat.name for seat in seats})
+                cite_read = [*explicit, *(grant for grant in expanded if grant not in explicit)]
             evidence, anonymous_sources = freeze_blind_swarm(evidence)
         if worktrees is not None and worktree_base is not None and (preview_only or expected_evidence is not None):
             worktree_evidence = await asyncio.to_thread(
@@ -1159,7 +1171,14 @@ async def consult_options(
     if expected_evidence is not None:
         if evidence_preview is None:
             raise ValueError("--expect-evidence requires council evidence")
-        if blind_swarm and not finding and evidence_preview["sha256"] != expected_evidence:
+        if (blind_swarm and not cite_required_reads and evidence_preview["sha256"] != expected_evidence
+                and any("required_read_receipts" in row for row in swarm_packet["members"])):
+            legacy = _legacy_selected_swarm_packet(swarm_packet, keep_sequences=True)
+            legacy_evidence, legacy_sources = freeze_blind_swarm(legacy)
+            approved = preview_evidence(legacy_evidence, source_packet, blind_swarm=legacy_sources)
+            if approved["sha256"] == expected_evidence:
+                evidence, anonymous_sources, evidence_preview = legacy_evidence, legacy_sources, approved
+        if blind_swarm and not finding and not cite_required_reads and evidence_preview["sha256"] != expected_evidence:
             # Preserve the wire IDs approved by older previews at either cursor.
             legacy = _legacy_selected_swarm_packet(swarm_packet)
             legacy_evidence, legacy_sources = freeze_blind_swarm(legacy)
@@ -1904,6 +1923,9 @@ def run(
     cite_read: list[str] = typer.Option(
         [], "--cite-read", help="Grant SEAT=BATCH/READ_ID or SEAT=BATCH/#SEQUENCE after verifying the worker read against Git."
     ),
+    cite_required_reads: list[str] = typer.Option(
+        [], "--cite-required-reads", help="Grant the checked pages of a selected SEAT=BATCH:MEMBER@GENERATION[#RECEIPT]."
+    ),
     cite_index: list[str] = typer.Option(
         [], "--cite-index", help="Send SEAT=INDEX_ID/CHUNK_ID from a registered exact generation."
     ),
@@ -2484,6 +2506,7 @@ async def council_command(
             "/council workgroups PARENT lists them. Use --workgroup NAME when opening a poll. "
             "Use --worktree ID --base SHA --head SHA --verification SEQ for a pinned patch review. "
             "Use --blind-swarm --finding BATCH:MEMBER@GENERATION to review exact saved reports across batches. "
+            "Use --cite-required-reads SEAT=BATCH:MEMBER@GENERATION to grant the pages that satisfied a selected finding. "
             "Use --swarm-evidence BATCH with --member and optional --blind-swarm. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for source lines or --cite-json SEAT=PATH#POINTER for a JSON value. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/#SEQUENCE or SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     if tokens[0].casefold() == "history":

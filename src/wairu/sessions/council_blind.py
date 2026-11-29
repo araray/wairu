@@ -1,8 +1,11 @@
 """Freeze anonymous swarm findings and keep their attribution local to the council."""
 
 import re
+from collections import defaultdict
+from uuid import UUID
 
 from wairu.sessions.journal import contract_digest
+from wairu.sessions.swarm_evidence import valid_read_evidence
 
 # Older hosts must refuse to replay a brief whose order they cannot reproduce.
 BLIND_SWARM_PROTOCOL = 11
@@ -12,8 +15,12 @@ LINKED_BLIND_SWARM_PROTOCOLS = (LINKED_BLIND_SWARM_PROTOCOL, SCOPED_BLIND_BALLOT
 BLIND_SWARM_PROTOCOLS = (BLIND_SWARM_PROTOCOL, *LINKED_BLIND_SWARM_PROTOCOLS)
 _SCHEMA = "wairu.council.blind-swarm.v1"
 _MULTI_SCHEMA = "wairu.council.blind-swarm.v2"
+_CHECKED_SCHEMA = "wairu.council.blind-swarm.v3"
+_CHECKED_MULTI_SCHEMA = "wairu.council.blind-swarm.v4"
+_CHECKED_SCHEMAS = (_CHECKED_SCHEMA, _CHECKED_MULTI_SCHEMA)
 _SAVED_ID = re.compile(r"([0-9a-f]{32})/[1-9][0-9]{0,2}@([1-9][0-9]{0,11})")
 _MEMBER_ID = re.compile(r"([0-9a-f]{32})/([1-9][0-9]{0,2})(?:@([1-9][0-9]{0,11}))?")
+_READ_GRANT = re.compile(r"([\w.-]+)=([^:]+):([1-9][0-9]{0,2})@([1-9][0-9]{0,11})(?:#([1-9][0-9]{0,18}))?")
 _PROVENANCE = "Worker-reported findings. Refer to findings by ID. Source freshness is unverified."
 
 
@@ -44,6 +51,11 @@ def bind_swarm_budget(requested: str | None, source: str | None) -> str | None:
 def swarm_finding(member):
     """Project the exact member fields used by the council evidence packet."""
     result = member.get("result") or {}
+    evidence = result.get("read_evidence") if member.get("result_sequence") is not None else None
+    receipts = []
+    if required := member.get("required_reads"):
+        if member["state"] == "completed" and valid_read_evidence(evidence, required) and evidence["verified"]:
+            receipts = list(dict.fromkeys(proof for row in evidence["ranges"] for proof in row["receipts"]))
     return {
         "id": member["id"],
         "item": member["item"],
@@ -51,6 +63,7 @@ def swarm_finding(member):
         "generation": member.get("generation", 1),
         "summary": result.get("summary"),
         **({"result_sequence": member["result_sequence"]} if "result_sequence" in member else {}),
+        **({"required_read_receipts": receipts} if receipts else {}),
         **({key: member[key] for key in ("agent_id", "source_id", "source_generation")}
            if member.get("source_id") else {}),
         **({"requested_route": member["requested_route"]} if "requested_route" in member else {}),
@@ -66,7 +79,10 @@ def freeze_blind_swarm(packet):
     if not members or not all(completed_finding(row) for row in members):
         raise ValueError("Use --member to select completed reviewers with saved findings for blind review")
     sources = packet.get("sources")
-    schema = _SCHEMA if sources is None else _MULTI_SCHEMA
+    if any("required_read_receipts" in row for row in members):
+        schema = _CHECKED_SCHEMA if sources is None else _CHECKED_MULTI_SCHEMA
+    else:
+        schema = _SCHEMA if sources is None else _MULTI_SCHEMA
     seed = contract_digest({"schema": schema, "source_sha256": packet["sha256"]})
     findings, attribution = [], []
     for row in members:
@@ -86,7 +102,7 @@ def freeze_blind_swarm(packet):
 
 
 def _validate_source_sequences(schema, private, members):
-    if schema == _MULTI_SCHEMA:
+    if schema in (_MULTI_SCHEMA, _CHECKED_MULTI_SCHEMA):
         batches = {}
         seen = set()
         for member in members:
@@ -119,6 +135,7 @@ def validate_blind_swarm(evidence, private):
         members = private["members"]
         schema = evidence["schema"]
         _validate_source_sequences(schema, private, members)
+        checked = [member for member in members if "required_read_receipts" in member]
         seed = contract_digest({"schema": schema, "source_sha256": private["source_sha256"]})
         findings = evidence["findings"]
         pairs = [
@@ -128,7 +145,9 @@ def validate_blind_swarm(evidence, private):
         ]
         if (
             evidence.keys() == {"schema", "findings", "provenance"}
-            and schema in (_SCHEMA, _MULTI_SCHEMA) and evidence["provenance"] == _PROVENANCE
+            and schema in (_SCHEMA, _MULTI_SCHEMA, *_CHECKED_SCHEMAS) and evidence["provenance"] == _PROVENANCE
+            and bool(checked) == (schema in _CHECKED_SCHEMAS)
+            and all(_valid_required_read_receipts(member) for member in checked)
             and pairs and all(pairs) and len({entry["id"] for entry in findings}) == len(pairs)
             and private["seed"] == seed and private["sha256"] == contract_digest({
                 "evidence": evidence, "attribution": {key: value for key, value in private.items() if key != "sha256"},
@@ -138,6 +157,45 @@ def validate_blind_swarm(evidence, private):
     except (AttributeError, KeyError, TypeError, ValueError):
         pass
     raise ValueError("The recorded blind swarm evidence differs from its sealed attribution")
+
+
+def _valid_required_read_receipts(member):
+    receipts = member["required_read_receipts"]
+    return (
+        _MEMBER_ID.fullmatch(member["id"]) is not None
+        and type(member.get("result_sequence")) is int and member["result_sequence"] > 0
+        and isinstance(receipts, list) and bool(receipts)
+        and all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in receipts)
+        and len(set(receipts)) == len(receipts)
+    )
+
+
+def required_read_grants(findings, specs, seats):
+    """Expand only checked pages belonging to the exact selected saved findings."""
+    selected = {}
+    for row in findings:
+        if match := _MEMBER_ID.fullmatch(row["id"]):
+            batch, member, _ = match.groups()
+            selected[batch, member, str(row["generation"])] = row
+    grants = {}
+    for spec in specs:
+        if not (match := _READ_GRANT.fullmatch(spec)):
+            raise ValueError("Use --cite-required-reads SEAT=BATCH:MEMBER@GENERATION[#RECEIPT].")
+        seat, batch, member, generation, receipt = match.groups()
+        try:
+            batch = UUID(batch).hex
+        except ValueError:
+            raise ValueError("Use a complete swarm batch ID in --cite-required-reads.") from None
+        if seat not in seats:
+            raise ValueError(f"Unknown citation recipient {seat}")
+        row = selected.get((batch, member, generation))
+        if row is None or (receipt is not None and row.get("result_sequence") != int(receipt)):
+            raise ValueError("Required reads must name one of the exact saved findings selected for this council.")
+        if not row.get("required_read_receipts"):
+            raise ValueError("The selected finding has no verified required reads.")
+        for ident in row["required_read_receipts"]:
+            grants[f"{seat}={batch}/{ident}"] = None
+    return list(grants)
 
 
 def blind_material(material, private, recipient):
@@ -152,13 +210,15 @@ def blind_material(material, private, recipient):
 
 def finding_origins(private):
     """Index the exact source generations of the sealed anonymous findings."""
-    origins = {}
+    origins = defaultdict(set)
     for member in private["members"]:
         if match := _MEMBER_ID.fullmatch(member["id"]):
             batch, ordinal, selected = match.groups()
             generation = member["generation"]
             if selected is None or int(selected) == generation:
-                origins[batch, int(ordinal), generation] = member["finding_id"]
+                origins[batch, int(ordinal), generation].add(member["finding_id"])
+                for receipt in member.get("required_read_receipts", ()):
+                    origins[batch, int(ordinal), receipt].add(member["finding_id"])
     return origins
 
 
@@ -167,8 +227,9 @@ def findings_for_reads(origins, reads):
     for read in reads:
         if confirmation := read.get("confirmation"):
             generation = confirmation.get("confirmed_generation", read["generation"])
-            if finding := origins.get((read["batch"], read["member"], generation)):
-                findings.add(finding)
+            coordinates = (read["batch"], read["member"])
+            findings.update(origins.get((*coordinates, generation), ()))
+            findings.update(origins.get((*coordinates, read.get("id")), ()))
     return sorted(findings)
 
 

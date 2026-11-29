@@ -746,13 +746,16 @@ class CouncilPicker:
         back = self.brief if finding is None else partial(self.open_finding, finding)
         try:
             batch, member, generation = self._finding_read_scope(finding)
+            required = self.finding_rows[finding].get("required_read_receipts", ()) if finding is not None else ()
             rows = await asyncio.to_thread(
                 read_receipts, default_journal(), str(Path.cwd().resolve()), batch,
                 member=member, confirmed_for=generation, after=after, limit=_READS_PER_PAGE + 1,
+                required_ids=required,
             )
             choices = [
                 (f"#{row['sequence']} · worker {row['member']} · {json.dumps(row['source'], ensure_ascii=True)}"
-                 f" · {read_confirmation_label(row)}", partial(self.open_read, row["id"], after, finding=finding))
+                 f" · {read_confirmation_label(row)}" + (" · required" if row["id"] in required else ""),
+                 partial(self.open_read, row["id"], after, finding=finding))
                 for row in rows[:_READS_PER_PAGE]
             ]
             if len(rows) > _READS_PER_PAGE:
@@ -789,11 +792,12 @@ class CouncilPicker:
                 inspect_read_evidence, default_journal(), str(Path.cwd().resolve()), batch, receipt, member=member,
             )
             read = report["receipt"]
+            required = self.finding_rows[finding].get("required_read_receipts", ()) if finding is not None else ()
             if generation is not None and (
                 not (confirmed := read["confirmation"])
-                or confirmed.get("confirmed_generation", read["generation"]) != generation
+                or (confirmed.get("confirmed_generation", read["generation"]) != generation and read["id"] not in required)
             ):
-                raise ValueError("The read was not confirmed in this finding's generation.")
+                raise ValueError("The read is outside this finding's confirmed evidence.")
             self.read_review(report, after, finding=finding)
         except Exception as exc:
             self.menu("Worker read unavailable", [("Back to reads", partial(self.choose_reads, after, finding=finding))])

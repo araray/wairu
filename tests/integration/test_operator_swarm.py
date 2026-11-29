@@ -487,11 +487,18 @@ def test_operator_swarm_requires_delivered_line_coverage(tmp_path, recover, guar
 
     class Review(DirectReviews):
         continuation = None
+        council = False
 
         def answer(self, body):
             messages = body["messages"]
             step = len(self.requests) - 1
             query = messages[-1]["content"]
+            if self.council:
+                return json.dumps({
+                    "choice": "reviewed", "rationale": "Review the scope stated in the finding.",
+                    "strongest_objection": "Another check could add assurance.",
+                    "verification": "Inspect the exact saved passage.",
+                })
             if step == 0:
                 assert "Required evidence" in query and "evidence.txt:1-2" in query
                 return "read-prefix", "read_file_lines", {"path": "evidence.txt", "offset": 1, "limit": 2, "max_chars": 8}
@@ -580,6 +587,58 @@ main()
         replay = json.loads(output)
         assert replay["submission_reused"] and replay["members"][0]["result"]["read_evidence"] == evidence
         assert len(script.requests) == (4 if recover else 2) and not script.failures
+
+        if recover and not guarded:
+            pytest.importorskip("semantiscan.indexing.passages")
+            (workspace / "evidence.txt").write_text("first long evidence line\nsecond line\n")
+            assert [row["confirmation"]["confirmed_generation"] for row in receipts] == [1, 2]
+            selected_reads = read_receipts(journal, str(workspace), batch["id"], member=1, confirmed_for=2)
+            assert selected_reads == receipts[1:]
+            selected_reads = read_receipts(
+                journal, str(workspace), batch["id"], member=1, confirmed_for=2,
+                required_ids=evidence["ranges"][0]["receipts"],
+            )
+            assert selected_reads == receipts
+            script.council = True
+            finding = f"{batch['id']}:1@2"
+            args = [
+                *flags[:2], "council", "run", "--question", "Did the worker inspect the required source?",
+                "--option", "reviewed", "--option", "needs-read", "--blind-swarm", "--finding", finding,
+                "--seat", f"reader=deepseek:{replacement.MODEL}", "--seat", "skeptic=deepseek:deepseek-v4-pro",
+                "--source-workspace", "--cite-required-reads", f"reader={finding}",
+            ]
+            bad_receipt = [*args[:-1], args[-1] + "#1"]
+            code, expired, _, error = replacement.invoke(entry, bad_receipt, env, workspace, 35)
+            assert code == 2 and not expired and b"exact saved findings" in error
+            code, expired, output, error = replacement.invoke(
+                entry, [*args, "--preview-roster"], env, workspace, 35,
+            )
+            assert code == 0 and not expired, error
+            preview = json.loads(output)["evidence_preview"]
+            selected = preview["sources"]["seats"]["reader"]
+            assert len(selected) == 2 and preview["sources"]["seats"]["skeptic"] == []
+            origin = preview["swarm"]["members"][0]
+            assert origin["required_read_receipts"] == [row["id"] for row in receipts]
+            (workspace / "evidence.txt").write_text("new revision with the same number of lines\nsecond line\n")
+            reviewed = [*args, "--expect-evidence", preview["sha256"]]
+            code, expired, _, error = replacement.invoke(entry, reviewed, env, workspace, 35)
+            assert code == 2 and not expired and b"differs from the worker read" in error
+            assert len(script.requests) == 4
+            (workspace / "evidence.txt").write_text("first long evidence line\nsecond line\n")
+            code, expired, output, error = replacement.invoke(entry, reviewed, env, workspace, 35)
+            assert code == 0 and not expired, (error, output, script.failures)
+            memo = json.loads(output)
+            assert len(script.requests) == 6 and memo["blind_swarm"]["members"][0] == origin
+            for row in script.requests[4:]:
+                body = row["body"]
+                raw = body["messages"][-1]["content"]
+                brief = json.loads(raw)
+                assert batch["id"] not in raw and all(r["id"] not in raw for r in receipts)
+                if body["model"] == replacement.MODEL:
+                    assert brief["finding_sources"] == {origin["finding_id"]: sorted(selected)}
+                    assert len(brief["source_passages"]) == 2
+                else:
+                    assert brief["source_passages"] == [] and "finding_sources" not in brief
 
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
