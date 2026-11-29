@@ -2944,6 +2944,36 @@ possible charge. The retry receipt shows whether the parent admitted it,
 declined it, or advanced the generation directly. A request queued before
 the parent exits stays available to that conversation when it opens again.
 
+### Require numbered file reads for a swarm review
+
+In an operator swarm manifest, add one `member_required_reads` array per
+fresh assignment. Each array can contain up to 16 ranges. Use inclusive line
+numbers and canonical paths relative to the launch workspace.
+
+```json
+{
+  "description": "Review the move interaction",
+  "prompt_template": "Review {{item}} and cite the relevant lines.",
+  "items": ["browser board selection"],
+  "model": "openrouter:z-ai/glm-5.3-flash",
+  "member_required_reads": [
+    [
+      {"path": "frontend/static/js/board3d.js", "start": 1, "end": 263},
+      {"path": "frontend/static/js/app.js", "start": 165, "end": 240}
+    ]
+  ]
+}
+```
+
+Wairu pins the file revisions at launch and checks the numbered pages that
+the model actually received. It can join pages from the same revision,
+including pages that split a long line. A worker that reports completion
+early gets the first missing position when another iteration is available.
+At the iteration limit it reports `required_read_evidence_missing` and keeps
+the partial finding. The roster and timeline show the coverage. The JSON
+result links the exact evidence IDs, which can be opened with
+`wairu swarm read BATCH READ_ID --member N`.
+
 ### Finish a recorded swarm worker at the tool cap
 
 Recorded workers that reach their tool-round limit get a final-answer request

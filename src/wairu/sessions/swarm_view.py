@@ -16,8 +16,10 @@ from wairu.sessions.council_blind import completed_finding
 from wairu.sessions.journal import JournalWriter, UninitializedJournal, default_journal
 from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_peer_groups import read_peer_group
+from wairu.sessions.swarm_evidence import read_evidence_summary
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
+    SAVED_READ_CHECK,
     SAVED_SYNTHESIS,
     SAVED_TOOL_REQUEST,
     batch_retries,
@@ -32,7 +34,10 @@ SWARM_RESULT_READ = "swarm.result.page"
 _RESULT_SCHEMA = "wairu.swarm.result.page.v1"
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _RESULT_PAGE_CHARS = 1800
-_SAVED_BOUNDARIES = {SAVED_TOOL_REQUEST: "saved tool request", SAVED_SYNTHESIS: "final answer pending"}
+_SAVED_BOUNDARIES = {
+    SAVED_TOOL_REQUEST: "saved tool request", SAVED_SYNTHESIS: "final answer pending",
+    SAVED_READ_CHECK: "required reads pending",
+}
 SWARM_BATCH_PAGE_SIZE = 24
 
 
@@ -326,12 +331,16 @@ def _summary(record: dict, *, include_output=True) -> str:
 
 
 def _read_detail(batch, attempt, ordinal):
+    lines = []
+    if evidence := (attempt.get("result") or {}).get("read_evidence"):
+        summary = read_evidence_summary(evidence)
+        lines.append(f"Required reads · {summary['covered']}/{summary['total']} ranges verified")
     if counts := attempt.get("file_reads"):
-        return (
+        lines.extend((
             f"File reads · {counts['confirmed']} confirmed · {counts['unconfirmed']} unconfirmed\n"
-            f"/council reads {batch} --member {ordinal} --generation {attempt.get('generation', 1)}"
-        )
-    return ""
+            f"/council reads {batch} --member {ordinal} --generation {attempt.get('generation', 1)}",
+        ))
+    return "\n".join(lines)
 
 
 def clip_swarm_text(text: str, maximum: int) -> str:

@@ -300,6 +300,10 @@ def project_coding_timeline(rows, needed=()):
             if isinstance(state, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,47}", state):
                 entry["recovery_state"] = state
         elif kind == "turn.closed":
+            if evidence := body.get("read_evidence"):
+                from wairu.sessions.swarm_evidence import read_evidence_summary
+
+                entry["read_evidence"] = read_evidence_summary(evidence)
             if type(limit := body.get("tool_round_limit_reached")) is int and limit > 0:
                 entry["tool_round_limit_reached"] = limit
             if body.get("output_truncated") is True:
@@ -803,6 +807,8 @@ def format_timeline_entry(entry):
     if "exit_code" in entry:
         title += f" · shell exit {entry['exit_code']}" + (" · timed out" if entry["timed_out"] else "")
     lines = [title]
+    if evidence := entry.get("read_evidence"):
+        lines.append(f"  Required reads · {evidence['covered']}/{evidence['total']} ranges verified")
     if limit := entry.get("tool_round_limit_reached"):
         lines.append(f"  Reached the {limit}-round tool limit.")
     if rejected and (issue := rejected.get("issue")):

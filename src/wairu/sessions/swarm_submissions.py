@@ -19,6 +19,7 @@ from wairu.sessions.swarm_continuations import (
     member_ref,
 )
 from wairu.sessions.swarm_index import parse_review_index
+from wairu.sessions.swarm_evidence import validate_required_reads
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_routes import (
     OPERATOR_REPLAY_SCOPE,
@@ -35,7 +36,7 @@ _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids",
     "model", "member_models", "role", "member_roles",
     "preset", "worker", "member_workers", "member_worktrees", "code_index", "member_timeout_seconds",
-    "compare_models", "expected_destinations",
+    "compare_models", "expected_destinations", "member_required_reads",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
@@ -170,6 +171,8 @@ def validate_submission(args, *, preset: str | None = None, code_index: str | No
         args.get("description"), args.get("prompt_template"), args.get("items", []), args.get("resume_agent_ids", {}),
         minimum=minimum_fresh,
     )
+    if "member_required_reads" in args:
+        validate_required_reads(args["member_required_reads"], len(items))
     compare = "compare_models" in args
     if compare:
         if (args["compare_models"] is not True or len(items) != 1 or minimum_fresh > 1
@@ -250,6 +253,7 @@ class OperatorSubmission:
     compare_models: bool = False
     expected_destinations: dict | None = None
     key_destination: str | None = None
+    requires_reads: bool = False
 
     @classmethod
     def bind(cls, workspace, request_id, args, budget, *, readers=None, destinations=None, source_pins=None,
@@ -271,18 +275,20 @@ class OperatorSubmission:
             request["worktrees"] = worktrees
         return cls(batch, contract_digest(request), readers=readers, destinations=destinations, source_pins=source_pins,
                    worktrees=worktrees, compare_models=args.get("compare_models") is True,
-                   expected_destinations=args.get("expected_destinations"))
+                   expected_destinations=args.get("expected_destinations"), requires_reads="member_required_reads" in args)
 
     def record(self):
         if self.tower_plan is not None:
             return {"version": 2, "sha256": self.sha256, "tower": self.tower_plan}
-        key_destination = {"key_destination": self.key_destination} if self.key_destination is not None else {}
+        options = {"key_destination": self.key_destination} if self.key_destination is not None else {}
+        if self.requires_reads:
+            options["requires_reads"] = True
         if self.readers is not None:
             return {"version": 3, "sha256": self.sha256, "readers": self.readers, "destinations": self.destinations,
-                    **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **key_destination}
+                    **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **options}
         return {"version": 4 if self.worktrees else 1, "sha256": self.sha256,
                 **({"worktrees": list(self.worktrees)} if self.worktrees else {}),
-                **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **key_destination}
+                **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **options}
 
 
 def valid_reader_grants(workspace, readers):
@@ -301,20 +307,21 @@ def operator_admission(body, workspace):
     ):
         raise ValueError("Invalid route-scoped worker replay admission")
     if "operator_submission" not in body:
-        if "model_comparison" in body:
-            raise ValueError("A model comparison requires an operator swarm admission")
+        if "model_comparison" in body or "member_required_reads" in body:
+            raise ValueError("This checked roster requires an operator swarm admission")
         return None
     marker = body["operator_submission"]
     if isinstance(marker, dict) and marker.get("version") == 2:
         from wairu.sessions.tower_missions import validate_launch
 
-        if "model_comparison" in body:
-            raise ValueError("Invalid saved model comparison")
+        if "model_comparison" in body or "member_required_reads" in body:
+            raise ValueError("Invalid saved Tower roster")
         validate_launch(body, workspace, marker)
         return marker
     extra = {1: set(), 3: {"readers", "destinations"}, 4: {"worktrees"}}
     if (not isinstance(marker, dict) or type(marker.get("version")) is not int or marker["version"] not in extra
-            or marker.keys() - {"source_pins", "key_destination"} != {"version", "sha256"} | extra[marker["version"]]
+            or marker.keys() - {"source_pins", "key_destination", "requires_reads"} !=
+                {"version", "sha256"} | extra[marker["version"]]
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
             or body.get("session_id") != operator_parent(workspace)
             or not body.get("member_routes") or not (body.get("worker_checkpoint") or body.get("worker_transport"))
@@ -322,6 +329,10 @@ def operator_admission(body, workspace):
                                                "task_board", "wake_request", "nested_reviewers"))
             or ("member_worktrees" in body) != (marker["version"] == 4)):
         raise ValueError("Invalid operator swarm admission")
+    if "member_required_reads" in body or "requires_reads" in marker:
+        if marker.get("requires_reads") is not True:
+            raise ValueError("Required reads need an operator submission")
+        validate_required_reads(body.get("member_required_reads"), len(body["items"]), admitted=True)
     if "key_destination" in marker:
         destination = marker["key_destination"]
         routes = manifest_routes(body)

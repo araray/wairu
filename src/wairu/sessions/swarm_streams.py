@@ -34,7 +34,8 @@ from wairu.sessions.swarm_inbox import (
     withdrawal_generation,
 )
 from wairu.sessions.swarm_peers import GuardedPeerInvocation
-from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads
+from wairu.sessions.swarm_evidence import check_required_reads, valid_read_evidence
+from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads, required_read_proofs_in
 from wairu.sessions.swarm_retry import parent_retry_admission
 from wairu.sessions.swarm_routes import WorkerRoute
 from wairu.sessions.swarm_worktrees import WorkerCheckout
@@ -96,6 +97,7 @@ class RecordedWorker:
     scoped_replay: bool = False
     role_reader_tools: tuple[str, ...] | None = None
     on_receipt: Callable[[RecordedWorker, int, str, str, dict, int], None] | None = None
+    required_reads: tuple[dict, ...] = ()
 
     @property
     def review_depth(self) -> int:
@@ -174,6 +176,9 @@ class RecordedWorker:
             "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (self.batch,),
         ).fetchone()
         manifest = json.loads(opened["body"])
+        requirements = manifest.get("member_required_reads")
+        if self.required_reads != (tuple(requirements[self.member - 1]) if requirements else ()):
+            raise ValueError("The worker's required reads differ from admission")
         if self.role_reader_tools is not None or "member_roles" in manifest:
             keys = manifest.get("member_roles") or [None] * len(manifest["items"])
             packet = manifest.get("role_bindings", {}).get(keys[self.member - 1], {})
@@ -326,6 +331,10 @@ class RecordedWorkerTurn(CodingReceipts):
                 or ("worker_provider_usage" in body and not valid_worker_provider_usage(body["worker_provider_usage"]))
             ):
                 raise ValueError("Invalid recorded buffered worker usage")
+        if kind == "turn.closed" and "read_evidence" in body and (
+            not self.worker.required_reads or not valid_read_evidence(body["read_evidence"], self.worker.required_reads)
+        ):
+            raise ValueError("Invalid required read evidence in the worker turn")
         super()._apply("attempt.owner_retry" if kind == "attempt.undispatched_retry" else kind, body, sequence)
         if kind == "attempt.started" and self.worker.guarded:
             logical = body["completion"]["key"]
@@ -349,6 +358,14 @@ class RecordedWorkerTurn(CodingReceipts):
             "batch": self.worker.batch, "member": self.worker.member, "origin": self.worker.origin,
             "iteration": self.iteration, "generation": self.worker.generation, "after": self.tail,
         }
+
+    def read_evidence(self):
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            return self._read_evidence_in(db)
+
+    def _read_evidence_in(self, db):
+        return check_required_reads(self.worker.required_reads, required_read_proofs_in(db, self.worker))
 
     def _wake_step(self, step):
         return self.worker.wake_inputs and self.iteration == 0 and step == 0
@@ -435,6 +452,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 before_insert(db)
             if kind == "attempt.started" and "guarded_input" in body:
                 self._reserve_input(db, body["step"], body["guarded_input"])
+            if kind == "turn.closed" and "read_evidence" in body and body["read_evidence"] != self._read_evidence_in(db):
+                raise JournalConflict("Required read evidence changed before worker settlement")
 
         try:
             await super().add(kind, key, before_insert=authorize, **body)

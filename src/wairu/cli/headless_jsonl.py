@@ -305,6 +305,10 @@ class HeadlessJsonl:
             self.emit("swarm.turn.opened", **origin)
         elif kind == "turn.closed":
             self._worker_stalls.pop(turn_id, None)
+            if evidence := body.get("read_evidence"):
+                from wairu.sessions.swarm_evidence import read_evidence_summary
+
+                self.emit("swarm.reads.checked", **origin, **read_evidence_summary(evidence))
             if limit := body.get("tool_round_limit_reached"):
                 self.emit("swarm.turn.closed", **origin, tool_round_limit_reached=limit,
                           **({"tool_stop": body["tool_stop"]} if "tool_stop" in body else {}))

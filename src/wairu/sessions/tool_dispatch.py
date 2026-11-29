@@ -1505,6 +1505,7 @@ class ToolTurnResult:
     tool_stop: str | None = None
     tool_round_limit_reached: int | None = None
     output_truncated: bool = False
+    read_evidence: dict[str, Any] | None = None
 
 
 class ToolDispatcher:

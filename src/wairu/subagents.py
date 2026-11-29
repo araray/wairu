@@ -160,6 +160,7 @@ class SubagentResult:
     cancelled: bool = False
     recovery_state: str | None = None
     timed_out: bool = False
+    read_evidence: dict[str, Any] | None = None
     stall_output_pin: dict | None = field(default=None, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
@@ -172,6 +173,8 @@ class SubagentResult:
         }
         if self.transcript is not None:
             payload["transcript"] = self.transcript
+        if self.read_evidence is not None:
+            payload["read_evidence"] = self.read_evidence
         if self.worktree_checkpoint is not None:
             payload["worktree_checkpoint"] = self.worktree_checkpoint
         if self.last_service is not None:
@@ -554,6 +557,11 @@ class SubagentRunner:
 
         breaker = _make_circuit_breaker(self._max_iterations, self._max_cost)
         message = checkpoint["prompt"] if checkpoint else self._initial_message(description)
+        required_reads = self._recorded_worker.required_reads if self._recorded_worker else ()
+        if required_reads and not checkpoint:
+            from wairu.sessions.swarm_evidence import required_read_prompt
+
+            message = f"{message}\n\n{required_read_prompt(required_reads)}"
         if self._inbox and self._inbox.peers and not checkpoint:
             from wairu.integrations.grimoire_runtime import bundled_runtime
 
@@ -669,6 +677,18 @@ class SubagentRunner:
                 if turn.tool_stop in TOOL_STALL_CONTINUATIONS:
                     result.stall_output_pin = worker_output
                 break
+            if required_reads and _COMPLETE_RE.search(text):
+                result.read_evidence = turn.read_evidence
+                if not result.read_evidence:
+                    result.error = "required_read_evidence_unavailable"
+                    break
+                if not result.read_evidence["verified"]:
+                    result.summary = _COMPLETE_RE.sub("", text).strip()
+                    if turns >= self._max_iterations:
+                        result.error = "required_read_evidence_missing"
+                        break
+                    message = required_read_prompt(required_reads, review=result.read_evidence)
+                    continue
             if self._recorded_worker and (_COMPLETE_RE.search(text) or _ESCALATE_RE.search(text)):
                 if self._recorded_worker.steering and await asyncio.to_thread(self._recorded_worker.turn(turns).started):
                     # A later closed or reserved turn already claimed the next instruction.
@@ -762,6 +782,7 @@ class SubagentRunner:
                         tools_executed=[entry["result"] for entry in receipts.results.values() if entry["executed"]],
                         tool_stop=receipts.closed.get("tool_stop"),
                         tool_round_limit_reached=receipts.closed.get("tool_round_limit_reached"),
+                        read_evidence=receipts.closed.get("read_evidence"),
                     ), receipts.closed["output_pin"])
             else:
                 pin = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
@@ -782,8 +803,13 @@ class SubagentRunner:
                         prompt, system, max_tool_rounds=self._max_tool_rounds, receipts=receipts, worker_inbox=self._inbox,
                     )
                 output = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
+                evidence = None
+                if self._recorded_worker.required_reads and not result.tool_stop and _COMPLETE_RE.search(result.response_text):
+                    evidence = await asyncio.to_thread(receipts.read_evidence)
+                    result.read_evidence = evidence
                 await receipts.add("turn.closed", "", response=result.response_text, output_pin=output,
                                    **({"tool_stop": result.tool_stop} if result.tool_stop else {}),
+                                   **({"read_evidence": evidence} if evidence is not None else {}),
                                    **({"tool_round_limit_reached": reached}
                                       if (reached := receipts.tool_round_limit_reached) is not None else {}))
             return result, output

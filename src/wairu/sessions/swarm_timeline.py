@@ -170,6 +170,7 @@ def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures,
             wake_inputs=manifest.get("guarded_wake_inputs") == GUARDED_WAKE_INPUTS,
             task_board=manifest.get("task_board"),
             tower_context=worker_context(manifest.get("operator_submission", {}).get("tower"), ordinal),
+            required_reads=tuple(manifest["member_required_reads"][ordinal - 1]) if "member_required_reads" in manifest else (),
         )
         worktree = worktrees[ordinal - 1]
         if (

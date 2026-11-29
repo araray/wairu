@@ -67,6 +67,11 @@ def prepare_reads(inbox: WorkerInbox | RecordedWorker, session: str, request: st
             "rows_sha256": contract_digest({"lines": rows}),
             "feedback_sha256": hashlib.sha256(content).hexdigest(),
         }
+        if getattr(inbox, "required_reads", ()):
+            next_read = page.get("next_read") or {}
+            body["end_position"] = (
+                [last, next_read["column_offset"]] if next_read.get("offset") == last else [last + 1, 0]
+            )
         pending[message.id] = {**body, "id": contract_digest(body)}
         if len(content) <= MAX_ARCHIVED_READ_BYTES:
             archived[message.id] = content
@@ -325,6 +330,23 @@ def _verified_row(row, workspace, batch):
     ):
         raise ValueError("Stored worker read differs from its receipt")
     return receipt
+
+
+def required_read_proofs_in(db, worker):
+    """Select confirmed native pages for this exact worker transcript."""
+    if not _read_table(db, "swarm_file_reads"):
+        return []
+    return [
+        _verified_row(row, worker.workspace, worker.batch)
+        for row in db.execute(
+            """SELECT seq,id,member,generation,body,confirmation FROM swarm_file_reads
+               WHERE batch=? AND member=? AND json_extract(body,'$.session')=?
+               AND json_type(body,'$.end_position')='array'
+               AND json_extract(confirmation,'$.boundary')=?
+               AND coalesce(json_extract(confirmation,'$.confirmed_generation'),generation)<=?""",
+            (worker.batch, worker.member, worker.session, _PAIR_BOUNDARY, worker.generation),
+        )
+    ]
 
 
 def inspect_read_page(journal, workspace, batch, *, member, before=None):

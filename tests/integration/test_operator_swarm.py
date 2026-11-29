@@ -456,6 +456,132 @@ def test_operator_swarm_uses_one_named_key_and_indexes_worker_transports(tmp_pat
         assert any(path == "/selected/v1/chat/completions" for path, _ in auth[before:])
 
 
+def test_required_read_coverage_does_not_join_different_revisions_or_skip_columns():
+    from wairu.sessions.swarm_evidence import check_required_reads
+
+    revision = "sha256:" + "a" * 64
+    requirement = [{"path": "review.txt", "start": 2, "end": 3, "revision": revision}]
+    prefix = {"source": "review.txt", "revision": revision, "first": 2, "first_column": 0,
+              "end_position": [2, 8], "id": "a" * 64, "sequence": 1}
+    rest = {**prefix, "first_column": 8, "end_position": [4, 0], "id": "b" * 64, "sequence": 2}
+    different_revision = {**rest, "revision": "sha256:" + "c" * 64}
+    gap = {**rest, "first_column": 9, "id": "d" * 64, "sequence": 3}
+    missing = check_required_reads(requirement, [gap, different_revision, prefix])
+    assert not missing["verified"] and missing["ranges"] == [{"receipts": [prefix["id"]], "missing": [2, 8]}]
+    complete = check_required_reads(requirement, [gap, rest, prefix])
+    assert complete["verified"] and complete["ranges"] == [{"receipts": [prefix["id"], rest["id"]]}]
+
+
+@pytest.mark.parametrize(("recover", "guarded"), [(False, False), (True, False), (True, True)],
+                         ids=["refuse-incomplete", "recover-buffered", "recover-guarded"])
+def test_operator_swarm_requires_delivered_line_coverage(tmp_path, recover, guarded):
+    from benchmarks import replacement
+
+    from wairu.sessions.swarm_reads import read_receipts
+    from wairu.sessions.swarm_retry import SAVED_READ_CHECK
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("first long evidence line\nsecond line\n")
+    criteria = [[{"path": "evidence.txt", "start": 1, "end": 2}]]
+
+    class Review(DirectReviews):
+        continuation = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            step = len(self.requests) - 1
+            query = messages[-1]["content"]
+            if step == 0:
+                assert "Required evidence" in query and "evidence.txt:1-2" in query
+                return "read-prefix", "read_file_lines", {"path": "evidence.txt", "offset": 1, "limit": 2, "max_chars": 8}
+            if step == 1:
+                page = json.loads(replacement.native_feedback(messages, "read-prefix")[-1][1])
+                self.continuation = page["next_read"]
+                assert self.continuation["offset"] == 1 and self.continuation["column_offset"] == 6
+                return "Finished the review. GOAL_COMPLETE"
+            if step == 2:
+                assert "Required evidence is still missing" in query
+                return "read-rest", "read_file_lines", {
+                    **self.continuation, "path": "evidence.txt", "max_chars": 80,
+                }
+            assert step == 3 and replacement.native_feedback(messages, "read-rest")
+            return "Verified both complete lines. GOAL_COMPLETE"
+
+    script = Review(False)
+    crash = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop_before_more_reads(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == "turn.closed" and (kwargs.get("read_evidence") or {}).get("verified") is False:
+        os._exit(74)
+
+RecordedWorkerTurn.add = stop_before_more_reads
+main()
+"""
+    manifest = tmp_path / "review.json"
+    spec = {
+        "description": "Cover two lines",
+        "prompt_template": "Read and review {{item}}.",
+        "items": ["the evidence file"],
+        "model": f"deepseek:{replacement.MODEL}",
+        "member_required_reads": criteria,
+    }
+    entry = Path(sys.executable).with_name("wairu")
+    with replacement.serve(script) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        with profile.open("a") as config:
+            config.write(f"\n[wairu.subagents]\nmax_iterations_per_child={2 if recover else 1}\n")
+        manifest.write_text(json.dumps(spec))
+        common = [*flags[:2], "swarm"]
+        budget = []
+        if guarded:
+            code, expired, output, error = replacement.invoke(
+                entry, [*flags[:2], "budget", "create", "--usd", "1", "--max-output-tokens", "320"], env, workspace, 35,
+            )
+            assert code == 0 and not expired, error
+            budget = ["--budget", json.loads(output)["budget_id"]]
+        launch = ["run", "--manifest", str(manifest), "--request-id", REQUEST_ID, *budget]
+        args = ["-B", "-c", crash, *common, *launch] if recover else [*common, *launch]
+        code, expired, output, error = replacement.invoke(sys.executable if recover else entry, args, env, workspace, 45)
+        assert code == (74 if recover else 0) and not expired, (error, output, script.failures)
+        assert len(script.requests) == 2
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        roster = read_swarm(journal, str(workspace), batch["id"])
+        assert roster["members"][0]["required_reads"][0]["revision"] == script.continuation["expected_revision"]
+        if recover:
+            if not guarded:
+                assert roster["members"][0]["dispatch_state"] == SAVED_READ_CHECK
+            code, expired, output, error = replacement.invoke(
+                entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1"], env, workspace, 45,
+            )
+            assert code == 0 and not expired, (error, output, script.failures)
+            assert len(script.requests) == 4
+        [member] = json.loads(output)["members"]
+        evidence = member["result"]["read_evidence"]
+        assert evidence["verified"] is recover
+        receipts = read_receipts(journal, str(workspace), batch["id"], member=1)
+        assert all(row["confirmation"] is not None for row in receipts)
+        assert evidence["ranges"][0]["receipts"] == [row["id"] for row in receipts]
+        if recover:
+            assert member["state"] == "completed" and member["result"]["iterations"] == 2
+        else:
+            assert member["state"] == "failed" and member["result"]["error"] == "required_read_evidence_missing"
+            assert evidence["ranges"][0]["missing"] == [1, 6]
+        (workspace / "evidence.txt").write_text("later, unrelated revision\n")
+        code, expired, output, error = replacement.invoke(entry, [*common, *launch], env, workspace, 30)
+        assert code == 0 and not expired, error
+        replay = json.loads(output)
+        assert replay["submission_reused"] and replay["members"][0]["result"]["read_evidence"] == evidence
+        assert len(script.requests) == (4 if recover else 2) and not script.failures
+
+
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
 def test_worker_rolling_compaction_recovers_the_published_cut(tmp_path, guarded):
     from benchmarks import replacement

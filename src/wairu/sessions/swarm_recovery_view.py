@@ -8,6 +8,7 @@ from uuid import UUID
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
+    SAVED_READ_CHECK,
     SAVED_SYNTHESIS,
     SAVED_TOOL_REQUEST,
     batch_retries,
@@ -54,6 +55,9 @@ def _worker_action(roster, member):
     elif member.get("dispatch_state") == SAVED_SYNTHESIS:
         action = "resume"
         reason = "The empty final reply is saved. Recover its pending tools-disabled redraft."
+    elif member.get("dispatch_state") == SAVED_READ_CHECK:
+        action = "resume"
+        reason = "The last reply left required reads pending. Recover the worker from that reply."
     elif member.get("dispatch_state") == "before_first_request":
         action = "resume"
         reason = "The worker can continue before its first recorded request."

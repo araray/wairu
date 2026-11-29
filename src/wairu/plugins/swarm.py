@@ -1165,6 +1165,7 @@ class LocalSwarm:
         worker: object = _OMITTED,
         member_workers: object = _OMITTED,
         member_timeout_seconds: int | None = None,
+        member_required_reads: list | None = None,
         *,
         _wake_request: str | None = None,
         _parent_effect: dict | None = None,
@@ -1216,6 +1217,12 @@ class LocalSwarm:
                 description, prompt_template, items, resume_agent_ids,
                 minimum=1 if solo_allowed else 2,
             )
+            if member_required_reads is not None or (_operator_submission and _operator_submission.requires_reads):
+                from wairu.sessions.swarm_evidence import validate_required_reads
+
+                if not _operator_submission or not _operator_submission.requires_reads or tower_launch:
+                    raise ValueError("Required reads need an operator manifest")
+                member_required_reads = validate_required_reads(member_required_reads, len(items))
             if goal_round and items:
                 prompts = [prompt_template.replace(ITEM, item, 1) for item in items]
             if compare_models:
@@ -1227,6 +1234,8 @@ class LocalSwarm:
                 require_comparison_size(prompts[0], len(member_models))
                 items = items * len(member_models)
                 prompts = prompts * len(member_models)
+                if member_required_reads:
+                    member_required_reads = member_required_reads * len(member_models)
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
         worker_names = []
@@ -1444,6 +1453,14 @@ class LocalSwarm:
                                 writer_tools=worktree_scope[0] if worktree_scope else (),
                             )
                     role_manifest = freeze_roles(packets, base, scoped)
+                required_reads = None
+                if member_required_reads:
+                    from wairu.sessions.swarm_evidence import bind_required_reads
+
+                    required_reads = await asyncio.to_thread(
+                        bind_required_reads, receipt.workspace, [[] for _ in sources] + member_required_reads,
+                        policy.get("readers", {}).get("read_file_lines", []), packets, checkout_mounts,
+                    )
                 worker_checkpoint = None
                 if worker_store:
                     from wairu.subagents import subagent_system_prompt
@@ -1599,6 +1616,7 @@ class LocalSwarm:
                         **({"parent_effect": _parent_effect} if _parent_effect else {}),
                         **({"operator_submission": _operator_submission.record()} if _operator_submission else {}),
                         **({"model_comparison": True} if compare_models else {}),
+                        **({"member_required_reads": required_reads} if required_reads else {}),
                         **({"worker_replay_scope": OPERATOR_REPLAY_SCOPE} if scoped_replay else {}),
                         **preset_admission,
                         **({"worker_checkpoint": worker_checkpoint} if worker_checkpoint else {}),
@@ -1643,6 +1661,7 @@ class LocalSwarm:
                     buffered_checkpoint=bool(worker_checkpoint),
                     scoped_replay=scoped_replay,
                     worker_compaction=compaction,
+                    member_required_reads=required_reads,
                     nested_reviewers=nested.get("nested_reviewers"),
                     nested_depth=nested.get("nested_depth"),
                     nested_parent=nested_parent,
@@ -2047,6 +2066,7 @@ class LocalSwarm:
                     buffered_checkpoint=bool(checkpoint),
                     scoped_replay=manifest.get("worker_replay_scope") == OPERATOR_REPLAY_SCOPE,
                     worker_compaction=manifest.get("worker_compaction"),
+                    member_required_reads=manifest.get("member_required_reads"),
                     nested_reviewers=manifest.get("nested_reviewers"),
                     nested_depth=manifest.get("nested_depth"),
                     nested_parent=nested_parent,
@@ -2353,6 +2373,7 @@ class LocalSwarm:
         buffered_checkpoint: bool = False,
         scoped_replay: bool = False,
         worker_compaction=None,
+        member_required_reads: list | None = None,
         nested_reviewers: int | None = None,
         nested_depth: int | None = None,
         nested_parent: dict | None = None,
@@ -2478,6 +2499,7 @@ class LocalSwarm:
                     tower_context=worker_context(tower_plan, ordinal),
                     capture=self.worker_capture,
                     compaction=worker_compaction,
+                    required_reads=tuple(member_required_reads[ordinal - 1]) if member_required_reads else (),
                     nested_reviewers=nested_reviewers,
                     nested_depth=nested_depth,
                     nested_parent=nested_parent,

@@ -21,6 +21,7 @@ from wairu.sessions.swarm_nested import (
     require_nested_message_target,
 )
 from wairu.sessions.swarm_member_limits import check_member_timeout
+from wairu.sessions.swarm_evidence import valid_read_evidence, verify_member_read_result
 from wairu.sessions.swarm_parent import require_parent_effect
 from wairu.sessions.swarm_peer_groups import (
     PEER_BROADCAST_VERSION,
@@ -37,6 +38,7 @@ from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_presets import manifest_worker_profiles
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_retry import (
+    SAVED_READ_CHECK,
     SAVED_SYNTHESIS,
     SAVED_TOOL_REQUEST,
     admit_retry,
@@ -125,6 +127,8 @@ class SwarmReceipts(JournalWriter):
             )
 
         def admit(db):
+            if kind == "member.result":
+                verify_member_read_result(db, self, body)
             if kind == "batch.opened" and "parent_effect" in body:
                 require_parent_effect(db, self, body["parent_effect"], opened=body)
             if kind == "batch.opened" and body.get("operator_submission", {}).get("version") == 2:
@@ -292,7 +296,7 @@ class SwarmReceipts(JournalWriter):
             f"{self.generation}:{command}",
             kind,
             event,
-            before_insert=admit if kind in {"batch.opened", "batch.resumed"} or (
+            before_insert=admit if kind in {"batch.opened", "batch.resumed", "member.result"} or (
                 kind == "batch.closed" and body.get("coding_result") is not None
             ) else None,
         )
@@ -414,16 +418,19 @@ def _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, source
 
 
 def _saved_worker_boundary(db, worker):
+    pending = None
     for iteration in count():
         turn = worker.turn(iteration)
         last = db.execute(
-            """SELECT e.kind FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
+            """SELECT e.kind,json_extract(e.body,'$.read_evidence.verified') AS read_evidence_verified
+               FROM streams s JOIN events e ON e.stream=s.id AND e.seq=s.tail
                WHERE s.id=? AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'""",
             (turn.id, worker.workspace, worker.parent),
         ).fetchone()
         if last is None:
-            return None
+            return pending
         if last["kind"] == "turn.closed":
+            pending = SAVED_READ_CHECK if worker.required_reads and last["read_evidence_verified"] == 0 else None
             continue
         try:
             turn.load_in(db)
@@ -459,6 +466,7 @@ def _mark_saved_worker_requests(journal, workspace, batch, opened, members, rout
                 member.get("generation", 1), member["stream_origin"], None, routes[ordinal - 1] if routes else None,
                 forked=bool(opened.get("fork")) or ordinal <= source_count,
                 compaction=compaction, steering=opened.get("steering") == 1,
+                required_reads=tuple(member.get("required_reads", ())),
             )
             if boundary := _saved_worker_boundary(db, worker):
                 member["dispatch_state"] = boundary
@@ -565,11 +573,14 @@ def read_swarm(
         {"ordinal": i, "id": f"{batch}/{i}", "item": item, "state": "queued"}
         for i, item in enumerate(opened["items"], 1)
     ]
+    requirements = opened.get("member_required_reads")
     links = successors(journal, batch, workspace)
     sources = continuation_records(opened)
     profiles = manifest_worker_profiles(opened, routes, packets, len(sources))
     for member in members:
         pos = member["ordinal"]
+        if requirements and requirements[pos - 1]:
+            member["required_reads"] = requirements[pos - 1]
         if profiles and profiles[pos - 1]:
             member["worker_profile"] = profiles[pos - 1]
         if packets and packets[pos - 1]:
@@ -661,6 +672,11 @@ def read_swarm(
                     member["stream_origin"] = origin
             else:
                 result = body["result"]
+                if required := member.get("required_reads"):
+                    evidence = result.get("read_evidence")
+                    if ((evidence is not None and not valid_read_evidence(evidence, required))
+                            or (result["ok"] and not (evidence and evidence["verified"]))):
+                        raise ValueError("The saved result differs from the member's required reads")
                 if "worktree_checkpoint" in result:
                     if not worktrees or not worktrees[body["ordinal"] - 1]:
                         raise ValueError("A read-only member cannot settle a worktree")
