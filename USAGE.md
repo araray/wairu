@@ -7864,8 +7864,10 @@ Wairu checks that the receipt belongs to the latest verification round for
 the exact committed worktree and that the checkout matches the writer's
 settled result. The model receives the check name, exit code, and up to
 2 KiB from each recorded output stream. Wairu redacts recognized secrets.
-The roster shows the attached receipt coordinates. Use the same
-`--request-id` to reopen the original submission.
+The roster and `swarm timeline` show the check name, checked commit and
+receipt coordinates. Open the recorded output with `wairu worktree
+verification ASSIGNMENT RUN`. Use the same `--request-id` to reopen the
+original submission.
 
 In AVUI, open `/swarm watch BATCH`, select the writer, and press `o` for its
 result. Press `F` for **Failed checks**. Choose a check, preview the output,

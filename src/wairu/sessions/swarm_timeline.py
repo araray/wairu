@@ -466,6 +466,10 @@ def swarm_batch_events(db, receipt, member):
     if member is not None and (type(member) is not int or not 1 <= member <= size):
         raise ValueError("Unknown member in this swarm")
     roster, starts = _batch_timeline(rows, size, batch)
+    if "verification" in (manifest.get("operator_submission") or {}):
+        from wairu.sessions.swarm_submissions import operator_admission
+
+        roster[0]["verification_feedback"] = operator_admission(manifest, workspace)["verification"]
     return rows, manifest, roster, starts
 
 
@@ -697,6 +701,12 @@ def format_swarm_batch_entry(entry, parent):
                          f"batch #{result['sequence']}")
     if "start_sequence" in entry:
         lines.append(f"  Member start · batch #{entry['start_sequence']}")
+    if failure := entry.get("verification_feedback"):
+        lines.extend((
+            f"  Failed check {failure['check']} · receipt #{failure['seq']}",
+            f"  Checked commit {failure['head']}",
+            f"  Inspect · wairu worktree verification {failure['assignment']} {failure['run']}",
+        ))
     if timeout := entry.get("member_timeout_seconds"):
         lines.append(f"  Reviewer time limit · {timeout:,} seconds")
     if deadline := entry.get("deadline"):

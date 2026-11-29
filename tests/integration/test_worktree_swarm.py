@@ -353,6 +353,9 @@ main()
         assert fixed["state"] == "completed" and fixed["members"][0]["agent_id"] == agent
         assert fixed["verification_feedback"]["head"] == head and fixed["verification_feedback"]["run"] == script.selection
         assert secret not in json.dumps(fixed) and "The committed text should be verified" not in json.dumps(fixed)
+        timeline = run("swarm", "timeline", fixed["batch_id"], "--member", "1")
+        assert timeline["batch_events"][0]["verification_feedback"] == fixed["verification_feedback"]
+        assert secret not in json.dumps(timeline) and "The committed text should be verified" not in json.dumps(timeline)
         repaired = commit(fixed["batch_id"])
         passing = run(*verify, "--head", repaired)
         assert passing["state"] == "passed"

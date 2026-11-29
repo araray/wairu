@@ -15,7 +15,7 @@ import sys
 
 
 PROMOTION_OPTIONS = {f"missing_promotion_{piece}": piece for piece in "qrbn"}
-PROMOTION_FAULTS = (*PROMOTION_OPTIONS, "queen_instead_of_knight")
+PROMOTION_FAULTS = (*PROMOTION_OPTIONS, "queen_instead_of_knight", "promotion_missing_from_move_response")
 STALEMATE_FAULTS = ("stalemate_remains_playing", "stalemate_accepts_move", "rejection_changes_history")
 
 
@@ -38,6 +38,25 @@ def _install_fault(name, patch):
             return data
 
         patch.setattr(Game, "to_dict", to_dict)
+    elif name == "promotion_missing_from_move_response":
+        from chess_web.api import app
+
+        route = next(route for route in app.routes
+                     if route.path == "/api/games/{gid}/moves" and "POST" in route.methods)
+        original_move_response = route.dependant.call
+
+        def move_response(**kwargs):
+            nonlocal reached
+            data = original_move_response(**kwargs)
+            if kwargs["payload"].uci == "a7a8n":
+                ranks, sep, remainder = data["fen"].partition(" ")
+                first_rank, slash, rest = ranks.partition("/")
+                if first_rank == "N7":
+                    data["fen"] = "8" + slash + rest + sep + remainder
+                    reached = True
+            return data
+
+        patch.setattr(route.dependant, "call", move_response)
     elif name == "stalemate_remains_playing":
         original_state = engine.state
 
@@ -81,10 +100,27 @@ def _run_pytest(fault):
             self.passed = 0
             self.failures = []
             self.skipped = 0
+            self.diagnostics = []
+
+        def record_failure(self, report):
+            if fault != "clean" or len(self.diagnostics) >= 3:
+                return
+            crash = getattr(report.longrepr, "reprcrash", None)
+            if crash is not None:
+                self.diagnostics.append({
+                    "test": report.nodeid, "phase": getattr(report, "when", "collect"),
+                    "line": crash.lineno, "message": crash.message[:240],
+                })
+
+        def pytest_collectreport(self, report):
+            if report.failed:
+                self.record_failure(report)
 
         def pytest_runtest_logreport(self, report):
             if report.skipped:
                 self.skipped += 1
+            if report.failed:
+                self.record_failure(report)
             if report.when == "call":
                 if report.passed:
                     self.passed += 1
@@ -103,6 +139,8 @@ def _run_pytest(fault):
         code = pytest.main(["-q", "-p", "no:cacheprovider", *paths], plugins=[outcomes])
     report = {"exit_code": int(code), "passed": outcomes.passed, "failed": outcomes.failures,
               "skipped": outcomes.skipped, "fault_exercised": reached()}
+    if outcomes.diagnostics:
+        report["diagnostics"] = outcomes.diagnostics
     print(json.dumps(report))
 
 
