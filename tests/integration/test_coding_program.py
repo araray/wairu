@@ -6,6 +6,7 @@ import signal
 import sys
 import threading
 from pathlib import Path
+from time import monotonic, sleep
 from uuid import uuid4
 
 import pytest
@@ -168,6 +169,13 @@ def test_coding_program_keeps_native_approvals_and_turn_authority(tmp_path, monk
 
         with Peer([*base, "--resume-turn", turn_id], env, workspace, 60, tmp_path / "resume.log") as term:
             term.terminal(b"The program wrote the verified report.")
+            turn = CodingReceipts(journal, str(workspace), turn_id)
+            deadline = monotonic() + 8
+            turn.load()
+            while turn.closed is None:
+                assert term.process.poll() is None and monotonic() < deadline, "Recovered reply did not settle"
+                sleep(.02)
+                turn.load()
             term.send(b"/quit\r")
             assert term.process.wait(timeout=15) == 0
         assert model.primary == 2 and not model.failures
