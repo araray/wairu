@@ -766,6 +766,13 @@ def trace(
                 raise ValueError(WIRE_DIFF_USAGE)
             comparison = inspect_wire_diff(path, left, right, against=against)
             typer.echo(format_wire_diff(comparison) if tree else json.dumps(comparison, indent=2))
+        elif action == "wire-size":
+            from wairu.sessions.trace_wire_size import WIRE_SIZE_USAGE, format_wire_size, inspect_wire_size
+
+            if left is None or right is not None or limit is not None:
+                raise ValueError(WIRE_SIZE_USAGE)
+            report = inspect_wire_size(path, left)
+            typer.echo(format_wire_size(report) if tree else json.dumps(report, indent=2))
         elif action == "wire-tools":
             from wairu.sessions.trace_wire_diff import (
                 WIRE_TOOLS_USAGE,
@@ -817,7 +824,7 @@ def trace(
             timeline = inspect_local_timeline(paths, turn_id=turn_id)
             typer.echo(format_timeline(timeline) if tree else json.dumps(timeline, indent=2))
         else:
-            raise ValueError("Choose a trace action such as show, follow, context, prompt, find, diff, wire-tools, or timeline.")
+            raise ValueError("Choose a trace action such as show, follow, context, prompt, find, diff, wire-size, or timeline.")
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 

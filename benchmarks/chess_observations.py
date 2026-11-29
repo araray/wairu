@@ -397,6 +397,7 @@ def workspace_grade(capture):
 
 def _request_evidence(trial, requests):
     prepared, wire, waits, changes = [], [], [], []
+    largest_measured = None
     drafts = []
     visible = {"journal_dispatch": [], "trace_host_attempt": []}
     retention_states, retention_gaps = Counter(), Counter()
@@ -442,9 +443,15 @@ def _request_evidence(trial, requests):
                 coverage["matching_retained_requests"] += (
                     retention == "complete" and candidate.get("transport_matches") is True
                 )
-                coverage["measured_wire_summaries"] += candidate.get("wire_summary", {}).get("state") == "measured"
-                wire.append({**selector, "exchange": number, "bytes": exchange["byte_count"], "retention_state": retention,
-                             **({"retention_gap": gap} if gap is not None else {})})
+                summary = candidate.get("wire_summary", {})
+                coverage["measured_wire_summaries"] += summary.get("state") == "measured"
+                shape = {**selector, "exchange": number, "bytes": exchange["byte_count"], "retention_state": retention,
+                         **({"retention_gap": gap} if gap is not None else {})}
+                wire.append(shape)
+                if (size := summary.get("wire_size")) is not None and (
+                    largest_measured is None or shape["bytes"] > largest_measured["bytes"]
+                ):
+                    largest_measured = {**shape, "wire_size": size}
     measured_deltas = [row for row in changes if "estimated_input_tokens" in row.get("count_delta", {})]
     return {
         "coverage": {**coverage, "prepared_estimates": len(prepared)},
@@ -467,6 +474,7 @@ def _request_evidence(trial, requests):
                                     key=lambda row: row["count_delta"]["estimated_input_tokens"], default=None),
         },
         "largest_wire_request": max(wire, key=lambda row: row["bytes"], default=None),
+        **({"largest_measured_wire_request": largest_measured} if largest_measured else {}),
         **({"draft_comparisons": {"states": dict(Counter(row["status"] for row in drafts)), "attempts": drafts}}
            if drafts else {}),
     }

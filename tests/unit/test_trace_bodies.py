@@ -412,9 +412,88 @@ def test_retention_measures_only_complete_wire_requests(monkeypatch):
     assert summary["message_count"] == 3 and summary["advertised_tools"] == 1
     assert summary["text_by_role"]["user"] == {"text_messages": 1, "text_utf8_bytes": 5}
     assert summary["tool_history"]["counts"] == {"paired": 1}
+    sizes = summary["wire_size"]
+    assert sizes["total_bytes"] == sum(sizes["value_bytes"].values()) + sizes["json_framing_bytes"] == len(data)
+    assert sizes["value_bytes"]["messages"] == (
+        sum(row["bytes"] for row in sizes["input_item_bytes"].values()) + sizes["input_framing_bytes"]
+    )
     assert "private" not in json.dumps(summary)
     exchange["request"]["byte_count"] += 1
     assert "wire_summary" not in audit()
     exchange["request"]["byte_count"] = len(data)
     receipt["state"] = "prefix"
     assert "wire_summary" not in audit()
+
+
+def test_wire_size_cli_checks_transport_and_accounts_for_original_bytes(tmp_path, monkeypatch):
+    from typer.testing import CliRunner
+
+    from wairu.cli.main import app
+    from wairu.sessions.trace import inspect_trace_command
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    path = tmp_path / "trace.jsonl"
+    path.touch(mode=0o600)
+    info = path.stat()
+    expiry = int(time.time()) + 60
+    run, attempt = uuid4().hex, uuid4().hex
+    text = '{ "role": "user", "content" : "caf\u00e9 \\u0061" }'.encode()
+    calls = b'[ { "id" : "private call", "arguments" : "private source" } ]'
+    reasoning = b'"private reasoning"'
+    assistant = b'{"role":"assistant","tool_calls":' + calls + b',"reasoning_content":' + reasoning + b'}'
+    result = b'{"role":"tool","content":"private result"}'
+    messages = b'[\n  ' + b' ,\n  '.join((text, assistant, result)) + b'\n]'
+    tools = b'[{ "name": "private schema" }]'
+    data = b' \n{ "messages" : ' + messages + b', "tools": ' + tools + b', "private_option": 1.00 } \t\n'
+    writer = bodies.HttpBodyWriter(run, info.st_dev, info.st_ino, expiry)
+    _send(writer, attempt, 0, data, direction="request")
+    _send(writer, attempt, len(data), None, "buffered", direction="request")
+    writer.close()
+    observed = {"state": "buffered", "byte_count": len(data)}
+    trace = {"run": run, "closed": True, "http_bodies": {"version": 1, "expires_at": expiry},
+             "provider_attempts": [{"provider_attempt": attempt, "http": {"status": "observed", "exchanges": [
+                 {"exchange": 1, "request": observed, "response": {"state": "closed"}},
+             ]}}]}
+    monkeypatch.setattr(bodies, "_read_body_trace", lambda file: (trace, info))
+    result_json = CliRunner().invoke(app, ["trace", "wire-size", str(path), "1.1"])
+    assert result_json.exit_code == 0, result_json.output
+    report = json.loads(result_json.stdout)
+    assert report["state"] == "measured" and report["total_bytes"] == len(data)
+    assert report["value_bytes"] == {"messages": len(messages), "tools": len(tools), "options": 4}
+    assert report["json_framing_bytes"] == len(data) - len(messages) - len(tools) - 4
+    assert report["input_item_bytes"] == {role: {"count": 1, "bytes": len(raw)}
+                                          for role, raw in (("user", text), ("assistant", assistant), ("tool", result))}
+    assert report["input_framing_bytes"] == len(messages) - len(text) - len(assistant) - len(result)
+    assert report["history_bytes"] == {"tool_calls": len(calls), "tool_results": len(result), "reasoning": len(reasoning)}
+    terminal = inspect_trace_command(f'wire-size "{path}" 1.1')
+    assert f"Total · {len(data):,} bytes" in terminal
+    assert "private" not in result_json.stdout and "private" not in terminal
+    observed["byte_count"] += 1
+    mismatch = CliRunner().invoke(app, ["trace", "wire-size", str(path), "1.1"])
+    assert mismatch.exit_code == 0, mismatch.output
+    assert json.loads(mismatch.stdout)["state"] == "transport_mismatch" and "value_bytes" not in mismatch.stdout
+    trace["provider_attempts"][0]["http"]["exchanges"].clear()
+    unobserved = CliRunner().invoke(app, ["trace", "wire-size", str(path), "1.1"])
+    assert unobserved.exit_code == 0 and json.loads(unobserved.stdout)["state"] == "transport_unobserved"
+
+
+def test_wire_size_counts_responses_items_and_anthropic_content_blocks():
+    from wairu.sessions.trace_prompts import summarize_retained_request
+
+    call = b'{"type":"function_call","name":"x","arguments":"{}"}'
+    output = b'{"type":"function_call_output","output":"ok"}'
+    thinking = b'{"type":"thinking","thinking":"draft"}'
+    tool_use = b'{"type":"tool_use","id":"u","input":{}}'
+    tool_result = b'{"type":"tool_result","tool_use_id":"u","content":"ok"}'
+    responses = b'{"instructions":"rule","input":[' + call + b',' + output + b']}'
+    anthropic = (b'{"system":[{"type":"text","text":"rule"}],"messages":['
+                 b'{"role":"assistant","content":[' + thinking + b',' + tool_use + b']},'
+                 b'{"role":"user","content":[' + tool_result + b']}]}')
+    measured = summarize_retained_request(responses)["wire_size"]
+    assert measured["value_bytes"]["instructions"] == len(b'"rule"')
+    assert measured["history_bytes"] == {"tool_calls": len(call), "tool_results": len(output)}
+    measured = summarize_retained_request(anthropic)["wire_size"]
+    assert measured["history_bytes"] == {
+        "reasoning": len(thinking), "tool_calls": len(tool_use), "tool_results": len(tool_result),
+    }

@@ -577,6 +577,9 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             assert summary["prepared_context"]["comparison_states"] == {"compared": 1}
             assert summary["prepared_context"]["largest_increase"]["from_request"] == change["from_request"]
             body = summary["largest_wire_request"]
+            measured = summary["largest_measured_wire_request"]
+            assert measured["bytes"] == body["bytes"] == measured["wire_size"]["total_bytes"]
+            assert measured["wire_size"]["history_bytes"]["tool_results"] > 0
             assert (body["capture"], body["attempt"], body["exchange"]) == (f"{tmp_path.name}/resume-01", 1, 1)
             assert body["bytes"] == after["http"]["requests"][0]["byte_count"]
             assert body["retention_state"] == "complete"

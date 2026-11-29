@@ -453,7 +453,7 @@ def _read_direction(directory, name, direction, observed):
     return {**receipt, "state": "complete" if complete else "prefix" if data else "unavailable"}, data
 
 
-def _load_http_body(path, selector, exchange, direction, *, expected_run=None, include_run=False):
+def _load_http_body(path, selector, exchange, direction, *, expected_run=None, include_run=False, require_transport=False):
     trace, info = _read_body_trace(path)
     if expected_run is not None and trace["run"] != expected_run:
         raise ValueError("The selected trace capture changed")
@@ -483,6 +483,10 @@ def _load_http_body(path, selector, exchange, direction, *, expected_run=None, i
         receipt, data = _read_direction(directory, name, direction, observed[direction] if observed else None)
     if time.time() >= policy["expires_at"]:
         return unavailable("expired")
+    if require_transport and receipt["state"] == "complete" and not _matches_transport(
+        receipt, observed[direction] if observed else None,
+    ):
+        return unavailable("transport_mismatch" if observed else "transport_unobserved")
     result.update(receipt)
     return result, data
 
@@ -515,6 +519,11 @@ def _body_writer_active(directory):
     return False
 
 
+def _matches_transport(receipt, observed):
+    return (observed is not None and receipt["outcome"] == observed["state"]
+            and receipt["observed"] == observed.get("byte_count"))
+
+
 def _audit_direction(directory, number, attempt, exchange, direction, *, summarize_requests):
     observed = exchange[direction]
     row = {"attempt": number, "exchange": exchange["exchange"], "direction": direction,
@@ -528,9 +537,7 @@ def _audit_direction(directory, number, attempt, exchange, direction, *, summari
     except OSError:
         return {**row, "state": "unreadable"}
     if "outcome" in receipt and observed["state"] not in ("unconfirmed", "unavailable"):
-        receipt["transport_matches"] = (
-            receipt["outcome"] == observed["state"] and receipt["observed"] == observed.get("byte_count")
-        )
+        receipt["transport_matches"] = _matches_transport(receipt, observed)
     if (summarize_requests and direction == "request" and receipt["state"] == "complete"
             and receipt.get("transport_matches")):
         from wairu.sessions.trace_prompts import summarize_retained_request

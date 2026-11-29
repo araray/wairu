@@ -65,6 +65,11 @@ def test_wire_diff_keeps_the_call_while_identifying_changed_feedback(tmp_path, m
     assert comparison["fields"]["changed"] == {"known": sorted([field, "tools"]), "other": 1}
     assert comparison["tool_pairs"]["common_pairs"] == comparison["tool_pairs"]["unchanged_declarations"] == 1
     assert comparison["tool_pairs"]["unchanged_results"] == 0
+    shrink = len("private excerpt") - len("private verbose feedback")
+    delta = comparison["wire_size_delta"]
+    assert delta["history_bytes"] == {"tool_results": shrink}
+    assert delta["value_bytes"][field] == shrink
+    assert sum(delta["value_bytes"].values()) + delta["json_framing_bytes"] == comparison["bytes"]["delta"]
     [change] = comparison["messages"]["changes"]
     assert (change["kind"], change["before"], change["after"]) == ("replace", [3, 3], [3, 3])
     assert comparison["tools"]["changes"][0]["before_labels"] == {"custom_tool": 1}

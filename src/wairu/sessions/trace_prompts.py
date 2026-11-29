@@ -48,12 +48,14 @@ def _messages(body):
 def summarize_retained_request(data):
     """Measure complete wire input without returning prompt text or wire identifiers."""
     from wairu.sessions.trace_wire_diff import _native_tool_sites, _request
+    from wairu.sessions.trace_wire_size import measure_wire_size
 
     try:
         parsed = _request(data)
         if parsed is None:
             return {"state": "unrecognized_format"}
         body, field, messages = parsed
+        size = measure_wire_size(data, field)
         roles = {}
         for role, content in _messages(body):
             entry = roles.setdefault(role, {"text_messages": 0, "text_utf8_bytes": 0})
@@ -64,6 +66,7 @@ def summarize_retained_request(data):
     tools = body.get("tools", [])
     history = _native_tool_sites(messages)
     return {"state": "measured", "message_field": field, "message_count": len(messages), "text_by_role": roles,
+            **({"wire_size": size} if size is not None else {}),
             "advertised_tools": len(tools) if isinstance(tools, list) else None,
             "tool_history": {key: history[key] for key in ("state", "counts", "unidentified") if key in history}}
 

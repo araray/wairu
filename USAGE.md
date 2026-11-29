@@ -4438,10 +4438,23 @@ wairu trace wire-diff before.jsonl 2.1 1.1 --against resumed.jsonl --tree
 ```
 
 In either composer, use `/trace wire-diff` with the same selectors. The
-report shows byte equality and size changes, changed request field names,
+report shows byte equality and component size changes, changed request field names,
 ordered message and tool schema ranges, and continuity of native tool
 declarations and results. It requires two complete retained requests.
 Use `trace prompt FILE ATTEMPT EXCHANGE` to read a selected request's text.
+
+### Measure the size of a retained wire request
+
+```sh
+wairu trace wire-size capture.jsonl 2.1 --tree
+```
+
+Use `/trace wire-size FILE ATTEMPT.EXCHANGE` from either composer. The
+report breaks down the exact serialized request bytes by field and message
+role. It measures tool schemas, native calls, tool results and reasoning
+where those fields are present. JSON output is the CLI default. The request
+must be complete and match the transport byte count. The output contains
+sizes, counts and fixed labels.
 
 ### Inspect the tools in one retained request
 

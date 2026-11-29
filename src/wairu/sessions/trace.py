@@ -1334,6 +1334,12 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
             raise ValueError("Use /trace retention FILE [ATTEMPT]")
         _, path, *selected = parts
         return format_http_retention(inspect_http_retention(Path(path).expanduser(), *selected))
+    if parts[:1] == ["wire-size"]:
+        from wairu.sessions.trace_wire_size import WIRE_SIZE_USAGE, format_wire_size, inspect_wire_size
+
+        if len(parts) != 3:
+            raise ValueError(WIRE_SIZE_USAGE)
+        return format_wire_size(inspect_wire_size(Path(parts[1]).expanduser(), parts[2]))
     if parts[:1] == ["wire-tools"]:
         from wairu.sessions.trace_wire_diff import (
             WIRE_TOOLS_USAGE,

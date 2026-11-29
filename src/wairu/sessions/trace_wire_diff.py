@@ -221,10 +221,23 @@ def inspect_wire_diff(path: Path, left: str, right: str, *, against: Path | None
         structure = _compare_structure(left_request, right_request) if left_request and right_request else None
     except (ValueError, RecursionError, InvalidOperation):
         structure = None
+    byte_delta = None
+    if structure is not None:
+        from wairu.sessions.trace_wire_size import measure_wire_size, wire_size_delta
+
+        try:
+            left_size = measure_wire_size(left_bytes, left_request[1])
+            right_size = measure_wire_size(right_bytes, right_request[1])
+        except (ValueError, RecursionError, InvalidOperation):
+            pass
+        else:
+            if left_size is not None and right_size is not None:
+                byte_delta = wire_size_delta(left_size, right_size)
     if unavailable():
         return {**report, "state": "unavailable"}
     sizes = {"before": len(left_bytes), "after": len(right_bytes), "delta": len(right_bytes) - len(left_bytes)}
     return {**report, "state": "compared" if structure is not None else "bytes_only", "bytes": sizes,
+            **({"wire_size_delta": byte_delta} if byte_delta is not None else {}),
             "bytes_equal": left_bytes == right_bytes, **(structure or {})}
 
 
@@ -342,6 +355,16 @@ def format_wire_diff(report):
                  f"{'identical' if report['bytes_equal'] else 'different'}")
     if report["state"] == "bytes_only":
         return "\n".join([*lines, "Structured request comparison unavailable."])
+    if delta := report.get("wire_size_delta"):
+        for field, label in (("value_bytes", "Field values"), ("input_item_bytes", "Input items"),
+                             ("history_bytes", "Within input")):
+            if changes := delta[field]:
+                fields = " · ".join(f"{name.replace('_', ' ')} {size:+,} B" for name, size in changes.items())
+                lines.append(f"{label} · {fields}")
+        if framing := delta["json_framing_bytes"]:
+            lines.append(f"JSON framing · {framing:+,} B")
+        if framing := delta["input_framing_bytes"]:
+            lines.append(f"Input array framing · {framing:+,} B")
     for change, fields in report["fields"].items():
         if fields["known"] or fields["other"]:
             labels = fields["known"] + ([f"{fields['other']} other"] if fields["other"] else [])
