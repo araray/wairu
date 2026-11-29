@@ -9013,11 +9013,19 @@ observed body sample. Available fields depend on the adapter's observations.
 unconfirmed. An outstanding response is labeled as a prefix. The first
 visible assistant text has its own timing.
 
+`stream_activity` counts normalized chunks received from the adapter. It gives
+the total, the counts that contain reasoning, text, tool-call fragments or
+usage, and the most recent reasoning, text or tool-call category. A chunk can
+contribute to several counts. These counts describe what the adapter yielded.
+Visible text timing, tool execution and token usage have their own records.
+The headless progress events and `turn watch` expose this metadata when the
+installed llmcore supplies it.
+
 In recorded Lite AVUI chat, the activity line shows the current request's
-age, HTTP status and bytes received as observations arrive. Open `/status`
-during the request to see the journal step and sequence, route, phase,
-dispatch timings, first visible text, prepared input counts and HTTP transfer
-measurements.
+age, HTTP status, bytes received and latest output category as observations
+arrive. Open `/status` during the request to see the journal step and sequence, route, phase,
+dispatch timings, first visible text, prepared input counts, HTTP transfer
+measurements and stream counts.
 Trace context and retained request text remain available through the private
 trace inspector when enabled.
 

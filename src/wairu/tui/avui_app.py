@@ -69,6 +69,7 @@ from wairu.sessions.recorded_provider import (
     format_dispatch_timing,
     format_prepared_context,
     format_provider_phase,
+    format_stream_activity,
     provider_activity_fields,
 )
 from wairu.sessions.session_redaction import redact_known_secrets
@@ -167,7 +168,13 @@ class _ModelRequest:
 
     def label(self):
         receiving = self.fields.get("provider_phase") in ("stream_opened", "stream_consumed")
-        parts = ["Receiving response" if receiving or self.first_visible_ms is not None else "Waiting for model"]
+        payload = self.fields.get("stream_activity", {}).get("latest_payload")
+        if receiving or self.first_visible_ms is not None:
+            label = {"reasoning": "Receiving reasoning", "text": "Receiving text",
+                     "tool_call": "Receiving tool fragments"}.get(payload, "Receiving response")
+        else:
+            label = "Waiting for model"
+        parts = [label]
         if "status_code" in self.fields:
             parts.append(f"HTTP {self.fields['status_code']}")
         if (transfer := self.fields.get("http_transfer")) and "response_bytes" in transfer:
@@ -193,6 +200,8 @@ class _ModelRequest:
         if "exchange" in fields:
             transfer = format_wire_transfer(fields.get("http_transfer"), outcome=fields.get("http_outcome"))
             rows.append(("HTTP transfer", " · ".join([f"exchange {fields['exchange']}", *transfer])))
+        if activity := format_stream_activity(fields.get("stream_activity")):
+            rows.append(("Stream activity", " · ".join(activity)))
         if packing := fields.get("context_packing"):
             rows.extend(context_packing_rows(packing))
         return tuple(rows)

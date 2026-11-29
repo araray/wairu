@@ -267,13 +267,31 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
         pytest.skip("Requires the installed Wairu entry point")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     from replacement_interactive import Peer
+    from llmcore.routing.context_manifest import AttemptContextPolicy
 
     answer = "Receiving the first fragment."
+    reasoning = "Private fixture reasoning."
+    tool_arguments = '{"path":"private-fixture-path"}'
+    activity_supported = hasattr(AttemptContextPolicy, "stream_activity_observer")
     frame = {"id": "gen-held", "object": "chat.completion.chunk", "created": 1, "model": MODEL, "choices": [
         {"index": 0, "delta": {"role": "assistant", "content": answer}, "finish_reason": None},
     ]}
-    prefix = f"data: {json.dumps(frame)}\n\n".encode()
+
+    def delta_frame(delta):
+        return f"data: {json.dumps({**frame, 'choices': [{**frame['choices'][0], 'delta': delta}]})}\n\n".encode()
+
+    reasoning_prefix = b""
+    if activity_supported:
+        reasoning_prefix = delta_frame({
+            "role": "assistant", "reasoning": reasoning, "reasoning_details": [reasoning_detail("held")],
+        })
+    text_prefix = f"data: {json.dumps(frame)}\n\n".encode()
+    prefix = reasoning_prefix + text_prefix
     heartbeat = b": provider still working " + b"." * 1_000 + b"\n\n"
+    if activity_supported:
+        heartbeat += delta_frame({"tool_calls": [{"index": 0, "id": "held-call", "type": "function",
+                                                   "function": {"name": "read_file", "arguments": tool_arguments}}]})
+    send_text = Event()
     send_more = Event()
     release = Event()
     requests = []
@@ -289,7 +307,11 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Content-Length", str(len(prefix) + len(heartbeat) + len(b"data: [DONE]\n\n")))
             self.end_headers()
-            self.wfile.write(prefix)
+            if reasoning_prefix:
+                self.wfile.write(reasoning_prefix)
+                self.wfile.flush()
+                assert send_text.wait(30)
+            self.wfile.write(text_prefix)
             self.wfile.flush()
             if send_more.wait(30):
                 self.wfile.write(heartbeat)
@@ -317,6 +339,9 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
                 workspace_environment.setenv("XDG_DATA_HOME", env["XDG_DATA_HOME"])
                 peer.terminal(b"Enter sends")
                 peer.send(replacement.PROMPT.encode() + b"\r")
+                if activity_supported:
+                    peer.terminal(b"Receiving reasoning")
+                    send_text.set()
                 peer.terminal(answer.encode())
                 [capture] = captures.glob("*.jsonl")
                 journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
@@ -350,6 +375,8 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
                 peer.terminal(b"tool declarations")
                 peer.terminal(b"HTTP transfer")
                 peer.send(b"\t\x1b[6~")
+                if activity_supported:
+                    peer.terminal(b"2 chunks")
                 peer.terminal(b"Estimated context tokens")
                 peer.terminal(b"Prepared message sources")
                 send_more.set()
@@ -369,6 +396,12 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
                 assert reading["coordinator_active"] and reading["http_transfer"] == latest
                 assert reading["prepared_context"]["messages"] >= 2
                 assert reading["prepared_context"]["tools"] > 0
+                if activity_supported:
+                    assert reading["stream_activity"] == {
+                        "chunks": 3, "reasoning_chunks": 1, "text_chunks": 1, "tool_call_chunks": 1,
+                        "usage_chunks": 0, "latest_payload": "tool_call",
+                    }
+                    assert reasoning not in live_watch.stdout and "private-fixture-path" not in live_watch.stdout
                 packing = reading["context_packing"]
                 assert packing["estimated_budget"]["tool_schema_tokens"] > 0
                 assert sum(packing["preparation"]["source_counts"].values()) == reading["prepared_context"]["messages"]
@@ -403,6 +436,7 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
                         if follower.poll() is None:
                             follower.kill()
         finally:
+            send_text.set()
             release.set()
             server.shutdown()
             thread.join()
@@ -438,6 +472,8 @@ def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tm
     assert request["http_outcome"] == "unconfirmed" and request["http_transfer"] == latest
     assert request["dispatch_timing"] == reading["dispatch_timing"]
     assert request["context_packing"] == reading["context_packing"]
+    if activity_supported:
+        assert request["stream_activity"] == reading["stream_activity"]
     assert not request["coordinator_active"]
     assert watched[-1]["type"] == "watch.trace_state" and watched[-1]["state"] == "interrupted"
     assert all(private not in watch.stdout for private in (replacement.KEY, replacement.PROMPT, answer))

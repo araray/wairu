@@ -21,6 +21,7 @@ from wairu.sessions.recorded_provider import (
     format_dispatch_timing,
     format_prepared_context,
     format_provider_phase,
+    format_stream_activity,
     provider_activity_fields,
     provider_outcomes_in,
     read_first_stream_text_in,
@@ -323,6 +324,7 @@ def format_watch_record(record):
         if phase := record.get("provider_phase"):
             parts.append(f"last observed {format_provider_phase(phase)}")
         parts.extend(format_dispatch_timing(record.get("dispatch_timing")))
+        parts.extend(format_stream_activity(record.get("stream_activity")))
         if "status_code" in record:
             parts.append(f"HTTP {record['status_code']}")
         elif "exchange" in record:

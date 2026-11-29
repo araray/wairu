@@ -135,6 +135,8 @@ async def test_observation_sidecars_are_keyed_to_the_original_status_row(tmp_pat
     }, "http_transfers": [transfer], "dispatch_timing": {"resolved_ns": 11, "adapter_entered_ns": 23},
         "phases": [{"phase": "resolved", "elapsed_ns": 0}, {"phase": "adapter_entered", "elapsed_ns": 12}],
         "prepared_context": {"messages": 1},
+        "stream_activity": {"chunks": 6, "reasoning_chunks": 3, "text_chunks": 1,
+                            "tool_call_chunks": 1, "usage_chunks": 1, "latest_payload": "tool_call"},
         "context_packing": {"estimated_budget": {"final_token_count": 17, "available_context_tokens": 99},
                             "preparation": {"source_counts": {"query": 1}, "changes": []}}}
     _record(journal, writer.workspace, writer.id, at, {
@@ -145,7 +147,7 @@ async def test_observation_sidecars_are_keyed_to_the_original_status_row(tmp_pat
         assert current["routes"] == [route]
         [raw] = db.execute("SELECT result FROM coding_provider_outcomes WHERE turn_id=?", (writer.id,)).fetchone()
         core = json.loads(raw)
-        assert {"http_transfers", "dispatch_timing", "context_packing"}.isdisjoint(core["routes"][0])
+        assert {"http_transfers", "dispatch_timing", "context_packing", "stream_activity"}.isdisjoint(core["routes"][0])
         [attachment] = db.execute("SELECT context_packing FROM coding_provider_outcomes").fetchone()
         tampered = json.loads(attachment)
         tampered["routes"][0]["preparation"]["source_counts"]["query"] = 2

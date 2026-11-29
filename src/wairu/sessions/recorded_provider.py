@@ -51,8 +51,11 @@ _ROUTE_ATTACHMENTS = {
     "wire_transfers": "http_transfers",
     "dispatch_timing": "dispatch_timing",
     "context_packing": "context_packing",
+    "stream_activity": "stream_activity",
 }
 _ATTACHED_FIELDS = frozenset(_ROUTE_ATTACHMENTS.values())
+_STREAM_PAYLOAD_FIELDS = {"reasoning": "reasoning_chunks", "text": "text_chunks", "tool_call": "tool_call_chunks"}
+_STREAM_COUNTS = ("chunks", *_STREAM_PAYLOAD_FIELDS.values(), "usage_chunks")
 TURN_ATTEMPTS_SCHEMA = "wairu.turn.attempts.v1"
 _LABEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@+#-]{0,199}")
 _OUTCOMES = {
@@ -141,6 +144,8 @@ class ProviderObservation:
                 route["phases"] = self._current["phases"]
                 if "context_packing" in self._current:
                     route["context_packing"] = self._current["context_packing"]
+                if "stream_activity" in self._current:
+                    route["stream_activity"] = self._current["stream_activity"]
             if "prepared_context" in self._current:
                 route["prepared_context"] = self._current["prepared_context"]
             if "phases" in route and "dispatch_timing" in self._current:
@@ -204,6 +209,18 @@ class ProviderObservation:
         exchange["live_response_progress"] = fields
         self._publish(progress=True)
 
+    def observe_stream_activity(self, event):
+        if self.resolved is None or self.resolved[0] != (event.request_id, event.attempt_id):
+            return
+        sample = {key: getattr(event, key) for key in (*_STREAM_COUNTS, "latest_payload")}
+        if not _valid_stream_activity(sample):
+            return
+        if previous := self._current.get("stream_activity"):
+            if sample["chunks"] <= previous["chunks"] or any(sample[key] < previous[key] for key in _STREAM_COUNTS):
+                return
+        self._current["stream_activity"] = sample
+        self._publish(progress=True)
+
     def _attach_wire(self, route, evidence):
         if wire := summarize_wire(evidence, self._wire_capability):
             route["http"] = wire
@@ -249,6 +266,20 @@ def _valid_route_packing(packing, route):
             and valid_context_packing(packing, route.get("prepared_context", {}).get("messages")))
 
 
+def _valid_stream_activity(sample):
+    if not isinstance(sample, dict) or sample.keys() != {*_STREAM_COUNTS, "latest_payload"}:
+        return False
+    total = sample["chunks"]
+    if type(total) is not int or not 0 < total < 2**63:
+        return False
+    if not all(type(sample[key]) is int and 0 <= sample[key] <= total for key in _STREAM_COUNTS[1:]):
+        return False
+    latest = sample["latest_payload"]
+    if latest is None:
+        return not any(sample[key] for key in _STREAM_PAYLOAD_FIELDS.values())
+    return isinstance(latest, str) and latest in _STREAM_PAYLOAD_FIELDS and sample[_STREAM_PAYLOAD_FIELDS[latest]] > 0
+
+
 def _valid_prepared_counts(value):
     return (isinstance(value, dict) and bool(value) and value.keys() <= _PREPARED_COUNTS
             and all(type(count) is int and 0 <= count < 2**63 for count in value.values()))
@@ -290,6 +321,7 @@ def _valid_route(route):
         and ("phases" not in route or _valid_phases(route["phases"], route.get("duration_ns"), route["outcome"]))
         and ("dispatch_timing" not in route or _valid_dispatch_timing(route["dispatch_timing"], route.get("phases")))
         and ("context_packing" not in route or _valid_route_packing(route["context_packing"], route))
+        and ("stream_activity" not in route or _valid_stream_activity(route["stream_activity"]))
     )
 
 
@@ -338,6 +370,7 @@ def observe_provider_options(method, options, observation: ProviderObservation):
     policy = options.get("attempt_context")
     prior_http = getattr(policy, "http_observer", None)
     prior_progress = getattr(policy, "http_progress_observer", None)
+    prior_stream = getattr(policy, "stream_activity_observer", None)
     attached = False
     if "attempt_context" in parameters:
         try:
@@ -354,11 +387,17 @@ def observe_provider_options(method, options, observation: ProviderObservation):
                     observation.observe_response_progress(event)
                     return prior_progress(event) if prior_progress is not None else None
 
+                def observe_stream(event):
+                    observation.observe_stream_activity(event)
+                    return prior_stream(event) if prior_stream is not None else None
+
                 can_capture_preparation = hasattr(AttemptContextPolicy, "capture_preparation")
                 preparation = {"capture_preparation": True} if can_capture_preparation else {}
                 progress = {"http_progress_observer": observe_progress} if hasattr(
                     AttemptContextPolicy, "http_progress_observer",
                 ) else {}
+                if hasattr(AttemptContextPolicy, "stream_activity_observer"):
+                    progress["stream_activity_observer"] = observe_stream
                 legacy_manifest = observation.prepared_counts and not can_capture_preparation
                 policy = (AttemptContextPolicy(secrets.token_bytes(32), capture_manifest=legacy_manifest,
                                                http_observer=observe_http, **preparation, **progress)
@@ -636,6 +675,10 @@ def _read_outcome(row, attempt_sequence, step):
             for route, values in _evidence_items(result, raw, row["context_packing"]):
                 if _valid_route_packing(values, route):
                     route["context_packing"] = values
+        if "stream_activity" in columns:
+            for route, values in _evidence_items(result, raw, row["stream_activity"]):
+                if _valid_stream_activity(values):
+                    route["stream_activity"] = values
     return result
 
 
@@ -867,6 +910,8 @@ def turn_attempt_rows(report):
                     rows.append(("Dispatch timing", " · ".join(timing)))
                 if packing := route.get("context_packing"):
                     rows.extend(context_packing_rows(packing))
+                if activity := format_stream_activity(route.get("stream_activity")):
+                    rows.append(("Stream activity", " · ".join(activity)))
         if not outcome or not outcome["routes"]:
             rows.append(("Provider route", "No saved transport observation"))
         if "first_stream_text_ns" in request:
@@ -920,6 +965,8 @@ def provider_activity_fields(summary):
         fields["prepared_context"] = context
     if packing := route.get("context_packing"):
         fields["context_packing"] = packing
+    if activity := route.get("stream_activity"):
+        fields["stream_activity"] = activity
     if http := route.get("http"):
         fields["http_state"] = http["state"]
         if exchanges := http["exchanges"]:
@@ -953,6 +1000,17 @@ def format_dispatch_timing(timing):
     if "adapter_entered_ns" in timing:
         parts.append(f"dispatch to adapter {format_elapsed_us(timing['adapter_entered_ns'] // 1_000)}")
     return parts
+
+
+def format_stream_activity(activity):
+    if not activity:
+        return []
+    return [f"{activity['chunks']:,} chunks", *(
+        f"{activity[key]:,} {label}" for key, label in (
+            ("reasoning_chunks", "reasoning"), ("text_chunks", "text"),
+            ("tool_call_chunks", "tool fragments"), ("usage_chunks", "usage"),
+        ) if activity[key]
+    )]
 
 
 def valid_provider_outcome(result, *, attempt_sequence, step):

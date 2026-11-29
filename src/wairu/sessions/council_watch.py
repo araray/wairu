@@ -14,6 +14,7 @@ from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     format_dispatch_timing,
     format_provider_phase,
+    format_stream_activity,
     provider_activity_fields,
     provider_outcomes_for_turn_in,
 )
@@ -168,6 +169,7 @@ def format_council_watch(snapshot):
         if "provider_phase" in row:
             details.append(format_provider_phase(row["provider_phase"]))
         details.extend(format_dispatch_timing(row.get("dispatch_timing")))
+        details.extend(format_stream_activity(row.get("stream_activity")))
         if "exchange" in row:
             details.append(f"exchange {row['exchange']}")
         if "status_code" in row:

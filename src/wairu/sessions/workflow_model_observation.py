@@ -10,6 +10,7 @@ from wairu.sessions.recorded_provider import (
     format_dispatch_timing,
     format_prepared_context,
     format_provider_phase,
+    format_stream_activity,
     provider_activity_fields,
     provider_outcomes_in,
     provider_summary,
@@ -122,6 +123,8 @@ def format_workflow_model_activity(activity):
             lines.append(" · ".join(parts))
             if timing := format_dispatch_timing(latest.get("dispatch_timing")):
                 lines.append(" · ".join(timing))
+            if stream := format_stream_activity(latest.get("stream_activity")):
+                lines.append(" · ".join(["Stream activity", *stream]))
             transport = []
             if "exchange" in latest:
                 transport.append(f"Exchange {latest['exchange']}")

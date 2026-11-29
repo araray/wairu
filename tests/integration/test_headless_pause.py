@@ -21,6 +21,8 @@ from wairu.sessions.turn_pausing import EXIT_HEADLESS_PAUSED
 
 @pytest.mark.parametrize("boundary", ["model-proposal", "shell-result"])
 def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatch, boundary):
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+
     pytest.importorskip("openrouter")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -189,6 +191,12 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             first, second = trial["model_requests"]
             [before], [after] = first["provider_attempts"], second["provider_attempts"]
             assert before["capture"] == tmp_path.name and after["capture"] == "resume-01"
+            if hasattr(AttemptContextPolicy, "stream_activity_observer"):
+                opening = first["provider_checkpoint"]["routes"][0]["stream_activity"]
+                closing = second["provider_checkpoint"]["routes"][0]["stream_activity"]
+                assert opening["tool_call_chunks"] == 2 and opening["reasoning_chunks"] == 1
+                assert closing["text_chunks"] == 2 and closing["tool_call_chunks"] == 0
+                assert opening["usage_chunks"] == closing["usage_chunks"] == 1
             for request in (first, second):
                 usage = request["receipt"]["usage"]
                 assert usage["source"] == "provider-reported" and usage["fields"]["prompt_tokens"] == 20

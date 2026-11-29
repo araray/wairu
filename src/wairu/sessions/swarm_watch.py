@@ -12,6 +12,7 @@ from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     format_dispatch_timing,
     format_provider_phase,
+    format_stream_activity,
     provider_activity_fields,
     provider_outcomes_in,
     read_first_stream_text_in,
@@ -168,6 +169,7 @@ def format_worker_activity(row):
         if observed := row.get("provider_phase"):
             details.append(format_provider_phase(observed))
         details.extend(format_dispatch_timing(row.get("dispatch_timing")))
+        details.extend(format_stream_activity(row.get("stream_activity")))
         if exchange := row.get("exchange"):
             details.append(f"exchange {exchange}")
         if code := row.get("status_code"):

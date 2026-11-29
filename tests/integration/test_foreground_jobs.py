@@ -357,6 +357,10 @@ runpy.run_path(entry, run_name="__main__")
         assert progress[0]["state"] == "waiting" and progress[0]["elapsed_ms"] >= 1000
         assert progress[-1]["state"] == "wait_ended" and progress[-1]["provider_outcome"] == "returned"
         assert progress[-1]["status_code"] == 200 and progress[-1]["http_outcome"] in ("eof", "closed")
+        if hasattr(AttemptContextPolicy, "stream_activity_observer"):
+            activity = progress[-1]["stream_activity"]
+            assert activity["text_chunks"] == activity["usage_chunks"] == 1
+            assert activity["chunks"] == 2 and activity["latest_payload"] == "text"
         prepared = next(row for row in progress if "http_transfer" in row)
         if hasattr(AttemptContextPolicy, "capture_preparation"):
             assert prepared["context_packing"]["estimated_budget"]["tool_schema_tokens"] >= 0
