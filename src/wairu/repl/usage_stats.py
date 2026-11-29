@@ -1445,6 +1445,10 @@ def _recorded_activity_rows(report) -> Rows:
     if reads.get("successful"):
         rows.append(("Repeated local reads", f"{reads['repeated']:,} repeats · "
                      f"{reads['comparable']:,}/{reads['successful']:,} successful reads comparable"))
+    if saved := tools.get("saved_text_recovery"):
+        pages, sources = saved["pages"], saved["source_results"]
+        rows.append(("Historical text recovered", f"{pages:,} {'page' if pages == 1 else 'pages'} · {saved['bytes']:,} bytes · "
+                     f"{sources:,} {'source result' if sources == 1 else 'source results'}"))
     if feedback := report.get("shell_feedback_offload"):
         rows.append(("Shell feedback offload", f"{feedback['original_bytes']:,} → {feedback['projected_bytes']:,} bytes"
                      f" · {feedback['results']:,} results"))

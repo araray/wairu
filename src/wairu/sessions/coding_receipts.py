@@ -35,7 +35,9 @@ from wairu.sessions.headless_compaction import (
     valid_rolling_skip,
     worker_rolling_policy,
 )
-from wairu.sessions.saved_text_reads import saved_text_reads_enabled, valid_saved_text_roster, valid_saved_text_source
+from wairu.sessions.saved_text_reads import (
+    observe_saved_text_page, saved_text_reads_enabled, valid_saved_text_roster, valid_saved_text_source,
+)
 from wairu.sessions.headless_prompt import (
     HEADLESS_COMPACT_PROMPT_VERSIONS,
     HEADLESS_PROMPT_EVENT,
@@ -558,6 +560,7 @@ class CodingReceipts(JournalWriter):
         self.headless_context_binding: dict[str, Any] | None = None
         self.rolling_cut: dict[str, Any] | None = None
         self.rolling_skip: dict[str, Any] | None = None
+        self.saved_text_pages: dict[str, dict[str, int]] = {}
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
         reviewed_decision = kind == "approval.decided" and self.opened.get("headless_review") and "request_id" in body
@@ -2034,6 +2037,8 @@ class CodingReceipts(JournalWriter):
                 }
             self.results[key] = {**body, "sequence": sequence} if "shell_completion" in body else body
             self.result_sequences[key] = sequence
+            if self.rolling_cut and (page := observe_saved_text_page(self, body, sequence)):
+                self.saved_text_pages[key] = page
         elif kind == "instructions.activated" and self.tracks_file_instructions:
             key = self.call_key(body["step"], body["call_id"])
             target = self.file_instruction_targets.get(key)

@@ -9361,6 +9361,10 @@ workspace. Wairu provides `read_saved_text` to page the exact historical
 feedback through the active read permissions. Use a live reader to check
 current file contents. The recorded policy and references survive restart.
 JSONL and `turn watch` show the number of references without their contents.
+`turn usage` reports settled historical pages, their byte count, and their
+source results. In the JSON output each recent page links the original
+result, the cut, and the page's own result receipt. `turn tools` shows the
+same link for the model attempt that requested the range.
 
 ### Keep large shell logs out of the model prompt
 

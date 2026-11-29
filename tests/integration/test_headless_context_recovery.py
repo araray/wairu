@@ -455,6 +455,7 @@ def test_headless_reopens_compacted_text_without_rereading_the_file(tmp_path, re
     from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.saved_text_reads import SavedTextReader
+    from wairu.sessions.tool_inventory_receipts import read_tool_inventory, valid_tool_execution
 
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -566,12 +567,34 @@ main()
     turn.load()
     summaries = report_trial(tmp_path, workspace, summary=True)
     assert summaries["tools"]["read_file"] == {"succeeded": 1 if reopen else 2}
+    assert ("saved_text_recovery" in summaries) is reopen
     if reopen:
         assert summaries["tools"]["read_saved_text"] == {"failed": 1, "succeeded": 1}
         assert summaries["headless_compaction"][0]["saved_text_read_count"] == 1
         assert middle not in json.dumps(summaries) and script.selector not in json.dumps(summaries)
         reads = [saved for saved in turn.results.values() if saved["result"]["call_id"] == "historical-range"]
         assert len(reads) == 1 and reads[0]["executed"]
+        [page] = turn.saved_text_pages.values()
+        assert page == {"context_cut_sequence": cut["at"],
+                        "source_result_sequence": turn.result_sequences[turn.call_key(0, "original-read")],
+                        "result_sequence": turn.result_sequences[turn.call_key(3, "historical-range")],
+                        "start": script.offset, "end": script.offset + 160,
+                        "available_bytes": len(script.archived.encode())}
+        recovery = {"pages": 1, "bytes": 160, "source_results": 1, "recent_pages": [page]}
+        assert summaries["saved_text_recovery"] == recovery
+        inventory = read_tool_inventory(journal, str(workspace), turn_id)
+        attempt, = [row["sequence"] for row in inventory["attempts"] if row["step"] == 3]
+        view = read_tool_inventory(journal, str(workspace), turn_id, attempt)
+        execution = view["tool_execution"]
+        assert execution["calls"][0]["saved_text_page"] == page
+        assert valid_tool_execution(execution, proposal=view["outcome_sequence"], through=view["through_seq"])
+        code, expired, stdout, stderr = fixture.invoke(entry, [*flags[:2], "turn", "usage", turn_id, "--json"],
+                                                        env, workspace, 40)
+        assert code == 0 and not expired, stderr
+        usage = json.loads(stdout)
+        assert usage["tool_activity"]["saved_text_recovery"] == recovery
+        assert {"metric": "Historical text recovered", "value": "1 page · 160 bytes · 1 source result"} in usage["rows"]
+        assert middle.encode() not in stdout and script.selector.encode() not in stdout
         calls = []
 
         def revoke_before_delivery(source):

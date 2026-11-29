@@ -11,6 +11,8 @@ from uuid import UUID
 
 from wairu.sessions.journal import contract_digest, format_elapsed_us, journal_elapsed_us, summarize_intervals
 from wairu.sessions.recorded_provider import provider_outcomes_in
+from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL
+from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION, REPEATABLE_READ_TOOLS, TOOL_ERROR_CODES, format_tool_proposal_issue, local_read_round,
     shell_detached, shell_exit_details, shell_exit_label, tool_error_summary, tool_outcome_ok, valid_tool_proposal_issue,
@@ -195,6 +197,7 @@ def _call_record(turn, step, call, *, live, ended):
     }
     return {"tool": _label(call["name"]),
             "receipts": {name: seq for name, seq in receipts.items() if seq is not None},
+            **({"saved_text_page": page} if (page := turn.saved_text_pages.get(key)) else {}),
             **_call_outcome(turn, key, call["name"], live=live, ended=ended)}
 
 
@@ -312,11 +315,16 @@ def recorded_tool_activity_in(db, turn, *, live, stamps):
     windows = {field: [(row["receipts"][first], row["receipts"].get(last))
                        for row in rows if first in row["receipts"]]
                for field, (first, last) in _TOOL_TIMINGS.items()}
+    pages = sorted(turn.saved_text_pages.values(), key=lambda page: page["result_sequence"])
+    recovery = {"pages": len(pages), "bytes": sum(page["end"] - page["start"] for page in pages),
+                "source_results": len({page["source_result_sequence"] for page in pages}),
+                "recent_pages": pages[-_READ_REPEAT_LIMIT:]}
     return {
         "outcomes": dict(Counter(row["state"] for row in rows)),
         "by_tool": {tool: dict(counts) for tool, counts in by_tool.items()},
         "rejected_groups": sum("tool_rejection" in step for step in turn.steps.values()),
         "local_reads": _local_read_repetition(turn),
+        **({"saved_text_recovery": recovery} if pages else {}),
         "timings": {field: summarize_intervals(
             row.get(field) for row in rows for key, _, _ in _timing_pairs(row["receipts"]) if key == field
         ) for field in _TOOL_TIMINGS},
@@ -342,6 +350,9 @@ def tool_execution_lines(execution):
                 details.append(code.replace("_", " "))
             details.extend(f"{name.replace('_', ' ')} #{seq}" for name, seq in call["receipts"].items())
             yield f"  {call['ordinal']}. {call['tool']} · " + " · ".join(details)
+            if page := call.get("saved_text_page"):
+                yield (f"     Historical bytes {page['start']:,}–{page['end']:,} · "
+                       f"source #{page['source_result_sequence']} · cut #{page['context_cut_sequence']}")
             timing = ((label, call[key]) for key, label in (
                 ("approval_wait_us", "approval wait"), ("effect_to_result_us", "effect to result"),
             ) if key in call)
@@ -372,7 +383,7 @@ def valid_tool_execution(view, *, proposal, through):
     required = {"ordinal", "tool", "state", "receipts"}
     for ordinal, row in enumerate(rows, 1):
         if (not isinstance(row, dict) or not required <= row.keys() <= required | {
-            "executed", "exit_code", "timed_out", "error_code", *_TOOL_TIMINGS,
+            "executed", "exit_code", "timed_out", "error_code", "saved_text_page", *_TOOL_TIMINGS,
         } or type(row["ordinal"]) is not int or row["ordinal"] != ordinal or not _valid_label(row["tool"])
                 or not isinstance(row["state"], str) or row["state"] not in _TOOL_STATES):
             return False
@@ -383,11 +394,24 @@ def valid_tool_execution(view, *, proposal, through):
                 or ("exit_code" in row and (type(row["exit_code"]) is not int or type(row.get("timed_out")) is not bool))
                 or ("error_code" in row and (not isinstance(row["error_code"], str) or row["error_code"] not in TOOL_ERROR_CODES))):
             return False
+        if "saved_text_page" in row and not _valid_saved_text_page(row, proposal):
+            return False
         paired = {field for field, *_ in _timing_pairs(receipts)}
         if any(field not in paired or type(row[field]) is not int or not 0 <= row[field] < 2**63
                for field in _TOOL_TIMINGS.keys() & row.keys()):
             return False
     return True
+
+
+def _valid_saved_text_page(row, proposal):
+    page = row["saved_text_page"]
+    fields = {"context_cut_sequence", "source_result_sequence", "result_sequence", "start", "end", "available_bytes"}
+    return (row["tool"] == SAVED_TEXT_READ_TOOL and row["state"] == "succeeded" and row.get("executed") is True
+            and isinstance(page, dict) and page.keys() == fields and all(type(value) is int for value in page.values())
+            and page["result_sequence"] == row["receipts"].get("result")
+            and 0 < page["source_result_sequence"] < page["context_cut_sequence"] < proposal
+            and 0 <= page["start"] <= page["end"] <= page["available_bytes"] < 2**63
+            and page["end"] - page["start"] <= MODEL_RANGE_LIMIT)
 
 
 def read_tool_inventory(journal, workspace: str, turn_id: str, attempt: int | None = None, *, include_timing=True) -> dict:

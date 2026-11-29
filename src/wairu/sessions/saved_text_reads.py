@@ -116,6 +116,55 @@ def valid_saved_text_roster(turn, cut):
     return rendered == [(entry["source"], entry["ref"]) for entry in roster]
 
 
+def _text_page(execution, entry, offset, limit):
+    from wairu.sessions.tool_dispatch import format_tool_result_content
+
+    if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MODEL_RANGE_LIMIT:
+        raise ValueError("Invalid saved text page offset or size")
+    text = format_tool_result_content(execution).encode()
+    if sha256(text).hexdigest() != entry["sha256"]:
+        raise ValueError("Saved text differs from its recorded feedback")
+    if offset > len(text):
+        raise ValueError("Saved text page offset exceeds the available range")
+    data = text[offset:offset + limit]
+    try:
+        content, encoding = data.decode(), "utf-8"
+    except UnicodeDecodeError:
+        content, encoding = b64encode(data).decode("ascii"), "base64"
+    end = offset + len(data)
+    return {"ref": entry["ref"], "scope": "historical read_file feedback", "encoding": encoding, "data": content,
+            "start": offset, "end": end, "next_offset": end if end < len(text) else None,
+            "available_bytes": len(text)}
+
+
+def observe_saved_text_page(turn, body, sequence):
+    """Derive a content-free link from the range admitted by the active cut."""
+    execution = body["result"]
+    if (execution.get("tool_name") != SAVED_TEXT_READ_TOOL or execution.get("success") is not True
+            or body.get("executed") is not True or body.get("pending") is not None):
+        return None
+    step, call_id = body.get("step"), execution.get("call_id")
+    cut = turn.rolling_cut or {}
+    attempt = turn.provider_attempt or {}
+    if "sequence" not in cut or attempt.get("pressure_sequence") != cut["sequence"] or attempt.get("step") != step:
+        return None
+    arguments = next((call["arguments"] for call in turn.steps.get(step, {}).get("calls", ())
+                      if call["name"] == SAVED_TEXT_READ_TOOL and call["id"] == call_id), {})
+    entry = next((item for item in cut.get("saved_text_reads", ()) if item["ref"] == arguments.get("ref")), None)
+    source = _verified_result(turn, entry["step"], entry["call_id"]) if entry else None
+    if source is None:
+        return None
+    try:
+        page = _text_page(source, entry, arguments.get("offset", 0), arguments.get("limit", 1024))
+    except ValueError:
+        return None
+    if execution.get("result") != page:
+        return None
+    return {"context_cut_sequence": cut["sequence"], "source_result_sequence": entry["receipt"],
+            "result_sequence": sequence, "start": page["start"], "end": page["end"],
+            "available_bytes": page["available_bytes"]}
+
+
 class SavedTextReader:
     def __init__(self, turn, allowed):
         self.turn = turn
@@ -134,10 +183,6 @@ class SavedTextReader:
         )
 
     async def read(self, ref: str, offset: int = 0, limit: int = 1024):
-        from wairu.sessions.tool_dispatch import format_tool_result_content
-
-        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= MODEL_RANGE_LIMIT:
-            raise ValueError("Invalid saved text page offset or size")
         cut = self.turn.rolling_cut or {}
         entry = next((item for item in cut.get("saved_text_reads", ()) if item["ref"] == ref), None)
         execution = _verified_result(self.turn, entry["step"], entry["call_id"]) if entry else None
@@ -149,19 +194,7 @@ class SavedTextReader:
         source = execution["local_text_source"]
         if not await asyncio.to_thread(self.allowed, source):
             raise ValueError("Saved text access was withdrawn")
-        text = format_tool_result_content(execution).encode()
-        if sha256(text).hexdigest() != entry["sha256"]:
-            raise ValueError("Saved text differs from its recorded feedback")
-        if offset > len(text):
-            raise ValueError("Saved text page offset exceeds the available range")
-        data = text[offset:offset + limit]
-        try:
-            content, encoding = data.decode(), "utf-8"
-        except UnicodeDecodeError:
-            content, encoding = b64encode(data).decode("ascii"), "base64"
-        end = offset + len(data)
+        page = _text_page(execution, entry, offset, limit)
         if self.turn.rolling_cut is not cut or not await asyncio.to_thread(self.allowed, source):
             raise ValueError("Saved text access was withdrawn")
-        return {"ref": ref, "scope": "historical read_file feedback", "encoding": encoding, "data": content,
-                "start": offset, "end": end, "next_offset": end if end < len(text) else None,
-                "available_bytes": len(text)}
+        return page

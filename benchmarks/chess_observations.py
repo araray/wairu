@@ -541,6 +541,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
         )},
         **{field: usage[field] for field in ("tool_round_limit_reached", "required_check") if field in usage},
         "tools": usage["tool_activity"]["by_tool"], "local_reads": usage["tool_activity"]["local_reads"],
+        **({"saved_text_recovery": recovery} if (recovery := usage["tool_activity"].get("saved_text_recovery")) else {}),
         "slowest_tool_effect": slowest_tool,
         "tool_failures": [{"name": name, "error_code": code, "exit_code": exit_code, "count": count,
                            **({"timed_out": True} if timed_out else {})}
