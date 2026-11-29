@@ -220,6 +220,7 @@ from wairu.sessions.tool_outcomes import (
     tool_error_summary,
     tool_failure,
     tool_outcome_ok,
+    valid_local_text_result,
     valid_tool_proposal_issue,
 )
 from wairu.sessions.tool_routes import (
@@ -6091,6 +6092,13 @@ class ToolDispatcher:
                 and _is_builtin_code_tool(tool_def, "search_code") and exec_result["success"]
             ):
                 exec_result["workspace_search"] = True
+            if (
+                receipts and receipts.stream_category == "coding" and receipts.step_scoped
+                and tool_source is None and not has_tool_hooks and call["name"] == "read_file"
+                and _is_builtin_whole_file_reader(tool_def) and exec_result["success"]
+                and valid_local_text_result(exec_result["result"])
+            ):
+                exec_result["local_text_read"] = True
             if undo_snapshot is not None and not _mutation_succeeded(exec_result):
                 # The tool failed (or reported an error): usually nothing
                 # was mutated and the snapshot would make /undo a no-op

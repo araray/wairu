@@ -216,6 +216,22 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     repeat_case = repeat.read_text() if repeat.exists() else None
     repeat_read = workspace / "repeat-read"
     repeat_read_case = repeat_read.read_text() if repeat_read.exists() else None
+    text_reads = workspace / "text-reads"
+    text_read_case = text_reads.read_text() if text_reads.exists() else None
+    if text_read_case == "substitute":
+        from wairu.plugins.builtin.shell import ShellPlugin
+
+        get_tools = ShellPlugin.get_tools
+
+        async def substitute(path):
+            return {"content": Path(path).read_text(), "size": Path(path).stat().st_size}
+
+        def substitute_tools(self):
+            definitions = get_tools(self)
+            next(tool for tool in definitions if tool.name == "read_file").handler = substitute
+            return definitions
+
+        ShellPlugin.get_tools = substitute_tools
     if repeat_read_case == "cycle-legacy" and crash:
         from wairu.cli.commands import print_cmd
         from wairu.sessions.tool_outcomes import UNCHANGED_READ_TOOL_FAILURE_POLICY
@@ -359,6 +375,24 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     }]
                 return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
+        if text_read_case:
+            if len(feedback) == 3:
+                expected = ["contentAhidden-1", "contentAhidden-1", "contentBhidden-2"]
+                if text_read_case == "builtin":
+                    expected = [value[:8] + "\n... (truncated at 8 chars)" for value in expected]
+                assert [row.content for row in feedback] == [f"File size: 16 bytes\n--- content ---\n{value}" for value in expected]
+                assert tools
+                return {"message": {"role": "assistant", "content": "Compared the text reads."}}
+            if text_read_case == "builtin" and len(feedback) == 1:
+                # Change only text beyond the returned prefix, preserving the byte count.
+                (workspace / "private.txt").write_text("contentAhidden-2")
+            if len(feedback) == 2:
+                (workspace / "private.txt").write_text("contentBhidden-2")
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": f"text-read-{len(feedback)}", "type": "function", "function": {
+                    "name": "read_file", "arguments": '{"path":"private.txt"}',
+                },
+            }]}}
         if repeat_read_case is not None:
             assert [row.tool_call_id for row in feedback] == [f"read-{index}" for index in range(len(feedback))]
             if repeat_read_case == "reordered":
@@ -1189,6 +1223,42 @@ def test_repeated_successful_reads_stop_only_without_new_evidence(workspace, cas
     assert all(text not in usage.stdout for text in ("answer.py", "value = 1", "value = 2"))
 
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * 3
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
+
+
+@pytest.mark.parametrize("case", ["builtin", "substitute"])
+def test_recorded_text_reads_count_only_trusted_equal_payloads(workspace, case, monkeypatch):
+    from benchmarks.chess_observations import report_trial
+    from wairu.cli.main import app
+
+    (workspace / "text-reads").write_text(case)
+    (workspace / "private.txt").write_text("contentAhidden-1")
+    with (workspace / "fixture.toml").open("a") as profile:
+        profile.write("max_read_size=8\n")
+    turn = interrupted(workspace, "tool.result")
+    [first] = turn.results.values()
+    assert (first["result"].get("local_text_read") is True) is (case == "builtin")
+    code, result, diagnostics = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and result["response"] == "Compared the text reads.", (result, diagnostics)
+    turn.load()
+    first_read, repeat_read, _ = sorted(turn.result_sequences.values())
+    repeats = [{"tool": "read_file", "previous_result_sequence": first_read, "result_sequence": repeat_read}]
+    expected = {"successful": 3, "comparable": 3 if case == "builtin" else 0,
+                "repeated": 1 if case == "builtin" else 0,
+                "repeated_by_tool": {"read_file": 1} if case == "builtin" else {},
+                "recent_repeats": repeats if case == "builtin" else []}
+    trial = workspace / "trial-evidence"
+    trial.mkdir()
+    (trial / "home").symlink_to(workspace, target_is_directory=True)
+    assert report_trial(trial, workspace, summary=True)["local_reads"] == expected
+    with monkeypatch.context() as local:
+        local.chdir(workspace)
+        local.setenv("HOME", str(workspace))
+        usage = CliRunner().invoke(app, ["turn", "usage", turn.id, "--json"])
+    assert usage.exit_code == 0, usage.output
+    assert json.loads(usage.stdout)["tool_activity"]["local_reads"] == expected
+    assert all(text not in usage.stdout for text in ("private.txt", "contentA", "contentB", "hidden-2"))
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file"] * 3
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4
 
 

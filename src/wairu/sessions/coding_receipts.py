@@ -112,7 +112,8 @@ from wairu.sessions.tool_outcomes import (
     TOOL_SYNTHESIS_EMPTY, WORKER_SYNTHESIS_POLICIES,
     compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
     max_output_tokens_from_config, mixed_failed_tool_round, output_limited_answer, shell_result_summary, stalled_tool_response,
-    successful_shell_feedback, tool_error_summary, tool_failure, tool_outcome_ok, valid_tool_proposal_issue,
+    successful_shell_feedback, tool_error_summary, tool_failure, tool_outcome_ok,
+    valid_local_text_result, valid_tool_proposal_issue,
     worker_synthesis_signal,
 )
 from wairu.sessions.tool_routes import ToolRoute
@@ -1832,6 +1833,16 @@ class CodingReceipts(JournalWriter):
             if "shell_owner_result" in body or result.get("recovery") == SHELL_OWNER_RESULT:
                 validate_shell_owner_result(self, body, sequence)
             proof = self.effects.get(key, {}).get("proof") or {}
+            if "local_text_read" in result and (
+                result["local_text_read"] is not True or self.stream_category != "coding" or not self.step_scoped
+                or key not in self.effects or key in self.results or proof or body.get("executed") is not True
+                or body.get("pending") is not None or result.get("success") is not True
+                or result.get("tool_name") != "read_file" or "recovery" in result
+                or not valid_local_text_result(result.get("result"))
+                or not any(call["id"] == result["call_id"] and call["name"] == "read_file"
+                           for call in self.steps.get(body.get("step"), {}).get("calls", ()))
+            ):
+                raise ValueError("Recorded text read does not match a settled local read_file invocation")
             if "terminal_control" in proof or result.get("recovery") == TERMINAL_CONTROL_ADOPTED:
                 step = body.get("step")
                 call = next((row for row in self.steps.get(step, {}).get("calls", ()) if row["id"] == result["call_id"]), None)

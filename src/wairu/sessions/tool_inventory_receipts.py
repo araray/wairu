@@ -19,6 +19,7 @@ from wairu.sessions.tool_outcomes import (
 _VERSION = 1
 _ROW_LIMIT = 128
 _READ_REPEAT_LIMIT = 32
+_OBSERVED_READ_TOOLS = REPEATABLE_READ_TOOLS | {"read_file"}
 _ATTEMPT_LIMIT = 64
 _LABEL_LIMIT = 160
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -272,16 +273,22 @@ def _local_read_repetition(turn):
     for step, proposal in turn.steps.items():
         for call in proposal["calls"]:
             tool = call["name"]
-            if tool not in REPEATABLE_READ_TOOLS:
+            if tool not in _OBSERVED_READ_TOOLS:
                 continue
             key = turn.call_key(step, call["id"])
             saved = turn.results.get(key)
             if not saved or not saved["executed"] or not tool_outcome_ok(tool, saved["result"]):
                 continue
             successful += 1
-            if turn.effects.get(key, {}).get("proof") == {"local_read": True}:
-                if digest := local_read_round([call], [saved["result"]]):
-                    comparable.append((turn.result_sequences[key], tool, digest))
+            execution = saved["result"]
+            if tool == "read_file" and execution.get("local_text_read") is True:
+                digest = contract_digest({"tool": tool, "arguments": call["arguments"], "result": execution["result"]})
+            elif turn.effects.get(key, {}).get("proof") == {"local_read": True}:
+                digest = local_read_round([call], [execution])
+            else:
+                continue
+            if digest is not None:
+                comparable.append((turn.result_sequences[key], tool, digest))
 
     previous_results = {}
     repeats_by_tool = Counter()

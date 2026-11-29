@@ -349,6 +349,12 @@ def local_read_round(calls, results, *, order_independent=False) -> str | None:
     return contract_digest({"reads": entries})
 
 
+def valid_local_text_result(payload) -> bool:
+    """Recognize the built-in text reader's successful payload."""
+    return (isinstance(payload, dict) and payload.keys() == {"content", "size"}
+            and isinstance(payload["content"], str) and type(payload["size"]) is int and payload["size"] >= 0)
+
+
 def repeated_local_reads(step: int, rounds: list[str]) -> dict | None:
     """Compare consecutive reads made with the same route and instructions."""
     if len(rounds) >= 3 and rounds[-1] == rounds[-2] == rounds[-3]:
