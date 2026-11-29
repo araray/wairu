@@ -180,8 +180,31 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
         for boundary_kind in ("turn.paused", "turn.resumed"):
             [receipt] = [row for row in timeline["events"] if row["kind"] == boundary_kind]
             assert receipt["observed_in"][0]["kind"] == boundary_kind
+        [shell_result] = [row for row in timeline["events"] if row["kind"] == "tool.result"]
+        [followup] = [obs for row in timeline["events"] if row["kind"] == "attempt.started" and row["step"] == 1
+                      for obs in row.get("observed_in", ())]
+        assert followup["feedback_basis"]["selection"] == [{"result_sequence": shell_result["sequence"], "tool": "run_command"}]
+        [route] = followup["routes"]
+        if hasattr(AttemptContextPolicy, "feedback_probes"):
+            [prepared] = route["prepared_feedback"]["selection"]
+            assert prepared["status"] == "matched" and prepared["request_position"] < prepared["position"]
+        else:
+            assert route["prepared_feedback"] == {"status": "producer_evidence_unavailable"}
+        assert "verified shell receipt" not in json.dumps(timeline)
         if boundary == "model-proposal":
             assert [request["body"]["max_tokens"] for request in script.requests] == [8192, 8192]
+            forged = tmp_path / "wrong-feedback.jsonl"
+            rows = [json.loads(line) for line in resume_capture.read_text().splitlines()]
+            [request_row] = [row for row in rows if "feedback_basis" in row]
+            request_row["feedback_basis"]["selection"][0]["result_sequence"] = 1  # Turn opening is never tool feedback.
+            forged.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            wrong = cli("trace", "timeline", str(forged))
+            [unavailable] = [obs for row in wrong["events"] for obs in row.get("observed_in", ()) if "feedback_basis" in obs]
+            assert unavailable["feedback_basis"] == {"status": "unavailable"}
+            assert all("prepared_feedback" not in item for item in unavailable["routes"])
+            exported = tmp_path / "shareable-feedback.jsonl"
+            cli("trace", "export", str(resume_capture), "--profile", "shareable", "--output", str(exported))
+            assert all(field not in exported.read_text() for field in ("feedback_basis", "feedback_matches", "verified shell receipt"))
             offline = tmp_path / "resume-02" / "native" / "trace.jsonl"
             offline.parent.mkdir(parents=True)
             replay = cli(*options, "--resume-turn", identifier, "--trace-file", str(offline), jsonl=True)

@@ -3726,10 +3726,15 @@ class ToolDispatcher:
             if self._recorder and self._recorder.captures_ancestry and prepared_options.get("history_handoff") is not None:
                 ancestry = await asyncio.to_thread(self._recorder.capture_ancestry, receipts)
             traced_inputs = None
+            traced_feedback = None
             if worker_turn and self._recorder and self._recorder.captures_worker_inputs:
                 from wairu.sessions.trace_worker_inputs import worker_input_probe
 
                 traced_inputs = worker_input_probe(receipts, step, system_prompt, attempt_text, prepared_options)
+            elif self._recorder and self._recorder.captures_foreground_feedback:
+                from wairu.sessions.trace_feedback import foreground_feedback_probe
+
+                traced_feedback = foreground_feedback_probe(receipts, step, prepared_options)
             inventory_receipt = None
             if tool_inventory is not None:
                 from wairu.sessions.tool_inventory_receipts import capture_tool_inventory
@@ -3772,6 +3777,7 @@ class ToolDispatcher:
                         receipts.instruction_sequence, pressure_sequence, retry_sequence,
                         ancestry=ancestry, model_start=(step, receipts.tail),
                         **({"worker_input": traced_inputs} if traced_inputs is not None else {}),
+                        **({"foreground_feedback": traced_feedback} if traced_feedback is not None else {}),
                     ) if self._recorder else nullcontext()
                 ):
                     transport = None

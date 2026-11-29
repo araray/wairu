@@ -12,6 +12,7 @@ from wairu.sessions.trace_council_inputs import (
 )
 from wairu.sessions.trace_council_wire import PREPARED_PASSAGES, validate_prepared_passages
 from wairu.sessions.trace_worker_inputs import validate_worker_input_matches
+from wairu.sessions.trace_feedback import validate_feedback_matches
 
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
 _DESTINATION = "destination_revision"
@@ -248,6 +249,10 @@ class ProviderProjection:
             item["worker_input_matches"] = validate_worker_input_matches(
                 matches, event.get("messages"), handoff_position=handoff["position"] if handoff else None,
             )
+        if "feedback_matches" in row:
+            if phase != "adapter_entered":
+                raise ValueError("Invalid prepared feedback observation boundary")
+            item["feedback_matches"] = validate_feedback_matches(row["feedback_matches"], event.get("messages"))
         item["producer_dropped_before"] = event["dropped_before"]
 
     def result(self):

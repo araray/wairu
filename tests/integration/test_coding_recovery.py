@@ -196,6 +196,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     spill_fixture = (workspace / "feedback-spill").exists()
     reject_compact = (workspace / "reject-compact").exists()
     search_feedback = (workspace / "search-feedback").exists()
+    search_full = (workspace / "search-feedback-full").exists()
     changed_search_source = (workspace / "search-source-changed").exists()
     reader_config = workspace / "reader-case"
     reader_case = reader_config.read_text() if reader_config.exists() else ""
@@ -260,8 +261,9 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
     async def context_window(self, adapter, model):
         actions = workspace / "handlers"
-        if search_feedback and actions.exists():
-            return 4352
+        if search_feedback and not search_full and actions.exists():
+            # Allow the current tool catalog and all revision references while rejecting the original excerpts.
+            return 5120
         if file_case and actions.exists():
             # Leave room for the schemas, bounded page and absolute continuation path.
             return 4608
@@ -399,6 +401,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 name, wire_id, args = "search_code", "search", {"query": "fixtureMarker", "top_k": 45}
             elif feedback[-1].tool_call_id == "search":
                 compact = json.loads(feedback[-1].content)
+                if search_full:
+                    assert compact["count"] == 1 and "omitted_excerpts" not in compact
+                    assert compact["results"][0]["content"].startswith("fixtureMarker payload")
+                    return {"message": {"role": "assistant", "content": "Read the exact search excerpt."}}
                 assert compact["omitted_excerpts"] == compact["count"] > 16
                 match = compact["results"][0]
                 assert match["citation"]["start_line"] == match["next_read"]["offset"]
@@ -2242,6 +2248,8 @@ def test_spilled_feedback_reduces_once_and_reuses_settled_command(workspace, cut
 @pytest.mark.parametrize("changed", [False, True])
 def test_compact_search_feedback_replays_without_searching_again(workspace, changed):
     from llmcore.api import LLMCore
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+    from wairu.sessions.trace_timeline import format_timeline, inspect_timeline
 
     if "required_tool_result_ids" not in inspect.signature(LLMCore.chat).parameters:
         pytest.skip("requires llmcore required feedback preflight")
@@ -2265,10 +2273,60 @@ def test_compact_search_feedback_replays_without_searching_again(workspace, chan
         (workspace / "search-source-changed").touch()
         Path(original["results"][0]["next_read"]["path"]).write_text("replacement content\n")
 
-    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    capture = workspace / "search-resume.jsonl"
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id, "--trace-file", str(capture), "--trace-context"])
     assert code == 0 and result["response"] == "Handled the search continuation.", (result, stderr)
     assert (workspace / "handlers").read_text().splitlines() == ["search_code", "read_file_lines"]
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+    timeline = inspect_timeline([capture], journal=turn.journal, workspace=turn.workspace)
+    [request] = [obs for event in timeline["events"] if event.get("step") == 1 and event["kind"] == "attempt.started"
+                 for obs in event.get("observed_in", ())]
+    basis = request["feedback_basis"]
+    assert basis["status"] == "verified" and basis["count"] == 1
+    [source] = basis["selection"]
+    assert source["result_sequence"] == turn.result_sequences[turn.call_key(0, "search")]
+    assert source["projection_sequence"] == turn.compact_sequences[1]
+    search = source["search"]
+    assert search["recorded_excerpts"] == len(original["results"])
+    assert search["submitted_excerpts"] == 0 and search["revision_pinned_references"] == len(original["results"])
+    [route] = request["routes"]
+    if hasattr(AttemptContextPolicy, "feedback_probes"):
+        [feedback] = route["prepared_feedback"]["selection"]
+        assert feedback["status"] == "matched" and feedback["request_position"] < feedback["position"]
+        assert feedback["search"]["prepared_excerpts"] == 0
+        assert all(hit["prepared"] == "revision_reference" for hit in feedback["search"]["hits"])
+        assert "revision-pinned references" in format_timeline(timeline)
+    else:
+        assert route["prepared_feedback"] == {"status": "producer_evidence_unavailable"}
+    assert all(marker not in capture.read_text() for marker in ("fixtureMarker", "source_00.py", "replacement content"))
+    assert all(marker not in json.dumps(timeline) for marker in ("fixtureMarker", "source_00.py", "replacement content"))
+
+
+def test_search_feedback_trace_matches_an_unmodified_excerpt(workspace):
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+
+    from wairu.sessions.trace_timeline import inspect_timeline
+
+    if not hasattr(AttemptContextPolicy, "feedback_probes"):
+        pytest.skip("requires llmcore prepared feedback probes")
+    pytest.importorskip("semantiscan")
+    with (workspace / "fixture.toml").open("a") as config:
+        config.write('\n[wairu.plugins.semantiscan]\nenabled=true\nstrategy="lexical"\ntarget_path="code"\n')
+    (workspace / "search-feedback").touch()
+    (workspace / "search-feedback-full").touch()
+    (workspace / "code").mkdir()
+    (workspace / "code" / "private_fixture.py").write_text("fixtureMarker payload\n")
+    capture = workspace / "search.jsonl"
+    code, result, stderr = run_host(workspace, ["--record-turn", "-p", PROMPT, "--trace-context", "--trace-file", str(capture)])
+    assert code == 0 and result["response"] == "Read the exact search excerpt.", (result, stderr)
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    timeline = inspect_timeline([capture], journal=journal, workspace=str(workspace))
+    [prepared] = [item for event in timeline["events"] for observation in event.get("observed_in", ())
+                  for route in observation.get("routes", ()) for item in route.get("prepared_feedback", {}).get("selection", ())]
+    assert prepared["status"] == "matched" and "projection_sequence" not in prepared
+    assert prepared["search"]["prepared_excerpts"] == 1
+    assert prepared["search"]["hits"] == [{"ordinal": 1, "lines": [1, 1], "submitted": "excerpt", "prepared": "excerpt"}]
+    assert all(secret not in json.dumps(timeline) for secret in ("fixtureMarker payload", "private_fixture.py"))
 
 
 def test_resume_context_refusal_reuses_completed_patch_without_another_provider_send(workspace):

@@ -44,6 +44,7 @@ from wairu.sessions.trace_council_timeline import (
     verify_council_mark,
 )
 from wairu.sessions.trace_export import read_trace_report
+from wairu.sessions.trace_feedback import feedback_route, format_feedback_route, verify_feedback_basis
 from wairu.sessions.trace_follow import open_capture
 from wairu.sessions.trace_links import effect_link, model_start_link, verify_effect_link
 from wairu.sessions.trace_worker_inputs import (
@@ -122,6 +123,8 @@ def read_timeline_capture(path, *, binding=None):
         if link is None and row["kind"] in _RECEIPT_TARGETS:
             link = {"kind": row["kind"], "journal_seq": row["journal_seq"]}
         if link is not None:
+            if "feedback_basis" in row:
+                link["feedback_basis"] = row["feedback_basis"]
             if "worker_input_basis" in row:
                 link["worker_input_basis"] = row["worker_input_basis"]
                 if "worker_history_positions" in row:
@@ -162,8 +165,11 @@ def read_timeline_capture(path, *, binding=None):
 
 
 def timeline_sequences(marks):
-    return {mark[field] for mark in marks
-            for field in ("journal_seq", "proposal_sequence", "approval_sequence", "effect_sequence") if field in mark}
+    needed = {mark[field] for mark in marks
+              for field in ("journal_seq", "proposal_sequence", "approval_sequence", "effect_sequence") if field in mark}
+    needed.update(row[field] for mark in marks for row in mark.get("feedback_basis", {}).get("selection", ())
+                  for field in ("result_sequence", "projection_sequence") if row[field] is not None)
+    return needed
 
 
 def _tool_label(name):
@@ -396,6 +402,15 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
                 model_attempts.add(mark["attempt"])
                 model_cursors.add(sequence)
                 observation["routes"] = routes.pop(mark["attempt"], [])
+                if "feedback_basis" in mark:
+                    try:
+                        basis = verify_feedback_basis(mark["feedback_basis"], entries[sequence], entries, receipts)
+                    except ValueError:
+                        observation["feedback_basis"] = {"status": "unavailable"}
+                    else:
+                        observation["feedback_basis"] = basis
+                        for route in observation["routes"]:
+                            route["prepared_feedback"] = feedback_route(attempts[route["number"] - 1], basis)
                 if worker and input_origin is not None and "worker_input_basis" in mark:
                     try:
                         start = event(sequence)[1]
@@ -614,6 +629,8 @@ def _format_route(route):
             text += "\n      HTTP exchange limit reached"
     if prepared := route.get("prepared_inputs"):
         text += "\n" + "\n".join(format_worker_route_inputs(prepared))
+    if feedback := route.get("prepared_feedback"):
+        text += "\n" + "\n".join(format_feedback_route(feedback))
     return text
 
 
@@ -754,6 +771,10 @@ def format_timeline_entry(entry):
         lines.append(line)
         if basis := observation.get("input_basis"):
             lines.extend(format_worker_input_basis(basis))
+        if basis := observation.get("feedback_basis"):
+            detail = (f"{len(basis['selection'])} of {basis['count']} receipt links"
+                      if basis["status"] == "verified" else "receipt links unavailable")
+            lines.append(f"  Native feedback · {detail}")
         lines.extend(f"    {_format_route(route)}" for route in observation.get("routes", ()))
     return "\n".join(lines)
 

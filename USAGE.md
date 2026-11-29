@@ -3842,6 +3842,16 @@ If a capture contains both an earlier completion link and a reconciliation
 link for the same result, the timeline shows one reconciliation observation
 after checking both links against the local journal.
 
+Add `--trace-context` when recording a Lite turn to see which native tool
+results reached each model route. Open the following **Model request started**
+entry. It links the tool result and any saved feedback projection, then shows
+what reached the adapter and where the matching call and result appeared.
+For `search_code`, each sampled hit shows whether the model received its
+excerpt or a revision-pinned reference. The local timeline uses the saved
+receipt even if the working file has changed. It shows ordinals and ranges
+without printing paths, queries or excerpts. This view works without HTTP
+body retention.
+
 ### Watch a council from another terminal
 
 Run a recorded council, find its ID with `wairu council list`, then watch it

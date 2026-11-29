@@ -77,6 +77,7 @@ from wairu.sessions.trace_tool_calls import (
     validate_hook_observation,
 )
 from wairu.sessions.trace_worker_inputs import validate_worker_input_basis, worker_input_matches
+from wairu.sessions.trace_feedback import adapter_feedback_matches, validate_feedback_basis
 
 logger = logging.getLogger(__name__)
 _SCHEMA = "wairu.trace.v1"
@@ -261,6 +262,7 @@ class TraceRecorder:
         self._stream_text_sample: ContextVar[list[int] | None] = ContextVar("stream_text_sample", default=None)
         self._context_bindings: dict = {}
         self._worker_input_probe = None
+        self._feedback_probe = None
         self._worker_history = ()
         self._call = 0
         self._dropped = 0
@@ -370,8 +372,9 @@ class TraceRecorder:
     def bind_context_sequences(
         self, instructions: int | None, pressure: int | None, retry: int | None = None,
         *, ancestry: dict | None = None, model_start: tuple[int, int] | None = None, worker_input=None,
+        foreground_feedback=None,
     ):
-        previous = self._context_bindings, self._worker_input_probe
+        previous = self._context_bindings, self._worker_input_probe, self._feedback_probe
         self._context_bindings = {
             f"{kind}_sequence": at
             for kind, at in (("instruction", instructions), ("pressure", pressure), ("context_retry", retry))
@@ -382,6 +385,9 @@ class TraceRecorder:
         if model_start is not None:
             self._context_bindings.update(step=model_start[0], journal_seq=model_start[1])
         self._worker_input_probe = worker_input
+        self._feedback_probe = foreground_feedback
+        if foreground_feedback is not None:
+            self._context_bindings["feedback_basis"] = foreground_feedback.basis
         if worker_input is not None:
             self._context_bindings["worker_input_basis"] = worker_input.basis
             if self._worker_history:
@@ -389,7 +395,7 @@ class TraceRecorder:
         try:
             yield
         finally:
-            self._context_bindings, self._worker_input_probe = previous
+            self._context_bindings, self._worker_input_probe, self._feedback_probe = previous
 
     @property
     def captures_ancestry(self) -> bool:
@@ -398,6 +404,10 @@ class TraceRecorder:
     @property
     def captures_worker_inputs(self) -> bool:
         return self._worker_bound and self._context_key is not None
+
+    @property
+    def captures_foreground_feedback(self) -> bool:
+        return self.captures_ancestry and not self._worker_bound
 
     def select_worker_history(self, prefix) -> None:
         if not self.captures_worker_inputs:
@@ -519,6 +529,9 @@ class TraceRecorder:
         policy = probe = None
         worker_input = self._worker_input_probe
         feedback_count = len(worker_input.feedback) if worker_input is not None else None
+        foreground = self._feedback_probe
+        feedback = worker_input.feedback if worker_input is not None else foreground.feedback if foreground else ()
+        foreground_selected = 0
         if (key := self._context_key or self._http_key) is not None and context_supported:
             try:
                 from llmcore.routing.context_manifest import AttemptContextPolicy
@@ -566,7 +579,7 @@ class TraceRecorder:
                         options["text_probe"] = probe
                         if brief_probe is not None and "prepared_query_observer" in supported:
                             options["prepared_query_observer"] = observe_query
-                if worker_input is not None and worker_input.feedback and "feedback_probes" in supported:
+                if feedback and "feedback_probes" in supported:
                     from llmcore.routing.context_manifest import (
                         PreparedFeedbackProbe,
                         prepared_text_identity,
@@ -574,8 +587,10 @@ class TraceRecorder:
 
                     options["feedback_probes"] = tuple(
                         PreparedFeedbackProbe(message, request, call, prepared_text_identity(key, content))
-                        for message, request, call, content in worker_input.feedback
+                        for message, request, call, content in feedback
                     )
+                    if foreground is not None:
+                        foreground_selected = len(feedback)
                 if worker_input is not None and self._worker_history and "history_probes" in supported:
                     options["history_probes"] = tuple(probe for _, probe in self._worker_history)
                 if self._context_key is not None or options:
@@ -597,6 +612,13 @@ class TraceRecorder:
                     fields["context_manifest"] = manifest_fields(manifest)
                 except (AttributeError, TypeError, ValueError):
                     pass  # Preserve attempt metadata even if optional evidence is malformed.
+                if foreground_selected and fields["phase"] == "adapter_entered":
+                    try:
+                        matches = adapter_feedback_matches(manifest, fields.get("messages"), foreground_selected)
+                        if matches is not None:
+                            fields["feedback_matches"] = matches
+                    except (AttributeError, TypeError, ValueError):
+                        pass
                 if feedback_count is not None and probe is not None and fields["phase"] == "adapter_entered":
                     try:
                         matches = worker_input_matches(
@@ -855,6 +877,16 @@ class TraceProjection:
             self.darwin_phases[attempt] = phase
         start_link = model_start_link(row, turn_bound=self.turn_id is not None)
         proposal_link(row, turn_bound=self.turn_id is not None)
+        if "feedback_basis" in row:
+            if self.worker is not None or not self.context_comparison or start_link is None or start_link["step"] < 1:
+                raise ValueError("Feedback basis requires an opted-in foreground request start")
+            basis = validate_feedback_basis(row["feedback_basis"], start_link["journal_seq"])
+            if type(row.get("feedback")) is not int or row["feedback"] != basis["count"] + 1:
+                raise ValueError("Prepared feedback count differs from its request envelope")
+        if "feedback_matches" in row and (
+            self.turn_id is None or self.worker is not None or not self.context_comparison or kind != "provider.observation"
+        ):
+            raise ValueError("Feedback matches require an opted-in foreground trace")
         if {"worker_input_basis", "worker_history_positions"} & row.keys():
             if self.worker is None or not self.context_comparison or start_link is None:
                 raise ValueError("Worker input basis requires an opted-in worker request start")
