@@ -12,7 +12,11 @@ from pathlib import Path
 
 from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION, pending_interactive_in
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_parent
-from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT
+from wairu.sessions.headless_compaction import (
+    HEADLESS_COMPACTION_EVENT,
+    ROLLING_COMPACTION_EVENTS,
+    WORKER_COMPACTION_EVENT,
+)
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
 from wairu.sessions.hooks import valid_hook_outcome
 from wairu.sessions.journal import (
@@ -86,6 +90,7 @@ _CODING_LABELS = {
     "feedback.offloaded": "Shell feedback offloaded",
     "context.pressure": "History compaction decision",
     HEADLESS_COMPACTION_EVENT: "Headless history compacted",
+    WORKER_COMPACTION_EVENT: "Worker history compacted",
     "context.retry.prepared": "Context retry prepared",
     "context.retry.stopped": "Context retry stopped",
     "approval.requested": "Approval requested",
@@ -309,11 +314,11 @@ def project_coding_timeline(rows, needed=()):
                 entry["original_attempt_sequence"] = source
                 if kind == "attempt.throttled_retry" and type(body.get("retry_at_ms")) is int:
                     entry["retry_at_ms"] = body["retry_at_ms"]
-        if kind in ("context.pressure", HEADLESS_COMPACTION_EVENT):
+        if kind in ("context.pressure", *ROLLING_COMPACTION_EVENTS):
             entry.update(context_pressure_fields(body))
         if kind == "attempt.started":
             pressure = body.get("pressure_sequence")
-            if type(pressure) is int and entries.get(pressure, {}).get("kind") in ("context.pressure", HEADLESS_COMPACTION_EVENT):
+            if type(pressure) is int and entries.get(pressure, {}).get("kind") in ("context.pressure", *ROLLING_COMPACTION_EVENTS):
                 entry["pressure_sequence"] = pressure
             retry_sequence = body.get("owner_retry_sequence")
             if type(retry_sequence) is int:
@@ -813,7 +818,7 @@ def format_timeline_entry(entry):
     if recall := entry.get("memory_recall"):
         detail = f" · {recall['retrieval_time_ms']:,} ms retrieval" if "retrieval_time_ms" in recall else ""
         lines.append(f"  Memory recall · {recall['status'].replace('_', ' ')} · {recall['selected_items']} items{detail}")
-    if entry["kind"] in ("context.pressure", HEADLESS_COMPACTION_EVENT):
+    if entry["kind"] in ("context.pressure", *ROLLING_COMPACTION_EVENTS):
         if "summary_outcome" in entry:
             lines.append(f"  Summary · {entry['summary_outcome'].replace('_', ' ')}")
         for field, label in (("watermark_tokens", "Watermark"), ("before_tokens", "Before"), ("after_tokens", "After")):

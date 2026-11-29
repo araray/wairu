@@ -13,7 +13,7 @@ from contextlib import contextmanager, redirect_stdout, suppress
 from functools import partial
 
 from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
-from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT
+from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT, WORKER_COMPACTION_EVENT
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.process_usage import recorded_shell_usage
@@ -307,6 +307,8 @@ class HeadlessJsonl:
             self._worker_stalls.pop(turn_id, None)
         elif kind == "context.pressure":
             self.emit("swarm.context.pressure", **origin, **context_pressure_fields(body))
+        elif kind == WORKER_COMPACTION_EVENT:
+            self.emit(f"swarm.{kind}", step=step, **origin, **context_pressure_fields(body))
         elif kind == "attempt.started":
             self._worker_requests[key] = at
             self.emit("swarm.model.started", step=step, **origin, **_context_links(body),

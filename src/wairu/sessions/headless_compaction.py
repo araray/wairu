@@ -1,9 +1,11 @@
-"""Compact settled headless history before a subsequent native request."""
+"""Compact settled history before a subsequent native tool request."""
 
 import asyncio
 import re
 
 HEADLESS_COMPACTION_EVENT = "context.headless_compacted"
+WORKER_COMPACTION_EVENT = "context.worker_compacted"
+ROLLING_COMPACTION_EVENTS = (HEADLESS_COMPACTION_EVENT, WORKER_COMPACTION_EVENT)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
@@ -24,9 +26,21 @@ def valid_headless_compaction_policy(policy):
             and all(type(value) is int and 0 < value < 2**53 for value in policy.values()))
 
 
-def valid_headless_cut(body, policy, previous):
+def worker_rolling_policy(opened):
+    policy = opened.get("compaction") or {}
+    if "rolling_threshold_tokens" in policy:
+        return {"threshold_tokens": policy["rolling_threshold_tokens"], "keep_recent": policy["keep_recent"]}
+    return None
+
+
+def valid_rolling_cut(body, policy, previous, *, worker=False):
     fields = {"step", "store", "source_ids", "source_digest", "text", "outcome", "watermark_tokens",
               "before_tokens", "after_tokens"}
+    if worker:
+        fields.add("retain_assignment")
+        if (type(body.get("retain_assignment")) is not bool
+                or ((previous or {}).get("retain_assignment") and not body["retain_assignment"])):
+            return False
     if body.keys() != fields or body["outcome"] != "compacted":
         return False
     before, after, watermark = (body[key] for key in ("before_tokens", "after_tokens", "watermark_tokens"))
@@ -44,7 +58,7 @@ def valid_headless_cut(body, policy, previous):
     )
 
 
-async def headless_compaction_options(client, receipts, step, request, options):
+async def rolling_compaction_options(client, receipts, step, request, options, policy, *, worker=False):
     """Bind a compacted prefix to this and later requests without rewriting saved history."""
     from llmcore.exceptions import LLMCoreError
 
@@ -54,10 +68,10 @@ async def headless_compaction_options(client, receipts, step, request, options):
 
     if not step:
         return options
-    current = receipts.headless_cut
+    current = receipts.rolling_cut
     store = storage_binding(client)
     if current and current["store"] != store:
-        raise UnsettledTurn("handoff_changed", "The headless compaction session store changed")
+        raise UnsettledTurn("handoff_changed", "The rolling compaction session store changed")
     if (
         options.get("required_tool_result_ids") and not receipts.context_retry
         and (receipts.provider_attempt or {}).get("step", -1) < step
@@ -66,18 +80,33 @@ async def headless_compaction_options(client, receipts, step, request, options):
         try:
             session = await client.get_session(receipts.opened["llmcore_session_id"])
         except LLMCoreError as exc:
-            raise UnsettledTurn("history_unavailable", "Could not read settled headless history for compaction") from exc
+            raise UnsettledTurn("history_unavailable", "Could not read settled history for rolling compaction") from exc
         if history_receipt(session.messages)["digest"] != receipts.steps[step - 1]["history"]:
-            raise UnsettledTurn("history_changed", "The settled headless history changed before compaction")
-        cut = await _prepare_cut(session, receipts.opened["headless_compaction"], current,
-                                 receipts.opened["prompt"], request, options)
+            raise UnsettledTurn("history_changed", "The settled history changed before rolling compaction")
+        cut = await _prepare_cut(session, policy, current, receipts.opened["prompt"], request, options, worker=worker)
         if cut is not None:
-            await receipts.add(HEADLESS_COMPACTION_EVENT, str(step), step=step, store=store, **cut)
-            current = receipts.headless_cut
-    return {**options, "history_handoff": _handoff(current)} if current else options
+            kind = WORKER_COMPACTION_EVENT if worker else HEADLESS_COMPACTION_EVENT
+            await receipts.add(kind, str(step), step=step, store=store, **cut)
+            current = receipts.rolling_cut
+    if current is None:
+        return options
+    prepared = {**options, "history_handoff": _handoff(current)}
+    if current.get("retain_assignment"):
+        from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
+
+        guidance = _assignment_guidance(options.get("request_guidance"), receipts.opened["prompt"])
+        if len(guidance.encode()) > MAX_GUIDANCE_BYTES:
+            raise UnsettledTurn("context_instructions_overflow", "The pinned worker assignment and guidance exceed the native limit")
+        prepared["request_guidance"] = guidance
+    return prepared
 
 
-async def _prepare_cut(session, policy, current, task, request, options):
+def _assignment_guidance(guidance, task):
+    assignment = f"Original worker assignment:\n{task}"
+    return f"{guidance}\n\n{assignment}" if guidance else assignment
+
+
+async def _prepare_cut(session, policy, current, task, request, options, *, worker=False):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, history_handoff_digest, resolve_history_handoff
     from llmcore.exceptions import ContextError
     from llmcore.models import Message, Role
@@ -85,42 +114,59 @@ async def _prepare_cut(session, policy, current, task, request, options):
 
     from wairu.sessions.coding_handoff import _handoff, _literal_extract, _select_sources
     from wairu.sessions.coding_receipts import UnsettledTurn
+    from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
     messages = session.messages
-    # Leave the original task, its attachments, and the latest assistant request in place.
-    start = next((index + 1 for index, msg in enumerate(messages) if msg.role == Role.USER and msg.content == task),
-                 len(messages))
+    task_positions = (index for index, msg in enumerate(messages)
+                      if msg.role == Role.USER and (msg.content == task or (
+                          worker and isinstance(msg.content, str) and msg.content.startswith(task + "\n\n")
+                      )))
+    task_index = max(task_positions, default=len(messages)) if worker else next(task_positions, len(messages))
+    base = options.get("history_handoff") if worker else None
+    try:
+        base_range = resolve_history_handoff(session, base) if base else None
+        active = resolve_history_handoff(session, _handoff(current)) if current else base_range
+    except ContextError as exc:
+        raise UnsettledTurn("handoff_changed", "The recorded history projection no longer matches the session") from exc
+    # Keep the task at its original position unless extending an earlier handoff.
+    start = base_range.start if base_range else task_index + 1
     covered, _, _ = _select_sources(messages[start:-1], policy["keep_recent"] - 1)
     ids = [message.id for message in covered]
-    old = current["source_ids"] if current else []
-    if len(ids) <= len(old) or ids[:len(old)] != old:
+    old = current["source_ids"] if current else list(base.source_message_ids) if base else []
+    if len(ids) <= len(old) or ids[:len(old)] != old or task_index == len(messages):
         return None
-    projected = messages
-    if current:
-        try:
-            previous = resolve_history_handoff(session, _handoff(current))
-        except ContextError as exc:
-            raise UnsettledTurn("handoff_changed", "The recorded headless compaction no longer matches the session") from exc
-        projected = [*messages[:previous.start], previous.message, *messages[previous.end:]]
+    projected = [*messages[:active.start], active.message, *messages[active.end:]] if active else messages
     # The assistant declaration in extras repeats the last saved assistant message.
     feedback = options["extra_messages"][1:]
     guidance = options.get("request_guidance")
-    query = Message(role=Role.USER, content=f"{guidance}\n\n{request}" if guidance else request)
+    retain_assignment = bool(worker and start <= task_index < start + len(covered))
+    before_guidance = _assignment_guidance(guidance, task) if (current or {}).get("retain_assignment") else guidance
+    after_guidance = _assignment_guidance(guidance, task) if retain_assignment else guidance
+    if retain_assignment and len(after_guidance.encode()) > MAX_GUIDANCE_BYTES:
+        return None
     counter = LocalMessageCounter()
-    before = await counter.count_message_tokens([*projected, *feedback, query])
+    before = await counter.count_message_tokens([*projected, *feedback,
+        Message(role=Role.USER, content=f"{before_guidance}\n\n{request}" if before_guidance else request),
+    ])
     threshold = policy["threshold_tokens"]
     if before < threshold:
         return None
     try:
+        prefix = base.text + "\n\n" if base else ""
         text, _ = await asyncio.to_thread(
-            _literal_extract, covered, MAX_HANDOFF_BYTES, head_chars=96, tail_chars=192, native_calls=True,
+            _literal_extract, covered[len(base.source_message_ids):] if base else covered,
+            MAX_HANDOFF_BYTES - len(prefix.encode()), head_chars=96, tail_chars=192, native_calls=True,
+            worker_evidence=worker,
         )
-        cut = {"source_ids": ids, "source_digest": history_handoff_digest(covered), "text": text}
+        cut = {"source_ids": ids, "source_digest": history_handoff_digest(covered), "text": prefix + text}
+        if worker:
+            cut["retain_assignment"] = retain_assignment
         candidate = resolve_history_handoff(session, _handoff(cut))
     except (ValueError, ContextError):
         return None
     after = await counter.count_message_tokens([
-        *messages[:candidate.start], candidate.message, *messages[candidate.end:], *feedback, query,
+        *messages[:candidate.start], candidate.message, *messages[candidate.end:], *feedback,
+        Message(role=Role.USER, content=f"{after_guidance}\n\n{request}" if after_guidance else request),
     ])
     if after >= before:
         return None

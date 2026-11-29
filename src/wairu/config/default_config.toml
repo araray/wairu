@@ -326,6 +326,7 @@ warn_usd = 0.0
 # auto = "model"         # or "literal" for a local, extractive handoff
 # threshold = 0.8
 # keep_recent = 8
+# rolling_threshold_tokens = 12000  # also compact settled exchanges within a recorded worker turn
 # summary_route = "review-deepseek:deepseek-chat"
 # summary_budget = "<workspace-budget-id>"
 

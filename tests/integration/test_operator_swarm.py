@@ -456,6 +456,135 @@ def test_operator_swarm_uses_one_named_key_and_indexes_worker_transports(tmp_pat
         assert any(path == "/selected/v1/chat/completions" for path, _ in auth[before:])
 
 
+@pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])
+def test_worker_rolling_compaction_recovers_the_published_cut(tmp_path, guarded):
+    from benchmarks import replacement
+
+    from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
+    from wairu.sessions.swarm_timeline import read_swarm_tool_receipt
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    old_line = "earlier large evidence " * 650
+    (workspace / "old.txt").write_text(old_line + "\n")
+    (workspace / "current.txt").write_text("current evidence\n")
+    task = "Inspect both evidence files."
+    follow_task = "Check the source again using fresh line reads."
+
+    class Review(DirectReviews):
+        following = False
+
+        def answer(self, body):
+            messages = body["messages"]
+            if self.following:
+                return self.answer_follow(messages)
+            assert sum(row["content"] == f"Task: {task}" for row in messages if row["role"] == "user") == 1
+            if feedback := replacement.native_feedback(messages, "current-read"):
+                assert json.loads(feedback[-1][1])["lines"] == ["1|current evidence"]
+                assert not replacement.native_feedback(messages, "old-read")
+                self.handoff, = [row["content"] for row in messages if row["role"] == "assistant"
+                                 and (row["content"] or "").startswith("Handoff from settled conversation history")]
+                assert old_line not in self.handoff and '"result_for":"old-read"' in self.handoff
+                return "Verified the two evidence files. GOAL_COMPLETE"
+            if feedback := replacement.native_feedback(messages, "old-read"):
+                assert json.loads(feedback[-1][1])["lines"] == ["1|" + old_line]
+                return "current-read", "read_file_lines", {"path": "current.txt", "limit": 1}
+            return "old-read", "read_file_lines", {"path": "old.txt", "limit": 1}
+
+        def answer_follow(self, messages):
+            handoff, = [row["content"] for row in messages if row["role"] == "assistant"
+                        and (row["content"] or "").startswith("Handoff from settled conversation history")]
+            if feedback := replacement.native_feedback(messages, "follow-current"):
+                assert json.loads(feedback[-1][1])["lines"] == ["1|current evidence"]
+                assert not replacement.native_feedback(messages, "follow-large")
+                assert handoff.startswith(self.original_handoff + "\n\n")
+                assert '"result_for":"follow-large"' in handoff
+                assert "Original worker assignment:\n" in messages[-1]["content"]
+                assert follow_task in messages[-1]["content"]
+                return "Verified the sources again. GOAL_COMPLETE"
+            if feedback := replacement.native_feedback(messages, "follow-large"):
+                assert json.loads(feedback[-1][1])["lines"] == ["1|" + old_line]
+                return "follow-current", "read_file_lines", {"path": "current.txt", "limit": 1}
+            assert not replacement.native_feedback(messages, "old-read") and follow_task in messages[-1]["content"]
+            self.original_handoff = handoff
+            return "follow-large", "read_file_lines", {"path": "old.txt", "limit": 1}
+
+    crash = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop_after_cut(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == WORKER_COMPACTION_EVENT:
+        os._exit(74)
+
+RecordedWorkerTurn.add = stop_after_cut
+main()
+"""
+    script = Review(False)
+    with replacement.serve(script) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        original = profile.read_text() + '\n[wairu.swarm_compaction]\nauto="literal"\nkeep_recent=2\n'
+        profile.write_text(original + "rolling_threshold_tokens=1500\n")
+        common = [*flags[:2], "swarm"]
+        entry = Path(sys.executable).with_name("wairu")
+        budget = []
+        if guarded:
+            code, expired, output, error = replacement.invoke(
+                entry, [*flags[:2], "budget", "create", "--usd", "1", "--max-output-tokens", "320"], env, workspace, 35,
+            )
+            assert code == 0 and not expired, error
+            budget = ["--budget", json.loads(output)["budget_id"]]
+        launched = replacement.invoke(
+            sys.executable, ["-B", "-c", crash, *common, "run", "--task", task, "--model", f"deepseek:{replacement.MODEL}",
+                             *budget],
+            env, workspace, 40,
+        )
+        assert launched[0] == 74 and not launched[1], (launched[3], script.failures)
+        assert len(script.requests) == 2
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        [turn] = journal.streams(str(workspace), "swarm-turn")
+        [cut] = [row for row in journal.replay(str(workspace), "swarm-turn", turn["id"])
+                 if row["kind"] == WORKER_COMPACTION_EVENT]
+        assert cut["body"]["step"] == 2 and not cut["body"]["retain_assignment"]
+        profile.write_text(original + "rolling_threshold_tokens=90000\n")
+        trace_dir = tmp_path / "worker-traces"
+        command = ["resume", batch["id"], "--generation", "1", "--member", "1", "--trace-dir", str(trace_dir)]
+        code, expired, output, error = replacement.invoke(entry, [*common, *command], env, workspace, 40)
+        assert code == 0 and not expired, (error, script.failures)
+        resumed = json.loads(output)
+        assert resumed["state"] == "completed" and len(script.requests) == 3
+        assert script.handoff == cut["body"]["text"] and not script.failures
+        assert cut["body"]["after_tokens"] < cut["body"]["watermark_tokens"] < cut["body"]["before_tokens"]
+        rows = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))
+        assert [row["seq"] for row in rows if row["kind"] == WORKER_COMPACTION_EVENT] == [cut["seq"]]
+        assert [row["body"]["pressure_sequence"] for row in rows if row["kind"] == "attempt.started"][-1] == cut["seq"]
+        old_result = next(row for row in rows if row["kind"] == "tool.result")
+        coordinate = (journal, str(workspace), batch["id"], turn["id"], old_result["seq"])
+        original_read = read_swarm_tool_receipt(*coordinate, output=True, limit=12_000)
+        assert original_read["tool"] == "read_file_lines"
+        page = original_read["output"]
+        rest = read_swarm_tool_receipt(*coordinate, output=True, offset=page["next_offset"])["output"]
+        assert json.loads(page["text"] + rest["text"])["result"]["lines"] == ["1|" + old_line]
+        code, expired, output, error = replacement.invoke(entry, [*common, "timeline", batch["id"]], env, workspace, 40)
+        assert code == 0 and not expired, error
+        timeline = json.loads(output)["worker_events"]
+        [projected] = [row for row in timeline if row["kind"] == WORKER_COMPACTION_EVENT]
+        assert projected["sequence"] == cut["seq"] and projected["after_tokens"] == cut["body"]["after_tokens"]
+        assert script.handoff not in output.decode()
+        script.following = True
+        profile.write_text(original + "threshold=0.001\nrolling_threshold_tokens=1500\n")
+        follow = ["follow", resumed["members"][0]["agent_id"], follow_task]
+        code, expired, output, error = replacement.invoke(entry, [*common, *follow], env, workspace, 40)
+        assert code == 0 and not expired, (error, script.failures)
+        assert json.loads(output)["state"] == "completed" and len(script.requests) == 6 and not script.failures
+
+
 @pytest.mark.parametrize("interrupted", [False, True], ids=["settled", "owner-killed"])
 def test_installed_watch_observes_buffered_worker_and_reports_owner_loss(tmp_path, interrupted):
     from benchmarks import replacement

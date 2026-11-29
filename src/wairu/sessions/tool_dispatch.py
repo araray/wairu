@@ -3669,6 +3669,7 @@ class ToolDispatcher:
             raise SavedAnswerNeedsReview
         from wairu.sessions.recorded_provider import record_provider_outcomes
         from wairu.sessions.recorded_throttle import ThrottleProbe, can_observe_direct_throttle, wait_for_throttle_retry
+        from wairu.sessions.headless_compaction import rolling_compaction_options, worker_rolling_policy
 
         if receipts.headless_task_context:
             if not supports_request_guidance(self._llmcore):
@@ -3710,13 +3711,14 @@ class ToolDispatcher:
             options = self._project_feedback(options, offloaded["feedback"])
             if self._recorder:
                 self._recorder.receipt("feedback.offloaded", offloaded["sequence"])
-        if receipts.opened.get("headless_compaction"):
+        if policy := receipts.opened.get("headless_compaction"):
             from wairu.sessions.coding_handoff import supports_handoff
-            from wairu.sessions.headless_compaction import headless_compaction_options
 
             if not self.supports_planning() or not supports_handoff(self._llmcore):
                 raise UnsettledTurn("context_recovery_unavailable", "Headless compaction needs native tool feedback and handoffs")
-            options = await headless_compaction_options(self._llmcore, receipts, step, request_text, options)
+            options = await rolling_compaction_options(self._llmcore, receipts, step, request_text, options, policy)
+        worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
+        worker_compaction = worker_rolling_policy(receipts.opened) if worker_turn else None
         refusal = None
         reactive = receipts.reactive_context
         if reactive:
@@ -3788,6 +3790,10 @@ class ToolDispatcher:
                 if prior_guidance := prepared_options.get("request_guidance"):
                     guidance = f"{prior_guidance}\n\n{guidance}"
                 prepared_options = {**prepared_options, "request_guidance": guidance}
+            if worker_compaction:
+                prepared_options = await rolling_compaction_options(
+                    self._llmcore, receipts, step, attempt_text, prepared_options, worker_compaction, worker=True,
+                )
             if reactive:
                 input_options = prepared_options if receipts.steering_enabled or reviews is not None else options
                 request = request_fingerprint(request_text, runtime_digest, input_options)
@@ -3805,7 +3811,7 @@ class ToolDispatcher:
                 prepared_options = self._project_feedback(prepared_options, feedback)
             retry_sequence = retry["sequence"] if retry else None
             attempt = receipts.attempt_key(step)
-            pressure = receipts.context_pressure or getattr(receipts, "headless_cut", None)
+            pressure = receipts.rolling_cut or receipts.context_pressure
             pressure_sequence = pressure["sequence"] if pressure else None
             initial = await self._initial_provider_input(receipts) if step == 0 else None
             retired = (receipts.provider_attempt or {}).get("completion") if owner_retry else None
@@ -3821,7 +3827,6 @@ class ToolDispatcher:
             )
             if completion is None:
                 self._tool_proposal_validator = None
-            worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
             if (receipts.budget_id or worker_turn) and completion is None:
                 raise UnsettledTurn("contract_changed", "Recorded workers and budgeted coding require a saved input pin")
             if (receipts.headless_context or receipts.opened.get("headless_compaction")) and completion is None:
@@ -3856,7 +3861,8 @@ class ToolDispatcher:
                 )
             ) else None
             ancestry = None
-            if self._recorder and self._recorder.captures_ancestry and prepared_options.get("history_handoff") is not None:
+            if (self._recorder and self._recorder.captures_ancestry and prepared_options.get("history_handoff") is not None
+                    and not (worker_turn and receipts.rolling_cut)):
                 ancestry = await asyncio.to_thread(self._recorder.capture_ancestry, receipts)
             traced_inputs = None
             traced_feedback = None
@@ -4296,6 +4302,8 @@ class ToolDispatcher:
             "route": [options.get("provider"), options.get("model")],
             "config": config,
             "handoff": receipts.active_handoff,
+            **({"rolling_cut": contract_digest(receipts.rolling_cut)}
+               if isinstance(receipts, RecordedWorkerTurn) and receipts.rolling_cut else {}),
             "context_retry": (receipts.context_retry or {}).get("sequence"),
         })
 

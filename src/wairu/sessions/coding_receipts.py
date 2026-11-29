@@ -27,9 +27,11 @@ from wairu.sessions.context_observation import valid_context_observation
 from wairu.sessions.editor_edit import valid_editor_apply
 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR_TOOL
 from wairu.sessions.headless_compaction import (
-    HEADLESS_COMPACTION_EVENT,
+    ROLLING_COMPACTION_EVENTS,
+    WORKER_COMPACTION_EVENT,
     valid_headless_compaction_policy,
-    valid_headless_cut,
+    valid_rolling_cut,
+    worker_rolling_policy,
 )
 from wairu.sessions.headless_prompt import (
     HEADLESS_COMPACT_PROMPT_VERSIONS,
@@ -546,7 +548,7 @@ class CodingReceipts(JournalWriter):
         self.context_retry: dict[str, Any] | None = None
         self.context_retry_stop: dict[str, Any] | None = None
         self.headless_context_binding: dict[str, Any] | None = None
-        self.headless_cut: dict[str, Any] | None = None
+        self.rolling_cut: dict[str, Any] | None = None
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
         reviewed_decision = kind == "approval.decided" and self.opened.get("headless_review") and "request_id" in body
@@ -1080,7 +1082,7 @@ class CodingReceipts(JournalWriter):
             if self.headless_context and (not self.headless_context_binding or not body.get("completion")):
                 raise ValueError("Headless context recovery requires a pinned native completion")
             if self.opened.get("headless_compaction") and (
-                not body.get("completion") or body.get("pressure_sequence") != (self.headless_cut or {}).get("sequence")
+                not body.get("completion") or body.get("pressure_sequence") != (self.rolling_cut or {}).get("sequence")
             ):
                 raise ValueError("The headless model request did not bind its compaction state and saved input")
             self._check_question_boundary(body)
@@ -1171,7 +1173,8 @@ class CodingReceipts(JournalWriter):
                         or inventory["runtime"] != body.get("completion", {}).get("runtime", inventory["runtime"])):
                     raise ValueError("Invalid saved tool inventory")
             if self.opened.get("compaction") and (
-                not self.context_pressure or body.get("pressure_sequence") != self.context_pressure["sequence"]
+                not self.context_pressure
+                or body.get("pressure_sequence") != (self.rolling_cut or self.context_pressure)["sequence"]
             ):
                 raise ValueError("The model step did not bind the recorded context decision")
             if self.tracks_file_instructions and body.get("instruction_sequence") != self.instruction_sequence:
@@ -1302,7 +1305,7 @@ class CodingReceipts(JournalWriter):
             attempt = self.provider_attempt or {}
             options = self.opened.get("options", {})
             valid_source = (
-                source is None or (source == "history_handoff" and self.active_handoff)
+                source is None or (source == "history_handoff" and (self.active_handoff or self.rolling_cut))
                 or (source == "inline_images" and step == 0 and (
                     options.get("attachment_references") or (
                         (self.image_limits or options.get("require_attachments")) and options.get("attachments")
@@ -1312,7 +1315,8 @@ class CodingReceipts(JournalWriter):
                     self.opened.get("workspace_instructions")
                     or (attempt.get("review_notices") or {}).get("records")
                     or (self.stream_category == "swarm-turn" and (
-                        attempt.get("guarded_input") or "send_peer_message" in (attempt.get("peer_input") or {}).get("tools", ())
+                        attempt.get("guarded_input") or (self.rolling_cut or {}).get("retain_assignment")
+                        or "send_peer_message" in (attempt.get("peer_input") or {}).get("tools", ())
                     ))
                 ))
             )
@@ -1356,19 +1360,21 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded automatic compaction decision")
             self.context_pressure = {**body, "sequence": sequence}
-        elif kind == HEADLESS_COMPACTION_EVENT:
-            policy = self.opened.get("headless_compaction")
+        elif kind in ROLLING_COMPACTION_EVENTS:
+            worker = kind == WORKER_COMPACTION_EVENT
+            policy = worker_rolling_policy(self.opened) if worker else self.opened.get("headless_compaction")
             step = body.get("step")
             prior = self.steps.get(step - 1) if type(step) is int else None
             if (
-                not policy or not prior or self.inflight is not None or self.closed or self.cancelled or self.context_retry
+                worker != (self.stream_category == "swarm-turn") or (worker and self.context_pressure is None)
+                or not policy or not prior or self.inflight is not None or self.closed or self.cancelled or self.context_retry
                 or (self.provider_attempt or {}).get("step", -1) >= step
-                or (self.headless_cut or {}).get("step", -1) >= step
+                or (self.rolling_cut or {}).get("step", -1) >= step
                 or not prior["calls"] or any(self.call_key(step - 1, call["id"]) not in self.results for call in prior["calls"])
-                or not valid_headless_cut(body, policy, self.headless_cut)
+                or not valid_rolling_cut(body, policy, self.rolling_cut, worker=worker)
             ):
-                raise ValueError("Invalid headless context compaction receipt")
-            self.headless_cut = {**body, "sequence": sequence}
+                raise ValueError("Invalid rolling context compaction receipt")
+            self.rolling_cut = {**body, "sequence": sequence}
         elif kind == "feedback.offloaded":
             step, projected = body.get("step"), body.get("feedback")
             original_bytes, projected_bytes = body.get("original_bytes"), body.get("projected_bytes")

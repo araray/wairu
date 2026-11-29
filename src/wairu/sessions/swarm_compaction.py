@@ -11,6 +11,11 @@ HISTORICAL_EVIDENCE = 1
 
 def _base_policy(settings):
     policy = compaction_policy(settings)
+    if "rolling_threshold_tokens" in settings:
+        threshold = settings["rolling_threshold_tokens"]
+        if policy is None or type(threshold) is not int or not 0 < threshold < 2**53:
+            raise ValueError("Swarm rolling compaction needs an automatic mode and a positive token threshold")
+        policy["rolling_threshold_tokens"] = threshold
     if policy is not None and (policy.get("reactive") or (policy["auto"] == "model" and not policy.get("summary_budget"))):
         raise ValueError("Swarm compaction is proactive and model mode needs an explicit summary budget")
     return policy
