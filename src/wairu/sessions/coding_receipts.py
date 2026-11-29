@@ -105,7 +105,8 @@ from wairu.sessions.tool_outcomes import (
     ORDERED_READ_CYCLE_POLICY, REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
     TOOL_REJECTED, TOOL_STALLED, UNCHANGED_READ_TOOL_FAILURE_POLICY, local_read_round, repeated_local_reads,
-    TOOL_SYNTHESIS_EMPTY, compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
+    TOOL_SYNTHESIS_EMPTY, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
+    compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
     max_output_tokens_from_config, output_limited_answer, shell_result_summary, stalled_tool_response,
     tool_error_summary, tool_failure, tool_outcome_ok, valid_tool_proposal_issue,
 )
@@ -573,11 +574,13 @@ class CodingReceipts(JournalWriter):
                 or body.get("repeated_tool_failure") not in REPEATED_TOOL_FAILURE_POLICIES
             ):
                 raise ValueError("Invalid headless tool stall policy")
-            if "tool_limit_synthesis" in body and (
-                self.stream_category != "coding" or type(body["tool_limit_synthesis"]) is not int
-                or body["tool_limit_synthesis"] not in TOOL_LIMIT_SYNTHESIS_POLICIES
-            ):
-                raise ValueError("Unsupported tool limit synthesis policy")
+            if "tool_limit_synthesis" in body:
+                policy = body["tool_limit_synthesis"]
+                supported = (WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,) if self.stream_category == "swarm-turn" else (
+                    TOOL_LIMIT_SYNTHESIS_POLICIES if self.stream_category == "coding" else ()
+                )
+                if type(policy) is not int or policy not in supported:
+                    raise ValueError("Unsupported tool limit synthesis policy")
             if "repeated_tool_failure" in body and (
                 type(body["repeated_tool_failure"]) is not int
                 or body["repeated_tool_failure"] not in REPEATED_TOOL_FAILURE_POLICIES
@@ -1412,7 +1415,7 @@ class CodingReceipts(JournalWriter):
                 if body["step"] != self.check_reminder_step or rest or not matches_verifier_call(call, self.opened["required_check"]):
                     raise ValueError("A required-check reminder can only admit its exact verifier")
             if (("max_tool_rounds" in self.opened or self.opened.get("tool_limit_synthesis"))
-                    and body["calls"] and body["step"] >= self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)):
+                    and body["calls"] and body["step"] >= self.tool_round_limit):
                 raise ValueError("A coding turn cannot admit tools beyond its recorded round limit")
             if "model_usage" in body and (
                 self.stream_category not in {"coding", "swarm-turn"} or not valid_model_usage(body["model_usage"])
@@ -1473,7 +1476,7 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid recorded tool proposal diagnosis")
                 if rejected["reason"] == HOST_TOOL_REJECTION:
                     policy = self.opened.get("host_tool_validation")
-                    limit = self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
+                    limit = self.tool_round_limit
                     if not policy or (rejected["repair"] and (
                         policy not in FLAT_TOOL_REPAIR_POLICIES or step + 1 >= limit
                     )):
@@ -2644,10 +2647,16 @@ class CodingReceipts(JournalWriter):
         return self.response_repair is not None and step == self.response_repair["step"]
 
     @property
+    def tool_round_limit(self) -> int:
+        if self.stream_category == "swarm-turn":
+            return self.opened["rounds"]
+        return self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
+
+    @property
     def tool_round_limit_reached(self) -> int | None:
         if not self.opened.get("tool_limit_synthesis"):
             return None
-        limit = self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
+        limit = self.tool_round_limit
         calls = self.steps.get(limit - 1, {}).get("calls", [])
         if calls and all(self.call_key(limit - 1, call["id"]) in self.results for call in calls):
             return limit
@@ -2655,7 +2664,8 @@ class CodingReceipts(JournalWriter):
 
     @property
     def empty_synthesis_limit(self) -> int | None:
-        if self.response_schema is None and self.opened.get("tool_limit_synthesis") == TOOL_LIMIT_SYNTHESIS_POLICY:
+        policy = self.opened.get("tool_limit_synthesis")
+        if self.response_schema is None and policy in (TOOL_LIMIT_SYNTHESIS_POLICY, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY):
             return self.tool_round_limit_reached
         return None
 
@@ -2672,7 +2682,10 @@ class CodingReceipts(JournalWriter):
         if not output_redraft and empty_limit is None:
             return None
         for number, step in self.steps.items():
-            if prompt := final_redraft_prompt(step, output_redraft=output_redraft, empty_limit=empty_limit):
+            if prompt := final_redraft_prompt(
+                step, output_redraft=output_redraft, empty_limit=empty_limit,
+                worker=self.opened.get("tool_limit_synthesis") == WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
+            ):
                 return number + 1, prompt
         return None
 

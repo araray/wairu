@@ -761,6 +761,7 @@ class SubagentRunner:
                         response_text=receipts.closed["response"],
                         tools_executed=[entry["result"] for entry in receipts.results.values() if entry["executed"]],
                         tool_stop=receipts.closed.get("tool_stop"),
+                        tool_round_limit_reached=receipts.closed.get("tool_round_limit_reached"),
                     ), receipts.closed["output_pin"])
             else:
                 pin = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
@@ -782,7 +783,9 @@ class SubagentRunner:
                     )
                 output = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
                 await receipts.add("turn.closed", "", response=result.response_text, output_pin=output,
-                                   **({"tool_stop": result.tool_stop} if result.tool_stop else {}))
+                                   **({"tool_stop": result.tool_stop} if result.tool_stop else {}),
+                                   **({"tool_round_limit_reached": reached}
+                                      if (reached := receipts.tool_round_limit_reached) is not None else {}))
             return result, output
 
     async def _ensure_session(self, child_session_id: str) -> None:

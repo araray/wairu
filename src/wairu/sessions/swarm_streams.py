@@ -38,7 +38,11 @@ from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads
 from wairu.sessions.swarm_retry import parent_retry_admission
 from wairu.sessions.swarm_routes import WorkerRoute
 from wairu.sessions.swarm_worktrees import WorkerCheckout
-from wairu.sessions.tool_outcomes import HOST_TOOL_VALIDATION_POLICY, REPEATED_TOOL_FAILURE_POLICY
+from wairu.sessions.tool_outcomes import (
+    HOST_TOOL_VALIDATION_POLICY,
+    REPEATED_TOOL_FAILURE_POLICY,
+    WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
+)
 from wairu.sessions.turn_steering import SteeringAdvanced
 from wairu.sessions.worktree_retirement import require_active_assignment
 
@@ -258,6 +262,7 @@ class RecordedWorkerTurn(CodingReceipts):
         if kind == "turn.opened":
             if (
                 body.get("version") != self._receipt_version() or body.get("pool_name") != (pool.name if pool else None)
+                or type(body.get("rounds")) is not int or body["rounds"] <= 0
                 or body.get("budget_id") != self.worker.budget
                 or body.get("llmcore_session_id") != self.worker.session
                 or body.get("worker") != self._identity()
@@ -288,6 +293,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 or len(set(feedback)) != len(feedback)
             ):
                 raise ValueError("Invalid guarded worker attempt scope")
+            if body.get("worker_synthesis") != self.synthesis_phase(body["step"]):
+                raise ValueError("The request differs from the saved worker synthesis boundary")
             if self.worker.steering:
                 if (
                     not self._valid_input(body["step"], steering)
@@ -328,6 +335,14 @@ class RecordedWorkerTurn(CodingReceipts):
     def _identity(self) -> dict:
         checkout = self.worker.checkout
         return self.worker.turn_identity(self.iteration, checkout.binding if checkout else None)
+
+    def synthesis_phase(self, step):
+        if self.opened.get("tool_limit_synthesis") == WORKER_TOOL_LIMIT_SYNTHESIS_POLICY and not self.tool_stall:
+            if step == self.tool_round_limit_reached:
+                return "tool_limit"
+            if self.is_final_redraft(step):
+                return "empty_reply_redraft"
+        return None
 
     def trace_scope(self) -> dict:
         return {
@@ -395,6 +410,7 @@ class RecordedWorkerTurn(CodingReceipts):
             "turn.opened", "", version=self._receipt_version(),
             repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
             host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
+            tool_limit_synthesis=WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
             **({"budget_id": self.worker.budget} if self.worker.guarded else {}),
             llmcore_session_id=self.worker.session, worker=self._identity(),
             **({"pool_name": pool.name} if pool else {}),
@@ -410,6 +426,8 @@ class RecordedWorkerTurn(CodingReceipts):
     async def add(self, kind, key, *, before_insert=None, **body):
         if kind == "attempt.started":
             body["worker_generation"] = self.worker.generation
+            if phase := self.synthesis_phase(body["step"]):
+                body["worker_synthesis"] = phase
 
         def authorize(db):
             self.worker.require_current(db)

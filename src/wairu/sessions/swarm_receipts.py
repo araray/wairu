@@ -37,6 +37,7 @@ from wairu.sessions.swarm_peers import enable_peers, peer_grant, peer_revoked
 from wairu.sessions.swarm_presets import manifest_worker_profiles
 from wairu.sessions.swarm_reads import read_counts
 from wairu.sessions.swarm_retry import (
+    SAVED_SYNTHESIS,
     SAVED_TOOL_REQUEST,
     admit_retry,
     resumed_fresh_members,
@@ -412,7 +413,7 @@ def _mark_worker_pre_dispatch(journal, workspace, batch, opened, members, source
                 member["dispatch_state"] = "before_first_request"
 
 
-def _saved_reader_request(db, worker):
+def _saved_worker_boundary(db, worker):
     for iteration in count():
         turn = worker.turn(iteration)
         last = db.execute(
@@ -421,25 +422,29 @@ def _saved_reader_request(db, worker):
             (turn.id, worker.workspace, worker.parent),
         ).fetchone()
         if last is None:
-            return False
+            return None
         if last["kind"] == "turn.closed":
             continue
         try:
             turn.load_in(db)
         except (KeyError, TypeError, ValueError):
-            return False
+            return None
         if (turn.closed or turn.inflight is not None or turn.pending_provider_retry
                 or turn.cancelled or turn.archive_request or turn.context_retry_stop or not turn.steps):
-            return False
+            return None
         step = max(turn.steps)
+        if turn.synthesis_phase(step + 1) == "empty_reply_redraft":
+            return SAVED_SYNTHESIS
         keys = [
             turn.call_key(step, call["id"]) for call in turn.steps[step]["calls"]
             if call["name"] in WORKER_REPEATABLE_READS
         ]
         started = [turn.effects[key].get("proof") for key in keys if key in turn.effects]
-        return len(keys) == len(turn.steps[step]["calls"]) and bool(started) and all(
+        if len(keys) == len(turn.steps[step]["calls"]) and started and all(
             proof == {"local_read": True} for proof in started
-        )
+        ):
+            return SAVED_TOOL_REQUEST
+        return None
 
 
 def _mark_saved_worker_requests(journal, workspace, batch, opened, members, routes, source_count, compaction):
@@ -455,8 +460,8 @@ def _mark_saved_worker_requests(journal, workspace, batch, opened, members, rout
                 forked=bool(opened.get("fork")) or ordinal <= source_count,
                 compaction=compaction, steering=opened.get("steering") == 1,
             )
-            if _saved_reader_request(db, worker):
-                member["dispatch_state"] = SAVED_TOOL_REQUEST
+            if boundary := _saved_worker_boundary(db, worker):
+                member["dispatch_state"] = boundary
 
 
 def _guarded_peer_protocol(body: dict[str, Any]) -> int | None:

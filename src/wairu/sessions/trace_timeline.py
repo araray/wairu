@@ -36,6 +36,7 @@ from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION,
     TOOL_READ_CYCLE_STALLED,
     TOOL_READ_STALLED,
+    TOOL_SYNTHESIS_EMPTY,
     format_tool_proposal_issue,
     shell_detached,
     shell_exit_details,
@@ -298,8 +299,13 @@ def project_coding_timeline(rows, needed=()):
             state = body.get("state")
             if isinstance(state, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,47}", state):
                 entry["recovery_state"] = state
-        elif kind == "turn.closed" and body.get("output_truncated") is True:
-            entry["outcome"] = "answer incomplete"
+        elif kind == "turn.closed":
+            if type(limit := body.get("tool_round_limit_reached")) is int and limit > 0:
+                entry["tool_round_limit_reached"] = limit
+            if body.get("output_truncated") is True:
+                entry["outcome"] = "answer incomplete"
+            if body.get("tool_stop") == TOOL_SYNTHESIS_EMPTY:
+                entry["outcome"] = "final reply remained empty"
         elif kind == "tools.stalled":
             if body.get("reason") == TOOL_READ_STALLED:
                 entry["stall_reason"] = TOOL_READ_STALLED
@@ -317,6 +323,8 @@ def project_coding_timeline(rows, needed=()):
         if kind in ("context.pressure", *ROLLING_COMPACTION_EVENTS):
             entry.update(context_pressure_fields(body))
         if kind == "attempt.started":
+            if body.get("worker_synthesis") in ("tool_limit", "empty_reply_redraft"):
+                entry["worker_synthesis"] = body["worker_synthesis"]
             pressure = body.get("pressure_sequence")
             if type(pressure) is int and entries.get(pressure, {}).get("kind") in ("context.pressure", *ROLLING_COMPACTION_EVENTS):
                 entry["pressure_sequence"] = pressure
@@ -782,6 +790,8 @@ def format_timeline_entry(entry):
         label += " · correction scheduled" if rejected["repair"] else " · turn stopped"
     if entry["kind"] == "attempt.context_rejected" and entry.get("request_not_sent") is True:
         label = "Native image limit before send"
+    if phase := entry.get("worker_synthesis"):
+        label = "Tools-disabled final answer" if phase == "tool_limit" else "Redraft empty final reply"
     title = f"Journal #{entry['sequence']} · {label}"
     for key, label in (("step", "step "), ("invocation", "call "), ("tool", ""), ("outcome", ""), ("error_code", "")):
         if key in entry:
@@ -793,6 +803,8 @@ def format_timeline_entry(entry):
     if "exit_code" in entry:
         title += f" · shell exit {entry['exit_code']}" + (" · timed out" if entry["timed_out"] else "")
     lines = [title]
+    if limit := entry.get("tool_round_limit_reached"):
+        lines.append(f"  Reached the {limit}-round tool limit.")
     if rejected and (issue := rejected.get("issue")):
         lines.append("  " + format_tool_proposal_issue(issue))
     if hook := entry.get("hook"):

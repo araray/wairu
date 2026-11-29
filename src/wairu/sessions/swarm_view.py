@@ -18,6 +18,7 @@ from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_peer_groups import read_peer_group
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
+    SAVED_SYNTHESIS,
     SAVED_TOOL_REQUEST,
     batch_retries,
     coordinator_available,
@@ -31,6 +32,7 @@ SWARM_RESULT_READ = "swarm.result.page"
 _RESULT_SCHEMA = "wairu.swarm.result.page.v1"
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _RESULT_PAGE_CHARS = 1800
+_SAVED_BOUNDARIES = {SAVED_TOOL_REQUEST: "saved tool request", SAVED_SYNTHESIS: "final answer pending"}
 SWARM_BATCH_PAGE_SIZE = 24
 
 
@@ -139,7 +141,7 @@ def format_swarm_progress(roster: dict) -> str:
         if pending and member.get("generation", 1) != generation:
             state = "unconfirmed"
         elif state == "started" and roster.get("state", "open") != "open":
-            state = "saved tool request" if member.get("dispatch_state") == SAVED_TOOL_REQUEST else "unconfirmed"
+            state = _SAVED_BOUNDARIES.get(member.get("dispatch_state"), "unconfirmed")
         elif state == "started" and member.get("ordinal") in activity:
             phase, _ = activity[member["ordinal"]]
             if phase != "request active":
@@ -158,7 +160,7 @@ def format_swarm_progress(roster: dict) -> str:
         (states["waiting for provider"], "waiting for provider"),
         (states["provider cooldown"], "in provider cooldown"),
         (states["dispatch held"], "held before dispatch"),
-        (states["queued"] + states["saved tool request"], "queued"),
+        (states["queued"] + sum(states[label] for label in _SAVED_BOUNDARIES.values()), "queued"),
         (states["stop_requested"], "stopping"),
         (states["failed"], "failed"),
         (states["timed_out"], "timed out"),
@@ -770,7 +772,7 @@ def project_swarm_view(batch, roster):
         display = state
         phase, route_detail, worker_detail = None, "", ""
         if state == "started" and (attempt != generation or roster["state"] != "open" or roster.get("retry_available")):
-            display = "saved tool request" if member.get("dispatch_state") == SAVED_TOOL_REQUEST else "outcome unknown"
+            display = _SAVED_BOUNDARIES.get(member.get("dispatch_state"), "outcome unknown")
         elif state == "started":
             if ordinal in activity:
                 phase, route_detail = activity[ordinal]

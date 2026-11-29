@@ -305,6 +305,9 @@ class HeadlessJsonl:
             self.emit("swarm.turn.opened", **origin)
         elif kind == "turn.closed":
             self._worker_stalls.pop(turn_id, None)
+            if limit := body.get("tool_round_limit_reached"):
+                self.emit("swarm.turn.closed", **origin, tool_round_limit_reached=limit,
+                          **({"tool_stop": body["tool_stop"]} if "tool_stop" in body else {}))
         elif kind == "context.pressure":
             self.emit("swarm.context.pressure", **origin, **context_pressure_fields(body))
         elif kind == WORKER_COMPACTION_EVENT:
@@ -362,7 +365,7 @@ def _observations(body, context_field):
 
 def _context_links(body):
     return {field: body[field] for field in ("pressure_sequence", "instruction_sequence", "context_retry_sequence",
-                                            "headless_prompt_sequence")
+                                            "headless_prompt_sequence", "worker_synthesis")
             if body.get(field) is not None}
 
 

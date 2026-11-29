@@ -585,6 +585,106 @@ main()
         assert json.loads(output)["state"] == "completed" and len(script.requests) == 6 and not script.failures
 
 
+@pytest.mark.parametrize(("guarded", "answer"), [
+    (False, "Verified six independent source files. GOAL_COMPLETE"),
+    (False, ""),
+    (True, "Verified six independent source files. GOAL_COMPLETE"),
+], ids=["buffered", "empty-again", "guarded"])
+def test_worker_redrafts_an_empty_tools_disabled_reply_after_restart(tmp_path, guarded, answer):
+    from benchmarks import replacement
+
+    from wairu.sessions.swarm_recovery_view import read_swarm_recovery
+    from wairu.sessions.swarm_retry import SAVED_SYNTHESIS
+    from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+    from wairu.sessions.tool_outcomes import EMPTY_SYNTHESIS_NOTICE, TOOL_SYNTHESIS_EMPTY
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    for number in range(6):
+        (workspace / f"source-{number}.txt").write_text(f"Independent evidence {number}\n")
+
+    class Review(DirectReviews):
+        def answer(self, body):
+            step = len(self.requests) - 1
+            messages = body["messages"]
+            if step:
+                previous = min(step - 1, 5)
+                pair = replacement.native_feedback(messages, f"read-{previous}")
+                assert len(pair) == 2 and pair[0] == ("call", "read_file_lines") and pair[1][0] == "reply"
+                assert json.loads(pair[1][1])["lines"] == [f"1|Independent evidence {previous}"]
+            if step < 6:
+                assert body.get("tools")
+                return f"read-{step}", "read_file_lines", {"path": f"source-{step}.txt", "limit": 1}
+            assert not body.get("tools")
+            prompt = messages[-1]["content"]
+            assert "GOAL_COMPLETE" in prompt and "NEEDS_ESCALATION" in prompt
+            if step == 6:
+                assert "Tools are disabled for this answer" in prompt
+                return ""
+            assert step == 7 and "previous tools-disabled request returned no assistant text" in prompt
+            return answer
+
+    cutoff = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop_at_empty_reply(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == "attempt.settled" and kwargs["step"] == 6:
+        os._exit(74)
+
+RecordedWorkerTurn.add = stop_at_empty_reply
+main()
+"""
+    script = Review(False)
+    entry = Path(sys.executable).with_name("wairu")
+    with replacement.serve(script) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        profile.write_text(profile.read_text() + "\n[wairu.subagents]\nmax_iterations_per_child=1\n")
+        common = [*flags[:2], "swarm"]
+        budget = []
+        if guarded:
+            code, expired, output, error = replacement.invoke(
+                entry, [*flags[:2], "budget", "create", "--usd", "1", "--max-output-tokens", "320"], env, workspace, 35,
+            )
+            assert code == 0 and not expired, error
+            budget = ["--budget", json.loads(output)["budget_id"]]
+        launch = ("run", "--task", "Review the six independent sources.", "--model", f"deepseek:{replacement.MODEL}")
+        code, expired, _, error = replacement.invoke(
+            sys.executable, ["-B", "-c", cutoff, *common, *launch, *budget], env, workspace, 45,
+        )
+        assert code == 74 and not expired, (error, script.failures)
+        assert len(script.requests) == 7
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        [turn] = journal.streams(str(workspace), "swarm-turn")
+        if not guarded:
+            roster = read_swarm(journal, str(workspace), batch["id"])
+            assert roster["members"][0]["dispatch_state"] == SAVED_SYNTHESIS
+            recovery = read_swarm_recovery(journal, str(workspace), batch["id"])
+            assert not recovery["workers"][0]["retry_unknown"]
+        code, expired, output, error = replacement.invoke(
+            entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1"], env, workspace, 45,
+        )
+        assert code == (0 if answer else 1) and not expired, (error, script.failures, output)
+        assert len(script.requests) == 8 and not script.failures
+        [member] = json.loads(output)["members"]
+        assert member["state"] == ("completed" if answer else "failed")
+        assert member["result"]["iterations"] == 1
+        assert member["result"]["summary"] == (answer.removesuffix(" GOAL_COMPLETE") if answer else EMPTY_SYNTHESIS_NOTICE)
+        assert member["result"].get("error") == (None if answer else TOOL_SYNTHESIS_EMPTY)
+        rows = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))
+        assert sum(row["kind"] == "tool.result" for row in rows) == 6
+        assert rows[-1]["body"]["tool_round_limit_reached"] == 6
+        timeline = inspect_swarm_timeline(journal, str(workspace), batch["id"])["worker_events"]
+        assert [row["worker_synthesis"] for row in timeline if "worker_synthesis" in row] == [
+            "tool_limit", "empty_reply_redraft",
+        ]
+
+
 @pytest.mark.parametrize("interrupted", [False, True], ids=["settled", "owner-killed"])
 def test_installed_watch_observes_buffered_worker_and_reports_owner_loss(tmp_path, interrupted):
     from benchmarks import replacement

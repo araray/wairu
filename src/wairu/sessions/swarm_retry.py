@@ -16,6 +16,7 @@ from wairu.sessions.journal import (
 )
 
 SAVED_TOOL_REQUEST = "saved_tool_request"
+SAVED_SYNTHESIS = "saved_synthesis"
 MIXED_CHECKPOINT_RESUME = 2
 
 
@@ -111,7 +112,8 @@ def foreground_retry_mode(journal, workspace, batch, parent):
 def needs_replay_authority(member):
     if (member.get("result") or {}).get("timed_out") is True:
         return True
-    if (member["state"] == "started" and member.get("dispatch_state") not in {"before_first_request", SAVED_TOOL_REQUEST}
+    if (member["state"] == "started"
+            and member.get("dispatch_state") not in {"before_first_request", SAVED_TOOL_REQUEST, SAVED_SYNTHESIS}
             or member.get("sent_messages")):
         return True
     # Only the latest parked checkpoint is retried. Earlier instructions

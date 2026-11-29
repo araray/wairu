@@ -7,6 +7,7 @@ from typing import Any
 from wairu.plugins.patch_files import DIRECTORY_BUSY, PATCH_FILES
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.required_check import required_check_summary
+from wairu.sessions.signals import GOAL_COMPLETE, NEEDS_ESCALATION
 
 LEGACY_REPEATED_TOOL_FAILURE_POLICY = 1
 ARTIFACT_TOOL_FAILURE_POLICY = 2
@@ -34,6 +35,7 @@ DEFAULT_TOOL_ROUNDS = 5
 LEGACY_TOOL_LIMIT_SYNTHESIS_POLICY = 1
 TOOL_LIMIT_SYNTHESIS_POLICY = 2
 TOOL_LIMIT_SYNTHESIS_POLICIES = (LEGACY_TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_LIMIT_SYNTHESIS_POLICY)
+WORKER_TOOL_LIMIT_SYNTHESIS_POLICY = 3
 HOST_TOOL_REJECTION = "host_validation"
 _TOOL_PROPOSAL_ISSUES = {
     "exclusive_tool": "must run alone in its own tool round",
@@ -77,6 +79,10 @@ TOOL_LIMIT_SYNTHESIS = (
 EMPTY_SYNTHESIS_REDRAFT = (
     "The previous tools-disabled request returned no assistant text. Give a short answer using the settled tool results. "
     "State what remains unfinished or unverified. Do not call tools or repeat an action."
+)
+WORKER_SYNTHESIS_SIGNAL = (
+    f"Give the report as visible text. Finish with {GOAL_COMPLETE} if the assignment is complete. "
+    f"If blocked, give the findings so far and finish with {NEEDS_ESCALATION}: <reason>."
 )
 EMPTY_SYNTHESIS_NOTICE = "The model returned no final text after the tool round limit. Saved tool results are available."
 OUTPUT_LIMIT_REDRAFT_POLICY = 1
@@ -164,11 +170,11 @@ def empty_tool_synthesis(step: dict, limit: int | None) -> bool:
             and not step.get("tool_rejection"))
 
 
-def final_redraft_prompt(step: dict, *, output_redraft: bool, empty_limit: int | None) -> str | None:
+def final_redraft_prompt(step: dict, *, output_redraft: bool, empty_limit: int | None, worker=False) -> str | None:
     if output_redraft and output_limited_answer(step):
         return OUTPUT_LIMIT_REDRAFT
     if empty_tool_synthesis(step, empty_limit):
-        return EMPTY_SYNTHESIS_REDRAFT
+        return f"{EMPTY_SYNTHESIS_REDRAFT} {WORKER_SYNTHESIS_SIGNAL}" if worker else EMPTY_SYNTHESIS_REDRAFT
     return None
 
 

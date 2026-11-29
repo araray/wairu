@@ -199,6 +199,8 @@ from wairu.sessions.tool_outcomes import (
     TOOL_STALLED,
     TOOL_STALL_CONTINUATIONS,
     TOOL_SYNTHESIS_EMPTY,
+    WORKER_SYNTHESIS_SIGNAL,
+    WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
     TYPED_HOST_TOOL_VALIDATION_POLICY,
     compact_search_feedback,
     empty_tool_synthesis,
@@ -2473,7 +2475,7 @@ class ToolDispatcher:
         )
         if receipts and receipts.stream_category == "coding":
             if "max_tool_rounds" in receipts.opened or "tool_limit_synthesis" in receipts.opened:
-                admitted = receipts.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
+                admitted = receipts.tool_round_limit
                 if max_tool_rounds is not None and max_tool_rounds != admitted:
                     raise UnsettledTurn("contract_changed", "The turn has a different recorded tool round limit")
                 max_tool_rounds = admitted
@@ -2483,8 +2485,11 @@ class ToolDispatcher:
             max_tool_rounds = self.max_tool_rounds
         synthesis_policy = (receipts.opened.get("tool_limit_synthesis") if receipts else
                             TOOL_LIMIT_SYNTHESIS_POLICY if self._tool_limit_synthesis else None)
-        limit_synthesis = self.coding_loop and synthesis_policy in TOOL_LIMIT_SYNTHESIS_POLICIES
-        repair_empty = limit_synthesis and synthesis_policy == TOOL_LIMIT_SYNTHESIS_POLICY and response_schema is None
+        worker_synthesis = synthesis_policy == WORKER_TOOL_LIMIT_SYNTHESIS_POLICY
+        limit_synthesis = self.coding_loop and (worker_synthesis or synthesis_policy in TOOL_LIMIT_SYNTHESIS_POLICIES)
+        repair_empty = limit_synthesis and response_schema is None and (
+            worker_synthesis or synthesis_policy == TOOL_LIMIT_SYNTHESIS_POLICY
+        )
         limit_reached = receipts.tool_round_limit_reached if receipts and limit_synthesis else None
         output_limit = receipts.opened.get("max_output_tokens") if receipts else None
         route_options: dict[str, Any] = {}
@@ -3271,7 +3276,9 @@ class ToolDispatcher:
             candidate = {"step": _round, "text": response_text, "calls": tool_calls, "stream_finish_reason": finish_reason,
                          "tool_round_rejected": rejected_round, "tool_rejection": tool_rejection}
             empty_limit = limit_reached if repair_empty else None
-            redraft = final_redraft_prompt(candidate, output_redraft=output_redraft, empty_limit=empty_limit)
+            redraft = final_redraft_prompt(
+                candidate, output_redraft=output_redraft, empty_limit=empty_limit, worker=worker_synthesis,
+            )
             needs_check = (check_tool is not None and check_step in (None, _round + 1) and not tool_calls
                            and not rejected_round and not tool_stall and not redraft and not tool_rejection
                            and llmcore_tools and _round + 1 < max_tool_rounds and check_reminder_needed(receipts))
@@ -3572,6 +3579,8 @@ class ToolDispatcher:
                 continuation = TOOL_STALL_CONTINUATIONS[tool_stall.get("reason", TOOL_STALLED)]
             elif limit_reached:
                 continuation = TOOL_LIMIT_SYNTHESIS
+                if worker_synthesis:
+                    continuation = f"{continuation} {WORKER_SYNTHESIS_SIGNAL}"
             results_text = format_tool_results_as_message(
                 round_results, continuation=continuation, include_error_code=include_error_code,
             )

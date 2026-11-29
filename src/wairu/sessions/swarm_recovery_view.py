@@ -8,6 +8,7 @@ from uuid import UUID
 from wairu.sessions.journal import JournalWriter
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_retry import (
+    SAVED_SYNTHESIS,
     SAVED_TOOL_REQUEST,
     batch_retries,
     foreground_retry_mode,
@@ -50,6 +51,9 @@ def _worker_action(roster, member):
     elif member.get("dispatch_state") == SAVED_TOOL_REQUEST:
         action = "resume"
         reason = "A saved tool request can recover from its checkpoint."
+    elif member.get("dispatch_state") == SAVED_SYNTHESIS:
+        action = "resume"
+        reason = "The empty final reply is saved. Recover its pending tools-disabled redraft."
     elif member.get("dispatch_state") == "before_first_request":
         action = "resume"
         reason = "The worker can continue before its first recorded request."

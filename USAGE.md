@@ -2944,6 +2944,16 @@ possible charge. The retry receipt shows whether the parent admitted it,
 declined it, or advanced the generation directly. A request queued before
 the parent exits stays available to that conversation when it opens again.
 
+### Finish a recorded swarm worker at the tool cap
+
+Recorded workers that reach their tool-round limit get a final-answer request
+with the settled results and tools disabled. If the model returns no visible
+text, Wairu can ask once more within the original deadline and budget. The
+timeline identifies both requests. If the coordinator exits after saving the
+empty reply, `swarm recovery` can show the pending redraft for a buffered
+reader. A second empty reply reports `empty_tool_synthesis` and leaves the
+original tool receipts available.
+
 ### Compact recorded swarm worker history
 
 Set a separate policy in trusted Wairu configuration to compact saved history
