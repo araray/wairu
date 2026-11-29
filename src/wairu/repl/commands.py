@@ -2346,7 +2346,7 @@ class REPLCommandHandler:
 
     @command(
         "review", options=("--budget", "--change-path", "--compare-models", "--focus", "--model", "--preset",
-                           "--staged", "--unstaged", "--watch"),
+                           "--staged", "--stream", "--unstaged", "--watch"),
         help=("Review the complete tracked Git change. AVUI opens a draft with the captured patch.\n"
               "/review [BASE|BASE..HEAD|BASE...HEAD] [--staged|--unstaged] [--change-path PATH ...] [--focus TEXT]\n"
               "Defaults to worktree changes against HEAD. BASE...HEAD compares the merge base to HEAD. "
@@ -2374,6 +2374,8 @@ class REPLCommandHandler:
             "/swarm launch --changes BASE[..HEAD|...HEAD] [--staged|--unstaged] [--change-path PATH ...] [--review FOCUS]\n"
             "Add --together to keep the whole patch in one review assignment. /review uses this mode.\n"
             "Add --watch to follow the queued launch and open its roster in AVUI.\n"
+            "Use --stream for fresh read-only reviews on direct routes without a workspace budget. "
+            "In an eligible AVUI draft, F9 switches between buffered and streaming replies.\n"
             '/swarm launch --task "PROMPT" --task "PROMPT" [--model INSTANCE:MODEL ...] [--role ROLE]\n'
             '/swarm launch --template "Review {{item}}" [--item ITEM ...] [--draft]\n'
             "In AVUI, omit the items to enter them in a draft. F2 then F8 previews the assigned prompt.\n"

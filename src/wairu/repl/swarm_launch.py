@@ -128,6 +128,8 @@ def _inline_submission(flags, default_route, tasks, continued, *, member_models=
     if template is not None:
         check_inline_template(template, tasks)
     args = {"description": "Operator review", "prompt_template": template or "{{item}}", "items": list(tasks)}
+    if flags.stream:
+        args["stream"] = True
     if flags.member_timeout is not None:
         args["member_timeout_seconds"] = flags.member_timeout
     if flags.code_index is not None:
@@ -248,6 +250,7 @@ LAUNCH_OPTIONS = {
     "--change-path": (1, True, "Include a literal path or directory in a Git change review"),
     "--review": (1, False, "Set the review focus for a Git change review"),
     "--budget": (1, False, "Use a workspace spending budget"),
+    "--stream": (0, False, "Stream fresh read-only reviewers on exact direct routes"),
     "--member-timeout": (1, False, "Limit the running time of each reviewer in seconds"),
     "--code-index": (1, False, "Grant a keyword index as COLLECTION[@GENERATION]"),
     "--preset": (1, False, "Choose a configured swarm preset"),
@@ -567,7 +570,7 @@ class OperatorSwarmLaunch:
             if not path.is_file():
                 raise ValueError("Choose a regular file for the swarm manifest.")
             args = read_submission(path, preset=self.flags.preset, code_index=self.flags.code_index,
-                                   member_timeout=self.flags.member_timeout)
+                                   member_timeout=self.flags.member_timeout, stream=self.flags.stream)
         else:
             tasks = assignments if self.guided else self.flags.task or self.flags.item or ()
             if self.flags.template is not None and not tasks:
@@ -634,9 +637,10 @@ class OperatorSwarmLaunch:
             jobs, args, self.request, submission, config_path=self.config_path, budget=budget,
             path=path, preset=self.flags.preset, code_index=self.flags.code_index, preflight=preflight, route_scopes=route_scopes,
             **({"member_timeout": self.flags.member_timeout} if path is not None and self.flags.member_timeout is not None else {}),
+            stream=self.flags.stream,
             **({"large_inline": True} if self.change_assignments else {}),
         )
-        return SwarmLaunchReceipt(receipt["batch_id"], receipt.get("job_id"), budget)
+        return SwarmLaunchReceipt(receipt["batch_id"], receipt.get("job_id"), budget, submission.stream)
 
     def _check_reused_destinations(self, expected):
         from llmcore.api import LLMCore
@@ -730,12 +734,14 @@ class SwarmLaunchReceipt:
     batch: str
     job: str | None
     budget: str | None
+    stream: bool = False
 
     def message(self) -> str:
         binding = f"\nWorkspace budget {self.budget}." if self.budget else ""
         if self.job is None:
             return f"Swarm {self.batch} is already admitted. Use /swarm status {self.batch}.{binding}"
-        return (f"Background swarm {self.batch} · job {self.job}{binding}\n"
+        mode = " · Native streaming" if self.stream else ""
+        return (f"Background swarm {self.batch} · job {self.job}{mode}{binding}\n"
                 f"Use /swarm status {self.batch} after admission. Use /jobs read {self.job} stderr for launch errors.")
 
 

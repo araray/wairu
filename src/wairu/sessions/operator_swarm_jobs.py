@@ -97,7 +97,7 @@ def queue_swarm_follow(jobs, worker, instruction, request, *, config_path, expec
 
 def queue_operator_swarm(
     jobs, args, request, submission, *, config_path, budget, path=None, preset=None, code_index=None, preflight=None,
-    route_scopes=None, large_inline=False, member_timeout=None,
+    route_scopes=None, large_inline=False, member_timeout=None, stream=False,
 ):
     from wairu.plugins.swarm import GENERATION_SECONDS
 
@@ -115,6 +115,8 @@ def queue_operator_swarm(
             argv.append("--expected-route-scopes=" + json.dumps(route_scopes, sort_keys=True, separators=(",", ":")))
     else:
         argv.append(f"--manifest={path}")
+        if stream:
+            argv.append("--stream")
     argv.extend((f"--request-id={request}", f"--expected-submission={submission.sha256}"))
     if path is not None and preset is not None:
         argv.append(f"--preset={preset}")

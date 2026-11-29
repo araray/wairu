@@ -284,7 +284,7 @@ class OperatorSubmission:
             request["worktrees"] = worktrees
         stream = args.get("stream") is True
         if stream and (budget or worktrees or readers is not None or args.get("resume_agent_ids")):
-            raise ValueError("--stream requires a fresh standalone read-only swarm without --budget")
+            raise ValueError("--stream requires fresh read-only operator assignments without a workspace budget")
         return cls(batch, contract_digest(request), readers=readers, destinations=destinations, source_pins=source_pins,
                    worktrees=worktrees, compare_models=args.get("compare_models") is True,
                    expected_destinations=args.get("expected_destinations"), requires_reads="member_required_reads" in args,

@@ -135,16 +135,32 @@ class SwarmLaunchView(Stack):
             raise ValueError("The assignments exceed the terminal draft limits. Use a manifest.")
 
     def _editor_hint(self):
+        budget = "" if self.launch.continued or self.launch.flags.stream else " · F7 budget"
         if self.launch.flags.compare_models:
-            return "Enter launches · F3 add model · F2 review models · F7 budget · Esc cancels"
+            return f"Enter launches · F3 add model · F2 review models{budget} · Esc cancels"
         workers = "F2 profiles · F5 reload" if self.launch.reviewed_preset else "F2 workers · F3 shared route"
-        budget = "" if self.launch.continued else " · F7 budget"
-        saved = "" if self.launch.change_assignments or self.launch.reused is not None else " · F4 saved"
+        saved = ("" if self.launch.change_assignments or self.launch.reused is not None or self.launch.flags.stream
+                 else " · F4 saved")
         return f"Enter launches · {workers}{saved} · F6 presets{budget} · Esc cancels"
+
+    def _can_toggle_streaming(self):
+        return self.launch.flags.stream or not (
+            self.launch.budget or self.launch.continued or self.launch.flags.worktree or self.worktree_overrides
+        )
+
+    def _toggle_streaming(self):
+        self.launch.flags.stream = not self.launch.flags.stream
+        self._update_sources()
+        self.status.set_text(self._editor_hint())
 
     def _update_sources(self):
         budget = self.launch.budget
-        self.budget_label.set_text(plain_output(f"Workspace budget {budget}" if budget else "No workspace budget selected"))
+        transport = ""
+        if self._can_toggle_streaming():
+            transport = (" · Native streaming · F9 buffers" if self.launch.flags.stream
+                         else " · Buffered replies · F9 streams")
+        label = f"Workspace budget {budget}" if budget else "No workspace budget selected"
+        self.budget_label.set_text(plain_output(label + transport))
         count = len(self.launch.continued)
         if count:
             index = self.launch.inherited_code_index
@@ -274,7 +290,7 @@ class SwarmLaunchView(Stack):
             action = "Enter replaces model · Delete removes"
         if self.launch.change_assignments:
             action += " · F8 patch"
-        elif not self.launch.reviewed_preset and not self.launch.flags.compare_models:
+        elif not (self.launch.reviewed_preset or self.launch.flags.compare_models or self.launch.flags.stream):
             action += " · F4 worktree"
         if self.launch.flags.template is not None:
             action += " · F8 expanded assignment"
@@ -330,7 +346,6 @@ class SwarmLaunchView(Stack):
             self._select_preset(index)
         elif self.budget_choices is not None:
             self.launch.choose_budget(self.budget_choices[index])
-            self._update_sources()
             self._return_to_editor()
         elif self.index_choices is not None:
             self.index_choices[index]()
@@ -822,14 +837,17 @@ class SwarmLaunchView(Stack):
             action = self._open_model_picker
         elif (key == "F4" and not self.worker_tasks and self.task is None and not self.launch.change_assignments
               and self.launch.reused is None
-              and not self.launch.flags.compare_models):
+              and not (self.launch.flags.compare_models or self.launch.flags.stream)):
             action = self._open_saved_reviewers
         elif key == "F5" and self.launch.reviewed_preset and not self.worker_tasks and self.task is None:
             action = self._reload_preset
         elif key == "F6" and not self.worker_tasks and self.task is None and not self.launch.flags.compare_models:
             action = self._open_presets
-        elif key == "F7" and not self.worker_tasks and not self.launch.continued and self.task is None:
+        elif (key == "F7" and not self.worker_tasks and self.task is None
+              and not (self.launch.continued or self.launch.flags.stream)):
             action = self._open_budgets
+        elif key == "F9" and not self.worker_tasks and self.task is None and self._can_toggle_streaming():
+            action = self._toggle_streaming
         elif key == "F11" and not self.worker_tasks and not self.launch.continued and self.task is None:
             action = self._open_indexes
         elif (self.worker_tasks and self.task is None and self.model_picker is None and self.choice_worker is None
@@ -837,7 +855,7 @@ class SwarmLaunchView(Stack):
             if key == "F3" and self.launch.reviewed_preset is None and not self.launch.flags.compare_models:
                 action = partial(self._open_roles, index)
             elif (key == "F4" and self.launch.reviewed_preset is None and not self.launch.change_assignments
-                  and not self.launch.flags.compare_models):
+                  and not (self.launch.flags.compare_models or self.launch.flags.stream)):
                 action = partial(self._open_worktrees, index)
             elif key == "F8" and (self.launch.change_assignments or self.launch.flags.template is not None):
                 action = partial(self._open_assignment_preview, index)
@@ -902,6 +920,7 @@ class SwarmLaunchView(Stack):
         self.index_choices = None
         self.saved_reviewers = self.saved_index = None
         self._changed(None)
+        self._update_sources()
         self.status.set_text(self._editor_hint())
         self._show_page(self.compose, self.editor)
 

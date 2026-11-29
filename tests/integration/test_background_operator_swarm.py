@@ -38,7 +38,11 @@ from wairu.sessions.swarm_submissions import (
 from wairu.sessions.tasks import ConversationTasks
 
 
-def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_path, monkeypatch):
+@pytest.mark.parametrize("native", [False, True], ids=["buffered", "native"])
+def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_path, monkeypatch, native):
+    from wairu.sessions.swarm_live import read_swarm_live
+    from wairu.sessions.swarm_streams import OPERATOR_WORKER_STREAM
+
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
@@ -54,8 +58,10 @@ def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_pa
         def answer(self, body):
             prompt = body["messages"][-1]["content"]
             if prompt == "Task: Check parser boundaries.":
+                assert body["stream"] is native
                 return finding + " GOAL_COMPLETE"
             if prompt.endswith("Check formatter boundaries."):
+                assert body["stream"] is native
                 def finish():
                     held.set()
                     if not release.wait(60):
@@ -79,7 +85,8 @@ def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_pa
         with Peer(command, env, tmp_path, 60, tmp_path / "watch.log") as peer:
             try:
                 peer.terminal(b"Enter sends")
-                peer.send(b'/swarm launch --watch --member-timeout 60 --template "Check {{item}} boundaries." '
+                stream = b"--stream " if native else b""
+                peer.send(b'/swarm launch --watch ' + stream + b'--member-timeout 60 --template "Check {{item}} boundaries." '
                           b'--item parser --item formatter\r')
                 peer.terminal(b"Background swarm")
                 assert held.wait(12)
@@ -90,8 +97,12 @@ def test_avui_watches_a_launch_and_quotes_the_assignment_with_its_finding(tmp_pa
                 [job] = jobs.list()
                 roster = read_swarm(journal, str(tmp_path), job["swarm_batch"])
                 assert roster["member_timeout_seconds"] == 60
+                assert roster.get("worker_stream") == (OPERATOR_WORKER_STREAM if native else None)
                 [first, second] = roster["members"]
                 assert first["state"] == "completed" and second["state"] == "started"
+                if native:
+                    preview = read_swarm_live(journal, str(tmp_path), job["swarm_batch"], 2)
+                    assert preview["state"] == "streaming" and preview["text"] == ""
                 peer.send(b"x")
                 peer.terminal(b"recorded assignment")
                 peer.terminal(b"a draft both")
@@ -234,6 +245,7 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
                 return "The saved findings reached the parent."
             for index, assignment in enumerate(assignments):
                 if prompt == f"Task: {assignment}":
+                    assert body["stream"] is (members == 1)
                     def finish():
                         entered[index].set()
                         if not release.wait(30):
@@ -276,6 +288,9 @@ def test_installed_swarm_dashboard_launches_and_reopens_worker_results(tmp_path,
                     peer.terminal(b"deepseek:deepseek-v4-pro?effort=high")
                     peer.send(b"\x1b")
                     peer.terminal(b"Launch review swarm")
+                    peer.terminal(b"F9 streams")
+                    peer.send(b"\x1b[20~")
+                    peer.terminal(b"Native streaming")
                 peer.send(b"\r")
                 peer.terminal(b"new swarm")
                 if members == 2:
@@ -1843,7 +1858,8 @@ def test_only_the_reviewed_background_worker_retries_after_an_interruption(tmp_p
 
 
 @pytest.mark.parametrize("inline", [False, True], ids=["manifest", "inline"])
-def test_supervised_swarm_refuses_changed_assignments_before_admission(tmp_path, monkeypatch, inline):
+@pytest.mark.parametrize("change_transport", [False, True], ids=["assignments", "transport"])
+def test_supervised_swarm_refuses_changed_assignments_before_admission(tmp_path, monkeypatch, inline, change_transport):
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
@@ -1853,7 +1869,11 @@ def test_supervised_swarm_refuses_changed_assignments_before_admission(tmp_path,
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         request = uuid4().hex
         spec = {"description": "Review", "prompt_template": "Inspect {{item}}.", "items": ["one", "two"]}
-        changed = {**spec, "items": ["one", "replacement"]}
+        if change_transport:
+            changed = spec.copy()
+            spec["stream"] = True
+        else:
+            changed = {**spec, "items": ["one", "replacement"]}
         submission = OperatorSubmission.bind(workspace, request, spec, None)
         if inline:
             jobs = ProcessJobs(journal, workspace, "owner")

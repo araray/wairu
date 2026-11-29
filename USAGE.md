@@ -1663,7 +1663,10 @@ wairu swarm run --request-id UUID --manifest reviews.json --trace-dir .worker-tr
 
 In the owner terminal, `/swarm launch --manifest reviews.json` starts the same
 batch as a background job. You can keep chatting and leave the
-terminal while it runs. Use `/swarm status BATCH_ID` to check the roster and
+terminal while it runs. Add `--stream` for a fresh read-only swarm without
+a workspace budget, or press **F9** in an eligible AVUI draft. Add `--watch`
+to open the roster after queueing and press **L** on an active streaming
+worker to follow its response. Use `/swarm status BATCH_ID` to check the roster and
 `/swarm result BATCH_ID MEMBER [--generation N]` to read a worker's saved
 result as soon as it settles. The same command is available from a shell as
 `wairu swarm result BATCH_ID MEMBER`. Long reports show a `Next page` command
