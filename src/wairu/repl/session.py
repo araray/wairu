@@ -1643,7 +1643,10 @@ class REPLSession:
         return await self.preview_draft_context(draft, routes=routes, show_text=show_text)
 
     async def preview_draft_context(self, draft, *, routes=(), show_text=False, compact=False) -> str:
-        from wairu.repl.context_view import format_alternate_context, format_context, format_pool_context, pressure_rows
+        from wairu.repl.context_view import (
+            format_alternate_context, format_context, format_pool_context, memory_preview_excerpt, memory_preview_row,
+            pressure_rows,
+        )
 
         if self.active_engine != "lite" or self._tool_dispatcher is None or self._llmcore is None:
             raise ValueError("Draft context preview requires the Lite dispatcher")
@@ -1674,7 +1677,22 @@ class REPLSession:
         handoff = await asyncio.to_thread(self._read_history_handoff)
         compaction = None
         questions = ()
-        message = self._with_pending_persona(draft)
+        memory_block = ""
+        message = draft
+        if self._wairu_config_section("memory").get("long_term"):
+            from wairu.long_term_memory import preview_memory_from_registry
+
+            recall = await preview_memory_from_registry(self._plugin_registry, draft)
+            slot = "prompt" if self._tool_dispatcher.system_message_sent else "system_prompt"
+            omissions.append(memory_preview_row(recall.report(slot)))
+            if recall.block:
+                if show_text:
+                    omissions.extend(memory_preview_excerpt(recall.block))
+                if slot == "prompt":
+                    message = f"{recall.block}\n\n{message}"
+                else:
+                    memory_block = recall.block
+        message = self._with_pending_persona(message)
         if self._record_coding_turns:
             from wairu.sessions.automatic_compaction import compaction_policy
             from wairu.sessions.user_questions import (
@@ -1707,8 +1725,6 @@ class REPLSession:
             omissions.append("Saved image references are resolved against the committed handoff at send time.")
         if any("data" in image or "url" in image for image in self._pending_attachments):
             omissions.append("Staged image positions are included. Image token costs require provider accounting.")
-        if self._wairu_config_section("memory").get("long_term"):
-            omissions.append("Long-term memory recall runs at send time.")
         instance = model = pressure_preview = None
         if not routes:
             route = self._maybe_route(draft, announce=False)
@@ -1728,7 +1744,7 @@ class REPLSession:
                     self.llmcore_session_id, compaction, exact=exact,
                 )
         details, tools, pressure = await self._tool_dispatcher.preview_context(
-            message, self._build_repl_system_prompt(), workspace=workspace,
+            message, self._build_repl_system_prompt(memory_block=memory_block), workspace=workspace,
             recorded=self._record_coding_turns, planning=planning, questions=questions,
             swarm_scope=swarm_scope, attachments=tuple(self._pending_attachments), handoff=handoff,
             guidance=guidance, omissions=omissions, automatic_handoff=bool(compaction),

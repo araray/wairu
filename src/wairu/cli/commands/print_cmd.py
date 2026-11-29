@@ -1196,6 +1196,13 @@ async def _run_headless(
             if opening_preview:
                 from wairu.cli.context_preview import show_opening_context
 
+                if opening_preview["recall"]:
+                    from wairu.long_term_memory import preview_memory_from_registry
+
+                    memory = await preview_memory_from_registry(registry, prompt)
+                    opening_preview["recall_preview"] = memory.report("system_prompt")
+                    if memory.block:
+                        system_prompt += "\n\n" + memory.block
                 return await show_opening_context(
                     dispatcher, llmcore, prompt, system_prompt, opening_preview, provider=provider, model=model,
                     effort=saved_route.choice.effort if saved_route else effort, attachments=attachments,

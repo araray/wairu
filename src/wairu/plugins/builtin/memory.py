@@ -153,6 +153,11 @@ class MemoryPlugin(WairuPlugin):
             self._long_term_failed = True
         return self._long_term
 
+    async def preview_long_term_memory(self, query: str):
+        from wairu.long_term_memory import preview_local_memory
+
+        return await preview_local_memory(self._llmcore, self._lt_config, query)
+
     async def shutdown(self) -> None:
         """Release the long-term memory backend (if it was built)."""
         if self._long_term is not None:

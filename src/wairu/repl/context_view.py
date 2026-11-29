@@ -75,6 +75,26 @@ def pressure_rows(pressure):
     return rows
 
 
+def memory_preview_row(report):
+    basis = report["basis"]
+    if basis == "deferred":
+        return "Memory recall · non-SQLite retrieval runs at send time."
+    if basis == "unavailable":
+        return "Memory recall · local preview unavailable. Recall runs at send time."
+    count = report["selected_items"]
+    noun = "entry" if count == 1 else "entries"
+    if basis == "sqlite_lexical_fallback":
+        return f"Memory recall · SQLite fallback would select {count} {noun}. Vector recall runs at send time."
+    if not count:
+        return "Memory recall · SQLite found no scoped matches."
+    slot = "system instructions" if report["placement"] == "system_prompt" else "draft message"
+    return f"Memory recall · {count} SQLite {noun} included in the {slot} estimate."
+
+
+def memory_preview_excerpt(block):
+    return ["Selected memory excerpts", _safe_excerpt(block, 720)]
+
+
 def format_alternate_context(candidates, *, tools, omissions=(), show_text=False, compact=False) -> str:
     if len(candidates) == 1:
         candidate = candidates[0]
@@ -243,13 +263,17 @@ def _text_excerpt(messages, sources):
         label = f"{index + 1}. {message['role']}" + (f" · {source}" if source else "")
         content = message.get("content") or ""
         limit = 720 if source == "query" else 360
-        if len(content) > limit:
-            half = limit // 2
-            content = f"{content[:half]}\n…\n{content[-half:]}"
-        excerpt = "".join(ch if ch.isprintable() or ch in "\n\t" else "�" for ch in content)
+        excerpt = _safe_excerpt(content, limit)
         if message.get("tool_calls"):
             excerpt += f"\n[{len(message['tool_calls'])} tool calls]"
         if (message.get("metadata") or {}).get("inline_images"):
             excerpt += f"\n[{len(message['metadata']['inline_images'])} inline images]"
         rows.extend((label, excerpt.strip() or "[empty text]"))
     return rows
+
+
+def _safe_excerpt(content, limit):
+    if len(content) > limit:
+        half = limit // 2
+        content = f"{content[:half]}\n…\n{content[-half:]}"
+    return "".join(ch if ch.isprintable() or ch in "\n\t" else "�" for ch in content)

@@ -10351,8 +10351,14 @@ Headless Lite uses the same scoped recall when the active profile enables
 long-term memory. A recorded run saves the selection with its opening prompt
 and reuses it on resume. `wairu turn show TURN_ID` shows the selection
 metadata and its preparation status. Headless JSONL and the trace timeline
-show the selected count and lookup time when available. `--preview-context`
-reports that recall is enabled and leaves the lookup for send time.
+show the selected count and lookup time when available.
+
+`/context DRAFT` and `--preview-context -p DRAFT` can read the existing
+SQLite memory store in the active scope. With vector storage disabled, the
+draft estimate includes the selected memory in its normal prompt slot.
+Text excerpts remain opt-in. With vectors configured, the preview shows
+the SQLite fallback count and leaves vector retrieval for send time.
+Non-SQLite memory backends are deferred to send time.
 
 ```toml
 [wairu.memory]

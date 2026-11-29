@@ -2523,9 +2523,16 @@ def test_resume_keeps_headless_prompt_saved_before_the_first_provider_call(works
         saved_id = asyncio.run(update_memory("init"))
         if memory_mode == "empty":
             saved_id = None
-        code, preview, stderr = run_host(workspace, ["--record-turn", "--preview-context", "--context-text", "-p", PROMPT])
+        code, preview, stderr = run_host(workspace, ["--record-turn", "--preview-context", "-p", PROMPT])
         assert code == 0, (preview, stderr)
-        assert memory_text not in json.dumps(preview) and "Long-term memory recall runs at send time." in preview["omissions"]
+        from semantiscan.memory import factory
+
+        expected = ({"basis": "sqlite_lexical", "selected_items": int(saved_id is not None),
+                     "placement": "system_prompt" if saved_id else None}
+                    if hasattr(factory, "preview_sqlite_memory")
+                    else {"basis": "unavailable", "selected_items": 0, "placement": None})
+        assert preview["memory_recall_preview"] == expected
+        assert memory_text not in json.dumps(preview)
         assert asyncio.run(update_memory()) == 0
 
     turn = interrupted(workspace, HEADLESS_PROMPT_EVENT)

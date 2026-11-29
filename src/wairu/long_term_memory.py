@@ -79,6 +79,20 @@ class MemoryScope:
 
 
 @dataclass(frozen=True)
+class DraftMemory:
+    basis: str
+    block: str = ""
+    selected_items: int = 0
+
+    def report(self, slot: str) -> dict[str, Any]:
+        return {
+            "basis": self.basis,
+            "selected_items": self.selected_items,
+            "placement": slot if self.block else None,
+        }
+
+
+@dataclass(frozen=True)
 class LongTermMemoryConfig:
     """Parsed ``[wairu.memory]`` section (missing section → all defaults)."""
 
@@ -196,6 +210,40 @@ def load_long_term_memory_config(config_path: Any = None) -> LongTermMemoryConfi
     except Exception as e:
         logger.debug("Long-term memory config load failed (disabled): %s", e)
         return LongTermMemoryConfig()
+
+
+def _recall_query(text: str, scope: MemoryScope, limit: int):
+    from semantiscan.memory.models import MemoryQuery
+
+    return MemoryQuery(text=text, limit=max(1, min(100, int(limit))),
+                       tenant_id=scope.tenant, workspace_id=scope.namespace)
+
+
+def _owns_memory(scope: MemoryScope, item: Any) -> bool:
+    return getattr(item, "tenant_id", None) == scope.tenant and getattr(item, "workspace_id", None) == scope.namespace
+
+
+async def preview_local_memory(client, config: LongTermMemoryConfig, query: str) -> DraftMemory:
+    if config.metastore.get("backend", "sqlite") != "sqlite":
+        return DraftMemory("deferred")
+    if not config.enabled or not query.strip():
+        return DraftMemory("unavailable")
+    try:
+        from semantiscan.memory.factory import preview_sqlite_memory
+
+        scope = config.resolved_scope()
+        response = await preview_sqlite_memory(
+            _recall_query(query.strip(), scope, config.recall_top_k), config.semantiscan_config(),
+        )
+        vector = client.get_runtime_config("storage.vector")
+    except Exception as exc:
+        logger.debug("Local draft memory preview unavailable (%s)", type(exc).__name__)
+        return DraftMemory("unavailable")
+    memories = [{"text": row.item.text} for row in response.results
+                if _owns_memory(scope, row.item) and row.item.text.strip()]
+    if vector.get("type"):
+        return DraftMemory("sqlite_lexical_fallback", selected_items=len(memories))
+    return DraftMemory("sqlite_lexical", format_recall_block(memories), len(memories))
 
 
 class LongTermMemory:
@@ -319,20 +367,13 @@ class LongTermMemory:
 
     async def recall_with_explanation(self, query: str, *, top_k: int, preview: bool = False) -> MemoryRecall:
         """Project the actual scored results and the bounded context they can supply."""
-        from semantiscan.memory.models import MemoryQuery
-
         text = str(query or "").strip()
         if not text:
             return MemoryRecall([], None)
         search = getattr(self._service, "preview_search", None) if preview else self._service.search
         if not callable(search):
             raise ValueError("Read-only explanations require Semantiscan with preview search support")
-        request = MemoryQuery(
-            text=text,
-            limit=max(1, min(100, int(top_k))),
-            tenant_id=self.scope.tenant,
-            workspace_id=self.namespace,
-        )
+        request = _recall_query(text, self.scope, top_k)
         response = await search(request)
         results = getattr(response, "results", None) or []
         recalled = []
@@ -350,8 +391,7 @@ class LongTermMemory:
         ))
 
     def _owns(self, item: Any) -> bool:
-        return (getattr(item, "tenant_id", None) == self.scope.tenant
-                and getattr(item, "workspace_id", None) == self.namespace)
+        return _owns_memory(self.scope, item)
 
     async def recent(self, limit: int = 10) -> list[dict[str, Any]]:
         """Most recently created memories in this namespace (newest first).
@@ -464,6 +504,17 @@ async def long_term_memory_from_registry(plugin_registry: Any) -> LongTermMemory
     except Exception as e:
         logger.debug("Long-term memory unavailable via plugin registry: %s", e)
         return None
+
+
+async def preview_memory_from_registry(registry: Any, query: str) -> DraftMemory:
+    try:
+        plugin = registry.get("memory") if registry is not None else None
+        preview = getattr(plugin, "preview_long_term_memory", None)
+        if callable(preview):
+            return await preview(query)
+    except Exception as exc:
+        logger.debug("Draft memory plugin unavailable (%s)", type(exc).__name__)
+    return DraftMemory("unavailable")
 
 
 async def prepare_turn_recall(memory: Any, query: str) -> tuple[str, dict | None]:

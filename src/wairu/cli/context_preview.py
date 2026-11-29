@@ -5,7 +5,7 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from wairu.repl.context_view import _context_excerpt, format_context, format_pool_context
+from wairu.repl.context_view import _context_excerpt, format_context, format_pool_context, memory_preview_row
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.journal import default_journal
 from wairu.sessions.spending import BudgetLedger
@@ -71,8 +71,10 @@ async def show_opening_context(
             pool = CodingPool.preview(client, pool_name, balance["output_token_limit"])
         else:
             omissions.append("Guarded input and output caps are applied at send time.")
-    if options["recall"]:
-        omissions.append("Long-term memory recall runs at send time.")
+    recall = options.get("recall_preview")
+    recall_row = memory_preview_row(recall) if recall is not None else None
+    if recall_row and recall["basis"] != "sqlite_lexical":
+        omissions.append(recall_row)
     if options["pin_task"]:
         omissions.append("Later native requests carry the original task as required input.")
     if options["offload_shell_feedback"]:
@@ -86,6 +88,8 @@ async def show_opening_context(
 
     report = {"schema": "wairu.context.preview.v1", "basis": "local_estimate", "status": "ready",
               "recorded_profile": options["recorded"], "requested_effort": effort, "omissions": omissions}
+    if recall is not None:
+        report["memory_recall_preview"] = recall
     if options["pin_task"]:
         report["pin_task"] = True
     if options["offload_shell_feedback"]:
@@ -122,5 +126,7 @@ async def show_opening_context(
     elif output_format == "json":
         print(json.dumps(report, ensure_ascii=True, allow_nan=False))
     else:
+        if recall_row and recall_row not in omissions:
+            text = f"{text}\n{recall_row}"
         print(text)
     return code

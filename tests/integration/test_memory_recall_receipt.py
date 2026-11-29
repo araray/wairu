@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -35,6 +36,31 @@ async def test_installed_headless_lite_delivers_scoped_recall_to_deepseek(plan_h
             config.write('\n[wairu.memory]\nlong_term=true\nscope="project"\nowner="team"\npurpose="review"\n'
                          'recall_top_k=1\n[wairu.memory.metastore]\nbackend="sqlite"\n'
                          f"sqlite_path={json.dumps(str(database))}\n")
+        from semantiscan.memory import factory
+
+        if recorded and hasattr(factory, "preview_sqlite_memory"):
+            from wairu.long_term_memory import preview_local_memory
+
+            config = LongTermMemoryConfig.from_section(
+                {**settings, "long_term": True, "metastore": {"sqlite_path": str(database)}},
+            ).bind_project(workspace)
+            vector = SimpleNamespace(get_runtime_config=lambda section: {"type": "chromadb"})
+            fallback = await preview_local_memory(vector, config, query)
+            assert fallback.report("system_prompt") == {
+                "basis": "sqlite_lexical_fallback", "selected_items": 1, "placement": None,
+            }
+            assert not fallback.block
+            preview = await asyncio.to_thread(
+                subprocess.run, [*command, "--output-format", "json", "--record-turn", "--preview-context",
+                                 "--context-text", "-p", query], cwd=workspace, env=env, capture_output=True,
+                text=True, timeout=30, check=True,
+            )
+            preview_report = json.loads(preview.stdout)
+            assert preview_report["memory_recall_preview"] == {
+                "basis": "sqlite_lexical", "selected_items": 1, "placement": "system_prompt",
+            }
+            assert not model.requests and not await store.get_events(event_type="memory_searched")
+            assert text in "\n".join(preview_report["context"]["message_excerpts"])
         model.answer = lambda body: "Checked the project decision."
         flags = ["--provider", "deepseek", "--model", transport.MODEL, "--output-format", "jsonl"]
         if recorded:
@@ -83,6 +109,8 @@ async def test_installed_headless_lite_delivers_scoped_recall_to_deepseek(plan_h
 async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_host, tmp_path):
     service_module = pytest.importorskip("semantiscan.memory.service")
     store_module = pytest.importorskip("semantiscan.metastore.sqlite_store")
+    from semantiscan.memory import factory
+
     workspace, connect, model, transport, command, env = plan_host
     database = tmp_path / "memories.sqlite"
     store = store_module.SqliteMetaStore(str(database))
@@ -90,7 +118,7 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
     service = service_module.MemoryService(meta_store=store)
     settings = {"scope": "project", "owner": "team", "purpose": "review"}
     memory = LongTermMemory(service, scope=LongTermMemoryConfig.from_section(settings).resolved_scope(workspace))
-    fixture_text = "Memory fact about the SQLite design."
+    fixture_text = "Memory fact about the SQLite design. Quartz calibration requires an aligned probe."
     saved = await memory.store(fixture_text, importance=0.9, session_id="source-session")
     foreign = LongTermMemory(service, namespace=memory.namespace)
     await foreign.store("Foreign scope only. SQLite design.", importance=1)
@@ -137,6 +165,7 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
         assert item["contributions"]["relevance"] > 0
         events = await store.get_events(event_type="memory_searched")
         assert len(events) == 1
+        preview_supported = hasattr(factory, "preview_sqlite_memory")
         if os.name == "posix" and importlib.util.find_spec("avui") is not None:
             from replacement_interactive import Peer
 
@@ -147,13 +176,27 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
 
             def explain_in_avui():
                 with Peer(
-                    terminal_command, {**env, "TERM": "xterm-256color"}, workspace, 40,
+                    terminal_command, {**env, "TERM": "xterm-256color"}, workspace, 55,
                     tmp_path / "memory-preview.log",
                 ) as terminal:
                     terminal.terminal(b"Enter sends")
                     terminal.send(b"/memory scope\r")
                     terminal.terminal(b"Project memory")
                     terminal.terminal(b"purpose review")
+                    if preview_supported:
+                        before = len(sent)
+                        terminal.send(b"/context --text What do we know about quartz calibration and the aligned probe?\r")
+                        terminal.terminal(b"system instructions estimate")
+                        terminal.terminal(b"Quartz calibration requires an aligned probe.")
+                        assert len(sent) == before
+                        terminal.send(b"What do we know about quartz calibration and the aligned probe?\r")
+                        terminal.terminal(b"Checked the source memory.")
+                        terminal.terminal(b"turn 1")
+                        assert len(sent) == before + 1
+                        assert fixture_text in json.loads(sent[-1])[0]["content"]
+                        terminal.send(b"/context Follow up on quartz calibration and the aligned probe.\r")
+                        terminal.terminal(b"draft message estimate")
+                        assert len(sent) == before + 1
                     terminal.send(b"/memory explain SQLite design\r")
                     terminal.terminal(b"Memory recall preview")
                     terminal.terminal(b"metastore lexical")
@@ -161,11 +204,17 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
                     terminal.send(f"/memory forget {saved['id']}\r".encode())
                     terminal.terminal(b"Memory excluded from future recall")
                     terminal.terminal(b"MetaStore audit records")
+                    if preview_supported:
+                        terminal.send(b"/context Quartz calibration aligned probe\r")
+                        terminal.terminal(b"SQLite found no scoped matches")
                     terminal.send(b"/quit\r")
                     assert terminal.process.wait(timeout=12) == 0
 
             await asyncio.to_thread(explain_in_avui)
-            assert await store.get_events(event_type="memory_searched") == events
+            after_terminal = await store.get_events(event_type="memory_searched")
+            assert len(after_terminal) == len(events) + int(preview_supported)
+            assert all(event in after_terminal for event in events)
+            events = after_terminal
             [forget_event] = await store.get_events(event_type="memory_forgotten")
             assert forget_event["payload"]["recall"] == "excluded"
             assert forget_event["payload"]["records"][0]["entity_id"] == saved["id"]
