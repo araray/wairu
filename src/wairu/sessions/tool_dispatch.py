@@ -74,8 +74,8 @@ from wairu.sessions.coding_receipts import (
     GRIMOIRE_SKILLDOC_PROFILE,
     OUTPUT_READER_TOOL,
     SAVED_EDIT_DIFF_LIMIT,
+    WORKER_RECHECKED_READS,
     WORKER_REPEATABLE_READS,
-    WORKER_SEARCH_TOOLS,
     CodingReceipts,
     RecordedOutputReader,
     SavedAnswerNeedsReview,
@@ -740,6 +740,16 @@ def _is_builtin_shell(tool) -> bool:
         type(getattr(handler, "__self__", None)) is ShellPlugin
         and getattr(handler, "__func__", None) is ShellPlugin.run_command
     )
+
+
+def _is_builtin_whole_file_reader(tool) -> bool:
+    from wairu.plugins.builtin.shell import ShellPlugin
+
+    handler = tool.handler
+    owner = getattr(handler, "__self__", None)
+    return (type(owner) is ShellPlugin and getattr(handler, "__func__", None) is ShellPlugin.read_file
+            and getattr(owner, "worker_checkout", None) is None and tool.execution_target != "remote"
+            and not tool.requires_approval)
 
 
 def _is_builtin_file_reader(tool) -> bool:
@@ -4250,28 +4260,33 @@ class ToolDispatcher:
         return (await saved_history(self._llmcore, self._session_id))["digest"]
 
     async def _verify_worker_read_feedback(self, turn, step, entries, calls, results, *, guarded):
-        other_reads = []
+        numbered_reads = []
         for call, result in zip(calls, results, strict=True):
             key = turn.call_key(step, call["id"])
-            local = turn.effects.get(key, {}).get("proof") == {"local_read": True}
-            if guarded and not local:
-                continue
             name = call["name"]
-            if not local or name not in WORKER_SEARCH_TOOLS:
-                other_reads.append((call, result))
+            local = turn.effects.get(key, {}).get("proof") == {"local_read": True}
+            if guarded and not local and name not in WORKER_RECHECKED_READS:
                 continue
-            page = turn.results[key]["result"].get("result")
+            page = result.get("result")
             if not result["success"] or (isinstance(page, dict) and page.get("error")):
                 continue
+            if name not in WORKER_REPEATABLE_READS:
+                raise UnsettledTurn("worker_read_unverifiable", f"Restart the worker to refresh {name} evidence")
             definition, source = self._resolve_tool(name, entries)
             if not self._is_tool_allowed(name) or not self._local_read_eligible(definition, source, turn):
                 raise UnsettledTurn("contract_changed", f"Current policy blocks rechecking {name}")
-            # Searching again checks ignore rules, added matches and cursor validity as well as file revisions.
+            if name == "read_file_lines":
+                numbered_reads.append((call, result))
+                continue
+            # Run the current scoped reader to check the retained observation.
+            # This includes ignore rules, additions and configured output limits.
             current = await execute_tool(definition, call["arguments"])
             if not current["success"] or current["result"] != page:
-                raise UnsettledTurn("worker_source_changed", f"Restart the worker to refresh {name} evidence")
-        if other_reads:
-            read_calls, read_results = zip(*other_reads)
+                detail = (f"{name} evidence changed. Restore the original source or start a new review."
+                          if guarded else f"Restart the worker to refresh {name} evidence")
+                raise UnsettledTurn("worker_source_changed", detail)
+        if numbered_reads:
+            read_calls, read_results = zip(*numbered_reads)
             await asyncio.to_thread(verify_buffered_feedback, turn.worker, read_calls, read_results)
 
     def _local_read_eligible(self, definition, source, receipts=None):
@@ -4293,7 +4308,10 @@ class ToolDispatcher:
             definition is not None and definition.idempotent is True
             and definition.risk_level == "low" and getattr(definition, "exclusive", False) is not True
             and not (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool))
-            and (trusted_plan_read(definition) or (worker and is_review_index_reader(definition)))
+            and (trusted_plan_read(definition) or (worker and (
+                is_review_index_reader(definition)
+                or (definition.name == "read_file" and _is_builtin_whole_file_reader(definition))
+            )))
         )
 
     def _job_wait_eligible(self, definition, source, receipts):

@@ -1,8 +1,11 @@
 """Kill a coordinator between real child turns and recover from its committed roster."""
 
 import asyncio
+import json
 import multiprocessing
 import os
+import signal
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -18,6 +21,124 @@ from wairu.sessions.journal import CoordinatorBusy, JournalConflict, SessionJour
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 from wairu.sessions.swarm_retry import read_retry, request_retry
 from wairu.sessions.tool_dispatch import ToolDispatcher
+
+
+@pytest.mark.parametrize("pool", [False, True], ids=["buffered", "guarded-pool"])
+@pytest.mark.parametrize("changed", [False, True], ids=["unchanged", "changed"])
+def test_saved_directory_and_whole_file_feedback_obeys_current_readers(tmp_path, pool, changed):
+    from llmcore import LLMCore
+
+    from benchmarks import replacement as fixture
+    from tests.integration.test_repl_route_picker import Script
+
+    if pool and not getattr(LLMCore, "supports_guarded_chat_pools", False):
+        pytest.skip("Requires llmcore guarded worker pools")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed NEXT entry point")
+
+    workspace = tmp_path / "workspace"
+    evidence = workspace / "evidence"
+    evidence.mkdir(parents=True)
+    source = workspace / "readme.txt"
+    source.write_text("Original reader evidence.\n")
+    (evidence / "doc.txt").write_text("Listed result.\n")
+    proposals = [
+        ("list", "list_dir", {"path": "evidence"}),
+        ("text", "read_file", {"path": "readme.txt"}),
+    ]
+
+    class Reads(Script):
+        def answer(self, body):
+            if len(self.requests) == 1:
+                advertised = {entry["function"]["name"] for entry in body["tools"]}
+                assert {tool for _, tool, _ in proposals} <= advertised
+                assert body["stream"] is pool
+                return proposals
+            replies = [row for row in body["messages"] if row["role"] == "tool"]
+            assert [row["tool_call_id"] for row in replies] == ["list", "text"]
+            listed = json.loads(replies[0]["content"])
+            assert [entry["name"] for entry in listed["entries"]] == ["doc.txt"]
+            assert replies[1]["content"] == f"File size: {source.stat().st_size} bytes\n--- content ---\nOriginal reader evidence."
+            return "Original reader evidence confirmed. GOAL_COMPLETE"
+
+    cut = """
+import os
+import signal
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+add = CodingReceipts.add
+
+async def cut(self, kind, key, **body):
+    await add(self, kind, key, **body)
+    if self.category == "swarm-turn" and kind == "tool.result" and len(self.results) == 2:
+        os.kill(os.getpid(), signal.SIGKILL)
+
+CodingReceipts.add = cut
+next_main()
+"""
+    with fixture.serve(script := Reads()) as endpoint:
+        env, _ = fixture.configure("wairu", tmp_path, endpoint)
+        profile = tmp_path / "wairu.toml"
+        original = profile.read_text()
+        if pool:
+            original += ('\n[routing.pools.review]\nstrategy="priority"\n'
+                         f'targets=["deepseek:{fixture.MODEL}"]\n')
+            profile.write_text(original)
+        config = ["--config", str(profile)]
+
+        def invoke(*args, fault=False):
+            command, prefix = (sys.executable, ["-c", cut]) if fault else (entry, [])
+            status, expired, stdout, stderr = fixture.invoke(command, [*prefix, *config, *args], env, workspace, 25)
+            assert not expired, stderr
+            return status, stdout, stderr
+
+        budget_args = []
+        if pool:
+            status, stdout, stderr = invoke("budget", "create", "--usd", "1", "--max-output-tokens", "100")
+            assert status == 0, stderr
+            budget_args = ["--budget", json.loads(stdout)["budget_id"]]
+        route = "pool:review" if pool else f"deepseek:{fixture.MODEL}"
+        killed, _, stderr = invoke("swarm", "run", "--task", "Check the evidence and file.", "--model", route,
+                                   *budget_args, fault=True)
+        assert killed == -signal.SIGKILL and len(script.requests) == 1, stderr
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        command = ["swarm", "resume", batch["id"], "--generation", "1", "--member", "1"]
+
+        profile.write_text(original + '\n[wairu.subagents]\nallow_tools=["list_dir"]\n')
+        refused, out, err = invoke(*command, "--retry-unknown")
+        assert refused != 0 and b"reader" in out + err
+        assert len(script.requests) == 1
+        state = read_swarm(journal, str(workspace), batch["id"])
+        assert state["generation"] == 1
+        profile.write_text(original)
+
+        if changed:
+            if pool:
+                source.write_text("Changed reader evidence.\n")
+            else:
+                (evidence / "added.txt").write_text("Changes the saved listing.\n")
+        status, out, err = invoke(*command, "--retry-unknown")
+        state = read_swarm(journal, str(workspace), batch["id"])
+        assert state["generation"] == 2 and not script.failures
+        [member] = state["members"]
+        if changed:
+            assert status != 0 and len(script.requests) == 1, (out, err)
+            assert member["result"]["error"].startswith("worker_source_changed:")
+        else:
+            assert status == 0 and len(script.requests) == 2, (out, err)
+            assert member["result"]["summary"] == "Original reader evidence confirmed."
+        [worker] = journal.streams(str(workspace), "swarm-turn")
+        events = list(journal.replay(str(workspace), "swarm-turn", worker["id"]))
+        assert [row["body"]["proof"] for row in events if row["kind"] == "effect.started"] == [
+            {"local_read": True},
+            {"local_read": True},
+        ]
+        assert len([row for row in events if row["kind"] == "tool.result"]) == 2
+        expected_refusals = ["worker_source_changed"] if changed else []
+        assert [row["body"]["state"] for row in events if row["kind"] == "recovery.blocked"] == expected_refusals
 
 
 async def make_swarm(root, parent="parent", *, started=None, roots=None):

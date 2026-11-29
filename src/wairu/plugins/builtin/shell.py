@@ -19,13 +19,15 @@ import logging
 import os
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
+from io import TextIOWrapper
+from stat import S_ISREG
 from threading import Event
 from typing import Any, ClassVar
 
 from wairu.credentials import provider_command_environment
 from wairu.plugins.base import WairuPlugin, tool
 from wairu.plugins.patch_files import write_revision
-from wairu.plugins.workspace import resolve_workspace_path
+from wairu.plugins.workspace import open_canonical_file, resolve_workspace_path
 from wairu.sessions.local_process import (
     ShellOutputSink as ShellOutputSink,
 )
@@ -199,17 +201,20 @@ class ShellPlugin(WairuPlugin):
             # Older negative limits used Python's suffix slice and need the full text.
             remaining = limit + 1
             parts = []
-            with file_path.open("r", encoding="utf-8", errors="replace") as stream:
-                while limit < 0 or remaining:
-                    if stop.is_set():
-                        raise asyncio.CancelledError
-                    size = 65536 if limit < 0 else min(remaining, 65536)
-                    part = stream.read(size)
-                    if not part:
-                        break
-                    parts.append(part)
-                    remaining -= len(part)
-                file_size = os.fstat(stream.fileno()).st_size
+            with open_canonical_file(file_path) as binary:
+                if not S_ISREG(os.fstat(binary.fileno()).st_mode):
+                    return {"error": f"Not a file: {path}"}
+                with TextIOWrapper(binary, encoding="utf-8", errors="replace") as stream:
+                    while limit < 0 or remaining:
+                        if stop.is_set():
+                            raise asyncio.CancelledError
+                        size = 65536 if limit < 0 else min(remaining, 65536)
+                        part = stream.read(size)
+                        if not part:
+                            break
+                        parts.append(part)
+                        remaining -= len(part)
+                    file_size = os.fstat(stream.fileno()).st_size
             content = "".join(parts)
             if len(content) > limit:
                 content = content[:limit] + f"\n... (truncated at {limit} chars)"

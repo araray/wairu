@@ -98,8 +98,8 @@ from wairu.sessions.turn_pausing import PAUSE_FENCED, require_no_pause
 from wairu.sessions.turn_usage import valid_model_usage
 
 CODING_RECEIPT_VERSION = 2
-WORKER_SEARCH_TOOLS = frozenset({"glob", "grep", INDEX_READER})
-WORKER_REPEATABLE_READS = WORKER_SEARCH_TOOLS | {"read_file_lines"}
+WORKER_RECHECKED_READS = frozenset({"list_dir", "glob", "grep", "read_file", INDEX_READER})
+WORKER_REPEATABLE_READS = WORKER_RECHECKED_READS | {"read_file_lines"}
 EDITOR_HANDOFF_VERSION = 1
 EDITOR_HANDOFF_DIFF_LIMIT = 120 * 1024
 SAVED_EDIT_DIFF_LIMIT = 120 * 1024
