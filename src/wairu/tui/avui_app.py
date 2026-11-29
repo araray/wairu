@@ -242,6 +242,8 @@ class WairuAvui:
         self._inline_lines = 0
         self.root = Stack(self.transcript, self.inline_view, self.followup_status, self.image_status, self.swarm_progress,
                           self.live_activity, self.slash_menu, self.status, self.composer)
+        self.chat_page = Stack(self.root)
+        self.chat_page.set_tracks([Length.fill()])
         self._layout_chat()
         self.notices = ActivityNotices(review_history=True)
         self.recipe_review = Dialog(WidgetConfig("recipe-review"))
@@ -254,7 +256,7 @@ class WairuAvui:
             {"label": "Cancel", "role": "cancel"},
             {"label": "Render", "variant": "primary"},
         ])
-        self.surface = _WorkspaceSurface(self.root, self.notices, self.recipe_review, self._terminal_shortcut)
+        self.surface = _WorkspaceSurface(self.chat_page, self.notices, self.recipe_review, self._terminal_shortcut)
         self._composer_observer = self.composer.buffer.add_observer(self._composer_changed)
         self.surface.set_tracks([Length.fill(), Length.cells(0), Length.cells(0)])
         self.app.set_root(InterruptSurface(
@@ -301,6 +303,7 @@ class WairuAvui:
         self.artifact_browser = None
         self.artifact_library = None
         self.side_chat = None
+        self._side_chat_session = None
         self.foreground_job_id = None
         self._running_tools: dict[asyncio.Task, tuple[str, str]] = {}
         self.turn: asyncio.Task | None = None
@@ -750,7 +753,7 @@ class WairuAvui:
             self._start_queue_action(self._attach_files_command, done, parts[1] if len(parts) == 2 else "",
                                      self._clipboard_draft())
             return
-        elif token == "btw":
+        elif token in {"btw", "side"}:
             parts = command.split(maxsplit=1)
             try:
                 self._open_side_chat(parts[1] if len(parts) == 2 else "")
@@ -2076,28 +2079,87 @@ class WairuAvui:
         self.skill_picker = None
         self._unmount_view(view)
 
-    def _open_side_chat(self, question):
+    def _side_chat_source(self):
+        return getattr(self.session, "session_id", None), getattr(self.session, "llmcore_session_id", None)
+
+    def _open_side_chat(self, question=""):
         from wairu.repl.side_chat import SideConversation, validate_question
         from wairu.tui.side_chat import SideChatView
 
+        if self._closing:
+            return
+        if self._inspection_open():
+            raise ValueError("Close the current inspection view first")
         if question:
             question = validate_question(question)
-        view = SideChatView(SideConversation(self.session), self._close_side_chat)
-        self._mount_view(view, view.composer)
+        source = self._side_chat_source()
+        hidden_source, hidden_view = self._side_chat_session or (None, None)
+        if hidden_view is not None and source == hidden_source and not question:
+            view = hidden_view
+        else:
+            view = SideChatView(SideConversation(self.session), self._close_side_chat, self._side_chat_finished)
+            if hidden_view is not None:
+                self._close_side_chat(hidden_view)
+            self.surface.tree.mount(self.chat_page, view)
+        self._cancel_prediction()
+        view.set_visibility(Visibility.VISIBLE)
+        self.chat_page.set_tracks([Length.cells(0), Length.fill()])
+        self.surface.tree.focus_manager.request_focus(view.composer, "open-side-chat")
+        self.root.set_visibility(Visibility.HIDDEN)
         self.side_chat = view
+        self._side_chat_session = (source, view)
         if self.pending is not None and not self.pending.done():
             view.attention.set_text("Main chat needs approval · Esc returns to chat")
         elif self.pending_question is not None and not self.pending_question[1].done():
             view.attention.set_text("Main chat needs an answer · Esc returns to chat")
+        else:
+            view.attention.set_text("")
         if question:
             view.start(question)
 
-    def _close_side_chat(self):
-        if self.side_chat is None or self.surface.tree is None:
+    def _toggle_side_chat(self):
+        if self.side_chat is not None:
+            self._hide_side_chat()
+        else:
+            try:
+                self._open_side_chat()
+            except ValueError as exc:
+                self.notices.announce(str(exc), NotificationSeverity.WARNING)
+
+    def _hide_side_chat(self):
+        if (view := self.side_chat) is None or self.surface.tree is None:
             return
-        view, self.side_chat = self.side_chat, None
+        self.side_chat = None
+        self.root.set_visibility(Visibility.VISIBLE)
+        self.surface.tree.focus_manager.request_focus(self.composer, "hide-side-chat")
+        view.set_visibility(Visibility.HIDDEN)
+        self.chat_page.set_tracks([Length.fill(), Length.cells(0)])
+
+    def _side_chat_finished(self, view):
+        if (not self._closing and self.side_chat is None
+                and self._side_chat_session == (self._side_chat_source(), view)):
+            self.notices.announce("Side question finished · /btw opens it")
+
+    def _close_side_chat(self, view):
+        if self._side_chat_session is None or self._side_chat_session[1] is not view:
+            return
+        if self.side_chat is view:
+            self._hide_side_chat()
+        self._side_chat_session = None
+        self._retire_side_chat(view)
+
+    def conversation_rebound(self):
+        if self._side_chat_session is None:
+            return
+        source, view = self._side_chat_session
+        if source != self._side_chat_source():
+            self._close_side_chat(view)
+
+    def _retire_side_chat(self, view):
         view.cancel()
-        self._unmount_view(view)
+        if view.tree is not None:
+            view.tree.unmount(view.identifier)
+            self.chat_page.set_tracks([Length.fill()])
         cleanup = asyncio.create_task(view.shutdown())
         self.member_actions.add(cleanup)
         cleanup.add_done_callback(self.member_actions.discard)
@@ -2750,11 +2812,21 @@ class WairuAvui:
             if not self._queue_busy():
                 asyncio.get_running_loop().call_soon(self._close_followup_editor, self.followup_editor)
             return
+        if key == "Alt+B" and (self.side_chat is not None or (
+            self.surface.tree.focused_widget is self.composer and not self.composer.submission_pending
+            and not self.composer.editor_active and not self._inspection_open()
+        )):
+            context.mark_handled()
+            context.prevent_default()
+            context.stop_propagation()
+            if not context.event.payload.get("repeat"):
+                asyncio.get_running_loop().call_soon(self._toggle_side_chat)
+            return
         if key in ("Esc", "Escape") and self.side_chat is not None:
             context.mark_handled()
             context.prevent_default()
             context.stop_propagation()
-            asyncio.get_running_loop().call_soon(self._close_side_chat)
+            asyncio.get_running_loop().call_soon(self._hide_side_chat)
             return
         if self.side_chat is not None:
             return
@@ -5138,8 +5210,8 @@ class WairuAvui:
                 await self.route_picker_cleanup
             if self.question_inbox is not None:
                 await self.question_inbox.shutdown()
-            if self.side_chat is not None:
-                await self.side_chat.shutdown()
+            if self._side_chat_session is not None:
+                await self._side_chat_session[1].shutdown()
             if self.pending is not None and not self.pending.done():
                 self.pending.set_result(False)
             if self.turn is not None:

@@ -4513,6 +4513,8 @@ class REPLSession:
         from wairu.repl.transcript import count_prompts, project_transcript, recorded_turn_rows
         from wairu.sessions.session_history import recorded_display_turns, recorded_transcript_ranges
 
+        if callable(rebound := getattr(self._ui, "conversation_rebound", None)):
+            rebound()
         self._transcript = []
         chat_session = None
         if self._llmcore is not None:

@@ -717,7 +717,10 @@ class REPLCommandHandler:
         console.clear()
         return True
 
-    @command("btw", help="Ask a side question from the completed conversation. /btw [QUESTION]")
+    @command("btw", aliases=("side",), help=(
+        "Ask a side question from the completed conversation. /btw [QUESTION]\n"
+        "In AVUI, a bare /btw reopens the side pane. A question starts a fresh pane."
+    ))
     async def _cmd_btw(self, args: str) -> bool:
         from prompt_toolkit import PromptSession
 

@@ -483,6 +483,7 @@ def test_file_history_ignores_potential_secret_input(tmp_path):
     history.append_string('/providers "edit" lab --url https://example.org/v1?key=accidental-entry')
     history.append_string('/provider "credentials" lab accidental-entry')
     history.append_string("/btw private side question")
+    history.append_string("/side another private question")
     history.append_string("/auth list")
     assert "accidental-entry" not in path.read_text()
     assert list(history.load_history_strings()) == ["Review the tests"]

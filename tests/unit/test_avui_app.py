@@ -1760,7 +1760,7 @@ async def test_background_question_notices_follow_new_offers_while_a_view_is_ope
         await run
 
 
-async def test_side_question_cancel_restores_the_same_main_approval(monkeypatch):
+async def test_side_question_toggle_and_cancel_preserve_the_main_draft_and_approval(monkeypatch):
     from avui.runtime import EventEmitter, VirtualClock
 
     from wairu.repl import side_chat
@@ -1797,19 +1797,51 @@ async def test_side_question_cancel_restores_the_same_main_approval(monkeypatch)
         side = host.side_chat
         await wait_for(lambda: "Side conversation" in backend.plain_text())
         assert "Main chat needs approval" in side.attention.text
+        side.composer.set_text("Unsent side draft")
         emitter = EventEmitter(lambda: 1, VirtualClock(), "side-chat-test")
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
+        await wait_for(lambda: host.side_chat is None)
+        assert not side.task.done() and host.pending is approval and not approval.done()
+        host.composer.set_text("Unsent main draft")
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Alt+B", "repeat": False}))
+        await wait_for(lambda: host.side_chat is side)
+        assert host.composer.value == "Unsent main draft"
+        assert side.composer.value == "Unsent side draft"
+        assert host.surface.tree.focused_widget is side.composer
         backend.push_event(emitter.emit("input.key.pressed", {"key": "Ctrl+C", "repeat": False}))
         await asyncio.wait_for(cancelled.wait(), 4)
         assert side.task.cancelled() and host.turn is turn and not turn.done()
         assert host.pending is approval and not approval.done()
         backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
         await wait_for(lambda: host.side_chat is None)
+        assert host.composer.value == "Unsent main draft"
         await submit(host.composer, "/allow 1")
         await wait_for(turn.done)
         assert not any("Side draft" in row.content or "earlier answer" in row.content for row in host.model.blocks)
         assert any(row.content == "Approved." for row in host.model.blocks)
+        session.llmcore_session_id = "different-conversation"
+        host.conversation_rebound()
+        await submit(host.composer, "/btw")
+        await wait_for(lambda: host.side_chat is not None)
+        await wait_for(lambda: "Enter a side question" in backend.plain_text())
+        assert host.side_chat is not side and not host.side_chat.model.blocks
+        await submit(host.side_chat.composer, "/close")
+        await wait_for(lambda: host.side_chat is None)
+        assert host._side_chat_session is None
+
+        entered.clear()
+        cancelled.clear()
+        await submit(host.composer, "/side Check the earlier answer")
+        await asyncio.wait_for(entered.wait(), 4)
+        side = host.side_chat
+        backend.push_event(emitter.emit("input.key.pressed", {"key": "Escape", "repeat": False}))
+        await wait_for(lambda: host.side_chat is None)
+        await submit(host.composer, "/quit")
+        await asyncio.wait_for(run, 4)
+        assert cancelled.is_set() and side.task.cancelled()
     finally:
-        host.app.stop(reason="test complete")
+        if not run.done():
+            host.app.stop(reason="test complete")
         await run
 
 

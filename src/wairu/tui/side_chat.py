@@ -20,14 +20,15 @@ from wairu.repl.side_chat import side_error, side_usage, validate_question
 
 
 class SideChatView(Stack):
-    def __init__(self, conversation, close):
+    def __init__(self, conversation, close, finished):
         self.conversation = conversation
         self.close = close
+        self.finished = finished
         self.task = None
         self._stream = None
         self.model = AgentTranscriptModel()
         self.attention = Label("")
-        self.status = Label("Enter a side question · Esc returns to the main chat")
+        self.status = Label("Enter a side question · Esc hides this pane · /close discards it")
         self.composer = AgentComposer(
             WidgetConfig("side-question", focusable=True, tab_index=1), AgentComposerConfig(persist_history=False),
         )
@@ -43,7 +44,7 @@ class SideChatView(Stack):
     def _submit(self, text, done):
         command = text.strip()
         if command == "/close":
-            asyncio.get_running_loop().call_soon(self.close)
+            asyncio.get_running_loop().call_soon(self.close, self)
         elif command == "/cancel":
             self.cancel()
         elif command.startswith("/"):
@@ -64,6 +65,11 @@ class SideChatView(Stack):
         self._append(TranscriptRole.USER, question)
         self.status.set_text("Answering side question… · /cancel interrupts it")
         self.task = asyncio.create_task(self._answer(question))
+        self.task.add_done_callback(self._finished)
+
+    def _finished(self, task):
+        if not task.cancelled():
+            self.finished(self)
 
     def cancel(self):
         if self.task is not None and not self.task.done() and not self.task.cancelling():

@@ -4,7 +4,7 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from types import SimpleNamespace
 
 import pytest
@@ -108,6 +108,12 @@ def test_side_chat_uses_settled_context_and_keeps_the_main_approval(tmp_path, mo
     followup = "Repeat the side evidence."
     initial = "Remember the north label."
     primary = "Apply the test edit to quote.py."
+    followup_started, release_followup = Event(), Event()
+
+    def finish_followup():
+        followup_started.set()
+        assert release_followup.wait(12)
+        return "SIDE-FOLLOWUP-COMPLETE"
 
     class Script:
         def __init__(self):
@@ -130,7 +136,7 @@ def test_side_chat_uses_settled_context_and_keeps_the_main_approval(tmp_path, mo
                     return "side-call", "glob", {"pattern": "concept.txt"}
                 if last == followup:
                     assert question in text and "SIDE-ANSWER-COMPLETE" in text
-                    return "SIDE-FOLLOWUP-COMPLETE"
+                    return finish_followup
                 if self.side_steps == 2:
                     result = fixture.native_feedback(messages, "side-call")
                     assert result[0] == ("call", "glob")
@@ -188,7 +194,18 @@ def test_side_chat_uses_settled_context_and_keeps_the_main_approval(tmp_path, mo
             peer.terminal(b"SIDE-ANSWER-COMPLETE")
             peer.terminal(b"Enter a follow-up")
             peer.send(followup.encode() + b"\r")
+            try:
+                assert followup_started.wait(8)
+                peer.send(b"\x1b")
+                peer.terminal(b"/allow 1")
+            finally:
+                release_followup.set()
+            peer.terminal(b"Side question finished")
+            assert len(script.requests) == 6
+            peer.send(b"/side\r")
             peer.terminal(b"SIDE-FOLLOWUP-COMPLETE")
+            peer.terminal(b"Enter a follow-up")
+            assert len(script.requests) == 6
             assert (workspace / "quote.py").read_text() == fixture.ORIGINAL
             peer.send(b"\x1b")
             peer.terminal(b"/allow 1")

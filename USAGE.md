@@ -6276,11 +6276,14 @@ The comparison works without connecting to a model provider.
 
 #### Ask a side question
 
-`/btw [QUESTION]` opens a temporary conversation from a snapshot of the main
-chat's recent completed messages. In AVUI, it works during a running turn or a pending
-approval. Ask follow-up questions in the side pane. Use `/cancel` there to stop
-the side request, or Escape to close the pane and return to the main chat.
-The classic terminal takes one question inline, or follow-ups after a bare `/btw`.
+`/btw [QUESTION]`, also spelled `/side`, opens a temporary conversation from
+a snapshot of the main chat's recent completed messages. In AVUI, it works
+during a running turn or a pending approval. Press Escape to return to the
+main chat while a side request keeps running. A bare `/btw` reopens the pane,
+and Alt+B switches between it and the main chat while preserving both drafts.
+Use `/cancel` in the pane to stop its request or `/close` to discard the pane.
+Enter `/btw QUESTION` in the main chat to start from a fresh snapshot.
+The classic terminal takes one question inline or follow-ups after a bare `/btw`.
 Submit a blank line to return to the main prompt.
 
 Side questions can search and read files in the current workspace when the
@@ -6288,7 +6291,8 @@ session permits those tools. They use the selected model route and report
 their usage in the pane. `/usage run` and `/status` include settled side
 requests and show their subtotal, even after you close the pane. `/usage last`
 reports the main conversation's turn. A budgeted run charges side requests to
-the same workspace budget. Side messages stay in memory until you close the pane.
+the same workspace budget. The pane belongs to the open conversation and keeps
+its messages in memory for the lifetime of the terminal view.
 
 #### Start, name, and export conversations
 
