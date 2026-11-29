@@ -37,7 +37,10 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-_TOKEN_SOURCE_LABELS = {"provider": "provider-reported", "ledger": "from spending receipts", "recorded": "from stored counts"}
+_TOKEN_SOURCE_LABELS = {
+    "provider": "provider-reported", "estimate": "locally estimated", "ledger": "from spending receipts",
+    "recorded": "from stored counts", "unclassified": "source unverified",
+}
 
 
 def format_token_sources(sources: dict) -> str:
@@ -150,6 +153,7 @@ class RouteUsage:
     reported_fees_usd: float = 0.0
     fee_calls: int = 0
     token_details: TokenDetails = field(default_factory=TokenDetails)
+    token_sources: Counter[str] = field(default_factory=Counter)
 
     def merge(self, other: RouteUsage) -> None:
         self.input_tokens += other.input_tokens
@@ -162,6 +166,7 @@ class RouteUsage:
         self.reported_fees_usd += other.reported_fees_usd
         self.fee_calls += other.fee_calls
         self.token_details.merge(other.token_details)
+        self.token_sources.update(other.token_sources)
 
 
 @dataclass
@@ -217,6 +222,8 @@ class UsageTally:
     turn_fee_calls: int = 0
     token_details: TokenDetails = field(default_factory=TokenDetails)
     turn_token_details: TokenDetails = field(default_factory=TokenDetails)
+    token_sources: Counter[str] = field(default_factory=Counter)
+    turn_token_sources: Counter[str] = field(default_factory=Counter)
 
     @property
     def total_tokens(self) -> int:
@@ -251,6 +258,7 @@ class UsageTally:
         self.turn_reported_fees_usd = 0.0
         self.turn_fee_calls = 0
         self.turn_token_details = TokenDetails()
+        self.turn_token_sources.clear()
         self.turn_routes.clear()
         self.turn_provider_tools.clear()
 
@@ -266,6 +274,7 @@ class UsageTally:
         cost_usd: Optional[float] = None,
         route: UsageRoute | None = None,
         complete: bool = True,
+        source: str | None = None,
     ) -> None:
         """Fold one metered LLM call into the tally.
 
@@ -276,6 +285,7 @@ class UsageTally:
                 pricing was available (the call still counts its tokens).
             route: Serving identity from the usage observation, if known.
             complete: Whether both input and output counts were available.
+            source: Provenance of the recorded token counts, when classified.
         """
         input_tokens = max(0, int(input_tokens))
         output_tokens = max(0, int(output_tokens))
@@ -285,6 +295,9 @@ class UsageTally:
         self.turn_input_tokens += input_tokens
         self.turn_output_tokens += output_tokens
         self.turn_calls += 1
+        if source in _TOKEN_SOURCE_LABELS:
+            self.token_sources[source] += 1
+            self.turn_token_sources[source] += 1
         if not complete:
             self.partial_calls += 1
             self.turn_partial_calls += 1
@@ -298,6 +311,7 @@ class UsageTally:
             self._record_route(route, RouteUsage(
                 input_tokens=input_tokens, output_tokens=output_tokens, calls=1, partial_calls=int(not complete),
                 priced_calls=int(cost_usd is not None), cost_usd=float(cost_usd) if cost_usd is not None else 0.0,
+                token_sources=Counter({source: 1}) if source in _TOKEN_SOURCE_LABELS else Counter(),
             ))
 
     def record_unmetered(self, *, route: UsageRoute | None = None) -> None:
@@ -355,6 +369,7 @@ class UsageTally:
         self.fee_calls += other.fee_calls
         self.partial_calls += other.partial_calls
         self.token_details.merge(other.token_details)
+        self.token_sources.update(other.token_sources)
         for route, usage in other.routes.items():
             self.routes.setdefault(route, RouteUsage()).merge(usage)
         for name, count in other.provider_tools.items():

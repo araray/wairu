@@ -107,7 +107,8 @@ def test_real_llmcore_preserves_tool_evidence_and_metering(tmp_path, monkeypatch
     assert (tmp_path / "input.txt").read_text() == "updated\n"
 
 
-def test_installed_recorded_jsonl_reports_per_request_usage_and_context(tmp_path):
+@pytest.mark.parametrize("buffered", [False, True], ids=["streamed", "buffered"])
+def test_installed_recorded_jsonl_reports_per_request_usage_and_context(tmp_path, buffered):
     from benchmarks import replacement as fixture
 
     entry = Path(sys.executable).with_name("wairu-next")
@@ -120,6 +121,12 @@ def test_installed_recorded_jsonl_reports_per_request_usage_and_context(tmp_path
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         flags[flags.index("--output-format") + 1] = "jsonl"
+        profile = Path(flags[1])
+        if buffered:
+            with profile.open("a") as config:
+                config.write("stream_tools=false\n")
+        trace = tmp_path / "usage.jsonl"
+        flags[flags.index("--trace-file") + 1] = str(trace)
 
         def invoke(arguments):
             code, timed_out, stdout, stderr = fixture.invoke(entry, arguments, env, workspace, 45)
@@ -142,6 +149,15 @@ def test_installed_recorded_jsonl_reports_per_request_usage_and_context(tmp_path
             assert 0 < context["final_token_count"] < context["max_context_length"]
             assert context["tool_schema_tokens"] > 0
         assert frames[-1]["result"]["response"] == fixture.FINAL
+        assert frames[-1]["result"]["tokens_used"] == 100
+        assert frames[-1]["result"]["tokens_used_source"] == "settled_requests"
+        capture = [json.loads(line) for line in trace.read_text().splitlines()]
+        trace_usage = [row for row in capture if row["kind"] == "attempt.usage"]
+        assert [(row["prompt_tokens"], row["completion_tokens"], row["usage_source"]) for row in trace_usage] == [
+            (20, 5, "provider"),
+        ] * 4
+        by_attempt = {row["attempt"]: row["journal_seq"] for row in capture if row["kind"] == "attempt.started"}
+        assert [by_attempt[row["attempt"]] for row in trace_usage] == list(launched.values())
         replay = invoke([*flags[:2], "--resume-turn", frames[-1]["turn_id"], "--output-format", "jsonl"])
         assert replay[-1]["replayed"] is True
         assert [{key: value for key, value in row.items() if key not in ("seq", "replayed")} for row in settled] == [

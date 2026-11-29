@@ -366,7 +366,7 @@ async def test_live_route_coverage_uses_served_usage_and_keeps_child_charges_out
     tally = dispatcher.usage_tally
     tally.begin_turn()
     route = {"provider": "alpha", "model": "working", "configured_instance": "served"}
-    dispatcher._record_usage(SimpleNamespace(**route, prompt_tokens=100, completion_tokens=20))
+    dispatcher._record_usage(SimpleNamespace(**route, prompt_tokens=100, completion_tokens=20), source="estimate")
     tally.record_reported_fee(0, route=UsageRoute("alpha", "working", "served"))
     dispatcher._record_usage(SimpleNamespace(**route, prompt_tokens=12))
     dispatcher._record_usage(
@@ -376,7 +376,7 @@ async def test_live_route_coverage_uses_served_usage_and_keeps_child_charges_out
     dispatcher._record_usage(SimpleNamespace(prompt_tokens=6, completion_tokens=1))
     worker = UsageTally()
     worker_route = UsageRoute("beta", "worker")
-    worker.record_call(40, 5, route=worker_route)
+    worker.record_call(40, 5, route=worker_route, source="provider")
     worker.record_token_details({"prompt_tokens": 40, "cached_tokens": 10, "completion_tokens": 5,
                                  "reasoning_tokens": 6}, route=worker_route)
     worker.record_reported_fee(0.0125, route=worker_route)
@@ -385,6 +385,7 @@ async def test_live_route_coverage_uses_served_usage_and_keeps_child_charges_out
     owner = session(client, tally=tally)
     run = dict(await usage_rows(owner, "run"))
     assert run["This run · input / output"] == "158 / 26 tokens"
+    assert run["This run · token sources"] == "1 provider-reported · 1 locally estimated · 2 source unverified"
     assert run["This run · served:working"].startswith("2 (+1 unmetered) calls · 1 partial · 112 in / 20 out · $0.0500")
     assert run["This run · beta:worker"].startswith("1 calls · 40 in / 5 out · Unavailable")
     assert run["This run · serving route coverage"] == "4/5 calls"
@@ -394,10 +395,13 @@ async def test_live_route_coverage_uses_served_usage_and_keeps_child_charges_out
     assert "This run · reasoning output" not in run
     assert run["This run · provider-reported fees"] == "$0.017500 USD · 3/5 reported"
     assert run["This run · beta:worker"].endswith("Provider fees $0.012500 USD · 1/1 reported")
-    assert dict(await status_rows(owner))["This run · provider-reported fees"] == run["This run · provider-reported fees"]
+    status = dict(await status_rows(owner))
+    assert status["This run · provider-reported fees"] == run["This run · provider-reported fees"]
+    assert status["This run · token sources"] == run["This run · token sources"]
     assert len(client.price_checks) == 1
 
     last = dict(await usage_rows(owner, "last"))
+    assert last["Last turn · token sources"] == "1 locally estimated · 2 source unverified"
     assert last["Last turn · serving route coverage"] == "3/4 calls"
     assert last["Last turn · cache write"] == "0 tokens · 1/4 calls"
     assert "Last turn · cache read" not in last

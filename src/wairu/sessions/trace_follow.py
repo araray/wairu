@@ -207,6 +207,9 @@ def _follow_record(row, projection):
             ("worker", projection.worker),
             ("workflow_model", projection.workflow_model),
         ) if value is not None})
+    elif kind == "attempt.usage":
+        if (source := row.get("usage_source")) in ("provider", "estimate", "unclassified", "ledger"):
+            frame["usage_source"] = source
     elif kind == "provider.observation":
         frame.update({key: row[key] for key in (
             "provider_request", "provider_attempt", "provider", "configured_instance", "model", "reported_model",

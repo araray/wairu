@@ -1350,12 +1350,21 @@ async def _publish_headless_result(turn, receipts, llmcore, session_id, usage_se
         raise ValueError("The structured turn produced no validated outcome")
     answer = turn.structured_output or {"response": clean_assistant_text(turn.response_text)}
     if output_format in ("json", "jsonl") or receipts or response_schema:
+        tokens_used = None
+        if receipts:
+            from wairu.sessions.turn_usage import settled_model_tokens
+
+            with receipts.journal.transaction() as db:
+                db.execute("BEGIN")
+                tokens_used = settled_model_tokens(db, receipts)
+        source = "settled_requests" if tokens_used is not None else "saved_session"
         payload = {
             **answer,
             "session_id": session_id,
             "engine": "lite",
             "turns": 1,
-            "tokens_used": await _tokens_used(llmcore, usage_session),
+            "tokens_used": tokens_used if tokens_used is not None else await _tokens_used(llmcore, usage_session),
+            **({"tokens_used_source": source} if receipts else {}),
             "tool_calls": _summarize_tool_calls(turn),
             **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
             **({"output_truncated": True} if turn.output_truncated else {}),
@@ -1385,7 +1394,8 @@ async def _finish_headless_stall(receipts, output_format, stream):
     reason = receipts.tool_stall.get("reason", TOOL_STALLED)
     payload = {
         "response": stalled_tool_response(reason, ""), "session_id": f"headless-{receipts.id}",
-        "engine": "lite", "turns": 1, "tokens_used": tokens_used, "tokens_used_source": "settled_requests",
+        "engine": "lite", "turns": 1, "tokens_used": tokens_used if tokens_used is not None else 0,
+        "tokens_used_source": "settled_requests" if tokens_used is not None else "unavailable",
         "tool_calls": _summarize_tool_calls(turn), "tool_stop": reason, "local_tool_stop_at": stop,
     }
     if limit := receipts.tool_round_limit_reached:

@@ -220,6 +220,7 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                 peer.send(b"/status\r")
                 # The redraw may retain the label's existing terminal cells.
                 peer.terminal(f"{provider}:{MODEL} · effort {effort}".encode())
+                peer.terminal("This run · token sources · 2 provider-reported".encode())
                 peer.terminal("This run · cache read · 24 tokens · 2/2 calls · 60.0% of input where known".encode())
                 # AVUI can reuse the existing cells at the end of a line on redraw.
                 peer.terminal("This run · reasoning output · 4 tokens within output · 2/2".encode())
@@ -243,6 +244,7 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                 peer.terminal(replacement.FINAL.encode())
                 peer.terminal(b"turn 1")
                 peer.send(b"/usage run\r")
+                peer.terminal("This run · token sources · 2 provider-reported".encode())
                 peer.terminal("This run · cache read · 24 tokens · 2/2 calls · 60.0% of input where known".encode())
                 peer.terminal("This run · provider-reported fees · $0.000025 USD · 2/2 reported".encode())
                 peer.send(b"/usage session\r")

@@ -96,13 +96,15 @@ def _model_steps(db, turn, recorded_route):
 
 
 def settled_model_tokens(db, turn):
-    """Count a closed headless turn from settled usage with complete coverage."""
+    """Count a headless turn from settled usage with complete coverage."""
+    if not turn.steps:
+        return None
     total = 0
     for _, usage, _ in _model_step_receipts(db, turn, turn.steps):
         fields = usage.get("fields", {})
         prompt, completion = fields.get("prompt_tokens"), fields.get("completion_tokens")
         if prompt is None or completion is None:
-            return 0
+            return None
         total += prompt + completion
     return total
 

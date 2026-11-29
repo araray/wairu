@@ -1814,6 +1814,7 @@ class ToolDispatcher:
         self._last_response_streamed = False
         self._stream_tools = stream_tools
         self._stream_completion = None
+        self._pending_recorded_usage = None
         # SF-1: optional two-stage moderation guard (None = disabled, the
         # default byte-identical path).  When set, run_turn moderates the turn
         # input BEFORE the first chat() and the model output BEFORE executing
@@ -3338,6 +3339,7 @@ class ToolDispatcher:
                         tool_route = pinned if tool_route is None or tool_route == pinned else None
             if receipts and not cached:
                 binding = {}
+                model_usage = None
                 if packet := (receipts.provider_attempt or {}).get("review_notices"):
                     binding["review_notice_cursor"] = notice_tip(packet)
                 if observation is not None:
@@ -3420,12 +3422,17 @@ class ToolDispatcher:
                         raise
                     state = "budget_unconfirmed" if guarded_worker else "worker_receipt_unavailable"
                     raise UnsettledTurn(state, "The worker could not commit its saved reply and read evidence") from exc
-                if usage_fields:
+                pending_usage, self._pending_recorded_usage = self._pending_recorded_usage, None
+                if reply and (saved or pending_usage is not None):
+                    self._record_usage(reply.usage, sample=model_usage, trace_usage=not saved)
+                elif pending_usage is not None:
+                    meter, source = pending_usage
+                    self._record_usage(meter, source=source)
+                elif usage_fields:
                     self._record_provider_usage_details(usage_fields)
                 if saved:
                     if self._recorder:
                         self._recorder.receipt("attempt.reconciled", receipts.tail)
-                    self._record_usage(saved.usage, trace_usage=False)
                     if tool_calls and getattr(saved, "stream_finish_reason", None) and response_text:
                         await self._emit_token(response_text)
             if not tool_calls:
@@ -4174,7 +4181,7 @@ class ToolDispatcher:
 
         if not receipts.worker.guarded:
             for saved in receipts.steps.values():
-                self._record_usage(ChatUsage(**saved["worker_usage"]), trace_usage=False)
+                self._record_usage(ChatUsage(**saved["worker_usage"]), sample=saved.get("model_usage"), trace_usage=False)
             return
         route = receipts.worker.route
         for saved in receipts.steps.values():
@@ -4186,7 +4193,7 @@ class ToolDispatcher:
                 provider=instance, configured_instance=instance, model=spend["model"],
                 adapter_provider=adapter, reported_model=spend["model"], prompt_tokens=spend["prompt_tokens"],
                 completion_tokens=spend["completion_tokens"],
-            ))
+            ), sample=saved.get("model_usage"), trace_usage=False, source="ledger")
 
     async def _lookup_saved_completion(self, receipts):
         from wairu.sessions.coding_archive import read_bound_saved_completion
@@ -6656,6 +6663,7 @@ class ToolDispatcher:
     ) -> str:
         self._last_response_streamed = False
         self._stream_completion = None
+        self._pending_recorded_usage = None
         self._observed_results = ()
         self.last_service = None
         self._assistant_message_id = None
@@ -6697,7 +6705,7 @@ class ToolDispatcher:
                 from llmcore.routing.reservations import SpendUnconfirmed
                 raise SpendUnconfirmed("Guarded transport returned no usage envelope")
             text, usage = result
-            self._record_usage(usage)
+            self._record_usage(usage, defer=bool(kwargs.get("completion_key")))
             if route:
                 if verify_direct_destination:
                     self._require_worker_destination(route)
@@ -6745,7 +6753,7 @@ class ToolDispatcher:
                         raise
                     if keyed:
                         self._stream_completion = await self._read_stream_completion(kwargs, text)
-                        self._record_usage(self._stream_completion.usage)
+                        self._record_usage(self._stream_completion.usage, defer=True)
                     else:
                         await self._record_usage_from_context_info()
                     return text
@@ -6813,14 +6821,14 @@ class ToolDispatcher:
             result = await self._metered_chat(kwargs)
             if isinstance(result, tuple) and len(result) == 2:
                 text, usage = result
-                self._record_usage(usage)
+                self._record_usage(usage, defer=bool(kwargs.get("completion_key")))
                 return text
             if required_context:
                 raise ValueError("Required context returned no completion receipt")
             raise ValueError("The model call returned no usage result envelope")
         chat = self._llmcore.chat
         response = await chat(**kwargs, **self._provider_trace_options(chat))
-        await self._record_usage_from_context_info()
+        await self._record_usage_from_context_info(defer=bool(kwargs.get("completion_key")))
         return response
 
     async def _metered_chat(self, kwargs):
@@ -6848,7 +6856,8 @@ class ToolDispatcher:
         self._usage_tally.record_token_details(fields, route=route)
         self._usage_tally.record_reported_fee(fields.get("reported_cost_usd"), route=route)
 
-    def _record_usage(self, usage: Any, *, trace_usage: bool = True, provider_tool: str | None = None) -> None:
+    def _record_usage(self, usage: Any, *, trace_usage: bool = True, provider_tool: str | None = None,
+                      defer: bool = False, sample: dict | None = None, source: str = "unclassified") -> None:
         """Fold one ``ChatUsage``-shaped object into the tally (F12).
 
         Duck-typed (``prompt_tokens`` / ``completion_tokens`` / ``provider``
@@ -6871,6 +6880,9 @@ class ToolDispatcher:
             message_id = getattr(usage, "assistant_message_id", None)
             self._assistant_message_id = message_id if isinstance(message_id, str) and message_id else None
             self.last_service = service
+            if defer:
+                self._pending_recorded_usage = usage, source
+                return
         else:
             self._usage_tally.record_provider_tool(provider_tool)
         route = UsageRoute.observed(provider, service.get("model"), service.get("configured_instance"))
@@ -6879,10 +6891,16 @@ class ToolDispatcher:
 
             self._usage_tally.record_token_details(provider_tool_usage_fields(usage), route=route)
             self._usage_tally.record_reported_fee(getattr(usage, "reported_cost_usd", None), route=route)
-        prompt = getattr(usage, "prompt_tokens", None)
-        completion = getattr(usage, "completion_tokens", None)
+        if sample is not None:
+            fields = sample["fields"]
+            self._record_provider_usage_details(fields)
+            prompt, completion = fields.get("prompt_tokens"), fields.get("completion_tokens")
+            source = "provider" if sample["source"] == "provider-reported" else "estimate"
+        else:
+            prompt = getattr(usage, "prompt_tokens", None)
+            completion = getattr(usage, "completion_tokens", None)
         if self._recorder is not None and trace_usage and provider_tool is None:
-            self._recorder.usage(prompt, completion)
+            self._recorder.usage(prompt, completion, source=source)
         has_prompt = type(prompt) is int and prompt >= 0
         has_completion = type(completion) is int and completion >= 0
         if not (has_prompt or has_completion):
@@ -6893,7 +6911,7 @@ class ToolDispatcher:
         completion_tokens = completion if has_completion else 0
         cost = estimate_route_cost(self._llmcore, route, prompt_tokens, completion_tokens) if route and complete else None
         self._usage_tally.record_call(
-            prompt_tokens, completion_tokens, cost_usd=cost, route=route, complete=complete,
+            prompt_tokens, completion_tokens, cost_usd=cost, route=route, complete=complete, source=source,
         )
         # S-3: best-effort per-correlation attribution.  No-op unless a
         # correlation scope is active (fly iteration / REPL turn) AND
@@ -6906,7 +6924,7 @@ class ToolDispatcher:
             session_id=self._session_id,
         )
 
-    async def _record_usage_from_context_info(self) -> None:
+    async def _record_usage_from_context_info(self, *, defer: bool = False) -> None:
         """Record usage from llmcore's per-session introspection cache (F12).
 
         Fallback for calls that bypass ``chat_with_usage`` (streamed
@@ -6924,9 +6942,14 @@ class ToolDispatcher:
                 logger.debug("Usage introspection failed: %s", e)
                 details = None
         if details is None:
+            if defer:
+                from llmcore.usage import ChatUsage
+
+                self._record_usage(ChatUsage(), defer=True)
+                return
             self._usage_tally.record_unmetered()
             return
-        self._record_usage(details)
+        self._record_usage(details, defer=defer, source="estimate")
 
     async def _consume_stream(self, chunks: Any) -> str:
         """Drain a streamed response, emitting each delta to ``on_token``."""

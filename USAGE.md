@@ -6238,6 +6238,11 @@ provider tools that supply those fields. Each count includes its call coverage.
 The cache-read percentage uses input from the calls with known cache reads.
 Reasoning counts appear within output. In the
 saved views, each model route shows its token sources, estimate and reported fee coverage.
+For a recorded Lite request, the live tally uses provider-reported counts
+when they are verified against the saved reply. `/usage run` and `/status`
+label the source of the counted calls. Estimated and unverified samples can
+appear in the same run, with their own coverage. Provider context estimates
+still describe preparation and context-window occupancy.
 `/usage recorded` also breaks down settled model steps by serving route and
 the reasoning effort pinned when the turn was admitted. It labels steps
 without a pinned effort as unrecorded and shows how many steps have a setting.
@@ -6428,6 +6433,10 @@ From the shell, `wairu turn usage TURN_ID [--json]` reads that turn's journal
 in the current workspace, including headless turns, without initializing a
 provider client. The shell report marks legacy usage as incomplete when its
 token counts only exist in llmcore history.
+The final headless JSON uses `tokens_used_source="settled_requests"` when
+all recorded model requests have counts. For older or incomplete receipts,
+the ordinary completion can fall back to the saved session total, labeled
+`saved_session`.
 These views show the route admitted for the saved turn, including explicit
 reasoning effort. Pending-turn `/status` and `/recovery` show the same route.
 `/usage last` and pending-turn `/status` also count the model requests Wairu

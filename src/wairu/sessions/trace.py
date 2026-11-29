@@ -461,12 +461,13 @@ class TraceRecorder:
         if sample is not None and not sample:
             sample.append(time.monotonic_ns() - self._start)
 
-    def usage(self, prompt, completion):
+    def usage(self, prompt, completion, *, source=None):
         self._event(
             "attempt.usage",
             attempt=self._attempt,
             prompt_tokens=prompt if type(prompt) is int else None,
             completion_tokens=completion if type(completion) is int else None,
+            **({"usage_source": source} if source in ("provider", "estimate", "unclassified", "ledger") else {}),
         )
 
     def darwin_provider_options(self):

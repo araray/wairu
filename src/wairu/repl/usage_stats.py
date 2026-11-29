@@ -273,6 +273,8 @@ async def status_rows(session, args: str = "", *, activity: TerminalActivity | N
     usage = []
     if run is not None:
         usage.append(("This run · Lite", _usage_summary(run)))
+        if sources := format_token_sources(run.token_sources):
+            usage.append(("This run · token sources", sources))
         usage.extend(_live_token_detail_rows("This run", run.token_details, run.calls + run.unmetered_calls))
         if fees := format_reported_fees(run.reported_fees_usd, run.fee_calls, run.calls + run.unmetered_calls):
             usage.append(("This run · provider-reported fees", fees))
@@ -1969,8 +1971,10 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
             ("This run · Lite calls", _calls(run.calls, run.unmetered_calls)),
             ("This run · input / output", f"{run.input_tokens:,} / {run.output_tokens:,} tokens"),
             ("This run · estimate", _live_cost(run.cost_usd, run.priced_calls, calls)),
-            ("Live accounting scope", "Lite counts include local estimates, side questions, merged workers and resumed conversations"),
+            ("Live accounting scope", "Lite counts include side questions, merged workers and resumed conversations"),
         ])
+        if sources := format_token_sources(run.token_sources):
+            rows.append(("This run · token sources", sources))
         rows.extend(_live_token_detail_rows("This run", run.token_details, calls))
         if fees := format_reported_fees(run.reported_fees_usd, run.fee_calls, calls):
             rows.append(("This run · provider-reported fees", fees))
@@ -2008,6 +2012,8 @@ def _live_usage_rows(session, scope: str, current_turn_meter: bool | None) -> Ro
             counts = f"in {tally.turn_input_tokens:,} / out {tally.turn_output_tokens:,}"
             counts += f" · {_calls(tally.turn_calls, tally.turn_unmetered_calls)} calls"
             rows.append((f"{name} · Lite", counts))
+            if sources := format_token_sources(tally.turn_token_sources):
+                rows.append((f"{name} · token sources", sources))
             rows.extend(_live_token_detail_rows(name, tally.turn_token_details, calls))
             rows.append((f"{name} · estimate", _live_cost(
                 tally.turn_cost_usd, tally.turn_priced_calls, calls,
@@ -2081,6 +2087,8 @@ def _live_route_rows(label, routes, calls, partial_calls, *, cache_adjusted=Fals
         if usage.calls:
             detail += (f" · {usage.input_tokens:,} in / {usage.output_tokens:,} out"
                        f" · {_live_cost(usage.cost_usd, usage.priced_calls, total, cache_adjusted=cache_adjusted)}")
+            if sources := format_token_sources(usage.token_sources):
+                detail += f" · {sources}"
         if fees := format_reported_fees(usage.reported_fees_usd, usage.fee_calls, total):
             detail += f" · Provider fees {fees}"
         rows.append((f"{label} · {route}", detail))
