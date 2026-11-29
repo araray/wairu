@@ -501,7 +501,11 @@ def swarm_batch_events(db, receipt, member):
     if "verification" in (manifest.get("operator_submission") or {}):
         from wairu.sessions.swarm_submissions import operator_admission
 
-        roster[0]["verification_feedback"] = operator_admission(manifest, workspace)["verification"]
+        operator = operator_admission(manifest, workspace)
+        roster[0]["verification_feedback"] = operator["verification"]
+        if seal := operator.get("draft_failure"):
+            publisher = operator["source_pins"][0]["source_id"].split("/", 1)[0]
+            roster[0]["draft_failure_feedback"] = {**seal["failure"], "turn_id": seal["turn"], "batch_id": publisher}
     return rows, manifest, roster, starts
 
 
@@ -735,7 +739,13 @@ def format_swarm_batch_entry(entry, parent):
         lines.append(f"  Member start · batch #{entry['start_sequence']}")
     if stop := _WORKER_SPEND_STOPS.get(entry.get("spend_stop")):
         lines.append(f"  {stop}")
-    if failure := entry.get("verification_feedback"):
+    if draft := entry.get("draft_failure_feedback"):
+        lines.extend((
+            f"  Failed draft check {draft['check']} · edit #{draft['edit_receipt']}",
+            f"  Checked draft {draft['draft_commit']}",
+            f"  Inspect · wairu swarm receipt {draft['batch_id']} {draft['turn_id']} {draft['edit_receipt']} --output",
+        ))
+    elif failure := entry.get("verification_feedback"):
         lines.extend((
             f"  Failed check {failure['check']} · receipt #{failure['seq']}",
             f"  Checked commit {failure['head']}",

@@ -180,14 +180,14 @@ class _WorkerResultView(Stack):
                  "a Draft page" if completed and self.stage else "",
                  self.review_label if completed and self.review else "",
                  "f Follow up" if self.can_follow else "",
-                 "F Failed checks" if completed and self.verifier_follow else "",
+                 "F Failed checks" if self.verifier_follow else "",
                  "t Timeline" if self.timeline else "",
                  "b Compare predecessor" if self.predecessor else "", "Esc roster"]
         self.hint.set_text(" · ".join(filter(None, hints)))
 
     @property
     def can_follow(self):
-        return self.follow and self.page.state in {"completed", "failed"}
+        return self.follow and (self.page.state == "completed" or (self.page.state == "failed" and not self.verifier_follow))
 
 
 class SwarmInspector(AgentTaskActionService):
@@ -769,7 +769,7 @@ class SwarmInspector(AgentTaskActionService):
                 asyncio.get_running_loop().call_soon(self.review_result, self, view.page)
             elif key == "f" and view.can_follow:
                 asyncio.get_running_loop().call_soon(self.follow_result, self, view.page)
-            elif key == "F" and view.verifier_follow and view.page.state == "completed":
+            elif key == "F" and view.verifier_follow:
                 asyncio.get_running_loop().call_soon(self.verifier_follow, self, view.page)
             elif key == "p" and view.edits:
                 self._request_diff(view.page.ref)
@@ -1041,11 +1041,15 @@ class SwarmInspector(AgentTaskActionService):
                 return
             can_review = (self.review_result is not None
                           and ref.receipt in self.last_roster.get("council_receipts", ()))
+            can_follow_check = self.verifier_follow is not None and (
+                (result.state == "completed" and self._has_edits(ref))
+                or ref.receipt in self.last_roster.get("failed_draft_receipts", ())
+            )
             if view is not None:
                 if result.ref == view.page.ref and result.count != view.page.count:
                     raise ValueError("The host returned a different page count for this result.")
                 view.review = can_review
-                view.verifier_follow = self.verifier_follow is not None and self._has_edits(ref)
+                view.verifier_follow = can_follow_check
                 view.show(result)
                 return
             if self.tree_view is not None or self.diff_view is not None:
@@ -1062,7 +1066,7 @@ class SwarmInspector(AgentTaskActionService):
                                      edits=self._permits(SWARM_DIFF_READ) and self._has_edits(ref),
                                      predecessor=predecessor, stage=self.stage_result is not None,
                                      review=can_review, follow=self.follow_result is not None,
-                                     verifier_follow=self.verifier_follow is not None and self._has_edits(ref),
+                                     verifier_follow=can_follow_check,
                                      timeline=self._permits(_TIMELINE),
                                      review_label="v Copy council draft" if self.review_result == self._copy_result_council
                                      else "v Council")

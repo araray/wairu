@@ -7899,6 +7899,12 @@ worker. The typed equivalent is `/swarm follow WORKER "INSTRUCTION"
 --verification RUN_ID --recheck`. Omit `--recheck` to send the original
 diagnostics alone.
 
+If a writer stops with a sealed failed draft, use the draft run from
+`swarm status` in `--verification RUN_ID --recheck`. AVUI offers it under
+**Failed checks** on the failed writer's result. The successor receives the
+saved diagnostic and keeps the same checkout. Its draft check must pass
+before Wairu can mark it complete and offer to commit it.
+
 #### Ask a model council to review a worktree
 
 Send the exact verified candidate to independent model seats. A worktree

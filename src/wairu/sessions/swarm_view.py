@@ -810,6 +810,7 @@ def project_swarm_view(batch, roster):
     activity = _provider_activity(roster, time.time())
     eligible, retryable, restartable = {}, {}, {}
     council_receipts = []
+    failed_draft_receipts = []
 
     for member in roster["members"]:
         ordinal, state, owner = member["ordinal"], member["state"], member["id"]
@@ -862,6 +863,9 @@ def project_swarm_view(batch, roster):
                            result=worker_result_ref(batch, ordinal, member), worktree=bool(member.get("worktree")),
                            worker_id=member.get("agent_id"), activity=phase))
         history = member.get("history", [])[-5:]
+        if (member.get("result") or {}).get("failed_draft") and not member.get("continued_as") and not member.get("stop_requested_at"):
+            if "result_sequence" in member:
+                failed_draft_receipts.append(member["result_sequence"])
         for finding in (member, *history):
             if "result_sequence" in finding and completed_finding({
                 "state": finding["state"], "summary": (finding.get("result") or {}).get("summary"),
@@ -881,6 +885,7 @@ def project_swarm_view(batch, roster):
         "schema": SWARM_VIEW, "batch_id": batch, "generation": generation, "through_seq": roster["through_seq"],
         "nodes": nodes, "eligible": eligible, "retryable": retryable,
         **({"council_receipts": sorted(council_receipts)} if council_receipts else {}),
+        **({"failed_draft_receipts": sorted(failed_draft_receipts)} if failed_draft_receipts else {}),
         **({"restartable": restartable} if restartable else {}),
         **({"dispatch_action": dispatch_action} if dispatch_action else {}),
         "steering": roster.get("steering"), "peer_messages": bool(roster.get("peer_messages")),

@@ -553,7 +553,7 @@ class OperatorSwarmLaunch:
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         receipt = queue_swarm_follow(
             jobs, reviewer.pin["agent_id"], instruction, self.request, config_path=self.config_path,
-            credential_session=self.session, verification=pin["run"], expected_pin=reviewer.pin,
+            credential_session=self.session, verification=pin.get("failure", pin)["run"], expected_pin=reviewer.pin,
             expected_verification=pin, recheck=recheck,
         )
         return SwarmLaunchReceipt(receipt["batch_id"], receipt.get("job_id"), receipt["budget_id"])

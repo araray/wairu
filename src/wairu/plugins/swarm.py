@@ -31,6 +31,7 @@ from wairu.sessions.swarm_continuations import (
     member_ref,
 )
 from wairu.sessions.swarm_control import (
+    StopBeforeDispatch,
     member_stops, read_dispatch_control, read_dispatch_hold, request_member_stop, request_members_stop, set_dispatch_hold,
 )
 from wairu.sessions.swarm_history import ParentHistory
@@ -996,7 +997,7 @@ class LocalSwarm:
                 return replace(resolved, listed_effort=True)
         return resolved
 
-    async def _continuations(self, receipt, requests, policy, budget_id, scoped):
+    async def _continuations(self, receipt, requests, policy, budget_id, scoped, *, draft_failure=None):
         sources, routes, items, packets = [], [], [], []
         writers = {}
         batches = {}
@@ -1044,7 +1045,7 @@ class LocalSwarm:
                     raise ValueError("Grant the original worktree assignment before continuing its writer")
                 if roster.get("budget_id") != budget_id or bool(roster.get("worker_transport")) != self.guarded_streams:
                     raise ValueError("Continue a writer under its original transport and budget")
-                writers[len(sources) + 1] = (binding, worker_settlement(binding, result), manifest)
+                writers[len(sources) + 1] = (binding, worker_settlement(binding, result, draft_failure=draft_failure), manifest)
             service = result.get("last_service") or {}
             if not all(service.get(k) for k in ("provider", "model", "configured_instance")):
                 raise ValueError("Source worker has no confirmed configured serving instance")
@@ -1393,7 +1394,8 @@ class LocalSwarm:
                 if requests:
                     try:
                         sources, prior_routes, prior_items, packets, writers = await self._continuations(
-                            receipt, requests, policy, budget_id, scoped
+                            receipt, requests, policy, budget_id, scoped,
+                            draft_failure=_operator_submission.draft_failure if _operator_submission else None,
                         )
                     except (ValueError, OSError, sqlite3.Error) as exc:
                         return {"ok": False, "error": str(exc)}
@@ -1443,7 +1445,8 @@ class LocalSwarm:
                     checkout = checkout_mounts[1]
                     prompts[0] = await asyncio.to_thread(
                         verifier_feedback_prompt, checkout.worktrees, checkout.binding, pin, prompts[0],
-                        recheck=_operator_submission.recheck,
+                        recheck=_operator_submission.recheck, draft_failure=_operator_submission.draft_failure,
+                        workspace=receipt.workspace,
                     )
                 role_manifest = {}
                 if any(packets) or any(selected_roles):
@@ -2491,6 +2494,14 @@ class LocalSwarm:
                         result.ok = False
                         result.error = "The writer could not seal a passing draft check"
                     logging.getLogger(__name__).debug("No settled writer checkout: %s", exc)
+            if (draft_check and result and not result.ok and result.transcript and not result.recovery_state
+                    and not result.cancelled and not result.timed_out):
+                from wairu.sessions.swarm_draft_checks import seal_failed_draft
+
+                try:
+                    result.failed_draft = await asyncio.to_thread(seal_failed_draft, recorded_workers[position - 1], result.iterations)
+                except (OSError, ValueError, sqlite3.Error, StopBeforeDispatch) as exc:
+                    logging.getLogger(__name__).debug("No settled failed draft: %s", exc)
             await receipt.member_event(
                 ordinal, result, **({"stream_origin": stream_origins[ordinal]} if stream_origins else {}),
                 **({"deadline": stop_at} if stop_at is not None else {}),

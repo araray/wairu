@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.coding_receipts import WORKER_REPEATABLE_READS
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
-from wairu.sessions.swarm_continuations import claim_sources, continuation_records, successors
+from wairu.sessions.swarm_continuations import claim_sources, continuation_records, member_ref, successors
 from wairu.sessions.swarm_control import ensure_stop_table, member_stops, read_dispatch_control
 from wairu.sessions.swarm_inbox import enable_inbox, message_receipts, outgoing_peer_receipts
 from wairu.sessions.swarm_index import reviewed_index
@@ -130,10 +130,25 @@ class SwarmReceipts(JournalWriter):
         def admit(db):
             if kind == "member.result":
                 verify_member_read_result(db, self, body)
+                if seal := body["result"].get("failed_draft"):
+                    from wairu.sessions.swarm_draft_checks import read_failed_draft_in
+
+                    opening = db.execute("SELECT body FROM events WHERE stream=? AND seq=1", (self.id,)).fetchone()
+                    manifest = json.loads(opening["body"])
+                    operator = manifest["operator_submission"]
+                    if operator.get("recheck") is not True:
+                        raise ValueError("A failed draft requires an admitted writer recheck")
+                    worker_settlement(member_worktrees(manifest)[body["ordinal"] - 1], body["result"], draft_failure=seal)
+                    read_failed_draft_in(db, self.workspace, seal, operator["verification"], publisher=(self.id, body["ordinal"]))
             if kind == "batch.opened" and (pin := body.get("operator_submission", {}).get("verification")):
                 from wairu.sessions.worktree_verifiers import require_failure_pin
 
                 require_failure_pin(db, self.journal, worktrees[0], pin)
+                if seal := body["operator_submission"].get("draft_failure"):
+                    from wairu.sessions.swarm_draft_checks import read_failed_draft_in
+
+                    publisher = member_ref(body["continuations"][0]["source_id"])
+                    read_failed_draft_in(db, self.workspace, seal, pin, publisher=publisher)
             if kind == "batch.opened" and "parent_effect" in body:
                 require_parent_effect(db, self, body["parent_effect"], opened=body)
             if kind == "batch.opened" and body.get("operator_submission", {}).get("version") == 2:
@@ -180,7 +195,8 @@ class SwarmReceipts(JournalWriter):
                     supersede_queued_retries(db, self.id)
             if worktrees:
                 reserve_worktrees(db, self.id, worktrees, body.get("continuations", []),
-                                  goal_handoff=body.get("goal_worktree_handoff"))
+                                  goal_handoff=body.get("goal_worktree_handoff"),
+                                  draft_failure=body.get("operator_submission", {}).get("draft_failure"))
             if kind == "batch.opened" and "worker_transport" in body:
                 ensure_stop_table(db)
                 db.execute("""CREATE TRIGGER IF NOT EXISTS require_guarded_worker_transport BEFORE INSERT ON events
@@ -696,6 +712,10 @@ def read_swarm(
                     if not worktrees or not worktrees[body["ordinal"] - 1]:
                         raise ValueError("A read-only member cannot settle a worktree")
                     worker_settlement(worktrees[body["ordinal"] - 1], result)
+                if "failed_draft" in result:
+                    if not worktrees or not worktrees[body["ordinal"] - 1] or not (operator or {}).get("recheck"):
+                        raise ValueError("A failed draft requires an admitted writer recheck")
+                    worker_settlement(worktrees[body["ordinal"] - 1], result, draft_failure=result["failed_draft"])
                 member["state"] = (
                     "cancelled"
                     if result.get("cancelled")
@@ -785,6 +805,7 @@ def read_swarm(
         **({"code_index_grant": index} if index else {}),
         **({"submission": "tower" if operator.get("tower") else "operator"} if operator else {}),
         **({"verification_feedback": operator["verification"]} if operator and "verification" in operator else {}),
+        **({"draft_failure_feedback": operator["draft_failure"]["failure"]} if operator and "draft_failure" in operator else {}),
         **({"worker_preset": opened["worker_preset"]} if profiles else {}),
         **({"workflow": {"run": workflow, "step": opened["parent_effect"]["step"]}} if workflow else {}),
         **({"goal": {"id": effect["goal"], "round": effect["ordinal"], "at": effect["at"]}} if "goal" in effect else {}),

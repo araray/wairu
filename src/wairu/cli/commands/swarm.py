@@ -398,7 +398,7 @@ def follow_worker(
     instruction: str = typer.Argument(..., help="The new assignment, quoted as one argument."),
     request_id: str | None = typer.Option(None, "--request-id", help="Reuse this UUID to read the same follow-up."),
     verification: str | None = typer.Option(
-        None, "--verification", metavar="RUN_ID", help="Attach a failed check from the writer's pinned verification profile.",
+        None, "--verification", metavar="RUN_ID", help="Attach a failed committed or sealed draft check from this writer.",
     ),
     recheck: bool = typer.Option(
         False, "--recheck", help="Run the selected check after edit rounds in a detached draft checkout under your account.",

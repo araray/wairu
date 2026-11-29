@@ -9,7 +9,7 @@ from wairu.plugins.patch_files import PATCH_FILES
 from wairu.sessions.coding_receipts import UnsettledTurn
 from wairu.sessions.journal import JournalWriter, contract_digest
 from wairu.sessions.swarm_follow_up import verifier_output
-from wairu.sessions.swarm_worktrees import WORKTREE_EDITS
+from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, _valid_checkpoint
 from wairu.sessions.tool_inventory_receipts import _event_body
 from wairu.sessions.worktree_commits import WorkerCommit
 from wairu.sessions.worktree_retirement import worktree_owner
@@ -70,7 +70,7 @@ def draft_check_at(db, workspace, turn_id, step, call_id, source, *, output=Fals
     return None
 
 
-def draft_repair_for_turn(turn):
+def latest_draft_for_turn(turn):
     """Read the newest check caused by an edit in this turn only."""
     worker = turn.worker
     with worker.journal.transaction() as db:
@@ -91,9 +91,14 @@ def draft_repair_for_turn(turn):
         evidence = draft_check_at(db, worker.workspace, turn.id, step, call, worker.draft_check, output=True)
         if evidence is None:
             raise ValueError("The draft check differs from the admitted writer")
-        if evidence["state"] != "failed" or not evidence["diagnostics"]["exit_code"]:
-            return None
         return {"evidence": evidence, "checkpoint": admitted["checkpoint"], "edit_receipt": turn.result_sequences[key]}
+
+
+def draft_repair_for_turn(turn):
+    repair = latest_draft_for_turn(turn)
+    if repair and repair["evidence"]["state"] == "failed" and repair["evidence"]["diagnostics"]["exit_code"]:
+        return repair
+    return None
 
 
 def draft_repair_prompt(repair):
@@ -118,14 +123,63 @@ def valid_draft_repair_pin(pin):
 
 def require_repair_checkpoint(worker, repair):
     """Fence a fresh repair request against changes since the failed check."""
-    checkout = worker.checkout
+    require_draft_checkpoint(worker.checkout, repair["checkpoint"], repair["evidence"])
+
+
+def require_draft_checkpoint(checkout, checkpoint, check):
     manager = checkout.worktrees
-    evidence = repair["evidence"]
-    ref = f"refs/wairu/worktrees/{worker.draft_check['assignment']}/draft-checks/{evidence['run']}"
+    ref = f"refs/wairu/worktrees/{checkout.binding['assignment']}/draft-checks/{check['run']}"
     with manager.coordinator.claim(wait_seconds=10):
-        if (manager.worker_checkpoint(checkout.binding) != repair["checkpoint"]
-                or manager._ref(ref) != evidence["draft_commit"]):
+        if manager.worker_checkpoint(checkout.binding) != checkpoint or manager._ref(ref) != check["draft_commit"]:
             raise UnsettledTurn("draft_check_changed", "The checked draft changed before the repair request")
+
+
+def seal_failed_draft(worker, iterations):
+    """Seal only the newest failed draft in a fully closed worker conversation."""
+    for iteration in reversed(range(iterations)):
+        turn = worker.turn(iteration)
+        if not turn.load_if_started() or turn.closed is None:
+            return None
+        if draft := latest_draft_for_turn(turn):
+            if draft["evidence"]["state"] != "failed" or not draft["evidence"]["diagnostics"]["exit_code"]:
+                return None
+            require_repair_checkpoint(worker, draft)
+            return {"turn": turn.id, "checkpoint": draft["checkpoint"], "failure": draft_repair_pin(draft)}
+    return None
+
+
+def valid_failed_draft(seal):
+    return (isinstance(seal, dict) and seal.keys() == {"turn", "checkpoint", "failure"}
+            and isinstance(seal["turn"], str) and re.fullmatch(r"[0-9a-f]{32}", seal["turn"]) is not None
+            and _valid_checkpoint(seal["checkpoint"]) and valid_draft_repair_pin(seal["failure"]))
+
+
+def read_failed_draft_in(db, workspace, seal, source, *, publisher=None):
+    """Read a sealed failure from its exact edit and verify its evidence digest."""
+    turn, failure = seal["turn"], seal["failure"]
+    row = db.execute("""SELECT e.kind,e.body,e.digest,opening.body AS opening FROM events e
+        JOIN streams s ON s.id=e.stream JOIN events opening ON opening.stream=s.id AND opening.seq=1
+        WHERE s.workspace=? AND s.category='swarm-turn' AND s.id=? AND e.seq=? AND e.kind='tool.result'
+          AND EXISTS(SELECT 1 FROM events closed WHERE closed.stream=s.id AND closed.kind='turn.closed')""",
+        (workspace, turn, failure["edit_receipt"])).fetchone()
+    if row is None:
+        raise ValueError("The failed draft's saved edit is unavailable")
+    worker = json.loads(row["opening"])["worker"]
+    if publisher is not None and (worker["batch"], worker["member"]) != publisher:
+        raise ValueError("The failed draft belongs to another writer")
+    edit = _event_body(row, label="failed draft edit")
+    if not edit["executed"] or not edit["result"]["success"] or edit["result"]["tool_name"] not in _EDITS:
+        raise ValueError("The failed draft has no matching settled edit")
+    evidence = draft_check_at(db, workspace, turn, edit["step"], edit["result"]["call_id"], source, output=True)
+    admission = db.execute("SELECT kind,body,digest FROM events WHERE stream=? AND seq=1 AND kind='draft_check.admitted'",
+                           (failure["run"],)).fetchone()
+    if not evidence or admission is None:
+        raise ValueError("The failed draft evidence is unavailable")
+    checkpoint = _event_body(admission, label="failed draft admission")["checkpoint"]
+    repair = {"evidence": evidence, "checkpoint": checkpoint, "edit_receipt": failure["edit_receipt"]}
+    if checkpoint != seal["checkpoint"] or draft_repair_pin(repair) != failure:
+        raise ValueError("The failed draft evidence differs from the saved writer result")
+    return evidence
 
 
 def verified_checkpoint(checkout, receipt, member, origin, source):

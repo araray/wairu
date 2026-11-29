@@ -254,9 +254,10 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatc
                 return "fix", "patch_file", {"path": "source.txt", "old_string": "partial",
                                              "new_string": "still broken" if broken_edit else "verified",
                                              "expected_revision": json.loads(pair[-1][1])["revision"]}
-            if continue_repair and step == 6:
+            if broken_edit and step == 6:
                 prompt = messages[-1]["content"]
-                assert "still fails on the latest edited draft" in prompt and secret not in prompt
+                label = "still fails on the latest edited draft" if continue_repair else "Recorded failed draft check"
+                assert label in prompt and secret not in prompt
                 evidence = json.loads(prompt.splitlines()[-1])
                 assert evidence["run"] == self.first_failure["run"] and evidence["draft_commit"] == self.first_failure["draft_commit"]
                 assert evidence["diagnostics"]["exit_code"] == 9 and "[REDACTED]" in evidence["diagnostics"]["stderr"]
@@ -264,7 +265,7 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatc
                 return "finish-repair", "patch_file", {"path": "source.txt", "old_string": "still broken",
                                                         "new_string": "verified",
                                                         "expected_revision": json.loads(edit[-1][1])["revision"]}
-            assert step == 5 or (continue_repair and step == 7)
+            assert step == 5 or (broken_edit and step == 7)
             if recheck:
                 pair = fixture.native_feedback(messages, "finish-repair" if step == 7 else "fix")
                 self.draft = json.loads(pair[-1][1])["draft_check"]
@@ -496,8 +497,62 @@ main()
                 assert saved["exit_code"] == 0 and saved["stdout"] == "The edited assertion is verified.\n"
         if surface == "recheck-failed":
             assert fixed["state"] == "partial" and fixed["members"][0]["state"] == "failed"
-            assert "passing draft check" in fixed["members"][0]["result"]["error"]
+            result = fixed["members"][0]["result"]
+            assert "passing draft check" in result["error"] and "worktree_checkpoint" not in result
             assert "current successful writer" in run("swarm", "commit", fixed["batch_id"], "1", status=2)
+            seal = result["failed_draft"]
+            assert seal["failure"]["run"] == script.first_failure["run"] and seal["checkpoint"]["head"] == head
+            new_task = "Repair the settled draft and let the check confirm it"
+            follow_draft = ("swarm", "follow", agent, new_task, "--verification", seal["failure"]["run"])
+            assert "--recheck" in run(*follow_draft, status=2)
+            source = checkout / "source.txt"
+            original = source.read_bytes()
+            source.write_text("changed since failure\n")
+            rejection = run(*follow_draft, "--recheck", status=2)
+            assert "differs from the settled" in rejection and len(script.requests) == 6
+            source.write_bytes(original)
+
+            pytest.importorskip("avui")
+            from wairu.sessions.journal import SessionJournal
+            from wairu.sessions.process_jobs import ProcessJobs
+
+            monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+            from replacement_interactive import Peer
+
+            journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+            jobs = ProcessJobs(journal, origin, "owner")
+            terminal = [str(cli), *flags[:2], "run", "--engine", "lite", "--session", "owner",
+                        "--tui-backend", "avui", "--provider", "deepseek", "--model", fixture.MODEL]
+            with Peer(terminal, env, origin, 60, tmp_path / "failed-draft-follow.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(f'/swarm watch {fixed["batch_id"]}\r'.encode())
+                peer.terminal(b"o Result")
+                peer.send(b"\x1b[Bo")
+                peer.terminal(b"F Failed checks")
+                peer.send(b"F")
+                peer.terminal(b"Failed check for the settled draft")
+                peer.send(b"\r")
+                peer.terminal(b"[REDACTED]")
+                peer.terminal(b"Recheck required")
+                assert not jobs.list() and len(script.requests) == 6
+                peer.send((new_task + "\r").encode())
+                peer.terminal(b"Follow-up queued")
+                [job] = jobs.list()
+                with jobs.journal.transaction() as db:
+                    argv = json.loads(db.execute("SELECT argv FROM local_jobs WHERE id=?", (job["id"],)).fetchone()[0])
+                assert "--local-recheck" in argv and f"--local-verification={seal['failure']['run']}" in argv
+                request = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--request-id="))
+            deadline = time.monotonic() + 40
+            while jobs.inspect(job["id"])["state"] in {"queued", "running"}:
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+            repaired = run("swarm", "status", job["swarm_batch"])
+            assert repaired["state"] == "completed" and repaired["members"][0]["agent_id"] == agent
+            assert repaired["draft_failure_feedback"] == seal["failure"] and len(script.requests) == 8
+            replay = run(*follow_draft, "--recheck", "--request-id", request)
+            assert replay["submission_reused"] and replay["batch_id"] == repaired["batch_id"] and len(script.requests) == 8
+            assert run(*verify, "--head", commit(repaired["batch_id"]))["state"] == "passed"
+            assert source.read_text() == "verified\n" and (origin / "source.txt").read_text() == "original\n"
             return
         assert fixed["state"] == "completed"
         repaired = commit(fixed["batch_id"])

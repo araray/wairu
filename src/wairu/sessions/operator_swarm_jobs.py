@@ -91,7 +91,7 @@ def queue_swarm_follow(jobs, worker, instruction, request, *, config_path, expec
         jobs.session_journal, jobs.workspace, args, request, expected=expected,
         expected_pins=[expected_pin] if expected_pin is not None else None, verification=verification, recheck=recheck,
     )
-    if expected_verification is not None and submission.verification != expected_verification:
+    if expected_verification is not None and (submission.draft_failure or submission.verification) != expected_verification:
         raise ValueError("The selected verification changed. Reopen the worker's failed checks.")
 
     def preflight():
@@ -120,7 +120,7 @@ def queue_operator_swarm(
     if path is None:
         argv.extend((f"--local-job={job_id}", f"--local-owner={jobs.owner}"))
         if submission.verification:
-            argv.append(f"--local-verification={submission.verification['run']}")
+            argv.append(f"--local-verification={submission.verification_run}")
         if submission.recheck:
             argv.append("--local-recheck")
         if route_scopes:

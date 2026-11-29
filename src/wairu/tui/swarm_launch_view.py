@@ -349,6 +349,7 @@ class SwarmLaunchView(Stack):
             return
         if self.failed_checks:
             self.selected_failure = self.failed_checks[index]
+            self.recheck_after_edit = "failure" in self.selected_failure[0]
             self._open_follow_editor(0)
         elif self.preset_choices is not None:
             self._select_preset(index)
@@ -453,9 +454,11 @@ class SwarmLaunchView(Stack):
         self.saved_index = None
         self.selected_failure = None
         self.recheck_after_edit = False
-        self._show_options("Failed checks for the committed writer result", "Enter previews check · Esc result",
-                           [f"{pin['check']} · exit {data['exit_code']} · receipt {pin['seq']}"
-                            for pin, data in self.failed_checks])
+        draft = "failure" in self.failed_checks[0][0]
+        title = "Failed check for the settled draft" if draft else "Failed checks for the committed writer result"
+        self._show_options(title, "Enter previews check · Esc result",
+                           [f"{data['check']} · exit {data['exit_code']} · receipt {data.get('edit_receipt', data.get('seq'))}"
+                            for _, data in self.failed_checks])
         self._show_page(self.options, self.roster)
 
     def _show_saved_reviewers(self, selected=0):
@@ -496,8 +499,9 @@ class SwarmLaunchView(Stack):
             Length.fill(), Length.cells(1),
         ])
         if self.selected_failure is not None:
-            pin, evidence = self.selected_failure
-            self.follow_source.set_text(f"Repair {pin['check']} · exit {evidence['exit_code']} · {pin['head'][:12]}")
+            _, evidence = self.selected_failure
+            head = evidence.get("draft_commit") or evidence["head"]
+            self.follow_source.set_text(f"Repair {evidence['check']} · exit {evidence['exit_code']} · {head[:12]}")
             output = [f"{name.upper()}" + (" · tail" if evidence.get(f"{name}_truncated") else "") + f"\n{evidence[name]}"
                       for name in ("stderr", "stdout") if name in evidence]
             self.follow_summary.set_text(plain_output("\n\n".join(output) or "The check produced no diagnostic output."))
@@ -513,6 +517,9 @@ class SwarmLaunchView(Stack):
         self._show_page(self.follow_panel, self.follow_editor)
 
     def _update_recheck_label(self):
+        if "failure" in self.selected_failure[0]:
+            self.follow_check_policy.set_text("Recheck required · Runs the selected check after edits under your account")
+            return
         self.follow_check_policy.set_text(
             "Recheck on · Runs selected check after edits under your account · F4 turns off"
             if self.recheck_after_edit else "Recheck off · F4 enables the selected local check after edits"
@@ -878,7 +885,8 @@ class SwarmLaunchView(Stack):
               or self.budget_choices is not None or self.index_choices is not None):
             return
         elif self.saved_index is not None:
-            if key != "F4" or self.selected_failure is None or self.task is not None:
+            if (key != "F4" or self.selected_failure is None or "failure" in self.selected_failure[0]
+                    or self.task is not None):
                 return
             self.recheck_after_edit = not self.recheck_after_edit
             action = self._update_recheck_label
