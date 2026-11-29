@@ -78,7 +78,7 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
         assert preview["tools"] == wire_tools
 
 
-def test_pool_context_preview_assembles_every_named_route_without_spending(tmp_path, monkeypatch):
+def test_pool_context_preview_is_free_and_tracked_send_compares_each_reached_route(tmp_path, monkeypatch):
     import inspect
 
     for package in ("avui", "openai"):
@@ -103,9 +103,16 @@ def test_pool_context_preview_assembles_every_named_route_without_spending(tmp_p
         def __init__(self):
             self.lock = Lock()
             self.requests, self.failures = [], []
+            self.dispatch = False
 
         def answer(self, request):
-            raise AssertionError("A local draft context preview sent a provider request")
+            if not self.dispatch:
+                raise AssertionError("A local draft context preview sent a provider request")
+            if fixture.TITLE in json.dumps(request["messages"]) and not request.get("tools"):
+                return "Tracked pool fixture"
+            if request["model"] == fixture.MODEL:
+                return fixture.HttpFailure(429, {"message": "Fixture rate limit", "code": "rate_limit"}, headers={"Retry-After": "1"})
+            return "The fallback received the tracked draft."
 
     script = Script()
     with fixture.serve(script) as endpoint:
@@ -192,6 +199,34 @@ def test_pool_context_preview_assembles_every_named_route_without_spending(tmp_p
         assert cli("budget", "show", budget, "--attempts") == before
         assert not (tmp_path / "sessions/pool-preview.json").exists()
         assert not script.requests and not script.failures
+        if not quoted_preparation:
+            return
+
+        funded = cli("budget", "create", "--usd", "2", "--max-output-tokens", "25")["budget_id"]
+        command = [str(entry), *common, "run", "--engine", "lite", "--record-turns", "--tui-backend", "avui",
+                   "--budget", funded, "--pool", "review", "--session", "pool-tracked"]
+        with Peer(command, env, workspace, 60, tmp_path / "tracked-terminal.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(f"/context --track {draft}\r".encode())
+            peer.terminal(b"Draft tracked for the next matching prompt")
+            assert not script.requests
+            script.dispatch = True
+            peer.send(f"{draft}\r".encode())
+            peer.terminal(b"The fallback received the tracked draft.")
+            peer.terminal(b"turn 1")
+            peer.send(b"/trace context latest\r")
+            peer.terminal("Tracked draft → adapter input".encode())
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=15) == 0
+        trace, = (journal.parent / "traces").glob("*.jsonl")
+        report = cli("trace", "context", str(trace))
+        assert report["draft_context_tracked"]
+        assert [row["configured_instance"] for row in report["attempts"]] == ["deepseek", "preview-kimi"]
+        for row, member in zip(report["attempts"], members, strict=True):
+            assert row["draft_context"]["status"] == "compared"
+            assert row["draft_context"]["estimate_delta"]["max_tokens_for_model"] == 0
+            assert row["input"]["estimated_budget"]["max_tokens_for_model"] == member["quote"]["input_limit"]
+        assert draft not in trace.read_text() and not script.failures
 
 
 @pytest.mark.parametrize("schema_budget", [0, 2304], ids=["regular", "bounded"])
@@ -299,6 +334,8 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
 
             peer.send(b"/context\r")
             peer.terminal(b"Interaction usage")
+            peer.send(b"/context --track An unrelated draft.\r")
+            peer.terminal(b"Draft tracked for the next matching prompt")
             peer.send(draft.encode() + b"\x1b[17~")  # F6
             peer.terminal(b"Choose a provider")
             peer.send(b"preview-local\r")
@@ -313,12 +350,13 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             peer.terminal(b"Draft kept")
             assert len(script.requests) == count and session.read_bytes() == before
             peer.send(b"\r")
+            peer.terminal(b"Tracked draft cleared because the prompt or conversation changed.")
             peer.terminal(continued.encode())
-            peer.terminal(b"COMPLETE]")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=15) == 0
         with sqlite3.connect(journal.as_uri() + "?mode=ro", uri=True) as db:
             assert db.execute("SELECT count(*) FROM events WHERE kind='turn.closed'").fetchone() == (2,)
+        assert not (journal.parent / "traces").exists()
         assert not calls.exists() and not script.failures
 
 

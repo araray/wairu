@@ -2116,9 +2116,9 @@ class REPLCommandHandler:
         return True
 
     @command(
-        "context", options=("--route", "--text", "--recovery", "preset", "preset list", "preset save", "preset show",
+        "context", options=("--route", "--text", "--track", "--recovery", "preset", "preset list", "preset save", "preset show",
                             "preset use", "preset delete"),
-        help=("Show the last context, preview with /context [--route INSTANCE:MODEL ...] [--text] DRAFT, "
+        help=("Show the last context, preview with /context [--route INSTANCE:MODEL ...] [--text] [--track] DRAFT, "
               "or inspect saved decisions with /context --recovery [TURN_ID]\n"
               "/context preset [list]\n"
               "/context preset save NAME PATH[#L1-L12] [PATH …]\n"

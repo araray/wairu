@@ -61,6 +61,10 @@ def _count(value):
     return type(value) is int and 0 <= value <= 2**63 - 1
 
 
+def estimate_fields(details):
+    return {key: value for key in _BUDGET_LABELS if _count(value := details.get(key))}
+
+
 def context_pressure_fields(body):
     """Expose the compaction decision and estimates without the saved handoff."""
     return {
@@ -519,9 +523,8 @@ def compare_contexts(report, left, right, *, against=None):
     return result
 
 
-def _context_transition(before, after):
-    old_budget, new_budget = (attempt["context"]["estimated_budget"] for attempt in (before, after))
-    earlier, later = before["context_manifest"], after["context_manifest"]
+def _context_delta(earlier, later):
+    old_budget, new_budget = (manifest["estimated_budget"] for manifest in (earlier, later))
     counts = {}
     for kind in _CAP:
         comparison = _compare_blocks(
@@ -535,12 +538,65 @@ def _context_transition(before, after):
         old, new = (manifest["preparation"]["source_counts"] for manifest in (earlier, later))
         source_delta = preparation_source_delta(old, new)
     return {
-        "from_attempt": before["number"],
         "estimate_delta": {key: new_budget[key] - old_budget[key] for key in _BUDGET_LABELS
                            if key in old_budget and key in new_budget},
         "block_changes": counts,
         **({"source_count_delta": source_delta} if source_delta is not None else {}),
     }
+
+
+def _context_transition(before, after):
+    return {"from_attempt": before["number"], **_context_delta(before["context_manifest"], after["context_manifest"])}
+
+
+def draft_difference(before, after):
+    counts = {}
+    for kind in _CAP:
+        earlier, later = (_coverage(manifest[kind]) for manifest in (before, after))
+        counts[kind] = {"draft": earlier["total"], "observed": later["total"],
+                        "draft_fingerprinted": earlier["fingerprinted"], "observed_fingerprinted": later["fingerprinted"]}
+    return {"status": "compared", "counts": counts, **_context_delta(before, after)}
+
+
+_DRAFT_CHANGE_LABELS = frozenset({
+    "added", "removed", "only_observed_before", "only_observed_after",
+    "source_changed", "equality_unavailable", "content_changed", "schema_changed", "reordered",
+    "pairing_unavailable", "pairing_changed",
+})
+
+
+def validate_draft_difference(row):
+    if not isinstance(row, dict):
+        raise ValueError("Invalid draft context comparison")
+    status = row.get("status")
+    if status in ("route_not_previewed", "adapter_input_unavailable") and row.keys() == {"status"}:
+        return row
+    required = {"status", "counts", "estimate_delta", "block_changes"}
+    if status != "compared" or not required <= row.keys() <= required | {"source_count_delta"}:
+        raise ValueError("Invalid draft context comparison")
+    counts, blocks = row["counts"], row["block_changes"]
+    if not all(isinstance(value, dict) and value.keys() == _CAP.keys() for value in (counts, blocks)):
+        raise ValueError("Invalid draft context coverage")
+    for kind, cap in _CAP.items():
+        item = counts[kind]
+        if not isinstance(item, dict) or item.keys() != {"draft", "observed", "draft_fingerprinted", "observed_fingerprinted"}:
+            raise ValueError("Invalid draft context counts")
+        for side in ("draft", "observed"):
+            total, observed = item[side], item[f"{side}_fingerprinted"]
+            if ((total is not None and not _count(total)) or not _count(observed)
+                    or observed > min(cap, total or 0)):
+                raise ValueError("Invalid draft context coverage")
+        changes = blocks[kind]
+        if (not isinstance(changes, dict) or not changes.keys() <= _DRAFT_CHANGE_LABELS
+                or any(not _count(value) or not 1 <= value <= 2 * cap for value in changes.values())):
+            raise ValueError("Invalid draft context change counts")
+    for field, labels in (("estimate_delta", _BUDGET_LABELS), ("source_count_delta", _SOURCE_LABELS)):
+        if field in row:
+            values = row[field]
+            if (not isinstance(values, dict) or not values.keys() <= labels.keys()
+                    or any(type(value) is not int or abs(value) > 2**63 - 1 for value in values.values())):
+                raise ValueError("Invalid draft context delta")
+    return row
 
 
 def context_progression(report, *, last=None):
@@ -567,6 +623,8 @@ def context_progression(report, *, last=None):
         ) if key in attempt}}
         item["adapter_entry_observed"] = "adapter_entered" in attempt["phases"]
         item["usage"] = {key: attempt[key] for key in _USAGE_FIELDS if key in attempt}
+        if "draft_context" in attempt:
+            item["draft_context"] = attempt["draft_context"]
         if (sequence := pressure.get(attempt.get("attempt"))) is not None:
             item["pressure_sequence"] = sequence
         evidence = attempt.get("context")
@@ -589,6 +647,7 @@ def context_progression(report, *, last=None):
         "schema": "wairu.trace.context.v1", "run": report["run"], "capture_closed": report["closed"],
         **({"turn_id": report["turn_id"]} if "turn_id" in report else {}),
         "context_capture_enabled": report.get("context_comparison", False),
+        **({"draft_context_tracked": True} if report.get("draft_context_tracked") else {}),
         "missing_capture_events": report["missing_events"],
         "missing_provider_observations": capture.get("missing_observations", 0),
         "unavailable_provider_calls": capture.get("unavailable_calls", []),
@@ -609,6 +668,8 @@ def format_context_progression(report, *, capture_state=None):
                      f"{report['missing_provider_observations']} provider")
     if report["unavailable_provider_calls"]:
         lines.append(f"Calls without provider observations · {len(report['unavailable_provider_calls'])}")
+    if report.get("draft_context_tracked") and not any("draft_context" in row for row in report["attempts"]):
+        lines.append("Tracked draft · no recorded adapter comparison in this view")
     for row in report["attempts"]:
         provider = row.get("configured_instance") or row.get("provider") or "unknown provider"
         lines.append(f"Attempt {row['number']} · host call {row['attempt']} · {provider} · "
@@ -642,6 +703,8 @@ def format_context_progression(report, *, capture_state=None):
                     lines.append(f"  {kind.capitalize()} · " + " · ".join(
                         f"{count:,} {change.replace('_', ' ')}" for change, count in changes.items()
                     ))
+        if draft := row.get("draft_context"):
+            lines.extend(_format_draft_difference(draft))
         if usage := row["usage"]:
             parts = (f"{usage[key]:,} {label}" for key, label in zip(
                 _USAGE_FIELDS, ("prompt", "completion", "cached prompt"), strict=True,
@@ -650,6 +713,28 @@ def format_context_progression(report, *, capture_state=None):
         lines.extend(f"  HTTP request {request['exchange']} · {request['byte_count']:,} bytes"
                      for request in row.get("http", {}).get("requests", ()) if "byte_count" in request)
     return "\n".join(lines)
+
+
+def _format_draft_difference(draft):
+    status = draft["status"]
+    if status == "route_not_previewed":
+        return ["  Tracked draft · this route was outside the preview"]
+    if status != "compared":
+        return ["  Tracked draft · prepared adapter input unavailable"]
+    lines = ["  Tracked draft → adapter input"]
+    for kind, item in draft["counts"].items():
+        old, new = (item[side] if item[side] is not None else "unknown" for side in ("draft", "observed"))
+        covered = f"{item['draft_fingerprinted']} → {item['observed_fingerprinted']} compared by fingerprint"
+        lines.append(f"    {kind.capitalize()} · {old} → {new} · {covered}")
+        if changes := draft["block_changes"][kind]:
+            counts = " · ".join(f"{count} {change.replace('_', ' ')}" for change, count in changes.items())
+            lines.append(f"    {counts}")
+    if delta := draft["estimate_delta"].get("final_token_count"):
+        lines.append(f"    Estimated prepared message change · {delta:+,} tokens")
+    if sources := draft.get("source_count_delta"):
+        counts = " · ".join(f"{_SOURCE_LABELS[key]} {value:+,}" for key, value in sources.items())
+        lines.append(f"    Message sources · {counts}")
+    return lines
 
 
 def format_preparation_changes(preparation):

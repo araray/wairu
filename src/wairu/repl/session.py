@@ -340,6 +340,7 @@ class REPLSession:
         self._trace_http_bodies = trace_http_bodies
         self._trace_worker_http_bodies = trace_worker_http_bodies
         self._trace_capture_override = None
+        self._tracked_context = None
         self.latest_darwin_trace: RecordedTrace | None = None
         self.enable_tui = enable_tui
 
@@ -1605,13 +1606,17 @@ class REPLSession:
                 return format_saved_context(*saved)
             return ("No context from a completed interaction in this process. Use /context DRAFT to preview "
                     "or /context --recovery to inspect recorded decisions.")
-        usage = "Use /context [--route INSTANCE:MODEL ...] [--text] DRAFT"
+        usage = "Use /context [--route INSTANCE:MODEL ...] [--text] [--track] DRAFT"
         references = []
         show_text = False
+        track = False
         while draft:
             flag, *rest = draft.split(maxsplit=1)
             if flag == "--text" and not show_text:
                 show_text = True
+                draft = rest[0] if rest else ""
+            elif flag == "--track" and not track:
+                track = True
                 draft = rest[0] if rest else ""
             elif flag == "--route":
                 reference = rest[0].split(maxsplit=1) if rest else []
@@ -1640,9 +1645,9 @@ class REPLSession:
                 if (instance, model) in routes:
                     raise ValueError(f"Duplicate context route {instance}:{model}")
                 routes.append((instance, model))
-        return await self.preview_draft_context(draft, routes=routes, show_text=show_text)
+        return await self.preview_draft_context(draft, routes=routes, show_text=show_text, track=track)
 
-    async def preview_draft_context(self, draft, *, routes=(), show_text=False, compact=False) -> str:
+    async def preview_draft_context(self, draft, *, routes=(), show_text=False, compact=False, track=False) -> str:
         from wairu.repl.context_view import (
             format_alternate_context, format_context, format_pool_context, memory_preview_excerpt, memory_preview_row,
             pressure_rows,
@@ -1650,14 +1655,26 @@ class REPLSession:
 
         if self.active_engine != "lite" or self._tool_dispatcher is None or self._llmcore is None:
             raise ValueError("Draft context preview requires the Lite dispatcher")
+        if track and not self._record_coding_turns:
+            raise ValueError("Tracking a draft requires recorded Lite turns")
         if pending := await self._pending_recorded_turn():
             raise ValueError(f"Resume the pending turn with wairu run --resume-turn {pending}")
         if (archive := await self._find_archive_binding()) and archive["destination_session"] != self.llmcore_session_id:
             raise ValueError("Reopen this session to inspect context on its archived continuation")
-        if self._record_coding_turns and (boundary := await self._settled_history_boundary()):
-            await saved_history(self._llmcore, self.llmcore_session_id, settled_boundary=boundary)
-
         workspace = Path.cwd().resolve()
+        tracked = None
+        if self._record_coding_turns:
+            boundary = await self._settled_history_boundary()
+            if track or boundary:
+                history = await saved_history(
+                    self._llmcore, self.llmcore_session_id, allow_empty=track, for_archive=track, settled_boundary=boundary,
+                )
+            if track:
+                from wairu.sessions.trace_draft import DraftContext
+
+                tracked = DraftContext.start(
+                    (str(workspace), self.session_id, self.llmcore_session_id), history["archive_digest"], draft,
+                )
         pool = balance = None
         if self.recorded_pool_name and not routes:
             if self._pending_attachments:
@@ -1749,7 +1766,17 @@ class REPLSession:
             swarm_scope=swarm_scope, attachments=tuple(self._pending_attachments), handoff=handoff,
             guidance=guidance, omissions=omissions, automatic_handoff=bool(compaction),
             provider=instance, model=model, pool=pool, routes=routes, pressure_preview=pressure_preview,
+            draft_context=tracked,
         )
+        if tracked is not None:
+            current = await saved_history(self._llmcore, self.llmcore_session_id, allow_empty=True, for_archive=True)
+            if not tracked.matches((str(Path.cwd().resolve()), self.session_id, self.llmcore_session_id),
+                                   current["archive_digest"], draft):
+                raise ValueError("Conversation history changed during preview. Run /context again.")
+            if not tracked.routes:
+                raise ValueError("Tracking requires at least one prepared route.")
+            self._tracked_context = tracked
+            omissions.append("Draft tracked for the next matching prompt. Read the comparison with /trace context latest.")
         if pressure is not None:
             omissions.extend(pressure_rows(pressure))
         if pool is not None:
@@ -1959,13 +1986,22 @@ class REPLSession:
                     self._ui.attached_prompt(shown)
             self._recorded_pool = receipts.pool
             self._recorded_notice(f"Recorded coding turn {receipts.id}")
-            recorder = await capture.enter_async_context(self._capture_recorded_turn(receipts))
+            tracked, self._tracked_context = self._tracked_context, None
+            if tracked is not None and not tracked.matches(
+                (receipts.workspace, self.session_id, self.llmcore_session_id),
+                receipts.opened.get("archive_history_digest"), display_prompt,
+            ):
+                self._notice_trace("Tracked draft cleared because the prompt or conversation changed.")
+                tracked = None
+            recorder = await capture.enter_async_context(self._capture_recorded_turn(
+                receipts, **({"draft_context": tracked} if tracked is not None else {}),
+            ))
             return await self._drive_recorded_turn(receipts, recorder, spending=spending)
 
     @asynccontextmanager
-    async def _capture_recorded_turn(self, receipts: CodingReceipts):
+    async def _capture_recorded_turn(self, receipts: CodingReceipts, *, draft_context=None):
         mode = self._interactive_trace_mode()
-        if mode == "off" or (receipts.closed is not None and mode != "launch"):
+        if (mode == "off" and draft_context is None) or (receipts.closed is not None and mode != "launch"):
             yield None
             return
         from wairu.sessions.trace_capture import capture_recorded_turn
@@ -1982,10 +2018,11 @@ class REPLSession:
                 yield None
                 return
         async with capture_recorded_turn(
-            receipts, directory, context=self._trace_context if launch else mode == "context",
+            receipts, directory, context=draft_context is not None or (self._trace_context if launch else mode == "context"),
             http=self._trace_http if launch else mode in ("http", "context"),
             http_bodies=self._trace_http_bodies if launch else None, notice=self._notice_trace,
             opened=getattr(self._ui, "recorded_trace_opened", None),
+            draft_context=draft_context,
         ) as recorder:
             yield recorder
 
@@ -2021,6 +2058,8 @@ class REPLSession:
         if mode in ("metadata", "http", "context") and not self._trace_capture_supported():
             raise ValueError("Trace capture requires recorded Lite turns or /engine darwin.")
         self._trace_capture_override = None if mode == "default" else mode
+        if mode == "off":
+            self._tracked_context = None
 
     def _trace_capture_supported(self) -> bool:
         return self.active_engine == ("lite" if self._record_coding_turns else "darwin")

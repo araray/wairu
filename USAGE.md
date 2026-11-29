@@ -4022,6 +4022,14 @@ balance, with no hold placed. Older llmcore versions show the adapter window
 and label that estimate separately. The pool chooses the serving route at send
 time.
 
+For a recorded Lite session, use `/context --track DRAFT` and then send the
+same draft. Wairu opens one private context trace for that turn. Use
+`/trace context latest` to compare the preview with the opening adapter
+inputs, including matched fallback routes, message and tool changes, and
+estimated token differences. Sending a different prompt or changing the
+saved history clears the pending comparison. `/trace capture off` clears it
+too.
+
 If automatic compaction is enabled, `/context DRAFT` also shows the estimated
 launch pressure, the configured watermark and the smallest available message
 budget. Above the watermark it reports how much settled history a literal

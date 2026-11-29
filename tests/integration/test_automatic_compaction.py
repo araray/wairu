@@ -94,7 +94,7 @@ def test_pressure_seals_a_cut_before_native_tool_loop_then_measures_the_shorter_
 
     class Prompts:
         def __init__(self, **kwargs):
-            self.prompts = iter(("/context Please request a file.", "Please request a file.",
+            self.prompts = iter(("/context --track Please request a file.", "Please request a file.",
                                  "/context Confirm the evidence again.", "Confirm the evidence again.", "/quit"))
 
         async def prompt_async(self, label):
@@ -110,6 +110,7 @@ def test_pressure_seals_a_cut_before_native_tool_loop_then_measures_the_shorter_
     calls.scripted_reply = model_reply
     output = run(start)
     assert "Checked." in output
+    assert "Draft tracked for the next matching prompt" in output
     assert ("literal handoff would fit" if mode == "literal" else "model summary at send time") in output
     assert "below watermark" in output
     offset = int(mode == "model")
@@ -146,15 +147,27 @@ def test_pressure_seals_a_cut_before_native_tool_loop_then_measures_the_shorter_
             ]
             progression = _command(["trace", "context", str(path)])
             first = progression["attempts"][0]
+            assert progression["draft_context_tracked"]
+            comparison = first["draft_context"]
+            assert comparison["status"] == "compared"
+            assert comparison["source_count_delta"]["compacted_history"] == 1
+            assert comparison["source_count_delta"]["history"] < 0
+            assert comparison["estimate_delta"]["final_token_count"] < 0
+            assert all("draft_context" not in row for row in progression["attempts"][1:])
             assert first["pressure_sequence"] == pressure["sequence"]
             handoff = first["input"]["history_handoff"]
             assert handoff["end"] - handoff["start"] == len(body["source_ids"])
             text = run(["trace", "context", str(path), "--tree"])
             assert f"Launch pressure decision · turn sequence {pressure['sequence']}" in text
             assert f"Observed history handoff · {len(body['source_ids'])} saved messages replaced" in text
+            assert "Tracked draft → adapter input" in text
             exported = path.with_suffix(".share")
             run(["trace", "export", str(path), "--output", str(exported)])
-            assert "pressure_sequence" not in exported.read_text() and body["text"] not in exported.read_text()
+            shared = exported.read_text()
+            assert "pressure_sequence" not in shared and body["text"] not in shared
+            assert "draft_context" not in shared
+        else:
+            assert "draft_context_tracked" not in trace
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)

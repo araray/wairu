@@ -217,6 +217,7 @@ class TraceRecorder:
         trace_http_bodies: int | None = None,
         body_workspace: Path | str | None = None,
         agent_turn: bool = False,
+        draft_context=None,
     ):
         turn = uuid.UUID(turn_id).hex if turn_id is not None else None
         if turn and council_id is not None:
@@ -244,7 +245,11 @@ class TraceRecorder:
         )
         if (trace_context or trace_http) and not provider_attempts:
             raise ValueError("Context comparison and HTTP capture require provider attempt tracing")
-        self._context_key = secrets.token_bytes(32) if trace_context else None
+        if draft_context is not None and (not turn or not trace_context or worker is not None):
+            raise ValueError("Tracked drafts require a foreground coding trace with context")
+        self._draft_context = draft_context
+        self._context_key = (draft_context.key if draft_context is not None
+                             else secrets.token_bytes(32) if trace_context else None)
         self._http_key = secrets.token_bytes(32) if trace_http else None
         self.path = Path(path).absolute()
         self._file = os.fdopen(
@@ -284,6 +289,7 @@ class TraceRecorder:
             **({"worker": worker} if worker else {}),
             **({"workflow_model": self.workflow_model} if self.workflow_model else {}),
             **({"context_comparison": True} if trace_context else {}),
+            **({"draft_context_tracked": True} if draft_context is not None else {}),
             **({"http_bodies": retention} if retention else {}),
         )
         self._thread = threading.Thread(target=self._run_writer, name="wairu-trace", daemon=True)
@@ -609,6 +615,7 @@ class TraceRecorder:
         # The callback retains only the bounded basis and keyed expectations.
         basis = council_inputs[0] if council_inputs is not None else None
         input_prefix = "facilitator_input" if context.get("participant") == "facilitator" else "council_input"
+        draft = self._draft_context if self._context_bindings.get("step") == 0 else None
 
         def observe(observation):
             try:
@@ -661,6 +668,11 @@ class TraceRecorder:
                                 fields[PREPARED_PASSAGES] = passages
                     except (AttributeError, TypeError, ValueError):
                         pass
+            if draft is not None and fields["phase"] == "adapter_entered":
+                try:
+                    fields["draft_context"] = draft.compare(fields, fields.get("context_manifest"))
+                except (TypeError, ValueError):
+                    fields["draft_context"] = {"status": "adapter_input_unavailable"}
             return self._event("provider.observation", **context, **fields)
 
         return {"attempt_observer": observe, **({"attempt_context": policy} if policy else {})}
@@ -783,6 +795,7 @@ class TraceProjection:
         self.provider_projection = ProviderProjection(include_context=include_context)
         self.transport_projection = HttpProjection(include_context=include_context)
         self.context_comparison = False
+        self.draft_context_tracked = False
         self.retention = None
         self.context_bindings: dict[str, dict[int, int]] = {
             "instruction": {}, "pressure": {}, "context_retry": {},
@@ -843,6 +856,11 @@ class TraceProjection:
             self.workflow_model = _workflow_model_scope(row["workflow_model"])
         elif row.get("boundary") == "workflow_model":
             raise ValueError("Missing workflow model trace binding")
+        if "draft_context_tracked" in row:
+            if (row["draft_context_tracked"] is not True or not self.turn_id
+                    or not self.context_comparison or self.worker is not None):
+                raise ValueError("Invalid tracked draft context scope")
+            self.draft_context_tracked = True
 
     def accept(self, row):
         if self.run_id is None:
@@ -952,6 +970,8 @@ class TraceProjection:
                 raise ValueError("Invalid provider trace host")
             if "context_manifest" in row and (not self.context_comparison or kind != "provider.observation"):
                 raise ValueError("Context manifest requires an opted-in provider trace")
+            if "draft_context" in row and (not self.draft_context_tracked or kind != "provider.observation"):
+                raise ValueError("Draft context comparison requires a tracked draft")
             if "http_observation" in row and (self.schema != _HTTP_SCHEMA or kind != "provider.observation"):
                 raise ValueError("HTTP observation requires an opted-in provider trace")
             input_fields = {"council_input_basis", "council_input_matches",
@@ -1073,6 +1093,7 @@ class TraceProjection:
             **({"http_bodies": self.retention} if self.retention else {}),
             **({"unlinked_http_attempts": orphans} if orphans else {}),
             **({"context_comparison": True} if self.context_comparison else {}),
+            **({"draft_context_tracked": True} if self.draft_context_tracked else {}),
             **({"history_bindings": [{"attempt": key, "ancestry": value} for key, value in self.history_bindings.items()]}
                if self.history_bindings else {}),
             **{

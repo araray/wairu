@@ -42,6 +42,7 @@ def interactive_trace_capture(session, args: str) -> str | None:
 async def capture_recorded_turn(
     receipts, directory: Path, *, worker=None, context=False, http=False, http_bodies=None, notice=None,
     opened: Callable[[Path | None], None] | None = None,
+    draft_context=None,
 ):
     from wairu.sessions.trace import TraceRecorder
 
@@ -52,6 +53,7 @@ async def capture_recorded_turn(
         recorder = TraceRecorder(
             path, turn_id=receipts.id, provider_attempts=True, trace_context=context,
             trace_http=http, trace_http_bodies=http_bodies, body_workspace=receipts.workspace,
+            draft_context=draft_context,
             **({"worker": worker} if worker else {}),
         )
     except (OSError, RuntimeError, ValueError) as exc:

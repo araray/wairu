@@ -173,6 +173,8 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
                 *command, "run", "--engine", "lite", "--record-turns", "--session", "memory-terminal",
                 "--tui-backend", "avui", "--provider", "deepseek", "--model", transport.MODEL,
             ]
+            loop = asyncio.get_running_loop()
+            revised = fixture_text.replace("requires", "now uses")
 
             def explain_in_avui():
                 with Peer(
@@ -185,15 +187,21 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
                     terminal.terminal(b"purpose review")
                     if preview_supported:
                         before = len(sent)
-                        terminal.send(b"/context --text What do we know about quartz calibration and the aligned probe?\r")
+                        terminal.send(b"/context --text --track What do we know about quartz calibration and the aligned probe?\r")
                         terminal.terminal(b"system instructions estimate")
                         terminal.terminal(b"Quartz calibration requires an aligned probe.")
                         assert len(sent) == before
+                        asyncio.run_coroutine_threadsafe(store.put_facts([{
+                            "entity_id": saved["id"], "key": "memory.text", "namespace": "memory", "value": revised,
+                        }], mode="replace_key"), loop).result(timeout=8)
                         terminal.send(b"What do we know about quartz calibration and the aligned probe?\r")
                         terminal.terminal(b"Checked the source memory.")
                         terminal.terminal(b"turn 1")
                         assert len(sent) == before + 1
-                        assert fixture_text in json.loads(sent[-1])[0]["content"]
+                        system = json.loads(sent[-1])[0]["content"]
+                        assert revised in system and fixture_text not in system
+                        terminal.send(b"/trace context latest\r")
+                        terminal.terminal("Tracked draft → adapter input".encode())
                         terminal.send(b"/context Follow up on quartz calibration and the aligned probe.\r")
                         terminal.terminal(b"draft message estimate")
                         assert len(sent) == before + 1
@@ -211,6 +219,15 @@ async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_h
                     assert terminal.process.wait(timeout=12) == 0
 
             await asyncio.to_thread(explain_in_avui)
+            if preview_supported:
+                from wairu.sessions.trace import inspect_context_progression
+
+                trace, = (journal.path.parent / "traces").glob("*.jsonl")
+                opening = inspect_context_progression(trace)["attempts"][0]["draft_context"]
+                assert opening["status"] == "compared"
+                changes = opening["block_changes"]["messages"]
+                assert changes.get("content_changed") or (changes["removed"] and changes["added"])
+                assert fixture_text not in trace.read_text() and revised not in trace.read_text()
             after_terminal = await store.get_events(event_type="memory_searched")
             assert len(after_terminal) == len(events) + int(preview_supported)
             assert all(event in after_terminal for event in events)

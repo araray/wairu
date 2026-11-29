@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from wairu.sessions.trace_context import context_summary, validate_manifest
+from wairu.sessions.trace_context import context_summary, validate_draft_difference, validate_manifest
 from wairu.sessions.trace_council_inputs import (
     validate_council_input_basis,
     validate_council_input_matches,
@@ -258,6 +258,10 @@ class ProviderProjection:
             if phase != "adapter_entered":
                 raise ValueError("Invalid headless system observation boundary")
             item["headless_system"] = validate_prepared_system(row["headless_system"], event.get("messages"))
+        if "draft_context" in row:
+            if phase != "adapter_entered":
+                raise ValueError("Invalid draft context observation boundary")
+            item["draft_context"] = validate_draft_difference(row["draft_context"])
         item["producer_dropped_before"] = event["dropped_before"]
 
     def result(self):

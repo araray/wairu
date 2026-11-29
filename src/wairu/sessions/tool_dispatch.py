@@ -2217,7 +2217,7 @@ class ToolDispatcher:
     async def preview_context(
         self, message, system_prompt, *, workspace, recorded, planning, questions, swarm_scope,
         provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False, pool=None, routes=(),
-        fresh=False, pressure_preview=None,
+        fresh=False, pressure_preview=None, draft_context=None,
     ):
         """Build the opening Lite request with a local, inspection-only catalog."""
         from wairu.sessions.session_plans import CRITERIA_PLAN_TURN_VERSION, plan_proposal_tool, trusted_plan_read
@@ -2288,6 +2288,8 @@ class ToolDispatcher:
             details = await preview(provider_name=provider, model_name=model, **request)
             if pin is not None and pin != await inspect_input(self._session_id):
                 raise ValueError("Conversation history changed during preview. Run /context again.")
+            if draft_context is not None:
+                draft_context.capture(details, request["tools"])
             return details, tool_names, pressure
 
         from llmcore.exceptions import ConfigError, RequiredContextOverflow
@@ -2325,6 +2327,8 @@ class ToolDispatcher:
                 ) if expected in offer):
                     raise ValueError("Draft preparation resolved a different configured route")
                 candidate["context"] = details
+                if draft_context is not None:
+                    draft_context.capture(details, request["tools"])
         if pin is not None and pin != await inspect_input(self._session_id):
             raise ValueError("Conversation history changed during preview. Run the comparison again.")
         return candidates, tool_names, pressure
