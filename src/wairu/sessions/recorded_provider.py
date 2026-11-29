@@ -32,9 +32,11 @@ from wairu.sessions.recorded_http import (
     wire_transfers,
 )
 from wairu.sessions.trace_context import (
+    _SOURCE_LABELS,
     context_packing_fields,
     context_packing_rows,
     observed_packing_fields,
+    preparation_source_delta,
     valid_context_packing,
 )
 from wairu.sessions.trace_http import HttpProjection, http_fields
@@ -46,7 +48,10 @@ _activity = ContextVar("recorded_provider_activity", default=None)
 _LIMIT = 8
 _TRANSFER_INTERVAL = 1.0
 _MAX_PHASES = max(_PHASE_ORDER.values()) + 1
-_PREPARED_COUNTS = {"messages", "tools", "estimated_input_tokens", "context_capacity_tokens"}
+_PREPARED_LABELS = {
+    "messages": "messages", "tools": "tool declarations", "estimated_input_tokens": "estimated input tokens",
+    "context_capacity_tokens": "available input tokens",
+}
 _ROUTE_ATTACHMENTS = {
     "wire_transfers": "http_transfers",
     "dispatch_timing": "dispatch_timing",
@@ -281,7 +286,7 @@ def _valid_stream_activity(sample):
 
 
 def _valid_prepared_counts(value):
-    return (isinstance(value, dict) and bool(value) and value.keys() <= _PREPARED_COUNTS
+    return (isinstance(value, dict) and bool(value) and value.keys() <= _PREPARED_LABELS.keys()
             and all(type(count) is int and 0 <= count < 2**63 for count in value.values()))
 
 
@@ -424,8 +429,9 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
     transfer_due = 0.0
     loop = asyncio.get_running_loop()
     started_ns = monotonic_ns()
-    activity = None
+    activity = previous = None
     if start_kind == "attempt.started" and (factory := _activity.get()) is not None:
+        previous = await asyncio.to_thread(_previous_prepared_request, writer, sequence)
         activity = factory(writer, step, sequence, started_ns)
 
     async def flush():
@@ -450,7 +456,8 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
     def checkpoint(summary, *, final=False, progress=False):
         nonlocal deferred, transfer_timer, transfer_due
         if activity is not None and not final:
-            activity.observe(summary)
+            change = prepared_request_change(summary, previous)
+            activity.observe({**summary, "context_change": change} if change is not None else summary)
         result = {"step": step, "attempt_sequence": sequence, **summary}
         if not final:
             result["capture_open"] = True
@@ -640,6 +647,49 @@ def provider_outcomes_in(db, turn_id, *, attempt_sequence, step):
     return _read_outcome(row, attempt_sequence, step)
 
 
+def previous_prepared_request_in(db, turn_id, sequence):
+    """Select the immediate predecessor, even if it has no provider evidence."""
+    previous = db.execute("""
+        SELECT seq,json_extract(body,'$.step') AS step FROM events
+        WHERE stream=? AND seq<? AND kind='attempt.started' ORDER BY seq DESC LIMIT 1
+    """, (turn_id, sequence)).fetchone()
+    if previous is not None:
+        return previous["seq"], provider_outcomes_in(db, turn_id, attempt_sequence=previous["seq"], step=previous["step"])
+    return None
+
+
+def _previous_prepared_request(writer, sequence):
+    try:
+        with writer.journal.transaction() as db:
+            db.execute("BEGIN")
+            return previous_prepared_request_in(db, writer.id, sequence)
+    except (OSError, ValueError, sqlite3.Error):
+        logger.debug("Previous recorded request evidence unavailable")
+        return None
+
+
+def prepared_request_change(summary, previous):
+    current = summary["routes"][-1] if summary and summary["routes"] else {}
+    if previous is None or not (counts := current.get("prepared_context")):
+        return None
+    sequence, observed = previous
+    older = observed["routes"][-1] if observed and observed["routes"] else {}
+    change = {"from_request": sequence, "state": "unavailable"}
+    if not (before := older.get("prepared_context")):
+        return change
+    if (current["instance"], current["model"]) != (older["instance"], older["model"]):
+        return {**change, "state": "route_changed"}
+    delta = {key: counts[key] - before[key] for key in _PREPARED_LABELS if key in counts and key in before}
+    if delta:
+        change.update(state="compared", count_delta=delta)
+        old_sources, new_sources = (
+            route.get("context_packing", {}).get("preparation", {}).get("source_counts") for route in (older, current)
+        )
+        if old_sources is not None and new_sources is not None:
+            change["source_count_delta"] = preparation_source_delta(old_sources, new_sources)
+    return change
+
+
 def provider_outcomes_for_turn_in(db, turn_id, *, council=False):
     if not _has_outcomes(db):
         return {}
@@ -798,7 +848,7 @@ def parse_turn_attempt_options(terms, *, default_turn=None, usage_command=False)
 
 
 def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, before=None,
-                       include_timing=True, include_usage=False, include_phases=True):
+                       include_timing=True, include_usage=False, include_phases=True, include_context_change=True):
     """Read request boundaries and optional transport evidence from the same journal snapshot."""
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.turn_recovery import turn_recovery_in
@@ -838,6 +888,10 @@ def read_turn_attempts(journal, workspace, turn_id, *, parent=None, limit=12, be
                     row["first_stream_text_ns"] = timings.get(row["request_sequence"])
             for row in page:
                 if outcome := provider_outcomes_in(db, turn.id, attempt_sequence=row["request_sequence"], step=row["step"]):
+                    if include_context_change:
+                        prior = previous_prepared_request_in(db, turn.id, row["request_sequence"])
+                        if change := prepared_request_change(outcome, prior):
+                            row["context_change"] = change
                     if not include_phases:
                         for route in outcome["routes"]:
                             route.pop("phases", None)
@@ -863,7 +917,8 @@ def valid_turn_attempts(report, turn_id, *, before, limit):
     for row in rows:
         required = {"request_sequence", "step", "state", "started_at"}
         if (not isinstance(row, dict) or not required <= row.keys() <= required | {
-                "boundary", "boundary_sequence", "provider_outcome", "receipt_elapsed_us", "truncated_tool_stream"}):
+                "boundary", "boundary_sequence", "provider_outcome", "receipt_elapsed_us", "truncated_tool_stream",
+                "context_change"}):
             return False
         sequence, step, state = row["request_sequence"], row["step"], row["state"]
         if (type(sequence) is not int or not 1 < sequence < previous or type(step) is not int or step < 0
@@ -880,6 +935,8 @@ def valid_turn_attempts(report, turn_id, *, before, limit):
         if "truncated_tool_stream" in row and (row["truncated_tool_stream"] is not True or state != "settled"):
             return False
         if "provider_outcome" in row and not valid_provider_outcome(row["provider_outcome"], attempt_sequence=sequence, step=step):
+            return False
+        if "context_change" in row and not _valid_prepared_change(row["context_change"], sequence):
             return False
         previous = sequence
     return next_before is None or (type(next_before) is int and len(rows) == limit and next_before == previous)
@@ -918,6 +975,8 @@ def turn_attempt_rows(report):
                     rows.append(("Stream activity", " · ".join(activity)))
         if not outcome or not outcome["routes"]:
             rows.append(("Provider route", "No saved transport observation"))
+        if change := format_prepared_change(request.get("context_change")):
+            rows.append(("Prepared input change", change))
         if "first_stream_text_ns" in request:
             first_text = request["first_stream_text_ns"]
             rows.append(("First streamed text",
@@ -954,6 +1013,18 @@ def provider_summary(result):
     return {key: result[key] for key in ("observed_routes", "routes", "failure") if key in result}
 
 
+def provider_activity_in(db, turn_id, *, attempt_sequence, step):
+    observed = provider_outcomes_in(db, turn_id, attempt_sequence=attempt_sequence, step=step)
+    if observed is None:
+        return {}
+    fields = provider_activity_fields(observed)
+    if "prepared_context" in fields:
+        previous = previous_prepared_request_in(db, turn_id, attempt_sequence)
+        if change := prepared_request_change(observed, previous):
+            fields["context_change"] = change
+    return fields
+
+
 def provider_activity_fields(summary):
     """Project the latest validated route as metadata for a running monitor."""
     if not (routes := summary["routes"]):
@@ -969,6 +1040,8 @@ def provider_activity_fields(summary):
         fields["prepared_context"] = context
     if packing := route.get("context_packing"):
         fields["context_packing"] = packing
+    if change := summary.get("context_change"):
+        fields["context_change"] = change
     if activity := route.get("stream_activity"):
         fields["stream_activity"] = activity
     if http := route.get("http"):
@@ -987,10 +1060,37 @@ def provider_activity_fields(summary):
 
 
 def format_prepared_context(context):
-    return [f"{context[key]:,} {label}" for key, label in (
-        ("messages", "messages"), ("tools", "tool declarations"),
-        ("estimated_input_tokens", "estimated input tokens"), ("context_capacity_tokens", "available input tokens"),
-    ) if key in context]
+    return [f"{context[key]:,} {label}" for key, label in _PREPARED_LABELS.items() if key in context]
+
+
+def _valid_prepared_change(change, sequence):
+    required = {"from_request", "state"}
+    if (not isinstance(change, dict) or not required <= change.keys()
+            or type(change["from_request"]) is not int or not 1 < change["from_request"] < sequence):
+        return False
+    state = change["state"]
+    if state in ("unavailable", "route_changed"):
+        return change.keys() == required
+    if (state != "compared" or not required | {"count_delta"} <= change.keys() <=
+            required | {"count_delta", "source_count_delta"}):
+        return False
+    counts, sources = change["count_delta"], change.get("source_count_delta", {})
+    return (isinstance(counts, dict) and bool(counts) and counts.keys() <= _PREPARED_LABELS.keys()
+            and isinstance(sources, dict) and sources.keys() <= _SOURCE_LABELS.keys()
+            and all(type(value) is int and abs(value) < 2**63 for value in (*counts.values(), *sources.values())))
+
+
+def format_prepared_change(change):
+    if not change:
+        return None
+    prefix = f"vs request #{change['from_request']}"
+    if change["state"] == "unavailable":
+        return f"{prefix} · previous input comparison unavailable"
+    if change["state"] == "route_changed":
+        return f"{prefix} · different model route"
+    deltas = [f"{value:+,} {_PREPARED_LABELS[key]}" for key, value in change["count_delta"].items() if value]
+    deltas.extend(f"{value:+,} {_SOURCE_LABELS[key]}" for key, value in change.get("source_count_delta", {}).items() if value)
+    return " · ".join((prefix, *(deltas or ["no measured count change"])))
 
 
 def format_provider_phase(phase):

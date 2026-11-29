@@ -161,6 +161,65 @@ async def test_observation_sidecars_are_keyed_to_the_original_status_row(tmp_pat
         assert provider_outcomes_in(db, writer.id, attempt_sequence=at, step=0) == core
 
 
+async def test_prepared_comparison_uses_the_adjacent_request_and_matching_route(tmp_path):
+    from wairu.sessions.recorded_provider import provider_activity_in
+
+    writer = JournalWriter(SessionJournal(tmp_path / "journal"), str(tmp_path), "operator", "coding")
+    await writer.record("open", "turn.opened", {})
+    route = {"instance": "fixture", "model": "model", "outcome": "unconfirmed"}
+
+    async def record(step, observation=None):
+        sequence = await writer.record(f"step-{step}", "attempt.started", {"step": step})
+        if observation:
+            _record(writer.journal, writer.workspace, writer.id, sequence, {
+                "attempt_sequence": sequence, "step": step, "observed_routes": 1, "routes": [observation],
+            })
+        with writer.journal.transaction() as db:
+            return sequence, provider_activity_in(db, writer.id, attempt_sequence=sequence, step=step)
+
+    _, first = await record(0, {**route, "prepared_context": {"messages": 3}})
+    assert "context_change" not in first
+    missing, _ = await record(1)
+    before, after_gap = await record(2, {**route, "prepared_context": {"messages": 7, "tools": 2}})
+    assert after_gap["context_change"] == {"from_request": missing, "state": "unavailable"}
+    latest, compared = await record(3, {**route, "prepared_context": {"messages": 6, "estimated_input_tokens": 95}})
+    assert compared["context_change"] == {
+        "from_request": before, "state": "compared", "count_delta": {"messages": -1},
+    }
+    _, changed = await record(4, {**route, "model": "other", "prepared_context": {"messages": 8}})
+    assert changed["context_change"] == {"from_request": latest, "state": "route_changed"}
+
+
+async def test_cancellation_during_the_predecessor_read_leaves_no_live_observer(monkeypatch):
+    from threading import Event
+
+    from wairu.sessions import recorded_provider
+
+    reading, release = Event(), Event()
+    observers = []
+
+    def hold_predecessor(writer, sequence):
+        reading.set()
+        release.wait(10)
+
+    monkeypatch.setattr(recorded_provider, "_previous_prepared_request", hold_predecessor)
+
+    async def dispatch():
+        with recorded_provider.observe_request_activity(lambda *args: observers.append(args)):
+            async with record_provider_outcomes(object(), 1, 9):
+                pytest.fail("The cancelled request reached dispatch")
+
+    running = asyncio.create_task(dispatch())
+    try:
+        assert await asyncio.to_thread(reading.wait, 5)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        assert not observers
+    finally:
+        release.set()
+
+
 async def test_progress_burst_publishes_first_latest_and_final_snapshots(monkeypatch):
     from wairu.sessions import recorded_provider
 

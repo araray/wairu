@@ -27,7 +27,7 @@ _SHELL_SAMPLE = (
 _MODEL_SAMPLE = (
     "state", "elapsed_ms", "observed_routes", "instance", "model", "provider_phase", "provider_outcome",
     "http_state", "http_outcome", "exchange", "status_code", "first_visible_ms", "http_transfer", "prepared_context",
-    "dispatch_timing", "context_packing", "stream_activity",
+    "dispatch_timing", "context_packing", "context_change", "stream_activity",
 )
 _HTTP_RESPONSE = ("state", "status_code", "byte_count", "fragments", "headers_elapsed_ns", "elapsed_ns")
 _TRIAL_CAPTURE_LIMIT = 32
@@ -391,13 +391,15 @@ def workspace_grade(capture):
 
 
 def _request_evidence(trial, requests):
-    prepared, wire, waits = [], [], []
+    prepared, wire, waits, changes = [], [], [], []
     retention_states, retention_gaps = Counter(), Counter()
     coverage = Counter(linked_requests=0, linked_attempts=0, prepared_attempts=0,
                        wire_request_sizes=0, matching_retained_requests=0, measured_wire_summaries=0)
     for request in requests:
         receipt = request["receipt"]
         coordinate = {"request_sequence": receipt["request_sequence"], "step": receipt["step"]}
+        if change := request.get("context_change"):
+            changes.append({**coordinate, **change})
         if (elapsed := receipt.get("receipt_elapsed_us")) is not None:
             waits.append({**coordinate, "state": receipt["state"], "elapsed_us": elapsed})
         attempts = request["provider_attempts"]
@@ -432,6 +434,7 @@ def _request_evidence(trial, requests):
                 coverage["measured_wire_summaries"] += candidate.get("wire_summary", {}).get("state") == "measured"
                 wire.append({**selector, "exchange": number, "bytes": exchange["byte_count"], "retention_state": retention,
                              **({"retention_gap": gap} if gap is not None else {})})
+    measured_deltas = [row for row in changes if "estimated_input_tokens" in row.get("count_delta", {})]
     return {
         "coverage": {**coverage, "prepared_estimates": len(prepared)},
         "wire_request_retention": {"states": dict(retention_states), "gaps": dict(retention_gaps)},
@@ -440,6 +443,11 @@ def _request_evidence(trial, requests):
             "first": prepared[0] if prepared else None,
             "peak": max(prepared, key=lambda row: row["estimated_input_tokens"], default=None),
             "last": prepared[-1] if prepared else None,
+            "comparison_states": dict(Counter(row["state"] for row in changes)),
+            "largest_increase": max((row for row in measured_deltas if row["count_delta"]["estimated_input_tokens"] > 0),
+                                    key=lambda row: row["count_delta"]["estimated_input_tokens"], default=None),
+            "largest_decrease": min((row for row in measured_deltas if row["count_delta"]["estimated_input_tokens"] < 0),
+                                    key=lambda row: row["count_delta"]["estimated_input_tokens"], default=None),
         },
         "largest_wire_request": max(wire, key=lambda row: row["bytes"], default=None),
     }
@@ -487,7 +495,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
 
 def report_trial(run, workspace, *, summary=False):
     """Join one workspace's durable turn and its original and successor observations."""
-    from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in, provider_summary
+    from wairu.sessions.recorded_provider import prepared_request_change, provider_outcomes_for_turn_in, provider_summary
     from wairu.sessions.trace_catalog import recorded_turn_captures
     from wairu.sessions.trace_follow import TraceSourceChanged
     from wairu.sessions.turn_usage import turn_usage_in
@@ -541,9 +549,16 @@ def report_trial(run, workspace, *, summary=False):
     requests = {row["start"]["at"]: row for row in activity["model_requests"]}
     for receipt in usage["model_request_details"]:
         requests[receipt["request_sequence"]]["receipt"] = receipt
-    for at, request in requests.items():
-        if (checkpoint := checkpoints.get(at)) and checkpoint["step"] == request["start"]["step"]:
+    previous = None
+    for at, request in sorted(requests.items()):
+        checkpoint = checkpoints.get(at)
+        if checkpoint and checkpoint["step"] == request["start"]["step"]:
             request["provider_checkpoint"] = provider_summary(checkpoint)
+            if change := prepared_request_change(checkpoint, previous):
+                request["context_change"] = change
+        else:
+            checkpoint = None
+        previous = at, checkpoint
     unlinked, outcomes, seen_attempts = [], Counter(), set()
     for capture, routes in sources:
         capture["linked_attempts"] = capture["unlinked_attempts"] = capture["duplicate_attempts"] = 0

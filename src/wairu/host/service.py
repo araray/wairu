@@ -14,6 +14,7 @@ from wairu.host.protocol import (
     MAX_VIEW_BYTES,
     TRANSCRIPT_TEXT_LIMIT,
     TRANSCRIPT_WINDOW_LIMIT,
+    TURN_CONTEXT_CHANGE,
     TURN_PROVIDER_PHASES,
     TURN_RECEIPT_TIMING,
     TURN_TOOLS_TRANSPORT,
@@ -109,7 +110,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "turn.pause.target", "turn.pause.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
          "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.attempts", "turn.attempts.page", TURN_RECEIPT_TIMING,
-         TURN_PROVIDER_PHASES,
+         TURN_PROVIDER_PHASES, TURN_CONTEXT_CHANGE,
          "question.pending", "question.read",
          "question.form.pending", "question.form.read",
          "question.background.list", "question.background.page", "question.background.read",
@@ -257,12 +258,15 @@ class HostService:
             case "turn.attempts":
                 from wairu.sessions.recorded_provider import read_turn_attempts
 
-                require_fields(params, ("turn_id",), ("anchor_turn_id", "before", "limit", "include_timing", "include_phases"))
+                require_fields(params, ("turn_id",), (
+                    "anchor_turn_id", "before", "limit", "include_timing", "include_phases", "include_context_change",
+                ))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 limit = _number(params.get("limit", 12), "limit", 1, 50)
                 before = _number(params["before"], "before", 1) if "before" in params else None
                 include_timing = _boolean(params.get("include_timing", False), "include_timing")
                 include_phases = _boolean(params.get("include_phases", False), "include_phases")
+                include_context_change = _boolean(params.get("include_context_change", False), "include_context_change")
                 parent = None
                 if "anchor_turn_id" in params:
                     anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
@@ -274,6 +278,7 @@ class HostService:
                 return self._open_view("turn attempts", read_turn_attempts(
                     self.journal, self.workspace, turn, parent=parent, limit=limit, before=before,
                     include_timing=include_timing, include_phases=include_phases,
+                    include_context_change=include_context_change,
                 ))
             case "turn.attempts.page":
                 require_fields(params, ("snapshot_id", "offset"))

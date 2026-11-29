@@ -169,6 +169,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
     workspace = tmp_path / "checkout"
     replacement.seed(workspace)
     provider_entered, provider_release = Event(), Event()
+    followup_entered, followup_release = Event(), Event()
     shell_started, shell_release = workspace / "started", workspace / "release"
     calls = workspace / "calls"
     correction = "Include evidence from the preserved shell step."
@@ -216,7 +217,13 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                     raise ValueError("Original native result is missing")
                 if correction not in json.dumps(body["messages"]):
                     raise ValueError("Paused steering was not delivered with the native result")
-                return "Verifier completed."
+
+                def followup():
+                    followup_entered.set()
+                    assert followup_release.wait(20)
+                    return "Verifier completed."
+
+                return followup
             raise ValueError("Unexpected model request")
 
     script = Script()
@@ -328,7 +335,27 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                         if boundary == "model-proposal":
                             content = profile.read_text()
                             profile.write_text(content.replace("max_output_tokens=8192", "max_output_tokens=4096"))
-                        resumed = cli(*options, "--resume-turn", identifier, "--trace-file", str(resume_capture), jsonl=True)
+                        resume_output = tmp_path / "resumed-events.jsonl"
+                        with resume_output.open("wb") as events, subprocess.Popen(
+                            [*base, *options, "--resume-turn", identifier, "--trace-file", str(resume_capture)],
+                            cwd=workspace, env=env, stdout=events, stderr=subprocess.PIPE,
+                        ) as successor:
+                            try:
+                                assert followup_entered.wait(15) and successor.poll() is None
+                                deadline = time.monotonic() + 10
+                                while (b'"context_change"' not in resume_output.read_bytes()
+                                       or '"context_change"' not in watch_output.read_text()):
+                                    assert successor.poll() is None and watcher.poll() is None and time.monotonic() < deadline
+                                    time.sleep(.02)
+                                followup_release.set()
+                                _, error = successor.communicate(timeout=15)
+                                assert successor.returncode == 0, error
+                            finally:
+                                followup_release.set()
+                                if successor.poll() is None:
+                                    successor.kill()
+                                    successor.communicate(timeout=10)
+                        resumed = [json.loads(line) for line in resume_output.read_text().splitlines()]
                         _, error = watcher.communicate(timeout=10)
                         assert watcher.returncode == 0, error
                     finally:
@@ -340,6 +367,16 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                 assert [row["capture"] for row in started] == [1, 2]
                 assert all(row["link"] == "verified" for row in started)
                 assert started[0]["attempt_at"] < started[1]["attempt_at"]
+                comparisons = [row for row in resumed if row["type"] == "model.progress" and "context_change" in row]
+                assert comparisons and comparisons[-1]["attempt_at"] == started[1]["attempt_at"]
+                change = comparisons[-1]["context_change"]
+                assert change["from_request"] == started[0]["attempt_at"] and change["state"] == "compared"
+                assert change["count_delta"]["messages"] > 0 and change["count_delta"]["tools"] == 0
+                assert change["source_count_delta"]["tool_exchange"] == 2
+                assert any(row["type"] == "watch.model" and row.get("context_change") == change for row in watched)
+                history = cli("turn", "usage", identifier, "--attempts", "--limit", "1", "--json")
+                [last] = history["requests"]
+                assert last["context_change"] == change and history["next_before"] == last["request_sequence"]
                 prepared = [row["trace"] for row in watched if row.get("trace", {}).get("type") == "attempt.started"]
                 assert len(prepared) == 2 and prepared[1]["feedback"] == 2
                 [native] = [row for row in watched if row.get("trace", {}).get("type") == "effect.succeeded"]
@@ -450,6 +487,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             assert call["call_id"] == "shell-call" and "resource_usage" in call
             assert call["events"][-1]["effect_to_result_us"] >= 0
             first, second = trial["model_requests"]
+            assert "context_change" not in first and second["context_change"] == change
             [before], [after] = first["provider_attempts"], second["provider_attempts"]
             assert before["capture"] == tmp_path.name and after["capture"] == "resume-01"
             if hasattr(AttemptContextPolicy, "stream_activity_observer"):
@@ -500,6 +538,8 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             )
             assert summary["prepared_context"]["first"]["capture"] == tmp_path.name
             assert summary["prepared_context"]["last"]["capture"] == f"{tmp_path.name}/resume-01"
+            assert summary["prepared_context"]["comparison_states"] == {"compared": 1}
+            assert summary["prepared_context"]["largest_increase"]["from_request"] == change["from_request"]
             body = summary["largest_wire_request"]
             assert (body["capture"], body["attempt"], body["exchange"]) == (f"{tmp_path.name}/resume-01", 1, 1)
             assert body["bytes"] == after["http"]["requests"][0]["byte_count"]
@@ -515,6 +555,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             assert first["provider_checkpoint"] == retained_transfer
             assert first["receipt"]["state"] == "settled" and gap["tool_outcomes"] == {"succeeded": 1}
             assert "cross_capture_context" not in second["provider_attempts"][0]
+            assert second["context_change"] == change
             gap_summary = report_trial(tmp_path, workspace, summary=True)
             assert gap_summary["metrics"] == summary["metrics"] and gap_summary["tools"] == summary["tools"]
             assert gap_summary["coverage"]["linked_requests"] == 1

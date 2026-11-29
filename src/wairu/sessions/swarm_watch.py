@@ -12,10 +12,10 @@ from wairu.sessions.live_response import LIVE_BOUNDARY
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     format_dispatch_timing,
+    format_prepared_change,
     format_provider_phase,
     format_stream_activity,
-    provider_activity_fields,
-    provider_outcomes_in,
+    provider_activity_in,
     read_first_stream_text_in,
 )
 from wairu.sessions.swarm_inbox import _stopped
@@ -71,11 +71,11 @@ def _worker_activity(db, worker):
         return {**common, "phase": "prior_generation"} if owner is not None else None
     kind = boundary["kind"]
     if kind == "attempt.started" and "step" in common:
-        provider = provider_outcomes_in(db, turn_id, attempt_sequence=sequence, step=step)
+        provider = provider_activity_in(db, turn_id, attempt_sequence=sequence, step=step)
         visible = read_first_stream_text_in(db, turn_id, [sequence]).get(sequence)
         return {**common, "phase": "model_request",
                 **({"streaming": boundary["streaming"] == 1} if boundary["streaming"] in (0, 1) else {}),
-                **(provider_activity_fields(provider) if provider else {}),
+                **provider,
                 **({"first_visible_ms": visible // 1_000_000} if visible is not None else {})}
     if kind in ("attempt.settled", "attempt.reconciled") and "step" in common:
         return {**common, **_tool_group(db, turn_id, boundary)}
@@ -173,6 +173,8 @@ def format_worker_activity(row):
             details.append(format_provider_phase(observed))
         details.extend(format_dispatch_timing(row.get("dispatch_timing")))
         details.extend(format_stream_activity(row.get("stream_activity")))
+        if change := format_prepared_change(row.get("context_change")):
+            details.append(change)
         if exchange := row.get("exchange"):
             details.append(f"exchange {exchange}")
         if code := row.get("status_code"):

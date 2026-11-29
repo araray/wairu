@@ -533,8 +533,7 @@ def _context_transition(before, after):
     source_delta = None
     if "preparation" in earlier and "preparation" in later:
         old, new = (manifest["preparation"]["source_counts"] for manifest in (earlier, later))
-        source_delta = {key: new.get(key, 0) - old.get(key, 0) for key in _SOURCE_LABELS
-                        if new.get(key, 0) != old.get(key, 0)}
+        source_delta = preparation_source_delta(old, new)
     return {
         "from_attempt": before["number"],
         "estimate_delta": {key: new_budget[key] - old_budget[key] for key in _BUDGET_LABELS
@@ -651,6 +650,11 @@ def format_preparation_changes(preparation):
         f"{_ACTION_LABELS[action]} · {count} message{'s' if count != 1 else ''} · {_SOURCE_LABELS[source]}"
         for action, source, count in preparation["changes"]
     ]
+
+
+def preparation_source_delta(before, after):
+    return {key: after.get(key, 0) - before.get(key, 0) for key in _SOURCE_LABELS
+            if after.get(key, 0) != before.get(key, 0)}
 
 
 def context_packing_rows(packing):

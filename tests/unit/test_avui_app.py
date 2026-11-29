@@ -1845,6 +1845,22 @@ async def test_side_question_toggle_and_cancel_preserve_the_main_draft_and_appro
         await run
 
 
+def test_live_request_rows_show_only_the_current_prepared_comparison():
+    from wairu.tui.avui_app import _ModelRequest
+
+    request = _ModelRequest(1, 9, 0)
+    progress = {"observed_routes": 1, "routes": [{
+        "instance": "fixture", "model": "model", "outcome": "unconfirmed", "prepared_context": {"messages": 7},
+    }]}
+    request.observe({**progress, "context_change": {"from_request": 3, "state": "compared",
+        "count_delta": {"messages": 3, "estimated_input_tokens": 444}, "source_count_delta": {"tool_exchange": 2}}})
+    rows = dict(request.rows())
+    assert rows["Prepared input"] == "7 messages"
+    assert rows["Prepared input change"] == "vs request #3 · +3 messages · +444 estimated input tokens · +2 native tool exchange"
+    request.observe(progress)
+    assert "Prepared input change" not in dict(request.rows())
+
+
 async def test_live_statistics_leave_the_active_stream_and_task_intact(tmp_path, monkeypatch):
     from avui.runtime import EventEmitter, VirtualClock
 

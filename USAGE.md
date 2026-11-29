@@ -9151,6 +9151,14 @@ if the trace file disappears. Compatible llmcore builds supply this summary
 for ordinary recorded requests. On earlier builds, use `--trace-context` or
 `/trace capture context` to collect it.
 
+After a tool round or retry, **Prepared input change** in `/status` compares
+the current input with the immediately preceding request in that turn. It
+shows the earlier request number and the measured changes on the same
+model route. A different route or missing preparation evidence is shown
+explicitly. `turn watch`, `swarm watch`, and `turn usage --attempts` use the
+same comparison. Token changes use local preparation estimates. Provider
+usage still comes from the request settlement.
+
 `model.preflight_refused` reports the required and available input tokens
 when a request failed local context preflight before reaching the provider.
 `context.feedback_compacted` records how many tool results were projected for

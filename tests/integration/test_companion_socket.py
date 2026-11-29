@@ -266,7 +266,7 @@ async def test_workspace_usage_counts_each_local_workload_with_its_own_date_and_
 
 
 async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_path, monkeypatch):
-    from wairu.host.protocol import TURN_PROVIDER_PHASES, TURN_RECEIPT_TIMING
+    from wairu.host.protocol import TURN_CONTEXT_CHANGE, TURN_PROVIDER_PHASES, TURN_RECEIPT_TIMING
     from wairu.repl.usage_stats import format_attached_conversation_usage
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.recorded_provider import _record
@@ -307,7 +307,7 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
                 "step": 0, "attempt_sequence": 4, "observed_routes": 2, "routes": [
                     {"instance": "primary", "model": "team/chat-model", "outcome": "failed", "status_code": 429},
                     {"instance": "research", "model": "team/chat-model", "outcome": "returned", "status_code": 200,
-                     "duration_ns": 42_000_000, "phases": phases},
+                     "duration_ns": 42_000_000, "phases": phases, "prepared_context": {"messages": 4}},
                 ],
             })
         if provider_tool:
@@ -379,6 +379,7 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
                 assert returned["receipt_elapsed_us"] == 125_000
                 assert [r["status_code"] for r in returned["provider_outcome"]["routes"]] == [429, 200]
                 assert returned["provider_outcome"]["routes"][-1]["phases"] == phases
+                assert returned["context_change"] == {"from_request": 2, "state": "unavailable"}
                 older = await client.read_turn_attempts(anchor, limit=1, before=latest["next_before"])
                 [unsent] = older["requests"]
                 assert unsent["state"] == "not sent" and older["next_before"] is None
@@ -393,8 +394,9 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
                 assert cli == latest
                 client.hello["capabilities"].remove(TURN_RECEIPT_TIMING)
                 client.hello["capabilities"].remove(TURN_PROVIDER_PHASES)
+                client.hello["capabilities"].remove(TURN_CONTEXT_CHANGE)
                 legacy = await client.read_turn_attempts(anchor, limit=1)
-                assert "receipt_elapsed_us" not in legacy["requests"][0]
+                assert {"receipt_elapsed_us", "context_change"}.isdisjoint(legacy["requests"][0])
                 legacy_tools = await client.turn_tools(anchor, attempt=4)
                 assert legacy_tools["provider_outcome"] == legacy["requests"][0]["provider_outcome"]
                 assert all("phases" not in row for row in legacy_tools["provider_outcome"]["routes"])
@@ -435,6 +437,7 @@ async def test_read_only_socket_usage_and_attempts_match_the_local_journal(tmp_p
                     assert observer.composer.submit()
                     await until(lambda: "HTTP 429" in backend.plain_text())
                     assert "HTTP 200" in backend.plain_text() and "125.0 ms to receipt" in backend.plain_text()
+                    assert "vs request #2" in backend.plain_text()
                     keypress("Enter")
                     await until(lambda: "read_file_lines · succeeded" in backend.plain_text())
                     tool_view = backend.plain_text()

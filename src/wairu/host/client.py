@@ -29,6 +29,7 @@ from wairu.host.protocol import (
     MINOR,
     TRANSCRIPT_TEXT_LIMIT,
     TRANSCRIPT_WINDOW_LIMIT,
+    TURN_CONTEXT_CHANGE,
     TURN_PROVIDER_PHASES,
     TURN_RECEIPT_TIMING,
     TURN_TOOLS_TRANSPORT,
@@ -465,6 +466,8 @@ class HostClient:
             scope["include_timing"] = True
         if TURN_PROVIDER_PHASES in self.hello["capabilities"]:
             scope["include_phases"] = True
+        if TURN_CONTEXT_CHANGE in self.hello["capabilities"]:
+            scope["include_context_change"] = True
         if anchor_turn_id is not None:
             scope["anchor_turn_id"] = UUID(anchor_turn_id).hex
         if before is not None:

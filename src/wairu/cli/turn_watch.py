@@ -19,11 +19,11 @@ from wairu.sessions.process_usage import format_resource_usage
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
     format_dispatch_timing,
+    format_prepared_change,
     format_prepared_context,
     format_provider_phase,
     format_stream_activity,
-    provider_activity_fields,
-    provider_outcomes_in,
+    provider_activity_in,
     read_first_stream_text_in,
 )
 from wairu.sessions.turn_cancellation import cancellation_receipt
@@ -193,10 +193,10 @@ def _model_checkpoint(turn, pending, cursor, *, active):
         db.execute("BEGIN")
         if _stream_in(db, turn)["tail"] != cursor:
             return None
-        observed = provider_outcomes_in(db, turn.id, attempt_sequence=attempt, step=step)
+        observed = provider_activity_in(db, turn.id, attempt_sequence=attempt, step=step)
         visible = read_first_stream_text_in(db, turn.id, [attempt]).get(attempt)
     return {"attempt_at": attempt, "step": step, "coordinator_active": active,
-            **(provider_activity_fields(observed) if observed else {}),
+            **observed,
             **({"first_visible_ms": visible // 1_000_000} if visible is not None else {})}
 
 
@@ -331,6 +331,8 @@ def format_watch_record(record):
             parts.append(f"HTTP exchange {record['exchange']}")
         parts.extend(format_wire_transfer(record.get("http_transfer"), outcome=record.get("http_outcome")))
         parts.extend(format_prepared_context(record.get("prepared_context", {})))
+        if change := format_prepared_change(record.get("context_change")):
+            parts.append(change)
         if "request_age_us" in record:
             parts.append(f"age {format_elapsed_us(record['request_age_us'])}")
         if "first_visible_ms" in record:
