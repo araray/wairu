@@ -32,7 +32,7 @@ def reasoning_detail(call_id):
             "format": "google-gemini-v1", "index": 0}
 
 
-def stream_response(body, answer, *, fault, usage_total=25):
+def stream_response(body, answer, *, fault, usage_total=25, repeat_finish=False):
     envelope = {"id": "gen-fixture", "object": "chat.completion.chunk", "created": 1, "model": body["model"]}
 
     def choice(delta, finish=None):
@@ -59,7 +59,8 @@ def stream_response(body, answer, *, fault, usage_total=25):
             elif fault == "in-band-error":
                 frames[-1] = {**choice({}, "error"), "error": {"code": 502, "message": "Stream upstream failed"}}
     if usage_total is not None:
-        frames.append({"choices": [], "usage": {
+        trailer = choice({"role": "assistant"}, frames[-1]["choices"][0]["finish_reason"]) if repeat_finish else {"choices": []}
+        frames.append({**trailer, "usage": {
             "prompt_tokens": 20, "completion_tokens": 5, "total_tokens": usage_total,
             "cost": 0.0000125, "completion_tokens_details": {"reasoning_tokens": 2},
             "prompt_tokens_details": {"cached_tokens": 12},
@@ -133,7 +134,7 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
     from replacement_interactive import Peer
 
     monkeypatch.setattr(replacement, "MODEL", MODEL)
-    monkeypatch.setattr(replacement, "completion", partial(stream_response, fault=fault))
+    monkeypatch.setattr(replacement, "completion", partial(stream_response, fault=fault, repeat_finish=fault is None))
     workspace = tmp_path / "checkout"
     executions = workspace / "verifier-count"
     replacement.seed(workspace, verifier_counter=executions)
