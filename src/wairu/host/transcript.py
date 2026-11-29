@@ -179,6 +179,38 @@ def read_conversation(db, workspace, anchor, after, through, limit, *, include_t
     }
 
 
+def window_approvals(db, workspace, turn, after, *, parent=None):
+    """Recover unresolved approval headers whose request precedes the recent window."""
+    if not turn or not after:
+        return []
+    # The journal's unique command index covers both the proposal prefix and
+    # the result/decision for the same call, even when wire IDs repeat by step.
+    requests = f"""
+        SELECT {_RECORD_COLUMNS} FROM events e
+        WHERE stream=? AND kind='approval.requested'
+          AND command GLOB 'approval.requested/*'
+          AND (SELECT coalesce(json_extract(opening.body,'$.parent_session'),'')<>''
+                      OR json_type(opening.body,'$.headless_review')='true'
+               FROM events opening WHERE opening.stream=? AND opening.seq=1)
+          AND NOT EXISTS (SELECT 1 FROM events terminal WHERE terminal.stream=?
+                          AND terminal.kind IN ('turn.closed','turn.cancelled','archive.requested','turn.archived'))
+          AND NOT EXISTS (SELECT 1 FROM events settled WHERE settled.stream=e.stream
+                          AND settled.kind IN ('approval.decided','tool.result')
+                          AND settled.command IN ('approval.decided' || substr(e.command,length('approval.requested')+1),
+                                                  'tool.result' || substr(e.command,length('approval.requested')+1)))
+    """
+    bindings = (turn, turn, turn)
+    if parent is None:
+        return [_record(row) for row in db.execute(
+            f"SELECT * FROM ({requests}) WHERE seq<=? AND request_id IS NOT NULL ORDER BY seq", (*bindings, after),
+        )]
+    positions, scope = conversation_positions(db, workspace, parent)
+    rows = db.execute(f"""SELECT p.position, r.* FROM ({requests}) r CROSS JOIN ({positions}) p ON p.seq=r.seq
+                         WHERE p.stream=? AND p.position<=? AND r.request_id IS NOT NULL ORDER BY p.position""",
+                      (*bindings, *scope, turn, after))
+    return [dict(_record(row), position=row["position"], turn_id=turn) for row in rows]
+
+
 def _tool_text_record(row):
     if row["attempt_seq"] is None or not (text := visible_tool_text(row["text"])):
         return None

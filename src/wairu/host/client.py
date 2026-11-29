@@ -27,6 +27,7 @@ from wairu.host.protocol import (
     MAX_FRAME,
     MAX_VIEW_BYTES,
     MINOR,
+    TRANSCRIPT_WINDOW_LIMIT,
     TURN_PROVIDER_PHASES,
     TURN_RECEIPT_TIMING,
     TURN_TOOLS_TRANSPORT,
@@ -288,11 +289,37 @@ class HostClient:
         self.hello = hello
 
     def transcript_pages(
-        self, turn_id: str, *, after_seq: int = 0, limit: int = 50, follow: bool = False, include_tool_text: bool = False,
+        self, turn_id: str, *, after_seq: int = 0, through_seq: int | None = None, limit: int = 50,
+        follow: bool = False, include_tool_text: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         """Read an immutable committed prefix, optionally following later commits."""
-        return self._transcript_pages(UUID(turn_id).hex, after_seq, limit, follow,
+        return self._transcript_pages(UUID(turn_id).hex, after_seq, through_seq, limit, follow,
                                       conversation=False, include_tool_text=include_tool_text)
+
+    async def transcript_window(self, turn_id: str, *, conversation: bool = False,
+                                limit: int = TRANSCRIPT_WINDOW_LIMIT) -> dict[str, Any]:
+        """Capture a recent interval and unresolved approval headers before it."""
+        turn = UUID(turn_id).hex
+        field = "anchor_turn_id" if conversation else "turn_id"
+        view = await self._read_view("transcript.window", "transcript.window.page", **{field: turn, "limit": limit})
+        after, through, pending = view.get("after"), view.get("through"), view.get("pending_approvals")
+        if (view.get(field) != turn or type(after) is not int or type(through) is not int or through < 0
+                or after != max(0, through - limit) or not isinstance(pending, list)):
+            raise HostConnectionError("Invalid transcript window")
+        previous = 0
+        for row in pending:
+            if not isinstance(row, dict):
+                raise HostConnectionError("Invalid pending approval header")
+            seq, request = row.get("seq"), row.get("request_id")
+            ordinal = row.get("position") if conversation else seq
+            if (type(seq) is not int or seq < 1 or type(ordinal) is not int or not previous < ordinal <= after
+                    or not isinstance(request, str) or not _SHA256.fullmatch(request)
+                    or row.get("kind") != "approval.requested"
+                    or (conversation and (not isinstance(row.get("turn_id"), str) or not _HANDLE.fullmatch(row["turn_id"])))
+                    or (not conversation and "turn_id" in row)):
+                raise HostConnectionError("Invalid pending approval header")
+            previous = ordinal
+        return view
 
     async def turn_tools(self, turn_id: str, *, attempt: int | None = None) -> dict[str, Any]:
         """Read prepared tool definitions and source readiness for a saved model attempt."""
@@ -356,11 +383,12 @@ class HostClient:
         return report
 
     def conversation_pages(
-        self, anchor_turn_id: str, *, after_position: int = 0, limit: int = 50, follow: bool = False,
+        self, anchor_turn_id: str, *, after_position: int = 0, through_position: int | None = None,
+        limit: int = 50, follow: bool = False,
         include_tool_text: bool = False,
     ) -> AsyncIterator[dict[str, Any]]:
         """Read or follow a recorded conversation across turn boundaries."""
-        return self._transcript_pages(UUID(anchor_turn_id).hex, after_position, limit, follow,
+        return self._transcript_pages(UUID(anchor_turn_id).hex, after_position, through_position, limit, follow,
                                       conversation=True, include_tool_text=include_tool_text)
 
     async def read_conversation_usage(self, anchor_turn_id: str) -> dict[str, Any]:
@@ -628,7 +656,7 @@ class HostClient:
         return await self.call("question.background.withdraw", turn_id=turn_id, question_id=question_id,
                                command_id=command_id, at=at)
 
-    async def _transcript_pages(self, turn, after, limit, follow, *, conversation, include_tool_text):
+    async def _transcript_pages(self, turn, after, through, limit, follow, *, conversation, include_tool_text):
         method = "conversation.transcript" if conversation else "session.transcript"
         identity = "anchor_turn_id" if conversation else "turn_id"
         position = "position" if conversation else "seq"
@@ -636,7 +664,6 @@ class HostClient:
         include_headless = not conversation and self.hello.get("transcript_headless") == 1
         terminal = ("archived", "closed", "cancelled") if include_headless else ("archived", "closed")
         states = (*terminal, "open", "archiving", "paused") if include_headless else (*terminal, "open", "archiving")
-        through = None
         while True:
             params = {identity: turn, after_field: after, "limit": limit}
             if include_tool_text and self.hello.get("transcript_tool_text") == 1:

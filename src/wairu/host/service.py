@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from wairu.host.artifacts import CATALOG_LIMIT, ArtifactTransfer, artifact_catalog, artifact_find, artifact_range
 from wairu.host.protocol import (
     MAX_VIEW_BYTES,
+    TRANSCRIPT_WINDOW_LIMIT,
     TURN_PROVIDER_PHASES,
     TURN_RECEIPT_TIMING,
     TURN_TOOLS_TRANSPORT,
@@ -19,7 +20,7 @@ from wairu.host.protocol import (
     HostError,
     require_fields,
 )
-from wairu.host.transcript import TEXT_RANGE_LIMIT, read_conversation, read_text
+from wairu.host.transcript import TEXT_RANGE_LIMIT, read_conversation, read_text, window_approvals
 from wairu.host.transcript import read_page as read_transcript_page
 from wairu.sessions.background_questions import (
     MAX_VISIBLE_QUESTIONS,
@@ -36,7 +37,7 @@ from wairu.sessions.coding_receipts import (
     decide_interactive_approval,
     pending_interactive_in,
 )
-from wairu.sessions.conversation_index import conversation_parent
+from wairu.sessions.conversation_index import conversation_parent, conversation_tail
 from wairu.sessions.journal import (
     CoordinatorBusy,
     JournalConflict,
@@ -96,6 +97,7 @@ from wairu.sessions.turn_submissions import queue_submission, submission_status,
 from wairu.sessions.user_questions import question_status, resolve_question
 
 _READ = ("session.list", "session.load", "session.read", "session.transcript", "session.transcript.text",
+         "transcript.window", "transcript.window.page",
          "job.list", "job.read", "job.completions", "job.review-completions",
          "artifact.list", "artifact.open", "artifact.find", "artifact.transfer", "artifact.transfer.page",
          "workflow.view", "workflow.view.page",
@@ -313,6 +315,19 @@ class HostService:
                         db, self.workspace, anchor, after, through, limit,
                         include_tool_text=_boolean(params.get("include_tool_text", False), "include_tool_text"),
                     )
+            case "transcript.window":
+                require_fields(params, optional=("turn_id", "anchor_turn_id", "limit"))
+                limit = _number(params.get("limit", TRANSCRIPT_WINDOW_LIMIT), "limit", 1, TRANSCRIPT_WINDOW_LIMIT)
+                scope = params.keys() & {"turn_id", "anchor_turn_id"}
+                if len(scope) != 1:
+                    raise HostError("invalid_params", "Supply a turn ID or a conversation anchor")
+                field, = scope
+                selected = _stream_id(params[field], field)
+                return self._open_view("transcript window", self._transcript_window(field, selected, limit))
+            case "transcript.window.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                return self._view_page("transcript window", _stream_id(params["snapshot_id"], "snapshot_id"),
+                                       _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
             case "conversation.usage":
                 from wairu.repl.usage_stats import recorded_conversation_usage_json
                 from wairu.sessions.turn_usage import read_recorded_conversation_usage
@@ -904,6 +919,22 @@ class HostService:
         if row is None:
             raise HostError("not_found", "Unknown stream in this workspace")
         return row
+
+    def _transcript_window(self, field, selected, limit):
+        with self.journal.transaction() as db:
+            db.execute("BEGIN")
+            if field == "turn_id":
+                parent, turn = None, selected
+                through = self._scope_in(db, "coding", selected)["tail"]
+            else:
+                parent = conversation_parent(db, self.workspace, selected)
+                if parent is None:
+                    raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
+                through = conversation_tail(db, self.workspace, parent)
+                turn = pending_interactive_in(db, self.workspace, parent) if through > limit else None
+            after = max(0, through - limit)
+            pending = window_approvals(db, self.workspace, turn, after, parent=parent)
+        return {field: selected, "after": after, "through": through, "pending_approvals": pending}
 
     def _peer_group_of(self, batch, group):
         with self.journal.transaction() as db:

@@ -22,7 +22,7 @@ from avui.widgets import (
 
 from wairu.host.client import attach_host
 from wairu.host.job_access import HostJobAccess, JobNotices, run_job_command
-from wairu.host.protocol import HostError
+from wairu.host.protocol import TRANSCRIPT_WINDOW_LIMIT, HostError
 from wairu.sessions.coding_archive import describe_archive
 from wairu.sessions.tool_outcomes import recorded_reply_notices
 from wairu.sessions.transcript_tool_text import TOOL_TEXT_KIND
@@ -65,6 +65,9 @@ class TurnObserver:
         self.turn_id = turn_id
         self.conversation = conversation
         self.cursor = 0
+        self.opened_transcript = False
+        self.opening_through = None
+        self.history_view = None
         self.pending = {}
         self.approval_notices = {}
         self.approval_view = None
@@ -192,6 +195,27 @@ class TurnObserver:
         if kind in ("turn.closed", "turn.cancelled", "archive.requested", "turn.archived"):
             self.pending = {key: request for key, request in self.pending.items()
                             if request.get("turn_id", self.turn_id) != turn_id}
+        decision_position = None
+        if kind == "approval.requested":
+            self.pending[position] = row
+        elif kind == "approval.decided":
+            for request_position, request in self.pending.items():
+                if request.get("turn_id", self.turn_id) == turn_id and request["request_id"] == row["request_id"]:
+                    decision_position = request_position
+                    break
+            if decision_position is not None:
+                del self.pending[decision_position]
+        elif kind == "tool.result" and "call_id" in row and "step" in row:
+            self.pending = {key: request for key, request in self.pending.items() if (
+                request.get("turn_id", self.turn_id), request.get("step"), request.get("call_id"),
+            ) != (turn_id, row["step"], row["call_id"])}
+        self._append_record(self.model, row, decision_position=decision_position)
+
+    def _append_record(self, model, row, *, decision_position=None, historical=False):
+        kind, position = row["kind"], row.get("position", row["seq"])
+        if kind == "recovery.blocked" and row.get("state") == "turn_cancelled":
+            kind = "turn.cancelled"
+        turn_id = row.get("turn_id", self.turn_id)
         role, status = TranscriptRole.SYSTEM, TranscriptStatus.COMPLETE
         if kind in ("turn.opened", "turn.closed", TOOL_TEXT_KIND):
             role = TranscriptRole.USER if kind == "turn.opened" else TranscriptRole.ASSISTANT
@@ -199,41 +223,34 @@ class TurnObserver:
                 status = TranscriptStatus.FAILED
             for entry in row.get("steering", ()):
                 timestamp = int(datetime.fromisoformat(entry["timestamp"]).timestamp() * 1000)
-                self.model.append_block(TranscriptRole.USER, f"Steer · {entry['text']}", timestamp)
+                model.append_block(TranscriptRole.USER, f"Steer · {entry['text']}", timestamp)
             text = row["text"]
             if len(text.encode("utf-8")) < row["text_bytes"]:
                 text += f"\n[Preview · {row['text_bytes']} bytes · turn {turn_id[:8]} · sequence {row['seq']}]"
         elif kind == "approval.requested":
-            self.pending[position] = row
-            text = f"{row['tool']} requires approval · Alt+R or /review {position}"
-            status = TranscriptStatus.PENDING
-        elif kind == "approval.decided":
-            for request_position, request in list(self.pending.items()):
-                if request.get("turn_id", self.turn_id) == turn_id and request["request_id"] == row["request_id"]:
-                    del self.pending[request_position]
-                    text = f"Approval {request_position} {'allowed' if row['approved'] else 'denied'}."
-                    break
+            if historical:
+                text = f"{row['tool']} requested approval · {position}"
             else:
-                text = f"Approval {'allowed' if row['approved'] else 'denied'}."
+                text = f"{row['tool']} requires approval · Alt+R or /review {position}"
+                status = TranscriptStatus.PENDING
+        elif kind == "approval.decided":
+            approval = f"Approval {decision_position}" if decision_position is not None else "Approval"
+            text = f"{approval} {'allowed' if row['approved'] else 'denied'}."
         elif kind == "tool.result":
-            if "call_id" in row and "step" in row:
-                self.pending = {key: request for key, request in self.pending.items() if (
-                    request.get("turn_id", self.turn_id), request.get("step"), request.get("call_id"),
-                ) != (turn_id, row["step"], row["call_id"])}
             text = f"{row['tool']} · {row['state']}"
             if row["state"] in ("failed", "stale target"):
                 status = TranscriptStatus.FAILED
-        elif kind == "recovery.blocked" and row.get("state") == "provider_outcome_unknown":
+        elif not historical and kind == "recovery.blocked" and row.get("state") == "provider_outcome_unknown":
             text = "Model request unsettled · enter /recovery to inspect it"
-        elif kind == "recovery.blocked" and row.get("state") == "outcome_unknown":
+        elif not historical and kind == "recovery.blocked" and row.get("state") == "outcome_unknown":
             text = "Unconfirmed operation · enter /archive-review to inspect the verified history"
         else:
             text = _SYSTEM_ROWS[kind]
         timestamp = int(datetime.fromisoformat(row["at"]).timestamp() * 1000)
-        self.model.append_block(role, text, timestamp, status)
+        model.append_block(role, text, timestamp, status)
         if kind == "turn.closed":
             for notice in recorded_reply_notices(row):
-                self.model.append_block(TranscriptRole.SYSTEM, notice, timestamp)
+                model.append_block(TranscriptRole.SYSTEM, notice, timestamp)
 
     def _sync_approval_notices(self):
         for position in self.approval_notices.keys() - self.pending.keys():
@@ -243,10 +260,22 @@ class TurnObserver:
             if notice is not None:
                 self.approval_notices[position] = notice
 
-    def _pages(self, client):
+    def _pages(self, client, after, through, *, follow):
+        options = {"follow": follow, "include_tool_text": True, "limit": TRANSCRIPT_WINDOW_LIMIT}
         if self.conversation:
-            return client.conversation_pages(self.turn_id, after_position=self.cursor, follow=True, include_tool_text=True)
-        return client.transcript_pages(self.turn_id, after_seq=self.cursor, follow=True, include_tool_text=True)
+            return client.conversation_pages(self.turn_id, after_position=after, through_position=through, **options)
+        return client.transcript_pages(self.turn_id, after_seq=after, through_seq=through, **options)
+
+    async def _open_transcript(self, client):
+        if self.opened_transcript:
+            return
+        if "transcript.window" in client.hello["capabilities"]:
+            window = await client.transcript_window(self.turn_id, conversation=self.conversation)
+            self.cursor, self.opening_through = window["after"], window["through"]
+            self.pending.update((row.get("position", row["seq"]), row) for row in window["pending_approvals"])
+            if self.cursor:
+                self.model.append_block(TranscriptRole.SYSTEM, "Earlier transcript available · /history", 0)
+        self.opened_transcript = True
 
     async def _follow(self):
         method = "conversation.transcript" if self.conversation else "session.transcript"
@@ -274,14 +303,17 @@ class TurnObserver:
                         hint = hint.replace("Ctrl+Q", "/artifacts · Ctrl+Q")
                     if "job.list" in methods:
                         hint = hint.replace("Ctrl+Q", "/jobs · Ctrl+Q")
+                    hint = hint.replace("/notices", "/history · /notices")
                     self.help.set_text(hint)
+                    await self._open_transcript(client)
                     while True:
-                        async for page in self._pages(client):
+                        async for page in self._pages(client, self.cursor, self.opening_through, follow=True):
                             for row in page["records"]:
                                 self._record(row)
                             self.cursor = page["next_after"]
                             if page["has_more"]:
                                 continue
+                            self.opening_through = None
                             self._sync_approval_notices()
                             self.ready_position = self.cursor
                             state = page.get("turn_state")
@@ -357,6 +389,9 @@ class TurnObserver:
                 self.client = None
 
     def _interrupt_foreground(self):
+        if self.history_view is not None:
+            asyncio.get_running_loop().call_soon(self._close_history)
+            return True
         if self.approval_view is not None:
             asyncio.get_running_loop().call_soon(self.approval_view.back)
             return True
@@ -394,6 +429,8 @@ class TurnObserver:
                     raise ValueError("Use /notices")
                 if not self.notices.open_history():
                     raise ValueError("Notification history unavailable")
+            elif command == "/history" and not rest:
+                await self._open_history()
             elif command == "/usage":
                 if rest or not self.conversation:
                     raise ValueError("Use /usage when attached with --conversation")
@@ -492,6 +529,37 @@ class TurnObserver:
         report = await self.client.read_conversation_usage(self.turn_id)
         text = format_attached_conversation_usage(report)
         self.model.append_block(TranscriptRole.SYSTEM, text, 0, TranscriptStatus.COMPLETE)
+
+    async def _open_history(self):
+        from wairu.tui.transcript_history import TranscriptHistoryView
+
+        method = "conversation.transcript" if self.conversation else "session.transcript"
+        self._connected(method)
+
+        async def read(after, through):
+            client = self._connected(method)
+            return [row async for page in self._pages(client, after, through, follow=False) for row in page["records"]]
+
+        through = self.ready_position
+        after = max(0, through - TRANSCRIPT_WINDOW_LIMIT)
+        records = await read(after, through)
+        view = TranscriptHistoryView(
+            records, through, read, self._append_record, self._close_history, conversation=self.conversation,
+        )
+        tree = self.surface.tree
+        tree.mount(self.surface, view)
+        self.history_view = view
+        self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.fill()])
+        self.root.set_visibility(Visibility.HIDDEN)
+        tree.focus_manager.request_focus(view.transcript, "transcript-history")
+
+    def _close_history(self):
+        if self.history_view is not None and (tree := self.surface.tree) is not None:
+            self.root.set_visibility(Visibility.VISIBLE)
+            tree.focus_manager.request_focus(self.composer, "close-transcript-history")
+            tree.unmount(self.history_view.identifier)
+            self.surface.set_tracks([Length.fill(), Length.cells(0)])
+            self.history_view = None
 
     async def _open_attempts(self, terms):
         from wairu.sessions.recorded_provider import parse_turn_attempt_options

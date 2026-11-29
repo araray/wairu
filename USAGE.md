@@ -9646,8 +9646,12 @@ wairu turn attach TURN_ID --socket /path/to/host.sock
 ```
 
 The transcript follows committed prompts, approval decisions, tool outcomes
-and the saved final response. On Linux socket hosts, an MCP tool's latest numeric
-progress appears above the composer while the call runs.
+and the saved final response. It opens on the latest 100 committed events with
+current hosts. Enter `/history` to browse a captured transcript. Use `]` for
+older pages, `[` for newer pages, and Esc to return to the live view. Pending
+approvals stay available even when the original request is on an older page.
+On Linux socket hosts, an MCP tool's latest numeric progress appears above the
+composer while the call runs.
 Use `/review` for the only pending approval, or
 `/review SEQUENCE` to choose one. After reading the arguments and any patch
 preview, enter `/allow SEQUENCE` or `/deny SEQUENCE`. A read-only host permits

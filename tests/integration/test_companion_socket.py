@@ -547,3 +547,98 @@ async def test_read_only_swarm_terminal_copies_exact_council_drafts(tmp_path):
                 cwd=workspace, line_input=False,
             )
     assert not (observer_home / ".local/share/wairu/journal").exists()
+
+
+async def test_attachment_pages_older_history_without_replaying_live_controls(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace, home, observer_home = (tmp_path / name for name in ("project", "home", "observer"))
+    workspace.mkdir()
+    observer_home.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    anchor, active, foreign = (uuid4().hex for _ in range(3))
+    request, decided, settled = ("a" * 64, "b" * 64, "c" * 64)
+    secret = "private approval argument marker"
+
+    def add(turn, seq, kind, body, *, key=None):
+        journal.append(stream=turn, workspace=str(workspace if turn != foreign else tmp_path), category="coding",
+                       parent="owner", expected_tail=seq - 1, command=f"{kind}/{seq if key is None else key}",
+                       kind=kind, body=body)
+
+    add(anchor, 1, "turn.opened", {"parent_session": "owner", "display_prompt": "First historical prompt."})
+    add(anchor, 2, "turn.closed", {"response": "First historical answer."})
+    add(foreign, 1, "turn.opened", {"parent_session": "owner", "display_prompt": "Foreign history."})
+    add(active, 1, "turn.opened", {"parent_session": "owner", "display_prompt": "Open turn prompt."})
+    for seq, step, identifier in ((2, 0, request), (3, 1, decided), (4, 2, settled)):
+        add(active, seq, "approval.requested", {"tool": "run_command", "request_id": identifier,
+                                               "call_id": "reused", "step": step, "diff": secret}, key=f"{step}/reused")
+    add(active, 5, "approval.decided", {"request_id": decided, "call_id": "reused", "step": 1, "approved": False},
+        key="1/reused")
+    add(active, 6, "tool.result", {"step": 2, "result": {"call_id": "reused", "tool_name": "run_command",
+                                                        "success": True, "result": {"returncode": 0}}}, key="2/reused")
+    for seq in range(7, 219):
+        add(active, seq, "test.display_omitted", {})
+    add(active, 219, "tool.result", {"step": 3, "result": {"call_id": "different", "tool_name": "recent_marker",
+                                                          "success": True}}, key="3/different")
+
+    launcher = Path(sys.executable).with_name("wairu")
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint, "--read-only", command=(str(launcher), "host")) as process:
+            async with ready_socket(process, endpoint, workspace) as client:
+                exact = await client.transcript_window(active)
+                window = await client.transcript_window(anchor, conversation=True)
+                assert (exact["after"], exact["through"], window["after"], window["through"]) == (119, 219, 121, 221)
+                [exact_approval] = exact["pending_approvals"]
+                [approval] = window["pending_approvals"]
+                assert exact_approval["request_id"] == request and exact_approval["seq"] == 2
+                assert approval == {**exact_approval, "turn_id": active, "position": 4}
+                assert secret not in json.dumps(window)
+                for selected, conversation in ((foreign, True), (foreign, False)):
+                    with pytest.raises(HostError) as error:
+                        await client.transcript_window(selected, conversation=conversation)
+                    assert error.value.error["code"] == "not_found"
+                with pytest.raises(HostError) as error:
+                    await client.transcript_window(anchor, conversation=True, limit=101)
+                assert error.value.error["code"] == "invalid_params"
+
+                def drive():
+                    log = tmp_path / "transcript-pty.log"
+                    cli = [str(launcher), "turn", "attach", anchor, "--socket", str(endpoint), "--conversation"]
+                    env = {**os.environ, "HOME": str(observer_home), "TERM": "xterm-256color"}
+                    with Peer(cli, env, workspace, 25, log) as peer:
+                        peer.terminal(b"Shared host connected")
+                        output = log.read_bytes()
+                        assert b"First historical prompt." not in output
+                        assert b"recent_marker" in output and b"Alt+R or /review 4" in output
+                        peer.send(b"/history\r")
+                        peer.terminal(b"positions 122")
+                        peer.send(b"]")
+                        peer.terminal("22–121".encode())
+                        peer.send(b"]")
+                        peer.terminal(b"First historical prompt.")
+                        add(active, 220, "approval.decided", {"request_id": request, "call_id": "reused", "step": 0,
+                                                               "approved": False}, key="0/reused")
+                        add(active, 221, "turn.closed", {"response": "New live answer."})
+                        peer.send(b"[")
+                        peer.terminal("22–121".encode())
+                        peer.send(b"\x1b")
+                        peer.terminal(b"Approval 4 denied.")
+                        peer.terminal(b"New live answer.")
+                        peer.send(b"/review 4\r")
+                        peer.terminal(b"elect a pending approval")
+                        peer.send(b"\x11")
+                        assert peer.process.wait(timeout=8) == 0
+                    assert secret.encode() not in log.read_bytes()
+
+                await asyncio.to_thread(drive)
+                pages = [page async for page in client.conversation_pages(
+                    anchor, after_position=window["after"], through_position=window["through"], limit=20,
+                )]
+                assert len(pages) == 5 and all(page["through_position"] == 221 for page in pages)
+                assert [row["tool"] for page in pages for row in page["records"]] == ["recent_marker"]
+                final = await client.transcript_window(anchor, conversation=True)
+                assert final["through"] == 223 and final["pending_approvals"] == []
+    assert not (observer_home / ".local/share/wairu/journal").exists()
