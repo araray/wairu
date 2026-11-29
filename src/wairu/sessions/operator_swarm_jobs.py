@@ -84,15 +84,22 @@ def pinned_follow_routes(journal, workspace, submission):
         yield routes[ordinal - 1]
 
 
-def queue_swarm_follow(jobs, worker, instruction, request, *, config_path, expected=None, credential_session=None):
+def queue_swarm_follow(jobs, worker, instruction, request, *, config_path, expected=None, credential_session=None,
+                       verification=None, expected_pin=None, expected_verification=None):
     args = follow_arguments(worker, instruction)
-    budget, submission = bind_operator_follow(jobs.session_journal, jobs.workspace, args, request, expected=expected)
+    budget, submission = bind_operator_follow(
+        jobs.session_journal, jobs.workspace, args, request, expected=expected,
+        expected_pins=[expected_pin] if expected_pin is not None else None, verification=verification,
+    )
+    if expected_verification is not None and submission.verification != expected_verification:
+        raise ValueError("The selected verification changed. Reopen the worker's failed checks.")
 
     def preflight():
         require_detached_credentials(credential_session, lambda: pinned_follow_routes(jobs.session_journal, jobs.workspace, submission))
 
-    return queue_operator_swarm(jobs, args, request, submission, config_path=config_path, budget=budget,
-                                preflight=preflight)
+    receipt = queue_operator_swarm(jobs, args, request, submission, config_path=config_path, budget=budget,
+                                   preflight=preflight)
+    return {**receipt, "budget_id": budget} if verification is not None else receipt
 
 
 def queue_operator_swarm(
@@ -112,6 +119,8 @@ def queue_operator_swarm(
     job_id = contract_digest({"workspace": jobs.workspace, "owner": jobs.owner, "swarm_request": request})[:32]
     if path is None:
         argv.extend((f"--local-job={job_id}", f"--local-owner={jobs.owner}"))
+        if submission.verification:
+            argv.append(f"--local-verification={submission.verification['run']}")
         if route_scopes:
             argv.append("--expected-route-scopes=" + json.dumps(route_scopes, sort_keys=True, separators=(",", ":")))
     else:

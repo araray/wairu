@@ -295,6 +295,7 @@ def run_swarm(
     expected_route_scopes: str | None = typer.Option(None, "--expected-route-scopes", hidden=True),
     local_job: str | None = typer.Option(None, "--local-job", hidden=True),
     local_owner: str | None = typer.Option(None, "--local-owner", hidden=True),
+    local_verification: str | None = typer.Option(None, "--local-verification", hidden=True),
     key_from_dotenv: _KeySource = None,
     trace_dir: _WorkerTraceDir = None,
     trace_http_bodies: _WorkerTraceBodies = None,
@@ -333,7 +334,7 @@ def run_swarm(
                 for name, scope in route_scopes.items()
             )):
                 raise ValueError("Invalid saved provider configuration for the inline swarm launch")
-        if local_job is not None or local_owner is not None:
+        if local_job is not None or local_owner is not None or local_verification is not None:
             if (manifest is not None or preset is not None or code_index is not None or changes is not None
                     or member_timeout is not None or stream or task or item
                     or not all((local_job, local_owner, request_id, expected_submission))):
@@ -343,8 +344,11 @@ def run_swarm(
             payload = ProcessJobs(journal, workspace, local_owner).swarm_input(local_job, binding=binding)
             args = validate_submission(payload)
             if args.get("resume_agent_ids"):
-                budget, submission = bind_operator_follow(journal, workspace, args, request_id, budget=budget)
+                budget, submission = bind_operator_follow(journal, workspace, args, request_id, budget=budget,
+                                                          verification=local_verification)
             else:
+                if local_verification is not None:
+                    raise ValueError("Verifier feedback requires a saved writable worker")
                 submission = OperatorSubmission.bind(workspace, request_id, args, budget)
             if submission.sha256 != expected_submission:
                 raise ValueError("The inline swarm assignments differ from the original launch")

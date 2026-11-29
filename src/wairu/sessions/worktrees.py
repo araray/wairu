@@ -780,14 +780,23 @@ class Worktrees:
 
     def failed_writer_check(self, assignment, checkpoint, run_id):
         """Prove that a failed check applies to the settled, committed writer result."""
+        [check] = self.failed_writer_checks(assignment, checkpoint, run_id=run_id)
+        return check
+
+    def failed_writer_checks(self, assignment, checkpoint, *, run_id=None):
         with self.coordinator.claim(wait_seconds=10):
             events = self._events(assignment)
             manifest = events[0]["body"]
             if not (profile := manifest.get("verification_profile")):
                 raise ValueError("Verifier feedback requires a pinned profile for the writer's worktree")
             base, head, _, _ = self._committed_submission(manifest, checkpoint)
-            run = failed_check(events, profile, base, head, run_id)
-            return failure_pin(assignment, run), run
+            run_ids = [run_id] if run_id is not None else [
+                check["run"] for check in _profile_verification(events, profile, base, head)["checks"]
+                if check["state"] == "failed"
+            ]
+            return [(failure_pin(assignment, run), run) for run in (
+                failed_check(events, profile, base, head, selected) for selected in run_ids
+            )]
 
     def seal_task_submission(self, binding):
         assignment = binding["assignment"]

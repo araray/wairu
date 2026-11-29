@@ -7864,9 +7864,14 @@ Wairu checks that the receipt belongs to the latest verification round for
 the exact committed worktree and that the checkout matches the writer's
 settled result. The model receives the check name, exit code, and up to
 2 KiB from each recorded output stream. Wairu redacts recognized secrets.
-Select a receipt whose diagnostic output you want to share with that model.
 The roster shows the attached receipt coordinates. Use the same
 `--request-id` to reopen the original submission.
+
+In AVUI, open `/swarm watch BATCH`, select the writer, and press `o` for its
+result. Press `F` for **Failed checks**. Choose a check, preview the output,
+and enter the repair instruction. Enter queues the follow-up on the
+original worker. You can also type `/swarm follow WORKER "INSTRUCTION"
+--verification RUN_ID` in the terminal.
 
 #### Ask a model council to review a worktree
 

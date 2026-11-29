@@ -183,7 +183,7 @@ def _request_id(value):
 
 
 def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential_session=None) -> str:
-    usage = 'Use /swarm follow WORKER "INSTRUCTION" [--request-id UUID].'
+    usage = 'Use /swarm follow WORKER "INSTRUCTION" [--verification RUN_ID] [--request-id UUID].'
     fields = shlex.split(arguments)
     jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
     if not fields or fields[0] == "--before":
@@ -193,11 +193,15 @@ def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential
                 raise ValueError("Use /swarm follow [--before CURSOR].")
             before = int(fields[1])
         return _format_saved_reviewers(saved_reviewer_page(jobs, before=before))
-    if not (len(fields) == 2 or (len(fields) == 4 and fields[2] == "--request-id")):
+    if len(fields) not in (2, 4, 6):
         raise ValueError(usage)
-    request = _request_id(fields[3] if len(fields) == 4 else None)
+    options = dict(zip(fields[2::2], fields[3::2], strict=True))
+    if len(options) != (len(fields) - 2) // 2 or options.keys() - {"--verification", "--request-id"}:
+        raise ValueError(usage)
+    request = _request_id(options.get("--request-id"))
     return _format_launch(queue_swarm_follow(jobs, *fields[:2], request, config_path=config_path,
-                                             credential_session=credential_session))
+                                             credential_session=credential_session,
+                                             verification=options.get("--verification")))
 
 
 def _format_saved_reviewers(page):
@@ -537,6 +541,15 @@ class OperatorSwarmLaunch:
         budget, submission, index = self._bind_follow_up(jobs, args, expected_pins=list(pins.values()))
         self.continued, self.reviewed_sources, self.budget = continued, submission.source_pins, budget
         self.inherited_code_index = index
+
+    def submit_verified_follow_up(self, reviewer, pin, instruction):
+        jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
+        receipt = queue_swarm_follow(
+            jobs, reviewer.pin["agent_id"], instruction, self.request, config_path=self.config_path,
+            credential_session=self.session, verification=pin["run"], expected_pin=reviewer.pin,
+            expected_verification=pin,
+        )
+        return SwarmLaunchReceipt(receipt["batch_id"], receipt.get("job_id"), receipt["budget_id"])
 
     def remove_reviewer(self, worker):
         self.continued.pop(worker)

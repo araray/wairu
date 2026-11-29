@@ -2429,6 +2429,27 @@ class WairuAvui:
                 and (self.inspection is None or self.inspection.done())):
             self.inspection = asyncio.create_task(self._open_roster_follow_up(store, roster, result))
 
+    def _follow_verifier_failure(self, roster, result):
+        if (not self._closing and self._roster_result_is_open(roster, result) and self.swarm_launch_view is None
+                and (self.inspection is None or self.inspection.done())):
+            self.inspection = asyncio.create_task(self._open_verifier_follow_up(roster, result))
+
+    async def _open_verifier_follow_up(self, roster, result):
+        from wairu.repl.swarm_launch import OperatorSwarmLaunch
+        from wairu.sessions.swarm_follow_up import writer_failure_choices
+
+        try:
+            reviewer, choices = await asyncio.to_thread(writer_failure_choices, roster.journal, roster.workspace, result.ref)
+            if not choices:
+                raise ValueError("No failed checks for this writer's current commit")
+            if (not self._closing and self._roster_result_is_open(roster, result)
+                    and roster.surface.visibility is Visibility.VISIBLE):
+                launch = OperatorSwarmLaunch.for_session(self.session, "")
+                self._open_swarm_launch(launch, from_roster=roster, reviewer=reviewer, failed_checks=choices)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if not self._closing and self._roster_result_is_open(roster, result):
+                roster.result_view.show_hint(plain_output(str(exc)))
+
     async def _hold_background_swarm_dispatch(self, store, batch, generation, *, pause):
         from wairu.sessions.swarm_control import set_dispatch_hold
 
@@ -3583,6 +3604,7 @@ class WairuAvui:
     async def _open_swarm_roster(self, args="", *, scope=None, history=None, finding=None):
         from wairu.repl.commands import _escape_terminal_controls
         from wairu.sessions.swarm_retry import foreground_retry_mode
+        from wairu.sessions.swarm_submissions import operator_manifest
         from wairu.sessions.tasks import ConversationTasks
         from wairu.tui.swarm_inspector import SwarmInspector
 
@@ -3603,11 +3625,16 @@ class WairuAvui:
                 scope = active
             owner = self.session._swarm if scope == active else None
             follow = None
+            verifier_follow = None
             hold_dispatch = None
             background_tasks = None
             stage_retry = None
             if owner is None and getattr(self.session, "session_id", None):
                 store = ConversationTasks.for_session(self.session)
+                with suppress(OSError, ValueError, sqlite3.Error):
+                    opening = await asyncio.to_thread(operator_manifest, *scope)
+                    if opening and opening["operator_submission"]["version"] == 4:
+                        verifier_follow = self._follow_verifier_failure
                 with suppress(OSError, sqlite3.Error):
                     if await asyncio.to_thread(store.owns_background_swarm, scope[2]):
                         follow = partial(self._follow_roster_result, store)
@@ -3627,6 +3654,7 @@ class WairuAvui:
                                   stage_result=self._stage_roster_result, review_result=self._review_roster_result,
                                   stage_brief=self._request_roster_brief, review_findings=self._review_roster_findings,
                                   follow_result=follow, hold_background_dispatch=hold_dispatch,
+                                  verifier_follow=verifier_follow,
                                   reuse_roster=self._request_swarm_reuse, background_tasks=background_tasks,
                                   stage_retry=stage_retry, stage_read=self._stage_roster_read)
             await view._update()
@@ -3984,7 +4012,7 @@ class WairuAvui:
             if self.swarm_roster is roster:
                 roster.status.set_text(plain_output(str(exc)))
 
-    def _open_swarm_launch(self, launch, *, from_tasks=None, from_roster=None, reviewer=None):
+    def _open_swarm_launch(self, launch, *, from_tasks=None, from_roster=None, reviewer=None, failed_checks=None):
         from wairu.tui.swarm_launch_view import SwarmLaunchView
 
         if self._closing:
@@ -3993,7 +4021,9 @@ class WairuAvui:
         covered = from_roster.surface if from_roster is not None else from_tasks
         self._mount_view(view, view.editor, covered=covered)
         self.swarm_launch_view = view
-        if reviewer is not None:
+        if failed_checks is not None:
+            view.start_verification_follow_up(reviewer, failed_checks)
+        elif reviewer is not None:
             view.start_follow_up(reviewer)
 
     def _close_swarm_launch(self, view, receipt=None, *, from_tasks=None, from_roster=None):

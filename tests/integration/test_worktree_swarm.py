@@ -182,7 +182,8 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
     assert not script.failures
 
 
-def test_operator_writer_follow_attaches_a_verified_failure(tmp_path):
+@pytest.mark.parametrize("surface", ["cli", "avui"])
+def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatch, surface):
     from benchmarks import replacement as fixture
 
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
@@ -207,6 +208,11 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path):
     profile = tmp_path / "checks.toml"
     profile.write_text('version=1\n[[checks]]\nname="candidate"\ntimeout_seconds=10\n'
                        f'argv={json.dumps([sys.executable, "-B", "-c", checker])}\n')
+    if surface == "avui":
+        pytest.importorskip("avui")
+        with profile.open("a") as stream:
+            stream.write('[[checks]]\nname="second_check"\ntimeout_seconds=10\n'
+                         f'argv={json.dumps([sys.executable, "-B", "-c", checker])}\n')
 
     class Writer:
         def __init__(self):
@@ -246,6 +252,7 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path):
     script = Writer()
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
         config = Path(flags[1])
         config.write_text(config.read_text() + f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n')
         cli = Path(sys.executable).with_name("wairu")
@@ -271,7 +278,7 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path):
         before = run(*verify, "--head", head, status=1)
         older = before["checks"][0]["run"]
         latest = run(*verify, "--head", head, "--round-id", uuid.uuid4().hex, status=1)
-        script.selection = latest["checks"][0]["run"]
+        script.selection = latest["checks"][-1]["run"]
         follow = ("swarm", "follow", agent, "Repair the failed check")
         stale = run(*follow, "--verification", older, status=2)
         assert "stale" in stale and len(script.requests) == 3
@@ -294,17 +301,55 @@ async def advance_round(self, command, kind, body, **kwargs):
 SwarmReceipts.record = advance_round
 main()
 """
-        round_id = uuid.uuid4().hex
-        code, expired, output, error = fixture.invoke(
-            sys.executable, ["-B", "-c", race, *flags[:2], *follow, "--verification", script.selection],
-            {**env, "RACE_ROUND": round_id}, origin, 45,
-        )
-        assert code == 2 and not expired and b"stale" in error and len(script.requests) == 3, (output, error)
-        latest = run(*verify, "--head", head, "--round-id", round_id, status=1)
-        script.selection = latest["checks"][0]["run"]
+        if surface == "cli":
+            round_id = uuid.uuid4().hex
+            code, expired, output, error = fixture.invoke(
+                sys.executable, ["-B", "-c", race, *flags[:2], *follow, "--verification", script.selection],
+                {**env, "RACE_ROUND": round_id}, origin, 45,
+            )
+            assert code == 2 and not expired and b"stale" in error and len(script.requests) == 3, (output, error)
+            latest = run(*verify, "--head", head, "--round-id", round_id, status=1)
+            script.selection = latest["checks"][0]["run"]
+            command = (*follow, "--verification", script.selection, "--request-id", uuid.uuid4().hex)
+            fixed = run(*command)
+        else:
+            from wairu.sessions.journal import SessionJournal
+            from wairu.sessions.process_jobs import ProcessJobs
 
-        command = (*follow, "--verification", script.selection, "--request-id", uuid.uuid4().hex)
-        fixed = run(*command)
+            monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+            from replacement_interactive import Peer
+
+            journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+            jobs = ProcessJobs(journal, origin, "owner")
+            terminal = [str(cli), *flags[:2], "run", "--engine", "lite", "--session", "owner",
+                        "--tui-backend", "avui", "--provider", "deepseek", "--model", fixture.MODEL]
+            with Peer(terminal, env, origin, 90, tmp_path / "verify-follow.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(f"/swarm watch {opened['batch_id']}\r".encode())
+                peer.terminal(b"o Result")
+                peer.send(b"\x1b[Bo")
+                peer.terminal(b"F Failed checks")
+                peer.send(b"F")
+                peer.terminal(b"Failed checks for the committed")
+                peer.terminal(b"second_check")
+                assert not jobs.list() and len(script.requests) == 3
+                peer.send(b"\x1b[B\r")
+                peer.terminal(b"Repair second_check")
+                peer.terminal(b"[REDACTED]")
+                peer.terminal(b"sends check and instruction")
+                assert not jobs.list() and len(script.requests) == 3
+                peer.send(b"Repair the failed check\r")
+                peer.terminal(b"Follow-up queued")
+                [job] = jobs.list()
+                with jobs.journal.transaction() as db:
+                    argv = json.loads(db.execute("SELECT argv FROM local_jobs WHERE id=?", (job["id"],)).fetchone()[0])
+                request = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--request-id="))
+            deadline = time.monotonic() + 40
+            while jobs.inspect(job["id"])["state"] in {"queued", "running"}:
+                assert time.monotonic() < deadline
+                time.sleep(0.05)
+            fixed = run("swarm", "status", job["swarm_batch"])
+            command = (*follow, "--verification", script.selection, "--request-id", request)
         assert fixed["state"] == "completed" and fixed["members"][0]["agent_id"] == agent
         assert fixed["verification_feedback"]["head"] == head and fixed["verification_feedback"]["run"] == script.selection
         assert secret not in json.dumps(fixed) and "The committed text should be verified" not in json.dumps(fixed)

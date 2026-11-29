@@ -142,7 +142,7 @@ class _InspectorSurface(Stack):
 
 class _WorkerResultView(Stack):
     def __init__(self, page, refs, *, edits=False, predecessor=False, stage=False, review=False, follow=False,
-                 timeline=False, review_label="v Council"):
+                 verifier_follow=False, timeline=False, review_label="v Council"):
         self.refs = refs
         self.edits = edits
         self.predecessor = predecessor
@@ -150,6 +150,7 @@ class _WorkerResultView(Stack):
         self.review = review
         self.review_label = review_label
         self.follow = follow
+        self.verifier_follow = verifier_follow
         self.timeline = timeline
         self.title = Label("")
         self.text = TextView(
@@ -179,6 +180,7 @@ class _WorkerResultView(Stack):
                  "a Draft page" if completed and self.stage else "",
                  self.review_label if completed and self.review else "",
                  "f Follow up" if self.can_follow else "",
+                 "F Failed checks" if completed and self.verifier_follow else "",
                  "t Timeline" if self.timeline else "",
                  "b Compare predecessor" if self.predecessor else "", "Esc roster"]
         self.hint.set_text(" · ".join(filter(None, hints)))
@@ -192,7 +194,7 @@ class SwarmInspector(AgentTaskActionService):
     def __init__(self, journal: SessionJournal | None, workspace: str, batch: str, *, socket_path=None, backend=None,
                  close=None, owner=None, close_label="Esc chat", stage_comparison=None, review_comparison=None,
                  stage_result=None, review_result=None, stage_brief=None, review_findings=None, follow_result=None,
-                 hold_background_dispatch=None, reuse_roster=None, background_tasks=None, stage_retry=None,
+                 verifier_follow=None, hold_background_dispatch=None, reuse_roster=None, background_tasks=None, stage_retry=None,
                  stage_read=None):
         self.journal = journal
         self.workspace = workspace
@@ -210,6 +212,7 @@ class SwarmInspector(AgentTaskActionService):
         self.stage_result = stage_result
         self.review_result = review_result or (self._copy_result_council if close is None else None)
         self.follow_result = follow_result
+        self.verifier_follow = verifier_follow
         self.stage_brief = stage_brief
         self.review_findings = review_findings or (self._copy_roster_council if close is None else None)
         self.reuse_roster = reuse_roster
@@ -766,6 +769,8 @@ class SwarmInspector(AgentTaskActionService):
                 asyncio.get_running_loop().call_soon(self.review_result, self, view.page)
             elif key == "f" and view.can_follow:
                 asyncio.get_running_loop().call_soon(self.follow_result, self, view.page)
+            elif key == "F" and view.verifier_follow and view.page.state == "completed":
+                asyncio.get_running_loop().call_soon(self.verifier_follow, self, view.page)
             elif key == "p" and view.edits:
                 self._request_diff(view.page.ref)
             elif key == "b" and view.predecessor:
@@ -1040,6 +1045,7 @@ class SwarmInspector(AgentTaskActionService):
                 if result.ref == view.page.ref and result.count != view.page.count:
                     raise ValueError("The host returned a different page count for this result.")
                 view.review = can_review
+                view.verifier_follow = self.verifier_follow is not None and self._has_edits(ref)
                 view.show(result)
                 return
             if self.tree_view is not None or self.diff_view is not None:
@@ -1056,6 +1062,7 @@ class SwarmInspector(AgentTaskActionService):
                                      edits=self._permits(SWARM_DIFF_READ) and self._has_edits(ref),
                                      predecessor=predecessor, stage=self.stage_result is not None,
                                      review=can_review, follow=self.follow_result is not None,
+                                     verifier_follow=self.verifier_follow is not None and self._has_edits(ref),
                                      timeline=self._permits(_TIMELINE),
                                      review_label="v Copy council draft" if self.review_result == self._copy_result_council
                                      else "v Council")
