@@ -138,6 +138,8 @@ def format_swarm_progress(roster: dict) -> str:
         pending = state in {"started", "queued", "saved tool request", "stop_requested"}
         if pending and member.get("generation", 1) != generation:
             state = "unconfirmed"
+        elif state == "started" and roster.get("state", "open") != "open":
+            state = "saved tool request" if member.get("dispatch_state") == SAVED_TOOL_REQUEST else "unconfirmed"
         elif state == "started" and member.get("ordinal") in activity:
             phase, _ = activity[member["ordinal"]]
             if phase != "request active":
@@ -147,6 +149,8 @@ def format_swarm_progress(roster: dict) -> str:
         states[state] += 1
     title = "Swarm" if generation == 1 else f"Swarm g{generation}"
     parts = [title, f"{states['completed']}/{len(members)} completed"]
+    if roster.get("state") == "timed_out":
+        parts.append("generation deadline reached")
     if roster.get("dispatch_paused_at") is not None:
         parts.append("dispatch paused")
     for count, label in (

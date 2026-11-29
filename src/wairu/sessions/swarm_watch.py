@@ -199,6 +199,8 @@ def format_swarm_watch(snapshot):
         lines.append("Roster advanced during the observation")
     for member in snapshot["members"]:
         label = f"  Member {member['member']} · g{member['generation']} · {member['state']}"
+        if member["state"] == "started" and snapshot["state"] != "open":
+            label += " · result unconfirmed"
         if "stop_requested_at" in member:
             requested = datetime.fromtimestamp(member["stop_requested_at"], timezone.utc).isoformat(timespec="milliseconds")
             label += f" · stop requested at {requested}"

@@ -187,6 +187,9 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
 
         original = observations(frames, replayed=False)
         if profile == "deadline":
+            from wairu.sessions.swarm_view import format_swarm_progress
+            from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
+
             assert frames[-1]["status"] == "unsettled" and frames[-1]["state"] == "swarm_pending"
             assert not any(row["type"] == "tool.settled" and row["name"] == "agent_swarm" for row in frames)
             [closed] = [row for row in original if row["type"] == "swarm.batch.closed"]
@@ -194,6 +197,9 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
             before = read_swarm(journal, str(workspace), batch, include_result_sequences=True)
             assert not before.get("coding_result_sealed")
             assert [row["state"] for row in before["members"]] == ["completed", "started", "started"]
+            assert format_swarm_progress(before) == "Swarm · 1/3 completed · generation deadline reached · 2 unconfirmed"
+            watch = format_swarm_watch(swarm_watch_snapshot(journal, str(workspace), batch))
+            assert "timed_out · coordinator idle" in watch and watch.count("result unconfirmed") == 2
             assert script.ready.is_set() and len(script.requests) == 7 and not script.failures
             recovery = read_swarm_recovery(journal, str(workspace), batch)
             [choice] = recovery["choices"]
