@@ -36,7 +36,7 @@ SOURCES = {
     "avui": Source("3fa7bcfd22bc9395f2cd7edfa221a3b5587a21d0", "python"),
     "confy": Source("0a58bd81b7a019e9a152cd01fe59bdd15c7e5333"),
     "grimoire": Source("f140f596e30f568f9b7987edfdd51d7a072e7bcd"),
-    "llmcore": Source("994d17e3e0d61447c13b1a9e02902e61f82f8f37",
+    "llmcore": Source("ca6cd7e28d60af9186bb0ff137e35cfce2a0fc0d",
                       extras="anthropic,chromadb,kimi,openai,openrouter,sandbox-docker"),
     "semantiscan": Source("749e694b86af02d4601b15eb3875769422edc5ad"),
     "wairu": Source("HEAD", extras="acp,index-evidence,mcp"),
@@ -342,17 +342,6 @@ def _source_tree(repository: Path, source: Source, output: Path) -> str:
     return revision
 
 
-def _patch_llmcore(source: Path, wairu_source: Path) -> str | None:
-    patches = sorted((wairu_source / "deploy/patches").glob("llmcore-*.patch"))
-    if not patches:
-        return None
-    digest = hashlib.sha256()
-    for patch in patches:
-        _run(["git", "apply", "--whitespace=error-all", patch], cwd=source)
-        digest.update(patch.read_bytes())
-    return digest.hexdigest()
-
-
 def build(repositories: Path, destination: Path, python: str, wairu_ref: str) -> dict:
     if destination.exists() or destination.is_symlink():
         raise ValueError("Choose a new bundle directory")
@@ -400,7 +389,6 @@ def build(repositories: Path, destination: Path, python: str, wairu_ref: str) ->
         }.items():
             path = scratch / name
             commit = wairu_commit if name == "wairu" else _source_tree(repositories / name, source, path)
-            patch_digest = _patch_llmcore(path, scratch / "wairu") if name == "llmcore" else None
             output = scratch / f"build-{name}"
             _uv("build", "--wheel", "--python", interpreter, "--out-dir", output, path, cwd=scratch)
             (built,) = output.glob("*.whl")
@@ -414,7 +402,6 @@ def build(repositories: Path, destination: Path, python: str, wairu_ref: str) ->
                 "commit": commit,
                 "wheel": wheel.name,
                 "extras": source.extras.split(",") if source.extras else [],
-                **({"patch_sha256": patch_digest} if patch_digest else {}),
             }
         _run(
             [

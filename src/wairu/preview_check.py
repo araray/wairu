@@ -65,6 +65,48 @@ def _tool_proposal_validation() -> bool:
     )
 
 
+def _recorded_openrouter_trailer() -> bool:
+    from llmcore.providers.openrouter_provider import OpenRouterProvider
+    from llmcore.sessions.completion import NativeStreamEvidence
+
+    evidence = NativeStreamEvidence(
+        allow_tools=False, allow_usage_trailer=OpenRouterProvider.supports_usage_trailer_replay,
+    )
+    envelope = {"id": "preview", "model": "preview/model"}
+    replay = {"replay_reasoning_details": [{"type": "reasoning.encrypted", "data": "fixture"}]}
+    terminal = {**envelope, "choices": [{"delta": replay, "finish_reason": "stop"}]}
+    trailer = {**envelope, "choices": [{"delta": replay, "finish_reason": None}]}
+    return (
+        evidence.observe(terminal, "")
+        and not evidence.observe(trailer, "", reported_usage=True)
+        and evidence.require_terminal() == ("stop", None)
+    )
+
+
+def _recorded_tool_cutoff() -> bool:
+    from llmcore.api import LLMCore
+    from llmcore.sessions.completion import NativeStreamEvidence
+
+    if "accept_truncated_tool_stream" not in signature(LLMCore.chat).parameters:
+        return False
+    evidence = NativeStreamEvidence(allow_tools=True)
+    partial = {"index": 0, "id": "preview", "type": "function",
+               "function": {"name": "read_file", "arguments": "{"}}
+    evidence.observe({"choices": [{"delta": {"tool_calls": [partial]}}]}, "")
+    evidence.observe({"choices": [{"delta": {}, "finish_reason": "length"}]}, "")
+    return evidence.require_terminal(accept_truncated_tools=True) == ("length", None) and evidence.truncated_tools
+
+
+def _recorded_request_observers() -> bool:
+    from llmcore.routing.context_manifest import AttemptContextPolicy, capture_context_packing
+
+    policy = AttemptContextPolicy(
+        b"0" * 32, capture_preparation=True, http_observer=lambda _: None,
+        http_progress_observer=lambda _: None, stream_activity_observer=lambda _: None,
+    )
+    return policy.capture_preparation and callable(capture_context_packing)
+
+
 def _terminal() -> bool:
     from avui.backend import HeadlessBackend, HeadlessConfig
     from avui.geometry import Size
@@ -178,6 +220,9 @@ def preview_report() -> dict:
             ("guarded_chat", _guarded_chat),
             ("native_openai_sdk", _native_sdk),
             ("native_tool_proposal_validation", _tool_proposal_validation),
+            ("recorded_openrouter_trailer", _recorded_openrouter_trailer),
+            ("recorded_tool_cutoff", _recorded_tool_cutoff),
+            ("recorded_request_observers", _recorded_request_observers),
             ("avui_workflow", _terminal),
             ("exact_index_apis", _indexed_evidence),
             ("mcp_sdk", _mcp),
