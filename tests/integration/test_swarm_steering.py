@@ -6,6 +6,7 @@ import json
 import multiprocessing
 import os
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -97,6 +98,10 @@ async def test_owner_steers_the_selected_review_and_returns_to_the_chat_draft(tm
         view = host.swarm_roster
         keypress("Down")
         await wait_for(lambda: view.graph.selected_node.task_id == f"{view.batch}/1")
+        discarded = await view._action("swarm.steer.member", {"generation": 1, "member": 1, "text": "Discard me"})
+        view.composer.set_text(f"/withdraw 1 1 {discarded['sequence']}")
+        assert view.composer.submit()
+        await wait_for(lambda: "Withdrew message" in backend.plain_text() and not view.composer.value)
         type_text("m")
         await wait_for(lambda: view.composer.value == "1 1 ")
         with pytest.raises(ValueError, match="generation changed"):
@@ -112,7 +117,7 @@ async def test_owner_steers_the_selected_review_and_returns_to_the_chat_draft(tm
         assert session.result["ok"]
         assert received == ["alpha-read"]
         roster = read_swarm(swarm.journal, str(tmp_path), view.batch)
-        assert [row["state"] for row in roster["members"][0]["messages"]] == ["delivered"]
+        assert [row["state"] for row in roster["members"][0]["messages"]] == ["withdrawn", "delivered"]
         assert "messages" not in roster["members"][1]
     finally:
         release.set()
@@ -340,6 +345,13 @@ async def test_operator_steers_stable_worker_after_transfer_and_reopens_original
             with pytest.raises(HostError) as conflict:
                 await companion.call("swarm.steer", **{**message, "target": previous["target"]})
             assert conflict.value.error["code"] == "conflict"
+            discard = await companion.call("swarm.steer", **{**message, "message_id": "discard", "text": "Ignore me"})
+            withdrawal = {
+                "batch_id": address["batch_id"], "member": 1, "generation": 1, "sequence": discard["sequence"],
+            }
+            cancelled = await companion.call("swarm.steer.withdraw", **withdrawal)
+            assert cancelled["state"] == "withdrawn"
+            assert cancelled == await companion.call("swarm.steer.withdraw", **withdrawal)
             receipt = await companion.call("swarm.steer", **message)
         assert receipt == await cli(*args)
         queued = await cli("worker-message", worker, "check", "--parent", "parent")
@@ -362,10 +374,17 @@ async def test_operator_steers_stable_worker_after_transfer_and_reopens_original
         found = await cli("worker-message", worker, "check", "--parent", "parent")
         assert found["state"] == "delivered" and found["target"] == address["target"]
         async with connect_host(tmp_path, command=COMMAND, read_only=True) as companion:
+            assert "swarm.steer.withdraw" not in companion.hello["capabilities"]
+            with pytest.raises(HostError, match="read-only"):
+                await companion.call("swarm.steer.withdraw", **withdrawal)
+            withdrawn = await companion.call("swarm.steer.status", worker_id=worker, message_id="discard")
+            assert withdrawn["state"] == "withdrawn" and withdrawn["withdrawn_generation"] == 1
+            assert "text" not in withdrawn and "Ignore me" not in json.dumps(seen)
             status = await companion.call("swarm.steer.status", worker_id=worker, message_id="check")
             assert status == {key: value for key, value in found.items() if key != "text"}
         roster = read_swarm(journal, workspace, address["batch_id"])
-        [message] = roster["members"][0]["messages"]
+        [withdrawn, message] = roster["members"][0]["messages"]
+        assert withdrawn["state"] == "withdrawn" and withdrawn["attempts"] == []
         assert message["client_message_id"] == "check" and message["worker_id"] == worker
         assert "Use the new reading" not in json.dumps(message)
     finally:
@@ -396,32 +415,23 @@ async def test_cli_steering_across_coordinator_death(tmp_path, monkeypatch, cut)
         assert await asyncio.to_thread(started.wait, 35), process.exitcode
         batch = journal.streams(workspace, "swarm")[0]["id"]
 
-        async def steer(text, token):
-            args = [
-                sys.executable,
-                "-c",
-                "from wairu.cli.main import main; main()",
-                "swarm",
-                "steer",
-                batch,
-                text,
-                "--parent",
-                "parent",
-                "--member",
-                "1",
-                "--generation",
-                "1",
-                "--message-id",
-                token,
+        async def inbox_command(*command):
+            launcher = Path(sys.executable).with_name("wairu-next")
+            entry = [str(launcher)] if launcher.is_file() else [
+                sys.executable, "-c", "from wairu.cli.main import main; main()",
             ]
+            args = [*entry, "swarm", *command, "--parent", "parent", "--member", "1", "--generation", "1"]
             run = await asyncio.create_subprocess_exec(*args, stdout=-1, stderr=-1)
             output, err = await asyncio.wait_for(run.communicate(), 20)
             assert run.returncode == 0, err.decode()
             return json.loads(output)
 
-        first = await steer("First instruction", "first")
-        assert first == await steer("First instruction", "first")
-        second = await steer("Second instruction", "second")
+        discarded = await inbox_command("steer", batch, "Withdraw this direction", "--message-id", "discarded")
+        withdrawal = await inbox_command("withdraw", batch, str(discarded["sequence"]))
+        assert withdrawal["state"] == "withdrawn"
+        first = await inbox_command("steer", batch, "First instruction", "--message-id", "first")
+        assert first == await inbox_command("steer", batch, "First instruction", "--message-id", "first")
+        second = await inbox_command("steer", batch, "Second instruction", "--message-id", "second")
         assert second["sequence"] > first["sequence"]
         if cut != "before_send":
             release.set()
@@ -436,7 +446,7 @@ async def test_cli_steering_across_coordinator_death(tmp_path, monkeypatch, cut)
     try:
         before = read_swarm(journal, workspace, batch)
         messages = before["members"][0]["messages"]
-        assert [m["state"] for m in messages] == [
+        assert [m["state"] for m in messages] == ["withdrawn",
             "unconfirmed" if cut != "before_send" else "queued",
             "queued",
         ]
@@ -470,11 +480,13 @@ async def test_cli_steering_across_coordinator_death(tmp_path, monkeypatch, cut)
         final = read_swarm(journal, workspace, batch)
         assert final["state"] == "completed"
         receipts = final["members"][0]["messages"]
-        assert [r["state"] for r in receipts] == ["delivered", "delivered"]
+        assert [r["state"] for r in receipts] == ["withdrawn", "delivered", "delivered"]
+        assert receipts[0]["attempts"] == [] and receipts[0]["withdrawn_generation"] == 1
         expected = [{"generation": 1, "state": "unconfirmed"}] if cut != "before_send" else []
-        assert receipts[0]["attempts"] == [*expected, {"generation": 3, "state": "delivered"}]
-        assert receipts[1]["attempts"] == [{"generation": 3, "state": "delivered"}]
+        assert receipts[1]["attempts"] == [*expected, {"generation": 3, "state": "delivered"}]
+        assert receipts[2]["attempts"] == [{"generation": 3, "state": "delivered"}]
         sends = [json.loads(line) for line in (tmp_path / "wire.jsonl").read_text().splitlines()]
+        assert "Withdraw this direction" not in json.dumps(sends)
         targeted = [s for s in sends if s["messages"][-1]["content"].endswith("First instruction")]
         assert len(targeted) == (2 if cut != "before_send" else 1)
         assert targeted[0] == targeted[-1]

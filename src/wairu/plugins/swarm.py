@@ -42,7 +42,7 @@ from wairu.sessions.swarm_index import (
     preview_review_index,
     reviewed_index,
 )
-from wairu.sessions.swarm_inbox import WorkerInbox, submit_message
+from wairu.sessions.swarm_inbox import WorkerInbox, submit_message, withdraw_message
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_parent import recorded_swarm_result, require_parent_effect, validate_swarm_scope
 from wairu.sessions.swarm_nested import (
@@ -750,6 +750,14 @@ class LocalSwarm:
                                  receipt.id, ordinal, receipt.generation,
                                  uuid.uuid4().hex if message_id is None else message_id, text)
 
+    def withdraw_active_message(self, generation: int, ordinal: int, sequence: int) -> Awaitable[dict]:
+        if not self.enabled or self._active_batch is None:
+            raise ValueError("No active swarm in this session")
+        receipt, _ = self._active_batch
+        self._require_active_roster(receipt.id, generation)
+        return asyncio.to_thread(withdraw_message, self.journal, receipt.workspace, receipt.parent,
+                                 receipt.id, ordinal, generation, sequence)
+
     def broadcast_active_members(self, text: str) -> Awaitable[dict]:
         if not self.enabled or self._active_batch is None:
             raise ValueError("No active swarm in this session")
@@ -1026,7 +1034,7 @@ class LocalSwarm:
             seen.add(member["agent_id"])
             if member["state"] not in {"completed", "failed"} or member.get("stop_requested_at"):
                 raise ValueError("Only a settled worker with a saved conversation can continue")
-            if any(m["state"] != "delivered" for m in member.get("messages", [])):
+            if any(m["state"] not in ("delivered", "withdrawn") for m in member.get("messages", [])):
                 raise ValueError("Resolve outstanding steering in the original worker before continuing")
             result = member["result"]
             if member.get("worktree"):

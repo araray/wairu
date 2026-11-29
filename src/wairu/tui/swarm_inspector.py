@@ -101,7 +101,8 @@ _READ_PAGE = "swarm.reads"
 _READ_EVIDENCE = "swarm.read.evidence"
 _DISPATCH = "swarm.dispatch.set"
 _STOPS = {"swarm.stop", "swarm.stop.members"}
-_OWNER_ACTIONS = _STOPS | {_DISPATCH, "swarm.steer.member"}
+_WITHDRAW = "swarm.steer.withdraw"
+_OWNER_ACTIONS = _STOPS | {_DISPATCH, "swarm.steer.member", _WITHDRAW}
 _PEER_COMMANDS = {
     "/peer-group-create": ("create_group", ()),
     "/link-peers": ("link", ("sender", "recipient")),
@@ -303,6 +304,8 @@ class SwarmInspector(AgentTaskActionService):
         retry = "/retry GEN CURSOR MEMBER …"
         if view.get("steering") and self._permits("swarm.steer.member"):
             commands.append("GEN MEMBER TEXT")
+        if view.get("steering") and self._permits(_WITHDRAW):
+            commands.append("/withdraw GEN MEMBER SEQUENCE")
         if self.background_tasks is not None or not view.get("steering"):
             retry += " [--retry-unknown]"
         commands.extend(
@@ -409,6 +412,19 @@ class SwarmInspector(AgentTaskActionService):
             target = self.batch
             method = "swarm.broadcast.status"
             params = {"batch_id": self.batch, "broadcast_id": parts[1]}
+        elif parts[:1] == ["/withdraw"]:
+            from wairu.sessions.swarm_inbox import parse_withdrawal
+
+            try:
+                generation, member, sequence = parse_withdrawal(draft.split()[1:])
+                if generation != self.last_roster["generation"]:
+                    raise ValueError("Use the generation displayed in the roster")
+            except ValueError as exc:
+                self._reject(done, str(exc))
+                return
+            target = f"{self.batch}/{member}"
+            method = _WITHDRAW
+            params = {"batch_id": self.batch, "generation": generation, "member": member, "sequence": sequence}
         elif parts[:1] == ["/stop"]:
             generation, *members = draft.split()[1:] or [""]
             all_members = members == ["all"]
@@ -476,7 +492,9 @@ class SwarmInspector(AgentTaskActionService):
             except (ValueError, OSError, sqlite3.Error) as exc:
                 self._reject(done, str(exc))
             else:
-                if "broadcast_id" in receipt:
+                if method == _WITHDRAW:
+                    self.status.set_text(f"Withdrew message {receipt['sequence']} for member {receipt['member']}")
+                elif "broadcast_id" in receipt:
                     self.status.set_text(format_broadcast(receipt))
                 elif method == "swarm.stop.members":
                     self.status.set_text(format_members_stop(receipt).replace("\n", " · "))
@@ -556,6 +574,8 @@ class SwarmInspector(AgentTaskActionService):
         if self.owner is not None and method in _STOPS:
             members = [params["member"]] if method == "swarm.stop" else params["members"]
             return await self.owner.stop_roster_members(self.batch, params["generation"], members)
+        if self.owner is not None and method == _WITHDRAW:
+            return await self.owner.withdraw_active_message(params["generation"], params["member"], params["sequence"])
         field = _COMMAND_IDS.get(method)
         key = json.dumps([method, params], sort_keys=True) if field else None
         if field:

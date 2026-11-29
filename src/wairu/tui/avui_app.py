@@ -1029,6 +1029,7 @@ class WairuAvui:
                 self.inspection = asyncio.create_task(self._inspect_swarm_board(command.split()[2:]))
         elif command.split()[:2] in (
             ["/swarm", "steer"], ["/swarm", "broadcast"], ["/swarm", "revoke-peers"],
+            ["/swarm", "withdraw"],
             ["/swarm", "address"], ["/swarm", "steer-worker"], ["/swarm", "wake-worker"],
             ["/swarm", "revoke-peer-group"], ["/swarm", "revoke-peer-wake"],
         ):
@@ -1037,7 +1038,11 @@ class WairuAvui:
             try:
                 if swarm is None:
                     raise ValueError("Local swarm unavailable")
-                if tokens[1] == "broadcast":
+                if tokens[1] == "withdraw":
+                    from wairu.sessions.swarm_inbox import parse_withdrawal
+
+                    request = swarm.withdraw_active_message(*parse_withdrawal(command.split()[2:]))
+                elif tokens[1] == "broadcast":
                     payload = command.split(maxsplit=2)
                     if len(payload) != 3:
                         raise ValueError("Usage: /swarm broadcast TEXT")
@@ -3252,7 +3257,9 @@ class WairuAvui:
             self._append(TranscriptRole.SYSTEM, str(exc), TranscriptStatus.FAILED)
             done(False, str(exc))
             return
-        if "broadcast_id" in receipt:
+        if receipt.get("state") == "withdrawn":
+            text = f"Withdrew message {receipt['sequence']} for member {receipt['member']}."
+        elif "broadcast_id" in receipt:
             text = format_broadcast(receipt)
         elif receipt.get("peer_messages") == "revoked":
             text = f"Peer messaging revoked for generation {receipt['generation']}."

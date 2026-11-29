@@ -127,7 +127,8 @@ def read_worker_message(journal, workspace, parent, worker, message_id):
     )
     if delivery is None:
         raise ValueError("Addressed message delivery receipt is unavailable")
-    return {**receipt, "text": row["text"], "state": delivery["state"], "attempts": delivery["attempts"]}
+    return {**receipt, "text": row["text"], "state": delivery["state"], "attempts": delivery["attempts"],
+            **({"withdrawn_generation": delivery["withdrawn_generation"]} if delivery["state"] == "withdrawn" else {})}
 
 
 def read_worker_messages(journal, workspace, parent, worker, *, before=None):

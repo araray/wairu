@@ -31,7 +31,7 @@ def can_follow_review(row):
             and bool((row.get("result") or {}).get("transcript"))
             and (not row.get("worktree") or bool(row["result"].get("worktree_checkpoint")))
             and not row.get("continued_as") and not row.get("stop_requested_at")
-            and all(message["state"] == "delivered" for message in row.get("messages", ())))
+            and all(message["state"] in ("delivered", "withdrawn") for message in row.get("messages", ())))
 
 
 def saved_reviewer(member) -> SavedReviewer:

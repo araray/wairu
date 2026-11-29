@@ -29,7 +29,7 @@ from wairu.sessions.swarm_follow_up import (
     follow_reader_grants,
     follow_review_index,
 )
-from wairu.sessions.swarm_inbox import read_message, submit_message
+from wairu.sessions.swarm_inbox import read_message, submit_message, withdraw_message
 from wairu.sessions.swarm_peer_groups import (
     create_peer_group,
     link_peer_workers,
@@ -929,6 +929,23 @@ def steer(
             uuid.uuid4().hex if message_id is None else message_id,
             text,
         )
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(receipt))
+
+
+@app.command("withdraw")
+def withdraw(
+    batch_id: str,
+    sequence: int = typer.Argument(..., min=1),
+    member: int = typer.Option(..., min=1),
+    generation: int = typer.Option(..., min=1),
+    parent: str = typer.Option(..., help="Parent session ID from swarm status."),
+) -> None:
+    """Withdraw a queued instruction by its receipt sequence and reviewed worker position."""
+    try:
+        receipt = withdraw_message(default_journal(), str(Path.cwd().resolve()), parent,
+                                   batch_id, member, generation, sequence)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(receipt))

@@ -160,7 +160,7 @@ from wairu.sessions.resilience import RetryPolicy, retry_call
 from wairu.sessions.response_schema import AnswerCheck, ResponseSchema
 from wairu.sessions.spending import BudgetGuard, require_guarded_chat
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
-from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
+from wairu.sessions.swarm_inbox import QueuedInstructionWithdrawn, SteeringError, WorkerInbox
 from wairu.sessions.swarm_job_notices import notice_tip, review_notice_guidance, select_review_notices
 from wairu.sessions.swarm_parent import recorded_swarm_result, swarm_effect
 from wairu.sessions.swarm_peers import PeerMessenger
@@ -2982,7 +2982,7 @@ class ToolDispatcher:
                 if receipts and receipts.tracks_file_instructions:
                     guidance = await self._prepare_file_guidance(receipts, _round, tool_entries)
                 steered = None
-                if worker_inbox and not worker_turn:
+                while worker_inbox and not worker_turn:
                     try:
                         steered = await worker_inbox.prepare(
                             self._llmcore, self._session_id, system_prompt, request_text,
@@ -2992,18 +2992,21 @@ class ToolDispatcher:
                             **({"required_tool_result_ids": request_options["required_tool_result_ids"]}
                                if "required_tool_result_ids" in request_options else {}),
                         )
+                    except QueuedInstructionWithdrawn:
+                        continue
                     except StopBeforeDispatch:
                         raise asyncio.CancelledError(MEMBER_STOP) from None
                     except Exception as exc:
                         raise SteeringError(f"Cannot deliver worker instruction: {exc}") from exc
-                    if steered:
-                        request_text, self._member_route, self._session_id, required = steered
-                        # The working fork already contains this round's complete tool group.
-                        request_options.pop("extra_messages", None)
-                        request_options.pop("window_record_text", None)
-                        request_options.pop("required_tool_result_ids", None)
-                        if required:
-                            request_options["required_tool_result_ids"] = required
+                    break
+                if steered:
+                    request_text, self._member_route, self._session_id, required = steered
+                    # The working fork already contains this round's complete tool group.
+                    request_options.pop("extra_messages", None)
+                    request_options.pop("window_record_text", None)
+                    request_options.pop("required_tool_result_ids", None)
+                    if required:
+                        request_options["required_tool_result_ids"] = required
                 guard = self._spend_guard if steered else None
                 admissions = guard.admissions if guard else None
                 self._observe_result_ids = tuple(pending_reads)
@@ -3776,7 +3779,7 @@ class ToolDispatcher:
                     **receipts.question_markers,
                     **({"before_insert": bind} if bind is not None else {}),
                 )
-            except SteeringAdvanced:
+            except (SteeringAdvanced, QueuedInstructionWithdrawn):
                 continue
             try:
                 with (

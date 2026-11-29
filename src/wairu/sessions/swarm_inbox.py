@@ -161,6 +161,7 @@ def read_message(
     selector = "m.seq" if sequence is not None else "m.message_id"
     value = sequence if sequence is not None else message_id
     with journal.transaction() as db:
+        db.execute("BEGIN")
         _scope(db, workspace, parent, batch)
         fields, join = _cross_peer_fields(db)
         broadcast_fields, broadcast_join = _broadcast_fields(db)
@@ -178,9 +179,75 @@ def read_message(
             "generation": row["origin"],
             "message_id": row["message_id"],
             "text": row["text"],
+            "delivery": message_delivery_summary(db, row["seq"]),
             **_broadcast_ref(row),
             **message_source(row),
         }
+
+
+class QueuedInstructionWithdrawn(ValueError):
+    """A withdrawal committed while the worker was preparing its next request."""
+
+
+def _has_withdrawals(db):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_message_withdrawals'"
+    ).fetchone() is not None
+
+
+def withdrawal_generation(db, sequence):
+    if not _has_withdrawals(db):
+        return None
+    row = db.execute("SELECT generation FROM swarm_message_withdrawals WHERE message=?", (sequence,)).fetchone()
+    return row["generation"] if row else None
+
+
+def parse_withdrawal(values):
+    if len(values) != 3 or any(
+        not value.isascii() or not value.isdecimal() or len(value) > 19 for value in values
+    ):
+        raise ValueError("Enter the reviewed generation, member and inbox sequence")
+    generation, member, sequence = map(int, values)
+    if not 1 <= member <= 128 or not all(1 <= value <= 2**63 - 1 for value in (generation, sequence)):
+        raise ValueError("Invalid generation, member or inbox sequence")
+    return generation, member, sequence
+
+
+def withdraw_message(journal, workspace, parent, batch, member, generation, sequence):
+    """Withdraw a queued operator instruction before its first dispatch checkpoint."""
+    if not all(type(value) is int and 1 <= value <= 2**63 - 1 for value in (member, generation, sequence)):
+        raise ValueError("Member, generation and sequence must be positive integers")
+    with journal.transaction(write=True) as db:
+        admission = _scope(db, workspace, parent, batch)
+        fields, join = _cross_peer_fields(db)
+        row = db.execute(
+            f"SELECT m.*{fields} FROM swarm_messages m {join} WHERE m.batch=? AND m.member=? AND m.seq=?",
+            (batch, member, sequence),
+        ).fetchone()
+        if row is None:
+            raise ValueError("Unknown message for this swarm member")
+        prior = withdrawal_generation(db, sequence)
+        if prior != generation:
+            if prior is not None:
+                raise ValueError("This instruction was withdrawn in a different generation")
+            if admission["generation"] != generation:
+                raise ValueError(f"Stale generation. This swarm is on generation {admission['generation']}")
+            require_nested_message_target(db, journal, batch)
+            if message_source(row) or (
+                has_wakes(db) and db.execute("SELECT 1 FROM swarm_wakes WHERE message=?", (sequence,)).fetchone()
+            ):
+                raise ValueError("Choose a queued operator instruction")
+            if db.execute("SELECT 1 FROM swarm_deliveries WHERE message=?", (sequence,)).fetchone():
+                raise ValueError("The instruction is already bound to a model request")
+            db.execute("""CREATE TABLE IF NOT EXISTS swarm_message_withdrawals (
+                message INTEGER PRIMARY KEY REFERENCES swarm_messages(seq), generation INTEGER NOT NULL)""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS prevent_withdrawn_swarm_delivery
+                BEFORE INSERT ON swarm_deliveries
+                WHEN EXISTS(SELECT 1 FROM swarm_message_withdrawals WHERE message=NEW.message)
+                BEGIN SELECT RAISE(ABORT,'This worker instruction was withdrawn'); END""")
+            db.execute("INSERT INTO swarm_message_withdrawals VALUES(?,?)", (sequence, generation))
+    return {"batch_id": batch, "member": member, "generation": generation,
+            "sequence": sequence, "state": "withdrawn"}
 
 
 def message_source(row):
@@ -230,7 +297,9 @@ def message_delivery_summary(db, sequence):
         (sequence,),
     ).fetchone()
     if latest is None:
-        return {"state": "queued"}
+        generation = withdrawal_generation(db, sequence)
+        return ({"state": "withdrawn", "withdrawn_generation": generation} if generation is not None
+                else {"state": "queued"})
     confirmed = db.execute(
         """SELECT MAX(generation) FROM swarm_deliveries
            WHERE message=? AND delivered=1 AND NOT coalesce(json_extract(checkpoint,'$.budget_denied'),0)""",
@@ -249,6 +318,7 @@ def message_delivery_summary(db, sequence):
 def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dict[int, list[dict]]:
     """Public projection omits input text and the provider-context checkpoint."""
     with journal.transaction() as db:
+        db.execute("BEGIN")
         has_sender = any(
             r["name"] == "peer_sender" for r in db.execute("PRAGMA table_info(swarm_messages)")
         )
@@ -261,13 +331,16 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
         wakes = has_wakes(db)
         wake_fields = ",w.id AS wake_id,w.client_id AS wake_client" if wakes else ""
         wake_join = "LEFT JOIN swarm_wakes w ON w.message=m.seq" if wakes else ""
+        withdrawals = _has_withdrawals(db)
+        withdrawal_field = "x.generation" if withdrawals else "NULL"
+        withdrawal_join = "LEFT JOIN swarm_message_withdrawals x ON x.message=m.seq" if withdrawals else ""
         rows = db.execute(
             f"""SELECT {sender} AS peer_sender,m.seq,m.member,m.origin,m.message_id,d.generation,d.delivered,
             {address_fields},json_extract(d.checkpoint,'$.budget_denied') AS budget_denied
-            {cross_fields}{wake_fields}{broadcast_fields}
+            ,{withdrawal_field} AS withdrawn_generation{cross_fields}{wake_fields}{broadcast_fields}
             FROM swarm_messages m
             JOIN streams s ON s.id=m.batch LEFT JOIN swarm_deliveries d ON d.message=m.seq
-            {address_join} {cross_join} {wake_join} {broadcast_join}
+            {address_join} {cross_join} {wake_join} {broadcast_join} {withdrawal_join}
             WHERE m.batch=? AND s.workspace=? AND s.category='swarm' ORDER BY m.seq,d.generation""",
             (batch, workspace),
         )
@@ -290,7 +363,8 @@ def message_receipts(journal: SessionJournal, workspace: str, batch: str) -> dic
                         **_broadcast_ref(row),
                         **message_source(row),
                         "attempts": [],
-                        "state": "queued",
+                        **({"state": "withdrawn", "withdrawn_generation": row["withdrawn_generation"]}
+                           if row["withdrawn_generation"] is not None else {"state": "queued"}),
                     }
                 )
             if row["generation"] is not None:
@@ -362,6 +436,18 @@ class SteeringError(ValueError):
     """A worker cannot safely dispatch an accepted instruction."""
 
 
+def next_queued_message(db, batch, member):
+    fields, join = _cross_peer_fields(db)
+    withdrawal = ("AND NOT EXISTS(SELECT 1 FROM swarm_message_withdrawals x WHERE x.message=m.seq)"
+                  if _has_withdrawals(db) else "")
+    return db.execute(
+        f"""SELECT m.*{fields} FROM swarm_messages m {join} WHERE m.batch=? AND m.member=?
+            AND NOT EXISTS(SELECT 1 FROM swarm_deliveries d WHERE d.message=m.seq)
+            {withdrawal} ORDER BY m.seq LIMIT 1""",
+        (batch, member),
+    ).fetchone()
+
+
 class WorkerInbox:
     """One original member ordinal in one coordinator generation.
 
@@ -385,20 +471,11 @@ class WorkerInbox:
     def checkpoint(self) -> dict | None:
         return self.replay[1] if self.replay else None
 
-    def _next(self, db):
-        fields, join = _cross_peer_fields(db)
-        return db.execute(
-            f"""SELECT m.*{fields} FROM swarm_messages m {join} WHERE m.batch=? AND m.member=?
-            AND NOT EXISTS(SELECT 1 FROM swarm_deliveries d WHERE d.message=m.seq)
-            ORDER BY m.seq LIMIT 1""",
-            (self.batch, self.member),
-        ).fetchone()
-
     def close_if_empty(self) -> bool:
         with self.journal.transaction(write=True) as db:
             if _stopped(db, self.batch, self.member, self.generation):
                 raise StopBeforeDispatch
-            if self._next(db):
+            if next_queued_message(db, self.batch, self.member):
                 return False
             db.execute(
                 "INSERT OR IGNORE INTO swarm_inbox_closed VALUES(?,?,?)",
@@ -411,6 +488,8 @@ class WorkerInbox:
             admission = _scope(db, self.workspace, self.parent, self.batch)
             _active(db, self.batch, self.member, self.generation, admission, dispatch=True)
             sequences = checkpoint.get("wake_messages", [sequence])
+            if any(withdrawal_generation(db, item) is not None for item in sequences):
+                raise QueuedInstructionWithdrawn
             if "wake_messages" in checkpoint:
                 rows = db.execute(
                     "SELECT message FROM swarm_wakes WHERE destination=? ORDER BY sequence",
@@ -531,7 +610,7 @@ class WorkerInbox:
                            ORDER BY w.sequence""",
                         (self.batch, self.member),
                     ).fetchall()
-                row = self._next(db)
+                row = next_queued_message(db, self.batch, self.member)
                 return [row] if row else []
 
         rows = await asyncio.to_thread(pending)

@@ -2504,10 +2504,25 @@ instruction text.
 | Receipt | What to expect |
 |---|---|
 | `queued` | The journal accepted the instruction. Earlier messages for this worker go first. |
+| `withdrawn` | The operator removed the queued instruction before it was bound to a model request. The original receipt is still available. |
 | `delivered` | The pinned model call returned and the host acknowledged the receipt. The reviewer can still have work to do. |
 | `unconfirmed` | The host recorded a dispatch and lacks its acknowledgement. Inspect the member and any shared spending hold before retrying it in the original parent with `--retry-unknown`. |
 | `parked` | The worker stopped or the generation closed before sending the instruction. Its text is available through `swarm message`. A cancelled worker stays stopped. |
 | `budget_denied` | The shared ledger refused the request before any paid admission. When funds are available, an eligible member can retry from the saved prefix. |
+
+To withdraw a queued operator instruction, use the receipt sequence, member
+ordinal and reviewed generation. For member two and inbox sequence 12 in
+generation one, enter `/swarm withdraw 1 2 12` in the parent composer or
+`/withdraw 1 2 12` in the swarm roster composer.
+
+```sh
+wairu swarm withdraw BATCH_ID 12 --parent SESSION_ID --member 2 --generation 1
+```
+
+The same withdrawal returns the original receipt on retry. Once Wairu
+binds the message to a model request, the withdrawal is refused. Each
+recipient of an operator broadcast has its own receipt. A withdrawal of
+one receipt leaves the other recipients in order.
 
 An explicit retry after dispatch can repeat the last steered model call. The
 new attempt has its own generation and spending receipt. A changed saved

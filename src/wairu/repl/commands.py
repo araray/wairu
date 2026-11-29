@@ -2397,6 +2397,7 @@ class REPLCommandHandler:
             "/swarm presets [NAME] | roles [ID]\n"
             '/swarm launch [--task "PROMPT"] [--continue-worker WORKER "INSTRUCTION"] [--draft]\n'
             "/swarm stop MEMBER [MEMBER …] | stop all | steer MEMBER TEXT | broadcast TEXT | address WORKER\n"
+            "/swarm withdraw GENERATION MEMBER SEQUENCE    Withdraw a queued instruction\n"
             "/swarm pause|continue [BATCH --generation G]    Hold or release provider dispatch\n"
             "/swarm steer-worker WORKER TARGET GENERATION TEXT | wake-worker WORKER TARGET GENERATION TEXT\n"
             "/swarm revoke-peers GENERATION | revoke-peer-group ID | revoke-peer-wake GROUP GRANT\n"
@@ -2560,6 +2561,14 @@ class REPLCommandHandler:
                     raise ValueError("Usage: /swarm steer MEMBER TEXT")
                 receipt = await swarm.steer_active_member(int(parts[1]), parts[2])
                 console.print(f"Queued message {receipt['sequence']} for member {receipt['member']} in generation {receipt['generation']}.")
+            except (ValueError, OSError, sqlite3.Error) as exc:
+                console.print(str(exc), markup=False)
+        elif choice.split()[:1] == ["withdraw"]:
+            from wairu.sessions.swarm_inbox import parse_withdrawal
+
+            try:
+                receipt = await swarm.withdraw_active_message(*parse_withdrawal(args.split()[1:]))
+                console.print(f"Withdrew message {receipt['sequence']} for member {receipt['member']}.")
             except (ValueError, OSError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False)
         elif choice.split()[:1] == ["revoke-peer-wake"]:

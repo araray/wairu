@@ -67,7 +67,7 @@ from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
 from wairu.sessions.swarm_continuations import member_ref
 from wairu.sessions.swarm_control import request_member_stop, request_members_stop, set_dispatch_hold
 from wairu.sessions.swarm_diff import SWARM_DIFF_PAGE, SWARM_DIFF_READ, read_swarm_diff
-from wairu.sessions.swarm_inbox import submit_message, validate_message_id, validate_message_text
+from wairu.sessions.swarm_inbox import submit_message, validate_message_id, validate_message_text, withdraw_message
 from wairu.sessions.swarm_live import SWARM_LIVE, read_swarm_live
 from wairu.sessions.swarm_peer_authority import apply_peer_authority, peer_candidates, preview_peer_authority
 from wairu.sessions.swarm_reads import inspect_read_evidence, inspect_read_page
@@ -125,7 +125,8 @@ _CONTROL = ("turn.submit", "turn.cancel", "turn.pause", "turn.steer", "interacti
             "job.stop", "job.detach",
             "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
             "swarm.stop", "swarm.stop.members", "swarm.dispatch.set", "swarm.retry", "swarm.steer", "swarm.wake", "swarm.broadcast",
-            "swarm.steer.member", "swarm.peers.revoke", "swarm.peer_group.revoke", "swarm.peer_wake.revoke",
+            "swarm.steer.member", "swarm.steer.withdraw", "swarm.peers.revoke", "swarm.peer_group.revoke",
+            "swarm.peer_wake.revoke",
             "swarm.peer_authority.apply", "workflow.approval.decide", "swarm.board.decide", "swarm.board.decide_proposal",
             "swarm.board.assign")
 _MAX_CURSOR = 2**63 - 1
@@ -739,6 +740,14 @@ class HostService:
                 message, text = self._instruction(params)
                 parent = self._scope("swarm", batch)["parent"]
                 return submit_message(self.journal, self.workspace, parent, batch, member, generation, message, text)
+            case "swarm.steer.withdraw":
+                require_fields(params, ("batch_id", "member", "generation", "sequence"))
+                batch = _stream_id(params["batch_id"], "batch_id")
+                member = _number(params["member"], "member", 1, 128)
+                generation = _number(params["generation"], "generation", 1, _MAX_CURSOR)
+                sequence = _number(params["sequence"], "sequence", 1, _MAX_CURSOR)
+                parent = self._scope("swarm", batch)["parent"]
+                return withdraw_message(self.journal, self.workspace, parent, batch, member, generation, sequence)
             case "swarm.broadcast" | "swarm.broadcast.status":
                 is_write = method == "swarm.broadcast"
                 require_fields(params, ("batch_id", "broadcast_id", "generation", "text") if is_write else

@@ -8,7 +8,9 @@ import pytest
 from wairu.sessions.journal import JournalConflict, SessionJournal
 from wairu.sessions.swarm_broadcast import broadcast_message, read_broadcast
 from wairu.sessions.swarm_control import StopBeforeDispatch, request_member_stop
-from wairu.sessions.swarm_inbox import WorkerInbox, read_message, submit_message
+from wairu.sessions.swarm_inbox import (
+    QueuedInstructionWithdrawn, WorkerInbox, next_queued_message, read_message, submit_message, withdraw_message,
+)
 from wairu.sessions.swarm_receipts import SwarmReceipts, read_swarm
 
 
@@ -70,6 +72,53 @@ async def test_inbox_identity_scope_order_stop_and_old_generation_fence(tmp_path
     receipt.generation = 2
     with pytest.raises(sqlite3.IntegrityError, match="steering support"):
         await receipt.record("resume", "batch.resumed", {"ordinals": [2]})
+
+
+async def test_withdrawal_fences_a_stale_selection_and_preserves_the_other_messages(tmp_path):
+    from wairu.sessions.swarm_streams import RecordedWorker, RecordedWorkerTurn
+
+    journal, batch = await open_inbox(tmp_path)
+    scope = (journal, "tree", "parent", batch.id)
+    first = submit_message(*scope, 1, 1, "discard", "Private correction")["sequence"]
+    second = submit_message(*scope, 1, 1, "keep", "Next correction")["sequence"]
+    inbox = WorkerInbox(*scope, 1, 1, lambda *_: None)
+    turn = RecordedWorkerTurn(RecordedWorker(*scope, 1, 1, 1, None, None, steering=True), 0)
+    selected, _ = turn.steering_input(0)
+    assert selected["sequence"] == first
+    with journal.transaction() as db:
+        assert next_queued_message(db, batch.id, 1)["seq"] == first
+    with pytest.raises(ValueError, match="Stale generation"):
+        withdraw_message(*scope, 1, 2, first)
+    with pytest.raises(ValueError, match="Unknown message"):
+        withdraw_message(*scope, 2, 1, first)
+    with pytest.raises(ValueError, match="Unknown swarm"):
+        withdraw_message(journal, "tree", "foreign", batch.id, 1, 1, first)
+    cancelled = withdraw_message(*scope, 1, 1, first)
+    assert cancelled == withdraw_message(*scope, 1, 1, first)
+    assert cancelled["state"] == "withdrawn"
+    assert submit_message(*scope, 1, 1, "discard", "Private correction")["sequence"] == first
+    with pytest.raises(QueuedInstructionWithdrawn):
+        inbox._record_dispatch(first, {})
+    with pytest.raises(QueuedInstructionWithdrawn):
+        with journal.transaction(write=True) as db:
+            turn._reserve_input(db, 0, selected)
+    with pytest.raises(sqlite3.IntegrityError, match="withdrawn"):
+        with journal.transaction(write=True) as db:
+            db.execute("INSERT INTO swarm_deliveries(message,generation,checkpoint) VALUES(?,?,?)", (first, 1, "{}"))
+    with journal.transaction() as db:
+        assert next_queued_message(db, batch.id, 1)["seq"] == second
+    assert turn.steering_input(0)[0]["sequence"] == second
+    inbox._record_dispatch(second, {})
+    with pytest.raises(ValueError, match="already bound"):
+        withdraw_message(*scope, 1, 1, second)
+    inbox.confirm()
+    assert inbox.close_if_empty()
+    message = read_message(*scope, sequence=first)
+    assert message["text"] == "Private correction"
+    assert message["delivery"] == {"state": "withdrawn", "withdrawn_generation": 1}
+    states = read_swarm(journal, "tree", batch.id)["members"][0]["messages"]
+    assert [row["state"] for row in states] == ["withdrawn", "delivered"]
+    assert "Private correction" not in json.dumps(states)
 
 
 async def test_atomic_close_and_submission_have_one_winner(tmp_path):
@@ -142,3 +191,14 @@ async def test_broadcast_deduplicates_across_a_close_and_generation_change(tmp_p
         broadcast_message(*scope, 1, "new", "New instruction")
     with journal.transaction() as db:
         assert db.execute("SELECT count(*) FROM swarm_messages").fetchone()[0] == (1 if closed else 2)
+
+
+async def test_withdrawing_one_broadcast_recipient_keeps_the_other_queued(tmp_path):
+    journal, batch = await open_inbox(tmp_path)
+    scope = (journal, "tree", "parent", batch.id)
+    first, second = broadcast_message(*scope, 1, "revise", "Review the new scope")["recipients"]
+    withdraw_message(*scope, 1, 1, first["sequence"])
+    states = read_broadcast(*scope, "revise")["recipients"]
+    assert [(row["sequence"], row["state"]) for row in states] == [
+        (first["sequence"], "withdrawn"), (second["sequence"], "queued"),
+    ]

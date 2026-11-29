@@ -24,7 +24,15 @@ from wairu.sessions.coding_receipts import (
 from wairu.sessions.journal import JournalConflict, SessionJournal, contract_digest
 from wairu.sessions.spending import BudgetLedger
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
-from wairu.sessions.swarm_inbox import _cross_peer_fields, _scope, _stopped, message_source
+from wairu.sessions.swarm_inbox import (
+    QueuedInstructionWithdrawn,
+    _cross_peer_fields,
+    _scope,
+    _stopped,
+    message_source,
+    next_queued_message,
+    withdrawal_generation,
+)
 from wairu.sessions.swarm_peers import GuardedPeerInvocation
 from wairu.sessions.swarm_reads import confirm_recorded_reads, prepare_reads
 from wairu.sessions.swarm_retry import parent_retry_admission
@@ -426,12 +434,7 @@ class RecordedWorkerTurn(CodingReceipts):
             if self._wake_step(step) or frozen is not None:
                 binding, instructions = self._read_input(db, step, frozen)
             else:
-                fields, join = _cross_peer_fields(db)
-                row = db.execute(
-                    f"""SELECT m.*{fields} FROM swarm_messages m {join} WHERE m.batch=? AND m.member=?
-                    AND NOT EXISTS(SELECT 1 FROM swarm_deliveries d WHERE d.message=m.seq) ORDER BY m.seq LIMIT 1""",
-                    (self.worker.batch, self.worker.member),
-                ).fetchone()
+                row = next_queued_message(db, self.worker.batch, self.worker.member)
                 if row is None:
                     return {}, []
                 logical = self._input_payload(row)
@@ -539,6 +542,8 @@ class RecordedWorkerTurn(CodingReceipts):
             raise UnsettledTurn("worker_input_changed", "The guarded worker instruction belongs to another step")
         for instruction in instructions:
             sequence = instruction["sequence"]
+            if withdrawal_generation(db, sequence) is not None:
+                raise QueuedInstructionWithdrawn
             previous = db.execute(
                 "SELECT checkpoint,delivered FROM swarm_deliveries WHERE message=?", (sequence,),
             )

@@ -10,6 +10,7 @@ from wairu.sessions.swarm_inbox import (
     _store_operator_message,
     validate_message_id,
     validate_message_text,
+    withdrawal_generation,
 )
 from wairu.sessions.swarm_peer_groups import has_peer_broadcast_links
 
@@ -89,6 +90,8 @@ def read_broadcast(journal, workspace, parent, batch, broadcast_id):
                     recipient.update(state="delivered", delivered_generation=generation)
                 else:
                     recipient["state"] = "budget_denied" if attempt["denied"] else "unconfirmed"
+            elif (generation := withdrawal_generation(db, recipient["sequence"])) is not None:
+                recipient.update(state="withdrawn", withdrawn_generation=generation)
             else:
                 try:
                     target = recipient.get("batch_id", batch)
