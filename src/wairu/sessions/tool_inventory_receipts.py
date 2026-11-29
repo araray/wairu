@@ -5,19 +5,20 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections import Counter
+from collections import Counter, deque
 from contextlib import nullcontext
 from uuid import UUID
 
 from wairu.sessions.journal import contract_digest, format_elapsed_us, journal_elapsed_us, summarize_intervals
 from wairu.sessions.recorded_provider import provider_outcomes_in
 from wairu.sessions.tool_outcomes import (
-    HOST_TOOL_REJECTION, TOOL_ERROR_CODES, format_tool_proposal_issue, shell_detached, shell_exit_details,
-    shell_exit_label, tool_error_summary, tool_outcome_ok, valid_tool_proposal_issue,
+    HOST_TOOL_REJECTION, REPEATABLE_READ_TOOLS, TOOL_ERROR_CODES, format_tool_proposal_issue, local_read_round,
+    shell_detached, shell_exit_details, shell_exit_label, tool_error_summary, tool_outcome_ok, valid_tool_proposal_issue,
 )
 
 _VERSION = 1
 _ROW_LIMIT = 128
+_READ_REPEAT_LIMIT = 32
 _ATTEMPT_LIMIT = 64
 _LABEL_LIMIT = 160
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -264,6 +265,37 @@ def recorded_tool_calls_in(db, turn, *, live=False, stamps=None):
     return rows
 
 
+def _local_read_repetition(turn):
+    """Match executed results of the same built-in read without publishing their content."""
+    comparable = []
+    successful = 0
+    for step, proposal in turn.steps.items():
+        for call in proposal["calls"]:
+            tool = call["name"]
+            if tool not in REPEATABLE_READ_TOOLS:
+                continue
+            key = turn.call_key(step, call["id"])
+            saved = turn.results.get(key)
+            if not saved or not saved["executed"] or not tool_outcome_ok(tool, saved["result"]):
+                continue
+            successful += 1
+            if turn.effects.get(key, {}).get("proof") == {"local_read": True}:
+                if digest := local_read_round([call], [saved["result"]]):
+                    comparable.append((turn.result_sequences[key], tool, digest))
+
+    previous_results = {}
+    repeats_by_tool = Counter()
+    repeats = deque(maxlen=_READ_REPEAT_LIMIT)
+    for sequence, tool, digest in sorted(comparable):
+        previous = previous_results.get(digest)
+        previous_results[digest] = sequence
+        if previous is not None:
+            repeats_by_tool[tool] += 1
+            repeats.append({"tool": tool, "previous_result_sequence": previous, "result_sequence": sequence})
+    return {"successful": successful, "comparable": len(comparable), "repeated": sum(repeats_by_tool.values()),
+            "repeated_by_tool": dict(repeats_by_tool), "recent_repeats": list(repeats)}
+
+
 def recorded_tool_activity_in(db, turn, *, live, stamps):
     """Project a loaded turn's native tool calls and timing windows."""
     rows = recorded_tool_calls_in(db, turn, live=live, stamps=stamps)
@@ -277,6 +309,7 @@ def recorded_tool_activity_in(db, turn, *, live, stamps):
         "outcomes": dict(Counter(row["state"] for row in rows)),
         "by_tool": {tool: dict(counts) for tool, counts in by_tool.items()},
         "rejected_groups": sum("tool_rejection" in step for step in turn.steps.values()),
+        "local_reads": _local_read_repetition(turn),
         "timings": {field: summarize_intervals(
             row.get(field) for row in rows for key, _, _ in _timing_pairs(row["receipts"]) if key == field
         ) for field in _TOOL_TIMINGS},

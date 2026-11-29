@@ -512,7 +512,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
         proposal = next((row for row in call["events"] if row["type"] == "tool.proposed"), {})
         result = next((row for row in call["events"] if row["type"] == "tool.settled"), {})
         if call["outcome"] == "failed" and result.get("state") != "detached":
-            tool_failures[result["name"], result.get("error_code"), result.get("exit_code")] += 1
+            tool_failures[result["name"], result.get("error_code"), result.get("exit_code"), result.get("timed_out") is True] += 1
         if (elapsed := result.get("effect_to_result_us")) is not None and (
             slowest_tool is None or elapsed > slowest_tool["elapsed_us"]
         ):
@@ -534,9 +534,11 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
             "turn_id", "through_seq", "phase", "closed", "recorded_route", "serving_routes", "model_requests",
             "usage_sources", "metrics", "tool_stop", "output_truncated",
         )},
-        "tools": usage["tool_activity"]["by_tool"], "slowest_tool_effect": slowest_tool,
-        "tool_failures": [{"name": name, "error_code": code, "exit_code": exit_code, "count": count}
-                          for (name, code, exit_code), count in tool_failures.most_common()],
+        "tools": usage["tool_activity"]["by_tool"], "local_reads": usage["tool_activity"]["local_reads"],
+        "slowest_tool_effect": slowest_tool,
+        "tool_failures": [{"name": name, "error_code": code, "exit_code": exit_code, "count": count,
+                           **({"timed_out": True} if timed_out else {})}
+                          for (name, code, exit_code, timed_out), count in tool_failures.most_common()],
         "tool_stalls": activity["tool_stalls"],
         **({"tool_proposal_rejections": rejections} if rejections else {}),
         **({"task_list": usage["task_list"]} if "task_list" in usage else {}),

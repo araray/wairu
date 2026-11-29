@@ -1121,6 +1121,8 @@ def test_committed_stall_delivers_a_correction_queued_before_closure(workspace):
 
 @pytest.mark.parametrize("case", ["same", "changed"])
 def test_repeated_successful_reads_stop_only_without_new_evidence(workspace, case, monkeypatch):
+    from benchmarks.chess_observations import report_trial
+    from wairu.cli.main import app
     from wairu.sessions.tool_outcomes import EXIT_TOOL_STALLED, TOOL_READ_STALLED, TOOL_READ_STALL_MESSAGE
     from wairu.sessions.trace_loops import format_trace_loops, inspect_trace_loops
 
@@ -1146,6 +1148,32 @@ def test_repeated_successful_reads_stop_only_without_new_evidence(workspace, cas
         code, result, stderr = run_host(workspace, ["--record-turn", "-p", PROMPT])
         assert code == 0 and "tool_stop" not in result, (result, stderr)
         assert result["response"] == "I found the setting in answer.py."
+        journal = SessionJournal(workspace / ".local/share/wairu/journal")
+        [stream] = journal.streams(str(workspace), "coding")
+        turn = CodingReceipts(journal, str(workspace), stream["id"])
+        turn.load()
+
+    receipts = sorted(turn.result_sequences.values())
+    derived_repeats = [{"tool": "read_file_lines", "previous_result_sequence": earlier, "result_sequence": later}
+                       for earlier, later in zip(receipts, receipts[1:])]
+    if case == "changed":
+        derived_repeats.pop()
+    expected_reads = {"successful": 3, "comparable": 3, "repeated": len(derived_repeats),
+                      "repeated_by_tool": {"read_file_lines": len(derived_repeats)}, "recent_repeats": derived_repeats}
+    trial = workspace / "trial-evidence"
+    trial.mkdir()
+    (trial / "home").symlink_to(workspace, target_is_directory=True)
+    assert report_trial(trial, workspace, summary=True)["local_reads"] == expected_reads
+    with monkeypatch.context() as local:
+        local.chdir(workspace)
+        local.setenv("HOME", str(workspace))
+        usage = CliRunner().invoke(app, ["turn", "usage", turn.id, "--json"])
+    assert usage.exit_code == 0, usage.output
+    usage_report = json.loads(usage.stdout)
+    assert usage_report["tool_activity"]["local_reads"] == expected_reads
+    assert {"metric": "Repeated local reads",
+            "value": f"{len(derived_repeats)} repeats · 3/3 successful reads comparable"} in usage_report["rows"]
+    assert all(text not in usage.stdout for text in ("answer.py", "value = 1", "value = 2"))
 
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * 3
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 4

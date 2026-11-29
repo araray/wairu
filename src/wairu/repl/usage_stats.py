@@ -1441,6 +1441,10 @@ def _recorded_activity_rows(report) -> Rows:
         rows.extend((f"Tool · {name}", count_outcomes(counts)) for name, counts in sorted(tools["by_tool"].items()))
     if rejected := tools["rejected_groups"]:
         rows.append(("Rejected tool groups", f"{rejected:,}"))
+    reads = tools.get("local_reads", {})
+    if reads.get("successful"):
+        rows.append(("Repeated local reads", f"{reads['repeated']:,} repeats · "
+                     f"{reads['comparable']:,}/{reads['successful']:,} successful reads comparable"))
     if feedback := report.get("shell_feedback_offload"):
         rows.append(("Shell feedback offload", f"{feedback['original_bytes']:,} → {feedback['projected_bytes']:,} bytes"
                      f" · {feedback['results']:,} results"))
