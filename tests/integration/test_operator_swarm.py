@@ -351,6 +351,111 @@ def test_cli_task_binds_requested_routes_role_and_receipt(tmp_path, compare):
     assert len(script.requests) == 2 * len(models) and not script.failures
 
 
+def test_operator_swarm_uses_one_named_key_and_indexes_worker_transports(tmp_path, monkeypatch):
+    pytest.importorskip("openai")
+    from benchmarks import replacement
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "alpha.txt").write_text("Alpha source\n")
+    auth = []
+    key, ambient, unused = "swarm-fixture-selected", "swarm-fixture-ambient", "swarm-fixture-unused"
+    model = "team/chess"
+
+    class Handler(replacement.BaseHTTPRequestHandler):
+        def parse_request(self):
+            parsed = super().parse_request()
+            if parsed:
+                auth.append((self.path, self.headers.get("Authorization")))
+            return parsed
+
+    class Review(DirectReviews):
+        def answer(self, body):
+            assert body["model"] == model
+            assert all(secret not in json.dumps(body) for secret in (key, ambient, unused))
+            if feedback := replacement.native_feedback(body["messages"], "inspect"):
+                assert "Alpha source" in feedback[-1][1]
+                return "Verified the original source. GOAL_COMPLETE"
+            return "inspect", "read_file_lines", {"path": "alpha.txt", "offset": 1, "limit": 1}
+
+    monkeypatch.setattr(replacement, "BaseHTTPRequestHandler", Handler)
+    entry = Path(sys.executable).with_name("wairu")
+    with replacement.serve(script := Review(False)) as endpoint:
+        env, _ = replacement.configure("wairu", tmp_path, endpoint)
+        config = tmp_path / "wairu.toml"
+        original = config.read_text().partition("[storage.vector]")[2]
+        config.write_text('[llmcore]\ndefault_provider="openrouter"\n[providers.openrouter]\n'
+                          f'type="openrouter"\nbase_url="{endpoint}/selected/v1"\ndefault_model="{model}"\n'
+                          "[storage.vector]" + original)
+        (workspace / ".env").write_text(f'OPENROUTER_API_KEY={ambient}\n'
+                                         f'LLMCORE_PROVIDERS__OPENROUTER__BASE_URL={endpoint}/ambient/v1\n')
+        keys = tmp_path / "keys.env"
+        keys.write_text(f'CHESS_KEY={key}\nUNRELATED_KEY={unused}\n')
+        trace_dir = tmp_path / "trace"
+        common = ["--config", str(config), "swarm"]
+        launch = ("run", "--request-id", REQUEST_ID, "--task", "Inspect alpha.txt", "--model", f"openrouter:{model}")
+        source = ("--key-from-dotenv", str(keys), "CHESS_KEY")
+
+        def invoke(*args, expect=0):
+            code, expired, output, error = replacement.invoke(entry, [*common, *args], env, workspace, 35)
+            assert not expired and code == expect, error.decode(errors="replace")
+            assert all(secret.encode() not in output + error for secret in (key, ambient, unused))
+            return json.loads(output) if expect == 0 else error.decode(errors="replace")
+
+        assert "same direct provider instance" in invoke(
+            *launch, "--task", "Inspect another file", "--model", "deepseek:deepseek-flash", *source, expect=2,
+        )
+        assert "missing or empty" in invoke(*launch, *source[:-1], "MISSING", expect=2)
+        assert not auth
+        assert "with --trace-dir" in invoke(*launch, *source, "--trace-http-bodies", "10", expect=2)
+        assert not auth
+        flags = ("--trace-dir", str(trace_dir), "--trace-http-bodies", "10")
+        observer = [str(entry), "swarm", "watch", "--request-id", REQUEST_ID, "--wait-for-start", "25",
+                    "--recorded-captures", "--json"]
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        assert not journal.path.exists()
+        with subprocess.Popen(observer, cwd=workspace, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as watch:
+            try:
+                assert watch.poll() is None
+                batch = invoke(*launch, *source, *flags)
+                observed, error = watch.communicate(timeout=15)
+                assert watch.returncode == 0, error.decode(errors="replace")
+            finally:
+                if watch.poll() is None:
+                    watch.kill()
+        snapshots = [json.loads(line) for line in observed.splitlines()]
+        assert all(row["batch_id"] == batch["batch_id"] for row in snapshots)
+        assert any(row.get("state") == "completed" for row in snapshots)
+        assert any("capture" in row for row in snapshots)
+        assert batch["state"] == "completed" and not batch["submission_reused"] and not script.failures
+        assert all(path in {"/selected/v1/models", "/selected/v1/chat/completions"} and header == f"Bearer {key}"
+                   for path, header in auth)
+        assert sum(path == "/selected/v1/chat/completions" for path, _ in auth) == 2
+        [capture] = trace_dir.glob("*.jsonl")
+        assert all(secret.encode() not in capture.read_bytes() for secret in (key, ambient, unused))
+        report = invoke("timeline", batch["batch_id"], "--capture", str(capture))
+        [trace] = report["captures"]
+        assert trace["worker"]["member"] == 1 and trace["worker"]["batch"] == batch["batch_id"]
+        assert any(row.get("provider_diagnostics") for row in report["worker_events"])
+        original = config.read_text()
+        before = len(auth)
+        config.write_text(original.replace("/selected/v1", "/changed/v1"))
+        assert "destination changed" in invoke(
+            "follow", batch["members"][0]["agent_id"], "Check the same file.", *source, expect=2,
+        )
+        assert len(auth) == before
+        config.write_text(original)
+        keys.unlink()
+        assert invoke(*launch, *source, *flags)["submission_reused"]
+        assert len(auth) == before and list(trace_dir.glob("*.jsonl")) == [capture]
+        keys.write_text(f"CHESS_KEY={key}\n")
+        continued = invoke("follow", batch["members"][0]["agent_id"], "Check the same file.", *source)
+        assert continued["state"] == "completed" and not script.failures
+        assert all(path in {"/selected/v1/models", "/selected/v1/chat/completions"} and header == f"Bearer {key}"
+                   for path, header in auth[before:])
+        assert any(path == "/selected/v1/chat/completions" for path, _ in auth[before:])
+
+
 @pytest.mark.parametrize("interrupted", [False, True], ids=["settled", "owner-killed"])
 def test_installed_watch_observes_buffered_worker_and_reports_owner_loss(tmp_path, interrupted):
     from benchmarks import replacement

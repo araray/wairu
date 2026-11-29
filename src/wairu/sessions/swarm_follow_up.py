@@ -161,6 +161,15 @@ def follow_reader_grants(journal, workspace, submission):
     return policies[0]
 
 
+def follow_key_destination(journal, workspace, submission):
+    """Recover the credential destination from the exact continuation sources."""
+    destinations = {opening["operator_submission"].get("key_destination")
+                    for opening in _follow_openings(journal, workspace, submission)}
+    if len(destinations) != 1 or None in destinations:
+        raise ValueError("A named key follow-up requires reviewers with the same saved key destination.")
+    return destinations.pop()
+
+
 def follow_review_index(journal, workspace, submission, selected=None):
     """Keep a continuation's index capability and generation from its pinned source."""
     grants = [reviewed_index(opening) for opening in _follow_openings(journal, workspace, submission)]

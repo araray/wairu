@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
-from time import sleep, time
+from time import monotonic, sleep, time
 
 from wairu.host.job_access import plain_output
-from wairu.sessions.journal import JournalWriter
+from wairu.sessions.journal import JournalWriter, UninitializedJournal
 from wairu.sessions.live_response import LIVE_BOUNDARY
 from wairu.sessions.recorded_http import format_wire_transfer
 from wairu.sessions.recorded_provider import (
@@ -164,7 +164,25 @@ def swarm_watch_snapshot(journal, workspace, batch, members=()):
             "coordinator_active": activity["coordinator_active"], "observation": activity["observation"]}
 
 
-def watch_swarm(journal, workspace, batch, emit, *, members=(), once=False, recorded_captures=False):
+def _wait_for_batch(journal, workspace, batch, seconds):
+    deadline = monotonic() + seconds
+    while True:
+        try:
+            with journal.transaction() as db:
+                if db.execute("SELECT 1 FROM streams WHERE id=? AND workspace=? AND category='swarm'",
+                              (batch, workspace)).fetchone():
+                    return
+        except (FileNotFoundError, UninitializedJournal):
+            pass
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise ValueError("Timed out waiting for this swarm to be admitted in the workspace.")
+        sleep(min(0.2, remaining))
+
+
+def watch_swarm(journal, workspace, batch, emit, *, members=(), once=False, recorded_captures=False, wait_for_start=None):
+    if wait_for_start is not None:
+        _wait_for_batch(journal, workspace, batch, wait_for_start)
     previous = None
     trace_watch = None
     if recorded_captures:

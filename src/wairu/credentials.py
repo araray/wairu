@@ -882,8 +882,15 @@ def _read_dotenv_key(path: Path, variable: str) -> str:
     return _validate_key(key)
 
 
+def launch_key_destination(config: Any, instance: str) -> str:
+    """Fingerprint the same destinations used to bind an imported provider key."""
+    binding, _ = _require_binding(_provider_entries(config), instance)
+    return binding.fingerprint
+
+
 def load_launch_provider_key(
     session: Any, instance: str, source: tuple[Path, str], *, scope: str | None = None,
+    expected_destination: str | None = None,
 ) -> SessionProviderKeys:
     """Bind one headless launch key before constructing any provider."""
     config = _load_provider_config(session, load_dotenv_file=False)
@@ -895,6 +902,8 @@ def load_launch_provider_key(
         except ValueError as exc:
             raise CredentialError(str(exc)) from None
     binding, settings = _require_binding(_provider_settings(session, config=config), instance)
+    if expected_destination is not None and binding.fingerprint != expected_destination:
+        raise CredentialError("The saved provider destination changed. Restore it or start a new swarm.")
     if existing := _existing_source(binding, settings):
         raise CredentialError(f"Clear the {existing} credential for {instance} before using --key-from-dotenv.")
     key = _read_dotenv_key(*source)

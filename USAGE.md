@@ -1623,6 +1623,23 @@ route when both fields are omitted. Use `--budget ID` for guarded streaming or
 for a `pool:NAME` route. The unbudgeted path uses persistent llmcore storage for
 native recovery.
 
+Use `--key-from-dotenv FILE VARIABLE` on `swarm run`, `swarm follow`, or
+`swarm resume` when the selected workers share one direct provider instance.
+This uses the named value for the current launch and binds it to that
+instance's configured endpoint. The launch rejects an existing conflicting
+credential source. For a follow-up or resume with this flag, the original
+launch must have saved the same provider destination. `--trace-dir DIRECTORY`
+saves private worker context and HTTP metadata. Add `--trace-http-bodies MINUTES`
+to retain request and response bodies for that duration.
+
+To watch from before admission, generate a UUID and use it in both terminals.
+The watcher waits in the same workspace and uses the same Wairu journal home.
+
+```sh
+wairu swarm watch --request-id UUID --wait-for-start 30 --recorded-captures
+wairu swarm run --request-id UUID --manifest reviews.json --trace-dir .worker-traces
+```
+
 In the owner terminal, `/swarm launch --manifest reviews.json` starts the same
 batch as a background job. You can keep chatting and leave the
 terminal while it runs. Use `/swarm status BATCH_ID` to check the roster and

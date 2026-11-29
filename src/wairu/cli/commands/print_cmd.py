@@ -1684,6 +1684,7 @@ async def _create_llmcore(
     *,
     key_from_dotenv: tuple[Path, str] | None = None,
     saved_scope: str | None = None,
+    expected_key_destination: str | None = None,
 ) -> Any:
     """Create the LLMCore instance (module-level indirection for tests).
 
@@ -1718,7 +1719,7 @@ async def _create_llmcore(
             raise CredentialError("--key-from-dotenv requires a selected provider and llmcore's isolated provider factory.")
         keys = await asyncio.to_thread(
             load_launch_provider_key, SimpleNamespace(config_path=config), provider, key_from_dotenv,
-            scope=saved_scope,
+            scope=saved_scope, expected_destination=expected_key_destination,
         )
         dotenv_options["load_dotenv_file"] = False
         config_overrides["llmcore.provider_warm_up_enabled"] = False

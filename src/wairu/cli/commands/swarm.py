@@ -6,8 +6,10 @@ import re
 import shlex
 import sqlite3
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from time import sleep
+from typing import Annotated
 
 import typer
 
@@ -27,6 +29,7 @@ from wairu.sessions.swarm_control import request_member_stop, request_members_st
 from wairu.sessions.swarm_follow_up import (
     bind_operator_follow,
     follow_arguments,
+    follow_key_destination,
     follow_reader_grants,
     follow_review_index,
 )
@@ -60,6 +63,16 @@ from wairu.sessions.swarm_wake import list_wakes, read_wake, request_wake
 from wairu.sessions.swarm_wake_history import MAX_SEQUENCE, format_batch_wakes, read_batch_wakes
 
 app = typer.Typer(help="Run and inspect review swarms in the current workspace.")
+
+_KeySource = Annotated[tuple[Path, str] | None, typer.Option(
+    "--key-from-dotenv", metavar="FILE VARIABLE", help="Use one literal key for the single direct provider instance.",
+)]
+_WorkerTraceDir = Annotated[Path | None, typer.Option(
+    "--trace-dir", file_okay=False, help="Record worker context and HTTP metadata in a private directory.",
+)]
+_WorkerTraceBodies = Annotated[int | None, typer.Option(
+    "--trace-http-bodies", min=1, max=1440, metavar="MINUTES", help="Retain private worker HTTP bodies for this duration.",
+)]
 app.add_typer(board_app, name="board")
 capacity_app = typer.Typer(help="Limit concurrent scheduled calls across provider instances sharing a quota.")
 app.add_typer(capacity_app, name="capacity")
@@ -107,11 +120,13 @@ def remove_capacity(
 
 async def _coordinate_operator(
     ctx, journal, workspace, routes, budget, action, *, roles=(), preset_selector=None, recovering_preset=False,
-    reader_grants=None, worktrees=None, route_scopes=None, code_index=None,
+    reader_grants=None, worktrees=None, route_scopes=None, code_index=None, key_from_dotenv=None, trace_dir=None,
+    trace_http_bodies=None, key_destination=None,
 ):
     from llmcore.exceptions import LLMCoreError
 
     from wairu.cli.commands.print_cmd import _create_llmcore
+    from wairu.credentials import CredentialError, launch_key_destination
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 
     options = ctx.obj or {}
@@ -134,28 +149,57 @@ async def _coordinate_operator(
         routes, _ = preset_grants(worker_profiles(preset))
     provider, model = bootstrap_route(routes)
     grants = [route if isinstance(route, str) else route.grant for route in routes]
+    if key_from_dotenv is not None:
+        from wairu.sessions.coding_pool import checked_destination
+        from wairu.sessions.swarm_routes import MemberRoute, pool_grant, split_worker_route
+
+        if (provider is None or any(pool_grant(grant) or split_worker_route(grant)[0] != provider for grant in grants)):
+            raise ValueError("--key-from-dotenv requires every selected worker to use the same direct provider instance.")
+    worker_capture = None
+    if trace_http_bodies is not None and trace_dir is None:
+        raise ValueError("Use --trace-http-bodies with --trace-dir.")
+    if trace_dir is not None:
+        from wairu.sessions.tool_artifacts import _private_directory
+        from wairu.sessions.trace_capture import WorkerCapture
+
+        _private_directory(trace_dir, create=True)
+        worker_capture = WorkerCapture(trace_dir, context=True, http=True, http_bodies=trace_http_bodies)
     try:
-        client = await _create_llmcore(options.get("config_path"), provider, model, grimoire_instance=runtime.grimoire)
+        client = await _create_llmcore(
+            options.get("config_path"), provider, model, grimoire_instance=runtime.grimoire,
+            **({"key_from_dotenv": key_from_dotenv, "expected_key_destination": key_destination}
+               if key_from_dotenv is not None else {}),
+        )
         try:
+            if key_from_dotenv is not None and any(
+                isinstance(route, MemberRoute) and route.destination_revision
+                and checked_destination(client, route.target) != route.destination_revision for route in routes
+            ):
+                raise ValueError("The admitted worker destination changed.")
             if route_scopes:
                 from wairu.repl.model_catalog import require_provider_scopes
 
                 require_provider_scopes(client.config, route_scopes)
+            destination = launch_key_destination(client.config, provider) if key_from_dotenv is not None else None
             swarm = await operator_swarm(
                 client, journal, workspace, config, runtime, routes=grants, budget=budget,
                 roles=roles or None, worker_preset=preset,
                 reader_grants=reader_grants, worktrees=worktrees, operator_writers=bool(worktrees),
+                **({"worker_capture": worker_capture} if worker_capture is not None else {}),
                 **({"code_index": code_index} if code_index is not None else {}),
             )
-            return await action(swarm)
+            return await action(swarm, destination)
         finally:
             await client.close()
     except LLMCoreError as exc:
         raise ValueError("The review worker model client could not be used") from exc
+    except CredentialError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _submit_operator(
     ctx, journal, workspace, args, budget, request_id, *, expected_submission=None, submission=None, route_scopes=None,
+    key_from_dotenv=None, trace_dir=None, trace_http_bodies=None,
 ):
     if submission is None:
         if args.get("resume_agent_ids"):
@@ -167,6 +211,9 @@ def _submit_operator(
     if operator_manifest(journal, workspace, submission.batch, submission=submission):
         reused = True
     else:
+        key_destination = None
+        if key_from_dotenv is not None and submission.source_pins:
+            key_destination = follow_key_destination(journal, workspace, submission)
         selector = args.pop("preset", None)
         args.pop("compare_models", None)
         args.pop("expected_destinations", None)
@@ -177,7 +224,8 @@ def _submit_operator(
             if submission.destinations is not None:
                 continued = list(submission.destinations)
             elif submission.source_pins:
-                continued = [route.grant for route in pinned_follow_routes(journal, workspace, submission)]
+                pinned = pinned_follow_routes(journal, workspace, submission)
+                continued = list(pinned) if key_from_dotenv is not None else [route.grant for route in pinned]
             else:
                 continued = continuation_routes(journal, workspace, args.get("resume_agent_ids", {}))
             routes = [*fresh_routes(args, config), *continued]
@@ -185,18 +233,20 @@ def _submit_operator(
             if not roles:
                 args.pop("member_roles", None)
 
-        async def launch(swarm):
+        async def launch(swarm, destination):
             pins = {selector.split("@", 1)[0]: selector for selector in swarm.role_grants}
             if "role" in args:
                 args["role"] = pins[args["role"].split("@", 1)[0]]
             elif "member_roles" in args:
                 args["member_roles"] = [pins[role.split("@", 1)[0]] if role else None for role in args["member_roles"]]
-            return await swarm.run(**args, _operator_submission=submission)
+            return await swarm.run(**args, _operator_submission=replace(submission, key_destination=destination))
 
         result = asyncio.run(_coordinate_operator(
             ctx, journal, workspace, routes, budget, launch, roles=roles, preset_selector=selector,
             reader_grants=follow_reader_grants(journal, workspace, submission),
             worktrees=submission.worktrees, route_scopes=route_scopes, code_index=code_index,
+            key_from_dotenv=key_from_dotenv, trace_dir=trace_dir, trace_http_bodies=trace_http_bodies,
+            key_destination=key_destination,
         ))
         if not operator_manifest(journal, workspace, submission.batch, submission=submission):
             raise ValueError(result.get("error", "Swarm submission was refused"))
@@ -241,6 +291,9 @@ def run_swarm(
     expected_route_scopes: str | None = typer.Option(None, "--expected-route-scopes", hidden=True),
     local_job: str | None = typer.Option(None, "--local-job", hidden=True),
     local_owner: str | None = typer.Option(None, "--local-owner", hidden=True),
+    key_from_dotenv: _KeySource = None,
+    trace_dir: _WorkerTraceDir = None,
+    trace_http_bodies: _WorkerTraceBodies = None,
 ) -> None:
     """Run literal or templated assignments, a JSON manifest, or tracked Git reviews."""
     from wairu.sessions.swarm_changes import capture_git_assignments, git_review_selector
@@ -321,7 +374,8 @@ def run_swarm(
         else:
             raise ValueError("Use --task, --template with --item, --manifest or --changes.")
         report = _submit_operator(ctx, journal, workspace, args, budget, request_id,
-                                  expected_submission=expected_submission, submission=submission, route_scopes=route_scopes)
+                                  expected_submission=expected_submission, submission=submission, route_scopes=route_scopes,
+                                  key_from_dotenv=key_from_dotenv, trace_dir=trace_dir, trace_http_bodies=trace_http_bodies)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report))
@@ -333,13 +387,17 @@ def follow_worker(
     worker: str = typer.Argument(..., help="Stable agent_id from an operator swarm roster."),
     instruction: str = typer.Argument(..., help="The new assignment, quoted as one argument."),
     request_id: str | None = typer.Option(None, "--request-id", help="Reuse this UUID to read the same follow-up."),
+    key_from_dotenv: _KeySource = None,
+    trace_dir: _WorkerTraceDir = None,
+    trace_http_bodies: _WorkerTraceBodies = None,
 ) -> None:
     """Give one saved operator reviewer a new assignment under its original grant."""
     try:
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         args = follow_arguments(worker, instruction)
         budget, submission = bind_operator_follow(journal, workspace, args, request_id)
-        report = _submit_operator(ctx, journal, workspace, args, budget, request_id, submission=submission)
+        report = _submit_operator(ctx, journal, workspace, args, budget, request_id, submission=submission,
+                                  key_from_dotenv=key_from_dotenv, trace_dir=trace_dir, trace_http_bodies=trace_http_bodies)
     except (ValueError, OSError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report))
@@ -357,6 +415,9 @@ def resume_swarm(
     restart_member: list[int] | None = typer.Option(None, "--restart-member", min=1, max=128,
                                                     help="Start a fresh session for this selected member only."),
     reviewed_at: int | None = typer.Option(None, "--at", min=1, hidden=True),
+    key_from_dotenv: _KeySource = None,
+    trace_dir: _WorkerTraceDir = None,
+    trace_http_bodies: _WorkerTraceBodies = None,
 ) -> None:
     """Recover a manifest-submitted batch from its saved route, role and reader scope."""
     from wairu.sessions.swarm_retry import fresh_worker_selection, retry_candidate, select_retry_members
@@ -388,6 +449,8 @@ def resume_swarm(
 
             if reviewed_at is not None:
                 raise ValueError("Recover Tower writers through their Tower roster")
+            if any(value is not None for value in (key_from_dotenv, trace_dir, trace_http_bodies)):
+                raise ValueError("Recover Tower writers with the Tower command and its configured credentials.")
             if restart or restart_member:
                 raise ValueError("Tower writers recover the original checkout and worker history")
             tower = Tower(Worktrees(journal, Path(workspace)))
@@ -403,12 +466,16 @@ def resume_swarm(
         selected = select_retry_members(roster, member or None, retry_unknown)
         ordinals = [row["ordinal"] for row in selected]
         routes = operator_recovery_routes(opening, selected)
-        if opening.get("worker_replay_scope") != OPERATOR_REPLAY_SCOPE:
+        if opening.get("worker_replay_scope") != OPERATOR_REPLAY_SCOPE and key_from_dotenv is None:
             routes = [route.grant for route in routes]
         index = reviewed_index(opening)
         code_index = f"{index['collection']}@{index['generation']}" if index else None
 
-        async def recover(swarm):
+        key_destination = opening["operator_submission"].get("key_destination")
+        if key_from_dotenv is not None and key_destination is None:
+            raise ValueError("This swarm has no saved named key destination. Start a new swarm with --key-from-dotenv.")
+
+        async def recover(swarm, _destination):
             return await swarm.resume(batch, generation=generation, members=ordinals,
                                       retry_unknown=retry_unknown, restart=restart, restart_members=restart_member,
                                       reviewed_at=roster["through_seq"])
@@ -419,6 +486,8 @@ def resume_swarm(
             reader_grants=opening["operator_submission"].get("readers"),
             worktrees=opening["operator_submission"].get("worktrees"),
             code_index=code_index,
+            key_from_dotenv=key_from_dotenv, trace_dir=trace_dir, trace_http_bodies=trace_http_bodies,
+            key_destination=key_destination,
         ))
         if "batch_id" not in result:
             raise ValueError(result.get("error", "Swarm recovery was refused"))
@@ -498,11 +567,14 @@ def status(batch_id: str) -> None:
 
 @app.command("watch")
 def watch(
-    batch_id: str,
+    batch_id: str | None = typer.Argument(None, help="Batch ID from a recorded swarm."),
     member: list[int] | None = typer.Option(None, "--member", min=1, max=128, help="Repeat to watch selected workers."),
     once: bool = typer.Option(False, "--once", help="Read one snapshot and return."),
     json_output: bool = typer.Option(False, "--json", help="Emit one JSON line per changed snapshot."),
     recorded_captures: bool = typer.Option(False, "--recorded-captures", help="Follow private captures recorded by each worker."),
+    request_id: str | None = typer.Option(None, "--request-id", help="Watch the batch for an operator launch UUID."),
+    wait_for_start: int | None = typer.Option(None, "--wait-for-start", min=1, max=300, metavar="SECONDS",
+                                             help="Wait up to this long for the batch to be admitted."),
 ) -> None:
     """Monitor worker requests and tools from the original workspace."""
     from wairu.sessions.swarm_watch import format_swarm_watch, watch_swarm
@@ -522,8 +594,12 @@ def watch(
             typer.echo(format_swarm_watch(snapshot))
 
     try:
-        watch_swarm(default_journal(), str(Path.cwd().resolve()), uuid.UUID(batch_id).hex, emit,
-                    members=member or (), once=once, recorded_captures=recorded_captures)
+        if (batch_id is None) == (request_id is None):
+            raise ValueError("Supply a batch ID or --request-id.")
+        workspace = str(Path.cwd().resolve())
+        batch = OperatorSubmission.bind(workspace, request_id, {}, None).batch if request_id is not None else uuid.UUID(batch_id).hex
+        watch_swarm(default_journal(), workspace, batch, emit,
+                    members=member or (), once=once, recorded_captures=recorded_captures, wait_for_start=wait_for_start)
     except KeyboardInterrupt:
         raise typer.Exit(130) from None
     except (OSError, ValueError, sqlite3.Error) as exc:

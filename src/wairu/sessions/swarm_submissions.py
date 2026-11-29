@@ -249,6 +249,7 @@ class OperatorSubmission:
     worktrees: tuple[str, ...] = ()
     compare_models: bool = False
     expected_destinations: dict | None = None
+    key_destination: str | None = None
 
     @classmethod
     def bind(cls, workspace, request_id, args, budget, *, readers=None, destinations=None, source_pins=None,
@@ -275,12 +276,13 @@ class OperatorSubmission:
     def record(self):
         if self.tower_plan is not None:
             return {"version": 2, "sha256": self.sha256, "tower": self.tower_plan}
+        key_destination = {"key_destination": self.key_destination} if self.key_destination is not None else {}
         if self.readers is not None:
             return {"version": 3, "sha256": self.sha256, "readers": self.readers, "destinations": self.destinations,
-                    **({"source_pins": self.source_pins} if self.source_pins is not None else {})}
+                    **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **key_destination}
         return {"version": 4 if self.worktrees else 1, "sha256": self.sha256,
                 **({"worktrees": list(self.worktrees)} if self.worktrees else {}),
-                **({"source_pins": self.source_pins} if self.source_pins is not None else {})}
+                **({"source_pins": self.source_pins} if self.source_pins is not None else {}), **key_destination}
 
 
 def valid_reader_grants(workspace, readers):
@@ -312,7 +314,7 @@ def operator_admission(body, workspace):
         return marker
     extra = {1: set(), 3: {"readers", "destinations"}, 4: {"worktrees"}}
     if (not isinstance(marker, dict) or type(marker.get("version")) is not int or marker["version"] not in extra
-            or marker.keys() - {"source_pins"} != {"version", "sha256"} | extra[marker["version"]]
+            or marker.keys() - {"source_pins", "key_destination"} != {"version", "sha256"} | extra[marker["version"]]
             or not isinstance(marker["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", marker["sha256"])
             or body.get("session_id") != operator_parent(workspace)
             or not body.get("member_routes") or not (body.get("worker_checkpoint") or body.get("worker_transport"))
@@ -320,6 +322,13 @@ def operator_admission(body, workspace):
                                                "task_board", "wake_request", "nested_reviewers"))
             or ("member_worktrees" in body) != (marker["version"] == 4)):
         raise ValueError("Invalid operator swarm admission")
+    if "key_destination" in marker:
+        destination = marker["key_destination"]
+        routes = manifest_routes(body)
+        if (not isinstance(destination, str) or not re.fullmatch(r"[0-9a-f]{64}", destination)
+                or not routes or not all(isinstance(route, MemberRoute) and route.instance for route in routes)
+                or len({route.instance for route in routes}) != 1):
+            raise ValueError("Invalid named key destination in the swarm admission")
     if marker["version"] == 4:
         assignments = [binding["assignment"] for binding in member_worktrees(body) if binding]
         if not assignments or assignments != marker["worktrees"]:
@@ -371,8 +380,10 @@ def operator_manifest(journal, workspace, batch, *, submission=None):
     marker = operator_admission(body, workspace)
     if marker is None:
         raise ValueError("Invalid operator swarm admission")
-    if submission is not None and marker != submission.record():
-        raise ValueError("This request ID already names a different swarm submission")
+    if submission is not None:
+        saved = {key: value for key, value in marker.items() if key != "key_destination"}
+        if saved != replace(submission, key_destination=None).record():
+            raise ValueError("This request ID already names a different swarm submission")
     return body
 
 
@@ -431,7 +442,7 @@ def _reader_roots_still_granted(granted, allowed):
 
 async def operator_swarm(client, journal, workspace, config, runtime, *, routes, budget, roles, worker_preset=None,
                          worktrees=None, tower_survey_only=False, allow_peers=False, reader_grants=None,
-                         operator_writers=False, code_index=None):
+                         operator_writers=False, code_index=None, worker_capture=None):
     from wairu.plugins.builtin.files import FilesPlugin
     from wairu.plugins.builtin.shell import ShellPlugin
     from wairu.plugins.builtin.subagents import SubagentsPlugin
@@ -500,7 +511,7 @@ async def operator_swarm(client, journal, workspace, config, runtime, *, routes,
     if not tower_survey_only and not scoped:
         raise ValueError("There are no granted readers in this workspace")
     swarm = LocalSwarm(dispatcher, workers, journal=journal, runtime=runtime,
-                       worker_compaction_config=settings.get("swarm_compaction", {}))
+                       worker_compaction_config=settings.get("swarm_compaction", {}), worker_capture=worker_capture)
     await asyncio.to_thread(swarm.set_enabled, True, budget_id=budget, routes=routes, roles=roles,
                             guarded_streams=budget is not None, worker_preset=worker_preset, worktree_grants=worktrees,
                             allow_peers=allow_peers, code_index=code_index)
