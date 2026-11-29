@@ -685,6 +685,36 @@ def test_blind_source_links_require_exact_generation_and_common_origin():
     assert finding_source_links(origins, packet, ["critic", "reader"], granted) == {"finding-current": ["first"]}
 
 
+def test_checked_read_grant_clips_to_display_rows_in_git(tmp_path, monkeypatch):
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.sessions import council_sources
+    from wairu.sessions.council_blind import RequiredReadGrant
+
+    pytest.importorskip("semantiscan.indexing.passages")
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init", "-q"], check=True)
+    source = "before\u2028αβ\u2028\r\n秘密\n".encode()
+    (tmp_path / "shared.txt").write_bytes(source)
+    subprocess.run(["git", "add", "shared.txt"], check=True)
+    subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                    "-c", "commit.gpgsign=false", "commit", "-qm", "Source"], check=True)
+    receipt = {
+        "batch": "a" * 32, "id": "b" * 64, "member": 1, "generation": 1, "source": "shared.txt",
+        "first": 1, "last": 4, "first_column": 1, "end_column": 1, "end_position": [4, 1],
+        "revision": byte_revision(source), "request": "r", "call": "c", "confirmation": {"confirmed_generation": 1},
+    }
+    monkeypatch.setattr(council_sources, "_checked_read", lambda *_: receipt)
+    grant = RequiredReadGrant("reader", receipt["batch"], 1, receipt["id"], "shared.txt", receipt["revision"], 2, 3)
+    packet = council_sources.freeze_sources([], ["reader", "skeptic"], "HEAD", required_reads=[grant])
+    [key] = packet["seats"]["reader"]
+    assert packet["seats"]["skeptic"] == []
+    passage = packet["entries"][key]
+    assert passage["text"] == "αβ\u2028\r\n"
+    assert source[passage["start"]:passage["end"]] == passage["text"].encode()
+    [origin] = packet["worker_reads"]["reader"][key]
+    assert origin["excerpt"] == [2, 3] and origin["commit"] == packet["commit"]
+
+
 def test_linked_blind_council_only_forwards_ballots_with_the_same_evidence_grants(tmp_path, monkeypatch):
     from wairu.sessions import council_sources
     from wairu.sessions.journal import contract_digest, default_journal

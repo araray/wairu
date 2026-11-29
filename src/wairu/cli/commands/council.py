@@ -87,6 +87,7 @@ from wairu.sessions.journal import (
     default_journal,
 )
 from wairu.sessions.recorded_provider import provider_diagnostic_lines
+from wairu.sessions.swarm_evidence import valid_read_evidence
 from wairu.sessions.swarm_reads import read_confirmation_label, read_receipts
 from wairu.sessions.swarm_receipts import read_swarm
 from wairu.sessions.swarm_view import parse_worker_result_selector, select_worker_attempt
@@ -121,6 +122,26 @@ def _evidence_roster(batch: str, *, include_result_sequences: bool = False) -> d
 def swarm_evidence_rows(batch: str) -> tuple[dict[int, dict], str | None]:
     roster = _evidence_roster(batch, include_result_sequences=True)
     return {member["ordinal"]: swarm_finding(member) for member in roster["members"]}, roster.get("budget_id")
+
+
+def _required_read_grants(findings, specs, seats):
+    rosters = {}
+
+    def load_ranges(batch, ordinal, generation, finding):
+        if batch not in rosters:
+            rosters[batch] = _evidence_roster(batch, include_result_sequences=True)
+        member, attempt = select_worker_attempt(rosters[batch], ordinal, generation)
+        ranges = member.get("required_reads", [])
+        proof = (attempt.get("result") or {}).get("read_evidence")
+        if (
+            attempt.get("result_sequence") != finding["result_sequence"]
+            or not valid_read_evidence(proof, ranges) or not proof["verified"]
+            or swarm_finding({**member, **attempt}).get("required_read_receipts") != finding["required_read_receipts"]
+        ):
+            raise ValueError("The checked ranges differ from the selected saved finding.")
+        return zip(ranges, proof["ranges"], strict=True)
+
+    return required_read_grants(findings, specs, seats, load_ranges)
 
 
 def _saved_findings(roster: dict, selectors: list[str]) -> list[dict]:
@@ -1121,6 +1142,7 @@ async def consult_options(
         raise ValueError("Use --source-workspace with a file citation grant and without --source-ref")
     anonymous_sources = worktree_evidence = None
     evidence, source_budget = None, None
+    required_reads = []
     try:
         if swarm or finding:
             evidence, source_budget = await asyncio.to_thread(
@@ -1132,9 +1154,9 @@ async def consult_options(
         if blind_swarm:
             swarm_packet = evidence
             if cite_required_reads:
-                explicit = cite_read or []
-                expanded = required_read_grants(evidence["members"], cite_required_reads, {seat.name for seat in seats})
-                cite_read = [*explicit, *(grant for grant in expanded if grant not in explicit)]
+                required_reads = await asyncio.to_thread(
+                    _required_read_grants, evidence["members"], cite_required_reads, {seat.name for seat in seats},
+                )
             evidence, anonymous_sources = freeze_blind_swarm(evidence)
         if worktrees is not None and worktree_base is not None and (preview_only or expected_evidence is not None):
             worktree_evidence = await asyncio.to_thread(
@@ -1156,9 +1178,10 @@ async def consult_options(
             cite_search=cite_search,
             cite_json=cite_json,
             cite_receipt=cite_receipt,
+            required_reads=required_reads,
             workspace=source_workspace,
             config_path=config if config is not None else getattr(session, "config_path", None),
-        ) if cite or cite_read or cite_index or cite_search or cite_json or cite_receipt else None
+        ) if cite or cite_read or required_reads or cite_index or cite_search or cite_json or cite_receipt else None
     )
     if decision_method is not None:
         validate_method_inputs(decision_method, source_packet, seats, moderator)
@@ -1924,7 +1947,7 @@ def run(
         [], "--cite-read", help="Grant SEAT=BATCH/READ_ID or SEAT=BATCH/#SEQUENCE after verifying the worker read against Git."
     ),
     cite_required_reads: list[str] = typer.Option(
-        [], "--cite-required-reads", help="Grant the checked pages of a selected SEAT=BATCH:MEMBER@GENERATION[#RECEIPT]."
+        [], "--cite-required-reads", help="Grant the checked ranges of a selected SEAT=BATCH:MEMBER@GENERATION[#RECEIPT]."
     ),
     cite_index: list[str] = typer.Option(
         [], "--cite-index", help="Send SEAT=INDEX_ID/CHUNK_ID from a registered exact generation."
@@ -2506,7 +2529,7 @@ async def council_command(
             "/council workgroups PARENT lists them. Use --workgroup NAME when opening a poll. "
             "Use --worktree ID --base SHA --head SHA --verification SEQ for a pinned patch review. "
             "Use --blind-swarm --finding BATCH:MEMBER@GENERATION to review exact saved reports across batches. "
-            "Use --cite-required-reads SEAT=BATCH:MEMBER@GENERATION to grant the pages that satisfied a selected finding. "
+            "Use --cite-required-reads SEAT=BATCH:MEMBER@GENERATION to grant the checked ranges of a selected finding. "
             "Use --swarm-evidence BATCH with --member and optional --blind-swarm. --trace-file FILE captures timing and outcomes. Use --cite SEAT=PATH:FIRST-LAST for source lines or --cite-json SEAT=PATH#POINTER for a JSON value. /council reads BATCH lists worker reads for --cite-read SEAT=BATCH/#SEQUENCE or SEAT=BATCH/READ_ID. /council index-search INDEX_ID --allow-source PATH --vector-file FILE records hits for --cite-search SEAT=SEARCH_ID/RANK. /council index-search-revoke SEARCH_ID withdraws future admission. /council sources ID --allow-source PATH checks it against HEAD. /council inspect ID --allow-source PATH opens the evidence view in AVUI. Use /council presets to inspect named rosters and --preset NAME to select one.\n/council list · /council show COUNCIL_ID"
         )
     if tokens[0].casefold() == "history":

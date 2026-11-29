@@ -482,8 +482,10 @@ def test_operator_swarm_requires_delivered_line_coverage(tmp_path, recover, guar
 
     workspace = tmp_path / "work"
     workspace.mkdir()
-    (workspace / "evidence.txt").write_text("first long evidence line\nsecond line\n")
-    criteria = [[{"path": "evidence.txt", "start": 1, "end": 2}]]
+    adjacent = "Unrequested line with a private marker"
+    content = f"first long evidence line\r\n{adjacent}\n"
+    (workspace / "evidence.txt").write_text(content)
+    criteria = [[{"path": "evidence.txt", "start": 1, "end": 1}]]
 
     class Review(DirectReviews):
         continuation = None
@@ -494,13 +496,21 @@ def test_operator_swarm_requires_delivered_line_coverage(tmp_path, recover, guar
             step = len(self.requests) - 1
             query = messages[-1]["content"]
             if self.council:
-                return json.dumps({
+                brief = json.loads(query)
+                ballot = {
                     "choice": "reviewed", "rationale": "Review the scope stated in the finding.",
                     "strongest_objection": "Another check could add assurance.",
                     "verification": "Inspect the exact saved passage.",
-                })
+                }
+                if brief["source_passages"]:
+                    entry = brief["source_passages"][-1]
+                    quote = "long evidence line"
+                    ballot.update(rationale=quote, citations=[
+                        {"field": "rationale", "entry_id": entry["entry_id"], "quote": quote},
+                    ])
+                return json.dumps(ballot)
             if step == 0:
-                assert "Required evidence" in query and "evidence.txt:1-2" in query
+                assert "Required evidence" in query and "evidence.txt:1-1" in query
                 return "read-prefix", "read_file_lines", {"path": "evidence.txt", "offset": 1, "limit": 2, "max_chars": 8}
             if step == 1:
                 page = json.loads(replacement.native_feedback(messages, "read-prefix")[-1][1])
@@ -512,8 +522,8 @@ def test_operator_swarm_requires_delivered_line_coverage(tmp_path, recover, guar
                 return "read-rest", "read_file_lines", {
                     **self.continuation, "path": "evidence.txt", "max_chars": 80,
                 }
-            assert step == 3 and replacement.native_feedback(messages, "read-rest")
-            return "Verified both complete lines. GOAL_COMPLETE"
+            assert step == 3 and adjacent in replacement.native_feedback(messages, "read-rest")[-1][1]
+            return "Verified the required first line. GOAL_COMPLETE"
 
     script = Review(False)
     crash = """
@@ -532,7 +542,7 @@ main()
 """
     manifest = tmp_path / "review.json"
     spec = {
-        "description": "Cover two lines",
+        "description": "Cover the first line",
         "prompt_template": "Read and review {{item}}.",
         "items": ["the evidence file"],
         "model": f"deepseek:{replacement.MODEL}",
@@ -590,7 +600,7 @@ main()
 
         if recover and not guarded:
             pytest.importorskip("semantiscan.indexing.passages")
-            (workspace / "evidence.txt").write_text("first long evidence line\nsecond line\n")
+            (workspace / "evidence.txt").write_text(content)
             assert [row["confirmation"]["confirmed_generation"] for row in receipts] == [1, 2]
             selected_reads = read_receipts(journal, str(workspace), batch["id"], member=1, confirmed_for=2)
             assert selected_reads == receipts[1:]
@@ -619,12 +629,22 @@ main()
             assert len(selected) == 2 and preview["sources"]["seats"]["skeptic"] == []
             origin = preview["swarm"]["members"][0]
             assert origin["required_read_receipts"] == [row["id"] for row in receipts]
+            [clipped] = preview["sources"]["worker_reads"]["reader"][selected[1]]
+            assert clipped["id"] == receipts[1]["id"] and clipped["excerpt"] == [1, 1]
+            explicit = [*args[:-2], "--cite-read", f"reader={batch['id']}/{receipts[1]['id']}"]
+            code, expired, output, error = replacement.invoke(
+                entry, [*explicit, "--preview-roster"], env, workspace, 35,
+            )
+            assert code == 0 and not expired, error
+            full = json.loads(output)["evidence_preview"]["sources"]
+            [full_key] = full["seats"]["reader"]
+            assert full["entries"][full_key]["end"] > preview["sources"]["entries"][selected[1]]["end"]
             (workspace / "evidence.txt").write_text("new revision with the same number of lines\nsecond line\n")
             reviewed = [*args, "--expect-evidence", preview["sha256"]]
             code, expired, _, error = replacement.invoke(entry, reviewed, env, workspace, 35)
             assert code == 2 and not expired and b"differs from the worker read" in error
             assert len(script.requests) == 4
-            (workspace / "evidence.txt").write_text("first long evidence line\nsecond line\n")
+            (workspace / "evidence.txt").write_text(content)
             code, expired, output, error = replacement.invoke(entry, reviewed, env, workspace, 35)
             assert code == 0 and not expired, (error, output, script.failures)
             memo = json.loads(output)
@@ -633,12 +653,34 @@ main()
                 body = row["body"]
                 raw = body["messages"][-1]["content"]
                 brief = json.loads(raw)
+                assert adjacent not in raw
                 assert batch["id"] not in raw and all(r["id"] not in raw for r in receipts)
                 if body["model"] == replacement.MODEL:
                     assert brief["finding_sources"] == {origin["finding_id"]: sorted(selected)}
-                    assert len(brief["source_passages"]) == 2
+                    assert [entry["text"] for entry in brief["source_passages"]] == [
+                        "first ", "long evidence line\r\n",
+                    ]
                 else:
                     assert brief["source_passages"] == [] and "finding_sources" not in brief
+            code, expired, output, error = replacement.invoke(entry, [
+                *flags[:2], "council", "inspect", memo["council_id"], "--recorded",
+                "--allow-source", "evidence.txt", "--json",
+            ], env, workspace, 35)
+            assert code == 0 and not expired, error
+            [claim] = [row for row in json.loads(output)["rows"] if "quote" in row]
+            assert claim["worker_reads"] == [clipped] and claim["blind_findings"] == [origin["finding_id"]]
+            from wairu.sessions import council_sources
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.chdir(workspace)
+                patch.setattr(council_sources, "default_journal", lambda: journal)
+                report = council_sources.inspect_claim_worker_read(claim, clipped)
+                assert report["status"] == "verified" and report["lines"] == ["1|long evidence line"]
+                assert report["excerpt"] == [1, 1]
+                with journal.transaction(write=True) as db:
+                    db.execute("DELETE FROM swarm_read_feedback WHERE id=?", (clipped["id"],))
+                report = council_sources.inspect_claim_worker_read(claim, clipped)
+                assert report["status"] == "verified_sealed_passage" and report["lines"] == ["1|long evidence line"]
 
 
 @pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "guarded"])

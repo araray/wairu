@@ -5328,13 +5328,16 @@ A linked council shares ballot text only with voters or a facilitator
 whose brief covers the author's passage grants and finding associations.
 An unavailable ballot appears as withheld and still counts in the result.
 
-#### Grant the checked pages behind a swarm finding
+<a id="grant-the-checked-pages-behind-a-swarm-finding"></a>
+
+#### Grant the checked ranges behind a swarm finding
 
 Use `--cite-required-reads SEAT=BATCH:MEMBER@GENERATION[#RECEIPT]` with a
-selected blind finding. Wairu grants that voter the complete recorded pages
-that satisfied the finding's required reads. This includes a page confirmed
-before recovery if the saved finding used it. The preview shows the exact
-spans, including any surrounding lines in those pages.
+selected blind finding. Wairu grants that voter only the portions of the
+confirmed numbered reads inside the operator's required line ranges. A
+range can span pages confirmed before and after recovery. The preview
+shows the exact byte spans for each voter. Use `--cite-read` to grant a
+complete page explicitly.
 
 ```sh
 finding="$batch:1@2"
@@ -5348,7 +5351,8 @@ wairu council run --preview-roster --blind-swarm --finding "$finding" \
 Use `--expect-evidence` with the preview digest when submitting the run.
 `--source-workspace` checks the current workspace bytes. Use `--source-ref`
 to select a commit. The AVUI finding's **Browse confirmed reads** view also
-shows required pages from earlier confirmations.
+shows required pages from earlier confirmations. When you open a worker
+read from a council claim, the evidence view shows that council's excerpt.
 
 A blind council from a budgeted swarm uses that swarm's spending limit.
 The AVUI brief and CLI roster preview show the inherited budget. You can

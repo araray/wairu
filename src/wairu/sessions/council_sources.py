@@ -9,7 +9,7 @@ import os
 import re
 import stat
 import subprocess
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from threading import Event
 
@@ -30,6 +30,14 @@ _DEFAULT_GIT_SOURCE_MIB = 8
 _MAX_GIT_SOURCE_MIB = 64
 _JSON_SOURCE_BYTES = 8 * _MIB
 _PASSAGE_BYTES = 65_536
+_DISPLAY_SEPARATOR = re.compile(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadExcerpt:
+    receipt: str
+    first: int
+    last: int
 
 
 async def scan_evidence_in_thread(operation, *args, **kwargs):
@@ -314,7 +322,7 @@ def _verify_read_passage(row, span):
 
 def _verified_display_rows(row, text):
     # Keep empty trailing display rows when the selected span ends at column zero.
-    lines = re.split(r"\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]", text)
+    lines = _DISPLAY_SEPARATOR.split(text)
     numbered = [f"{n}|{line}" for n, line in enumerate(lines, row["first"])]
     if contract_digest({"lines": numbered}) != row["rows_sha256"]:
         raise ValueError("Source passage differs from the worker's displayed rows")
@@ -333,17 +341,43 @@ def inspect_claim_worker_read(row, origin):
         or any(receipt[key] != origin[key] for key in ("batch", "id", "member", "generation", "request", "call", "confirmation"))
     ):
         raise ValueError("The worker receipt differs from the sealed council source")
-    lines = _verified_display_rows(receipt, passage["text"])
+    excerpt = origin.get("excerpt")
+    if excerpt is None:
+        lines = _verified_display_rows(receipt, passage["text"])
+    else:
+        first, last = excerpt
+        if not receipt["first"] <= first <= last <= receipt["last"]:
+            raise ValueError("Sealed excerpt exceeds the worker read")
+        lines = _DISPLAY_SEPARATOR.split(passage["text"])
+        if last < receipt["last"] and lines[-1] == "":
+            lines.pop()  # A clipped full row includes its original separator.
+        lines = [f"{n}|{line}" for n, line in enumerate(lines, first)]
+        if (len(lines) != last - first + 1 or report["lines"] is not None
+                and lines != report["lines"][first - receipt["first"]:last - receipt["first"] + 1]):
+            raise ValueError("Sealed excerpt differs from the worker's displayed rows")
+        report["excerpt"] = excerpt
+    report["lines"] = lines
     if report["status"] == "unavailable":
-        report.update(lines=lines, status="verified_sealed_passage")
+        report["status"] = "verified_sealed_passage"
     return report
 
 
 def _coordinates(selection, receipts):
+    if isinstance(selection, _ReadExcerpt):
+        row = receipts[selection.receipt]
+        first_column = row["first_column"] if selection.first == row["first"] else 0
+        last, end_column = (selection.last, row["end_column"]) if selection.last == row["last"] else (
+            selection.last + 1, 0,
+        )
+        return selection.first, last, first_column, end_column
     if not isinstance(selection, str):
         return selection
     row = receipts[selection]
     return row["first"], row["last"], row["first_column"], row["end_column"]
+
+
+def _receipt_key(selection):
+    return selection.receipt if isinstance(selection, _ReadExcerpt) else selection if isinstance(selection, str) else None
 
 
 def _file_entry(span, pointer=None):
@@ -359,7 +393,7 @@ def _file_entry(span, pointer=None):
 
 def freeze_sources(
     specs: list[str], seats: list[str], ref: str, reads: list[str] | None = None, *,
-    config_path: Path | None = None, stop=None, workspace=False, json_specs=None,
+    config_path: Path | None = None, stop=None, workspace=False, json_specs=None, required_reads=(),
 ) -> dict:
     passage_type()
     max_mib = _source_max_mib(config_path, workspace=workspace)
@@ -389,6 +423,25 @@ def freeze_sources(
         key = row["id"]
         receipts[key] = row
         selections.append((seat, row["source"], key))
+    for grant in required_reads:
+        key = grant.receipt
+        if key not in receipts:
+            receipts[key] = _checked_read(grant.batch, key)
+        row = receipts[key]
+        clipped_first, clipped_last = max(grant.first, row["first"]), min(grant.last, row["last"])
+        if (
+            (row["batch"], row["member"], row["source"], row["revision"])
+            != (grant.batch, grant.member, grant.source, grant.revision)
+            or clipped_first > clipped_last or not row.get("end_position")
+        ):
+            raise ValueError("The confirmed worker read differs from the required range")
+        selection = (
+            key if (clipped_first, clipped_last) == (row["first"], row["last"])
+            else _ReadExcerpt(key, clipped_first, clipped_last)
+        )
+        selected = (grant.seat, grant.source, selection)
+        if selected not in selections:
+            selections.append(selected)
     for seat, source, selection in selections:
         if seat not in grants:
             raise ValueError(f"Unknown citation recipient {seat}")
@@ -398,7 +451,7 @@ def freeze_sources(
     entries = {}
     packet_bytes = 0
     for source, ranges in by_source.items():
-        expected = {receipts[key]["revision"] for key in ranges if isinstance(key, str)}
+        expected = {receipts[key]["revision"] for selection in ranges if (key := _receipt_key(selection))}
         if len(expected) > 1:
             raise ValueError(f"Worker reads reference different file revisions: {source}")
         windows = [_coordinates(selection, receipts) for selection in ranges]
@@ -440,12 +493,14 @@ def freeze_sources(
             grants[seat].append(entry_id)
         if entry_id not in order:
             order.append(entry_id)
-        if isinstance(selection, str):
-            row = receipts[selection]
+        if key := _receipt_key(selection):
+            row = receipts[key]
             origin = {
                 k: row[k]
                 for k in ("batch", "id", "member", "generation", "request", "call", "confirmation")
             }
+            if isinstance(selection, _ReadExcerpt):
+                origin["excerpt"] = [selection.first, selection.last]
             origins.setdefault(seat, {}).setdefault(entry_id, []).append(
                 {**origin, **({"revision": row["revision"]} if workspace else {"commit": commit})}
             )
@@ -517,15 +572,15 @@ def freeze_index_sources(specs: list[str], seats: list[str], search_specs=None) 
 
 def freeze_evidence(
     cite, cite_read, cite_index, seats, source_ref, cite_search=None, *, config_path=None, stop=None, workspace=False,
-    cite_json=None, cite_receipt=None,
+    cite_json=None, cite_receipt=None, required_reads=(),
 ):
     """Resolve both sources before any provider or council admission."""
-    if cite_receipt and (cite or cite_read or cite_json) and not workspace:
+    if cite_receipt and (cite or cite_read or cite_json or required_reads) and not workspace:
         raise ValueError("Use --source-workspace to combine search receipts with other file passages.")
     files = (
         freeze_sources(cite or [], seats, source_ref, cite_read, config_path=config_path, stop=stop,
-                       workspace=workspace, json_specs=cite_json)
-        if cite or cite_read or cite_json else None
+                       workspace=workspace, json_specs=cite_json, required_reads=required_reads)
+        if cite or cite_read or cite_json or required_reads else None
     )
     if cite_receipt:
         max_mib = _source_max_mib(config_path, workspace=True)

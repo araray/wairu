@@ -30,6 +30,8 @@ def format_worker_read(report):
     ]
     if confirmation := receipt["confirmation"]:
         lines.append(f"Model · {confirmation.get('configured_instance') or confirmation.get('provider')}/{confirmation.get('model')}")
+    if excerpt := report.get("excerpt"):
+        lines.append(f"Council grant · lines {excerpt[0]} to {excerpt[1]}")
     if report["lines"] is not None:
         label = "Verified from the sealed passage" if report["status"] == "verified_sealed_passage" else "Verified native read"
         lines.extend(("", label, "", *report["lines"]))

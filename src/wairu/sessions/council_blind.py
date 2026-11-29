@@ -2,6 +2,7 @@
 
 import re
 from collections import defaultdict
+from dataclasses import dataclass
 from uuid import UUID
 
 from wairu.sessions.journal import contract_digest
@@ -22,6 +23,18 @@ _SAVED_ID = re.compile(r"([0-9a-f]{32})/[1-9][0-9]{0,2}@([1-9][0-9]{0,11})")
 _MEMBER_ID = re.compile(r"([0-9a-f]{32})/([1-9][0-9]{0,2})(?:@([1-9][0-9]{0,11}))?")
 _READ_GRANT = re.compile(r"([\w.-]+)=([^:]+):([1-9][0-9]{0,2})@([1-9][0-9]{0,11})(?:#([1-9][0-9]{0,18}))?")
 _PROVENANCE = "Worker-reported findings. Refer to findings by ID. Source freshness is unverified."
+
+
+@dataclass(frozen=True, slots=True)
+class RequiredReadGrant:
+    seat: str
+    batch: str
+    member: int
+    receipt: str
+    source: str
+    revision: str
+    first: int
+    last: int
 
 
 def passage_protocol(opening):
@@ -170,8 +183,8 @@ def _valid_required_read_receipts(member):
     )
 
 
-def required_read_grants(findings, specs, seats):
-    """Expand only checked pages belonging to the exact selected saved findings."""
+def required_read_grants(findings, specs, seats, load_ranges):
+    """Resolve checked ranges belonging to the exact selected saved findings."""
     selected = {}
     for row in findings:
         if match := _MEMBER_ID.fullmatch(row["id"]):
@@ -193,8 +206,13 @@ def required_read_grants(findings, specs, seats):
             raise ValueError("Required reads must name one of the exact saved findings selected for this council.")
         if not row.get("required_read_receipts"):
             raise ValueError("The selected finding has no verified required reads.")
-        for ident in row["required_read_receipts"]:
-            grants[f"{seat}={batch}/{ident}"] = None
+        for requirement, proof in load_ranges(batch, int(member), int(generation), row):
+            for ident in proof["receipts"]:
+                grant = RequiredReadGrant(
+                    seat, batch, int(member), ident, requirement["path"], requirement["revision"],
+                    requirement["start"], requirement["end"],
+                )
+                grants[grant] = None
     return list(grants)
 
 
