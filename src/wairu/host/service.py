@@ -104,6 +104,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "workflow.view", "workflow.view.page",
          "workflow.approval.read", "workflow.approval.status", "workflow.timeline",
          "conversation.transcript", "conversation.usage", "conversation.usage.page",
+         "conversation.history.list", "conversation.history.show", "conversation.history.page",
          "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.pause.target", "turn.pause.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
@@ -342,6 +343,12 @@ class HostService:
             case "conversation.usage.page":
                 require_fields(params, ("snapshot_id", "offset"))
                 return self._view_page("conversation usage", _stream_id(params["snapshot_id"], "snapshot_id"),
+                                       _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
+            case "conversation.history.list" | "conversation.history.show":
+                return self._open_view("conversation history", self._conversation_history(method, params))
+            case "conversation.history.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                return self._view_page("conversation history", _stream_id(params["snapshot_id"], "snapshot_id"),
                                        _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
             case "session.transcript.text" | "conversation.transcript.text":
                 conversation = method == "conversation.transcript.text"
@@ -939,6 +946,45 @@ class HostService:
             after = max(0, through - limit)
             pending = window_approvals(db, self.workspace, turn, after, parent=parent)
         return {field: selected, "after": after, "through": through, "pending_approvals": pending}
+
+    def _conversation_history(self, method, params):
+        from wairu.sessions.session_history import UnknownRecordedSession, browse_sessions, show_session
+
+        listing = method == "conversation.history.list"
+        bounds = {"cursor": 512}
+        if listing:
+            bounds.update(query=512, role=16, since=10, before=10)
+            require_fields(params, optional=(*bounds, "limit", "by_turn", "pending_only"))
+        else:
+            bounds.update(session_id=512)
+            require_fields(params, ("session_id",), ("cursor", "limit", "at_turn"))
+        options = {}
+        for field, maximum in bounds.items():
+            if field not in params:
+                continue
+            value = params[field]
+            if not isinstance(value, str) or not 1 <= len(value) <= maximum:
+                raise HostError("invalid_params", f"Invalid {field} in conversation history")
+            options[field] = value
+        if not listing and not options["session_id"].isprintable():
+            raise HostError("invalid_params", "Invalid session ID in conversation history")
+        if listing:
+            options["limit"] = _number(params.get("limit", 20), "limit", 1, 100)
+            for field in ("by_turn", "pending_only"):
+                options[field] = _boolean(params.get(field, False), field)
+        else:
+            options["limit"] = _number(params.get("limit", 8), "limit", 0, 50)
+            if "at_turn" in params:
+                options["at_turn"] = _stream_id(params["at_turn"], "at_turn")
+        try:
+            if listing:
+                return browse_sessions(self.journal, self.workspace, **options)
+            parent = options.pop("session_id")
+            return show_session(self.journal, self.workspace, parent, **options)
+        except UnknownRecordedSession as exc:
+            raise HostError("not_found", "Unknown recorded session in this workspace") from exc
+        except ValueError as exc:
+            raise HostError("invalid_history", "History filters or cursor are invalid. Open a fresh page.") from exc
 
     def _peer_group_of(self, batch, group):
         with self.journal.transaction() as db:

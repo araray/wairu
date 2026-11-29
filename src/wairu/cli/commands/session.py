@@ -8,6 +8,8 @@ from pathlib import Path
 
 import typer
 
+from wairu.cli.commands.artifact_options import ArtifactSocket
+from wairu.host.conversation_history import ConversationHistory
 from wairu.sessions.journal import default_journal
 from wairu.sessions.portable import describe_archive, export_archive, export_redacted_archive, import_archive, read_archive
 from wairu.sessions.session_history import browse_sessions, set_session_title, show_session
@@ -25,6 +27,18 @@ def _history(operation, *args, **kwargs) -> None:
     typer.echo(json.dumps(result, ensure_ascii=False))
 
 
+def _history_view(local, shared, *args, socket_path, **options):
+    if socket_path is None:
+        _history(local, *args, **options)
+        return
+    try:
+        history = ConversationHistory(Path.cwd(), socket_path=socket_path)
+        result = asyncio.run(shared(history, *args, **options))
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(json.dumps(result, ensure_ascii=False))
+
+
 @app.command("list")
 def list_sessions(
     limit: int = typer.Option(20, min=1, max=100),
@@ -32,9 +46,11 @@ def list_sessions(
     since: str | None = typer.Option(None, help="Include activity on or after this UTC date."),
     before: str | None = typer.Option(None, help="Include activity before this UTC date."),
     pending: bool = typer.Option(False, "--pending", help="List conversations with an unfinished turn."),
+    socket_path: ArtifactSocket = None,
 ) -> None:
     """List recorded conversations in this checkout."""
-    _history(browse_sessions, limit=limit, cursor=cursor, since=since, before=before, pending_only=pending)
+    _history_view(browse_sessions, ConversationHistory.browse, socket_path=socket_path, limit=limit, cursor=cursor,
+                  since=since, before=before, pending_only=pending)
 
 
 @app.command("search")
@@ -46,9 +62,11 @@ def search(
     since: str | None = typer.Option(None, help="Include turns settled on or after this UTC date."),
     before: str | None = typer.Option(None, help="Include turns settled before this UTC date."),
     turns: bool = typer.Option(False, "--turns", help="Return every matching settled turn."),
+    socket_path: ArtifactSocket = None,
 ) -> None:
     """Find matches in recorded conversations in this checkout."""
-    _history(browse_sessions, query=query, role=role, limit=limit, cursor=cursor, since=since, before=before, by_turn=turns)
+    _history_view(browse_sessions, ConversationHistory.browse, socket_path=socket_path, query=query, role=role,
+                  limit=limit, cursor=cursor, since=since, before=before, by_turn=turns)
 
 
 @app.command("show")
@@ -56,9 +74,30 @@ def show(
     session_id: str, limit: int = typer.Option(8, min=0, max=50),
     cursor: str | None = typer.Option(None, help="Read the older transcript page using next_cursor."),
     at_turn: str | None = typer.Option(None, help="End the transcript page at this settled turn."),
+    socket_path: ArtifactSocket = None,
 ) -> None:
     """Show settled turns and the resume turn ID at the transcript snapshot."""
-    _history(show_session, session_id, limit=limit, cursor=cursor, at_turn=at_turn)
+    _history_view(show_session, ConversationHistory.show, session_id, socket_path=socket_path, limit=limit,
+                  cursor=cursor, at_turn=at_turn)
+
+
+@app.command("browse")
+def browse_shared(
+    query: str | None = typer.Argument(None, help="Optional search text."),
+    socket_path: Path = typer.Option(..., "--socket", help="Browse conversations on this shared local Wairu host."),
+    turns: bool = typer.Option(False, "--turns", help="Browse individual matching turns."),
+    pending: bool = typer.Option(False, "--pending", help="Browse conversations with unfinished turns."),
+) -> None:
+    """Find, inspect and attach to a shared conversation from the terminal."""
+    try:
+        from wairu.tui.session_browser import browse_companion_sessions
+    except ImportError as exc:
+        raise typer.BadParameter("Session browse requires AVUI with its Python agent widgets") from exc
+    try:
+        history = ConversationHistory(Path.cwd(), socket_path=socket_path)
+        asyncio.run(browse_companion_sessions(history, query=query, by_turn=turns, pending_only=pending))
+    except (OSError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command("rename")

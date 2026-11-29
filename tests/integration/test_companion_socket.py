@@ -749,3 +749,107 @@ async def test_saved_transcript_text_opens_from_history_and_exports_exact_bytes(
                 assert await export(home) == raw
                 assert await export(observer_home, "--conversation", "--socket", str(endpoint)) == raw
     assert not (observer_home / ".local/share/wairu/journal").exists()
+
+
+async def test_shared_session_search_pages_and_attaches_without_a_local_journal(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+    from tests.unit.test_session_history import add_turn
+
+    from wairu.sessions.session_history import browse_sessions, show_session
+
+    workspace, home, observer_home = (tmp_path / name for name in ("project", "home", "observer"))
+    workspace.mkdir()
+    observer_home.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    root = str(workspace)
+    for index in range(10):
+        add_turn(journal, "large-history", f"Large entry {index}", "😀" * 4_000, workspace=root)
+    first = add_turn(journal, "selected-session", "Codec marker original prompt.", "First saved answer.", workspace=root)
+    latest = add_turn(journal, "selected-session", "Codec marker later prompt.", "Second saved answer.", workspace=root)
+    add_turn(journal, "waiting-session", "Pending session prompt.", workspace=root)
+    foreign = add_turn(journal, "foreign-session", "Codec marker foreign prompt.", "Foreign answer.", workspace=str(tmp_path))
+
+    launcher = Path(sys.executable).with_name("wairu-next")
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint, "--read-only", command=(str(launcher), "host")) as process:
+            async with ready_socket(process, endpoint, workspace) as client:
+                filters = {"query": "CODEC MARKER", "role": "user", "limit": 1, "by_turn": True}
+                matches = await client.browse_conversations(**filters)
+                assert matches == browse_sessions(journal, root, **filters)
+                assert matches["sessions"][0]["match_turn_id"] == latest
+                original_cursor = matches["next_cursor"]
+                latest_page = await client.read_conversation_history("selected-session", limit=1)
+                assert latest_page == show_session(journal, root, "selected-session", limit=1)
+                assert latest_page["turns"][0]["turn_id"] == latest
+                pending = await client.browse_conversations(pending_only=True)
+                assert [row["session_id"] for row in pending["sessions"]] == ["waiting-session"]
+                for session_id, anchor, code in (("foreign-session", None, "not_found"),
+                                                 ("selected-session", foreign, "invalid_history")):
+                    with pytest.raises(HostError) as exc:
+                        await client.read_conversation_history(session_id, at_turn=anchor)
+                    assert exc.value.error["code"] == code
+                with pytest.raises(HostError) as exc:
+                    await client.call("conversation.history.list", workspace=str(tmp_path))
+                assert exc.value.error["code"] == "invalid_params"
+
+                frozen = await client.call("conversation.history.show", session_id="large-history", limit=50)
+                assert frozen["next_offset"] is not None
+                fresh = add_turn(journal, "selected-session", "Codec marker new prompt.", "Third saved answer.", workspace=root)
+                async with attach_host(endpoint, workspace=workspace) as second:
+                    older = await second.browse_conversations(**filters, cursor=original_cursor)
+                    assert older["sessions"][0]["match_turn_id"] == first and older["next_cursor"] is None
+                    previous = await second.read_conversation_history("selected-session", limit=1,
+                                                                      cursor=latest_page["next_cursor"])
+                    assert previous["turns"][0]["turn_id"] == first and previous["resume_turn_id"] == latest
+                    with pytest.raises(HostError) as exc:
+                        await second.browse_conversations(**{**filters, "query": "different"}, cursor=original_cursor)
+                    assert exc.value.error["code"] == "invalid_history"
+                    with pytest.raises(HostError) as exc:
+                        await second.call("conversation.history.page", snapshot_id=frozen["snapshot_id"],
+                                          offset=frozen["next_offset"])
+                    assert exc.value.error["code"] == "snapshot_gone"
+                    large = await second.read_conversation_history("large-history", limit=50)
+                    assert large == show_session(journal, root, "large-history", limit=50)
+
+                async def read_cli(*args):
+                    child = await asyncio.create_subprocess_exec(
+                        str(launcher), "session", *args, "--socket", str(endpoint), cwd=workspace,
+                        env={**os.environ, "HOME": str(observer_home)},
+                        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                    )
+                    output, error = await asyncio.wait_for(child.communicate(), 12)
+                    assert child.returncode == 0, error.decode(errors="replace")
+                    return json.loads(output)
+
+                assert await read_cli("list", "--pending") == pending
+                fresh_matches = await read_cli("search", "codec marker", "--turns", "--role", "user", "--limit", "1")
+                assert fresh_matches["sessions"][0]["match_turn_id"] == fresh
+                anchored = await read_cli("show", "selected-session", "--at-turn", first, "--limit", "1")
+                assert anchored["turns"][0]["turn_id"] == first and anchored["resume_turn_id"] == fresh
+
+                def drive():
+                    log = tmp_path / "shared-sessions-terminal.log"
+                    cli = [str(launcher), "session", "browse", "codec marker", "--turns", "--socket", str(endpoint)]
+                    env = {**os.environ, "HOME": str(observer_home), "TERM": "xterm-256color"}
+                    with Peer(cli, env, workspace, 30, log) as peer:
+                        peer.terminal(b"Shared host", b"Matching turns")
+                        peer.terminal(b"reads the matched turn")
+                        peer.send(b"\r")
+                        peer.terminal(b"Third saved answer.")
+                        peer.send(b"\x1b[D")
+                        peer.terminal(b"Second saved answer.")
+                        peer.send(b"\r")
+                        peer.terminal(b"watching conversation")
+                        peer.send(b"\x11")
+                        assert peer.process.wait(timeout=8) == 0
+                    assert b"Foreign answer." not in log.read_bytes()
+
+                await asyncio.to_thread(drive)
+        with local_host(workspace, home, endpoint, "--read-only", command=(str(launcher), "host")) as restarted:
+            async with ready_socket(restarted, endpoint, workspace) as client:
+                continued = await client.browse_conversations(**filters, cursor=original_cursor)
+                assert continued["sessions"][0]["match_turn_id"] == first and continued["next_cursor"] is None
+    assert not (observer_home / ".local/share/wairu/journal").exists()

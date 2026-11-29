@@ -6,6 +6,7 @@ import asyncio
 import sqlite3
 from uuid import uuid4
 
+from avui import Application
 from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
@@ -22,7 +23,7 @@ from avui.widgets import (
 
 from wairu.repl.rewind import REWIND_EFFECTS, turn_label, turn_preview
 from wairu.sessions.response_schema import response_failure_text
-from wairu.sessions.session_history import browse_sessions, select_session, show_session
+from wairu.sessions.session_history import SessionSelection
 from wairu.sessions.tool_outcomes import recorded_reply_notices
 
 _PAGE_SIZE = 12
@@ -124,9 +125,9 @@ class RewindBrowser(Stack):
 
 
 class SessionBrowser(Stack):
-    def __init__(self, journal, workspace, first, query, close, reopen, *, by_turn=False, pending_only=False):
-        self.journal = journal
-        self.workspace = workspace
+    def __init__(self, history, first, query, close, reopen, *, by_turn=False, pending_only=False, attach=False):
+        self.history = history
+        self.attach = attach
         self.query = query
         self.by_turn = by_turn
         self.pending_only = pending_only
@@ -212,6 +213,8 @@ class SessionBrowser(Stack):
 
     def _result_heading(self):
         heading = "Pending conversations" if self.pending_only else "Matching turns" if self.by_turn else "Workspace sessions"
+        if self.attach:
+            heading = f"Shared host · {heading}"
         if self.query:
             heading += f" · {self.query}"
         return f"{heading} · page {self.index + 1}"
@@ -220,8 +223,10 @@ class SessionBrowser(Stack):
         if self.by_turn and self.query is None:
             return "Type words to find a saved turn · Esc back"
         if self.pending_only:
-            return "Enter reopens · Tab searches all sessions · Esc back"
-        return "Enter reads the matched turn · Tab to search · Esc back" if self.by_turn else _BROWSER_HINT
+            return f"Enter {'attaches' if self.attach else 'reopens'} · Tab searches all sessions · Esc back"
+        if self.by_turn:
+            return "Enter reads the matched turn · Tab to search · Esc back"
+        return _BROWSER_HINT.replace("opens", "attaches") if self.attach else _BROWSER_HINT
 
     def _preview(self, key):
         if row := self.rows.get(key):
@@ -279,8 +284,8 @@ class SessionBrowser(Stack):
     async def _load(self, query, cursor, by_turn=None):
         by_turn = self.by_turn if by_turn is None else by_turn
         pending_only = self.pending_only and cursor is not None
-        page = await asyncio.to_thread(
-            browse_sessions, self.journal, self.workspace, query=query, cursor=cursor, limit=_PAGE_SIZE,
+        page = await self.history.browse(
+            query=query, cursor=cursor, limit=_PAGE_SIZE,
             by_turn=by_turn, pending_only=pending_only,
         )
         if cursor is None:
@@ -294,8 +299,8 @@ class SessionBrowser(Stack):
             self.tree.focus_manager.request_focus(self.list if self.rows or self.query else self.search, "history-results")
 
     async def _select(self, session_id):
-        selection = await asyncio.to_thread(select_session, self.journal, self.workspace, session_id)
-        self.reopen(selection)
+        row = await self.history.show(session_id, limit=0)
+        self.reopen(SessionSelection(row["session_id"], row["resume_turn_id"]))
 
     async def _read_transcript(self, session_id, index, match=None):
         if self.transcript is not None and index == 0:
@@ -303,8 +308,9 @@ class SessionBrowser(Stack):
         else:
             cursor = self.transcript_cursors[index] if index else None
             anchor = match.get("match_turn_id") if match else None
-            page = await asyncio.to_thread(show_session, self.journal, self.workspace, session_id,
-                                           limit=1 if anchor else _TRANSCRIPT_SIZE, cursor=cursor, at_turn=anchor)
+            page = await self.history.show(
+                session_id, limit=1 if anchor else _TRANSCRIPT_SIZE, cursor=cursor, at_turn=anchor,
+            )
         if self.transcript is None:
             self.transcript_first, self.transcript_cursors = page, [None]
             self.transcript_match = match
@@ -338,7 +344,7 @@ class SessionBrowser(Stack):
             keys.append("Left older")
         if index:
             keys.append("Right newer")
-        self.hint.set_text(" · ".join([*keys, "Enter reopens", "Esc sessions"]))
+        self.hint.set_text(" · ".join([*keys, "Enter attaches" if self.attach else "Enter reopens", "Esc sessions"]))
 
     @staticmethod
     def _turn_text(turn):
@@ -375,3 +381,26 @@ class SessionBrowser(Stack):
         self._preview(self.list.cursor_key)
         self.hint.set_text(self._result_hint())
         self.tree.focus_manager.request_focus(self.list, "history-results")
+
+
+async def browse_companion_sessions(history, *, query=None, by_turn=False, pending_only=False):
+    from wairu.tui.turn_observer import TurnObserver
+
+    first = await history.browse(query=query, limit=_PAGE_SIZE, by_turn=by_turn, pending_only=pending_only)
+    app = Application(id="wairu-shared-sessions", title="Wairu shared sessions")
+    selected = None
+
+    def attach(selection):
+        nonlocal selected
+        if selection.turn_id is None:
+            raise ValueError("This conversation has no recorded turn to attach. Its settled history is available here.")
+        selected = selection.turn_id
+        app.stop(reason="attach to recorded conversation")
+
+    app.set_root(SessionBrowser(
+        history, first, query, lambda: app.stop(reason="session browser closed"), attach,
+        by_turn=by_turn, pending_only=pending_only, attach=True,
+    ))
+    await app.run_until_stopped()
+    if selected is not None:
+        await TurnObserver(history.socket_path, history.workspace, selected, conversation=True).run()

@@ -2145,19 +2145,20 @@ class WairuAvui:
         self.route_picker_cleanup = asyncio.create_task(picker.shutdown())
 
     async def _open_session_browser(self, query):
-        from wairu.sessions.session_history import browse_sessions, session_search_args
+        from wairu.host.conversation_history import ConversationHistory
+        from wairu.sessions.session_history import session_search_args
         from wairu.tui.session_browser import SessionBrowser, _PAGE_SIZE
 
-        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        history = ConversationHistory(Path.cwd(), journal=default_journal())
         try:
             query, by_turn, pending_only = session_search_args(query)
-            page = await asyncio.to_thread(
-                browse_sessions, journal, workspace, query=query, limit=_PAGE_SIZE, by_turn=by_turn,
+            page = await history.browse(
+                query=query, limit=_PAGE_SIZE, by_turn=by_turn,
                 pending_only=pending_only,
             )
             if self.turn is not None and not self.turn.done():
                 raise ValueError("Turn in progress")
-            browser = SessionBrowser(journal, workspace, page, query, self._close_session_browser,
+            browser = SessionBrowser(history, page, query, self._close_session_browser,
                                      self._select_session, by_turn=by_turn, pending_only=pending_only)
             self._mount_view(browser, browser.list if browser.rows or pending_only else browser.search)
             self.session_browser = browser

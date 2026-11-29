@@ -255,6 +255,13 @@ wairu session show "$session_id"
 wairu run --engine lite --tui-backend avui --resume-turn "$resume_turn_id"
 ```
 
+From a separate terminal connected to the workspace's shared host, use
+`wairu session browse --socket PATH` to browse, preview, and attach without
+looking up a turn ID first. Add a search phrase, `--turns`, or `--pending`
+to start from that view. Enter attaches to the current conversation, and
+Ctrl+Q closes the attachment. `wairu session list`, `session search`, and
+`session show` also accept `--socket PATH` and return the host's JSON pages.
+
 `--continue` opens the newest recorded conversation in the current workspace.
 It restores the original pending turn and any saved approval, or shows the
 settled reply from the journal. It uses the saved Lite conversation's route

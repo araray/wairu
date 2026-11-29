@@ -47,10 +47,25 @@ from wairu.sessions.tool_artifacts import TRANSFER_CHUNK, TURN_LIMIT, artifact_s
 _HANDLE = re.compile(r"[0-9a-f]{32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _TERMINAL_JOBS = frozenset(("exited", "cancelled", "timed_out", "failed"))
+_CONVERSATION_STATES = frozenset(("pending", "settled", "archived", "forked", "migrated"))
 
 
 class HostConnectionError(ConnectionError):
     """The connection lost framing, timed out, or stopped responding."""
+
+
+def _history_cursor(view):
+    token = view.get("next_cursor")
+    return "next_cursor" in view and (token is None or isinstance(token, str) and 1 <= len(token) <= 512)
+
+
+def _conversation_summary(row):
+    return (isinstance(row, dict) and isinstance(row.get("state"), str) and row["state"] in _CONVERSATION_STATES
+            and all(isinstance(row.get(key), str) for key in ("session_id", "updated_at", "title", "preview"))
+            and 1 <= len(row["session_id"]) <= 512 and row["session_id"].isprintable()
+            and type(row.get("settled_turns")) is int and row["settled_turns"] >= 0
+            and all(key in row and (row[key] is None or isinstance(row[key], str) and _HANDLE.fullmatch(row[key]))
+                    for key in ("latest_turn_id", "resume_turn_id")))
 
 
 def _validate_job(row, identifier=None):
@@ -479,6 +494,51 @@ class HostClient:
                 or usage.get("schema") != "wairu.conversation.usage.v1"):
             raise HostConnectionError("Invalid conversation usage snapshot")
         return usage
+
+    async def browse_conversations(
+        self, *, query: str | None = None, role: str = "any", since: str | None = None,
+        before: str | None = None, cursor: str | None = None, limit: int = 20,
+        by_turn: bool = False, pending_only: bool = False,
+    ) -> dict[str, Any]:
+        """List or search workspace conversations at a journaled history boundary."""
+        method = "conversation.history.list"
+        if method not in self.hello["capabilities"]:
+            raise HostConnectionError("Conversation search is unavailable on this host")
+        scope = {field: value for field, value in (
+            ("query", query), ("role", role), ("since", since), ("before", before), ("cursor", cursor),
+            ("limit", limit), ("by_turn", by_turn), ("pending_only", pending_only),
+        ) if value is not None}
+        view = await self._read_view(method, "conversation.history.page", **scope)
+        sessions = view.get("sessions")
+        if (not _history_cursor(view) or not isinstance(sessions, list) or len(sessions) > limit
+                or not all(_conversation_summary(row) for row in sessions)):
+            raise HostConnectionError("Invalid conversation history page")
+        if by_turn and any(not isinstance(row.get("match_turn_id"), str) or not _HANDLE.fullmatch(row["match_turn_id"])
+                           for row in sessions):
+            raise HostConnectionError("Invalid matching turn in conversation search")
+        return view
+
+    async def read_conversation_history(
+        self, session_id: str, *, limit: int = 8, cursor: str | None = None, at_turn: str | None = None,
+    ) -> dict[str, Any]:
+        """Open a settled transcript page and its current or pinned attach target."""
+        method = "conversation.history.show"
+        if method not in self.hello["capabilities"]:
+            raise HostConnectionError("Conversation history is unavailable on this host")
+        scope = {"session_id": session_id, "limit": limit}
+        if cursor is not None:
+            scope["cursor"] = cursor
+        if at_turn is not None:
+            scope["at_turn"] = UUID(at_turn).hex
+        view = await self._read_view(method, "conversation.history.page", **scope)
+        turns = view.get("turns")
+        if (not _conversation_summary(view) or view["session_id"] != session_id or not _history_cursor(view)
+                or not isinstance(turns, list) or len(turns) > limit
+                or not all(isinstance(row, dict) and isinstance(row.get("turn_id"), str)
+                           and _HANDLE.fullmatch(row["turn_id"]) for row in turns)
+                or (at_turn is not None and (not turns or turns[-1]["turn_id"] != scope["at_turn"]))):
+            raise HostConnectionError("Invalid settled conversation transcript")
+        return view
 
     async def read_live_response(self, turn_id: str, *, conversation: bool = False) -> dict[str, Any]:
         """Inspect transient response text or tool progress separately from the committed cursor."""
