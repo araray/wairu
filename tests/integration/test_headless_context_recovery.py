@@ -241,6 +241,116 @@ next_main()
     assert needle.encode() not in stdout and not stderr
 
 
+@pytest.mark.parametrize("reactive", [False, True], ids=["proactive", "combined"])
+def test_installed_headless_compaction_reuses_a_cut_saved_before_dispatch(tmp_path, reactive):
+    from benchmarks import replacement as fixture
+    from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "first.txt").write_text("current evidence 1\n")
+    (workspace / "second.txt").write_text("current evidence 2\n")
+    task = "Verify both evidence files and report the results."
+    old_output = "large old feedback " * 900
+    crash = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT
+
+original = CodingReceipts.add
+async def exit_after_compaction(self, kind, *args, **kwargs):
+    await original(self, kind, *args, **kwargs)
+    if kind == HEADLESS_COMPACTION_EVENT:
+        os._exit(74)
+
+CodingReceipts.add = exit_after_compaction
+main()
+"""
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+            self.handoff = None
+
+        def answer(self, body):
+            messages = body["messages"]
+            assert sum(message["content"] == task for message in messages if message["role"] == "user") == 1
+            if feedback := fixture.native_feedback(messages, "second-read"):
+                assert "current evidence 2" in feedback[-1][1]
+                assert self.handoff in [message["content"] for message in messages]
+                return "Verified both evidence files."
+            if feedback := fixture.native_feedback(messages, "first-read"):
+                assert "current evidence 1" in feedback[-1][1]
+                assert not fixture.native_feedback(messages, "old-shell")
+                self.handoff, = [message["content"] for message in messages if message["role"] == "assistant"
+                                 and (message.get("content") or "").startswith("Handoff from settled conversation history")]
+                assert 'omitted_chars' in self.handoff and len(self.handoff) < len(old_output) / 2
+                excerpts = [json.loads(line) for line in self.handoff.splitlines() if line.startswith("{")]
+                assert any(quote.get("calls") == [{"id": "old-shell", "name": "run_command"}] for quote in excerpts)
+                assert any(quote.get("result_for") == "old-shell" for quote in excerpts)
+                return "second-read", "read_file_lines", {"path": "second.txt"}
+            if feedback := fixture.native_feedback(messages, "old-shell"):
+                assert old_output[:8000] in feedback[-1][1]
+                return "first-read", "read_file_lines", {"path": "first.txt"}
+            return "old-shell", "run_command", {
+                "command": shlex.join([sys.executable, "-c", "print('large old feedback ' * 900)"]),
+            }
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        if reactive:
+            profile.write_text(profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"')
+                               .replace('[providers.deepseek]', '[providers.openrouter]'))
+        with profile.open("a") as config:
+            config.write('\n[wairu.compaction]\nheadless_threshold_tokens=2000\nkeep_recent=2\n')
+            if reactive:
+                config.write('auto="literal"\nreactive=true\n')
+        common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--allowed-tools", "run_command"]
+
+        def run(command, expected=0):
+            result = subprocess.run(command, cwd=workspace, env=env, text=True, capture_output=True, timeout=40)
+            assert result.returncode == expected, (result.stderr, script.failures)
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        opened = run([sys.executable, "-B", "-c", crash, *common, "--record-turn", "-p", task], 74)
+        [cut] = [row for row in opened if row["type"] == HEADLESS_COMPACTION_EVENT]
+        assert cut["step"] == 2 and cut["after_tokens"] < cut["watermark_tokens"] < cut["before_tokens"]
+        assert len(script.requests) == 2
+        profile.write_text(profile.read_text().replace("headless_threshold_tokens=2000", "headless_threshold_tokens=99999"))
+        trace = tmp_path / "resumed.jsonl"
+        resumed = run([str(entry), *common, "--resume-turn", cut["turn_id"], "--trace-context", "--trace-file", str(trace)])
+        assert resumed[-1]["result"]["response"] == "Verified both evidence files."
+        [replayed] = [row for row in resumed if row["type"] == HEADLESS_COMPACTION_EVENT]
+        assert replayed["replayed"] and replayed["at"] == cut["at"]
+        assert len(script.requests) == 4 and not script.failures
+
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        rows = list(journal.replay(str(workspace), "coding", cut["turn_id"]))
+        assert [row["seq"] for row in rows if row["kind"] == HEADLESS_COMPACTION_EVENT] == [cut["at"]]
+        assert [row["body"].get("pressure_sequence") for row in rows if row["kind"] == "attempt.started"] == [
+            None, None, cut["at"], cut["at"],
+        ]
+        from wairu.sessions.trace import inspect_trace
+        from wairu.sessions.trace_context import context_progression
+        from wairu.sessions.trace_timeline import inspect_timeline
+
+        observed = context_progression(inspect_trace(trace, include_context=True))["attempts"]
+        assert len(observed) == 2 and all(row["pressure_sequence"] == cut["at"] for row in observed)
+        assert all(row["input"]["preparation"]["source_counts"]["compacted_history"] == 1 for row in observed)
+        timeline = inspect_timeline([trace], journal=journal, workspace=str(workspace))
+        [decision] = [row for row in timeline["events"] if row["kind"] == HEADLESS_COMPACTION_EVENT]
+        assert decision["after_tokens"] == cut["after_tokens"]
+        assert script.handoff not in trace.read_text()
+
+
 def _invoke(config, args, *, expected=0):
     from wairu.cli.main import app
 

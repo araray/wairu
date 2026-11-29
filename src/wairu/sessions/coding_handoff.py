@@ -149,7 +149,7 @@ def _review_state(db, turn, *, admission=None):
     return _event(db, turn.workspace, turn.parent, source_session)
 
 
-def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, worker_evidence=False):
+def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, worker_evidence=False, native_calls=False):
     lines = [
         "Handoff from settled conversation history.",
         "Each JSON line quotes a saved message by occurrence. Some assistant and tool text is abbreviated.",
@@ -163,6 +163,16 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, wor
         if message.role == "user" and len(content) > remaining:
             raise ValueError("The extract exceeds the handoff limit. Keep more recent messages.")
         quote = {"source": message.id, "role": message.role}
+        if native_calls:
+            calls = message.tool_calls or message.metadata.get("tool_calls")
+            if message.role == "assistant" and calls:
+                from llmcore.context.tool_feedback import response_tool_calls
+
+                normalized = response_tool_calls({"message": {"tool_calls": calls}})
+                if normalized:
+                    quote["calls"] = [{"id": call["id"], "name": call["function"]["name"]} for call in normalized]
+            elif message.role == "tool" and (call_id := message.tool_call_id or message.metadata.get("tool_call_id")):
+                quote["result_for"] = call_id
         if message.role != "user" and len(content) > head_chars + tail_chars:
             quote.update(head=content[:head_chars], tail=content[-tail_chars:],
                          omitted_chars=len(content) - head_chars - tail_chars)

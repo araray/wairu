@@ -493,6 +493,8 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
                 slowest_hooks[phase] = {"name": proposal.get("name"), "call_id": call["call_id"],
                                         "step": call["step"], **hook}
     observation = turn_usage_observation(usage)
+    headless_cuts = [{key: event[key] for key in ("at", "step", "before_tokens", "after_tokens", "watermark_tokens")}
+                     for event in activity["context_events"] if event["type"] == "context.headless_compacted"]
     return {
         "schema": "wairu.chess.trial-summary.v1", "trial": trial,
         **{field: observation[field] for field in (
@@ -505,6 +507,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
         "tool_hooks": {"outcomes_by_phase": {phase: dict(counts) for phase, counts in hook_counts.items()},
                        "slowest_by_phase": slowest_hooks},
         "context_events": dict(Counter(event["type"] for event in activity["context_events"])),
+        **({"headless_compaction": headless_cuts} if headless_cuts else {}),
         **_request_evidence(trial, activity["model_requests"]),
         "observed_provider_outcomes": dict(outcomes), "omitted_captures": omitted,
         "captures": [{field: capture[field] for field in (

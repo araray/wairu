@@ -87,6 +87,8 @@ from wairu.sessions.headless_prompt import (
     BASE_SPELL,
     CHECK_SPELL,
     CONTINUATION_SPELL,
+    HEADLESS_COMPACT_PROMPT_VERSION,
+    HEADLESS_COMPACT_RECALL_PROMPT_VERSION,
     HEADLESS_PROMPT_EVENT,
     HEADLESS_RECALL_PROMPT_VERSIONS,
     HEADLESS_TASK_PROMPT_VERSION,
@@ -512,7 +514,12 @@ def print_command(
             if len(required.encode()) > MAX_GUIDANCE_BYTES:
                 raise ValueError("The task and opening project guidance exceed the native request guidance limit")
         headless_context = None
+        headless_compaction = None
         settings = wairu_config.get("compaction")
+        if record_turn:
+            from wairu.sessions.headless_compaction import headless_compaction_policy
+
+            headless_compaction = headless_compaction_policy(settings)
         if record_turn and isinstance(settings, dict) and settings.get("reactive"):
             from wairu.sessions.automatic_compaction import compaction_policy
 
@@ -635,6 +642,7 @@ def print_command(
                                    for key in ("max_tool_rounds", "tool_limit_synthesis", "max_output_tokens")
                                    if key in receipts.opened}
                     prompt_profile = receipts.opened.get("headless_prompt_version")
+                    headless_compaction = receipts.opened.get("headless_compaction")
                 else:
                     tool_limits = {"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}
                     if output_limit is not None:
@@ -644,6 +652,8 @@ def print_command(
                     prompt_profile = None
                     if CODING_RECEIPT_VERSION > 1:
                         prompt_profile = HEADLESS_TASK_RECALL_PROMPT_VERSION if recall_enabled else HEADLESS_TASK_PROMPT_VERSION
+                        if headless_compaction:
+                            prompt_profile = HEADLESS_COMPACT_RECALL_PROMPT_VERSION if recall_enabled else HEADLESS_COMPACT_PROMPT_VERSION
                 binding_fields = {
                     "provider": effective_provider,
                     "model": effective_model,
@@ -656,6 +666,7 @@ def print_command(
                     "permission_mode": permission_mode,
                     "persona_allow": persona_tool_allow,
                     **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
+                    **({"headless_compaction": headless_compaction} if headless_compaction else {}),
                     **({"required_check": require_check} if require_check is not None else {}),
                     **tool_limits,
                     **({"mcp_sources": [source.server.binding_record() for source in mcp_sources]} if mcp_sources else {}),
@@ -700,7 +711,6 @@ def print_command(
                         context_fields = {
                             "headless_context_profile_version": version,
                             "headless_context_keep_recent": headless_context["keep_recent"],
-                            "llmcore_session_id": f"headless-{receipts.id}",
                         }
                         version = HEADLESS_TASK_CONTEXT_TURN_VERSION
                     if budget is not None:
@@ -708,14 +718,16 @@ def print_command(
                     opening = dict(
                         version=version,
                         **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
+                        **({"headless_compaction": headless_compaction} if headless_compaction else {}),
+                        **({"llmcore_session_id": f"headless-{receipts.id}"}
+                           if headless_compaction or headless_context or swarm_scope is not None else {}),
                         repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
                         host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
                         **({"output_limit_redraft": OUTPUT_LIMIT_REDRAFT_POLICY}
                            if stream and isinstance(protocol_section, dict) and protocol_section.get("stream_tools") is True
                            and not moderation_guard and not response_schema and budget is None else {}),
                         **context_fields,
-                        **({"swarm_scope": swarm_scope, "llmcore_session_id": f"headless-{receipts.id}"}
-                           if swarm_scope is not None else {}),
+                        **({"swarm_scope": swarm_scope} if swarm_scope is not None else {}),
                         **({"workspace_instructions": workspace_instructions} if workspace_instructions else {}),
                         **({"program_profile_version": profile_version} if program_opt_in else {}),
                         **({"budget_id": budget} if budget is not None else {}),

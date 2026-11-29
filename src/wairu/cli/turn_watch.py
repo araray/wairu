@@ -367,7 +367,7 @@ def format_watch_record(record):
             label += f" · exit {event['exit_code']}"
         if usage := event.get("resource_usage"):
             label += f" · {format_resource_usage(usage)}"
-        if event["type"] == "context.pressure":
+        if event["type"] in ("context.pressure", "context.headless_compacted"):
             for field in ("outcome", "summary_outcome"):
                 if value := event.get(field):
                     label += f" · {value.replace('_', ' ')}"

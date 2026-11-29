@@ -9030,6 +9030,22 @@ JSONL shows `pin_task` at opening and `task_pinned` on each subsequent model
 request. `wairu turn show TURN` also shows the saved policy. Pinning works
 independently of provider-rejection recovery.
 
+### Compact history during a recorded headless turn
+
+Set an estimated message-token threshold for a long recorded Lite run.
+
+```toml
+[wairu.compaction]
+headless_threshold_tokens = 16000
+keep_recent = 8
+```
+
+Start the run with `--record-turn`. Wairu can replace older settled tool
+exchanges with a local extract before the next model request. It keeps the
+original task, recent messages and current native tool feedback. The saved
+cut survives `--resume-turn`. Check `wairu turn watch ID --once` or the private
+trace timeline for its before and after estimates.
+
 ### Keep large shell logs out of the model prompt
 
 Set `offload_shell_feedback = true` under `[wairu.protocol]` in a recorded Lite

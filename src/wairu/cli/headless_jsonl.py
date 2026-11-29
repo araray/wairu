@@ -13,6 +13,7 @@ from contextlib import contextmanager, redirect_stdout, suppress
 from functools import partial
 
 from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
+from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.process_usage import recorded_shell_usage
@@ -389,8 +390,9 @@ class CodingFrames:
             self.emit("model.started", step=body["step"], **origin, **_context_links(body),
                       **({"steering_count": len(body["steering"])} if body.get("steering") else {}),
                       **({"task_pinned": True} if self._pin_task and body["step"] > 0 else {}))
-        elif kind == "context.pressure":
-            self.emit("context.pressure", **origin, **context_pressure_fields(body))
+        elif kind in ("context.pressure", HEADLESS_COMPACTION_EVENT):
+            self.emit(kind, **origin, **context_pressure_fields(body),
+                      **({"step": body["step"]} if kind == HEADLESS_COMPACTION_EVENT else {}))
         elif kind == HEADLESS_PROMPT_EVENT and (recall := headless_recall_summary(body)) is not None:
             self.emit("context.memory_recall", **origin, **recall)
         elif kind == "attempt.not_sent":

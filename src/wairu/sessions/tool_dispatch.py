@@ -3658,6 +3658,13 @@ class ToolDispatcher:
             options = self._project_feedback(options, offloaded["feedback"])
             if self._recorder:
                 self._recorder.receipt("feedback.offloaded", offloaded["sequence"])
+        if receipts.opened.get("headless_compaction"):
+            from wairu.sessions.coding_handoff import supports_handoff
+            from wairu.sessions.headless_compaction import headless_compaction_options
+
+            if not self.supports_planning() or not supports_handoff(self._llmcore):
+                raise UnsettledTurn("context_recovery_unavailable", "Headless compaction needs native tool feedback and handoffs")
+            options = await headless_compaction_options(self._llmcore, receipts, step, request_text, options)
         refusal = None
         reactive = receipts.reactive_context
         if reactive:
@@ -3746,7 +3753,8 @@ class ToolDispatcher:
                 prepared_options = self._project_feedback(prepared_options, feedback)
             retry_sequence = retry["sequence"] if retry else None
             attempt = receipts.attempt_key(step)
-            pressure_sequence = receipts.context_pressure["sequence"] if receipts.context_pressure else None
+            pressure = receipts.context_pressure or getattr(receipts, "headless_cut", None)
+            pressure_sequence = pressure["sequence"] if pressure else None
             initial = await self._initial_provider_input(receipts) if step == 0 else None
             retired = (receipts.provider_attempt or {}).get("completion") if owner_retry else None
             previous = receipts.provider_attempt or {}
@@ -3764,8 +3772,8 @@ class ToolDispatcher:
             worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
             if (receipts.budget_id or worker_turn) and completion is None:
                 raise UnsettledTurn("contract_changed", "Recorded workers and budgeted coding require a saved input pin")
-            if receipts.headless_context and completion is None:
-                raise UnsettledTurn("contract_changed", "Headless context recovery requires a saved input pin")
+            if (receipts.headless_context or receipts.opened.get("headless_compaction")) and completion is None:
+                raise UnsettledTurn("contract_changed", "Headless context compaction or recovery requires a saved input pin")
             if retired and (
                 not completion or any(completion[field] != retired[field] for field in ("session", "store"))
             ):
