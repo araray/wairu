@@ -2540,9 +2540,9 @@ def test_resume_keeps_headless_prompt_saved_before_the_first_provider_call(works
     assert turn.provider_attempt is None and not (workspace / "requests").exists()
     opened = turn.headless_prompt_sequence
     if memory_mode == "disabled":
-        assert turn.headless_prompt["version"] == 1 and "memory_recall_status" not in turn.status()
+        assert turn.headless_prompt["version"] == 3 and "memory_recall_status" not in turn.status()
     else:
-        assert turn.headless_prompt["version"] == 2
+        assert turn.headless_prompt["version"] == 4
         assert foreign not in turn.headless_prompt["memory_text"]
         assert turn.status()["memory_recall_status"] == ("prepared" if saved_id else "no_matches")
         observation = turn.status()["memory_recall"]
@@ -2552,7 +2552,7 @@ def test_resume_keeps_headless_prompt_saved_before_the_first_provider_call(works
             assert observation["placement"]["slot"] == "system_prompt"
             forged = {**turn.headless_prompt, "memory_text": turn.headless_prompt["memory_text"].replace(memory_text, substitute)}
             with pytest.raises(ValueError, match="Invalid recorded memory recall"):
-                validate_headless_prompt(forged, version=2, query=PROMPT, required_check=False, structured=False)
+                validate_headless_prompt(forged, version=4, query=PROMPT, required_check=False, structured=False)
         else:
             assert not turn.headless_prompt["memory_text"] and observation["placement"] is None
         assert asyncio.run(update_memory("replace")) == 1

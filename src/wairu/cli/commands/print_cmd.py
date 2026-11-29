@@ -88,8 +88,9 @@ from wairu.sessions.headless_prompt import (
     CHECK_SPELL,
     CONTINUATION_SPELL,
     HEADLESS_PROMPT_EVENT,
-    HEADLESS_PROMPT_VERSION,
-    HEADLESS_RECALL_PROMPT_VERSION,
+    HEADLESS_RECALL_PROMPT_VERSIONS,
+    HEADLESS_TASK_PROMPT_VERSION,
+    HEADLESS_TASK_RECALL_PROMPT_VERSION,
     REPAIR_SPELL,
     SCHEMA_SPELL,
     capture_headless_prompt,
@@ -642,7 +643,7 @@ def print_command(
                         tool_limits["tool_limit_synthesis"] = TOOL_LIMIT_SYNTHESIS_POLICY
                     prompt_profile = None
                     if CODING_RECEIPT_VERSION > 1:
-                        prompt_profile = HEADLESS_RECALL_PROMPT_VERSION if recall_enabled else HEADLESS_PROMPT_VERSION
+                        prompt_profile = HEADLESS_TASK_RECALL_PROMPT_VERSION if recall_enabled else HEADLESS_TASK_PROMPT_VERSION
                 binding_fields = {
                     "provider": effective_provider,
                     "model": effective_model,
@@ -1117,7 +1118,7 @@ async def _run_headless(
         tools_for_prompt = [] if native_tools and not max_tool_rounds else tools
         recall = None
         if not opening_preview and draft_context is None and (
-            (prompt_profile == HEADLESS_RECALL_PROMPT_VERSION and saved_prompt is None)
+            (prompt_profile in HEADLESS_RECALL_PROMPT_VERSIONS and saved_prompt is None)
             or (receipts is None and (plugin_config or {}).get("memory", {}).get("long_term") is True)
         ):
             recall = await _headless_recall(registry, prompt)
@@ -1190,17 +1191,22 @@ async def _run_headless(
                 )
                 await asyncio.to_thread(swarm_source.restore_recorded_scope, swarm_scope)
                 dispatcher.add_source(swarm_source)
+            admit_tasks = receipts is not None and receipts.headless_task_profile and receipts.headless_prompt is None
+            task_policy = dispatcher.recorded_task_policy() if admit_tasks and max_tool_rounds else None
             if draft_context is not None and saved_prompt is not None:
                 from wairu.cli.context_preview import capture_opening_draft
 
-                recall_enabled = prompt_profile == HEADLESS_RECALL_PROMPT_VERSION
+                recall_enabled = prompt_profile in HEADLESS_RECALL_PROMPT_VERSIONS
                 await capture_opening_draft(
                     draft_context, dispatcher, llmcore, registry, receipts, prompt, headless_prompt_text(saved_prompt),
                     enrollment=enrollment, swarm_scope=swarm_scope, provider=provider, model=model,
                     attachments=attachments, guidance=request_guidance, recall=recall_enabled,
+                    durable_tasks=task_policy is not None,
                 )
                 if recall_enabled:
                     saved_prompt = with_headless_recall(saved_prompt, await _headless_recall(registry, prompt))
+            if admit_tasks:
+                saved_prompt = {**saved_prompt, "version": prompt_profile, "task_policy": task_policy}
             if receipts and receipts.headless_program:
                 if program_config is None:
                     raise UnsettledTurn("contract_changed", "Resume with the original headless program policy")

@@ -11,6 +11,7 @@ from wairu.sessions.session_plans import accepted_criteria_in
 
 TASK_TURN_VERSION = 23
 _CATEGORY = "session-tasks"
+_HEADLESS_CATEGORY = "headless-turn-tasks"
 _STATUSES = ("pending", "in_progress", "completed", "cancelled")
 _TASK_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
@@ -70,15 +71,15 @@ def valid_task_policy(policy):
             and type(policy["max_items"]) is int and policy["max_items"] > 0)
 
 
-def _stream(workspace, session):
-    return uuid5(NAMESPACE_URL, f"wairu:session-tasks:{workspace}\0{session}").hex
+def _stream(workspace, session, category):
+    return uuid5(NAMESPACE_URL, f"wairu:{category}:{workspace}\0{session}").hex
 
 
-def _tasks_in(db, workspace, session):
+def _tasks_in(db, workspace, session, category=_CATEGORY):
     row = db.execute("""SELECT events.seq, events.body FROM streams
         JOIN events ON events.stream=streams.id AND events.seq=streams.tail
         WHERE streams.id=? AND streams.workspace=? AND streams.parent=? AND streams.category=?""",
-        (_stream(workspace, session), workspace, session, _CATEGORY)).fetchone()
+        (_stream(workspace, session, category), workspace, session, category)).fetchone()
     if row is None:
         return {"at": 0, "todos": []}
     body = json.loads(row["body"])
@@ -126,16 +127,18 @@ def _project(db, workspace, session, view):
             **({"goal": {key: observed[key] for key in ("id", "at", "state")}} if observed else {})}
 
 
-def read_tasks(journal, workspace, session):
+def read_tasks(journal, workspace, session, *, headless=False):
+    category = _HEADLESS_CATEGORY if headless else _CATEGORY
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            return _project(db, workspace, session, _tasks_in(db, workspace, session))
+            view = _tasks_in(db, workspace, session, category)
+            return {**view, "count": len(view["todos"])} if headless else _project(db, workspace, session, view)
     except (FileNotFoundError, UninitializedJournal):
         return {"at": 0, "todos": [], "count": 0}
 
 
-def _prepare(journal, workspace, session, arguments, limit):
+def _prepare(journal, workspace, session, category, arguments, limit):
     if not isinstance(arguments, dict) or arguments.keys() - {"expected_at", "todos", "plan_at", "plan_digest"}:
         raise ValueError("Provide the expected_at revision, todos, and the approved plan address for linked tasks")
     expected = arguments.get("expected_at")
@@ -163,10 +166,10 @@ def _prepare(journal, workspace, session, arguments, limit):
         active |= status == "in_progress"
     with journal.transaction() as db:
         db.execute("BEGIN")
-        if _tasks_in(db, workspace, session)["at"] != expected:
+        if _tasks_in(db, workspace, session, category)["at"] != expected:
             raise JournalConflict("The task list changed. Read the current revision and retry.")
         linked = {item["criterion_id"] for item in result if "criterion_id" in item}
-        approved = accepted_criteria_in(db, workspace, session) if linked else None
+        approved = accepted_criteria_in(db, workspace, session) if linked and category == _CATEGORY else None
         if linked and (not approved or arguments.get("plan_digest") != approved["digest"]
                        or type(arguments.get("plan_at")) is not int or arguments["plan_at"] != approved["at"]
                        or linked - {item["id"] for item in approved["criteria"]}):
@@ -177,29 +180,38 @@ def _prepare(journal, workspace, session, arguments, limit):
 async def record_task_call(receipts, step, call, definition):
     from wairu.sessions.coding_receipts import pending_interactive_in
     from wairu.sessions.turn_cancellation import require_no_cancel
+    from wairu.sessions.turn_pausing import require_no_pause
 
-    journal, workspace, session = receipts.journal, receipts.workspace, receipts.parent
+    journal, workspace = receipts.journal, receipts.workspace
+    interactive = receipts.interactive
+    session = receipts.parent if interactive else receipts.id
+    category = _CATEGORY if interactive else _HEADLESS_CATEGORY
+    policy = receipts.task_policy
+    if policy is None:
+        raise ValueError("This turn has no admitted native task policy")
     write = definition is TASK_WRITE
     arguments = call["arguments"]
     if write:
-        expected, body = await asyncio.to_thread(_prepare, journal, workspace, session, arguments,
-                                                 receipts.opened["task_policy"]["max_items"])
+        expected, body = await asyncio.to_thread(_prepare, journal, workspace, session, category, arguments,
+                                                 policy["max_items"])
         payload = {"at": expected + 1, "count": len(body["todos"]), **body}
     else:
         if arguments:
             raise ValueError("todo_read takes no arguments")
-        payload = await asyncio.to_thread(read_tasks, journal, workspace, session)
+        payload = await asyncio.to_thread(read_tasks, journal, workspace, session, headless=not interactive)
 
     def admit(db):
         require_no_cancel(db, workspace, receipts.id, "effect.started")
-        if pending_interactive_in(db, workspace, session) != receipts.id:
+        if receipts.opened.get("headless_pause"):
+            require_no_pause(db, workspace, receipts.id)
+        if interactive and pending_interactive_in(db, workspace, session) != receipts.id:
             raise JournalConflict("The recorded turn no longer owns this session")
         if not write:
             return
         if body.get("plan") and body["plan"] != _plan_address(accepted_criteria_in(db, workspace, session)):
             raise JournalConflict("The task links refer to a superseded plan")
         journal.append_in_transaction(
-            db, stream=_stream(workspace, session), workspace=workspace, parent=session, category=_CATEGORY,
+            db, stream=_stream(workspace, session, category), workspace=workspace, parent=session, category=category,
             expected_tail=expected, command=f"{receipts.id}/{step}/{call['id']}", kind="tasks.replaced",
             body={"version": 1, **body, "source": {"turn": receipts.id, "step": step, "call_id": call["id"]}},
         )

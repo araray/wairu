@@ -29,7 +29,8 @@ from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR
 from wairu.sessions.headless_prompt import (
     HEADLESS_PROMPT_EVENT,
     HEADLESS_PROMPT_VERSIONS,
-    HEADLESS_RECALL_PROMPT_VERSION,
+    HEADLESS_RECALL_PROMPT_VERSIONS,
+    HEADLESS_TASK_PROMPT_VERSIONS,
     headless_recall_summary,
     validate_headless_prompt,
 )
@@ -2675,6 +2676,16 @@ class CodingReceipts(JournalWriter):
         return (self.context_pressure or {}).get("handoff") or self.opened.get("history_handoff")
 
     @property
+    def headless_task_profile(self) -> bool:
+        return self.opened.get("headless_prompt_version") in HEADLESS_TASK_PROMPT_VERSIONS
+
+    @property
+    def task_policy(self) -> dict | None:
+        if self.headless_task_profile and self.headless_prompt is not None:
+            return self.headless_prompt["task_policy"]
+        return self.opened.get("task_policy")
+
+    @property
     def instruction_captures(self) -> list[dict[str, Any]]:
         return [
             self.opened["workspace_instructions"],
@@ -3072,7 +3083,7 @@ class CodingReceipts(JournalWriter):
     def status(self) -> dict[str, Any]:
         recall = self.opened.get("memory_recall")
         recall_status = None
-        if self.opened.get("headless_prompt_version") == HEADLESS_RECALL_PROMPT_VERSION:
+        if self.opened.get("headless_prompt_version") in HEADLESS_RECALL_PROMPT_VERSIONS:
             if self.headless_prompt is not None:
                 recall = self.headless_prompt["memory_recall"]
                 recall_status = headless_recall_summary(self.headless_prompt)["status"]
@@ -3215,7 +3226,8 @@ class CodingReceipts(JournalWriter):
             **({"memory_recall_status": recall_status} if recall_status else {}),
             **({"tool_output": outputs} if outputs else {}),
             "calls": calls,
-            **{key: self.opened[key] for key in ("plan_policy", "accepted_plan", "task_policy") if key in self.opened},
+            **{key: self.opened[key] for key in ("plan_policy", "accepted_plan") if key in self.opened},
+            **({"task_policy": self.task_policy} if self.task_policy is not None else {}),
             **({"headless_questions": True, "questions": [
                 {**{field: request[field] for field in ("question_id", "sequence", "step", "deadline_ms")},
                  "state": self.question_resolutions.get(key, {}).get(

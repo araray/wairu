@@ -60,7 +60,7 @@ def _pool_candidate(candidate, show_text):
 
 async def capture_opening_draft(
     draft, dispatcher, client, registry, receipts, prompt, system_prompt, *, enrollment, swarm_scope, provider, model,
-    attachments, guidance, recall,
+    attachments, guidance, recall, durable_tasks,
 ):
     """Capture an opening estimate without invoking a model or a tool."""
     try:
@@ -87,6 +87,7 @@ async def capture_opening_draft(
             questions=recorded_question_tools(receipts), swarm_scope=swarm_scope, provider=provider, model=model,
             attachments=attachments, handoff=None, guidance=guidance, omissions=[],
             pool=enrollment.get("coding_pool"), guarded_input_limit=input_limit, fresh=True, draft_context=draft,
+            durable_tasks=durable_tasks,
         )
     except Exception as exc:
         logger.debug("Opening draft preparation unavailable (%s)", type(exc).__name__)

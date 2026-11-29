@@ -462,6 +462,11 @@ until a fresh write explicitly links it to the current plan.
 If the configuration uses pre-tool or post-tool hooks, the builtin todo tools
 use their in-memory list so those hooks keep running.
 
+In a recorded headless Lite run, ask Wairu to track the work in its task list.
+Use `wairu todos --turn TURN_ID` from the same workspace to read the latest
+revision while the run is active or afterwards. `--resume-turn TURN_ID`
+keeps the same list and returns any settled task write as native tool feedback.
+
 #### Complete a goal with worktree verification
 
 Accept a plan in a recorded session and choose a managed worktree assignment

@@ -1423,16 +1423,31 @@ def goal(
 
 
 @app.command(name="todos")
-def todos(session: str = typer.Option(..., "--session", help="Recorded conversation ID.")) -> None:
-    """Inspect the durable task list and its linked criterion evidence."""
+def todos(
+    session: str | None = typer.Option(None, "--session", help="Recorded conversation ID."),
+    turn: str | None = typer.Option(None, "--turn", help="Recorded headless turn ID."),
+) -> None:
+    """Inspect a recorded conversation's or headless turn's durable task list."""
     import json
     import sqlite3
 
     from wairu.sessions.journal import default_journal
     from wairu.sessions.session_tasks import read_tasks
 
+    if (session is None) == (turn is None):
+        raise typer.BadParameter("Choose one of --session or --turn.")
+    workspace, journal = str(Path.cwd().resolve()), default_journal()
     try:
-        view = read_tasks(default_journal(), str(Path.cwd().resolve()), session)
+        if turn is not None:
+            from wairu.sessions.coding_receipts import CodingReceipts
+
+            receipts = CodingReceipts(journal, workspace, turn)
+            receipts.load()
+            if not receipts.headless_task_profile or receipts.task_policy is None:
+                raise ValueError("This headless turn has no admitted native task list.")
+            view = read_tasks(journal, workspace, receipts.id, headless=True)
+        else:
+            view = read_tasks(journal, workspace, session)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(view, ensure_ascii=False))

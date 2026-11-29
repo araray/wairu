@@ -3,11 +3,16 @@
 import json
 
 from wairu.sessions.memory_recall import bind_recall, validate_recorded_recall
+from wairu.sessions.session_tasks import valid_task_policy
 from wairu.sessions.trace_worker_inputs import _match, _number
 
 HEADLESS_PROMPT_VERSION = 1
 HEADLESS_RECALL_PROMPT_VERSION = 2
-HEADLESS_PROMPT_VERSIONS = (HEADLESS_PROMPT_VERSION, HEADLESS_RECALL_PROMPT_VERSION)
+HEADLESS_TASK_PROMPT_VERSION = 3
+HEADLESS_TASK_RECALL_PROMPT_VERSION = 4
+HEADLESS_RECALL_PROMPT_VERSIONS = (HEADLESS_RECALL_PROMPT_VERSION, HEADLESS_TASK_RECALL_PROMPT_VERSION)
+HEADLESS_TASK_PROMPT_VERSIONS = (HEADLESS_TASK_PROMPT_VERSION, HEADLESS_TASK_RECALL_PROMPT_VERSION)
+HEADLESS_PROMPT_VERSIONS = (HEADLESS_PROMPT_VERSION, HEADLESS_RECALL_PROMPT_VERSION, *HEADLESS_TASK_PROMPT_VERSIONS)
 HEADLESS_PROMPT_EVENT = "prompt.headless_admitted"
 BASE_SPELL = "wairu/headless/system"
 CONTINUATION_SPELL = "wairu/turn/continuation_direct_answer"
@@ -48,8 +53,10 @@ def validate_headless_prompt(body, *, version, query, required_check, structured
     if structured:
         expected.update(("schema", "repair"))
     fields = {"version", "spells", "tools_text"}
-    if version == HEADLESS_RECALL_PROMPT_VERSION:
+    if version in HEADLESS_RECALL_PROMPT_VERSIONS:
         fields.update(("memory_text", "memory_recall"))
+    if version in HEADLESS_TASK_PROMPT_VERSIONS:
+        fields.add("task_policy")
     if (body.keys() != fields or type(body["version"]) is not int or body["version"] != version
             or version not in HEADLESS_PROMPT_VERSIONS or not isinstance(body["spells"], dict)
             or set(body["spells"]) != expected or not isinstance(body["tools_text"], str)):
@@ -60,7 +67,11 @@ def validate_headless_prompt(body, *, version, query, required_check, structured
                 or not isinstance(spell["text"], str)
                 or (spell["source_revision"] is not None and not isinstance(spell["source_revision"], str))):
             raise ValueError("Invalid recorded headless spell capture")
-    if version == HEADLESS_RECALL_PROMPT_VERSION:
+    if version in HEADLESS_TASK_PROMPT_VERSIONS:
+        policy = body["task_policy"]
+        if policy is not None and not valid_task_policy(policy):
+            raise ValueError("Invalid headless task policy")
+    if version in HEADLESS_RECALL_PROMPT_VERSIONS:
         _validate_memory(body, query)
 
 
@@ -94,7 +105,7 @@ def headless_prompt_text(body):
 
 def headless_recall_summary(body):
     """Return only counts and timing from a headless recall admission."""
-    if body.get("version") != HEADLESS_RECALL_PROMPT_VERSION:
+    if body.get("version") not in HEADLESS_RECALL_PROMPT_VERSIONS:
         return None
     receipt = body.get("memory_recall")
     if not isinstance(receipt, dict) or not isinstance(items := receipt.get("items"), list):

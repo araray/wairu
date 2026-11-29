@@ -89,7 +89,82 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
         comparison = opening["draft_context"]
         assert comparison["status"] == "compared" and "changed" not in comparison["block_changes"]["messages"]
         assert comparison["counts"]["tools"]["draft"] == comparison["counts"]["tools"]["observed"] == len(wire_tools)
+        assert comparison["block_changes"]["tools"] == {}
         assert "draft_context" not in followup
+
+
+def test_installed_headless_tasks_survive_process_loss_after_publication(tmp_path):
+    import subprocess
+
+    from benchmarks import replacement as fixture
+    from wairu.sessions.journal import SessionJournal
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    task = {"id": "verify", "content": "Verify the result", "status": "in_progress"}
+    crash = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+
+original = CodingReceipts.add
+async def exit_after_publication(self, kind, *args, **kwargs):
+    await original(self, kind, *args, **kwargs)
+    if kind == 'tool.result' and kwargs.get('result', {}).get('tool_name') == 'todo_write':
+        os._exit(74)
+
+CodingReceipts.add = exit_after_publication
+main()
+"""
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            definitions = {item["function"]["name"]: item["function"] for item in body["tools"]}
+            assert "expected_at" in definitions["todo_write"]["parameters"]["required"]
+            messages = body["messages"]
+            if feedback := fixture.native_feedback(messages, "read-tasks"):
+                snapshot = json.loads(feedback[-1][1])
+                assert snapshot["at"] == 1 and snapshot["todos"] == [task]
+                return "Recovered the durable task."
+            if feedback := fixture.native_feedback(messages, "write-tasks"):
+                snapshot = json.loads(feedback[-1][1])
+                assert snapshot["at"] == 1 and snapshot["todos"] == [task]
+                return "read-tasks", "todo_read", {}
+            return "write-tasks", "todo_write", {"expected_at": 0, "todos": [task]}
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        common = [*flags[:2], "--output-format", "json", "--engine", "lite"]
+
+        def run(command, *, cwd=workspace, code=0):
+            result = subprocess.run(command, cwd=cwd, env=env, text=True, capture_output=True, timeout=35)
+            assert result.returncode == code, (result.stderr, script.failures)
+            return json.loads(result.stdout) if result.stdout else None
+
+        run([sys.executable, "-B", "-c", crash, *common, "--record-turn", "-p", "Track one task."], code=74)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        assert len(script.requests) == 1 and not script.failures
+        inspect_tasks = [str(entry), "todos", "--turn", turn["id"]]
+        snapshot = run(inspect_tasks)
+        assert snapshot["at"] == 1 and snapshot["todos"] == [task]
+        assert snapshot["source"] == {"turn": turn["id"], "step": 0, "call_id": "write-tasks"}
+        assert run([str(entry), "todos", "--session", turn["id"]])["todos"] == []
+        missing = subprocess.run(inspect_tasks, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=35)
+        assert missing.returncode != 0 and task["content"] not in missing.stdout + missing.stderr
+
+        resumed = run([str(entry), *common, "--resume-turn", turn["id"]])
+        assert resumed["response"] == "Recovered the durable task."
+        assert run(inspect_tasks) == snapshot
+        assert len(script.requests) == 3 and not script.failures
 
 
 def test_pool_context_preview_is_free_and_tracked_send_compares_each_reached_route(tmp_path, monkeypatch):

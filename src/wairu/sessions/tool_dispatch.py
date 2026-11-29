@@ -2247,7 +2247,7 @@ class ToolDispatcher:
     async def preview_context(
         self, message, system_prompt, *, workspace, recorded, planning, questions, swarm_scope,
         provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False, pool=None, routes=(),
-        fresh=False, pressure_preview=None, draft_context=None, guarded_input_limit=None,
+        fresh=False, pressure_preview=None, draft_context=None, guarded_input_limit=None, durable_tasks=True,
     ):
         """Build the opening Lite request with a local, inspection-only catalog."""
         from wairu.sessions.session_plans import CRITERIA_PLAN_TURN_VERSION, plan_proposal_tool, trusted_plan_read
@@ -2272,7 +2272,7 @@ class ToolDispatcher:
                 entries.append((skills.definition(), None))
             if swarm_scope and (version := swarm_scope.get("task_proposals")):
                 entries.extend((td, None) for td in lead_tools(version))
-            if recorded and self.recorded_task_policy(entries):
+            if recorded and durable_tasks and self.recorded_task_policy(entries):
                 tasks = {td.name: td for td in (TASK_READ, TASK_WRITE)}
                 entries = [(tasks.get(td.name, td) if source is None else td, source) for td, source in entries]
         entries.extend((td, None) for td in questions)
@@ -2630,13 +2630,16 @@ class ToolDispatcher:
             if not self.supports_board_proposals() or any(td.name in names for td, _ in tool_entries):
                 raise UnsettledTurn("contract_changed", "Restore the admitted coordinator task proposal tools")
             tool_entries.extend((tool, None) for tool in definitions)
-        if receipts and (recorded_tasks := receipts.opened.get("task_policy")):
+        if isinstance(receipts, CodingReceipts) and (receipts.task_policy is not None or receipts.headless_task_profile):
             from wairu.sessions.session_tasks import TASK_READ, TASK_WRITE
 
-            if self.recorded_task_policy(tool_entries) != recorded_tasks:
+            task_policy = (self.recorded_task_policy(tool_entries)
+                           if max_tool_rounds or not receipts.headless_task_profile else None)
+            if task_policy != receipts.task_policy:
                 raise UnsettledTurn("contract_changed", "Restore the admitted built-in task tools and item limit")
-            tasks = {tool.name: tool for tool in (TASK_READ, TASK_WRITE)}
-            tool_entries = [(tasks.get(td.name, td) if source is None else td, source) for td, source in tool_entries]
+            if task_policy is not None:
+                tasks = {tool.name: tool for tool in (TASK_READ, TASK_WRITE)}
+                tool_entries = [(tasks.get(td.name, td) if source is None else td, source) for td, source in tool_entries]
         if receipts and receipts.questions_enabled:
             question_tools = recorded_question_tools(receipts)
             names = {tool.name for tool in question_tools}
@@ -4588,9 +4591,11 @@ class ToolDispatcher:
                               "result": None, "error": str(exc)}
                 else:
                     executed.append(result)
-        elif (receipts.opened.get("task_policy") and call["name"] in {"todo_read", "todo_write"}
+        elif (isinstance(receipts, CodingReceipts) and receipts.task_policy is not None
+              and call["name"] in {"todo_read", "todo_write"}
               and self._is_tool_allowed(call["name"]) and call["name"] in (advertised_names or ())):
             from wairu.sessions.session_tasks import TASK_READ, TASK_WRITE, record_task_call
+            from wairu.sessions.turn_cancellation import CancellationQueued
 
             expected = TASK_READ if call["name"] == TASK_READ.name else TASK_WRITE
             if source is not None or definition is not expected:
@@ -4602,6 +4607,8 @@ class ToolDispatcher:
                     await self._require_coding_settlement(receipts.steps[step]["spend"], receipts)
                 try:
                     result = await record_task_call(receipts, step, call, definition)
+                except (CancellationQueued, HeadlessPauseQueued):
+                    raise
                 except ValueError as exc:
                     result = {"tool_name": call["name"], "call_id": call_id, "success": False,
                               "result": None, "error": str(exc)}
