@@ -4295,8 +4295,12 @@ header observed alongside it.
 
 Wairu seals a body after its observed terminal condition. An interrupted stream
 can leave its earlier request retained and its response unsealed. A close,
-failure or capture gap can produce a verified response prefix. The body capture
-has separate memory, size and workspace limits. Expiry blocks new reads.
+failure or capture gap can produce a verified response prefix. Local seals use
+lossless compression when it saves space. `trace body` still verifies and reads
+the original bytes, including any provider content encoding. One capture can
+store up to 8 MiB of encoded payload. One direction can retain up to 1 MiB of
+original bytes, and the capture can seal up to 128 directions. Expiry blocks
+new reads.
 Body retention starts a local cleanup process for the private store. It can
 outlive the capture host and reclaims expired bodies as soon as their writers
 release the capture lease. `trace prune-bodies` also performs an immediate
@@ -4319,9 +4323,11 @@ writer's observed lease status. A direction may still be publishing when
 the writer is active. Select an attempt to inspect beyond the first 128
 directions.
 
-The audit lists byte counts and whether each sealed body agrees with the
-transport's recorded length and terminal state. Use `trace prompt` for
-private request text or `trace body` for byte ranges.
+The audit lists original byte counts and whether each sealed body agrees with
+the transport's recorded length and terminal state. New captures report a
+`run limit` gap when the capture fills its disk allowance and `pending limit`
+when outstanding bodies fill the writer's memory allowance. Use `trace prompt`
+for private request text or `trace body` for byte ranges.
 
 ### Compare two retained wire requests
 

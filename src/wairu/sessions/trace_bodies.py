@@ -12,6 +12,7 @@ import stat
 import tempfile
 import threading
 import time
+import zlib
 from collections import Counter
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -30,12 +31,13 @@ WORKSPACE_LIMIT = 256 * BODY_LIMIT
 _MAX_BODIES = 128
 _MAX_RUNS = 256
 _ROW_LIMIT = 2048
+_COMPRESSION_MIN = 1024
 _LATEST_EXPIRY = (2**63 - 1) // 1_000_000_000 + 86_400
 _ID = re.compile(r"[0-9a-f]{32}")
 _BODY_FILE = re.compile(r"[0-9a-f]{32}-[1-8]-(request|response)\.body")
 _TEMP_FILE = re.compile(r"\.body-[a-z0-9_]+")
 _OPEN = os.O_NOFOLLOW | os.O_NONBLOCK if os.name == "posix" else 0
-_GAPS = (None, "body_limit", "run_limit", "capture_gap", "source_unavailable")
+_GAPS = (None, "body_limit", "run_limit", "pending_limit", "capture_gap", "source_unavailable")
 _ACTIVE_RETRY = 2
 
 
@@ -237,11 +239,11 @@ class HttpBodyWriter:
         self._state_root = default_journal().path.parent
         self._reclaim_expired = reclaim_expired
         # Each admitted direction can enqueue at most one seal. Pending and
-        # queued prefixes draw from the same finite run budget.
+        # in-flight prefixes share a memory allowance independent of disk usage.
         self._queue = queue.Queue(maxsize=_MAX_BODIES)
         self._lock = threading.Lock()
         self._closed = threading.Event()
-        self._remaining = RUN_LIMIT
+        self._pending_bytes = 0
         self._prefixes: dict[str, _Prefix | None] = {}
         self._thread = threading.Thread(target=self._work, name="wairu-http-bodies", daemon=True)
         self._thread.start()
@@ -302,6 +304,7 @@ class HttpBodyWriter:
     def _work(self):
         try:
             with self._open() as directory:
+                remaining = RUN_LIMIT
                 while time.time() < self.expires_at:
                     if self._closed.is_set() and self._queue.empty():
                         break
@@ -312,7 +315,11 @@ class HttpBodyWriter:
                     if item is None:
                         break
                     name, prefix, frame = item
-                    self._seal(directory / name, prefix, frame)
+                    pending = len(prefix.data)
+                    remaining -= self._seal(directory / name, prefix, frame, remaining)
+                    prefix.data.clear()
+                    with self._lock:
+                        self._pending_bytes -= pending
         except (OSError, ValueError) as exc:
             logger.debug("HTTP body storage unavailable (%s)", type(exc).__name__)
         finally:
@@ -328,14 +335,14 @@ class HttpBodyWriter:
         if frame.offset != len(prefix.data):
             prefix.gap = "capture_gap"
             return
-        kept = min(len(frame.data), BODY_LIMIT - len(prefix.data), self._remaining)
+        kept = min(len(frame.data), BODY_LIMIT - len(prefix.data), RUN_LIMIT - self._pending_bytes)
         prefix.data.extend(frame.data[:kept])
-        self._remaining -= kept
+        self._pending_bytes += kept
         if kept < len(frame.data):
-            prefix.gap = "body_limit" if len(prefix.data) == BODY_LIMIT else "run_limit"
+            prefix.gap = "body_limit" if len(prefix.data) == BODY_LIMIT else "pending_limit"
 
     @staticmethod
-    def _seal(path, prefix, frame):
+    def _seal(path, prefix, frame, remaining):
         _check_outcome(frame.direction, frame.outcome)
         retained = len(prefix.data)
         if type(frame.offset) is not int or frame.offset < retained:
@@ -347,8 +354,21 @@ class HttpBodyWriter:
             gap = "source_unavailable"
         elif frame.offset > retained and not gap:
             gap = "body_limit" if retained == BODY_LIMIT else "capture_gap"
-        _publish(path, {"retained": retained, "observed": frame.offset, "outcome": frame.outcome,
-                        "gap": gap, "sha256": hashlib.sha256(prefix.data).hexdigest()}, prefix.data)
+        storage = {}
+        payload = prefix.data
+        if remaining and retained >= _COMPRESSION_MIN:
+            encoded = zlib.compress(prefix.data, level=1)
+            # Include envelope overhead when either storage format fits the body.
+            if len(encoded) <= remaining and (retained > remaining or len(encoded) + 48 < retained):
+                payload = encoded
+                storage = {"encoding": "zlib", "stored": len(encoded)}
+        if len(payload) > remaining:
+            del prefix.data[remaining:]
+            retained, gap = remaining, "run_limit"
+        receipt = {"retained": retained, "observed": frame.offset, "outcome": frame.outcome,
+                   "gap": gap, "sha256": hashlib.sha256(prefix.data).hexdigest(), **storage}
+        _publish(path, receipt, payload)
+        return len(payload)
 
 
 def _check_outcome(direction, outcome):
@@ -368,7 +388,9 @@ def _read_body(path, direction, *, directory_fd=None):
     with os.fdopen(os.open(path, os.O_RDONLY | _OPEN, dir_fd=directory_fd), "rb") as stream:
         _private_file(stream.fileno())
         receipt = _json_line(stream)
-        if receipt.keys() != {"retained", "observed", "outcome", "gap", "sha256"}:
+        fields = {"retained", "observed", "outcome", "gap", "sha256"}
+        compressed = receipt.keys() == fields | {"encoding", "stored"}
+        if not compressed and receipt.keys() != fields:
             raise ValueError("Invalid retained HTTP body receipt")
         retained, observed = receipt["retained"], receipt["observed"]
         _check_outcome(direction, receipt["outcome"])
@@ -376,7 +398,22 @@ def _read_body(path, direction, *, directory_fd=None):
             or receipt["gap"] not in _GAPS or (retained < observed and receipt["gap"] is None)
             or (receipt["outcome"] == "unavailable" and (observed or receipt["gap"] != "source_unavailable"))):
             raise ValueError("Invalid retained HTTP body range")
-        data = stream.read(retained + 1)
+        if compressed:
+            stored = receipt.pop("stored")
+            if receipt.pop("encoding") != "zlib" or type(stored) is not int or not 0 < stored < retained:
+                raise ValueError("Invalid HTTP body storage encoding")
+            payload = stream.read(stored + 1)
+            if len(payload) != stored:
+                raise ValueError("HTTP body bytes differ from their receipt")
+            decoder = zlib.decompressobj()
+            try:
+                data = decoder.decompress(payload, retained + 1)
+            except zlib.error as exc:
+                raise ValueError("Invalid compressed HTTP body") from exc
+            if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+                raise ValueError("Invalid compressed HTTP body")
+        else:
+            data = stream.read(retained + 1)
         if len(data) != retained or hashlib.sha256(data).hexdigest() != receipt.pop("sha256"):
             raise ValueError("HTTP body bytes differ from their receipt")
         return receipt, data
@@ -577,6 +614,8 @@ def format_http_retention(report):
         label = f"  Attempt {row['attempt']}.{row['exchange']} {row['direction']} · {row['state'].replace('_', ' ')}"
         if "retained" in row:
             label += f" · {row['retained']:,} of {row['observed']:,} bytes"
+        if gap := row.get("gap"):
+            label += f" · {gap.replace('_', ' ')}"
         if row.get("transport_matches") is False:
             label += " · transport differs"
         lines.append(label)

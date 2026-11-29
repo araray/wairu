@@ -1,7 +1,9 @@
 """Verify independent body retention reservations and byte-prefix integrity."""
 
 import json
+import random
 import time
+import zlib
 from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
@@ -18,8 +20,8 @@ def _wait_for(path):
         time.sleep(0.01)
 
 
-def _send(writer, attempt, offset, data, outcome=None):
-    writer.submit(SimpleNamespace(attempt_id=attempt, exchange=1, direction="response",
+def _send(writer, attempt, offset, data, outcome=None, *, direction="response"):
+    writer.submit(SimpleNamespace(attempt_id=attempt, exchange=1, direction=direction,
                                  offset=offset, data=data, outcome=outcome))
 
 
@@ -97,8 +99,80 @@ def test_stalled_disk_writer_keeps_concurrent_fragment_seals_within_the_run_budg
     assert len(list(directory.glob("*.body"))) == 13
     for attempt in attempts:
         receipt, data = bodies._read_body(directory / bodies._body_name(attempt, 1, "response"), "response")
-        assert receipt == {"retained": 160, "observed": 161, "outcome": "eof", "gap": "run_limit"}
+        assert receipt == {"retained": 160, "observed": 161, "outcome": "eof", "gap": "pending_limit"}
         assert data == b"B" * 160
+
+
+def test_sustained_capture_can_read_exact_late_requests_after_the_raw_budget(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    writer = bodies.HttpBodyWriter(uuid4().hex, 1, 1, int(time.time()) + 60)
+    directory = bodies._workspace_root(create=True) / writer.run
+    bodies_sent = {}
+    try:
+        for number in range(52):
+            attempt = uuid4().hex
+            messages = [{"role": "user", "content": "Chess " * 400} for _ in range(50 + number)]
+            data = json.dumps({"messages": messages, "request": number}).encode()
+            path = directory / bodies._body_name(attempt, 1, "request")
+            _send(writer, attempt, 0, data, direction="request")
+            _send(writer, attempt, len(data), None, "buffered", direction="request")
+            _wait_for(path)
+            bodies_sent[path] = data
+    finally:
+        writer.close()
+
+    assert sum(map(len, bodies_sent.values())) > bodies.RUN_LIMIT
+    assert sum(path.stat().st_size for path in bodies_sent) < bodies.RUN_LIMIT // 10
+    for path, data in bodies_sent.items():
+        assert bodies._read_body(path, "request") == (
+            {"retained": len(data), "observed": len(data), "outcome": "buffered", "gap": None}, data,
+        )
+
+    # Encoded suffixes, mismatched sizes, and decompression beyond the receipt
+    # are all invalid even before a reader can return any original bytes.
+    header, encoded = path.read_bytes().split(b"\n", 1)
+    receipt = json.loads(header)
+    assert receipt["encoding"] == "zlib" and receipt["stored"] == len(encoded)
+    for invalid in (encoded + b"tail", encoded[:-1], zlib.compress(data + b"too long")):
+        path.write_bytes(json.dumps({**receipt, "stored": len(invalid)}).encode() + b"\n" + invalid)
+        with pytest.raises(ValueError, match="Invalid compressed HTTP body"):
+            bodies._read_body(path, "request")
+    wrong_content = zlib.compress(b"Z" * len(data))
+    path.write_bytes(json.dumps({**receipt, "stored": len(wrong_content)}).encode() + b"\n" + wrong_content)
+    with pytest.raises(ValueError, match="HTTP body bytes differ"):
+        bodies._read_body(path, "request")
+
+
+def test_incompressible_bytes_respect_the_disk_budget_after_pending_memory_is_released(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(bodies, "RUN_LIMIT", 6000)
+    writer = bodies.HttpBodyWriter(uuid4().hex, 1, 1, int(time.time()) + 60)
+    directory = bodies._workspace_root(create=True) / writer.run
+    random_bytes = random.Random(160)
+    first, second = uuid4().hex, uuid4().hex
+    paths = [directory / bodies._body_name(attempt, 1, "response") for attempt in (first, second)]
+    one, two = random_bytes.randbytes(4000), random_bytes.randbytes(3000)
+    try:
+        _send(writer, first, 0, one)
+        _send(writer, first, len(one), None, "eof")
+        _wait_for(paths[0])
+        deadline = time.monotonic() + 3
+        while writer._pending_bytes:
+            assert time.monotonic() < deadline
+            time.sleep(.01)
+        _send(writer, second, 0, two)
+        _send(writer, second, len(two), None, "eof")
+    finally:
+        writer.close()
+
+    assert bodies._read_body(paths[0], "response") == (
+        {"retained": 4000, "observed": 4000, "outcome": "eof", "gap": None}, one,
+    )
+    assert bodies._read_body(paths[1], "response") == (
+        {"retained": 2000, "observed": 3000, "outcome": "eof", "gap": "run_limit"}, two[:2000],
+    )
 
 
 def test_binding_publication_releases_the_workspace_lock_with_its_quota_reserved(tmp_path, monkeypatch):
