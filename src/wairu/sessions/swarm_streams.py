@@ -39,6 +39,7 @@ from wairu.sessions.swarm_retry import parent_retry_admission
 from wairu.sessions.swarm_routes import WorkerRoute
 from wairu.sessions.swarm_worktrees import WorkerCheckout
 from wairu.sessions.tool_outcomes import HOST_TOOL_VALIDATION_POLICY, REPEATED_TOOL_FAILURE_POLICY
+from wairu.sessions.turn_steering import SteeringAdvanced
 from wairu.sessions.worktree_retirement import require_active_assignment
 
 if TYPE_CHECKING:
@@ -414,7 +415,7 @@ class RecordedWorkerTurn(CodingReceipts):
             self.worker.require_current(db)
             if before_insert is not None:
                 before_insert(db)
-            if kind == "attempt.started" and body.get("guarded_input"):
+            if kind == "attempt.started" and "guarded_input" in body:
                 self._reserve_input(db, body["step"], body["guarded_input"])
 
         try:
@@ -536,6 +537,17 @@ class RecordedWorkerTurn(CodingReceipts):
         return {"status": "verified", "entries": verified, **({"omitted": omitted} if omitted else {})}
 
     def _reserve_input(self, db, step, binding):
+        if not self._valid_input(step, binding):
+            raise ValueError("Invalid recorded worker instruction binding")
+        frozen = self._step_inputs.get(step)
+        if frozen is not None and frozen != binding:
+            raise ValueError("The guarded worker's steering input changed")
+        if frozen is None and not self._wake_step(step):
+            current = next_queued_message(db, self.worker.batch, self.worker.member)
+            if binding.get("sequence") != (current["seq"] if current else None):
+                raise SteeringAdvanced("The worker inbox changed before model admission")
+        if not binding:
+            return
         actual, instructions = self._read_input(db, step, binding)
         checkpoint = self._input_checkpoint(step, binding)
         if actual != binding:

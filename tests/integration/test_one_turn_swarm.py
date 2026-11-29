@@ -40,6 +40,33 @@ REPLSession.resume_recorded_turn = observe_resume
 main()
 """
 
+QUEUE_BUFFERED_STEERING = """
+import asyncio
+import os
+from wairu.cli.main import next_main
+from wairu.sessions.swarm_inbox import submit_message
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+add = RecordedWorkerTurn.add
+queued = False
+
+async def before_admission(self, kind, key, **body):
+    global queued
+    if (not queued and kind == 'attempt.started' and self.worker.member == 1
+            and self.iteration == 0 and body.get('step') == 0 and body.get('guarded_input') == {}):
+        assert not self.worker.guarded
+        queued = True
+        worker = self.worker
+        await asyncio.to_thread(
+            submit_message, self.journal, self.workspace, self.parent, worker.batch, worker.member,
+            worker.generation, 'first-buffered-correction', os.environ['WAIRU_TEST_BUFFERED_INSTRUCTION'],
+        )
+    await add(self, kind, key, **body)
+
+RecordedWorkerTurn.add = before_admission
+next_main()
+"""
+
 
 @pytest.mark.parametrize("profile", ["buffered", "open", "sealed", "unseen-seal", "guarded", "pool", "denied"])
 def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, profile):
@@ -59,6 +86,8 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
     (workspace / "checks").mkdir(parents=True)
     for path, token in ITEMS.items():
         (workspace / path).write_text(f"review_token = {token!r}\n")
+    instruction = "Keep the first review scoped to its assigned file."
+
     class HeadlessSwarm(SwarmScript):
         def answer_parent(self, messages, advertised):
             if profile == "denied" and self.parent:
@@ -68,6 +97,10 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
             return super().answer_parent(messages, advertised)
 
         def answer_worker(self, path, messages, advertised):
+            if profile == "buffered" and path == next(iter(ITEMS)) and not self.workers[path]:
+                query, marker, envelope = messages[-1]["content"].partition("\n\nOperator instruction:\n")
+                if not marker or path not in query or json.loads(envelope)["text"] != instruction:
+                    raise ValueError("The buffered first request omitted its queued instruction")
             answer = super().answer_worker(path, messages, advertised)
             if profile != "buffered" or path != next(iter(ITEMS)) or not callable(answer):
                 return answer
@@ -115,6 +148,9 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
         if cut:
             env["WAIRU_SWARM_TEST_CUT"] = profile
             frames = run(sys.executable, ["-c", FAULT_HOST, *start], -signal.SIGKILL)
+        elif profile == "buffered":
+            env["WAIRU_TEST_BUFFERED_INSTRUCTION"] = instruction
+            frames = run(sys.executable, ["-c", QUEUE_BUFFERED_STEERING, *start])
         else:
             frames = run(entry, start)
         if profile == "denied":
@@ -162,6 +198,10 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
         roster = read_swarm(journal, str(workspace), batch)
         assert roster["generation"] == (2 if cut == "open" else 1)
         assert [row["state"] for row in roster["members"]] == ["completed"] * 3
+        if profile == "buffered":
+            [delivery] = roster["members"][0]["messages"]
+            assert delivery["message_id"] == "first-buffered-correction"
+            assert delivery["attempts"] == [{"generation": 1, "state": "delivered"}]
         assert script.aggregate["finding_order"] == list(ITEMS)
         progress = [row for row in frames if row["type"].startswith("swarm.") and not row["replayed"]]
         if cut in ("sealed", "unseen-seal"):

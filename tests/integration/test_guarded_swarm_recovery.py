@@ -51,6 +51,12 @@ async def save(self, conversation):
         await pause()
 
 async def journal_attempt(self, kind, key, **body):
+    if (os.getenv('WAIRU_TEST_FIRST_WORKER_STEERING') and kind == 'attempt.started'
+            and self.worker.member == 1 and self.iteration == 0
+            and body.get('step') == 0 and body.get('guarded_input') == {}):
+        Path('empty-worker-inbox-snapshot').touch()
+        while not Path('release-first-worker-admission').exists():
+            await asyncio.sleep(.02)
     await add(self, kind, key, **body)
     if kind == 'attempt.started' and body.get('observe_results'):
         await pause()
@@ -140,6 +146,8 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
     candidate_failures = []
     first_instruction = 'Check the "café" row before replying.'
     late_instruction = "Apply the latest correction."
+    early_instruction = "Check the sibling scope before making the first request."
+    early_steering = cut == "before-dispatch" and not pool
     current_instruction = "Confirm the current file evidence."
     older_reply = "Read verified. GOAL_COMPLETE"
     if compact:
@@ -260,7 +268,10 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
                         fail_candidate()
                         return
                     delta, finish = {"content": older_reply}, "stop"
-                elif query.endswith("sibling"):
+                elif query.partition("\n\nOperator instruction:\n")[0].endswith("sibling"):
+                    if early_steering:
+                        _, _, instruction = query.partition("\n\nOperator instruction:\n")
+                        assert json.loads(instruction)["text"] == early_instruction
                     delta, finish = {"content": "Sibling finished. GOAL_COMPLETE"}, "stop"
                 else:
                     assert query.endswith("evidence.py") and "read_file_lines" in tools
@@ -352,10 +363,21 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
         workspace = str(tmp_path)
         launch = ["run", "--engine", "lite", "--session", "owner", "--provider", "deepseek", "--model", "deepseek-chat"]
         command = [sys.executable, "-c", CUT, *base[3:], *launch, "--no-tui"]
-        with subprocess.Popen(command, cwd=tmp_path, env={**env, "WAIRU_TEST_BUDGET": budget, "WAIRU_TEST_WORKER_CUT": cut},
+        initial_env = {**env, "WAIRU_TEST_BUDGET": budget, "WAIRU_TEST_WORKER_CUT": cut}
+        if early_steering:
+            initial_env["WAIRU_TEST_FIRST_WORKER_STEERING"] = "1"
+        with subprocess.Popen(command, cwd=tmp_path, env=initial_env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as worker:
             try:
                 deadline = time.monotonic() + 25
+                if early_steering:
+                    while not (tmp_path / "empty-worker-inbox-snapshot").is_file():
+                        assert worker.poll() is None and time.monotonic() < deadline, "First worker did not prepare its request"
+                        time.sleep(.02)
+                    [queued_batch] = journal.streams(workspace, "swarm")
+                    early = cli("swarm", "steer", queued_batch["id"], early_instruction, "--member", "1",
+                                "--generation", "1", "--parent", "owner", "--message-id", "early")
+                    (tmp_path / "release-first-worker-admission").touch()
                 while not proposing_read.wait(.025):
                     if worker.poll() is not None:
                         pytest.fail(worker.stdout.read().decode())
@@ -375,6 +397,10 @@ def test_guarded_swarm_adopts_a_saved_charge_and_read_in_avui(tmp_path, monkeypa
 
         initial = cli("swarm", "status", ident)
         assert [member["state"] for member in initial["members"]] == ["completed", "started"]
+        if early_steering:
+            [delivered] = initial["members"][0]["messages"]
+            assert delivered["sequence"] == early["sequence"]
+            assert delivered["attempts"] == [{"generation": 1, "state": "delivered"}]
         if pool:
             requested = initial["members"][1]["requested_route"]
             assert requested["grant"] == "pool:review"

@@ -2477,7 +2477,11 @@ provider recovery review to decide whether to authorize a resend.
 In the parent AVUI composer, enter `/swarm steer 2 Check the migration against the old schema.`
 while the batch runs. The receipt identifies the selected member and its generation.
 The worker finishes its current request and any approved file reads before it sees
-your instruction. A queued worker gets its original assignment first.
+your instruction. For recorded buffered and guarded workers, a message queued
+before request admission can reach the first request alongside the original
+assignment. Once Wairu admits a request, later messages wait for the next request.
+Legacy buffered workers start consuming messages after their first serving route
+is known.
 
 An instruction to a nested reviewer requires an open delegation chain. A stop
 on a delegating reviewer closes the child's inbox to new instructions even

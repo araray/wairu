@@ -76,6 +76,7 @@ async def test_inbox_identity_scope_order_stop_and_old_generation_fence(tmp_path
 
 async def test_withdrawal_fences_a_stale_selection_and_preserves_the_other_messages(tmp_path):
     from wairu.sessions.swarm_streams import RecordedWorker, RecordedWorkerTurn
+    from wairu.sessions.turn_steering import SteeringAdvanced
 
     journal, batch = await open_inbox(tmp_path)
     scope = (journal, "tree", "parent", batch.id)
@@ -99,7 +100,7 @@ async def test_withdrawal_fences_a_stale_selection_and_preserves_the_other_messa
     assert submit_message(*scope, 1, 1, "discard", "Private correction")["sequence"] == first
     with pytest.raises(QueuedInstructionWithdrawn):
         inbox._record_dispatch(first, {})
-    with pytest.raises(QueuedInstructionWithdrawn):
+    with pytest.raises(SteeringAdvanced, match="changed before model admission"):
         with journal.transaction(write=True) as db:
             turn._reserve_input(db, 0, selected)
     with pytest.raises(sqlite3.IntegrityError, match="withdrawn"):
@@ -119,6 +120,32 @@ async def test_withdrawal_fences_a_stale_selection_and_preserves_the_other_messa
     states = read_swarm(journal, "tree", batch.id)["members"][0]["messages"]
     assert [row["state"] for row in states] == ["withdrawn", "delivered"]
     assert "Private correction" not in json.dumps(states)
+
+
+async def test_empty_worker_input_is_rechecked_until_the_step_is_admitted(tmp_path):
+    from wairu.sessions.swarm_streams import RecordedWorker, RecordedWorkerTurn
+    from wairu.sessions.turn_steering import SteeringAdvanced
+
+    journal, batch = await open_inbox(tmp_path)
+    scope = (journal, "tree", "parent", batch.id)
+    turn = RecordedWorkerTurn(RecordedWorker(*scope, 1, 1, 1, None, None, steering=True), 0)
+    binding, _ = turn.steering_input(0)
+    assert binding == {}
+    first = submit_message(*scope, 1, 1, "arrived", "First request correction")
+    with pytest.raises(SteeringAdvanced, match="changed before model admission"):
+        with journal.transaction(write=True) as db:
+            turn._reserve_input(db, 0, binding)
+    selected, instructions = turn.steering_input(0)
+    assert selected["sequence"] == first["sequence"]
+    assert instructions[0]["text"] == "First request correction"
+
+    # A previous admission can already have frozen an empty selection for this step.
+    turn._step_inputs[0] = {}
+    assert turn.steering_input(0) == ({}, [])
+    with journal.transaction(write=True) as db:
+        turn._reserve_input(db, 0, {})
+        assert db.execute("SELECT COUNT(*) FROM swarm_deliveries").fetchone()[0] == 0
+    assert turn.steering_input(1)[0] == selected
 
 
 async def test_atomic_close_and_submission_have_one_winner(tmp_path):
