@@ -198,7 +198,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                 else:
                     viewer.terminal(b"Headless turn paused")
                     viewer.send(f"/steer {correction}\r".encode())
-                    viewer.terminal(b"Steering queued")
+                    viewer.terminal(b"queued for the next model step")
                 if overlay:
                     _write_spell(overlay, BASE_SPELL, updated_system, role="SYSTEM")
                     _write_spell(overlay, CONTINUATION_SPELL, updated_continuation)

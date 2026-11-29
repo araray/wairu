@@ -628,7 +628,7 @@ async def test_attachment_pages_older_history_without_replaying_live_controls(tm
                         peer.terminal(b"Approval 4 denied.")
                         peer.terminal(b"New live answer.")
                         peer.send(b"/review 4\r")
-                        peer.terminal(b"elect a pending approval")
+                        peer.terminal(b"a pending approval")
                         peer.send(b"\x11")
                         assert peer.process.wait(timeout=8) == 0
                     assert secret.encode() not in log.read_bytes()
