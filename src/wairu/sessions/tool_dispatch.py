@@ -634,7 +634,7 @@ def _catalog_before_grouped_grep(definitions: list[Any]) -> list[Any]:
     from wairu.plugins.builtin.files import FLAT_GREP_DESCRIPTION, FilesPlugin
 
     catalog = []
-    for td in definitions:
+    for td in _catalog_before_grouped_grep_default(definitions):
         if (
             td.name == "grep"
             and getattr(getattr(td, "handler", None), "__func__", None) is FilesPlugin.grep
@@ -649,9 +649,61 @@ def _catalog_before_grouped_grep(definitions: list[Any]) -> list[Any]:
     return catalog
 
 
+def _is_builtin_grep(tool) -> bool:
+    if getattr(tool, "name", None) != "grep":
+        return False
+    from wairu.plugins.builtin.files import FilesPlugin
+
+    handler = getattr(tool, "handler", None)
+    return (type(getattr(handler, "__self__", None)) is FilesPlugin
+            and getattr(handler, "__func__", None) is FilesPlugin.grep)
+
+
+def _with_grouped_grep_default(tool):
+    if not _is_builtin_grep(tool):
+        return tool
+    from wairu.plugins.builtin.files import AGENT_GREP_DESCRIPTION, FilesPlugin
+
+    stock = FilesPlugin.grep._tool_definition
+    if tool.description != stock.description or tool.parameters.get("view") != stock.parameters["view"]:
+        return tool
+    return replace(tool, description=AGENT_GREP_DESCRIPTION, parameters={
+        **tool.parameters, "view": {
+            **tool.parameters["view"], "default": "grouped",
+            "description": "Omit for grouped results with exact read coordinates. Select lines for flat output.",
+        },
+    })
+
+
+def _catalog_before_grouped_grep_default(definitions: list[Any]) -> list[Any]:
+    from wairu.plugins.builtin.files import AGENT_GREP_DESCRIPTION, FilesPlugin
+
+    return [
+        replace(td, description=FilesPlugin.grep._tool_definition.description, parameters={
+            **td.parameters, "view": FilesPlugin.grep._tool_definition.parameters["view"],
+        }) if _is_builtin_grep(td) and td.description == AGENT_GREP_DESCRIPTION else td
+        for td in definitions
+    ]
+
+
+def _bind_grep_definition(entries, definitions):
+    """Keep native execution on the same default as the recovered catalog."""
+    restored = next((td for td in definitions if _is_builtin_grep(td)), None)
+    if restored is None:
+        return entries
+    return [(restored if td.handler is restored.handler else td, source) for td, source in entries]
+
+
+def _grep_arguments(tool, arguments):
+    if ("view" not in arguments and _is_builtin_grep(tool)
+            and tool.parameters.get("view", {}).get("default") == "grouped"):
+        return {**arguments, "view": "grouped"}
+    return arguments
+
+
 def _historical_file_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
     search_catalogs = (
-        definitions, _catalog_before_grouped_grep(definitions),
+        definitions, _catalog_before_grouped_grep_default(definitions), _catalog_before_grouped_grep(definitions),
         _catalog_before_search_ignores(definitions), _catalog_before_search_pages(definitions),
     )
     for search_catalog in search_catalogs:
@@ -2359,6 +2411,8 @@ class ToolDispatcher:
                 omissions.append("The program tool requires sandbox admission at send time")
             if (patch := self._patch_tool(entries, workspace, editor_mode=self._editor_patch_mode())) is not None:
                 entries.append((patch, None))
+        if self.coding_loop:
+            entries = [(_with_grouped_grep_default(td), source) for td, source in entries]
         deferred = self._deferred_catalog(entries, max_tool_rounds=self.max_tool_rounds,
                                           schema_budget=0 if planning else self.tool_schema_budget)
         definitions = ([td for td, _ in entries if td is plan_tool or self._is_tool_allowed(td.name)]
@@ -2769,6 +2823,8 @@ class ToolDispatcher:
                 tool_entries.append((patch, None))
         reader, reader_source = self._resolve_tool("read_file_lines", tool_entries)
         trusted_file_reader = reader_source is None and _is_builtin_file_reader(reader)
+        if self.coding_loop:
+            tool_entries = [(_with_grouped_grep_default(td), source) for td, source in tool_entries]
         # F7: hide tools the active persona disallows from the advertised list
         # (the model never sees them).  The FULL entry list is still passed to
         # the execution round so a disallowed tool called anyway resolves to a
@@ -2853,6 +2909,7 @@ class ToolDispatcher:
                     prior = convert_tools_to_llmcore(definitions)
                     if saved == [tool.model_dump(mode="json") for tool in prior]:
                         llmcore_tools = prior or None
+                        tool_entries = _bind_grep_definition(tool_entries, definitions)
                         break
         request_text = message
         request_options: dict[str, Any] = {"extra_messages": attachment_messages}
@@ -2963,6 +3020,7 @@ class ToolDispatcher:
                         runtime_digest = prior_digest
                         if llmcore_tools:
                             llmcore_tools = active_catalog(prior)
+                        tool_entries = _bind_grep_definition(tool_entries, prior)
                         previous_patch = next((td for td in prior if bound_patch(td)), None)
                         if previous_patch is not None:
                             tool_entries = [(previous_patch if bound_patch(td) else td, source)
@@ -4473,7 +4531,7 @@ class ToolDispatcher:
                 continue
             # Run the current scoped reader to check the retained observation.
             # This includes ignore rules, additions and configured output limits.
-            current = await execute_tool(definition, call["arguments"])
+            current = await execute_tool(definition, _grep_arguments(definition, call["arguments"]))
             if not current["success"] or current["result"] != page:
                 detail = (f"{name} evidence changed. Restore the original source or start a new review."
                           if guarded else f"Restart the worker to refresh {name} evidence")
@@ -5319,7 +5377,8 @@ class ToolDispatcher:
                         })
                         continue
 
-            execution_arguments = call["arguments"]
+            proposed_arguments = _grep_arguments(tool_def, call["arguments"])
+            execution_arguments = proposed_arguments
             if tool_source is None and not _accepts_arguments(tool_def.handler, execution_arguments):
                 if recorder:
                     recorder.tool_event("call.blocked", ref)
@@ -5963,7 +6022,7 @@ class ToolDispatcher:
                 exec_result = await execute_source_tool(
                     tool_source,
                     call["name"],
-                    call["arguments"],
+                    proposed_arguments,
                     retry_policy=tool_retry,
                 )
             if exec_result.get("error_code") == "outcome_unknown":

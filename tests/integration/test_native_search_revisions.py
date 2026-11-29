@@ -10,8 +10,8 @@ from threading import Lock
 import pytest
 
 
-@pytest.mark.parametrize("grouped", [False, True], ids=["lines", "grouped"])
-def test_coding_loop_reopens_a_search_hit_at_the_same_live_revision(tmp_path, monkeypatch, grouped):
+@pytest.mark.parametrize("view", [None, "lines", "grouped"], ids=["default", "lines", "grouped"])
+def test_coding_loop_reopens_a_search_hit_at_the_same_live_revision(tmp_path, monkeypatch, view):
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
@@ -31,7 +31,7 @@ def test_coding_loop_reopens_a_search_hit_at_the_same_live_revision(tmp_path, mo
     def expected(data):
         return "sha256:" + hashlib.sha256(data).hexdigest()
 
-    query = {"pattern": "find-me", "include": "*.txt", **({"view": "grouped"} if grouped else {})}
+    query = {"pattern": "find-me", "include": "*.txt", **({"view": view} if view else {})}
 
     class Script:
         def __init__(self):
@@ -46,7 +46,7 @@ def test_coding_loop_reopens_a_search_hit_at_the_same_live_revision(tmp_path, mo
 
         def hit(self, messages, call):
             page = self.result(messages, call, "grep")
-            if not grouped:
+            if view == "lines":
                 hit, = page["matches"]
                 return hit, hit["next_read"]
             source_file, = page["files"]
@@ -67,6 +67,7 @@ def test_coding_loop_reopens_a_search_hit_at_the_same_live_revision(tmp_path, mo
                 case 0:
                     schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in request["tools"]}
                     assert schemas["grep"]["properties"]["view"]["enum"] == ["lines", "grouped"]
+                    assert schemas["grep"]["properties"]["view"]["default"] == "grouped"
                     return "search-old", "grep", query
                 case 1:
                     hit, read = self.hit(messages, "search-old")
@@ -163,7 +164,7 @@ def test_recorded_avui_continues_both_searches_after_reopening(tmp_path, monkeyp
                                                  "include_ignored": False}
                 case 2:
                     first = self.result(messages, "grep-first", "grep")
-                    assert first["matches"][0]["file"] == str(root / "a.txt") and first["truncated"]
+                    assert first["files"][0]["file"] == str(root / "a.txt") and first["truncated"]
                     return "The first search pages are ready."
                 case 3:
                     assert any(row["content"] == old_continuation for row in messages)
@@ -175,11 +176,11 @@ def test_recorded_avui_continues_both_searches_after_reopening(tmp_path, monkeyp
                     assert second["matches"] == [str(root / name) for name in ("b.txt", "c.txt")]
                     assert "next_search" not in second
                     saved = self.result(messages, "grep-first", "grep")
-                    assert saved["next_search"]["include_ignored"] is False
+                    assert saved["next_search"]["include_ignored"] is False and saved["next_search"]["view"] == "grouped"
                     return "grep-next", "grep", {**saved["next_search"], "max_results": 2}
                 case 5:
                     second = self.result(messages, "grep-next", "grep")
-                    assert [match["file"] for match in second["matches"]] == [str(root / name) for name in ("b.txt", "c.txt")]
+                    assert [group["file"] for group in second["files"]] == [str(root / name) for name in ("b.txt", "c.txt")]
                     assert "next_search" not in second
                     return "Both searches are complete."
             raise AssertionError("Unexpected model request")

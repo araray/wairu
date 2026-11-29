@@ -190,10 +190,12 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
         get_tools = FilesPlugin.get_tools
         restore = {
+            "opt-in": tool_dispatch._catalog_before_grouped_grep_default,
             "flat": tool_dispatch._catalog_before_grouped_grep,
             "paged": tool_dispatch._catalog_before_search_ignores,
             "unpaged": tool_dispatch._catalog_before_search_pages,
         }[search_version]
+        tool_dispatch._with_grouped_grep_default = lambda tool: tool
         FilesPlugin.get_tools = lambda self: restore(tool_dispatch._catalog_before_tail_reads(get_tools(self)))
     get_context_window = MemoryManager._get_precise_context_length
     spill_fixture = (workspace / "feedback-spill").exists()
@@ -320,6 +322,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             assert {
                 tool.name: contract_digest(tool.model_dump(mode="json")) for tool in tools if tool.name in {"grep", "glob"}
             } == {
+                "opt-in": {
+                    "glob": "b7da0a421fe3f28a99bdccfe6b91250c185f19a8f6fc6c3a0e0c0ec2b9aa864a",
+                    "grep": "ef9999dab0c2ab89e25dac11a4f1e577c454c1a8989b4d536058c0e853cd33b8",
+                },
                 "flat": {
                     "glob": "b7da0a421fe3f28a99bdccfe6b91250c185f19a8f6fc6c3a0e0c0ec2b9aa864a",
                     "grep": "df35407b10f504f53c79939a8ce2588af9f731134c5ab7b95b754861b5b4b56b",
@@ -2982,7 +2988,7 @@ def test_saved_coding_catalog_uses_its_previous_reader_after_upgrade(workspace, 
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
 
 
-@pytest.mark.parametrize("version", ["unpaged", "paged", "flat"])
+@pytest.mark.parametrize("version", ["unpaged", "paged", "flat", "opt-in"])
 def test_saved_coding_catalog_uses_previous_search_schemas_after_upgrade(workspace, version):
     (workspace / "historic-search").write_text(version)
     turn = interrupted(workspace, "patch_file")

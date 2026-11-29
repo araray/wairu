@@ -4000,7 +4000,8 @@ async def test_recorded_swarm_worker_runs_reads_in_parallel_and_recovers(
             if fast_tool == "read_file_lines":
                 assert fast["lines"] == [f"1|Original {paths[1]}"]
             elif fast_tool == "grep":
-                assert [match["content"] for match in fast["matches"]] == [f"Original {paths[1]}"]
+                [file] = fast["files"]
+                assert [match["content"] for match in file["matches"]] == [f"Original {paths[1]}"]
             else:
                 assert fast["matches"] == [str(config.parent / paths[1])]
             return {"role": "assistant", "content": "Read both files. GOAL_COMPLETE"}

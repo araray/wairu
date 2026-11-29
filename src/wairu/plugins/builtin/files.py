@@ -95,6 +95,12 @@ _GROUPED_GREP_HELP = (
     " To read a grouped hit, pass read_defaults to read_file_lines with path=file,"
     " expected_revision=revision, offset=line and column_offset=content_offset."
 )
+AGENT_GREP_DESCRIPTION = FLAT_GREP_DESCRIPTION + (
+    ' Omit view for the compact "grouped" format, including when you plan to reread a hit.'
+    " Grouped results share one path and revision per file. For read_file_lines, use read_defaults plus path=file,"
+    " expected_revision=revision, offset=line and column_offset=content_offset."
+    ' Set view="lines" when flat output is requested.'
+)
 
 REVISION_LINE_READER_DESCRIPTION = (
     "Read a text file with optional line offset and limit. Returns lines "
