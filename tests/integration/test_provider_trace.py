@@ -1147,6 +1147,49 @@ asyncio.run(WairuAvui(Session()).run())
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
+def test_wire_response_links_local_rejection_to_the_original_attempt(routes):
+    config, sends = routes
+    root = config.parent
+    trace = root / "rejected.jsonl"
+    (root / "example.py").write_text("value = 1\n")
+    with config.open("a") as stream:
+        stream.write('\n[wairu.plugins.files]\nallowed_dirs=["."]\n')
+
+    async def reply(payload, default):
+        query = payload["messages"][-1]["content"]
+        if "Your last native tool proposal was rejected" in query:
+            return {"role": "assistant", "content": "The edit is still pending."}
+        if "Set the value in the test file." not in query:
+            return default
+        return {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "private-proposal", "type": "function", "function": {
+                "name": "patch_file", "arguments": json.dumps({
+                    "path": "example.py", "old_string": "value = 1", "new_string": "value = 42",
+                }),
+            }},
+            {"id": "private-rejected-call", "type": "function",
+             "function": {"name": "private-unadvertised-tool", "arguments": "{}"}},
+        ]}
+
+    sends.scripted_reply = reply
+    result = cli(["--config", str(config), "--provider", "deepseek", "--model", "deepseek-fixture",
+                  "-p", "Set the value in the test file.", "--output-format", "json", "--record-turn",
+                  "--allowed-tools", "patch_file", "--trace-file", str(trace), "--trace-http-bodies", "5"])
+    assert result["response"] == "The edit is still pending." and (root / "example.py").read_text() == "value = 1\n"
+    attempts = [cli(["trace", "wire-response", str(trace), f"{n}.1", "--host"]) for n in (1, 2)]
+    assert all(row["host"]["state"] == "linked" for row in attempts)
+    first, repair = attempts
+    assert first["http_status"] == 200 and first["choices"][0]["finish_reason"] == "tool_calls"
+    assert [row["arguments"] for row in first["choices"][0]["tool_calls"]] == ["object", "object"]
+    rejection = first["host"]["tool_execution"]
+    assert rejection["state"] == "rejected" and rejection["repair"]
+    assert rejection["issue"] == {"code": "unadvertised_tool", "call": 2}
+    assert first["host"]["outcome_sequence"] < repair["host"]["start_sequence"]
+    assert "tool_execution" not in repair["host"]
+    assert "private-" not in json.dumps(attempts) and "example.py" not in json.dumps(attempts)
+
+
+@pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
 def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes, monkeypatch):
     import shutil
 
@@ -1214,6 +1257,15 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     assert choice["content_bytes"] == 0 and proposal["name"] == "patch_file"
     assert proposal["arguments"] == "object" and proposal["id_present"]
     assert all(private not in json.dumps(wire_return) for private in (secret, "example.py", "edit-1"))
+    linked = cli(["trace", "wire-response", str(trace), "1.1", "--host"])
+    host = linked.pop("host")
+    assert linked == wire_return and host["scope"] == "model_attempt" and host["outcome"] == "reply recorded"
+    [call] = host["tool_execution"]["calls"]
+    assert call["tool"] == "patch_file" and call["state"] == "succeeded"
+    assert call["receipts"]["effect_start"] < call["receipts"]["result"]
+    text = inspect_trace_command(f'wire-response "{trace}" 1.1 --host')
+    assert f"Host attempt #{host['start_sequence']}" in text and "Call 1 patch_file · succeeded" in text
+    assert all(private not in text + json.dumps(host) for private in (secret, "example.py", "edit-1"))
     retention = cli(["trace", "retention", str(trace)])
     assert retention["capture_closed"] and retention["writer_active"] is False
     assert retention["counts"] == {"complete": 4}
@@ -1253,6 +1305,7 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     assert inspect_retained_prompt(copy, "1", 1, expected_run=run)["state"] == "different_trace"
     assert cli(["trace", "wire-tools", str(copy), "2.1"])["state"] == "different_trace"
     assert cli(["trace", "wire-response", str(copy), "1.1"])["state"] == "different_trace"
+    assert cli(["trace", "wire-response", str(copy), "1.1", "--host"])["host"] == {"state": "unavailable"}
     assert cli(["trace", "retention", str(copy)])["state"] == "different_trace"
     sibling = root / "other-workspace"
     sibling.mkdir()

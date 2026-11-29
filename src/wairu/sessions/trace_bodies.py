@@ -419,12 +419,12 @@ def _read_body(path, direction, *, directory_fd=None):
         return receipt, data
 
 
-def _read_body_trace(path):
+def _read_body_trace(path, *, on_record=None):
     from wairu.sessions.trace import inspect_trace
 
     with os.fdopen(os.open(path, os.O_RDONLY | _OPEN), "rb") as stream:
         info = _private_file(stream.fileno())
-        return inspect_trace(stream, extent=info.st_size), info
+        return inspect_trace(stream, extent=info.st_size, on_record=on_record), info
 
 
 @contextmanager
@@ -453,8 +453,19 @@ def _read_direction(directory, name, direction, observed):
     return {**receipt, "state": "complete" if complete else "prefix" if data else "unavailable"}, data
 
 
-def _load_http_body(path, selector, exchange, direction, *, expected_run=None, include_run=False, require_transport=False):
-    trace, info = _read_body_trace(path)
+def _load_http_body(path, selector, exchange, direction, *, expected_run=None, include_run=False,
+                    require_transport=False, include_host=False):
+    starts = {}
+    if include_host:
+        from wairu.sessions.trace_links import model_start_link
+
+        def observe(row):
+            if link := model_start_link(row, turn_bound=True):
+                key = link["attempt"]
+                starts[key] = None if key in starts else link
+        trace, info = _read_body_trace(path, on_record=observe)
+    else:
+        trace, info = _read_body_trace(path)
     if expected_run is not None and trace["run"] != expected_run:
         raise ValueError("The selected trace capture changed")
     if (policy := trace.get("http_bodies")) is None:
@@ -489,6 +500,11 @@ def _load_http_body(path, selector, exchange, direction, *, expected_run=None, i
     ):
         return unavailable("transport_mismatch" if observed else "transport_unobserved")
     result.update(receipt)
+    if include_host and trace.get("turn_id") and (link := starts.get(attempt["attempt"])):
+        result["host_start"] = {
+            "turn_id": trace["turn_id"], "step": link["step"], "sequence": link["journal_seq"],
+            "worker": trace.get("worker"), "route_outcome": attempt["outcome"],
+        }
     return result, data
 
 

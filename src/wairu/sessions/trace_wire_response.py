@@ -13,7 +13,7 @@ from wairu.sessions.trace_bodies import BODY_LIMIT, _load_http_body
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_wire_diff import _non_json, _selector, _unique_object
 
-WIRE_RESPONSE_USAGE = "Use trace wire-response FILE ATTEMPT.EXCHANGE."
+WIRE_RESPONSE_USAGE = "Use trace wire-response FILE ATTEMPT.EXCHANGE [--host]."
 _LINE_BREAK = re.compile(r"\r\n|\r|\n")
 _FINISH_REASONS = {"stop", "length", "tool_calls", "function_call", "content_filter", "error"}
 _TOOL_NAMES = PUBLIC_TOOLS | {"todo_read", "todo_write"}
@@ -247,15 +247,21 @@ def _inflate(data, encoding):
     raise ValueError("Invalid deflate body")
 
 
-def inspect_wire_response(path, selector):
+def inspect_wire_response(path, selector, *, host=False):
     """Read a sealed private body or SSE prefix matched to its transport receipt."""
     attempt, exchange = _selector(selector, WIRE_RESPONSE_USAGE)
-    receipt, data = _load_http_body(path, attempt, exchange, "response", require_transport=True)
+    receipt, data = _load_http_body(
+        path, attempt, exchange, "response", require_transport=True, **({"include_host": True} if host else {}),
+    )
     report = {"schema": "wairu.trace.wire-response.v1", **{
         key: receipt[key] for key in ("attempt", "exchange", "state", "expires_at")
     }}
     if "status_code" in receipt:
         report["http_status"] = receipt["status_code"]
+    if host:
+        from wairu.sessions.trace_wire_host import read_wire_host
+
+        report["host"] = read_wire_host(receipt.get("host_start"), tool_names=_TOOL_NAMES)
     if receipt["state"] not in {"complete", "prefix"}:
         return report
     prefix = receipt["state"] == "prefix"
@@ -287,9 +293,19 @@ def format_wire_response(report):
     if "http_status" in report:
         lines[0] += f" · HTTP {report['http_status']}"
     if report["state"] != "readable":
-        return "\n".join([*lines, f"Response evidence · {report['state'].replace('_', ' ')}"])
+        lines.append(f"Response evidence · {report['state'].replace('_', ' ')}")
+    else:
+        lines.extend(_format_wire_body(report))
+    if "host" in report:
+        from wairu.sessions.trace_wire_host import format_wire_host
+
+        lines.extend(("", *format_wire_host(report["host"])))
+    return "\n".join(lines)
+
+
+def _format_wire_body(report):
     mode = "Chat Completions SSE" if "done_frames" in report else "Chat Completions JSON"
-    lines.append(f"{mode} · {report['decoded_bytes']} decoded bytes · frames {report['frames']}")
+    lines = [f"{mode} · {report['decoded_bytes']} decoded bytes · frames {report['frames']}"]
     if report["content_encoding"] != "identity":
         lines.append(f"HTTP body · {report['body_bytes']} bytes · {report['content_encoding']}")
     if report["body_state"] == "prefix":
@@ -306,4 +322,4 @@ def format_wire_response(report):
         for tool in choice["tool_calls"]:
             lines.append(f"  Tool {tool['index']} · {tool['name'] or 'unnamed'} · "
                          f"{tool['argument_bytes']} argument bytes · {tool['arguments'].replace('_', ' ')}")
-    return "\n".join(lines)
+    return lines

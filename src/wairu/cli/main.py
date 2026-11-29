@@ -600,6 +600,7 @@ def trace(
     more: list[Path] = typer.Argument(None, help="Additional capture paths for find, timeline or metrics."),
     tree: bool = typer.Option(False, "--tree", help="Render the trace or comparison as text."),
     sources: bool = typer.Option(False, "--sources", help="Resolve grants and blind findings in the workspace journal."),
+    host_step: bool = typer.Option(False, "--host", help="Show the linked host attempt and recorded tool outcomes for wire-response."),
     profile: str | None = typer.Option(None, "--profile", help="Export profile. Defaults to shareable."),
     output: Path | None = typer.Option(None, "--output", "-o", dir_okay=False, help="New local report or body range file."),
     direction: str | None = typer.Option(None, "--direction", help="Request or response for a retained body."),
@@ -654,6 +655,8 @@ def trace(
             raise ValueError("Use --against with trace diff or wire-diff and two selectors.")
         if sources and action != "inputs":
             raise ValueError("Use --sources with trace inputs.")
+        if host_step and action != "wire-response":
+            raise ValueError("Use --host with trace wire-response.")
         if (captures or more) and action not in ("timeline", "find", "metrics"):
             raise ValueError("Additional captures apply to trace timeline, find or metrics.")
         if turn_id is not None and action not in ("timeline", "loops"):
@@ -793,7 +796,7 @@ def trace(
 
             if left is None or right is not None:
                 raise ValueError(WIRE_RESPONSE_USAGE)
-            response = inspect_wire_response(path, left)
+            response = inspect_wire_response(path, left, host=host_step)
             typer.echo(format_wire_response(response) if tree else json.dumps(response, indent=2))
         elif action == "context" and left is None and right is None:
             from wairu.sessions.trace_context import format_context_progression

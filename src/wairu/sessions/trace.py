@@ -1360,9 +1360,9 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
             inspect_wire_response,
         )
 
-        if len(parts) != 3:
+        if len(parts) != 3 and (len(parts) != 4 or parts[3] != "--host"):
             raise ValueError(WIRE_RESPONSE_USAGE)
-        return format_wire_response(inspect_wire_response(Path(parts[1]).expanduser(), parts[2]))
+        return format_wire_response(inspect_wire_response(Path(parts[1]).expanduser(), parts[2], host=len(parts) == 4))
     if parts[:1] == ["tools"]:
         from wairu.sessions.trace_tools import format_tool_surfaces, inspect_tool_surfaces
 

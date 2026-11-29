@@ -2041,7 +2041,7 @@ class REPLCommandHandler:
               "/trace open CAPTURE_ID             Open a capture from the list\n"
               "/trace diff FILE LEFT RIGHT [--against OTHER_FILE]    Compare prepared inputs\n"
               "/trace wire-diff FILE ATTEMPT.EXCHANGE ATTEMPT.EXCHANGE [--against OTHER_FILE]    Compare retained requests\n"
-              "/trace wire-response FILE ATTEMPT.EXCHANGE    Inspect finish reasons and proposed tool calls\n"
+              "/trace wire-response FILE ATTEMPT.EXCHANGE [--host]    Inspect the reply and linked host attempt\n"
               "/trace wire-size FILE ATTEMPT.EXCHANGE    Measure the retained request by component\n"
               "/trace wire-tools FILE ATTEMPT.EXCHANGE    Inspect the retained catalog and tool pairs\n"
               "/trace retention FILE [ATTEMPT]    Audit private HTTP body retention\n"

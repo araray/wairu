@@ -4576,8 +4576,18 @@ visible and reasoning byte counts, usage frames and proposed tool calls.
 Streamed calls show which frames carried their fragments and whether
 the assembled arguments form a JSON object. An SSE finish reason and a
 `[DONE]` marker are separate observations. The report describes the
-provider's response. Use `trace explain` for the host's validation,
-approval and execution receipts.
+provider's response.
+
+Add `--host` to link the selected route to its recorded model attempt in
+the current workspace. The view includes a group rejection or the
+admitted calls with their approval, effect and result receipts. It
+identifies the selected route's outcome alongside the host attempt's
+outcome. A host attempt can contain multiple HTTP exchanges, including
+provider retries.
+
+```sh
+wairu trace wire-response capture.jsonl 2.1 --host --tree
+```
 
 Retained replies support identity, gzip and deflate encodings. A sealed
 SSE prefix shows only complete observed events and is labeled as a prefix.

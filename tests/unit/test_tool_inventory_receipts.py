@@ -65,6 +65,10 @@ def test_saved_inventory_handles_old_and_selected_attempts_and_verifies_the_rece
     with pytest.raises(HostError) as err:
         foreign.call("turn.tools", {"turn_id": turn, "attempt": 4})
     assert err.value.error["code"] == "not_found"
+    append(6, "attempt.started", {"step": 2})
+    append(7, "attempt.reconciled", {"step": 2, "attempt_sequence": 4, "text": private})
+    with pytest.raises(ValueError, match="belongs to a different start"):
+        read_tool_inventory(journal, workspace, turn, 6)
     with journal.transaction(write=True) as db:
         db.execute("UPDATE events SET body=json_set(body,'$.step',7) WHERE stream=? AND seq=4", (turn,))
     with pytest.raises(ValueError, match="attempt receipt failed verification"):

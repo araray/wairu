@@ -146,6 +146,8 @@ def _selected_outcome(db, turn: str, selected: int, step: int) -> tuple[dict, di
         return {"outcome": "unconfirmed", "outcome_sequence": None}, None
     body = _event_body(event)
     if event["kind"] in _REPLY:
+        if event["kind"] == "attempt.reconciled" and body.get("attempt_sequence") != selected:
+            raise ValueError("The reconciled model reply belongs to a different start.")
         outcome = "reply recorded"
     elif event["kind"] == "attempt.throttled_retry":
         outcome = "rate limited"
@@ -198,9 +200,7 @@ def _ended(turn):
     return bool(turn.closed or turn.archive_request or turn.archived or turn.cancelled)
 
 
-def _execution(db, journal, workspace, turn_id, parent, step, sequence, proposal, *, include_timing):
-    from wairu.sessions.coding_receipts import CodingReceipts
-
+def _execution(db, turn, step, sequence, proposal, *, include_timing):
     rejection = proposal.get("tool_rejection")
     if (isinstance(rejection, dict) and isinstance(reason := rejection.get("reason"), str)
             and reason in _REJECTIONS and type(rejection.get("repair")) is bool):
@@ -209,7 +209,6 @@ def _execution(db, journal, workspace, turn_id, parent, step, sequence, proposal
                 **({"issue": issue} if reason != "malformed" and valid_tool_proposal_issue(issue) else {})}
     if not proposal.get("calls"):
         return None
-    turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
     try:
         turn.load_in(db)
         if turn.step_sequences.get(step) != sequence:
@@ -222,8 +221,18 @@ def _execution(db, journal, workspace, turn_id, parent, step, sequence, proposal
     rows = [{"ordinal": ordinal, **_call_record(turn, step, call, live=live, ended=ended)}
             for ordinal, call in enumerate(calls[:_ROW_LIMIT], 1)]
     if include_timing:
-        _add_tool_timings(db, turn_id, rows)
+        _add_tool_timings(db, turn.id, rows)
     return {"state": "observed", "proposal_sequence": sequence, "count": len(calls), "calls": rows}
+
+
+def model_tool_outcome_in(db, turn, sequence, step, *, include_timing=False):
+    """Project the reply before another start, and its scoped tool lifecycle."""
+    outcome, proposal = _selected_outcome(db, turn.id, sequence, step)
+    if proposal and (execution := _execution(
+        db, turn, step, outcome["outcome_sequence"], proposal, include_timing=include_timing,
+    )):
+        outcome["tool_execution"] = execution
+    return outcome
 
 
 def _timing_pairs(receipts):
@@ -342,6 +351,8 @@ def valid_tool_execution(view, *, proposal, through):
 
 
 def read_tool_inventory(journal, workspace: str, turn_id: str, attempt: int | None = None, *, include_timing=True) -> dict:
+    from wairu.sessions.coding_receipts import CodingReceipts
+
     turn = UUID(turn_id).hex
     if attempt is not None and (type(attempt) is not int or not 1 <= attempt <= 2**63 - 1):
         raise ValueError("Use a positive model-attempt receipt sequence.")
@@ -384,11 +395,10 @@ def read_tool_inventory(journal, workspace: str, turn_id: str, attempt: int | No
                 raise ValueError("The tool-inventory receipt failed verification.")
             view.update(state="captured", inventory=inventory)
         step = body["step"]
-        outcome, proposal = _selected_outcome(db, turn, selected, step)
-        view.update(selected_step=step, **outcome)
-        if proposal and (execution := _execution(db, journal, workspace, turn, stream["parent"], step,
-                                                 outcome["outcome_sequence"], proposal, include_timing=include_timing)):
-            view["tool_execution"] = execution
+        receipts = CodingReceipts(journal, workspace, turn, parent=stream["parent"])
+        view.update(selected_step=step, **model_tool_outcome_in(
+            db, receipts, selected, step, include_timing=include_timing,
+        ))
         if observation := provider_outcomes_in(db, turn, attempt_sequence=selected, step=step):
             view["provider_outcome"] = observation
         return view

@@ -196,7 +196,7 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                     assert any(row["type"] == "watch.tools" and row["pending"][0]["stage"] == "awaiting_approval" for row in watched)
                     assert all(private not in watch.stdout for private in (replacement.KEY, replacement.PROMPT, "opaque-fixture-"))
                     [capture] = captures.glob("*.jsonl")
-                    response_args = ["wire-response", str(capture), "2.1"]
+                    response_args = ["wire-response", str(capture), "2.1", "--host"]
                     wire = subprocess.run(
                         [str(entry), "trace", *response_args], cwd=workspace, env=env, text=True,
                         capture_output=True, check=True, timeout=15,
@@ -211,6 +211,9 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                     assert choice["reasoning_detail_items"] == 1 and choice["content_bytes"] == 0
                     [tool] = choice["tool_calls"]
                     assert (tool["name"], tool["arguments"], tool["fragments"]) == ("edit_file", "object", 2)
+                    [pending] = response["host"]["tool_execution"]["calls"]
+                    assert pending["state"] == "awaiting approval"
+                    assert pending["receipts"]["approval_request"] > response["host"]["outcome_sequence"]
                     assert "opaque-fixture-" not in wire.stdout and "quote.py" not in wire.stdout
                 peer.send(b"/usage last\r")
                 peer.terminal("Provider-reported fees · $0.000025 USD · 2/2 reported".encode())
@@ -250,8 +253,9 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                 peer.terminal(b"$0.000050 USD")
                 if backend == "native":
                     peer.send(("/trace " + shlex.join(response_args) + "\r").encode())
-                    peer.terminal(b"Retained wire response")
                     peer.terminal(b"argument bytes")
+                    peer.terminal(b"Host attempt #")
+                    peer.terminal("Call 1 edit_file · succeeded".encode())
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 

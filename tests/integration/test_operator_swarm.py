@@ -437,6 +437,19 @@ def test_operator_swarm_uses_one_named_key_and_indexes_worker_transports(tmp_pat
         [trace] = report["captures"]
         assert trace["worker"]["member"] == 1 and trace["worker"]["batch"] == batch["batch_id"]
         assert any(row.get("provider_diagnostics") for row in report["worker_events"])
+        code, expired, output, error = replacement.invoke(entry, [
+            "trace", "wire-response", str(capture), "1.1", "--host",
+        ], env, workspace, 35)
+        assert code == 0 and not expired, error
+        wire = json.loads(output)
+        assert wire["state"] == "readable" and wire["host"]["state"] == "linked"
+        host = wire["host"]
+        [start] = [row for row in report["worker_events"] if row["sequence"] == host["start_sequence"]]
+        assert start["kind"] == "attempt.started" and start["step"] == host["step"]
+        [call] = host["tool_execution"]["calls"]
+        assert call["tool"] == "read_file_lines" and call["state"] == "succeeded"
+        assert call["receipts"]["effect_start"] < call["receipts"]["result"]
+        assert b"Alpha source" not in output and b"alpha.txt" not in output
         original = config.read_text()
         before = len(auth)
         config.write_text(original.replace("/selected/v1", "/changed/v1"))
