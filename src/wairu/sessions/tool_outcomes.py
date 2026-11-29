@@ -120,6 +120,8 @@ def stalled_tool_response(reason: str, text: str) -> str:
 
 
 def recorded_reply_notices(result: dict):
+    if type(stop := result.get("local_tool_stop_at")) is int and stop > 0:
+        yield f"Closed from tool stop receipt #{stop}."
     if type(limit := result.get("tool_round_limit_reached")) is int and limit > 0:
         yield tool_limit_notice(limit)
     if result.get("truncated_tool_stream"):

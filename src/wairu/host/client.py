@@ -414,6 +414,56 @@ class HostClient:
             if offset is None:
                 return
 
+    async def read_tool_receipt(
+        self, turn_id: str, coordinate: int, *, conversation=False, output=False, offset=0,
+        limit=None, expected: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Read the verified receipt at one scoped turn sequence or conversation position."""
+        from wairu.sessions.tool_inventory_receipts import TOOL_OUTPUT_PAGE, TOOL_OUTPUT_PAGE_MAX
+
+        if "turn.receipt" not in self.hello["capabilities"]:
+            raise HostConnectionError("Tool receipt inspection is unavailable on this host")
+        selected = UUID(turn_id).hex
+        if type(coordinate) is not int or not 1 <= coordinate < 2**63:
+            raise ValueError("Tool receipt coordinate must be a positive journal cursor")
+        if not output and (offset or limit is not None):
+            raise ValueError("Select output before requesting a page")
+        limit = TOOL_OUTPUT_PAGE if limit is None else limit
+        if (type(offset) is not int or not 0 <= offset < 2**63
+                or type(limit) is not int or not 1 <= limit <= TOOL_OUTPUT_PAGE_MAX):
+            raise ValueError("Tool receipt output range is outside the supported bounds")
+        scope = {"anchor_turn_id": selected, "position": coordinate} if conversation else {"turn_id": selected, "seq": coordinate}
+        page_options = {"output": True, "offset": offset, "limit": limit} if output else {}
+        report = await self.call("turn.receipt", **scope, **page_options)
+        turn, receipt, links = report.get("turn_id"), report.get("receipt"), report.get("receipts")
+        if (report.get("schema") != "wairu.tool.result.v1" or not isinstance(turn, str) or not _HANDLE.fullmatch(turn)
+                or type(receipt) is not int or receipt < 1 or not isinstance(links, dict)
+                or type(links.get("result")) is not int or links["result"] != receipt
+                or (conversation and (report.get("anchor_turn_id") != selected or type(report.get("position")) is not int
+                                      or report["position"] != coordinate))
+                or (not conversation and (turn, receipt) != (selected, coordinate))
+                or ("output" in report) is not output):
+            raise HostConnectionError("The host returned a different tool receipt")
+        if output:
+            page = report["output"]
+            if not isinstance(page, dict):
+                raise HostConnectionError("Invalid tool result output page")
+            text, length, digest = page.get("text"), page.get("length"), page.get("text_sha256")
+            if (not isinstance(text, str) or type(length) is not int or offset > length
+                    or not isinstance(digest, str) or not _SHA256.fullmatch(digest)):
+                raise HostConnectionError("Invalid tool result output page")
+            end = min(offset + limit, length)
+            if (any(type(page.get(key)) is not int for key in ("offset", "end", "limit"))
+                    or (page["offset"], page["end"], page["limit"]) != (offset, end, limit)
+                    or len(text) != end - offset or page.get("next_offset") != (end if end < length else None)
+                    or (len(text) == length and hashlib.sha256(text.encode()).hexdigest() != digest)):
+                raise HostConnectionError("Invalid tool result output range")
+        if expected is not None and ((turn, receipt) != (expected["turn_id"], expected["receipt"])
+                                     or (output and "output" in expected and
+                                         expected["output"]["text_sha256"] != report["output"]["text_sha256"])):
+            raise HostConnectionError("Tool result differs from the original receipt")
+        return report
+
     async def turn_tools(self, turn_id: str, *, attempt: int | None = None) -> dict[str, Any]:
         """Read prepared tool definitions and source readiness for a saved model attempt."""
         from wairu.sessions.recorded_provider import valid_provider_outcome

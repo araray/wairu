@@ -4,6 +4,7 @@ import asyncio
 import json
 import re
 from datetime import datetime
+from time import time_ns
 from uuid import uuid4
 
 from avui import Application
@@ -24,7 +25,7 @@ from wairu.host.client import attach_host
 from wairu.host.job_access import HostJobAccess, JobNotices, run_job_command
 from wairu.host.protocol import TRANSCRIPT_WINDOW_LIMIT, HostError
 from wairu.sessions.coding_archive import describe_archive
-from wairu.sessions.tool_outcomes import recorded_reply_notices
+from wairu.sessions.tool_outcomes import recorded_reply_notices, shell_exit_label
 from wairu.sessions.transcript_tool_text import TOOL_TEXT_KIND
 from wairu.sessions.turn_cancellation import describe_cancellation
 from wairu.sessions.turn_recovery import format_turn_recovery, resend_cursor
@@ -69,6 +70,8 @@ class TurnObserver:
         self.opening_through = None
         self.history_view = None
         self.text_view = None
+        self.receipt_available = False
+        self.receipt_output = None
         self.pending = {}
         self.approval_notices = {}
         self.approval_view = None
@@ -239,8 +242,15 @@ class TurnObserver:
             text = f"{approval} {'allowed' if row['approved'] else 'denied'}."
         elif kind == "tool.result":
             text = f"{row['tool']} · {row['state']}"
+            if error := row.get("error_code"):
+                if error.replace("_", " ") != row["state"]:
+                    text += " · " + error.replace("_", " ")
+            if "exit_code" in row:
+                text += " · " + shell_exit_label(row)
             if row["state"] in ("failed", "stale target"):
                 status = TranscriptStatus.FAILED
+                if self.receipt_available:
+                    text += f" · /tools receipt {position}"
         elif not historical and kind == "recovery.blocked" and row.get("state") == "provider_outcome_unknown":
             text = "Model request unsettled · enter /recovery to inspect it"
         elif not historical and kind == "recovery.blocked" and row.get("state") == "outcome_unknown":
@@ -288,6 +298,7 @@ class TurnObserver:
                         self.status.set_text("Shared host does not offer the requested transcript")
                         return
                     methods = client.hello["capabilities"]
+                    self.receipt_available = "turn.receipt" in methods
                     hint = "Enter sends · /review · /allow · /deny · /notices · Ctrl+Q" if (
                         self.conversation and "turn.submit" in methods
                     ) else self.approval_hint
@@ -441,6 +452,8 @@ class TurnObserver:
                     coordinate = "POSITION" if self.conversation else "SEQUENCE"
                     raise ValueError(f"Use /text {coordinate}, or open /history and press Enter on saved text")
                 await self._open_text(int(rest[0]))
+            elif command == "/tools" and rest[:1] == ["receipt"]:
+                await self._show_tool_receipt(" ".join(rest[1:]))
             elif command == "/usage":
                 if rest or not self.conversation:
                     raise ValueError("Use /usage when attached with --conversation")
@@ -539,6 +552,28 @@ class TurnObserver:
         report = await self.client.read_conversation_usage(self.turn_id)
         text = format_attached_conversation_usage(report)
         self.model.append_block(TranscriptRole.SYSTEM, text, 0, TranscriptStatus.COMPLETE)
+
+    async def _show_tool_receipt(self, query):
+        from wairu.host.artifact_access import visible_artifact_text
+        from wairu.repl.tool_inventory import parse_tool_receipt_options
+        from wairu.sessions.tool_inventory_receipts import format_tool_receipt
+
+        if self.client is None:
+            raise ValueError("Wait for the shared host to reconnect")
+        coordinate, options = parse_tool_receipt_options(query, attached=True)
+        expected = None
+        if options.output and options.offset and self.receipt_output and self.receipt_output[0] == coordinate:
+            expected = self.receipt_output[1]
+        async with attach_host(self.endpoint, workspace=self.workspace) as client:
+            report = await client.read_tool_receipt(
+                self.turn_id, coordinate, conversation=self.conversation, output=options.output,
+                offset=options.offset or 0, limit=options.limit, expected=expected,
+            )
+        if options.output:
+            self.receipt_output = (coordinate, report)
+        text = format_tool_receipt(report, coordinate=coordinate)
+        self.model.append_block(TranscriptRole.SYSTEM, visible_artifact_text(text), time_ns() // 1_000_000,
+                                TranscriptStatus.COMPLETE)
 
     async def _open_history(self):
         from wairu.tui.transcript_history import TranscriptHistoryView

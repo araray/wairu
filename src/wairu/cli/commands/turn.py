@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import shlex
 import sqlite3
 import sys
 from base64 import b64encode
@@ -327,19 +328,32 @@ def turn_tool_receipt(
     offset: int | None = typer.Option(None, "--offset", min=0, help="Read from this output character offset."),
     limit: int | None = typer.Option(None, "--limit", min=1, help="Maximum characters of redacted output."),
     json_output: bool = typer.Option(False, "--json"),
+    socket_path: ArtifactSocket = None,
 ) -> None:
     """Inspect a recorded tool result by exact receipt sequence and turn ID or prefix."""
     from wairu.sessions.tool_inventory_receipts import TOOL_OUTPUT_PAGE, format_tool_receipt, read_tool_receipt
 
     if not output and (offset is not None or limit is not None):
         raise typer.BadParameter("Use --output with --offset or --limit.")
+    command = "wairu turn receipt"
     try:
-        report = read_tool_receipt(default_journal(), str(Path.cwd().resolve()), sequence, turn_id=turn_id, output=output,
-                                   offset=offset or 0, limit=limit if limit is not None else TOOL_OUTPUT_PAGE)
+        workspace = Path.cwd().resolve()
+        if socket_path is None:
+            report = read_tool_receipt(default_journal(), str(workspace), sequence, turn_id=turn_id, output=output,
+                                       offset=offset or 0, limit=limit if limit is not None else TOOL_OUTPUT_PAGE)
+        else:
+            from wairu.host.client import attach_host
+
+            async def read_attached():
+                async with attach_host(socket_path, workspace=workspace) as client:
+                    return await client.read_tool_receipt(turn_id, sequence, output=output, offset=offset or 0, limit=limit)
+
+            report = asyncio.run(read_attached())
+            command += f" --socket {shlex.quote(str(socket_path))}"
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(json.dumps(report, ensure_ascii=False) if json_output else
-               format_tool_receipt(report, command="wairu turn receipt"))
+               format_tool_receipt(report, command=command))
 
 
 @app.command("attempts")

@@ -9848,6 +9848,15 @@ In history, scroll a saved prompt or reply to the top and press Enter to open
 its complete text. From the composer, `/text SEQUENCE` opens the same reader.
 Use `/text POSITION` in a conversation attachment. In the reader, `]` and `[` move
 through the entry's text and Esc returns to the previous view.
+Failed tool entries link to `/tools receipt SEQUENCE`, or to the transcript
+position in a conversation attachment. The receipt includes the proposal,
+approval and effect cursors when available. Add `--output` to read a redacted
+page. The same lookup works from a separate CLI with the full turn ID.
+
+```sh
+wairu turn receipt TURN_ID SEQUENCE --socket /path/to/host.sock --output
+```
+
 On Linux socket hosts, an MCP tool's latest numeric progress appears above the
 composer while the call runs.
 Use `/review` for the only pending approval, or

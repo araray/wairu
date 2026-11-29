@@ -14,6 +14,8 @@ from wairu.sessions.response_schema import response_failure_text
 from wairu.sessions.tool_outcomes import (
     TOOL_STOP_DIAGNOSTICS,
     shell_detached,
+    shell_exit_details,
+    tool_error_summary,
     tool_outcome_ok,
 )
 from wairu.sessions.transcript_tool_text import (
@@ -43,6 +45,7 @@ _RECORD_COLUMNS = f"""
     CASE WHEN kind='turn.closed' THEN json_extract(body,'$.response_validation') END AS response_validation,
     CASE WHEN kind='turn.closed' THEN json_extract(body,'$.required_check') END AS required_check,
     CASE WHEN kind='turn.closed' THEN json_extract(body,'$.tool_stop') END AS tool_stop,
+    CASE WHEN kind='turn.closed' THEN json_extract(body,'$.local_tool_stop_at') END AS local_tool_stop_at,
     CASE WHEN kind='turn.closed' THEN json_extract(body,'$.tool_round_limit_reached') END AS tool_round_limit_reached,
     CASE WHEN kind='turn.closed' THEN json_type(body,'$.output_truncated')='true' END AS output_truncated,
     CASE WHEN kind='turn.closed' THEN json_type(body,'$.truncated_tool_stream')='true' END AS truncated_tool_stream,
@@ -86,6 +89,9 @@ def _record(row, *, include_headless=False):
             record["required_check"] = json.loads(row["required_check"])
         if row["tool_stop"] in TOOL_STOP_DIAGNOSTICS:
             record["tool_stop"] = row["tool_stop"]
+        local_stop = row["local_tool_stop_at"]
+        if type(local_stop) is int and 0 < local_stop < row["seq"]:
+            record["local_tool_stop_at"] = local_stop
         if limit := row["tool_round_limit_reached"]:
             record["tool_round_limit_reached"] = limit
         if row["output_truncated"]:
@@ -103,6 +109,9 @@ def _record(row, *, include_headless=False):
         result = receipt["result"]
         tool = result["tool_name"]
         record["tool"] = tool[:256]
+        record.update(tool_error_summary(result))
+        if receipt.get("executed") is True:
+            record.update(shell_exit_details(tool, result))
         if receipt.get("pending") is not None:
             record["state"] = "pending"
         elif receipt.get("executed") is False:

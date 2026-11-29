@@ -223,11 +223,13 @@ def format_saved_tool_inventory(view: dict, *, include_attempts: bool = True) ->
     return "\n".join([*lines, *outcomes])
 
 
-def _receipt_report(session, query):
-    usage = "Use /tools receipt NUMBER [--turn TURN_ID] [--output [--offset N] [--limit N]]."
+def parse_tool_receipt_options(query, *, attached=False):
+    selector = "POSITION" if attached else "NUMBER [--turn TURN_ID]"
+    usage = f"Use /tools receipt {selector} [--output [--offset N] [--limit N]]."
     parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False, exit_on_error=False)
     parser.add_argument("number", nargs="?")
-    parser.add_argument("--turn")
+    if not attached:
+        parser.add_argument("--turn")
     parser.add_argument("--output", action="store_true")
     parser.add_argument("--offset", type=int)
     parser.add_argument("--limit", type=int)
@@ -238,6 +240,11 @@ def _receipt_report(session, query):
         raise ValueError(usage) from exc
     if rest or (not options.output and (options.offset is not None or options.limit is not None)):
         raise ValueError(usage)
+    return sequence, options
+
+
+def _receipt_report(session, query):
+    sequence, options = parse_tool_receipt_options(query)
     report = read_tool_receipt(
         default_journal(), str(Path.cwd().resolve()), sequence, parent=session.session_id, turn_id=options.turn,
         output=options.output, offset=options.offset if options.offset is not None else 0,

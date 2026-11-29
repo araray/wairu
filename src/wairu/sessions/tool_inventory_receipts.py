@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from collections import Counter
+from contextlib import nullcontext
 from uuid import UUID
 
 from wairu.sessions.journal import contract_digest, format_elapsed_us, journal_elapsed_us, summarize_intervals
@@ -391,6 +392,10 @@ TOOL_OUTPUT_PAGE = 4_000
 TOOL_OUTPUT_PAGE_MAX = 12_000
 
 
+class ToolReceiptNotFound(ValueError):
+    """The selected coordinate does not identify a settled tool result."""
+
+
 def _receipt_turn_id(value):
     if value is None:
         return None
@@ -403,7 +408,7 @@ def _receipt_turn_id(value):
 
 
 def read_tool_receipt(journal, workspace, sequence, *, turn_id=None, parent=None, output=False,
-                      offset=0, limit=TOOL_OUTPUT_PAGE):
+                      offset=0, limit=TOOL_OUTPUT_PAGE, db=None):
     """Resolve one committed result to its exact native call under the current scope."""
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.conversation_index import INTERACTIVE_TURN
@@ -420,9 +425,10 @@ def read_tool_receipt(journal, workspace, sequence, *, turn_id=None, parent=None
     scope = "conversation" if parent is not None else "workspace"
     selector = prefix + "%" if prefix is not None else None
     try:
-        with journal.transaction() as db:
-            db.execute("BEGIN")
-            streams = db.execute(f"""
+        with (journal.transaction() if db is None else nullcontext(db)) as connection:
+            if db is None:
+                connection.execute("BEGIN")
+            streams = connection.execute(f"""
                 SELECT s.id, s.parent FROM streams s JOIN events opening ON opening.stream=s.id AND opening.seq=1
                 WHERE s.workspace=? AND s.category='coding' AND (? IS NULL OR (s.parent=? AND {INTERACTIVE_TURN}))
                   AND (? IS NULL OR s.id LIKE ?)
@@ -434,26 +440,29 @@ def read_tool_receipt(journal, workspace, sequence, *, turn_id=None, parent=None
                 raise ValueError("The turn prefix matches multiple turns. Use a longer prefix.")
             stream = streams[0]
             turn = CodingReceipts(journal, workspace, stream["id"], parent=stream["parent"])
-            selected = db.execute("SELECT kind, body, digest FROM events WHERE stream=? AND seq=? AND kind='tool.result'",
-                                  (turn.id, sequence)).fetchone()
+            selected = connection.execute(
+                "SELECT kind, body, digest FROM events WHERE stream=? AND seq=? AND kind='tool.result'", (turn.id, sequence),
+            ).fetchone()
             if selected is None:
-                raise ValueError(f"Receipt #{sequence} is not a tool result in turn {turn.id}.")
+                raise ToolReceiptNotFound(f"Receipt #{sequence} is not a tool result in turn {turn.id}.")
             _event_body(selected, label="tool result")
-            turn.load_in(db, through=sequence)
+            turn.load_in(connection, through=sequence)
             matched = _tool_result_call(turn, sequence)
             if matched is None:
-                raise ValueError(f"Receipt #{sequence} is not a tool result in turn {turn.id}.")
+                raise ToolReceiptNotFound(f"Receipt #{sequence} is not a tool result in turn {turn.id}.")
             step, ordinal, call = matched
             record = _call_record(turn, step, call, live=False, ended=_ended(turn))
             record["tool"] = redact_known_secrets(record["tool"])
             linked = {turn.step_sequences[step], *record["receipts"].values()} - {sequence}
-            rows = db.execute("SELECT kind, body, digest FROM events WHERE stream=? AND seq IN (SELECT value FROM json_each(?))",
-                              (turn.id, json.dumps(sorted(linked)))).fetchall()
+            rows = connection.execute(
+                "SELECT kind, body, digest FROM events WHERE stream=? AND seq IN (SELECT value FROM json_each(?))",
+                (turn.id, json.dumps(sorted(linked))),
+            ).fetchall()
             if len(rows) != len(linked):
                 raise ValueError("A linked tool receipt is missing.")
             for event in rows:
                 _event_body(event, label="linked tool")
-            _add_tool_timings(db, turn.id, [record])
+            _add_tool_timings(connection, turn.id, [record])
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError(f"No matching recorded turn in this {scope}.") from None
     report = {"schema": "wairu.tool.result.v1", "turn_id": turn.id, "receipt": sequence,
@@ -484,10 +493,11 @@ def _tool_output_page(result, offset, limit):
         raise ValueError("The output offset exceeds the saved result display length.")
     end = min(len(text), offset + limit)
     return {"text": text[offset:end], "offset": offset, "end": end, "length": len(text), "limit": limit,
+            "text_sha256": hashlib.sha256(text.encode()).hexdigest(),
             "next_offset": end if end < len(text) else None}
 
 
-def format_tool_receipt(report, *, command="/tools receipt"):
+def format_tool_receipt(report, *, command="/tools receipt", coordinate=None):
     receipt, turn = report["receipt"], report["turn_id"]
     lines = [f"Tool result receipt #{receipt} · turn {turn}",
              f"{report['tool']} · {report['state']} · proposal #{report['proposal_sequence']} · call {report['tool_call']}"]
@@ -502,8 +512,12 @@ def format_tool_receipt(report, *, command="/tools receipt"):
         lines.append("Shell · " + shell_exit_label(report))
     if error := report.get("error_code"):
         lines.append("Error · " + error.replace("_", " "))
-    open_output = (f"{command} {receipt} --turn {turn[:8]} --output" if command.startswith("/") else
-                   f"{command} {turn} {receipt} --output")
+    if coordinate is not None:
+        open_output = f"{command} {coordinate} --output"
+    elif command.startswith("/"):
+        open_output = f"{command} {receipt} --turn {turn[:8]} --output"
+    else:
+        open_output = f"{command} {turn} {receipt} --output"
     if page := report.get("output"):
         lines.extend([f"Redacted output · [{page['offset']}, {page['end']}) of {page['length']} characters", page["text"]])
         if page["next_offset"] is not None:

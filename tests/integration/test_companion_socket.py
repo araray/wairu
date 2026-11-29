@@ -754,6 +754,92 @@ async def test_saved_transcript_text_opens_from_history_and_exports_exact_bytes(
     assert not (observer_home / ".local/share/wairu/journal").exists()
 
 
+async def test_attached_tool_receipts_preserve_source_scope_and_redact_output(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    from wairu.sessions.coding_receipts import CodingReceipts
+
+    workspace, home, reader_home, foreign_workspace = (tmp_path / name for name in ("project", "home", "reader", "foreign"))
+    for directory in (workspace, reader_home, foreign_workspace):
+        directory.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    secret = "sk-fixture_secret_that_must_not_display"
+    arguments = {"path": "fixture.txt", "content": "private tool argument"}
+
+    async def seed(root, owner, detail):
+        turn = CodingReceipts(journal, str(root), parent=owner)
+        await turn.open_interactive(llmcore_session_id=owner, display_prompt="Update the file.")
+        await turn.add("attempt.settled", "0", step=0, calls=[{
+            "id": "same-wire-id", "name": "write_file", "arguments": arguments,
+        }])
+        await turn.add_call("tool.result", 0, "same-wire-id", executed=True, pending=None, result={
+            "tool_name": "write_file", "call_id": "same-wire-id", "success": True,
+            "result": {"error": detail, "error_code": "directory_busy", "api_key": secret},
+        })
+        await turn.add("turn.closed", "", response="The write was blocked.")
+        return turn
+
+    first = await seed(workspace, "owner", "First write was blocked.")
+    second = await seed(workspace, "owner", "Second write was blocked.")
+    await seed(workspace, "neighbor", "Unrelated write was blocked.")
+    foreign = await seed(foreign_workspace, "owner", "Foreign write was blocked.")
+    launcher = Path(sys.executable).with_name("wairu")
+    with TemporaryDirectory(prefix="wairu-sock-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint, "--read-only", command=(str(launcher), "host")) as process:
+            async with ready_socket(process, endpoint, workspace, request_timeout=10) as client:
+                records = [row async for page in client.conversation_pages(first.id) for row in page["records"]]
+                left, right = [row for row in records if row["kind"] == "tool.result"]
+                assert {left["turn_id"], right["turn_id"]} == {first.id, second.id} and left["seq"] == right["seq"]
+                assert right["error_code"] == "directory_busy" and "Second write" not in json.dumps(records)
+                position, seq = right["position"], right["seq"]
+                report = await client.read_tool_receipt(first.id, position, conversation=True)
+                assert report["turn_id"] == second.id and report["receipt"] == seq and "output" not in report
+                assert report["error_code"] == "directory_busy" and report["proposal_sequence"] < seq
+                first_page = await client.read_tool_receipt(first.id, position, conversation=True, output=True, limit=24)
+                page = first_page["output"]
+                second_page = await client.read_tool_receipt(first.id, position, conversation=True, output=True,
+                                                             offset=page["next_offset"], expected=first_page)
+                text = page["text"] + second_page["output"]["text"]
+                assert "Second write was blocked." in text and "[REDACTED]" in text
+                assert secret not in text and "private tool argument" not in text
+                with pytest.raises(HostConnectionError, match="differs from the original"):
+                    await client.read_tool_receipt(first.id, left["position"], conversation=True, output=True, expected=first_page)
+                with pytest.raises(HostError, match="not a tool result"):
+                    await client.read_tool_receipt(first.id, 1, conversation=True)
+                with pytest.raises(HostError, match="Unknown stream in this workspace"):
+                    await client.read_tool_receipt(foreign.id, seq)
+
+                def drive():
+                    env = {**os.environ, "HOME": str(reader_home), "TERM": "xterm-256color"}
+                    remote = subprocess.run(
+                        [str(launcher), "turn", "receipt", second.id, str(seq), "--socket", str(endpoint), "--output", "--json"],
+                        cwd=workspace, env=env, capture_output=True, text=True, timeout=16,
+                    )
+                    assert remote.returncode == 0, remote.stderr
+                    report = json.loads(remote.stdout)
+                    assert report["turn_id"] == second.id and report["error_code"] == "directory_busy"
+                    assert secret not in remote.stdout and "Second write was blocked." in remote.stdout
+                    cli = [str(launcher), "turn", "attach", first.id, "--socket", str(endpoint), "--conversation"]
+                    log = tmp_path / "receipt-pty.log"
+                    with Peer(cli, env, workspace, 35, log) as peer:
+                        peer.terminal(f"/tools receipt {position}".encode())
+                        peer.terminal(b"Shared host connected")
+                        peer.send(f"/tools receipt {position} --output\r".encode())
+                        peer.terminal(b"Tool result receipt #")
+                        peer.terminal(b"Second write was blocked.")
+                        peer.send(b"\x11")
+                        assert peer.process.wait(timeout=8) == 0
+                    captured = log.read_bytes()
+                    assert b"[REDACTED]" in captured and secret.encode() not in captured
+
+                await asyncio.to_thread(drive)
+
+    assert not (reader_home / ".local/share/wairu/journal").exists()
+
+
 async def test_shared_session_search_pages_and_attaches_without_a_local_journal(tmp_path, monkeypatch):
     pytest.importorskip("avui")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))

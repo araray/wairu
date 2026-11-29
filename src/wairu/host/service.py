@@ -109,7 +109,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.pause.target", "turn.pause.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
-         "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.attempts", "turn.attempts.page", TURN_RECEIPT_TIMING,
+         "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.receipt", "turn.attempts", "turn.attempts.page", TURN_RECEIPT_TIMING,
          TURN_PROVIDER_PHASES, TURN_CONTEXT_CHANGE,
          "question.pending", "question.read",
          "question.form.pending", "question.form.read",
@@ -370,6 +370,33 @@ class HostService:
                     turn, seq = text_source(db, self.workspace, selected, coordinate, conversation=conversation)
                     page = read_text(db, turn, seq, offset, limit, include_tool_text=tools)
                     return {**page, identity: selected, index: coordinate} if conversation else page
+            case "turn.receipt":
+                from wairu.sessions.tool_inventory_receipts import (
+                    TOOL_OUTPUT_PAGE,
+                    TOOL_OUTPUT_PAGE_MAX,
+                    ToolReceiptNotFound,
+                    read_tool_receipt,
+                )
+
+                conversation = "anchor_turn_id" in params
+                identity, index = ("anchor_turn_id", "position") if conversation else ("turn_id", "seq")
+                require_fields(params, (identity, index), ("output", "offset", "limit"))
+                selected = _stream_id(params[identity], identity)
+                coordinate = _number(params[index], index, 1)
+                output = _boolean(params.get("output", False), "output")
+                if not output and {"offset", "limit"} & params.keys():
+                    raise HostError("invalid_params", "Select output before requesting a page")
+                offset = _number(params.get("offset", 0), "offset", 0)
+                limit = _number(params.get("limit", TOOL_OUTPUT_PAGE), "limit", 1, TOOL_OUTPUT_PAGE_MAX)
+                with self.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    turn, seq = text_source(db, self.workspace, selected, coordinate, conversation=conversation)
+                    try:
+                        report = read_tool_receipt(self.journal, self.workspace, seq, turn_id=turn, output=output,
+                                                   offset=offset, limit=limit, db=db)
+                    except ToolReceiptNotFound as exc:
+                        raise HostError("not_found", str(exc)) from exc
+                    return {**report, identity: selected, index: coordinate} if conversation else report
             case "session.live" if live_response_supported():
                 require_fields(params, optional=("turn_id", "anchor_turn_id"))
                 if len(params) != 1:
