@@ -6077,12 +6077,15 @@ alongside chat-message usage. Copied chat history in a fork carries its chat
 usage, and new worker batches are attributed to the conversation that admits
 them.
 
-`/usage account [INSTANCE]` explicitly queries an account balance through
-the named DeepSeek, Moonshot API or Poe provider. Omit the instance on a direct
-route to use the selected provider. The report shows provider-reported
-currency amounts or points and the observation time. Plain `/usage` and
-`/status` still work offline. Kimi Code plan quotas need their own sign-in
-integration. [DeepSeek balance](https://api-docs.deepseek.com/api/get-user-balance/) ·
+`/usage account [INSTANCE]` explicitly queries provider-reported usage or
+balances. Omit the instance on a direct route to use the selected provider.
+OpenRouter shows this API key's reported spend, cap, effective budget, and
+remaining daily free-model requests when those fields are available. DeepSeek,
+Moonshot API, and Poe show provider-reported currency amounts or points.
+Use `wairu status --account INSTANCE --json` from scripts. Ordinary `/usage`
+and `/status` read local state. Kimi Code plan quotas need their own sign-in
+integration. [OpenRouter current-key API](https://openrouter.ai/docs/api/api-reference/api-keys/get-current-api-key) ·
+[DeepSeek balance](https://api-docs.deepseek.com/api/get-user-balance/) ·
 [Moonshot balance](https://platform.kimi.ai/docs/api/balance) ·
 [Poe points](https://creator.poe.com/api-reference/getCurrentBalance)
 

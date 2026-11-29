@@ -22,12 +22,13 @@ _BALANCE_METHODS = {
     "deepseek": "get_balance",
     "kimi": "check_balance",
     "moonshot": "check_balance",
+    "openrouter": "get_key_usage",
     "poe": "get_balance_details",
 }
 _TIMEOUT = 12
 
 
-async def account_balance_rows(session, requested: str | None) -> list[tuple[str, str]]:
+async def read_provider_account(session, requested: str | None) -> dict:
     """Resolve one exact instance and return only the documented balance fields."""
     if requested is None:
         if getattr(getattr(session, "_router", None), "enabled", False):
@@ -71,11 +72,29 @@ async def account_balance_rows(session, requested: str | None) -> list[tuple[str
     except Exception as exc:
         raise ValueError(_lookup_error(exc)) from None
 
+    if payload is None:
+        raise ValueError("This llmcore build has no account lookup for the selected adapter.")
     rows = _balance_fields(kind, origin, payload)
     if not rows:
         raise ValueError("The provider returned no usable balance data.")
-    observed = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    return [("Provider account", name), *rows, ("Observed at", observed)]
+    return {
+        "schema": "wairu.provider_account.v1",
+        "instance": name,
+        "provider_type": kind,
+        "scope": "api_key" if kind == "openrouter" else "account",
+        "observed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "metrics": [{"label": label, "value": value} for label, value in rows],
+    }
+
+
+def provider_account_rows(report: dict) -> list[tuple[str, str]]:
+    heading = "Provider API key" if report["scope"] == "api_key" else "Provider account"
+    return [(heading, report["instance"]), *((row["label"], row["value"]) for row in report["metrics"]),
+            ("Observed at", report["observed_at"])]
+
+
+async def account_balance_rows(session, requested: str | None) -> list[tuple[str, str]]:
+    return provider_account_rows(await read_provider_account(session, requested))
 
 
 async def _fetch(provider, method: str):
@@ -118,6 +137,8 @@ def _balance_fields(kind: str, origin: str | None, payload) -> list[tuple[str, s
         return []
     if kind == "deepseek":
         return _deepseek_fields(payload)
+    if kind == "openrouter":
+        return _openrouter_fields(payload)
     if kind == "poe":
         points = payload.get("current_point_balance")
         return [("Available points", f"{points:,}")] if type(points) is int and abs(points) < 10**24 else []
@@ -158,4 +179,37 @@ def _deepseek_fields(payload: Mapping) -> list[tuple[str, str]]:
         for key, label in (("granted_balance", "Granted"), ("topped_up_balance", "Topped up")):
             if (amount := _amount(item.get(key))) is not None:
                 rows.append((f"{label} · {currency}", amount))
+    return rows
+
+
+def _openrouter_fields(payload: Mapping) -> list[tuple[str, str]]:
+    rows = [(f"{label} · USD", amount) for key, label in (
+        ("limit", "Key spending limit"), ("limit_remaining", "Key limit remaining"),
+        ("usage", "Reported key spend"), ("usage_daily", "Daily key spend"),
+        ("usage_weekly", "Weekly key spend"), ("usage_monthly", "Monthly key spend"),
+        ("byok_usage", "Reported BYOK spend"), ("byok_usage_daily", "Daily BYOK spend"),
+        ("byok_usage_weekly", "Weekly BYOK spend"), ("byok_usage_monthly", "Monthly BYOK spend"),
+    ) if (amount := _amount(payload.get(key))) is not None]
+    if "limit" in payload and payload["limit"] is None:
+        rows.insert(0, ("Key spending limit", "No key cap"))
+    if (reset := payload.get("limit_reset")) in ("daily", "weekly", "monthly", "lifetime"):
+        rows.append(("Key limit reset", reset))
+    if type(include := payload.get("include_byok_in_limit")) is bool:
+        rows.append(("Key limit includes BYOK", "Yes" if include else "No"))
+    if isinstance(budget := payload.get("effective_budget"), Mapping):
+        rows.extend((f"Effective budget {label} · USD", amount) for key, label in (
+            ("remaining_usd", "remaining"), ("limit_usd", "limit"), ("spend_usd", "spend"),
+        ) if (amount := _amount(budget.get(key))) is not None)
+        if (scope := budget.get("scope")) in ("key", "member", "workspace", "organization"):
+            rows.append(("Effective budget scope", scope))
+        if (interval := budget.get("reset_interval")) in ("daily", "weekly", "monthly", "lifetime"):
+            rows.append(("Effective budget interval", interval))
+        if isinstance(reset_at := budget.get("resets_at"), str) and re.fullmatch(r"[0-9T:+.Z-]{20,40}", reset_at):
+            rows.append(("Effective budget resets at", reset_at))
+        if type(include := budget.get("include_byok")) is bool:
+            rows.append(("Effective budget includes BYOK", "Yes" if include else "No"))
+    if isinstance(free := payload.get("free_model_daily_requests"), Mapping):
+        for key in ("remaining", "limit", "used"):
+            if type(count := free.get(key)) is int and 0 <= count < 2**63:
+                rows.append((f"Free-model daily requests {key}", f"{count:,}"))
     return rows

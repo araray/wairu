@@ -2983,7 +2983,7 @@ class REPLCommandHandler:
             "/usage darwin [TURN_ID] [--before ATTEMPT] [--limit N]   Saved Darwin provider attempts\n"
             "/usage budget [BUDGET_ID|list]   Inspect workspace spending by workload and provider route\n"
             "/usage swarm BATCH [--member N] [--generation G] [--attempts]   Inspect swarm routes and spending\n"
-            "/usage account [INSTANCE]  Query the provider for an account balance"
+            "/usage account [INSTANCE]  Query the provider for a balance or API key limits"
         ),
     )
     async def _cmd_usage(self, args: str) -> bool:

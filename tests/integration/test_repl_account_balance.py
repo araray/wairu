@@ -1,6 +1,12 @@
 """Exercise Wairu account and usage views with the installed provider SDKs."""
 
 import json
+import os
+import subprocess
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
 from types import SimpleNamespace
 
 import httpx
@@ -141,6 +147,98 @@ async def test_balance_errors_hide_the_provider_response(accounts, monkeypatch):
     with pytest.raises(ValueError, match="rejected the balance lookup") as exc:
         await usage_rows(session, "account")
     assert "SECRET-FIXTURE-BODY" not in str(exc.value)
+
+
+def test_installed_openrouter_key_usage_works_without_a_chat_client(tmp_path, monkeypatch):
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    received = []
+    key = "fixture-private-openrouter-key"
+
+    class Gateway(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            received.append((self.command, self.path, self.headers.get("Authorization")))
+            if self.path != "/operator/api/v1/key" or self.headers.get("Authorization") != f"Bearer {key}":
+                self.send_error(401)
+                return
+            payload = b'''{"data":{"label":"private-label", "creator_user_id":"private-user",
+                "limit":null,"usage":1.78654321,"usage_daily":0,"byok_usage":0.227,
+                "effective_budget":{"remaining_usd":6.25,"spend_usd":3.75,"limit_usd":10,
+                "scope":"member","reset_interval":"weekly","include_byok":false,
+                "resets_at":"2026-12-07T00:00:00Z","guardrail_id":"private-guardrail"},
+                "free_model_daily_requests":{"used":50,"limit":50,"remaining":0}}}'''
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def do_POST(self):
+            received.append((self.command, self.path, None))
+            self.send_error(404)
+
+    env = {name: os.environ[name] for name in (
+        "PATH", "LC_ALL", "TMPDIR", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "TIKTOKEN_CACHE_DIR",
+    ) if name in os.environ}
+    env.update(HOME=str(tmp_path), XDG_CONFIG_HOME=str(tmp_path / "config"), XDG_DATA_HOME=str(tmp_path / "data"),
+               TERM="xterm-256color", NO_PROXY="127.0.0.1", WAIRU_FIXTURE_OPENROUTER_KEY=key)
+    profile = tmp_path / "profile.toml"
+    launcher = [str(entry), "--config", str(profile)]
+    with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as gateway:
+        port = gateway.server_address[1]
+        profile.write_text(
+            '[llmcore]\ndefault_provider="offline-startup"\n'
+            '[providers.offline-startup]\ntype="openai"\napi_key_env_var="WAIRU_FIXTURE_MISSING_KEY"\n'
+            '[providers.router-lab]\ntype="openrouter"\napi_key_env_var="WAIRU_FIXTURE_OPENROUTER_KEY"\n'
+            f'base_url="http://127.0.0.1:{port}/operator/api/v1"\ndefault_model="fixture/text"\n'
+            '[embedding]\nenabled=false\n[storage.vector]\ntype=""\n[storage.session]\ntype="json"\n'
+            f'path={json.dumps(str(tmp_path / "sessions"))}\n'
+        )
+        thread = Thread(target=gateway.serve_forever, daemon=True)
+        thread.start()
+        try:
+            offline = subprocess.run([*launcher, "status", "--provider", "router-lab", "--json"],
+                                     cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
+            assert offline.returncode == 0 and received == []
+            response = subprocess.run([*launcher, "status", "--account", "router-lab", "--json"],
+                                      cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15)
+            assert response.returncode == 0, response.stderr
+            report = json.loads(response.stdout)
+            assert (report["schema"], report["instance"], report["scope"]) == (
+                "wairu.provider_account.v1", "router-lab", "api_key",
+            )
+            metrics = {item["label"]: item["value"] for item in report["metrics"]}
+            assert metrics["Key spending limit"] == "No key cap"
+            assert metrics["Effective budget remaining · USD"] == "6.25"
+            assert metrics["Effective budget scope"] == "member"
+            assert metrics["Reported key spend · USD"] == "1.78654321"
+            assert metrics["Free-model daily requests remaining"] == "0"
+            assert metrics["Effective budget resets at"] == "2026-12-07T00:00:00+00:00"
+
+            pt = tmp_path / "usage-terminal.log"
+            command = [*launcher, "run", "--engine", "lite", "--tui-backend", "avui", "--provider", "offline-startup"]
+            with Peer(command, env, tmp_path, 45, pt) as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(b"/usage account router-lab\r")
+                peer.terminal(b"Provider API key")
+                peer.terminal(b"6.25")
+                peer.terminal(b"Free-model daily requests remaining")
+                peer.send(b"/quit\r")
+                assert peer.process.wait(timeout=10) == 0
+            visible = response.stdout + response.stderr + pt.read_text(errors="replace")
+            assert all(marker not in visible for marker in (key, "private-label", "private-user", "private-guardrail"))
+            assert received == [("GET", "/operator/api/v1/key", f"Bearer {key}")] * 2
+        finally:
+            gateway.shutdown()
+            thread.join(5)
 
 
 async def test_model_switch_prices_live_and_reopened_usage_on_the_actual_instance(accounts, tmp_path, monkeypatch):

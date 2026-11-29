@@ -1257,8 +1257,10 @@ def status(
     check_chat: bool = typer.Option(False, "--check-chat", help="Make a bounded chat request with --check-provider"),
     check_tools: bool = typer.Option(False, "--check-tools", help="Test a bounded native tool round trip with --check-provider"),
     check_effort: str | None = typer.Option(None, "--check-effort", help="Reasoning level for a chat or tool probe"),
+    account: str | None = typer.Option(None, "--account", metavar="INSTANCE",
+                                      help="Query one provider for its balance or API key limits"),
     workspace: bool = typer.Option(False, "--workspace", help="Show recorded conversations and pending work in this checkout"),
-    as_json: bool = typer.Option(False, "--json", help="Print provider or workspace status as JSON"),
+    as_json: bool = typer.Option(False, "--json", help="Print provider, account, or workspace status as JSON"),
 ) -> None:
     """
     Show system status.
@@ -1274,18 +1276,29 @@ def status(
         wairu status
         wairu status --verbose
         wairu status --provider openai --json
+        wairu status --account openrouter --json
     """
+    import asyncio
+    import json
+    from types import SimpleNamespace
+
     from wairu.cli.commands.status import status_command
 
     config_path = ctx.obj.get("config_path") if ctx.obj else None
     try:
+        if account is not None:
+            if any((providers, provider is not None, verbose, workspace, check_provider is not None,
+                    check_chat, check_tools, check_effort is not None)):
+                raise ValueError("Use --account INSTANCE with optional --json.")
+            from wairu.repl.account_balance import provider_account_rows, read_provider_account
+
+            report = asyncio.run(read_provider_account(SimpleNamespace(config_path=config_path), account))
+            typer.echo(json.dumps(report) if as_json else
+                       "\n".join(f"{label} · {value}" for label, value in provider_account_rows(report)))
+            return
         if check_provider is not None:
             if providers or provider is not None or verbose or workspace:
                 raise ValueError("Use --check-provider with --check-chat or --check-tools, and optionally --check-effort and --json.")
-            import asyncio
-            import json
-            from types import SimpleNamespace
-
             from wairu.repl.provider_check import check_provider as probe, format_provider_check
 
             report = asyncio.run(probe(SimpleNamespace(config_path=config_path), check_provider,
@@ -1299,8 +1312,9 @@ def status(
         status_command(config=config_path, verbose=verbose, providers_only=providers, provider=provider,
                        as_json=as_json, workspace_only=workspace)
     except ValueError as exc:
-        hint = "--workspace" if workspace else "--provider"
-        raise typer.BadParameter(str(exc), param_hint=hint if check_provider is None else "--check-provider") from exc
+        hint = ("--account" if account is not None else "--check-provider" if check_provider is not None
+                else "--workspace" if workspace else "--provider")
+        raise typer.BadParameter(str(exc), param_hint=hint) from exc
 
 
 @app.command(name="goal")
