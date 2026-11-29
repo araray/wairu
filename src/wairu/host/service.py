@@ -32,6 +32,7 @@ from wairu.sessions.background_questions import (
 from wairu.sessions.coding_archive import archive_turn, inspect_archive
 from wairu.sessions.coding_receipts import (
     CodingReceipts,
+    decide_headless_approval,
     decide_interactive_approval,
     pending_interactive_in,
 )
@@ -41,7 +42,6 @@ from wairu.sessions.journal import (
     JournalConflict,
     SessionJournal,
     UninitializedJournal,
-    contract_digest,
 )
 from wairu.sessions.live_response import (
     LIVE_BOUNDARY, LIVE_MCP_EFFECT, live_response_supported, read_live_snapshot, read_mcp_progress,
@@ -87,7 +87,10 @@ from wairu.sessions.swarm_wake import read_wake, request_wake
 from wairu.sessions.swarm_wake_history import read_batch_wakes
 from wairu.sessions.tool_artifacts import RANGE_LIMIT, TRANSFER_CHUNK, artifact_directory
 from wairu.sessions.tool_inventory_receipts import read_tool_inventory
-from wairu.sessions.turn_cancellation import cancel_status, cancel_target, queue_cancel
+from wairu.sessions.turn_cancellation import (
+    cancel_headless_turn, cancel_status, cancel_target, headless_cancel_target, queue_cancel,
+)
+from wairu.sessions.turn_pausing import pause_headless_turn, pause_receipt_in, pause_target
 from wairu.sessions.turn_steering import queue_steering, steering_status, validate_steer_text
 from wairu.sessions.turn_submissions import queue_submission, submission_status, validate_prompt
 from wairu.sessions.user_questions import question_status, resolve_question
@@ -99,6 +102,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "workflow.approval.read", "workflow.approval.status", "workflow.timeline",
          "conversation.transcript", "conversation.usage", "conversation.usage.page",
          "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
+         "turn.pause.target", "turn.pause.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
          "turn.tools", TURN_TOOLS_TRANSPORT, "turn.tools.page", "turn.attempts", "turn.attempts.page", TURN_RECEIPT_TIMING,
          TURN_PROVIDER_PHASES,
@@ -113,7 +117,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "swarm.peer_authority.candidates",
          "swarm.view", "swarm.view.page", "swarm.reads", "swarm.read.evidence", "swarm.board.view", "swarm.board.history", "swarm.board.timeline", "swarm.board.page",
          "swarm.board.proposals", "swarm.board.proposal", "swarm.board.evidence")
-_CONTROL = ("turn.submit", "turn.cancel", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
+_CONTROL = ("turn.submit", "turn.cancel", "turn.pause", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
             "job.stop", "job.detach",
             "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
             "swarm.stop", "swarm.stop.members", "swarm.dispatch.set", "swarm.retry", "swarm.steer", "swarm.wake", "swarm.broadcast",
@@ -278,19 +282,21 @@ class HostService:
                 limit = _number(params.get("limit", 50), "limit", 1, 100)
                 return self._page(category, stream, after, limit)
             case "session.transcript":
-                require_fields(params, ("turn_id",), ("after_seq", "through_seq", "limit", "include_tool_text"))
+                require_fields(params, ("turn_id",), ("after_seq", "through_seq", "limit", "include_tool_text", "include_headless"))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 after = _number(params.get("after_seq", 0), "after_seq", 0)
                 limit = _number(params.get("limit", 50), "limit", 1, 100)
                 through = _number(params["through_seq"], "through_seq", after) if "through_seq" in params else None
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
-                    tail = self._scope_in(db, "coding", turn)["tail"]
+                    scope = self._scope_in(db, "coding", turn)
+                    tail = scope["tail"]
                     if after > tail or (through is not None and through > tail):
                         raise HostError("cursor_ahead", "Cursor is ahead of the committed stream", through_seq=tail)
                     return read_transcript_page(
                         db, self.workspace, turn, after, tail if through is None else through, limit,
                         include_tool_text=_boolean(params.get("include_tool_text", False), "include_tool_text"),
+                        include_headless=_boolean(params.get("include_headless", False), "include_headless") and not scope["parent"],
                     )
             case "conversation.transcript":
                 require_fields(params, ("anchor_turn_id",), ("after_position", "through_position", "limit", "include_tool_text"))
@@ -371,12 +377,11 @@ class HostService:
                     db.execute("BEGIN")
                     parent = conversation_parent(db, self.workspace, selected)
                     if parent is None:
-                        if field == "turn_id":
-                            self._scope_in(db, "coding", selected)
-                            if method != "turn.cancel.target":
-                                return {"question": None}
-                            return cancel_target(db, self.workspace, None)
-                        raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
+                        if field != "turn_id":
+                            raise HostError("not_found", "Unknown recorded interactive turn in this workspace")
+                        self._scope_in(db, "coding", selected)
+                        if method == "turn.cancel.target":
+                            return headless_cancel_target(db, self.workspace, selected)
                     turn = pending_interactive_in(db, self.workspace, parent) if field == "anchor_turn_id" else selected
                     if method != "turn.cancel.target":
                         question = question_status(db, self.workspace, turn, form=method == "question.form.pending")
@@ -387,28 +392,48 @@ class HostService:
                 require_fields(params, ("turn_id", "command_id", "at") if is_write else ("turn_id", "command_id"))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 command = _stream_id(params["command_id"], "command_id")
-                self._parent(turn)
+                headless = not self._scope("coding", turn)["parent"]
                 if is_write:
-                    return queue_cancel(self.journal, self.workspace, turn, command, _number(params["at"], "at", 1))
-                with self.journal.transaction() as db:
-                    db.execute("BEGIN")
-                    receipt = cancel_status(db, self.workspace, turn, command)
+                    args = self.journal, self.workspace, turn, command, _number(params["at"], "at", 1)
+                    receipt = asyncio.run(cancel_headless_turn(*args)) if headless else queue_cancel(*args)
+                else:
+                    with self.journal.transaction() as db:
+                        db.execute("BEGIN")
+                        receipt = cancel_status(db, self.workspace, turn, command)
                 if receipt is None:
                     raise HostError("not_found", "Unknown cancellation for this turn")
+                return {**receipt, "headless": True} if headless else receipt
+            case "turn.pause.target" | "turn.pause.status" | "turn.pause":
+                extra = () if method.endswith(".target") else ("command_id",) if method.endswith(".status") else ("command_id", "at")
+                require_fields(params, ("turn_id", *extra))
+                turn = _stream_id(params["turn_id"], "turn_id")
+                command = _stream_id(params["command_id"], "command_id") if "command_id" in params else None
+                if method == "turn.pause":
+                    self._scope("coding", turn)
+                    return asyncio.run(pause_headless_turn(self.journal, self.workspace, turn, command,
+                                                           _number(params["at"], "at", 1)))
+                with self.journal.transaction() as db:
+                    db.execute("BEGIN")
+                    self._scope_in(db, "coding", turn)
+                    if method == "turn.pause.target":
+                        return pause_target(db, self.workspace, turn)
+                    receipt = pause_receipt_in(db, self.workspace, turn, command_id=command)
+                if receipt is None:
+                    raise HostError("not_found", "Unknown pause for this turn")
                 return receipt
             case "turn.steer" | "turn.steer.status":
                 is_write = method == "turn.steer"
                 require_fields(params, ("turn_id", "command_id", "at", "text") if is_write else ("turn_id", "command_id"))
                 turn = _stream_id(params["turn_id"], "turn_id")
                 command = _stream_id(params["command_id"], "command_id")
-                self._parent(turn)
+                headless = not self._scope("coding", turn)["parent"]
                 if is_write:
                     at = _number(params["at"], "at", 1)
                     try:
                         validate_steer_text(params["text"])
                     except ValueError as exc:
                         raise HostError("invalid_params", str(exc)) from exc
-                    return queue_steering(self.journal, self.workspace, turn, command, at, params["text"])
+                    return queue_steering(self.journal, self.workspace, turn, command, at, params["text"], headless=headless)
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
                     receipt = steering_status(db, self.workspace, turn, command)
@@ -465,12 +490,12 @@ class HostService:
                 turn = _stream_id(params["turn_id"], "turn_id")
                 question_id = _digest(params["question_id"], "question_id")
                 if write:
-                    parent = self._parent(turn)
+                    parent = self._scope("coding", turn)["parent"]
                     at = _number(params["at"], "at", 1)
                     command_id = _stream_id(params["command_id"], "command_id")
                     return resolve_question(
                         self.journal, self.workspace, turn, parent, question_id, at,
-                        command_id=command_id, answer=params["answer"], form=form,
+                        command_id=command_id, answer=params["answer"], form=form, headless=not parent,
                     )
                 with self.journal.transaction() as db:
                     db.execute("BEGIN")
@@ -1094,6 +1119,7 @@ class HostService:
         ]
         return {"turn_id": turn.id, "parent_session": turn.parent, "through_seq": turn.tail,
                 "closed": turn.closed is not None, "pending_approvals": pending,
+                **({"paused": turn.paused} if turn.paused else {}),
                 **({"cancelled": turn.cancelled} if turn.cancelled else {})}
 
     def _interaction(self, turn_id, request_id):
@@ -1112,11 +1138,7 @@ class HostService:
                         "through_seq": turn.tail, "turn_id": turn.id}
             if turn.closed or turn.archive_request or turn.cancelled:
                 break
-            call = next((
-                call for call in turn.steps[request["step"]]["calls"]
-                if call["id"] == request["call_id"] and call["name"] == request["tool"]
-                and contract_digest(call["arguments"]) == request["arguments_sha256"]
-            ), None)
+            call = turn._reviewed_call(request)
             if call is None:
                 raise HostError("unavailable", "Approval does not match its proposal")
             return {**request, "state": "pending", "through_seq": turn.tail, "arguments": call["arguments"]}
@@ -1129,8 +1151,10 @@ class HostService:
         cursor = _number(params["at"], "at", 1)
         approved = _boolean(params["approved"], "approved")
         parent = self._scope("coding", turn_id)["parent"]
-        result = decide_interactive_approval(
-            self.journal, self.workspace, turn_id, parent, request_id, cursor, approved,
+        decision = decide_interactive_approval if parent else decide_headless_approval
+        scope = (self.journal, self.workspace, turn_id, parent) if parent else (self.journal, self.workspace, turn_id)
+        result = decision(
+            *scope, request_id, cursor, approved,
             arguments_sha256=fingerprint,
         )
         return {field: result[field] for field in ("turn_id", "request_id", "sequence", "approved")}

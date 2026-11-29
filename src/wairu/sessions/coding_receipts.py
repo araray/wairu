@@ -3325,10 +3325,11 @@ def read_headless_approval(journal, workspace, turn_id, request_id=None):
             "arguments": call["arguments"], **({"decision_sequence": turn.approval_sequences[key]} if decision else {})}
 
 
-def decide_headless_approval(journal, workspace, turn_id, request_id, cursor, approved):
+def decide_headless_approval(journal, workspace, turn_id, request_id, cursor, approved, *, arguments_sha256=None):
     if type(cursor) is not int or cursor < 1 or type(approved) is not bool:
         raise ValueError("A tool decision requires a current journal cursor and an allow or deny choice")
-    return _decide_recorded_approval(_review_turn(journal, workspace, turn_id), request_id, cursor, approved)
+    return _decide_recorded_approval(_review_turn(journal, workspace, turn_id), request_id, cursor, approved,
+                                     arguments_sha256=arguments_sha256)
 
 
 def _decide_recorded_approval(turn, request_id, cursor, approved, *, arguments_sha256=None, source=None):

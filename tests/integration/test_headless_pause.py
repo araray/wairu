@@ -6,24 +6,48 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event, Lock
 
 import pytest
 
 from benchmarks import replacement
+from tests.integration.test_companion_socket import local_host
 from benchmarks.chess_observations import report_trial
 from tests.integration.test_openrouter_stream_recovery import MODEL, configure, stream_response
 from tests.unit.test_grimoire_runtime import _scaffold_user_repo, _write_spell
 from wairu.sessions.headless_prompt import BASE_SPELL, CONTINUATION_SPELL, HEADLESS_PROMPT_EVENT
 from wairu.sessions.journal import SessionJournal
-from wairu.sessions.turn_pausing import EXIT_HEADLESS_PAUSED
+from wairu.sessions.turn_pausing import EXIT_HEADLESS_PAUSED, pause_receipt_in
+
+
+_DROP_PAUSE_REPLY = """
+import json
+import os
+from wairu.cli.main import main
+from wairu.host.protocol import HostConnection
+
+original = HostConnection.reply
+def lose_pause_reply(self, frame):
+    response = original(self, frame)
+    if json.loads(frame).get('method') == 'turn.pause' and 'result' in json.loads(response):
+        os._exit(43)
+    return response
+
+HostConnection.reply = lose_pause_reply
+main()
+"""
 
 
 @pytest.mark.parametrize("boundary", ["model-proposal", "shell-result"])
 def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatch, boundary):
     from llmcore.routing.context_manifest import AttemptContextPolicy
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
 
     pytest.importorskip("openrouter")
     entry = Path(sys.executable).with_name("wairu")
@@ -50,7 +74,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
         "from pathlib import Path\nimport time\n"
         "with Path('calls').open('a') as out: out.write('once\\n')\n"
         "Path('started').touch()\n"
-        "deadline = time.monotonic() + 30\n"
+        "deadline = time.monotonic() + 60\n"
         "while not Path('release').exists():\n"
         "    if time.monotonic() >= deadline: raise TimeoutError('shell fixture')\n"
         "    time.sleep(.02)\n"
@@ -79,7 +103,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                 exchange = replacement.native_feedback(body["messages"], "shell-call")
                 if len(exchange) != 2 or "verified shell receipt" not in json.dumps(exchange):
                     raise ValueError("Original native result is missing")
-                if boundary == "model-proposal" and correction not in json.dumps(body["messages"]):
+                if correction not in json.dumps(body["messages"]):
                     raise ValueError("Paused steering was not delivered with the native result")
                 return "Verifier completed."
             raise ValueError("Unexpected model request")
@@ -114,7 +138,10 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
         if boundary == "shell-result":
             provider_release.set()
         argv = [*base, *options, "-p", "Run the verifier.", "--allow-steering", "--trace-file", str(capture)]
-        with subprocess.Popen(argv, cwd=workspace, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as owner:
+        with (
+            subprocess.Popen(argv, cwd=workspace, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as owner,
+            ExitStack() as clients,
+        ):
             try:
                 assert provider_entered.wait(20) and owner.poll() is None
                 if boundary == "shell-result":
@@ -125,6 +152,27 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                 journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
                 [turn] = journal.streams(str(workspace), "coding")
                 identifier, cursor = turn["id"], turn["tail"]
+                viewer = None
+                if boundary == "shell-result":
+                    sock = Path(clients.enter_context(TemporaryDirectory(prefix="wh-"))) / "host.sock"
+                    dropping = [sys.executable, "-c", _DROP_PAUSE_REPLY, *base[1:], "host"]
+                    first_listener = clients.enter_context(local_host(workspace, env["HOME"], sock, command=dropping))
+                    viewer = clients.enter_context(Peer([*base, "turn", "attach", identifier, "--socket", str(sock)],
+                                                        env, workspace, 75, tmp_path / "observer.log"))
+                    viewer.terminal(b"Shared host connected")
+                    viewer.send(b"/pause\r")
+                    assert first_listener.wait(timeout=10) == 43
+                    viewer.terminal(b"Pause reply unavailable", b"Shared host unavailable")
+                    with journal.transaction() as db:
+                        request = pause_receipt_in(db, str(workspace), identifier, pending=True)
+                    assert request["at"] == cursor
+                    command_id = request["command_id"]
+                    clients.enter_context(local_host(workspace, env["HOME"], sock, command=[*base, "host"]))
+                    viewer.terminal(b"turn open")
+                    viewer.send(b"\r")  # Resubmit the draft retained after losing the reply.
+                    viewer.terminal(b"Pause queued")
+                    with journal.transaction() as db:
+                        assert pause_receipt_in(db, str(workspace), identifier, pending=True) == request
                 pause = ("turn", "pause", identifier, "--at", str(cursor), "--command-id", command_id)
                 queued = cli(*pause)
                 assert queued["state"] == "queued"
@@ -147,6 +195,10 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                 if boundary == "model-proposal":
                     steering = cli("turn", "steer", identifier, correction, "--at", str(snapshot["through_seq"]))
                     assert steering["state"] == "queued"
+                else:
+                    viewer.terminal(b"Headless turn paused")
+                    viewer.send(f"/steer {correction}\r".encode())
+                    viewer.terminal(b"Steering queued")
                 if overlay:
                     _write_spell(overlay, BASE_SPELL, updated_system, role="SYSTEM")
                     _write_spell(overlay, CONTINUATION_SPELL, updated_continuation)
@@ -191,6 +243,9 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                 assert retained["state"] == "readable" and "verified shell receipt" in json.dumps(retained)
                 assert "verified shell receipt" not in json.dumps(watched)
                 assert resumed[-1]["status"] == "ok" and resumed[-1]["result"]["response"] == "Verifier completed."
+                if viewer:
+                    viewer.terminal(b"Headless turn resumed")
+                    viewer.terminal(b"Verifier completed.")
                 assert cli(*pause)["state"] == "resumed"
             finally:
                 provider_release.set()

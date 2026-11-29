@@ -1,5 +1,6 @@
 """Installed CLI qualification for recorded headless operator questions."""
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -14,6 +15,8 @@ import pytest
 
 from benchmarks import replacement
 from tests.integration.test_openrouter_stream_recovery import MODEL, configure, stream_response
+from wairu.host.client import connect_host
+from wairu.host.protocol import HostError
 from wairu.sessions.journal import SessionJournal, UninitializedJournal
 
 
@@ -122,8 +125,24 @@ def test_installed_headless_question_retains_one_native_interaction(tmp_path, mo
                     cli(*answer, "--at", revision, *selection, data='{"answers":[]}', error="Answer every question")
                 else:
                     cli(*answer, "--at", revision, "--choice", "invalid", error="Choice ID is not among")
-                submit = (*answer, "--at", revision, *selection, "--command-id", str(uuid4()))
-                receipt = cli(*submit, data=data)
+                command = uuid4().hex
+                submit = (*answer, "--at", revision, *selection, "--command-id", command)
+                if case == "paused-form":
+                    async def answer_from_companion():
+                        host = {"command": [*base, "host"], "env": env}
+                        async with connect_host(workspace, read_only=True, **host) as viewer:
+                            question = await viewer.pending_question(identifier, form=True)
+                            assert question == pending
+                            with pytest.raises(HostError, match="read-only"):
+                                await viewer.answer_question(identifier, question_id, command, at=int(revision),
+                                                             answer=expected, form=True)
+                        async with connect_host(workspace, **host) as client:
+                            return await client.answer_question(identifier, question_id, command, at=int(revision),
+                                                                answer=expected, form=True)
+
+                    receipt = asyncio.run(answer_from_companion())
+                else:
+                    receipt = cli(*submit, data=data)
                 assert receipt["state"] == "answered" and "answer" not in receipt
                 if case == "live-choice":
                     output, error = owner.communicate(timeout=20)

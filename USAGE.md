@@ -9655,8 +9655,20 @@ review and refuses decisions. If the decision reply is lost, the terminal
 reconnects to check the result. It shows a committed choice or retries once
 when the exact reviewed request is still pending. If the check cannot complete,
 repeat the same command after reconnecting. The original coordinator executes
-approved work. If it exits, resume it from the original environment with
-`wairu run --resume-turn TURN_ID`. Press Ctrl+Q to close the observer.
+approved work. Resume an interactive owner that exits with
+`wairu run --resume-turn TURN_ID` from its original environment. Press Ctrl+Q
+to close the observer.
+
+For a recorded headless turn, attach by its exact turn ID. Enter `/pause` to
+let active work settle and stop before the next admission. The observer shows
+the committed pause and follows the turn when you run
+`wairu --resume-turn TURN_ID` with the original profile and flags. If the
+listener drops the reply, press Enter after reconnecting to retry the saved
+`/pause` command. `/cancel` stops
+the headless turn. With `--allow-steering`, `/steer TEXT` also works while
+paused. The attached terminal can review tools admitted with `--review-tools`
+and answer requests admitted with `--allow-questions`. A read-only host shows
+the transcript, pause state, review requests and questions.
 
 Enter `/artifacts` in the attached terminal to browse settled shell output
 for the anchor turn, or `/artifacts TURN_ID` to inspect a different recorded
@@ -9700,7 +9712,7 @@ On a writable host, `/cancel` in either attached view requests a stop for the
 last inspected recorded turn and sequence. If the turn changes before the host
 receives the request, inspect the updated conversation and try again. If the
 reply is lost, repeat `/cancel` after reconnecting to check the original
-receipt. The owner stops the running work and archives the turn using the
+receipt. An interactive owner stops the running work and archives the turn using the
 verified earlier conversation. Completed edits stay in the worktree. Any
 unconfirmed request or effect stays visible in `wairu turn show TURN_ID`.
 If the owner exits before the archive finishes, use

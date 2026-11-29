@@ -548,6 +548,18 @@ class HostClient:
         """Read the committed disposition of a cancellation command."""
         return await self.call("turn.cancel.status", turn_id=turn_id, command_id=command_id)
 
+    async def pause_target(self, turn_id: str) -> dict[str, Any]:
+        """Read the current pause cursor for this exact headless turn."""
+        return await self.call("turn.pause.target", turn_id=turn_id)
+
+    async def pause_turn(self, turn_id: str, command_id: str, *, at: int) -> dict[str, Any]:
+        """Request a cooperative pause at the reviewed headless turn boundary."""
+        return await self.call("turn.pause", turn_id=turn_id, command_id=command_id, at=at)
+
+    async def turn_pause(self, turn_id: str, command_id: str) -> dict[str, Any]:
+        """Read the committed state of the same pause through resume or cancellation."""
+        return await self.call("turn.pause.status", turn_id=turn_id, command_id=command_id)
+
     async def steer_turn(self, turn_id: str, command_id: str, *, at: int, text: str) -> dict[str, Any]:
         """Queue literal guidance at a reviewed turn sequence."""
         return await self.call("turn.steer", turn_id=turn_id, command_id=command_id, at=at, text=text)
@@ -621,11 +633,16 @@ class HostClient:
         identity = "anchor_turn_id" if conversation else "turn_id"
         position = "position" if conversation else "seq"
         after_field, through_field = f"after_{position}", f"through_{position}"
+        include_headless = not conversation and self.hello.get("transcript_headless") == 1
+        terminal = ("archived", "closed", "cancelled") if include_headless else ("archived", "closed")
+        states = (*terminal, "open", "archiving", "paused") if include_headless else (*terminal, "open", "archiving")
         through = None
         while True:
             params = {identity: turn, after_field: after, "limit": limit}
             if include_tool_text and self.hello.get("transcript_tool_text") == 1:
                 params["include_tool_text"] = True
+            if include_headless:
+                params["include_headless"] = True
             if through is not None:
                 params[through_field] = through
             page = await self.call(method, **params)
@@ -637,7 +654,7 @@ class HostClient:
                 or not after <= cursor <= tail or (cursor == after and cursor < tail)
                 or (through is not None and tail != through)
                 or page.get("has_more") is not (cursor < tail)
-                or (not conversation and state not in ("open", "archiving", "archived", "closed"))
+                or (not conversation and state not in states)
                 or not isinstance(records, list)
             ):
                 raise HostConnectionError("Invalid transcript page")
@@ -658,7 +675,7 @@ class HostClient:
             after = cursor
             if cursor < tail:
                 through = tail
-            elif not follow or state in ("archived", "closed"):
+            elif not follow or state in terminal:
                 return
             else:
                 through = None

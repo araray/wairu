@@ -31,6 +31,7 @@ _TURN_STATES = {
     "turn.cancelled": "archiving", "archive.requested": "archiving", "turn.archived": "archived",
     "turn.closed": "closed",
 }
+_HEADLESS_STATES = {"turn.paused": "paused", "turn.resumed": "open", "turn.cancelled": "cancelled"}
 _TEXT_COLUMN = f"""
     CASE WHEN kind='turn.opened' THEN
         COALESCE(json_extract(body,'$.display_prompt'), json_extract(body,'$.prompt'))
@@ -66,7 +67,7 @@ def _display_text(row, validation):
     return row["text"]
 
 
-def _record(row):
+def _record(row, *, include_headless=False):
     kind = row["kind"]
     record = {"seq": row["seq"], "at": row["at"], "kind": kind}
     if kind in ("turn.opened", "turn.closed"):
@@ -113,6 +114,8 @@ def _record(row):
     elif kind == "recovery.blocked":
         if isinstance(row["blocked"], str):
             record["state"] = row["blocked"][:128]
+    elif include_headless and kind in _HEADLESS_STATES:
+        pass  # These transitions carry only the original sequence and time.
     elif kind == "turn.cancelled":
         # Wire v1 clients already understand a recovery block and the
         # archiving state. The native event remains visible in header replay.
@@ -126,22 +129,25 @@ def _record(row):
     return record
 
 
-def read_page(db, workspace, turn, after, through, limit, *, include_tool_text=False):
+def read_page(db, workspace, turn, after, through, limit, *, include_tool_text=False, include_headless=False):
     """Project a contiguous journal interval inside the host's read transaction."""
     state = db.execute(
         "SELECT kind FROM events WHERE stream=? AND seq<=? "
-        "AND kind IN ('turn.cancelled','archive.requested','turn.archived','turn.closed') ORDER BY seq DESC LIMIT 1",
-        (turn, through),
+        "AND (kind IN ('turn.cancelled','archive.requested','turn.archived','turn.closed') "
+        "OR (? AND kind IN ('turn.paused','turn.resumed'))) ORDER BY seq DESC LIMIT 1",
+        (turn, through, include_headless),
     ).fetchone()
     end = min(through, after + limit)
     rows = db.execute(
         f"SELECT {_RECORD_COLUMNS} FROM events e WHERE stream=? AND seq>? AND seq<=? ORDER BY seq",
         (turn, after, end),
     )
+    states = {**_TURN_STATES, **_HEADLESS_STATES} if include_headless else _TURN_STATES
     return {
         "turn_id": turn, "through_seq": through,
-        "turn_state": _TURN_STATES[state["kind"]] if state else "open",
-        **_project(db, workspace, rows, after, end, through, turn=turn, include_tool_text=include_tool_text),
+        "turn_state": states[state["kind"]] if state else "open",
+        **_project(db, workspace, rows, after, end, through, turn=turn, include_tool_text=include_tool_text,
+                   include_headless=include_headless),
     }
 
 
@@ -182,7 +188,7 @@ def _tool_text_record(row):
             "text_bytes": len(raw)}
 
 
-def _project(db, workspace, rows, cursor, end, through, *, turn=None, include_tool_text=False):
+def _project(db, workspace, rows, cursor, end, through, *, turn=None, include_tool_text=False, include_headless=False):
     records, used = [], 0
     position_key = "seq" if turn is not None else "position"
     for row in rows:
@@ -190,7 +196,7 @@ def _project(db, workspace, rows, cursor, end, through, *, turn=None, include_to
         if position != cursor + 1 or row["kind"] is None:
             raise HostError("cursor_gone", "Committed events are missing from the requested range")
         turn_id = turn if turn is not None else row["turn_id"]
-        record = _record(row)
+        record = _record(row, include_headless=include_headless)
         if include_tool_text and record is None:
             record = _tool_text_record(row)
         if record is not None:

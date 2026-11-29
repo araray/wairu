@@ -1,5 +1,6 @@
 """Review exact headless proposals from another installed CLI process."""
 
+import asyncio
 import json
 import shlex
 import subprocess
@@ -14,6 +15,8 @@ import pytest
 
 from benchmarks import replacement
 from tests.integration.test_openrouter_stream_recovery import MODEL, configure, stream_response
+from wairu.host.client import connect_host
+from wairu.host.protocol import HostError
 from wairu.sessions.journal import SessionJournal, UninitializedJournal
 
 
@@ -106,7 +109,23 @@ def test_installed_headless_tool_review_is_bound_to_its_proposal(tmp_path, monke
 
                 choice = "deny" if case == "denied-edit" else "allow"
                 decision = ("turn", "decide", identifier, request_id, choice, "--at", str(cursor))
+                companion_result = None
+                if case == "paused-shell":
+                    async def decide_from_companion():
+                        async with connect_host(workspace, command=[*base, "host"], env=env) as client:
+                            offer = await client.call("interaction.read", turn_id=identifier, request_id=request_id)
+                            assert offer["state"] == "pending" and offer["arguments"] == arguments
+                            fields = {"turn_id": identifier, "request_id": request_id, "approved": True,
+                                      "at": offer["through_seq"]}
+                            with pytest.raises(HostError, match="differs from the reviewed proposal"):
+                                await client.call("interaction.decide", **fields, arguments_sha256="0" * 64)
+                            return await client.call("interaction.decide", **fields,
+                                                     arguments_sha256=offer["arguments_sha256"])
+
+                    companion_result = asyncio.run(decide_from_companion())
                 allowed = cli(*decision)
+                if companion_result is not None:
+                    assert {key: allowed[key] for key in companion_result} == companion_result
                 assert allowed["approved"] is (choice == "allow")
                 if case == "stale-edit":
                     edited = replacement.ORIGINAL + "\n# Owner edit after review\n"

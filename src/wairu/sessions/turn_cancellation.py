@@ -61,16 +61,24 @@ def cancel_target(db, workspace, turn):
     return {"turn_id": turn, "at": tail, "state": "queued" if request else "ready"}
 
 
+def _headless_scope(db, workspace, turn):
+    return db.execute("""
+        SELECT s.tail FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+        WHERE s.workspace=? AND s.id=? AND s.category='coding' AND e.kind='turn.opened'
+        AND s.parent='' AND json_type(e.body,'$.headless_cancellation')='true'
+    """, (workspace, turn)).fetchone()
+
+
+def headless_cancel_target(db, workspace, turn):
+    return cancel_target(db, workspace, turn if _headless_scope(db, workspace, turn) is not None else None)
+
+
 def queue_cancel(journal, workspace, turn, command_id, at, *, pause_queue=False, headless=False):
     from wairu.sessions.followups import pause_followups
 
     with journal.transaction(write=True) as db:
         if headless:
-            row = db.execute("""
-                SELECT s.tail FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
-                WHERE s.workspace=? AND s.id=? AND s.category='coding' AND e.kind='turn.opened'
-                AND s.parent='' AND json_type(e.body,'$.headless_cancellation')='true'
-            """, (workspace, turn)).fetchone()
+            row = _headless_scope(db, workspace, turn)
             if row is None or at is None or pause_queue:
                 raise ValueError("Choose a cancellable recorded headless turn and its current journal cursor")
             parent, tail = None, row["tail"]
@@ -108,6 +116,8 @@ def queue_cancel(journal, workspace, turn, command_id, at, *, pause_queue=False,
 
 
 def describe_cancellation(receipt):
+    if receipt.get("headless") and receipt["state"] == "stopped":
+        return "Headless turn cancelled"
     return {
         "queued": "Cancellation queued",
         "stopped": "Turn stopped · archive pending",

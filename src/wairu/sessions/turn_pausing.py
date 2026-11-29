@@ -3,7 +3,7 @@
 import asyncio
 
 from wairu.sessions.journal import CoordinatorBusy, JournalConflict
-from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, require_no_cancel
+from wairu.sessions.turn_cancellation import PROTECTED_ADMISSIONS, cancellation_requested_in, require_no_cancel
 
 EXIT_HEADLESS_PAUSED = 10
 PAUSE_FENCED = PROTECTED_ADMISSIONS - {"attempt.owner_retry"}
@@ -69,13 +69,25 @@ def require_effect_continuation(turn):
         require_no_pause(db, turn.workspace, turn.id)
 
 
+def _scope(db, workspace, turn_id):
+    return db.execute("""
+        SELECT s.tail FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
+        WHERE s.workspace=? AND s.id=? AND s.category='coding' AND s.parent=''
+        AND e.kind='turn.opened' AND json_type(e.body,'$.headless_pause')='true'
+    """, (workspace, turn_id)).fetchone()
+
+
+def pause_target(db, workspace, turn_id):
+    scope = _scope(db, workspace, turn_id)
+    if scope is None or _terminal(db, turn_id) or cancellation_requested_in(db, workspace, turn_id):
+        return {"turn_id": None, "at": None, "state": "idle"}
+    pending = pause_receipt_in(db, workspace, turn_id, pending=True)
+    return {"turn_id": turn_id, "at": scope["tail"], "state": pending["state"] if pending else "ready"}
+
+
 def _queue(journal, workspace, turn_id, command_id, at):
     with journal.transaction(write=True) as db:
-        scope = db.execute("""
-            SELECT s.tail FROM streams s JOIN events e ON e.stream=s.id AND e.seq=1
-            WHERE s.workspace=? AND s.id=? AND s.category='coding' AND s.parent=''
-            AND e.kind='turn.opened' AND json_type(e.body,'$.headless_pause')='true'
-        """, (workspace, turn_id)).fetchone()
+        scope = _scope(db, workspace, turn_id)
         if scope is None:
             raise ValueError("Choose a recorded headless turn with pause support")
         prior = pause_receipt_in(db, workspace, turn_id, command_id=command_id)

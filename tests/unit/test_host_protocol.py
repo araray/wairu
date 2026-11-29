@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 
-from wairu.host.protocol import MAX_FRAME, serve_stdio
+from wairu.host.protocol import MAX_FRAME, HostError, serve_stdio
 from wairu.host.service import HostService
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.turn_steering import (
@@ -100,6 +100,48 @@ def test_metadata_pages_enforce_scope_types_and_contiguous_cursors(tmp_path):
         db.execute("DELETE FROM events WHERE stream=? AND seq=2", (own,))
     _, missing = _responses(service, HELLO, _request("gap", "session.read", turn_id=own, after_seq=1))
     assert missing["error"]["code"] == "cursor_gone"
+
+
+def test_headless_stop_controls_keep_scope_and_the_negotiated_transcript(tmp_path):
+    journal = SessionJournal(tmp_path / "journal")
+    workspace = str(tmp_path)
+    own, foreign, command, cancel = (uuid4().hex for _ in range(4))
+    for turn, root in ((own, workspace), (foreign, str(tmp_path / "different"))):
+        journal.append(
+            stream=turn, category="coding", parent="", workspace=root, expected_tail=0,
+            command="open", kind="turn.opened", body={"version": 2, "prompt": "Operator task",
+                "headless_cancellation": True, "headless_pause": True, "headless_steering": True},
+        )
+    service = HostService(journal, workspace)
+    read_only = HostService(journal, workspace, read_only=True)
+    assert "turn.pause.target" in read_only.capabilities and "turn.pause" not in read_only.capabilities
+    assert read_only.call("turn.pause.target", {"turn_id": own}) == {"turn_id": own, "state": "ready", "at": 1}
+    for host, target, at, reason in ((read_only, own, 1, "forbidden"), (service, foreign, 1, "not_found"),
+                                     (service, own, 2, "conflict")):
+        with pytest.raises(HostError) as exc:
+            host.call("turn.pause", {"turn_id": target, "command_id": command, "at": at})
+        assert exc.value.error["code"] == reason
+    intent = {"turn_id": own, "command_id": command, "at": 1}
+    paused = service.call("turn.pause", intent)
+    assert paused["state"] == "paused" and paused["pause_seq"] == 2
+    assert service.call("turn.pause", intent) == paused
+    assert read_only.call("turn.pause.status", {"turn_id": own, "command_id": command}) == paused
+    with pytest.raises(HostError, match="different cursor"):
+        service.call("turn.pause", {**intent, "at": 2})
+    assert read_only.call("session.transcript", {"turn_id": own})["turn_state"] == "open"
+    records = read_only.call("session.transcript", {"turn_id": own, "include_headless": True})
+    assert records["turn_state"] == "paused" and records["records"][-1]["kind"] == "turn.paused"
+    assert command not in json.dumps(records)
+    assert service.call("turn.cancel.target", {"turn_id": own}) == {"turn_id": own, "state": "ready", "at": 2}
+    steering = service.call("turn.steer", {"turn_id": own, "at": 2, "command_id": uuid4().hex, "text": "Keep the saved result."})
+    assert steering["state"] == "queued"
+    cancelled = service.call("turn.cancel", {"turn_id": own, "command_id": cancel, "at": 2})
+    assert cancelled["state"] == "stopped" and cancelled["headless"] is True
+    assert read_only.call("turn.pause.status", {"turn_id": own, "command_id": command})["state"] == "superseded"
+    recent = read_only.call("session.transcript", {"turn_id": own, "include_headless": True, "after_seq": 2})
+    assert recent["turn_state"] == "cancelled" and recent["records"][0]["kind"] == "turn.cancelled"
+    prefix = read_only.call("session.transcript", {"turn_id": own, "include_headless": True, "through_seq": 2})
+    assert prefix == records
 
 
 def test_transcript_projects_only_approved_fields_and_keeps_a_fixed_prefix(tmp_path):

@@ -42,6 +42,8 @@ from wairu.tui.tool_activity import tool_activity_label
 
 _SYSTEM_ROWS = {
     "turn.cancelled": "Turn cancelled. Recorded effects remain available.",
+    "turn.paused": "Headless turn paused. Resume from the owner CLI with its original profile.",
+    "turn.resumed": "Headless turn resumed.",
     "archive.requested": "Turn archive requested.",
     "turn.archived": "Turn archived.",
     "recovery.blocked": "Turn recovery blocked.",
@@ -78,6 +80,9 @@ class TurnObserver:
         self.cancel_target = None
         self.cancellation = None
         self.unconfirmed_cancel = None
+        self.pause_target = None
+        self.pause_receipt = None
+        self.unconfirmed_pause = None
         self.steering = None
         self.unconfirmed_steer = None
         self.provider_retry_review = None
@@ -181,7 +186,7 @@ class TurnObserver:
             self._show_live()
         if (
             self.live_key and self.live_key[0] == turn_id
-            and kind in ("turn.closed", "turn.cancelled", "archive.requested", "turn.archived", "recovery.blocked")
+            and kind in ("turn.closed", "turn.cancelled", "turn.paused", "archive.requested", "turn.archived", "recovery.blocked")
         ):
             self._show_live()
         if kind in ("turn.closed", "turn.cancelled", "archive.requested", "turn.archived"):
@@ -283,15 +288,21 @@ class TurnObserver:
                             changed = self.client is None or self.latest_state != state
                             self.client = client
                             self.latest_state = state
-                            if changed and not self.action:
-                                scope = f"turn {state}" if state else "watching conversation"
-                                self.status.set_text(self.approval_message or f"Shared host connected · {scope}")
-                            if "turn.cancel" in methods and state in (None, "open"):
+                            if "turn.cancel" in methods and state in (None, "open", "paused"):
                                 self.cancel_target = await client.cancellation_target(
                                     self.turn_id, conversation=self.conversation,
                                 )
                             else:
                                 self.cancel_target = None
+                            if not self.conversation and "turn.pause" in methods and state in ("open", "paused"):
+                                self.pause_target = await client.pause_target(self.turn_id)
+                            else:
+                                self.pause_target = None
+                            can_pause = self.pause_target and self.pause_target["state"] == "ready"
+                            self.help.set_text(f"/pause · {hint}" if can_pause else hint)
+                            if changed and not self.action:
+                                scope = f"turn {state}" if state else "watching conversation"
+                                self.status.set_text(self.approval_message or f"Shared host connected · {scope}")
                             if "session.live" in methods and state in (None, "open"):
                                 self._show_live(await client.read_live_response(
                                     self.turn_id, conversation=self.conversation,
@@ -317,6 +328,11 @@ class TurnObserver:
                                 )
                                 if current != self.cancellation:
                                     self._show_cancellation(current)
+                            if ("turn.pause.status" in methods and self.pause_receipt and not self.action
+                                    and self.pause_receipt["state"] in ("queued", "paused")):
+                                current = await client.turn_pause(self.turn_id, self.pause_receipt["command_id"])
+                                if current != self.pause_receipt:
+                                    self._show_pause(current)
                             if (
                                 "turn.steer.status" in methods and self.steering and not self.action
                                 and self.steering["state"] in ("queued", "admitted")
@@ -332,6 +348,7 @@ class TurnObserver:
             except (OSError, HostError) as exc:
                 self.client = None
                 self.cancel_target = None
+                self.pause_target = None
                 self.help.set_text(self.approval_hint)
                 self._show_live(disconnected=True)
                 self.status.set_text(f"Shared host unavailable · {exc}")
@@ -385,6 +402,8 @@ class TurnObserver:
                 await self._open_attempts(rest[1:])
             elif command == "/cancel" and not rest:
                 await self._cancel_turn()
+            elif command == "/pause" and not rest:
+                await self._pause_turn()
             elif command == "/steer":
                 if not rest:
                     raise ValueError("Enter /steer followed by the correction")
@@ -451,6 +470,8 @@ class TurnObserver:
                 raise ValueError("Prompt submission unavailable on this host")
             if method == "turn.cancel":
                 raise ValueError("Cancellation unavailable on this host")
+            if method == "turn.pause":
+                raise ValueError("Pause unavailable on this host")
             if method == "turn.steer":
                 raise ValueError("Steering unavailable on this host")
             if method == "turn.provider_retry.authorize":
@@ -593,6 +614,41 @@ class TurnObserver:
             raise
         self.unconfirmed_cancel = None
         self._show_cancellation(receipt)
+
+    def _show_pause(self, receipt):
+        self.pause_receipt = receipt
+        self.status.set_text({
+            "queued": "Pause queued · active work can settle",
+            "paused": "Headless turn paused · resume from the owner CLI",
+            "resumed": "Headless turn resumed",
+            "superseded": "Turn ended before continuation",
+        }[receipt["state"]])
+
+    async def _pause_turn(self):
+        if self.conversation:
+            raise ValueError("Attach directly to a recorded headless turn to pause it")
+        client = self._connected("turn.pause")
+        if self.unconfirmed_pause is not None:
+            command, at = self.unconfirmed_pause
+        else:
+            target = self.pause_target
+            if target and target["state"] == "queued":
+                raise ValueError("Pause is already queued for this turn")
+            if target and target["state"] == "paused":
+                raise ValueError("Headless turn paused · resume from the owner CLI")
+            if not target or target["state"] != "ready":
+                raise ValueError("No recorded headless turn to pause")
+            command, at = uuid4().hex, target["at"]
+        try:
+            receipt = await client.pause_turn(self.turn_id, command, at=at)
+        except OSError as exc:
+            self.unconfirmed_pause = (command, at)
+            raise ValueError("Pause reply unavailable. Retry /pause after reconnecting") from exc
+        except HostError:
+            self.unconfirmed_pause = None
+            raise
+        self.unconfirmed_pause = None
+        self._show_pause(receipt)
 
     def _show_steering(self, receipt):
         self.steering = receipt

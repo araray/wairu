@@ -26,7 +26,7 @@ LIVE_BOUNDARY = """
     WHERE stream=? AND kind IN (
         'attempt.started','attempt.settled','attempt.reconciled','attempt.not_sent',
         'attempt.input_changed','attempt.feedback_input_changed','attempt.context_rejected','attempt.owner_retry',
-        'recovery.blocked','turn.closed','turn.cancelled','archive.requested','turn.archived'
+        'recovery.blocked','turn.closed','turn.cancelled','turn.paused','turn.resumed','archive.requested','turn.archived'
     ) ORDER BY seq DESC LIMIT 1
 """
 LIVE_MCP_EFFECT = """
