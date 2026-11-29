@@ -76,15 +76,22 @@ class TraceTiming:
         elif (call := observed_call(row)) is not None:
             self.tools.setdefault(call, ToolTraceCall(call)).observe(row, self.gaps)
 
-    def windows(self):
+    def _host_windows(self):
         if self.clock_invalid:
             raise ValueError("The capture's elapsed clock moved backwards.")
-        groups = {key: [] for key in _LABELS}
         for attempt, row in self.host.items():
             interval = _closed_window(row, "attempt.started", ("attempt.returned", "attempt.failed"))
+            sample = observed_interval(row.get("attempt.started"), row.get("first_stream_text")) if interval else None
+            yield attempt, interval, sample
+
+    def first_stream_text_samples(self):
+        return {attempt: sample[1] - sample[0] for attempt, _, sample in self._host_windows() if sample is not None}
+
+    def windows(self):
+        groups = {key: [] for key in _LABELS}
+        for attempt, interval, text in self._host_windows():
             groups["model_request"].append((f"Host attempt {attempt}", interval))
-            if "first_stream_text" in row:
-                text = observed_interval(row.get("attempt.started"), row["first_stream_text"]) if interval else None
+            if "first_stream_text" in self.host[attempt]:
                 groups["first_stream_text"].append((f"Host attempt {attempt}", text))
         if not groups["first_stream_text"]:
             del groups["first_stream_text"]

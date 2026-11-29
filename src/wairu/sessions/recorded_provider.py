@@ -424,7 +424,7 @@ def observe_provider_options(method, options, observation: ProviderObservation):
 @asynccontextmanager
 async def record_provider_outcomes(writer, step, sequence, *, start_kind="attempt.started", prepared_counts=False):
     """Persist the latest boundary without making the provider callback wait for disk."""
-    pending = task = text_task = None
+    pending = task = first_text_ns = None
     deferred = transfer_timer = None
     transfer_due = 0.0
     loop = asyncio.get_running_loop()
@@ -437,13 +437,17 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
     async def flush():
         nonlocal pending
         while pending is not None:
-            result, pending = pending, None
-            await asyncio.to_thread(_record, writer.journal, writer.workspace, writer.id, sequence, result,
-                                    category=writer.category, start_kind=start_kind)
+            (result, final), pending = pending, None
+            if result is not None:
+                await asyncio.to_thread(_record, writer.journal, writer.workspace, writer.id, sequence, result,
+                                        category=writer.category, start_kind=start_kind, first_text_ns=first_text_ns)
+            else:
+                await asyncio.to_thread(_record_first_stream_text, writer.journal, writer.workspace, writer.id,
+                                        sequence, first_text_ns, category=writer.category, timeout=5.0 if final else 0.25)
 
-    def queue(result):
+    def queue(result, *, final=False):
         nonlocal pending, task
-        pending = result
+        pending = result, final
         if task is None or task.done():
             task = asyncio.create_task(flush())
 
@@ -472,17 +476,15 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
             deferred = transfer_timer = None
         if progress:
             transfer_due = now + _TRANSFER_INTERVAL
-        queue(result)
+        queue(result, final=final)
 
     def first_text():
-        nonlocal text_task
-        elapsed = monotonic_ns() - started_ns
+        nonlocal first_text_ns
+        first_text_ns = monotonic_ns() - started_ns
         if activity is not None:
-            activity.first_visible(elapsed)
-        text_task = asyncio.create_task(asyncio.to_thread(
-            _record_first_stream_text, writer.journal, writer.workspace, writer.id, sequence, elapsed,
-            category=writer.category,
-        ))
+            activity.first_visible(first_text_ns)
+        if pending is None:
+            queue(None)
 
     observation = ProviderObservation(checkpoint, first_text=first_text if start_kind == "attempt.started" else None,
                                       prepared_counts=prepared_counts, started_ns=started_ns)
@@ -508,6 +510,8 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
             summary = {**(summary or {"observed_routes": 0, "routes": []}), "failure": failure}
         if summary is not None:
             checkpoint(summary, final=True)
+        elif first_text_ns is not None:
+            queue(None, final=True)
         if task is not None:
             if start_kind == "step.started" and writer.category == "workflow":
                 # A successor can replace an unadmitted dispatch's checkpoint.
@@ -523,8 +527,6 @@ async def record_provider_outcomes(writer, step, sequence, *, start_kind="attemp
                     raise asyncio.CancelledError
             else:
                 await asyncio.shield(task)
-        if text_task is not None:
-            await asyncio.shield(text_task)
 
 
 def record_first_stream_text():
@@ -535,22 +537,26 @@ def record_first_stream_text():
         callback()
 
 
-def _record_first_stream_text(journal, workspace, turn_id, sequence, elapsed, *, category):
+def _write_first_stream_text(db, workspace, turn_id, sequence, elapsed, category):
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS provider_first_stream_text (
+            stream TEXT NOT NULL, attempt_seq INTEGER NOT NULL, elapsed_ns INTEGER NOT NULL,
+            PRIMARY KEY (stream, attempt_seq),
+            FOREIGN KEY (stream, attempt_seq) REFERENCES events(stream, seq) ON DELETE CASCADE
+        ) WITHOUT ROWID
+    """)
+    db.execute("""
+        INSERT INTO provider_first_stream_text (stream, attempt_seq, elapsed_ns)
+        SELECT s.id, a.seq, ? FROM streams s JOIN events a ON a.stream=s.id
+        WHERE s.id=? AND s.workspace=? AND s.category=? AND a.seq=? AND a.kind='attempt.started'
+        ON CONFLICT(stream, attempt_seq) DO NOTHING
+    """, (elapsed, turn_id, workspace, category, sequence))
+
+
+def _record_first_stream_text(journal, workspace, turn_id, sequence, elapsed, *, category, timeout=0.25):
     try:
-        with journal.transaction(write=True, timeout=0.25) as db:
-            db.execute("""
-                CREATE TABLE IF NOT EXISTS provider_first_stream_text (
-                    stream TEXT NOT NULL, attempt_seq INTEGER NOT NULL, elapsed_ns INTEGER NOT NULL,
-                    PRIMARY KEY (stream, attempt_seq),
-                    FOREIGN KEY (stream, attempt_seq) REFERENCES events(stream, seq) ON DELETE CASCADE
-                ) WITHOUT ROWID
-            """)
-            db.execute("""
-                INSERT INTO provider_first_stream_text (stream, attempt_seq, elapsed_ns)
-                SELECT s.id, a.seq, ? FROM streams s JOIN events a ON a.stream=s.id
-                WHERE s.id=? AND s.workspace=? AND s.category=? AND a.seq=? AND a.kind='attempt.started'
-                ON CONFLICT(stream, attempt_seq) DO NOTHING
-            """, (elapsed, turn_id, workspace, category, sequence))
+        with journal.transaction(write=True, timeout=timeout) as db:
+            _write_first_stream_text(db, workspace, turn_id, sequence, elapsed, category)
     except (OSError, sqlite3.Error, ValueError) as exc:
         logger.debug("First streamed text timing unavailable (%s)", type(exc).__name__)
 
@@ -571,7 +577,8 @@ def read_first_stream_text_in(db, turn_id, sequences):
     """, (turn_id, json.dumps(sequences))))
 
 
-def _record(journal, workspace, turn_id, sequence, result, *, category="coding", start_kind="attempt.started"):
+def _record(journal, workspace, turn_id, sequence, result, *, category="coding", start_kind="attempt.started",
+            first_text_ns=None):
     failure = result.get("failure")
     serialized = json.dumps({
         **{key: value for key, value in result.items() if key not in ("failure", "routes")},
@@ -585,6 +592,8 @@ def _record(journal, workspace, turn_id, sequence, result, *, category="coding",
         # A live update can be superseded by a later boundary. Keep its lock
         # wait short so it cannot delay final persistence under contention.
         with journal.transaction(write=True, timeout=0.25 if result.get("capture_open") else 5.0) as db:
+            if first_text_ns is not None:
+                _write_first_stream_text(db, workspace, turn_id, sequence, first_text_ns, category)
             db.execute("""
                 CREATE TABLE IF NOT EXISTS coding_provider_outcomes (
                     turn_id TEXT NOT NULL,

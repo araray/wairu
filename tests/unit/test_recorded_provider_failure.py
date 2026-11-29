@@ -98,6 +98,54 @@ async def test_failure_before_route_resolution_has_a_standalone_request_diagnosi
     assert not valid_provider_outcome({**result, "failure": {"kind": PRIVATE}}, attempt_sequence=2, step=0)
 
 
+@pytest.mark.parametrize("with_route", [False, True])
+async def test_first_visible_text_survives_a_contended_live_checkpoint(tmp_path, monkeypatch, with_route):
+    from contextlib import contextmanager
+
+    from wairu.sessions import recorded_provider
+
+    journal = SessionJournal(tmp_path / "journal")
+    writer = JournalWriter(journal, str(tmp_path), "operator", "coding")
+    await writer.record("open", "turn.opened", {})
+    start = await writer.record("start", "attempt.started", {"step": 0})
+    ticks = iter((1_000_000, 11_000_000, 23_000_000))
+    monkeypatch.setattr(recorded_provider, "monotonic_ns", lambda: next(ticks))
+    transaction = journal.transaction
+    loop, denied = asyncio.get_running_loop(), asyncio.Event()
+
+    @contextmanager
+    def track_busy_writer(*, write=False, timeout=5.0):
+        import sqlite3
+
+        try:
+            with transaction(write=write, timeout=timeout) as db:
+                yield db
+        except sqlite3.OperationalError as exc:
+            if timeout == 0.25 and "locked" in str(exc):
+                loop.call_soon_threadsafe(denied.set)
+            raise
+
+    monkeypatch.setattr(journal, "transaction", track_busy_writer)
+    async with record_provider_outcomes(writer, 0, start) as observation:
+        with transaction(write=True):
+            recorded_provider.record_first_stream_text()
+            recorded_provider.record_first_stream_text()
+            await asyncio.wait_for(denied.wait(), timeout=5)
+        if with_route:
+            fields = {"request_id": uuid4().hex, "attempt_id": uuid4().hex, "ordinal": 1,
+                      "streaming": True, "dropped_before": 0, "provider": "fixture", "model": "used-model"}
+            observation.observe(SimpleNamespace(**fields, sequence=1, elapsed_ns=0, phase="resolved"))
+            observation.observe(SimpleNamespace(**fields, sequence=2, elapsed_ns=10, phase="finished", outcome="returned"))
+
+    with journal.transaction() as db:
+        assert recorded_provider.read_first_stream_text_in(db, writer.id, [start]) == {start: 10_000_000}
+        outcome = provider_outcomes_in(db, writer.id, attempt_sequence=start, step=0)
+        if with_route:
+            assert outcome["routes"][0]["outcome"] == "returned"
+        else:
+            assert outcome is None
+
+
 @pytest.mark.parametrize("category", ["workflow", "coding"])
 async def test_only_workflow_replaces_prior_closed_observation_on_new_dispatch(tmp_path, category):
     writer = JournalWriter(SessionJournal(tmp_path / "journal"), str(tmp_path), "operator", category)

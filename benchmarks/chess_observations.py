@@ -157,10 +157,21 @@ def read_activity_capture(run, capture, workspace, *, binding=None, turn_id=None
             retention = summarize_http_retention(
                 report, info, workspace=workspace, state=_trial_journal_directory(run), summarize_requests=True,
             )
-    return timing.augment(report), starts, retention
+    timing.augment(report)
+    if "timing" in report and (samples := timing.first_stream_text_samples()):
+        report["first_stream_text_samples"] = samples
+    return report, starts, retention
 
 
-def _provider_activity(trace, starts, retention):
+def _model_start_marks(trace, starts):
+    marks = [mark for row in starts if (mark := model_start_link(row, turn_bound="turn_id" in trace)) is not None]
+    attempts = Counter(mark["attempt"] for mark in marks)
+    sequences = Counter(mark["journal_seq"] for mark in marks)
+    return {mark["attempt"]: mark for mark in marks
+            if attempts[mark["attempt"]] == sequences[mark["journal_seq"]] == 1}
+
+
+def _provider_activity(trace, marks, retention):
     routes = []
     request_bodies = {(row["attempt"], row["exchange"]): row for row in (retention or {}).get("directions", ())
                       if row["direction"] == "request"}
@@ -171,13 +182,6 @@ def _provider_activity(trace, starts, retention):
     tool_views = {}
     if trace.get("context_comparison"):
         tool_views = {item["number"]: item for item in inspect_tool_surfaces(trace)["attempts"]}
-    marks = {}
-    for row in starts:
-        mark = model_start_link(row, turn_bound="turn_id" in trace)
-        if mark is not None:
-            attempt = mark["attempt"]
-            marks[attempt] = mark if attempt not in marks else None
-    request_links = Counter(mark["journal_seq"] for mark in marks.values() if mark is not None)
     for route in progression["attempts"]:
         observed = provider_attempts[route["provider_attempt"]]
         route["streaming"] = observed["streaming"]
@@ -209,8 +213,7 @@ def _provider_activity(trace, starts, retention):
                         candidate["retention_state"] = "uninspected" if status == "inspected" else status
                 candidates.append(candidate)
             route["request_text_candidates"] = candidates
-        mark = marks.get(route["attempt"])
-        routes.append((route, mark if mark is not None and request_links[mark["journal_seq"]] == 1 else None))
+        routes.append((route, marks.get(route["attempt"])))
     return trace_status, routes
 
 
@@ -253,7 +256,7 @@ def report_activity(frames, trace=None, starts=(), *, retention=None):
     unlinked = []
     trace_status = None
     if trace is not None:
-        trace_status, routes = _provider_activity(trace, starts, retention)
+        trace_status, routes = _provider_activity(trace, _model_start_marks(trace, starts), retention)
         for route, mark in routes:
             request = requests.get((trace.get("turn_id"), mark["journal_seq"])) if mark else None
             if request and not request["start"].get("replayed") and request["start"]["step"] == mark["step"]:
@@ -392,6 +395,7 @@ def workspace_grade(capture):
 
 def _request_evidence(trial, requests):
     prepared, wire, waits, changes = [], [], [], []
+    visible = {"journal_dispatch": [], "trace_host_attempt": []}
     retention_states, retention_gaps = Counter(), Counter()
     coverage = Counter(linked_requests=0, linked_attempts=0, prepared_attempts=0,
                        wire_request_sizes=0, matching_retained_requests=0, measured_wire_summaries=0)
@@ -402,6 +406,8 @@ def _request_evidence(trial, requests):
             changes.append({**coordinate, **change})
         if (elapsed := receipt.get("receipt_elapsed_us")) is not None:
             waits.append({**coordinate, "state": receipt["state"], "elapsed_us": elapsed})
+        if sample := request.get("first_visible_text"):
+            visible[sample["source"]].append({**coordinate, **sample})
         attempts = request["provider_attempts"]
         coverage["linked_requests"] += bool(attempts)
         coverage["linked_attempts"] += len(attempts)
@@ -439,6 +445,12 @@ def _request_evidence(trial, requests):
         "coverage": {**coverage, "prepared_estimates": len(prepared)},
         "wire_request_retention": {"states": dict(retention_states), "gaps": dict(retention_gaps)},
         "slowest_model_request": max(waits, key=lambda row: row["elapsed_us"], default=None),
+        "first_visible_text": {
+            "requests": len(requests), "unmeasured": len(requests) - sum(map(len, visible.values())),
+            "by_source": {source: {"measured": len(rows),
+                                   "longest": max(rows, key=lambda row: row["elapsed_ns"], default=None)}
+                          for source, rows in visible.items()},
+        },
         "prepared_context": {
             "first": prepared[0] if prepared else None,
             "peak": max(prepared, key=lambda row: row["estimated_input_tokens"], default=None),
@@ -508,6 +520,7 @@ def report_trial(run, workspace, *, summary=False):
     )}
     continuations = sorted(path for path in run.glob("resume-*") if not path.is_symlink() and path.is_dir())
     captures, sources, traces, seen_runs = [], [], {}, set()
+    text_links = defaultdict(list)
     omitted = max(0, len(continuations) + 1 - _TRIAL_CAPTURE_LIMIT)
     for directory in [run, *continuations[omitted:]]:
         label = directory.name
@@ -532,7 +545,11 @@ def report_trial(run, workspace, *, summary=False):
             continue
         seen_runs.add(trace["run"])
         traces[label] = trace
-        trace_status, routes = _provider_activity(trace, starts, retention)
+        samples = trace.get("first_stream_text_samples", {})
+        marks = _model_start_marks(trace, starts)
+        for attempt, mark in marks.items():
+            text_links[mark["journal_seq"]].append((mark, label, samples.get(attempt)))
+        trace_status, routes = _provider_activity(trace, marks, retention)
         capture.update(trace_status, state="read", binding="registered" if binding is not None else "turn_identity")
         capture.update({key: trace[key] for key in ("timing", "timing_error") if key in trace})
         if retention is not None:
@@ -549,7 +566,16 @@ def report_trial(run, workspace, *, summary=False):
 
     requests = {row["start"]["at"]: row for row in activity["model_requests"]}
     for receipt in usage["model_request_details"]:
-        requests[receipt["request_sequence"]]["receipt"] = receipt
+        sequence = receipt["request_sequence"]
+        request = requests[sequence]
+        request["receipt"] = receipt
+        if (elapsed := receipt["first_stream_text_ns"]) is not None:
+            request["first_visible_text"] = {"source": "journal_dispatch", "elapsed_ns": elapsed}
+        elif receipt["state"] != "not sent" and len(links := text_links.get(sequence, ())) == 1:
+            [(mark, label, elapsed)] = links
+            if elapsed is not None and mark["step"] == receipt["step"]:
+                request["first_visible_text"] = {"source": "trace_host_attempt", "elapsed_ns": elapsed,
+                                                 "capture": label, "host_attempt": mark["attempt"]}
     previous = None
     for at, request in sorted(requests.items()):
         checkpoint = checkpoints.get(at)

@@ -496,6 +496,10 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             assert call["events"][-1]["effect_to_result_us"] >= 0
             first, second = trial["model_requests"]
             assert "context_change" not in first and second["context_change"] == change
+            assert "first_visible_text" not in first
+            visible = second["first_visible_text"]
+            assert visible["source"] == "journal_dispatch"
+            assert visible["elapsed_ns"] == second["receipt"]["first_stream_text_ns"] > 0
             [before], [after] = first["provider_attempts"], second["provider_attempts"]
             assert before["capture"] == tmp_path.name and after["capture"] == "resume-01"
             if hasattr(AttemptContextPolicy, "stream_activity_observer"):
@@ -532,6 +536,10 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             assert summary["through_seq"] == trial["through_seq"]
             assert summary["model_requests"] == {"settled": 2}
             assert summary["metrics"]["provider_input_tokens"] == {"value": 40, "measured": 2, "possible": 2}
+            assert summary["first_visible_text"]["unmeasured"] == 1
+            visible_sources = summary["first_visible_text"]["by_source"]
+            assert visible_sources["journal_dispatch"]["measured"] == 1
+            assert visible_sources["trace_host_attempt"] == {"measured": 0, "longest": None}
             assert summary["request_transitions"] == trial["usage"]["request_transitions"] == usage_timing
             assert summary["coverage"] == {
                 "linked_requests": 2, "linked_attempts": 2, "prepared_attempts": 2, "prepared_estimates": 2,
@@ -568,9 +576,29 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             gap_summary = report_trial(tmp_path, workspace, summary=True)
             assert gap_summary["request_transitions"] == usage_timing
             assert gap_summary["metrics"] == summary["metrics"] and gap_summary["tools"] == summary["tools"]
+            assert gap_summary["first_visible_text"] == summary["first_visible_text"]
             assert gap_summary["coverage"]["linked_requests"] == 1
             assert gap_summary["coverage"]["matching_retained_requests"] == 1
             assert gap_summary["prepared_context"]["first"] == gap_summary["prepared_context"]["last"]
+            with journal.transaction(write=True) as db:
+                db.execute("DELETE FROM provider_first_stream_text WHERE stream=? AND attempt_seq=?",
+                           (identifier, second["receipt"]["request_sequence"]))
+            recovered_trial = report_trial(tmp_path, workspace)
+            [opening, final] = recovered_trial["model_requests"]
+            assert "first_visible_text" not in opening and final["receipt"]["first_stream_text_ns"] is None
+            observed = final["first_visible_text"]
+            assert observed["source"] == "trace_host_attempt" and observed["capture"] == "resume-01"
+            assert observed["elapsed_ns"] > 0 and observed["host_attempt"] == 1
+            recovered_summary = report_trial(tmp_path, workspace, summary=True)
+            recover_sources = recovered_summary["first_visible_text"]["by_source"]
+            assert recover_sources["journal_dispatch"] == {"measured": 0, "longest": None}
+            assert recover_sources["trace_host_attempt"]["longest"] == {
+                **observed, "request_sequence": final["start"]["at"], "step": final["start"]["step"],
+            }
+            assert recovered_summary["metrics"]["first_text_p50_ns"]["value"] is None
+            resume_capture.rename(resume_capture.with_suffix(".saved"))
+            duplicate.unlink()
+            assert report_trial(tmp_path, workspace, summary=True)["first_visible_text"]["unmeasured"] == 2
     assert len(script.requests) == 2 and not script.failures and calls.read_text() == "once\n"
     events = list(journal.replay(str(workspace), "coding", identifier))
     assert sum(event["kind"] == "effect.started" for event in events) == 1
