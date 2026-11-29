@@ -600,6 +600,7 @@ class SubagentRunner:
         turns = checkpoint["iteration"] if checkpoint else 0
         pending_error: Optional[str] = None
         worker_output = None
+        repair_input = None
 
         while True:
             if breaker is not None:
@@ -625,8 +626,9 @@ class SubagentRunner:
             try:
                 if self._recorded_worker:
                     turn, worker_output, synthesis_policy = await self._run_recorded_worker_turn(
-                        dispatcher, turns, message, instruction, worker_output, prefix=prefix,
+                        dispatcher, turns, message, instruction, worker_output, prefix=prefix, repair_input=repair_input,
                     )
+                    repair_input = None
                 else:
                     turn = await dispatcher.run_turn(
                         message, instruction,
@@ -708,6 +710,13 @@ class SubagentRunner:
                         break
                     message = required_read_prompt(required_reads, review=result.read_evidence)
                     continue
+            if turn.draft_repair:
+                from wairu.sessions.swarm_draft_checks import draft_repair_prompt
+
+                result.summary = _COMPLETE_RE.sub("", text).strip()
+                repair_input = turn.draft_repair
+                message = draft_repair_prompt(repair_input)
+                continue
             if self._recorded_worker and (complete or escalate):
                 if self._recorded_worker.steering and await asyncio.to_thread(self._recorded_worker.turn(turns).started):
                     # A later closed or reserved turn already claimed the next instruction.
@@ -785,9 +794,11 @@ class SubagentRunner:
                 await asyncio.to_thread(inherit_input_occurrences, self._recorded_worker, history, source_prefix, prefix)
         return session_id, instruction, prefix
 
-    async def _run_recorded_worker_turn(self, dispatcher, iteration, prompt, system, previous_output, *, prefix):
+    async def _run_recorded_worker_turn(self, dispatcher, iteration, prompt, system, previous_output, *, prefix,
+                                        repair_input=None):
         from wairu.sessions.coding_archive import storage_binding
         from wairu.sessions.coding_receipts import UnsettledTurn
+        from wairu.sessions.swarm_draft_checks import draft_repair_for_turn, draft_repair_pin, require_repair_checkpoint
 
         receipts = self._recorded_worker.turn(iteration)
         async with receipts.coordinate_interactive():
@@ -801,6 +812,11 @@ class SubagentRunner:
                 ):
                     raise UnsettledTurn("contract_changed", "The recorded worker assignment or round limit changed")
                 if receipts.closed is not None:
+                    repair = None
+                    if saved_repair := receipts.closed.get("draft_repair"):
+                        repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
+                        if not repair or draft_repair_pin(repair) != saved_repair:
+                            raise UnsettledTurn("draft_check_changed", "The recorded repair evidence changed")
                     dispatcher.usage_tally.begin_turn()
                     await dispatcher.restore_worker_usage(receipts)
                     return (ToolTurnResult(
@@ -809,8 +825,11 @@ class SubagentRunner:
                         tool_stop=receipts.closed.get("tool_stop"),
                         tool_round_limit_reached=receipts.closed.get("tool_round_limit_reached"),
                         read_evidence=receipts.closed.get("read_evidence"),
+                        draft_repair=repair,
                     ), receipts.closed["output_pin"], receipts.opened.get("tool_limit_synthesis"))
-            else:
+            if repair_input is not None and not receipts.effects:
+                await asyncio.to_thread(require_repair_checkpoint, self._recorded_worker, repair_input)
+            if not exists:
                 pin = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
                 if previous_output is not None and pin != previous_output:
                     raise UnsettledTurn("history_changed", "The recorded worker history changed between turns")
@@ -833,9 +852,13 @@ class SubagentRunner:
                 if self._recorded_worker.required_reads and not result.tool_stop and _COMPLETE_RE.search(result.response_text):
                     evidence = await asyncio.to_thread(receipts.read_evidence)
                     result.read_evidence = evidence
+                if (self._recorded_worker.draft_check and iteration + 1 < self._max_iterations
+                        and not result.tool_stop and _COMPLETE_RE.search(result.response_text)):
+                    result.draft_repair = await asyncio.to_thread(draft_repair_for_turn, receipts)
                 await receipts.add("turn.closed", "", response=result.response_text, output_pin=output,
                                    **({"tool_stop": result.tool_stop} if result.tool_stop else {}),
                                    **({"read_evidence": evidence} if evidence is not None else {}),
+                                   **({"draft_repair": draft_repair_pin(repair)} if (repair := result.draft_repair) else {}),
                                    **({"tool_round_limit_reached": reached}
                                       if (reached := receipts.tool_round_limit_reached) is not None else {}))
             return result, output, receipts.opened.get("tool_limit_synthesis")

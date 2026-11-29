@@ -358,6 +358,13 @@ class RecordedWorkerTurn(CodingReceipts):
             not self.worker.required_reads or not valid_read_evidence(body["read_evidence"], self.worker.required_reads)
         ):
             raise ValueError("Invalid required read evidence in the worker turn")
+        if kind == "turn.closed" and "draft_repair" in body:
+            from wairu.sessions.swarm_draft_checks import valid_draft_repair_pin
+
+            repair = body["draft_repair"]
+            if (not valid_draft_repair_pin(repair) or repair["edit_receipt"] not in self.result_sequences.values()
+                    or self.opened.get("tool_limit_synthesis") != CONTINUABLE_WORKER_SYNTHESIS_POLICY):
+                raise ValueError("Invalid draft repair receipt in the worker turn")
         super()._apply("attempt.owner_retry" if kind == "attempt.undispatched_retry" else kind, body, sequence)
         if kind == "attempt.started" and self.worker.guarded:
             logical = body["completion"]["key"]

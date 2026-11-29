@@ -182,11 +182,13 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
     assert not script.failures
 
 
-@pytest.mark.parametrize("surface", ["cli", "recheck-recovery", "recheck-failed", "avui"])
+@pytest.mark.parametrize("surface", ["cli", "recheck-recovery", "recheck-failed", "recheck-continue", "avui"])
 def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatch, surface):
     from benchmarks import replacement as fixture
 
     recheck = surface.startswith("recheck-") or surface == "avui"
+    continue_repair = surface == "recheck-continue"
+    broken_edit = surface == "recheck-failed" or continue_repair
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     (origin / "source.txt").write_text("original\n")
@@ -250,14 +252,25 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatc
             if step == 4:
                 pair = fixture.native_feedback(messages, "refresh")
                 return "fix", "patch_file", {"path": "source.txt", "old_string": "partial",
-                                             "new_string": "still broken" if surface == "recheck-failed" else "verified",
+                                             "new_string": "still broken" if broken_edit else "verified",
                                              "expected_revision": json.loads(pair[-1][1])["revision"]}
-            assert step == 5
+            if continue_repair and step == 6:
+                prompt = messages[-1]["content"]
+                assert "still fails on the latest edited draft" in prompt and secret not in prompt
+                evidence = json.loads(prompt.splitlines()[-1])
+                assert evidence["run"] == self.first_failure["run"] and evidence["draft_commit"] == self.first_failure["draft_commit"]
+                assert evidence["diagnostics"]["exit_code"] == 9 and "[REDACTED]" in evidence["diagnostics"]["stderr"]
+                edit = fixture.native_feedback(messages, "fix")
+                return "finish-repair", "patch_file", {"path": "source.txt", "old_string": "still broken",
+                                                        "new_string": "verified",
+                                                        "expected_revision": json.loads(edit[-1][1])["revision"]}
+            assert step == 5 or (continue_repair and step == 7)
             if recheck:
-                pair = fixture.native_feedback(messages, "fix")
+                pair = fixture.native_feedback(messages, "finish-repair" if step == 7 else "fix")
                 self.draft = json.loads(pair[-1][1])["draft_check"]
                 assert self.draft["check"] == ("second_check" if surface == "avui" else "candidate")
-                if surface == "recheck-failed":
+                if broken_edit and step == 5:
+                    self.first_failure = self.draft
                     assert self.draft["state"] == "failed" and self.draft["exit_code"] == 9
                     assert "[REDACTED]" in self.draft["stderr"] and self.draft["stdout_truncated"]
                     assert secret not in pair[-1][1]
@@ -273,6 +286,9 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatc
         env.update(TERM="xterm-256color", NO_PROXY="127.0.0.1")
         config = Path(flags[1])
         config.write_text(config.read_text() + f'\n[wairu.plugins.files]\nallowed_dirs=[{json.dumps(str(tmp_path))}]\n')
+        if broken_edit:
+            with config.open("a") as stream:
+                stream.write(f"\n[wairu.subagents]\nmax_iterations_per_child={2 if continue_repair else 1}\n")
         cli = Path(sys.executable).with_name("wairu")
 
         def run(*args, status=0):
@@ -331,31 +347,50 @@ main()
             command = (*follow, "--verification", script.selection, "--request-id", uuid.uuid4().hex)
             if surface.startswith("recheck-"):
                 command = ("swarm", "follow", agent, "Repair the failed check", "--recheck", *command[4:])
-            if surface == "recheck-recovery":
+            if surface == "recheck-recovery" or continue_repair:
                 cut = """
 import os
 import signal
 from wairu.cli.main import main
 from wairu.sessions.journal import SessionJournal
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
 
 append = SessionJournal.append
 def stop_after_check(self, **kwargs):
     sequence = append(self, **kwargs)
-    if kwargs['kind'] == 'draft_check.settled':
+    if kwargs['kind'] == 'draft_check.settled' and not os.getenv('CUT_DRAFT_REPAIR'):
         os.killpg(os.getpid(), signal.SIGKILL)
     return sequence
 SessionJournal.append = stop_after_check
+
+add = RecordedWorkerTurn.add
+async def stop_after_repair_open(self, kind, key, **body):
+    await add(self, kind, key, **body)
+    if os.getenv('CUT_DRAFT_REPAIR') and kind == 'turn.opened' and self.iteration == 1:
+        os.killpg(os.getpid(), signal.SIGKILL)
+RecordedWorkerTurn.add = stop_after_repair_open
 main()
 """
                 prior_checks = checks.read_text().splitlines()
+                launch_env = {**env, "CUT_DRAFT_REPAIR": "1"} if continue_repair else env
                 code, expired, output, error = fixture.invoke(
-                    sys.executable, ["-B", "-c", cut, *flags[:2], *command], env, origin, 45,
+                    sys.executable, ["-B", "-c", cut, *flags[:2], *command], launch_env, origin, 45,
                 )
-                assert code == -signal.SIGKILL and not expired and len(script.requests) == 5, (output, error)
+                assert code == -signal.SIGKILL and not expired and len(script.requests) == (6 if continue_repair else 5), (output, error)
                 assert len(checks.read_text().splitlines()) == len(prior_checks) + 1
                 [batch] = [row["id"] for row in run("swarm", "list") if row["id"] != opened["batch_id"]]
-                fixed = run("swarm", "resume", batch, "--generation", "1", "--member", "1", "--retry-unknown")
-                assert len(checks.read_text().splitlines()) == len(prior_checks) + 1
+                generation = "1"
+                if continue_repair:
+                    source = checkout / "source.txt"
+                    original = source.read_bytes()
+                    source.write_text("changed after the check\n")
+                    stale = run("swarm", "resume", batch, "--generation", generation, "--member", "1", "--retry-unknown", status=1)
+                    assert "draft_check_changed" in stale["members"][0]["result"]["error"]
+                    assert len(script.requests) == 6 and len(checks.read_text().splitlines()) == len(prior_checks) + 1
+                    source.write_bytes(original)
+                    generation = str(stale["generation"])
+                fixed = run("swarm", "resume", batch, "--generation", generation, "--member", "1", "--retry-unknown")
+                assert len(checks.read_text().splitlines()) == len(prior_checks) + (2 if continue_repair else 1)
                 assert fixture.git(origin, "show", f"{script.draft['draft_commit']}:source.txt").strip() == "verified"
                 assert Path(checks.read_text().splitlines()[-1]) != checkout
             else:
@@ -431,7 +466,14 @@ main()
         assert timeline["batch_events"][0]["verification_feedback"] == fixed["verification_feedback"]
         assert secret not in json.dumps(timeline) and "The committed text should be verified" not in json.dumps(timeline)
         if recheck:
-            [event] = [entry for entry in timeline["worker_events"] if "draft_check" in entry]
+            events = [entry for entry in timeline["worker_events"] if "draft_check" in entry]
+            if continue_repair:
+                failed, event = events
+                [planned] = [entry["draft_repair"] for entry in timeline["worker_events"] if "draft_repair" in entry]
+                assert planned["run"] == failed["draft_check"]["run"] == script.first_failure["run"]
+                assert planned["edit_receipt"] == failed["sequence"] and event["iteration"] == 1
+            else:
+                [event] = events
             check = event["draft_check"]
             assert check == {key: script.draft[key] for key in ("check", "state", "run", "draft_commit")}
             inspect = ("swarm", "receipt", fixed["batch_id"], event["turn_id"], str(event["sequence"]), "--json")
@@ -470,7 +512,7 @@ main()
             )
         assert "stale" in run(*follow, "--verification", script.selection, status=2)
         assert "finished failed check" in run(*follow, "--verification", passing["checks"][0]["run"], status=2)
-        assert len(script.requests) == 6
+        assert len(script.requests) == (8 if continue_repair else 6)
         assert (checkout / "source.txt").read_text() == "verified\n" and (origin / "source.txt").read_text() == "original\n"
 
 

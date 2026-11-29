@@ -307,6 +307,7 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
     archived = {}
     deliveries = {}
     draft_checks = {}
+    draft_repairs = {}
     operator = manifest.get("operator_submission", {})
     draft_source = operator.get("verification") if operator.get("recheck") else None
 
@@ -329,6 +330,14 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
                 body = row["body"]
                 if check := draft_check_at(db, owner.workspace, turn, body["step"], body["result"]["call_id"], draft_source):
                     draft_checks[row["seq"]] = check
+            if draft_source and row["kind"] == "turn.closed" and (repair := row["body"].get("draft_repair")):
+                from wairu.sessions.swarm_draft_checks import valid_draft_repair_pin
+
+                if not valid_draft_repair_pin(repair) or (check := draft_checks.get(repair["edit_receipt"])) is None:
+                    raise ValueError("Draft repair has no matching edit in the worker timeline")
+                if any(repair[key] != value for key, value in check.items()):
+                    raise ValueError("Draft repair differs from the worker timeline's selected check")
+                draft_repairs[row["seq"]] = repair
             try:
                 evidence = _handoff_evidence(db, worker, manifest, turn, row["kind"], row["body"])
             except (KeyError, TypeError, ValueError, sqlite3.Error):
@@ -351,6 +360,8 @@ def _project_worker(rows, starts, needed, db, owner, worker_turn, manifest):
         entries[sequence]["inbox_delivery"] = evidence
     for sequence, check in draft_checks.items():
         entries[sequence]["draft_check"] = check
+    for sequence, repair in draft_repairs.items():
+        entries[sequence]["draft_repair"] = repair
     return entries, receipts, tail
 
 
@@ -748,6 +759,8 @@ def format_swarm_worker_entry(entry):
     if check := entry.get("draft_check"):
         details += ("\n" if details else "") + f"  Draft check {check['check']} · {check['state']}"
         details += f"\n  Checked draft {check['draft_commit']}"
+    if repair := entry.get("draft_repair"):
+        details += ("\n" if details else "") + f"  Repair planned · failed {repair['check']} · edit #{repair['edit_receipt']}"
     if "generation" in entry:
         details += ("\n" if details else "") + f"  Generation {entry['generation']} · batch start #{entry['batch_start_sequence']}"
     if "nested_batch" in entry:
