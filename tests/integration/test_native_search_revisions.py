@@ -10,7 +10,8 @@ from threading import Lock
 import pytest
 
 
-def test_coding_loop_reopens_a_search_hit_at_the_same_live_revision(tmp_path, monkeypatch):
+@pytest.mark.parametrize("grouped", [False, True], ids=["lines", "grouped"])
+def test_coding_loop_reopens_a_search_hit_at_the_same_live_revision(tmp_path, monkeypatch, grouped):
     pytest.importorskip("openai")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
@@ -30,6 +31,8 @@ def test_coding_loop_reopens_a_search_hit_at_the_same_live_revision(tmp_path, mo
     def expected(data):
         return "sha256:" + hashlib.sha256(data).hexdigest()
 
+    query = {"pattern": "find-me", "include": "*.txt", **({"view": "grouped"} if grouped else {})}
+
     class Script:
         def __init__(self):
             self.lock = Lock()
@@ -41,6 +44,19 @@ def test_coding_loop_reopens_a_search_hit_at_the_same_live_revision(tmp_path, mo
             assert declaration == ("call", tool) and reply[0] == "reply"
             return json.loads(reply[1])
 
+        def hit(self, messages, call):
+            page = self.result(messages, call, "grep")
+            if not grouped:
+                hit, = page["matches"]
+                return hit, hit["next_read"]
+            source_file, = page["files"]
+            hit, = source_file["matches"]
+            assert "file" not in hit and "revision" not in hit and "next_read" not in hit
+            return {**hit, "revision": source_file["revision"]}, {
+                **page["read_defaults"], "path": source_file["file"], "expected_revision": source_file["revision"],
+                "offset": hit["line"], "column_offset": hit["content_offset"],
+            }
+
         def answer(self, request):
             messages = request["messages"]
             if fixture.TITLE in json.dumps(messages) and not request.get("tools"):
@@ -49,21 +65,23 @@ def test_coding_loop_reopens_a_search_hit_at_the_same_live_revision(tmp_path, mo
             self.step += 1
             match step:
                 case 0:
-                    return "search-old", "grep", {"pattern": "find-me", "include": "*.txt"}
+                    schemas = {tool["function"]["name"]: tool["function"]["parameters"] for tool in request["tools"]}
+                    assert schemas["grep"]["properties"]["view"]["enum"] == ["lines", "grouped"]
+                    return "search-old", "grep", query
                 case 1:
-                    hit, = self.result(messages, "search-old", "grep")["matches"]
+                    hit, read = self.hit(messages, "search-old")
                     assert hit["revision"] == expected(old) and hit["line"] == 2 and hit["column"] == 800
                     assert hit["content"].endswith("find-me old")
                     source.write_bytes(latest)
-                    return "read-stale", "read_file_lines", hit["next_read"]
+                    return "read-stale", "read_file_lines", read
                 case 2:
                     stale = json.dumps(self.result(messages, "read-stale", "read_file_lines"))
                     assert "File revision changed" in stale and "find-me new" not in stale
-                    return "search-new", "grep", {"pattern": "find-me", "include": "*.txt"}
+                    return "search-new", "grep", query
                 case 3:
-                    hit, = self.result(messages, "search-new", "grep")["matches"]
+                    hit, read = self.hit(messages, "search-new")
                     assert hit["revision"] == expected(latest) and hit["line"] == 1
-                    return "read-current", "read_file_lines", hit["next_read"]
+                    return "read-current", "read_file_lines", read
                 case 4:
                     result = self.result(messages, "read-current", "read_file_lines")
                     assert result["lines"] == ["1|find-me new"] and result["revision"] == expected(latest)

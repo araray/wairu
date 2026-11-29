@@ -3315,6 +3315,12 @@ receipt before allowing another request with `/swarm resume BATCH_ID --member 1
 
 Native `grep` searches live files and returns the revision, line and Unicode columns of each hit. Pass a hit's `next_read` directly to `read_file_lines` to reopen the same revision. If the file has changed, run the search again. `glob` searches recursively for a basename pattern such as `*.py`, and `src/*.py` stays at one level. Directory searches include hidden and ignored files and skip VCS metadata and symbolic links. `truncated` reports omitted hits when a count or byte budget is reached.
 
+For searches with many hits, pass `view="grouped"` to `grep`. The result puts
+matches under `files` and shares the path and revision across each file's
+matches. To reread a grouped hit, pass `read_defaults` to `read_file_lines`
+along with the group's `file` as `path` and `revision` as `expected_revision`.
+Use the hit's `line` as `offset` and `content_offset` as `column_offset`.
+
 When `glob` or `grep` returns `next_search`, pass that object to the same tool to retrieve the next page. Both tools accept a `max_results` page size. The cursor checks the previously returned matches against the live checkout, including `grep` file revisions. If the tool reports `search_changed`, restart without a cursor.
 
 Both tools include ignored files by default. Set `include_ignored` to `false` to apply project `.gitignore`, `.ignore`, and `.rgignore` rules. If a search reports `search_timeout`, narrow the path or simplify the pattern and retry.

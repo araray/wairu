@@ -39,7 +39,7 @@ import stat
 from collections import Counter
 from pathlib import Path
 from threading import Event
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 import regex
 
@@ -52,6 +52,7 @@ from wairu.plugins.lexical_search import (
     SearchSkip,
     discover_files,
     display_lines,
+    grouped_grep_page,
     inherited_ignore_rules,
     line_match,
     snapshot_text,
@@ -88,6 +89,12 @@ _SEARCH_PAGE_HELP = " Pass next_search to this tool for the next page when prese
 PRE_IGNORE_GLOB_DESCRIPTION = PRE_PAGE_GLOB_DESCRIPTION + _SEARCH_PAGE_HELP
 PRE_IGNORE_GREP_DESCRIPTION = PRE_PAGE_GREP_DESCRIPTION + _SEARCH_PAGE_HELP
 _IGNORE_HELP = " Set include_ignored to false to apply project ignore files."
+FLAT_GREP_DESCRIPTION = PRE_IGNORE_GREP_DESCRIPTION + _IGNORE_HELP
+_GROUPED_GREP_HELP = (
+    ' Use view="grouped" for multiple matches to share file paths and revisions.'
+    " To read a grouped hit, pass read_defaults to read_file_lines with path=file,"
+    " expected_revision=revision, offset=line and column_offset=content_offset."
+)
 
 REVISION_LINE_READER_DESCRIPTION = (
     "Read a text file with optional line offset and limit. Returns lines "
@@ -287,7 +294,7 @@ class FilesPlugin(WairuPlugin):
         }
 
     @tool(
-        description=PRE_IGNORE_GREP_DESCRIPTION + _IGNORE_HELP,
+        description=FLAT_GREP_DESCRIPTION + _GROUPED_GREP_HELP,
         risk_level="low",
         idempotent=True,
         owasp=["A01:2021-Broken Access Control"],
@@ -300,6 +307,7 @@ class FilesPlugin(WairuPlugin):
         max_results: int = 0,
         cursor: str = "",
         include_ignored: bool = True,
+        view: Literal["lines", "grouped"] = "lines",
     ) -> dict[str, Any]:
         """Search file contents with a regex.
 
@@ -310,12 +318,16 @@ class FilesPlugin(WairuPlugin):
             max_results: Match cap up to the configured ceiling (0 uses the ceiling).
             cursor: Continuation returned by a previous page.
             include_ignored: Search ignored paths as usual. False applies project ignore rules.
+            view: Use grouped for a shared path and revision per file. The lines view returns flat matches.
 
         Returns:
-            Dict with ``pattern``, ``count`` and ``matches``. Each match is
-            ``{file, line, content, revision, column, end_column, content_offset, next_read}``.
+            A page with flat ``matches`` or grouped ``files``, plus ``count``
+            and ``next_search`` when more hits are available.
         """
-        return await self._run_search(self._grep, pattern, path, include, max_results, cursor, include_ignored)
+        if view not in ("lines", "grouped"):
+            return {"error": "Grep view must be 'lines' or 'grouped'.", "code": "invalid_args"}
+        page = await self._run_search(self._grep, pattern, path, include, max_results, cursor, include_ignored)
+        return grouped_grep_page(page) if view == "grouped" and "matches" in page else page
 
     async def _run_search(self, operation, *args) -> dict[str, Any]:
         budget = SearchBudget(self.search_timeout)

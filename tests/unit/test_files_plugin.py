@@ -296,6 +296,34 @@ class TestGrep:
         b.unlink()
         assert (await initialized_plugin.grep(**cursor))["code"] == "search_changed"
 
+    async def test_grouped_grep_keeps_revision_bound_rows_and_the_original_cursor(self, initialized_plugin, tmp_path):
+        first = tmp_path / "a.txt"
+        first.write_text("hit a\n" + "é" * 800 + "hit α\n")
+        second = tmp_path / "b.txt"
+        second.write_text("hit β\nhit γ\n")
+        query = {"pattern": "hit", "path": str(tmp_path), "include": "*.txt", "max_results": 3}
+        flat = await initialized_plugin.grep(**query)
+        grouped = await initialized_plugin.grep(**query, view="grouped")
+        assert grouped["count"] == flat["count"] == 3 and grouped["truncated"]
+        assert grouped["next_search"] == {**flat["next_search"], "view": "grouped"}
+        assert [group["file"] for group in grouped["files"]] == [str(first), str(second)]
+        expanded = []
+        for group in grouped["files"]:
+            for match in group["matches"]:
+                read = {
+                    **grouped["read_defaults"], "path": group["file"], "expected_revision": group["revision"],
+                    "offset": match["line"], "column_offset": match["content_offset"],
+                }
+                page = await initialized_plugin.read_file_lines(**read)
+                assert page["lines"][0].partition("|")[2].startswith(match["content"])
+                expanded.append({**match, "file": group["file"], "revision": group["revision"], "next_read": read})
+        assert expanded == flat["matches"]
+        next_page = await initialized_plugin.grep(**grouped["next_search"])
+        assert next_page["files"][0]["matches"][0]["content"] == "hit γ" and "next_search" not in next_page
+        first.write_text(first.read_text() + "someone changed the snapshot\n")
+        assert (await initialized_plugin.grep(**grouped["next_search"]))["code"] == "search_changed"
+        assert (await initialized_plugin.grep(**query, view="invalid"))["code"] == "invalid_args"
+
     async def test_grep_refuses_an_ancestor_replaced_with_a_link_during_open(self, tmp_path, monkeypatch):
         import os
 

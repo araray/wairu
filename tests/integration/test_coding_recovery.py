@@ -189,8 +189,11 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         from wairu.plugins.builtin.files import FilesPlugin
 
         get_tools = FilesPlugin.get_tools
-        restore = (tool_dispatch._catalog_before_search_ignores if search_version == "paged"
-                   else tool_dispatch._catalog_before_search_pages)
+        restore = {
+            "flat": tool_dispatch._catalog_before_grouped_grep,
+            "paged": tool_dispatch._catalog_before_search_ignores,
+            "unpaged": tool_dispatch._catalog_before_search_pages,
+        }[search_version]
         FilesPlugin.get_tools = lambda self: restore(tool_dispatch._catalog_before_tail_reads(get_tools(self)))
     get_context_window = MemoryManager._get_precise_context_length
     spill_fixture = (workspace / "feedback-spill").exists()
@@ -316,13 +319,20 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
             assert {
                 tool.name: contract_digest(tool.model_dump(mode="json")) for tool in tools if tool.name in {"grep", "glob"}
-            } == ({
-                "glob": "14a406f15a9fd37da6985bceef5de7ed57622d99ee15f044bbf82efe72d0bc78",
-                "grep": "84c5e9559e6bc18d341873f864150281423d9fd2a49f935bed304b36bc0821cc",
-            } if search_version == "paged" else {
-                "glob": "cda80c090c61ef71e676bf6501507e68a498c1c393fb60f9f4a3dfdb7d5e3314",
-                "grep": "d9923a0f0837c7daff3c3aa836d479991d61c6eae484e31a7f3dd75edf664b5f",
-            })
+            } == {
+                "flat": {
+                    "glob": "b7da0a421fe3f28a99bdccfe6b91250c185f19a8f6fc6c3a0e0c0ec2b9aa864a",
+                    "grep": "df35407b10f504f53c79939a8ce2588af9f731134c5ab7b95b754861b5b4b56b",
+                },
+                "paged": {
+                    "glob": "14a406f15a9fd37da6985bceef5de7ed57622d99ee15f044bbf82efe72d0bc78",
+                    "grep": "84c5e9559e6bc18d341873f864150281423d9fd2a49f935bed304b36bc0821cc",
+                },
+                "unpaged": {
+                    "glob": "cda80c090c61ef71e676bf6501507e68a498c1c393fb60f9f4a3dfdb7d5e3314",
+                    "grep": "d9923a0f0837c7daff3c3aa836d479991d61c6eae484e31a7f3dd75edf664b5f",
+                },
+            }[search_version]
         assert sum(m.role == "user" and m.content == PROMPT for m in context) == 1
         schema_case = Path("structured-case")
         if schema_case.exists():
@@ -660,7 +670,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     args["timeout"] = 1
             elif search_version is not None and names[-1] == "grep":
                 page = json.loads(last.content)
-                assert page["truncated"] and ("next_search" in page) == (search_version == "paged")
+                assert page["truncated"] and ("next_search" in page) == (search_version != "unpaged")
+                assert page["matches"] and "files" not in page
                 name, args = "run_command", {"command": f"{shlex.quote(sys.executable)} verify.py"}
             elif names[-1] == "run_command":
                 expected = ["read_file_lines", handoff_tool or "patch_file"]
@@ -2971,7 +2982,7 @@ def test_saved_coding_catalog_uses_its_previous_reader_after_upgrade(workspace, 
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
 
 
-@pytest.mark.parametrize("version", ["unpaged", "paged"])
+@pytest.mark.parametrize("version", ["unpaged", "paged", "flat"])
 def test_saved_coding_catalog_uses_previous_search_schemas_after_upgrade(workspace, version):
     (workspace / "historic-search").write_text(version)
     turn = interrupted(workspace, "patch_file")

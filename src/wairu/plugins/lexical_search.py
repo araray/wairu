@@ -11,6 +11,7 @@ import re
 import stat
 from collections import Counter
 from collections.abc import Iterator
+from itertools import groupby
 from pathlib import Path
 from threading import Event
 from time import monotonic
@@ -27,6 +28,7 @@ _IGNORE_FILES = (".gitignore", ".ignore", ".rgignore")
 _IGNORE_BYTES = 256 * 1024
 _MATCH_SECONDS = 0.5
 _SEARCH_EXPIRED = "The search ran out of time. Narrow the path or pattern and retry."
+_MATCH_READ_DEFAULTS = {"limit": 1, "max_chars": 1024}
 
 
 class SearchPageError(ValueError):
@@ -290,7 +292,27 @@ def line_match(path: Path, line: int, text: str, revision: str, column: int, end
         "end_column": end_column,
         "content_offset": offset,
         "next_read": {
-            "path": str(path), "offset": line, "limit": 1, "column_offset": offset,
-            "expected_revision": revision, "max_chars": 1024,
+            "path": str(path), "offset": line, "limit": _MATCH_READ_DEFAULTS["limit"],
+            "column_offset": offset, "expected_revision": revision, "max_chars": _MATCH_READ_DEFAULTS["max_chars"],
         },
     }
+
+
+def grouped_grep_page(page: dict) -> dict:
+    """Share file and read coordinates without dropping or reordering matches."""
+    result = {key: value for key, value in page.items() if key != "matches"}
+    result["files"] = [
+        {
+            "file": path,
+            "revision": revision,
+            "matches": [
+                {key: row[key] for key in ("line", "column", "end_column", "content_offset", "content")}
+                for row in matches
+            ],
+        }
+        for (path, revision), matches in groupby(page["matches"], key=lambda row: (row["file"], row["revision"]))
+    ]
+    result["read_defaults"] = dict(_MATCH_READ_DEFAULTS)
+    if "next_search" in result:
+        result["next_search"] = {**result["next_search"], "view": "grouped"}
+    return result

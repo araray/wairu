@@ -602,16 +602,24 @@ def _catalog_before_search_pages(definitions: list[Any]) -> list[Any]:
 
 
 def _catalog_before_search_ignores(definitions: list[Any]) -> list[Any]:
-    from wairu.plugins.builtin.files import PRE_IGNORE_GLOB_DESCRIPTION, PRE_IGNORE_GREP_DESCRIPTION, FilesPlugin
+    from wairu.plugins.builtin.files import (
+        FLAT_GREP_DESCRIPTION,
+        PRE_IGNORE_GLOB_DESCRIPTION,
+        PRE_IGNORE_GREP_DESCRIPTION,
+        FilesPlugin,
+    )
 
-    prior = {"glob": (FilesPlugin.glob, PRE_IGNORE_GLOB_DESCRIPTION), "grep": (FilesPlugin.grep, PRE_IGNORE_GREP_DESCRIPTION)}
+    prior = {
+        "glob": (FilesPlugin.glob, FilesPlugin.glob._tool_definition.description, PRE_IGNORE_GLOB_DESCRIPTION),
+        "grep": (FilesPlugin.grep, FLAT_GREP_DESCRIPTION, PRE_IGNORE_GREP_DESCRIPTION),
+    }
     catalog = []
-    for td in definitions:
+    for td in _catalog_before_grouped_grep(definitions):
         if td.name in prior:
-            handler, description = prior[td.name]
+            handler, current, description = prior[td.name]
             if (
                 getattr(getattr(td, "handler", None), "__func__", None) is handler
-                and td.description == handler._tool_definition.description
+                and td.description == current
                 and isinstance(td.parameters, dict)
                 and td.parameters.get("include_ignored") == {"type": "boolean", "default": True}
             ):
@@ -622,8 +630,30 @@ def _catalog_before_search_ignores(definitions: list[Any]) -> list[Any]:
     return catalog
 
 
+def _catalog_before_grouped_grep(definitions: list[Any]) -> list[Any]:
+    from wairu.plugins.builtin.files import FLAT_GREP_DESCRIPTION, FilesPlugin
+
+    catalog = []
+    for td in definitions:
+        if (
+            td.name == "grep"
+            and getattr(getattr(td, "handler", None), "__func__", None) is FilesPlugin.grep
+            and td.description == FilesPlugin.grep._tool_definition.description
+            and isinstance(td.parameters, dict)
+            and td.parameters.get("view") == FilesPlugin.grep._tool_definition.parameters["view"]
+        ):
+            td = replace(td, description=FLAT_GREP_DESCRIPTION, parameters={
+                key: value for key, value in td.parameters.items() if key != "view"
+            })
+        catalog.append(td)
+    return catalog
+
+
 def _historical_file_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
-    search_catalogs = (definitions, _catalog_before_search_ignores(definitions), _catalog_before_search_pages(definitions))
+    search_catalogs = (
+        definitions, _catalog_before_grouped_grep(definitions),
+        _catalog_before_search_ignores(definitions), _catalog_before_search_pages(definitions),
+    )
     for search_catalog in search_catalogs:
         if search_catalog is not definitions and all(
             current is old for current, old in zip(definitions, search_catalog, strict=True)
