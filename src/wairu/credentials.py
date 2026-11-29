@@ -14,7 +14,10 @@ import sys
 from collections.abc import Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from ipaddress import ip_address
+from pathlib import Path
+from stat import S_ISREG
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -36,6 +39,7 @@ _AMBIGUOUS = "duplicate vault entries"
 _DUPLICATE_KEY = "Matching keys exist in the system keyring. Remove duplicates in the keyring or use /auth session."
 NEEDS_PROVIDER_KEY = frozenset({"missing", "locked", _AMBIGUOUS})
 _INSTANCE = re.compile(r"[a-z0-9][a-z0-9_-]{0,79}")
+_ENV_VARIABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _DBUS = "org.freedesktop.secrets"
 _SERVICE = "org.freedesktop.Secret.Service"
 _ITEM = "org.freedesktop.Secret.Item"
@@ -377,16 +381,21 @@ async def open_provider_instance(name: str, settings: dict, *, session_keys: Ses
         await manager.close_providers()
 
 
-def _load_provider_config(session: Any) -> Any:
+def _load_provider_config(session: Any, *, load_dotenv_file: bool = True) -> Any:
     from llmcore.api import LLMCore
 
     from wairu.config import llmcore_config_path
 
     path = llmcore_config_path(getattr(session, "config_path", None))
     loader = getattr(LLMCore, "load_config", None)
+    options = {}
+    if not load_dotenv_file:
+        if not callable(loader) or "load_dotenv_file" not in inspect.signature(loader).parameters:
+            raise CredentialError("Named key import requires llmcore's isolated configuration reader.")
+        options["load_dotenv_file"] = False
     if callable(loader):
         try:
-            return loader(path)
+            return loader(path, **options)
         except Exception:
             raise CredentialError("Unable to load the effective provider configuration.") from None
     client = getattr(session, "_llmcore", None)
@@ -438,10 +447,10 @@ def provider_command_environment(client: Any = None, *, key_names: Iterable[str]
     }
 
 
-def _provider_settings(session: Any, *, config=None) -> dict[str, dict[str, Any]]:
+def _provider_settings(session: Any, *, config=None, load_dotenv_file=True) -> dict[str, dict[str, Any]]:
     from llmcore.providers.manager import PROVIDER_MAP
 
-    effective = _load_provider_config(session) if config is None else config
+    effective = _load_provider_config(session, load_dotenv_file=load_dotenv_file) if config is None else config
     return {name: settings for name, settings in _provider_entries(effective).items()
             if settings["type"] in PROVIDER_MAP}
 
@@ -839,9 +848,35 @@ async def _read_key(session: Any, prompt: str) -> str:
     key = await reader(prompt)
     if not key:
         raise CredentialError("Credential setup cancelled.")
+    return _validate_key(key)
+
+
+def _validate_key(key: str) -> str:
     if len(key) > 4096 or any(not 32 < ord(char) < 127 for char in key):
         raise CredentialError("The key must contain only visible ASCII characters without spaces.")
     return key
+
+
+def _read_dotenv_key(path: Path, variable: str) -> str:
+    """Decode one literal value from the explicitly selected file."""
+    from dotenv import dotenv_values
+
+    if not _ENV_VARIABLE.fullmatch(variable):
+        raise CredentialError("Use a variable name with letters, digits and underscores, such as OPENROUTER_API_KEY.")
+    try:
+        descriptor = os.open(path.expanduser(), os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        try:
+            if not S_ISREG(os.fstat(descriptor).st_mode):
+                raise CredentialError("Select a regular dotenv file.")
+            with os.fdopen(descriptor, encoding="utf-8-sig", closefd=False) as stream:
+                key = dotenv_values(stream=stream, interpolate=False).get(variable)
+        finally:
+            os.close(descriptor)
+    except (OSError, ValueError, RuntimeError):
+        raise CredentialError("Unable to read the selected dotenv file.") from None
+    if not key:
+        raise CredentialError("The selected variable is missing or empty in the dotenv file.")
+    return _validate_key(key)
 
 
 async def _register_session_key(session, binding: _Binding, settings) -> tuple[bool, str]:
@@ -873,11 +908,16 @@ async def _register_session_key(session, binding: _Binding, settings) -> tuple[b
 
 async def register_provider_credential(
     session: Any, instance: str, *, allow_session: bool = False, session_only: bool = False,
-    active_config=None, expected_binding: _Binding | None = None,
+    active_config=None, expected_binding: _Binding | None = None, dotenv_source: tuple[Path, str] | None = None,
 ) -> tuple[bool, str]:
-    """Register a key through the host's private reader and return an operator-safe result."""
+    """Register a key from private input or one named dotenv entry."""
     try:
-        providers = await asyncio.to_thread(_provider_settings, session)
+        read_settings = _provider_settings
+        if dotenv_source is not None:
+            if session_only:
+                raise CredentialError("Dotenv import saves to the system keyring.")
+            read_settings = partial(_provider_settings, load_dotenv_file=False)
+        providers = await asyncio.to_thread(read_settings, session)
         binding, settings = _require_binding(providers, instance)
         if expected_binding is not None and binding != expected_binding:
             raise CredentialError("The provider destination changed. Open the key menu again.")
@@ -888,7 +928,8 @@ async def register_provider_credential(
         if session_only:
             return await _register_session_key(session, binding, settings)
         vault = SecretServiceKeyring()
-        temporary = allow_session and getattr(session, "_session_provider_keys", None) is not None
+        temporary = (dotenv_source is None and allow_session
+                     and getattr(session, "_session_provider_keys", None) is not None)
         try:
             await asyncio.to_thread(vault.persistent_collection)
             mode = await asyncio.to_thread(vault.status, binding)
@@ -910,13 +951,16 @@ async def register_provider_credential(
                 return await _register_session_key(session, binding, settings)
             if storage != "vault":
                 raise CredentialError("Credential setup cancelled.")
-        verb = "Replace" if mode in {"saved", "locked"} else "Enter"
-        key = await _read_key(session, f"{verb} key for {binding.instance} ({binding.destination}): ")
+        if dotenv_source is not None:
+            key = await asyncio.to_thread(_read_dotenv_key, *dotenv_source)
+        else:
+            verb = "Replace" if mode in {"saved", "locked"} else "Enter"
+            key = await _read_key(session, f"{verb} key for {binding.instance} ({binding.destination}): ")
         if binding.provider_type == "vllm" and key == "EMPTY":
             raise CredentialError("Enter the API key required by this endpoint.")
-        current, current_settings = _require_binding(await asyncio.to_thread(_provider_settings, session), binding.instance)
+        current, current_settings = _require_binding(await asyncio.to_thread(read_settings, session), binding.instance)
         if current.fingerprint != binding.fingerprint:
-            raise CredentialError("Provider settings changed while entering the key. Select the provider again.")
+            raise CredentialError("Provider settings changed during credential setup. Select the provider again.")
         await asyncio.to_thread(vault.put, binding, key)
         from wairu.repl.model_catalog import invalidate_catalog
 
@@ -926,7 +970,8 @@ async def register_provider_credential(
         await invalidate_catalog(session, binding.instance)
         suffix = " The configured credential source still takes precedence." if _existing_source(current, current_settings) else ""
         suffix += await _refresh_private_provider(session, current, current_settings)
-        return True, f"Saved the credential for {binding.instance} in the system keyring.{suffix}"
+        target = binding.instance if dotenv_source is None else f"{binding.instance} ({binding.destination})"
+        return True, f"Saved the credential for {target} in the system keyring.{suffix}"
     except CredentialError as exc:
         return False, str(exc)
 

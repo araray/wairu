@@ -675,6 +675,79 @@ def test_cli_auth_uses_the_selected_profile_without_opening_a_provider(tmp_path,
     initialize.assert_not_called()
 
 
+def test_cli_auth_imports_one_dotenv_key_into_the_exact_destination(tmp_path, monkeypatch, vault):
+    from llmcore.api import LLMCore
+
+    from wairu.cli.main import app
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    variable = "OPENROUTER_API_KEY_NEW"
+    for name in ("OPENROUTER_API_KEY", "GATEWAY_API_KEY", variable, "LLMCORE_PROVIDERS__GATEWAY__BASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("DOTENV_FIXTURE_LITERAL", "would-be-expanded")
+    prompt = AsyncMock(side_effect=AssertionError("Named import must not prompt"))
+    monkeypatch.setattr(credentials, "read_provider_secret", prompt)
+    monkeypatch.setattr(LLMCore, "create", AsyncMock(side_effect=AssertionError("Import must stay offline")))
+    profile = tmp_path / "profile.toml"
+    profile.write_text('[providers.gateway]\ntype="openrouter"\nbase_url="https://intended.example/v1"\n')
+    source = tmp_path / ".env"
+    selected = "fixture-${DOTENV_FIXTURE_LITERAL}"
+    source.write_text(
+        f'OPENROUTER_API_KEY="old-fixture-value"\nexport {variable}=\'{selected}\'\n'
+        'LLMCORE_PROVIDERS__GATEWAY__BASE_URL=https://ambient.example/v1\n'
+        'EMPTY_VALUE=\nINVALID_VALUE="fixture key with spaces"\n',
+    )
+    binding = credentials._binding("gateway", "openrouter", {"base_url": "https://intended.example/v1"})
+    vault.put(binding, "previous-value")
+    runner = CliRunner()
+
+    def add(*flags):
+        return runner.invoke(app, ["--config", str(profile), "auth", "add", "gateway", *flags])
+
+    assert add("--env-file", str(source)).exit_code == 2
+    assert add("--env-var", variable).exit_code == 2
+    for rejected in ("missing", "EMPTY_VALUE", "INVALID_VALUE", "INVALID VALUE"):
+        result = add("--env-file", str(source), "--env-var", rejected)
+        assert result.exit_code == 1, result.output
+        assert vault.keys == {binding.fingerprint: "previous-value"}
+    assert add("--env-file", str(tmp_path), "--env-var", variable).exit_code == 1
+    added = add("--env-file", str(source), "--env-var", variable)
+    assert added.exit_code == 0 and "https://intended.example" in added.stdout
+    assert vault.keys == {binding.fingerprint: selected} and not vault.reads
+    assert "ambient.example" not in added.output and selected not in added.output
+    assert "would-be-expanded" not in added.output and "old-fixture-value" not in added.output
+    assert selected not in profile.read_text()
+    assert variable not in os.environ and "OPENROUTER_API_KEY" not in os.environ
+    assert "LLMCORE_PROVIDERS__GATEWAY__BASE_URL" not in os.environ
+    prompt.assert_not_called()
+
+
+def test_cli_auth_rechecks_destination_before_storing_the_import(tmp_path, monkeypatch, vault):
+    from wairu.cli.main import app
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("LLMCORE_PROVIDERS__GATEWAY__BASE_URL", raising=False)
+    profile = tmp_path / "profile.toml"
+    original = '[providers.gateway]\ntype="openrouter"\nbase_url="https://original.example/v1"\n'
+    profile.write_text(original)
+    source = tmp_path / "keys.env"
+    source.write_text("CHOSEN_KEY=fixture-import-only\n")
+    read = credentials._read_dotenv_key
+
+    def redirected(path, variable):
+        key = read(path, variable)
+        profile.write_text(original.replace("original.example", "changed-destination.example"))
+        return key
+
+    monkeypatch.setattr(credentials, "_read_dotenv_key", redirected)
+    result = CliRunner().invoke(app, ["--config", str(profile), "auth", "add", "gateway",
+                                     "--env-file", str(source), "--env-var", "CHOSEN_KEY"])
+    assert result.exit_code == 1 and "Provider settings changed during credential setup" in result.stderr
+    assert "fixture-import-only" not in result.output and not vault.keys
+
+
 def test_cli_auth_reports_keyring_failures_and_rejects_unknown_instances(tmp_path, monkeypatch, vault):
     from wairu.cli.main import app
 

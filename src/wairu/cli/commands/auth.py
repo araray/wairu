@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import typer
@@ -46,9 +47,18 @@ def list_providers(
 
 
 @auth_app.command()
-def add(ctx: typer.Context, provider: str = typer.Argument(help="Configured provider instance.")) -> None:
-    """Enter or replace a key through a hidden prompt and save it to the keyring."""
-    saved, message = asyncio.run(credentials.register_provider_credential(_profile(ctx), provider))
+def add(
+    ctx: typer.Context,
+    provider: str = typer.Argument(help="Configured provider instance."),
+    env_file: Path | None = typer.Option(None, "--env-file", help="Read a named key from this dotenv file."),
+    env_var: str | None = typer.Option(None, "--env-var", help="Exact variable name inside --env-file."),
+) -> None:
+    """Save a key from a hidden prompt or a named dotenv entry to the keyring."""
+    if (env_file is None) != (env_var is None):
+        typer.echo("Pass --env-file and --env-var together.", err=True)
+        raise typer.Exit(2)
+    source = (env_file, env_var) if env_file is not None and env_var is not None else None
+    saved, message = asyncio.run(credentials.register_provider_credential(_profile(ctx), provider, dotenv_source=source))
     typer.echo(message, err=not saved)
     if not saved:
         raise typer.Exit(1)

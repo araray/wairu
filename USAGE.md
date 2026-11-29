@@ -5957,6 +5957,7 @@ The `auth` commands run without initializing a provider or opening a conversatio
 ```sh
 wairu --config profile.toml auth list openrouter --json
 wairu --config profile.toml auth add openrouter
+wairu --config profile.toml auth add openrouter --env-file /path/to/private.env --env-var OPENROUTER_API_KEY_NEW
 wairu --config profile.toml auth remove openrouter
 ```
 
@@ -5966,6 +5967,13 @@ terminal prompt. `auth remove` deletes the saved entry for the current
 provider instance, adapter and endpoint. Environment and configured keys
 keep precedence. A running conversation can refresh its existing client
 with `/login` or `/logout`.
+
+Use `--env-file` with `--env-var` to import or replace a saved key from one
+exact dotenv entry. The importer decodes that entry literally and saves its
+value in the system keyring for the selected provider and destination. It
+resolves the profile from configuration and the inherited environment, with
+implicit dotenv discovery disabled during import. An explicit file variable
+takes effect when the next client uses the saved key as its credential source.
 
 `/auth` lists credential sources. `/login openai` or `/auth add openai`
 opens hidden key input. On Linux, Wairu saves it in the OS Secret Service
