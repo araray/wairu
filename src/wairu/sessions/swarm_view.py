@@ -544,12 +544,14 @@ def read_worker_comparison(
     return current, other
 
 
-def parse_swarm_comparison(arguments: str) -> tuple[list[str], dict[str, int]]:
+def parse_swarm_comparison(arguments: str) -> tuple[list[str], dict]:
     fields = arguments.split()
+    if len(fields) == 4 and fields[3] == "--metrics":
+        return fields[:3], {"metrics": True}
     options = dict(zip(fields[3::2], fields[4::2], strict=False))
     if (len(fields) < 3 or len(options) * 2 != len(fields) - 3
             or options.keys() - {"--left-page", "--right-page"}):
-        raise ValueError("Use /swarm compare BATCH LEFT RIGHT [--left-page N] [--right-page N].")
+        raise ValueError("Use /swarm compare BATCH LEFT RIGHT [--metrics | --left-page N --right-page N].")
     try:
         pages = {side + "_page": int(options.get(f"--{side}-page", 1)) for side in ("left", "right")}
     except ValueError:
@@ -594,7 +596,12 @@ def swarm_batch_report(action: str, arguments: str) -> str:
         return assignment.report(page)
     if action == "compare":
         fields, pages = parse_swarm_comparison(arguments)
-        results = read_worker_comparison(default_journal(), str(Path.cwd().resolve()), *fields, **pages)
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        if pages.pop("metrics", False):
+            from wairu.sessions.swarm_comparison import format_swarm_metrics_comparison, read_swarm_metrics_comparison
+
+            return format_swarm_metrics_comparison(read_swarm_metrics_comparison(journal, workspace, *fields))
+        results = read_worker_comparison(journal, workspace, *fields, **pages)
         return format_swarm_comparison(results)
     if action == "find":
         from wairu.sessions.swarm_finding_search import format_swarm_findings, parse_swarm_find, search_swarm_findings

@@ -3843,6 +3843,13 @@ class WairuAvui:
 
         journal, workspace = default_journal(), str(Path.cwd().resolve())
         fields, pages = parse_swarm_comparison(args)
+        if pages.pop("metrics", False):
+            from wairu.sessions.swarm_comparison import format_swarm_metrics_comparison, read_swarm_metrics_comparison
+
+            report = await asyncio.to_thread(read_swarm_metrics_comparison, journal, workspace, *fields)
+            if not self._closing:
+                self._show_report(format_swarm_metrics_comparison(report), lines=16)
+            return
         reports = await asyncio.to_thread(read_worker_comparison, journal, workspace, *fields, **pages)
         if not self._closing:
             view = SwarmComparison(

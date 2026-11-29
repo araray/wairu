@@ -2485,7 +2485,9 @@ asyncio.run(WairuAvui(session).run())
         (b"Storage suggests ship.", b"\x1b"), (b"d compare with 1@1", b"\x1b"),
         (b"Esc chat", b"\x1b"),
         (b"Enter sends", f"/swarm compare {batch.id} 1@1 2@1\r".encode()),
-        (b"Compare swarm reports", b"\x1b"), (b"Enter sends", b"/quit\r"),
+        (b"Compare swarm reports", b"\x1b"),
+        (b"Enter sends", f"/swarm compare {batch.id} 1@1 2@1 --metrics\r".encode()),
+        (b"Compare swarm worker metrics", b"/quit\r"),
     ]
     pty_env = {**os.environ, "TERM": "xterm-256color", "HOME": str(home)}
     run_terminal_case([sys.executable, "-c", program], pty_env, actions, cwd=tmp_path, dimensions=(24, 80), line_input=False)

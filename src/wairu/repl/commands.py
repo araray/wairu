@@ -2417,6 +2417,7 @@ class REPLCommandHandler:
             "/swarm result BATCH MEMBER [--generation N] [--receipt SEQ] [--page N]\n"
             "/swarm diff BATCH MEMBER [--generation N] [--receipt SEQ] [--operation N] [--page N]\n"
             "/swarm compare BATCH LEFT RIGHT [--left-page N] [--right-page N]\n"
+            "/swarm compare BATCH LEFT RIGHT --metrics    Compare usage and request measurements\n"
             "    Use OTHER_BATCH:MEMBER[@GENERATION] or previous for RIGHT.\n"
             "/swarm commit BATCH MEMBER [--generation N] [--receipt SEQ] [--apply DIGEST]\n"
             "Use MEMBER or MEMBER@GENERATION for each saved report."

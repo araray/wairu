@@ -163,7 +163,8 @@ def _guarded_rows(db, receipt, manifest, starts, member, provider_requests=None)
                         or any(usage.get(key) != charge[key] for key in ("provider", "configured_instance", "model")
                                if key in charge) or "provider_usage" in charge):
                     raise ValueError("Worker model usage does not match its spending receipt")
-                charge.update(provider_usage=usage, token_source="provider")
+                charge.update(provider_usage=usage, token_source="provider", turn_id=stream,
+                              start_sequence=start["seq"], step=body["step"])
     return list(ledger.values())
 
 

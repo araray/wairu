@@ -852,7 +852,20 @@ main()
         follow = ["follow", resumed["members"][0]["agent_id"], follow_task]
         code, expired, output, error = replacement.invoke(entry, [*common, *follow], env, workspace, 40)
         assert code == 0 and not expired, (error, script.failures)
-        assert json.loads(output)["state"] == "completed" and len(script.requests) == 6 and not script.failures
+        followed = json.loads(output)
+        assert followed["state"] == "completed" and len(script.requests) == 6 and not script.failures
+        code, expired, output, error = replacement.invoke(
+            entry, [*common, "compare", followed["batch_id"], "1", "previous", "--metrics", "--json"], env, workspace, 40,
+        )
+        assert code == 0 and not expired, error
+        metrics = json.loads(output)
+        assert metrics["same_assignment"] is False and len(script.requests) == 6
+        left, right = metrics["left"], metrics["right"]
+        assert left["host_requests"] == 3 and right["host_requests"] == 1
+        assert right["worker"]["batch"] == batch["id"] and right["worker"]["generation"] == 2 and right["origin"] == 1
+        assert all(row["provider_usage"]["prompt_tokens"] == 20 for side in (left, right) for row in side["requests"])
+        assert right["requests"][0]["rolling_cut"]["sequence"] == cut["seq"]
+        assert metrics["deltas"]["provider_input_tokens"] == -40
 
 
 @pytest.mark.parametrize(("guarded", "answer"), [

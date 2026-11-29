@@ -776,16 +776,30 @@ def compare(
     right: str = typer.Argument(..., help="Member selector, BATCH:MEMBER[@GENERATION], or previous."),
     left_page: int = typer.Option(1, min=1),
     right_page: int = typer.Option(1, min=1),
+    metrics: bool = typer.Option(False, "--metrics", help="Compare usage and request measurements."),
+    json_output: bool = typer.Option(False, "--json", help="Print the metrics comparison as JSON."),
 ) -> None:
     """Compare saved worker reports or inspect a continued worker against its predecessor."""
     from wairu.sessions.swarm_view import format_swarm_comparison, read_worker_comparison
 
     try:
-        reports = read_worker_comparison(default_journal(), str(Path.cwd().resolve()), batch_id, left, right,
-                                         left_page=left_page, right_page=right_page)
+        journal, workspace = default_journal(), str(Path.cwd().resolve())
+        if metrics:
+            if left_page != 1 or right_page != 1:
+                raise ValueError("Report page options apply to the findings view.")
+            from wairu.sessions.swarm_comparison import format_swarm_metrics_comparison, read_swarm_metrics_comparison
+
+            report = read_swarm_metrics_comparison(journal, workspace, batch_id, left, right)
+            output = json.dumps(report, indent=2) if json_output else format_swarm_metrics_comparison(report)
+        else:
+            if json_output:
+                raise ValueError("Use --json with --metrics.")
+            reports = read_worker_comparison(journal, workspace, batch_id, left, right,
+                                             left_page=left_page, right_page=right_page)
+            output = format_swarm_comparison(reports)
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
-    typer.echo(format_swarm_comparison(reports))
+    typer.echo(output)
 
 
 @app.command("reads")

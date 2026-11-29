@@ -1753,6 +1753,12 @@ Use `/swarm compare BATCH 1@1 2@3` to compare specific saved generations.
 Omitting `@GENERATION` uses the member's current generation. Add
 `--left-page N` or `--right-page N` to open either report at a later page.
 Use `OTHER_BATCH:2@3` to read a report from another batch in this workspace.
+Add `--metrics` to the same command in the shell or terminal to compare
+recorded requests, provider tokens and fees, HTTP request bytes, and time
+from member start to result. Its per-request rows label prepared-token
+estimates separately and show the serving route. The measurements cover
+requests started in the selected generations. Use `--metrics --json` in the
+shell for receipt coordinates, coverage, and the underlying measurements.
 For a continued worker, use `/swarm compare BATCH 1 previous` to compare its
 result with the exact predecessor receipt that supplied its history. In a
 local AVUI swarm roster, open the continued worker's saved result with **o**

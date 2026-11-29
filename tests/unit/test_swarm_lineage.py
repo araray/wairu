@@ -223,6 +223,13 @@ async def test_compare_continued_worker_reopens_the_admitted_result_and_can_draf
     result = CliRunner().invoke(swarm_cli, ["compare", successor.batch, "1@1", "previous"])
     assert result.exit_code == 0, result.output
     assert source.batch in result.output and successor.batch in result.output
+    measured = CliRunner().invoke(swarm_cli, ["compare", successor.batch, "1@1", "previous", "--metrics", "--json"])
+    assert measured.exit_code == 0, measured.output
+    metrics = json.loads(measured.output)
+    assert metrics["right"]["worker"]["receipt"] == previous.receipt
+    assert metrics["left"]["host_requests"] is None and not metrics["left"]["requests"]
+    assert metrics["right"]["measurements"]["provider_input_tokens"]["value"] is None
+    assert "provider_input_tokens" not in metrics["deltas"] and "private result" not in measured.output
 
     pytest.importorskip("avui")
     from avui.backend import HeadlessBackend, HeadlessConfig
