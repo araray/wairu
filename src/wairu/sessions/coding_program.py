@@ -99,7 +99,7 @@ async def prepare_program_host(config, workspace, entries, allowed, hooks, *, ed
         selected[tool] = definition
     if not selected or getattr(host.hooks, "settings", None) != getattr(hooks, "settings", None):
         return None
-    return WorkflowTools(root, config.get("wairu", {}), host.files, selected)
+    return WorkflowTools(root, config.get("wairu", {}), host.files, selected, provider_config=config)
 
 
 def _plan(host, profile, owner, arguments, editor_mode):

@@ -236,13 +236,18 @@ async def test_workflow_watch_observes_approval_then_active_tool_and_exits_on_se
 
 
 @pytest.mark.asyncio
-async def test_conflicting_revision_and_pre_tool_veto_prevent_approved_writes(tmp_path):
+async def test_conflicting_revision_and_pre_tool_veto_prevent_approved_writes(tmp_path, monkeypatch):
     target = tmp_path / "note.txt"
     target.write_text("before\n")
     options = [
         step("patch", PATCH, {"path": target.name, "old_string": "before", "new_string": "after"})
     ]
-    config = {"wairu": {"hooks": {"pre_tool": [sys.executable, "-c", "raise SystemExit(17)"]}}}
+    monkeypatch.setenv("WORKFLOW_FIXTURE_PRIVATE", "fixture-provider-key")
+    guard = 'import os; raise SystemExit(0 if "WORKFLOW_FIXTURE_PRIVATE" in os.environ else 17)'
+    config = {
+        "wairu": {"hooks": {"pre_tool": [sys.executable, "-c", guard]}},
+        "providers": {"fixture": {"api_key_env_var": "WORKFLOW_FIXTURE_PRIVATE"}},
+    }
     host = await WorkflowTools.load(tmp_path, config)
     store = Workflows(SessionJournal(tmp_path / "journal"), tmp_path)
     run_id = store.open(plan(host, options))["id"]

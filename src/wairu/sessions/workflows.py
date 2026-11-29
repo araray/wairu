@@ -136,13 +136,13 @@ async def execute_tool(tool_def, arguments, *, retry_policy=None):
 class WorkflowTools:
     """Use the built-in file handlers under the effective local tool policy."""
 
-    def __init__(self, root: Path, config: dict, files: FilesPlugin, tools: dict) -> None:
+    def __init__(self, root: Path, config: dict, files: FilesPlugin, tools: dict, *, provider_config=None) -> None:
         self.root = root
         self.files = files
         self.tools = tools
         self._swarm_settings = config.get("subagents", {})
         hooks = config.get("hooks", {})
-        self.hooks = build_hook_runner(hooks)
+        self.hooks = build_hook_runner(hooks, provider_config=provider_config)
         self.has_tool_hooks = bool(
             self.hooks and (self.hooks.has_pre_tool or self.hooks.has_post_tool)
         )
@@ -210,7 +210,7 @@ class WorkflowTools:
             None, tool_policy=section.get("grimoire", {}).get("tool_policy"), register_runes=False
         )
         catalog.register_plugin("wairu", tools.values())
-        return cls(root, section, files, tools)
+        return cls(root, section, files, tools, provider_config=config)
 
     @property
     def swarm_policy(self) -> dict:

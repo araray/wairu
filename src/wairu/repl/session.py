@@ -2806,6 +2806,8 @@ class REPLSession:
 
     async def _activate_route_client(self, client, route: "RouteChoice") -> None:
         """Complete startup when a route explicitly selects a usable provider."""
+        if self._hook_runner is not None:
+            self._hook_runner.protect_provider_keys(getattr(client, "config", None))
         try:
             await self._init_plugins_and_dispatcher(client, route=route)
         except Exception:
@@ -3685,7 +3687,9 @@ class REPLSession:
                 wairu_section = self._config.get("wairu", {})
                 if isinstance(wairu_section, dict):
                     section = wairu_section.get("hooks", {})
-            self._hook_runner = build_hook_runner(section)
+            self._hook_runner = build_hook_runner(section, provider_config=self._config)
+            if self._hook_runner is not None:
+                self._hook_runner.protect_provider_keys(getattr(getattr(self, "_llmcore", None), "config", None))
         except Exception as e:
             logger.warning(f"Hook config skipped: {e}")
             self._hook_runner = None

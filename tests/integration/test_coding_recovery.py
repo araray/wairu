@@ -1444,18 +1444,36 @@ def test_recorded_tool_effects_join_their_own_journal_and_export_without_private
 def test_saved_tool_hooks_are_visible_without_a_trace(workspace, monkeypatch, denied):
     from wairu.cli.main import app
 
+    for name in ("OPENROUTER_API_KEY_NEW", "FIXTURE_PRIVATE_TOKEN"):
+        monkeypatch.setenv(name, "fixture-private-value")
+    monkeypatch.setenv("WAIRU_TEST_HOOK_ENV", "visible")
+    verify_environment = (
+        'test "${OPENROUTER_API_KEY_NEW+x}${FIXTURE_PRIVATE_TOKEN+x}:$WAIRU_TEST_HOOK_ENV" = ":visible" || exit 19; '
+    )
     timeout = "0.2" if denied else "2"
-    guard = 'if [ "$WAIRU_TOOL_NAME" = patch_file ]; then exec sleep 10; fi' if denied else "exit 0"
-    observer = "echo observer-private-output; exit 17"
+    guard = verify_environment + (
+        'if [ "$WAIRU_TOOL_NAME" = patch_file ]; then exec sleep 10; fi' if denied else "exit 0"
+    )
+    observer = verify_environment + "echo observer-private-output; exit 17"
+    startup = verify_environment + "touch startup-credentials-filtered"
     with (workspace / "fixture.toml").open("a") as config:
         config.write(
+            '\n[providers.router_fixture]\ntype="openrouter"\napi_key_env_var="FIXTURE_PRIVATE_TOKEN"\n'
             f'\n[wairu.hooks]\nrequire_pre_tool=true\ntimeout={timeout}\n'
+            f'session_start={json.dumps(["sh", "-c", startup])}\n'
             f'pre_tool={json.dumps(["sh", "-c", guard])}\npost_tool={json.dumps(["sh", "-c", observer])}\n'
+        )
+    with (workspace / "verify.py").open("a") as script:
+        script.write(
+            '\nimport os\n'
+            'assert not {"OPENROUTER_API_KEY_NEW", "FIXTURE_PRIVATE_TOKEN"} & os.environ.keys()\n'
+            'assert os.environ["WAIRU_TEST_HOOK_ENV"] == "visible"\n'
         )
     if denied:
         (workspace / "deny-patch").touch()
     code, completed, stderr = run_host(workspace, ["--record-turn", "-p", PROMPT])
     assert code == 0, (completed, stderr)
+    assert (workspace / "startup-credentials-filtered").is_file()
     assert (workspace / "answer.py").read_text() == f"value = {1 if denied else 2}\n"
     assert completed["response"] == ("Edit was denied." if denied else "Verified the edit.")
 
@@ -1467,6 +1485,7 @@ def test_saved_tool_hooks_are_visible_without_a_trace(workspace, monkeypatch, de
     watched = runner.invoke(app, ["turn", "watch", turn_id, "--once", "--json"])
     assert listed.exit_code == watched.exit_code == 0, (listed.output, watched.output)
     assert "observer-private-output" not in listed.stdout + watched.stdout
+    assert "fixture-private-value" not in listed.stdout + watched.stdout
     [patch] = [call for call in json.loads(listed.stdout)["calls"] if call["name"] == "patch_file"]
     guard = patch["hooks"][0]
     assert (guard["phase"], guard["state"], guard["allowed"], guard["exit_code"]) == (

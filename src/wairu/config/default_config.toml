@@ -368,6 +368,7 @@ git = true
 # (run directly). All hooks are optional; with no commands configured this
 # section does nothing. Each run is bounded by `timeout` seconds (default 10);
 # require_pre_tool makes a missing, unavailable, or timed-out guard deny the tool.
+# Known and configured provider keys are filtered from the hook environment.
 #
 # session_start — runs once at session init. Env: WAIRU_SESSION_ID.
 #                 Stdin: {"session_id": "..."} as JSON.

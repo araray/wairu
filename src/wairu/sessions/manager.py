@@ -577,7 +577,11 @@ class AutonomousSession:
         try:
             from wairu.sessions.hooks import build_hook_runner
 
-            self._hook_runner = build_hook_runner(self._wairu_config_section("hooks"))
+            self._hook_runner = build_hook_runner(
+                self._wairu_config_section("hooks"), provider_config=self._load_runtime_config(),
+            )
+            if self._hook_runner is not None:
+                self._hook_runner.protect_provider_keys(getattr(getattr(self, "_llmcore", None), "config", None))
         except Exception as e:
             logger.warning("Hook config skipped: %s", e)
             self._hook_runner = None

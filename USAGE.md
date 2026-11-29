@@ -10564,6 +10564,14 @@ observer is interrupted, recovery reuses the tool result and leaves the
 observer's recorded outcome unconfirmed. Hook commands, arguments and
 output stay out of the journal's hook records and native trace metadata.
 
+Lifecycle hooks, native shell tools, and native process jobs receive a
+filtered copy of the launcher environment. Wairu and llmcore can still
+use the provider keys. Their child processes omit known provider key
+variables, suffixed variants such as `OPENROUTER_API_KEY_NEW`, and custom
+variables named by `api_key_env_var` in their effective provider settings.
+Ordinary values such as `PATH` and the hook's `WAIRU_TOOL_NAME` remain
+available to the child.
+
 ## Configuration Reference
 
 CLI settings load from package defaults, `~/.config/wairu/config.toml`, and

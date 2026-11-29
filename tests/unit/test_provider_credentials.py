@@ -1,6 +1,7 @@
 """Provider onboarding handles credential values only on the private input and store path."""
 
 import json
+import os
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -503,6 +504,33 @@ async def test_key_menu_rejects_removal_after_the_destination_changed(vault, ses
         session, credentials.provider_key_menu(session, "kimi"), "remove",
     )
     assert list(vault.keys.values()) == ["first-key"]
+
+
+def test_provider_process_filters_keys_and_retains_unrelated_environment(monkeypatch):
+    selector = "LLMCORE_PROVIDERS__GATEWAY__API_KEY_ENV_VAR"
+    protected = {
+        "OPENROUTER_API_KEY": "default",
+        "OPENROUTER_API_KEY_NEW": "alternate",
+        "CHAT_SERVICE_PRIVATE": "profile",
+        "EMBEDDING_SERVICE_PRIVATE": "embedding",
+        "SEARCH_SERVICE_PRIVATE": "search",
+        "RUNTIME_GATEWAY_PRIVATE": "selected",
+        "LLMCORE_SEARCH_PROVIDERS__SERPER__API_KEY": "inline",
+        selector: "RUNTIME_GATEWAY_PRIVATE",
+    }
+    for key, value in protected.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("WAIRU_TEST_PUBLIC_ENV", "visible")
+    config = {
+        "providers": {"gateway": {"api_key_env_var": "CHAT_SERVICE_PRIVATE"}},
+        "embedding": {"openai": {"api_key_env_var": "EMBEDDING_SERVICE_PRIVATE"}},
+        "search_providers": {"serper": {"api_key_env_var": "SEARCH_SERVICE_PRIVATE"}},
+    }
+    client = SimpleNamespace(config=config)
+    filtered = credentials.provider_command_environment(client)
+    assert not protected.keys() & filtered.keys()
+    assert filtered["WAIRU_TEST_PUBLIC_ENV"] == "visible"
+    assert {key: os.environ[key] for key in protected} == protected
 
 
 def test_secret_tool_uses_only_stdin_for_key(monkeypatch):

@@ -416,7 +416,7 @@ def print_command(
         from wairu.sessions.hooks import build_hook_runner
 
         hooks_section = wairu_config.get("hooks", {}) if isinstance(wairu_config, dict) else {}
-        hook_runner = build_hook_runner(hooks_section)
+        hook_runner = build_hook_runner(hooks_section, provider_config=early_config)
     except Exception as e:
         logger.warning("Hook config skipped: %s", e)
         hook_runner = None
@@ -958,6 +958,10 @@ async def _run_headless(
 
     # F3: session_start fires once at init, matching the REPL/fly seams
     # (hook failures are logged inside the runner, never fatal).
+    from wairu.sessions.hooks import HookRunner
+
+    if isinstance(hooks, HookRunner):
+        hooks.protect_provider_keys(getattr(llmcore, "config", None))
     registry: Optional[Any] = None
     try:
         route_options = {}

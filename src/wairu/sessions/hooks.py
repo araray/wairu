@@ -34,7 +34,6 @@ import asyncio
 import json
 import logging
 import math
-import os
 from dataclasses import dataclass
 from time import monotonic_ns
 from typing import Any, Optional, Union
@@ -90,11 +89,12 @@ def _parse_command(section: dict[str, Any], key: str) -> Optional[HookCommand]:
     return None
 
 
-def build_hook_runner(section: Any) -> Optional["HookRunner"]:
+def build_hook_runner(section: Any, *, provider_config: Any = None) -> Optional["HookRunner"]:
     """Build a :class:`HookRunner` from a ``[wairu.hooks]`` section.
 
     Args:
         section: The raw config section (any type is tolerated).
+        provider_config: Effective provider config used to identify custom key variables.
 
     Returns:
         A runner when at least one hook is configured, else ``None``
@@ -116,7 +116,9 @@ def build_hook_runner(section: Any) -> Optional["HookRunner"]:
     )
     if not settings.any_configured:
         return None
-    return HookRunner(settings)
+    runner = HookRunner(settings)
+    runner.protect_provider_keys(provider_config)
+    return runner
 
 
 def _parse_timeout(section: dict[str, Any]) -> float:
@@ -172,6 +174,12 @@ class HookRunner:
 
     def __init__(self, settings: HookSettings) -> None:
         self._settings = settings
+        self._provider_key_names: set[str] = set()
+
+    def protect_provider_keys(self, config: Any) -> None:
+        from wairu.credentials import provider_command_key_names
+
+        self._provider_key_names.update(provider_command_key_names(config))
 
     @property
     def settings(self) -> HookSettings:
@@ -251,6 +259,7 @@ class HookRunner:
         env: dict[str, str],
         stdin_payload: Any,
     ) -> HookOutcome:
+        from wairu.credentials import provider_command_environment
         from wairu.sessions.local_process import run_local_command, shell_output_sink
 
         started = monotonic_ns()
@@ -259,8 +268,10 @@ class HookRunner:
         try:
             if command is not None:
                 payload = json.dumps(stdin_payload, default=str).encode("utf-8")
-                result = await run_local_command(command, timeout_seconds=self._settings.timeout, output_limit=0,
-                                                 env={**os.environ, **env}, stdin_data=payload)
+                result = await run_local_command(
+                    command, timeout_seconds=self._settings.timeout, output_limit=0,
+                    env={**provider_command_environment(key_names=self._provider_key_names), **env}, stdin_data=payload,
+                )
                 if result["timed_out"]:
                     outcome = "timeout"
                 else:
