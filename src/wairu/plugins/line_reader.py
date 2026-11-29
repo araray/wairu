@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import codecs
 import hashlib
+import json
+import re
 from collections import deque
 from os import fstat
 from pathlib import Path
@@ -274,3 +276,53 @@ def compact_line_page(page: dict) -> dict | None:
         **page, "lines": lines, "truncated": True, "compacted": True,
         "next_read": {**next_read, "max_chars": min(prior_cap, COMPACT_LINE_PAGE_CHARS)},
     }
+
+
+def line_page_handoff(content: str) -> dict | None:
+    """Keep bounded excerpts and runnable coordinates from a saved numbered page."""
+    try:
+        page = json.loads(content)
+    except ValueError:
+        return None
+    if not isinstance(page, dict) or "error" in page:
+        return None
+    path, revision, rows = (page.get(key) for key in ("path", "revision", "lines"))
+    first, column, total = page.get("offset"), page.get("column_offset", 0), page.get("total_lines")
+    if (
+        not isinstance(path, str) or not path.startswith("/")
+        or not isinstance(revision, str) or not re.fullmatch(r"sha256:[a-f0-9]{64}", revision)
+        or not isinstance(rows, list) or not rows
+        or not all(type(value) is int and 0 <= value < 2**53 for value in (first, column, total))
+        or not 1 <= first <= total - len(rows) + 1
+        or any(not isinstance(row, str) or not row.startswith(f"{number}|")
+               for number, row in enumerate(rows, start=first))
+        or type(page.get("truncated")) is not bool or page["truncated"] != ("next_read" in page)
+    ):
+        return None
+    result = {
+        "read_again": {"path": path, "offset": first, "limit": len(rows), "column_offset": column,
+                       "expected_revision": revision, "max_chars": sum(map(len, rows))},
+        "row_head": rows[0][:72],
+    }
+    if len(rows) > 1 or len(rows[0]) > 72:
+        result["row_tail"] = rows[-1][-72:]
+    if page["truncated"]:
+        cursor = page["next_read"]
+        if (
+            not isinstance(cursor, dict)
+            or cursor.keys() - {"path", "expected_revision", "offset", "limit", "column_offset", "max_chars"}
+            or cursor.get("path") != path or cursor.get("expected_revision") != revision
+            or not all(type(cursor.get(key)) is int and low <= cursor[key] < 2**53
+                       for key, low in (("offset", 1), ("limit", 1), ("column_offset", 0)))
+            or ("max_chars" in cursor and (type(cursor["max_chars"]) is not int
+                                          or not 0 < cursor["max_chars"] < 2**53))
+        ):
+            return None
+        result["next_read"] = cursor
+    try:
+        path.encode()
+        result["row_head"].encode()
+        result.get("row_tail", "").encode()
+    except UnicodeError:
+        return None
+    return result

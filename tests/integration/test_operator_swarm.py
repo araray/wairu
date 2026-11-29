@@ -721,6 +721,7 @@ main()
 def test_worker_rolling_compaction_recovers_the_published_cut(tmp_path, guarded):
     from benchmarks import replacement
 
+    from wairu.plugins.text_edits import file_revision
     from wairu.sessions.headless_compaction import WORKER_COMPACTION_EVENT
     from wairu.sessions.swarm_timeline import read_swarm_tool_receipt
 
@@ -731,6 +732,8 @@ def test_worker_rolling_compaction_recovers_the_published_cut(tmp_path, guarded)
     (workspace / "current.txt").write_text("current evidence\n")
     task = "Inspect both evidence files."
     follow_task = "Check the source again using fresh line reads."
+    read_again = {"path": str(workspace / "old.txt"), "offset": 1, "limit": 1, "column_offset": 0,
+                  "max_chars": len(old_line) + 2, "expected_revision": file_revision(workspace / "old.txt")}
 
     class Review(DirectReviews):
         following = False
@@ -746,6 +749,9 @@ def test_worker_rolling_compaction_recovers_the_published_cut(tmp_path, guarded)
                 self.handoff, = [row["content"] for row in messages if row["role"] == "assistant"
                                  and (row["content"] or "").startswith("Handoff from settled conversation history")]
                 assert old_line not in self.handoff and '"result_for":"old-read"' in self.handoff
+                excerpts = [json.loads(line) for line in self.handoff.splitlines() if line.startswith("{")]
+                [quote] = [record for record in excerpts if record.get("result_for") == "old-read"]
+                assert quote["read_again"] == read_again and "next_read" not in quote
                 return "Verified the two evidence files. GOAL_COMPLETE"
             if feedback := replacement.native_feedback(messages, "old-read"):
                 assert json.loads(feedback[-1][1])["lines"] == ["1|" + old_line]
@@ -760,6 +766,9 @@ def test_worker_rolling_compaction_recovers_the_published_cut(tmp_path, guarded)
                 assert not replacement.native_feedback(messages, "follow-large")
                 assert handoff.startswith(self.original_handoff + "\n\n")
                 assert '"result_for":"follow-large"' in handoff
+                excerpts = [json.loads(line) for line in handoff.splitlines() if line.startswith("{")]
+                [quote] = [record for record in excerpts if record.get("result_for") == "follow-large"]
+                assert quote["read_again"] == read_again
                 assert "Original worker assignment:\n" in messages[-1]["content"]
                 assert follow_task in messages[-1]["content"]
                 return "Verified the sources again. GOAL_COMPLETE"

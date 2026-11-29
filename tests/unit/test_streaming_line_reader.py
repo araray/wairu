@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import io
+import json
 import os
 import threading
 import tracemalloc
@@ -108,8 +109,16 @@ async def test_per_call_character_cap_carries_through_a_revision_bound_continuat
     assert (await reader.read_file_lines(name, max_chars=0)) == (await reader.read_file_lines(name))
     assert (await reader.read_file_lines(name, max_chars=-1))["error"] == "max_chars must be a nonnegative integer."
 
+    quote = line_reader.line_page_handoff(json.dumps(next_page))
+    assert quote["read_again"]["column_offset"] == 3 and quote["read_again"]["max_chars"] == 5
+    assert (await reader.read_file_lines(**quote["read_again"]))["lines"] == next_page["lines"]
+    assert quote["next_read"] == next_page["next_read"]
+    malformed = {**next_page, "next_read": {**next_page["next_read"], "expected_revision": "stale"}}
+    assert line_reader.line_page_handoff(json.dumps(malformed)) is None
+
     path.write_text("replacement", encoding="utf-8")
     assert "revision changed" in (await reader.read_file_lines(**next_page["next_read"]))["error"]
+    assert "revision changed" in (await reader.read_file_lines(**quote["read_again"]))["error"]
 
 
 async def test_compact_file_page_preserves_row_and_original_clip_boundaries(reader, tmp_path):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from wairu.sessions.automatic_compaction import compaction_policy
+from wairu.sessions.headless_compaction import ROLLING_READ_EVIDENCE
 
 HISTORICAL_EVIDENCE = 1
 
@@ -23,7 +24,11 @@ def _base_policy(settings):
 
 def worker_compaction_policy(settings):
     policy = _base_policy(settings)
-    return {**policy, "history_evidence": HISTORICAL_EVIDENCE} if policy else None
+    if policy is None:
+        return None
+    if "rolling_threshold_tokens" in policy:
+        policy["rolling_read_evidence"] = ROLLING_READ_EVIDENCE
+    return {**policy, "history_evidence": HISTORICAL_EVIDENCE}
 
 
 def validate_worker_compaction_policy(policy):
@@ -31,6 +36,11 @@ def validate_worker_compaction_policy(policy):
         raise ValueError("Invalid recorded swarm compaction policy")
     base = dict(policy)
     version = base.pop("history_evidence", HISTORICAL_EVIDENCE)
+    if "rolling_read_evidence" in base:
+        read_version = base.pop("rolling_read_evidence")
+        if (type(read_version) is not int or read_version != ROLLING_READ_EVIDENCE
+                or "rolling_threshold_tokens" not in base):
+            raise ValueError("Invalid recorded swarm rolling read policy")
     if type(version) is not int or version != HISTORICAL_EVIDENCE or _base_policy(base) != base:
         raise ValueError("Invalid recorded swarm compaction policy")
     return policy

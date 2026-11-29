@@ -149,7 +149,8 @@ def _review_state(db, turn, *, admission=None):
     return _event(db, turn.workspace, turn.parent, source_session)
 
 
-def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, worker_evidence=False, native_calls=False):
+def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512,
+                     worker_evidence=False, native_calls=False, line_evidence=False):
     lines = [
         "Handoff from settled conversation history.",
         "Each JSON line quotes a saved message by occurrence. Some assistant and tool text is abbreviated.",
@@ -157,23 +158,39 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, wor
     if worker_evidence:
         lines.append(WORKER_EVIDENCE)
     excerpts = []
+    calls_in_group = {}
     remaining = byte_limit - len("\n".join(lines).encode())
+    included_read = False
     for message in sources:
         content = message.content
         if message.role == "user" and len(content) > remaining:
             raise ValueError("The extract exceeds the handoff limit. Keep more recent messages.")
         quote = {"source": message.id, "role": message.role}
+        read_page = None
         if native_calls:
             calls = message.tool_calls or message.metadata.get("tool_calls")
-            if message.role == "assistant" and calls:
-                from llmcore.context.tool_feedback import response_tool_calls
+            if message.role == "assistant":
+                calls_in_group = {}
+                if calls:
+                    from llmcore.context.tool_feedback import response_tool_calls
 
-                normalized = response_tool_calls({"message": {"tool_calls": calls}})
-                if normalized:
-                    quote["calls"] = [{"id": call["id"], "name": call["function"]["name"]} for call in normalized]
+                    normalized = response_tool_calls({"message": {"tool_calls": calls}})
+                    if normalized:
+                        quote["calls"] = [{"id": call["id"], "name": call["function"]["name"]} for call in normalized]
+                        if line_evidence:
+                            calls_in_group = {call["id"]: call["name"] for call in quote["calls"]}
             elif message.role == "tool" and (call_id := message.tool_call_id or message.metadata.get("tool_call_id")):
                 quote["result_for"] = call_id
-        if message.role != "user" and len(content) > head_chars + tail_chars:
+                if calls_in_group.pop(call_id, None) == "read_file_lines" and len(content) > head_chars + tail_chars:
+                    from wairu.plugins.line_reader import line_page_handoff
+
+                    read_page = line_page_handoff(content)
+            else:
+                calls_in_group = {}
+        if read_page and len(json_line(read_page).encode()) < len(content.encode()):
+            quote.update(read_page)
+            included_read = True
+        elif message.role != "user" and len(content) > head_chars + tail_chars:
             quote.update(head=content[:head_chars], tail=content[-tail_chars:],
                          omitted_chars=len(content) - head_chars - tail_chars)
         else:
@@ -184,6 +201,14 @@ def _literal_extract(sources, byte_limit, *, head_chars=256, tail_chars=512, wor
             raise ValueError("The extract exceeds the handoff limit. Keep more recent messages.")
         lines.append(line)
         excerpts.append(quote)
+    if included_read:
+        notice = (
+            "read_again and next_read quote historical read_file_lines arguments. "
+            "Use current tool grants and verify the expected revision before relying on the excerpts."
+        )
+        if remaining < 1 + len(notice.encode()):
+            raise ValueError("The extract exceeds the handoff limit. Keep more recent messages.")
+        lines.insert(2 + worker_evidence, notice)
     return "\n".join(lines), excerpts
 
 

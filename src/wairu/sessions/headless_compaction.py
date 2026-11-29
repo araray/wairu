@@ -7,6 +7,7 @@ HEADLESS_COMPACTION_EVENT = "context.headless_compacted"
 WORKER_COMPACTION_EVENT = "context.worker_compacted"
 ROLLING_COMPACTION_EVENTS = (HEADLESS_COMPACTION_EVENT, WORKER_COMPACTION_EVENT)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+ROLLING_READ_EVIDENCE = 1
 
 
 def headless_compaction_policy(settings):
@@ -15,21 +16,30 @@ def headless_compaction_policy(settings):
     from wairu.sessions.coding_handoff import DEFAULT_KEEP_RECENT
 
     policy = {"threshold_tokens": settings["headless_threshold_tokens"],
-              "keep_recent": settings.get("keep_recent", DEFAULT_KEEP_RECENT)}
+              "keep_recent": settings.get("keep_recent", DEFAULT_KEEP_RECENT),
+              "rolling_read_evidence": ROLLING_READ_EVIDENCE}
     if not valid_headless_compaction_policy(policy):
         raise ValueError("Headless compaction needs a positive token threshold and a positive keep_recent")
     return policy
 
 
 def valid_headless_compaction_policy(policy):
-    return (isinstance(policy, dict) and policy.keys() == {"threshold_tokens", "keep_recent"}
-            and all(type(value) is int and 0 < value < 2**53 for value in policy.values()))
+    if not isinstance(policy, dict):
+        return False
+    base = dict(policy)
+    version = base.pop("rolling_read_evidence", ROLLING_READ_EVIDENCE)
+    return (type(version) is int and version == ROLLING_READ_EVIDENCE
+            and base.keys() == {"threshold_tokens", "keep_recent"}
+            and all(type(value) is int and 0 < value < 2**53 for value in base.values()))
 
 
 def worker_rolling_policy(opened):
     policy = opened.get("compaction") or {}
     if "rolling_threshold_tokens" in policy:
-        return {"threshold_tokens": policy["rolling_threshold_tokens"], "keep_recent": policy["keep_recent"]}
+        return {
+            "threshold_tokens": policy["rolling_threshold_tokens"], "keep_recent": policy["keep_recent"],
+            **({"rolling_read_evidence": policy["rolling_read_evidence"]} if "rolling_read_evidence" in policy else {}),
+        }
     return None
 
 
@@ -151,23 +161,27 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     threshold = policy["threshold_tokens"]
     if before < threshold:
         return None
-    try:
-        prefix = base.text + "\n\n" if base else ""
-        text, _ = await asyncio.to_thread(
-            _literal_extract, covered[len(base.source_message_ids):] if base else covered,
-            MAX_HANDOFF_BYTES - len(prefix.encode()), head_chars=96, tail_chars=192, native_calls=True,
-            worker_evidence=worker,
-        )
-        cut = {"source_ids": ids, "source_digest": history_handoff_digest(covered), "text": prefix + text}
-        if worker:
-            cut["retain_assignment"] = retain_assignment
-        candidate = resolve_history_handoff(session, _handoff(cut))
-    except (ValueError, ContextError):
-        return None
-    after = await counter.count_message_tokens([
-        *messages[:candidate.start], candidate.message, *messages[candidate.end:], *feedback,
-        Message(role=Role.USER, content=f"{after_guidance}\n\n{request}" if after_guidance else request),
-    ])
-    if after >= before:
-        return None
-    return {**cut, "outcome": "compacted", "watermark_tokens": threshold, "before_tokens": before, "after_tokens": after}
+    prefix = base.text + "\n\n" if base else ""
+    sources = covered[len(base.source_message_ids):] if base else covered
+    digest = history_handoff_digest(covered)
+    formats = (True, False) if "rolling_read_evidence" in policy else (False,)
+    for line_evidence in formats:
+        try:
+            text, _ = await asyncio.to_thread(
+                _literal_extract, sources, MAX_HANDOFF_BYTES - len(prefix.encode()),
+                head_chars=96, tail_chars=192, native_calls=True, worker_evidence=worker, line_evidence=line_evidence,
+            )
+            cut = {"source_ids": ids, "source_digest": digest, "text": prefix + text}
+            if worker:
+                cut["retain_assignment"] = retain_assignment
+            candidate = resolve_history_handoff(session, _handoff(cut))
+        except (ValueError, ContextError):
+            continue
+        after = await counter.count_message_tokens([
+            *messages[:candidate.start], candidate.message, *messages[candidate.end:], *feedback,
+            Message(role=Role.USER, content=f"{after_guidance}\n\n{request}" if after_guidance else request),
+        ])
+        if after < before:
+            return {**cut, "outcome": "compacted", "watermark_tokens": threshold,
+                    "before_tokens": before, "after_tokens": after}
+    return None

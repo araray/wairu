@@ -281,7 +281,8 @@ print_cmd.offload_shell_feedback_from_config = lambda _: True
 
 
 @pytest.mark.parametrize("reactive", [False, True], ids=["proactive", "combined"])
-def test_installed_headless_compaction_reuses_a_cut_saved_before_dispatch(tmp_path, reactive):
+@pytest.mark.parametrize("numbered", [False, True], ids=["shell", "numbered"])
+def test_installed_headless_compaction_reuses_a_cut_saved_before_dispatch(tmp_path, reactive, numbered):
     from benchmarks import replacement as fixture
     from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT
     from wairu.sessions.journal import SessionJournal
@@ -295,6 +296,8 @@ def test_installed_headless_compaction_reuses_a_cut_saved_before_dispatch(tmp_pa
     (workspace / "second.txt").write_text("current evidence 2\n")
     task = "Verify both evidence files and report the results."
     old_output = "large old feedback " * 900
+    (workspace / "previous.txt").write_text(old_output[:10_005] + "\ncurrent evidence 2\n")
+    old_call = "old-lines" if numbered else "old-shell"
     crash = """
 import os
 from wairu.cli.main import main
@@ -316,6 +319,7 @@ main()
             self.lock = Lock()
             self.requests, self.failures = [], []
             self.handoff = None
+            self.old_page = None
 
         def answer(self, body):
             messages = body["messages"]
@@ -326,17 +330,37 @@ main()
                 return "Verified both evidence files."
             if feedback := fixture.native_feedback(messages, "first-read"):
                 assert "current evidence 1" in feedback[-1][1]
-                assert not fixture.native_feedback(messages, "old-shell")
+                assert not fixture.native_feedback(messages, old_call)
                 self.handoff, = [message["content"] for message in messages if message["role"] == "assistant"
                                  and (message.get("content") or "").startswith("Handoff from settled conversation history")]
-                assert 'omitted_chars' in self.handoff and len(self.handoff) < len(old_output) / 2
+                assert len(self.handoff) < len(old_output) / 2
                 excerpts = [json.loads(line) for line in self.handoff.splitlines() if line.startswith("{")]
+                if numbered:
+                    quote, = [record for record in excerpts if record.get("result_for") == old_call]
+                    old_page = self.old_page
+                    assert quote["read_again"] == {
+                        "path": old_page["path"], "expected_revision": old_page["revision"],
+                        "offset": 1, "limit": 1, "column_offset": 7, "max_chars": 10_000,
+                    }
+                    assert quote["row_head"].startswith("1|") and quote["row_tail"] == old_page["lines"][0][-72:]
+                    assert quote["next_read"] == old_page["next_read"]
+                    return "second-read", "read_file_lines", quote["next_read"]
+                assert "omitted_chars" in self.handoff
                 assert any(quote.get("calls") == [{"id": "old-shell", "name": "run_command"}] for quote in excerpts)
                 assert any(quote.get("result_for") == "old-shell" for quote in excerpts)
                 return "second-read", "read_file_lines", {"path": "second.txt"}
-            if feedback := fixture.native_feedback(messages, "old-shell"):
-                assert old_output[:8000] in feedback[-1][1]
+            if feedback := fixture.native_feedback(messages, old_call):
+                if numbered:
+                    self.old_page = json.loads(feedback[-1][1])
+                    assert self.old_page["lines"] == ["1|" + old_output[7:10_005]]
+                    assert self.old_page["next_read"]["offset"] == 2
+                else:
+                    assert old_output[:8000] in feedback[-1][1]
                 return "first-read", "read_file_lines", {"path": "first.txt"}
+            if numbered:
+                return old_call, "read_file_lines", {
+                    "path": "previous.txt", "column_offset": 7, "limit": 2, "max_chars": 10_000,
+                }
             return "old-shell", "run_command", {
                 "command": shlex.join([sys.executable, "-c", "print('large old feedback ' * 900)"]),
             }
@@ -373,6 +397,7 @@ main()
 
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         rows = list(journal.replay(str(workspace), "coding", cut["turn_id"]))
+        assert rows[0]["body"]["headless_compaction"]["rolling_read_evidence"] == 1
         assert [row["seq"] for row in rows if row["kind"] == HEADLESS_COMPACTION_EVENT] == [cut["at"]]
         assert [row["body"].get("pressure_sequence") for row in rows if row["kind"] == "attempt.started"] == [
             None, None, cut["at"], cut["at"],
