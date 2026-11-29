@@ -7,6 +7,7 @@ from uuid import UUID
 from wairu.sessions.coding_receipts import CodingReceipts
 from wairu.sessions.journal import UninitializedJournal, contract_digest, default_journal
 from wairu.sessions.tool_outcomes import TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED, shell_detached, tool_outcome_ok
+from wairu.sessions.tool_stall import ToolStallFrames, tool_stall_steps
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 
 _CALL_WINDOW = 20
@@ -95,14 +96,26 @@ def inspect_trace_loops(*, turn_id=None, path=None, conversation=None) -> dict:
     except (FileNotFoundError, UninitializedJournal):
         raise ValueError("No recorded coding turn in this workspace") from None
     coverage, patterns, truncated = _scan_repeats(turn)
-    stop = turn.tool_stall
     return {
         "schema": "wairu.trace.loops.v1", "turn_id": turn.id, "journal_tail": turn.tail,
         "state": "archived" if turn.archived else "cancelled" if turn.cancelled else "closed" if turn.closed else "open",
         "coverage": coverage, "patterns_truncated": truncated, "repeats": patterns,
-        "stop": ({key: stop[key] for key in ("step", "sequence", "reason", "cycle_length") if key in stop}
-                 if stop else None),
+        "stop": _saved_stall(turn),
     }
+
+
+def _saved_stall(turn):
+    if not (stop := turn.tool_stall):
+        return None
+    projection = ToolStallFrames()
+    for step in tool_stall_steps(stop):
+        proposal = turn.steps[step]
+        projection.proposal(step, turn.step_sequences[step], proposal.get("attempt_sequence"), len(proposal["calls"]))
+        keys = (turn.call_key(step, call["id"]) for call in proposal["calls"])
+        for key in sorted(keys, key=turn.result_sequences.__getitem__):
+            receipt = turn.results[key]
+            projection.result(step, turn.result_sequences[key], receipt["result"], receipt["executed"])
+    return {"sequence": stop["sequence"], **projection.stop(stop, stop["sequence"])}
 
 
 def format_trace_loops(report):
@@ -116,6 +129,16 @@ def format_trace_loops(report):
         elif stop.get("reason") == TOOL_READ_STALLED:
             outcome = "unchanged local reads"
         lines.append(f"Wairu stopped after {outcome} · step {stop['step']} · receipt #{stop['sequence']}")
+        for round_ in stop["rounds"]:
+            results = []
+            for result in round_["results"]:
+                status = result.get("error_code") or ("ok" if result["ok"] else "failed" if result["executed"] else "skipped")
+                if "exit_code" in result:
+                    status = f"exit {result['exit_code']}"
+                results.append(f"{result['name']} #{result['at']} ({status})")
+            if omitted := round_["result_count"] - len(results):
+                results.append(f"{omitted} more results")
+            lines.append(f"  Step {round_['step']} · proposal #{round_['proposal_at']} · " + ", ".join(results))
     for repeat in report["repeats"]:
         calls = repeat["calls"]
         positions = ", ".join(f"{call['step']}.{call['invocation']} (#{call['result_sequence']})" for call in calls)

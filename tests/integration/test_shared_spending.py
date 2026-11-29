@@ -4091,7 +4091,12 @@ async def test_recorded_swarm_worker_runs_reads_in_parallel_and_recovers(
         await client.close()
 
 
-async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_routes):
+@pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "recorded"])
+async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_routes, guarded):
+    from io import StringIO
+
+    from wairu.cli.headless_jsonl import HeadlessJsonl
+
     config, calls = pinned_routes
 
     async def respond(payload, default):
@@ -4110,17 +4115,32 @@ async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_r
         }]}
 
     calls.scripted_reply = respond
+    calls.stream_workers = guarded
     budget = create("0.0005")
     client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
     try:
         swarm = await make_guarded_swarm(config, client, default_journal(), budget, "stalled-worker", "deepseek", 1)
         swarm.dispatcher.coding_loop = True
-        swarm.set_enabled(True, budget_id=budget, routes=[DEEP, KIMI])
+        swarm.set_enabled(True, budget_id=budget, routes=[DEEP, KIMI], guarded_streams=guarded)
+        output = StringIO()
+        swarm._on_worker_receipt = HeadlessJsonl(output).worker_receipt
         result = await swarm.run("inspect", "Inspect {{item}}", ["one", "two"], member_models=[DEEP, KIMI])
         assert "members" in result, result
         member, sibling = result["members"]
         assert not member["ok"] and member["error"] == "repeated_tool_failure" and sibling["ok"], result
         assert member["tools_used"] == ["read_file_lines"] * 2 and len(calls) == 4
+        frames = [json.loads(line) for line in output.getvalue().splitlines()]
+        if not guarded:
+            assert not frames
+            return
+        [stall] = [row for row in frames if row["type"] == "swarm.tools.stalled"]
+        assert stall["ordinal"] == 1 and stall["reason"] == "repeated_tool_failure"
+        [synthesis] = [row for row in frames if "tool_stall_at" in row]
+        assert synthesis["worker_turn_id"] == stall["worker_turn_id"] and synthesis["tool_stall_at"] == stall["at"]
+        receipts = [row for row in frames if row["type"] == "swarm.tool.settled"
+                    and row["worker_turn_id"] == stall["worker_turn_id"]]
+        assert [round_["results"][0]["at"] for round_ in stall["rounds"]] == [row["at"] for row in receipts]
+        assert "missing.py" not in json.dumps(stall)
     finally:
         await client.close()
 

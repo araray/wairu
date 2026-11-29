@@ -28,6 +28,7 @@ from wairu.sessions.tool_outcomes import (
     tool_outcome_ok,
     tool_outcome_status,
 )
+from wairu.sessions.tool_stall import ToolStallFrames
 from wairu.sessions.trace_context import context_pressure_fields
 from wairu.sessions.turn_pausing import EXIT_HEADLESS_PAUSED
 
@@ -148,6 +149,7 @@ class HeadlessJsonl:
         self.attempt = None
         self.visible = VisibleResponse()
         self._worker_requests = {}
+        self._worker_stalls = {}
         self.coding_frames = CodingFrames(self.emit)
 
     def emit(self, kind, **fields):
@@ -297,19 +299,32 @@ class HeadlessJsonl:
         step = body.get("step")
         key = (turn_id, step)
         attempt_at = body.get("attempt_sequence") or self._worker_requests.get(key)
+        stall = self._worker_stalls.get(turn_id)
         if kind == "turn.opened":
+            self._worker_stalls[turn_id] = ToolStallFrames()
             self.emit("swarm.turn.opened", **origin)
+        elif kind == "turn.closed":
+            self._worker_stalls.pop(turn_id, None)
         elif kind == "context.pressure":
             self.emit("swarm.context.pressure", **origin, **context_pressure_fields(body))
         elif kind == "attempt.started":
             self._worker_requests[key] = at
-            self.emit("swarm.model.started", step=step, **origin, **_context_links(body))
+            self.emit("swarm.model.started", step=step, **origin, **_context_links(body),
+                      **(stall.synthesis(step) if stall else {}))
+        elif kind == "tools.stalled":
+            if stall is None:
+                stall = self._worker_stalls[turn_id] = ToolStallFrames()
+            self.emit("swarm.tools.stalled", **origin, **stall.stop(body, at))
         elif kind == "attempt.not_sent":
             self.emit("swarm.model.preflight_refused", step=step, attempt_at=attempt_at, **origin, **{
                 name: body[name] for name in ("required_input_tokens", "available_input_tokens", "context_source")
                 if name in body
             })
         elif kind in {"attempt.settled", "attempt.reconciled"}:
+            if stall is None and body["calls"]:
+                stall = self._worker_stalls[turn_id] = ToolStallFrames()
+            if stall:
+                stall.proposal(step, at, attempt_at, len(body["calls"]))
             self.emit("swarm.model.settled", step=step, attempt_at=attempt_at, recovered=kind == "attempt.reconciled",
                       **origin, **_observations(body, "worker_context_observation"))
             for call in body["calls"]:
@@ -321,6 +336,8 @@ class HeadlessJsonl:
             self.emit("swarm.tool.started", step=step, call_id=body["call_id"], **origin)
         elif kind == "tool.result":
             result = body["result"]
+            if stall:
+                stall.result(step, at, result, body["executed"])
             self.emit("swarm.tool.settled", step=step, call_id=result["call_id"], name=result["tool_name"],
                       executed=body["executed"], ok=tool_outcome_ok(result["tool_name"], result), **origin,
                       **tool_error_summary(result), **recorded_shell_usage(body))
@@ -356,6 +373,7 @@ class CodingFrames:
         self.emit = emit
         self._legacy_steps = {}
         self._request_starts = {}
+        self._tool_stall = ToolStallFrames()
         self._pin_task = False
         self._headless_review = False
         self._headless_questions = False
@@ -381,13 +399,13 @@ class CodingFrames:
             self.emit("program.admitted", available=profile is not None, bindings=profile["bindings"] if profile else [],
                       **origin)
         elif kind == "tools.stalled":
-            self.emit(kind, step=body["step"], **origin,
-                      **{key: body[key] for key in ("reason", "cycle_length") if key in body})
+            self.emit(kind, **origin, **self._tool_stall.stop(body, at))
         elif kind == "response.repair_requested":
             self.emit(kind, step=body["step"], reason=body["reason"], **origin)
         elif kind == "attempt.started":
             self._request_starts[body["step"]] = at
             self.emit("model.started", step=body["step"], **origin, **_context_links(body),
+                      **self._tool_stall.synthesis(body["step"]),
                       **({"steering_count": len(body["steering"])} if body.get("steering") else {}),
                       **({"task_pinned": True} if self._pin_task and body["step"] > 0 else {}))
         elif kind in ("context.pressure", HEADLESS_COMPACTION_EVENT):
@@ -425,15 +443,17 @@ class CodingFrames:
                       **({"attempt_at": body["attempt_sequence"]} if "attempt_sequence" in body else {}))
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             step = body["step"]
+            link = self._request_link(body)
+            self._tool_stall.proposal(step, at, link.get("attempt_at"), len(body["calls"]))
             self.emit("model.settled", step=step, recovered=kind == "attempt.reconciled",
                       **({"truncated_tool_stream": True} if body.get("truncated_tool_stream") else {}),
-                      **origin, **self._request_link(body), **_observations(body, "context_observation" if "context_observation" in body else "headless_context_observation"))
+                      **origin, **link, **_observations(body, "context_observation" if "context_observation" in body else "headless_context_observation"))
             if rejected := body.get("tool_rejection"):
                 self.emit("tools.rejected", step=step, **rejected, **origin)
             for call in body["calls"]:
                 self._legacy_steps[call["id"]] = step
                 self.emit("tool.proposed", step=step, call_id=call["id"], name=call["name"],
-                          **origin, **self._request_link(body))
+                          **origin, **link)
         elif kind == "approval.requested":
             self.emit("tool.approval_requested", step=self._step(body, body["call_id"]), call_id=body["call_id"], **origin,
                       **({"request_id": body["request_id"]} if self._headless_review else {}))
@@ -478,7 +498,9 @@ class CodingFrames:
             self.emit(event, step=body["step"], call_id=body["call_id"], phase=phase, **origin, **fields)
         elif kind == "tool.result":
             result = body["result"]
-            self.emit("tool.settled", step=self._step(body, result["call_id"]), call_id=result["call_id"],
+            step = self._step(body, result["call_id"])
+            self._tool_stall.result(step, at, result, body["executed"])
+            self.emit("tool.settled", step=step, call_id=result["call_id"],
                       name=result["tool_name"], executed=body["executed"],
                       ok=tool_outcome_ok(result["tool_name"], result), **origin,
                       **tool_error_summary(result),

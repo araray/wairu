@@ -4132,8 +4132,10 @@ wairu trace loops capture.jsonl
 ```
 
 The report verifies the turn's journal receipts, so it covers recorded work
-across restarts and works without a capture file. It shows the saved stop
-receipt when Wairu halted after identical failed rounds or unchanged local reads. For advisory
+across restarts and works without a capture file. A saved stop lists the
+proposal and result receipts for the rounds that caused it. These receipts
+also appear in `wairu turn watch TURN_ID --json` and recorded headless JSONL. The
+following synthesis request points to the stop through `tool_stall_at`. For advisory
 patterns, it reports equal tool inputs and outcomes across at least three
 model steps within 20 proposals. Steering and a missing tool result start a
 new window. Completed shell commands compare by their outcome without local

@@ -363,6 +363,14 @@ def format_watch_record(record):
             label += " · " + ("ok" if event["ok"] else "failed" if event["executed"] else "skipped")
         elif "approved" in event:
             label += " · " + ("allowed" if event["approved"] else "denied")
+        if error := event.get("error_code"):
+            label += f" · {error}"
+        if event["type"] == "tools.stalled":
+            label += " · " + event["reason"].replace("_", " ")
+            if rounds := event["rounds"]:
+                label += " · proposals " + ", ".join(f"#{round_['proposal_at']}" for round_ in rounds)
+        if stall := event.get("tool_stall_at"):
+            label += f" · synthesis after tool stop #{stall}"
         if event.get("exit_code") is not None:
             label += f" · exit {event['exit_code']}"
         if usage := event.get("resource_usage"):

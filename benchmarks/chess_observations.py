@@ -222,6 +222,7 @@ def _provider_activity(trace, marks, retention):
 
 def report_activity(frames, trace=None, starts=(), *, retention=None):
     requests, tool_calls, context_events = {}, [], []
+    tool_stalls = {}
     current_calls = {}
     for frame in frames:
         kind = frame["type"].removeprefix("swarm.")
@@ -230,6 +231,11 @@ def report_activity(frames, trace=None, starts=(), *, retention=None):
             context_events.append(frame)
         if kind == "model.started":
             requests[turn, frame["at"]] = {"start": frame, "provider_attempts": [], "tool_calls": []}
+            if stall := tool_stalls.get((turn, frame.get("tool_stall_at"))):
+                if frame["step"] == stall["stop"]["step"] + 1:
+                    stall["synthesis_attempts"].append(frame["at"])
+        elif kind == "tools.stalled":
+            tool_stalls[turn, frame["at"]] = {"stop": frame, "synthesis_attempts": []}
         elif kind in _CONTEXT_OUTCOMES:
             if request := requests.get((turn, frame.get("attempt_at"))):
                 step = request["start"]["step"]
@@ -292,6 +298,7 @@ def report_activity(frames, trace=None, starts=(), *, retention=None):
         "model_requests": list(requests.values()),
         "unlinked_provider_attempts": unlinked,
         "context_events": context_events,
+        "tool_stalls": list(tool_stalls.values()),
         "tool_calls": tool_calls,
         "live_tool_outcomes": dict(tool_outcomes),
     }
@@ -337,7 +344,7 @@ def _recorded_trial_activity(db, journal, workspace, turn_id, through):
         for frame in projector.consume(row)
     )
     report = report_activity(frames)
-    return {**{key: report[key] for key in ("model_requests", "context_events", "tool_calls")},
+    return {**{key: report[key] for key in ("model_requests", "context_events", "tool_calls", "tool_stalls")},
             "tool_outcomes": report["live_tool_outcomes"]}
 
 
@@ -521,6 +528,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
         "tools": usage["tool_activity"]["by_tool"], "slowest_tool_effect": slowest_tool,
         "tool_failures": [{"name": name, "error_code": code, "exit_code": exit_code, "count": count}
                           for (name, code, exit_code), count in tool_failures.most_common()],
+        "tool_stalls": activity["tool_stalls"],
         **({"task_list": usage["task_list"]} if "task_list" in usage else {}),
         "request_transitions": usage["request_transitions"], "provider_latency": usage["provider_latency"],
         "tool_hooks": {"outcomes_by_phase": {phase: dict(counts) for phase, counts in hook_counts.items()},

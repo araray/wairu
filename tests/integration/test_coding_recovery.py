@@ -915,7 +915,11 @@ def test_empty_capped_synthesis_redrafts_once_after_restart(workspace, answer):
 
 
 @pytest.mark.parametrize("cut", ["before-tool-stall", "tools.stalled"])
-def test_repeated_failed_rounds_survive_a_kill_and_report_a_stalled_turn(workspace, cut):
+def test_repeated_failed_rounds_survive_a_kill_and_report_a_stalled_turn(workspace, cut, monkeypatch):
+    from benchmarks.chess_observations import report_activity
+    from wairu.cli.turn_watch import format_watch_record, watch_turn
+    from wairu.sessions.trace_loops import format_trace_loops, inspect_trace_loops
+
     (workspace / "repeat-failure").touch()
     turn = interrupted(workspace, cut)
     assert (turn.tool_stall or {}).get("step") == (1 if cut == "tools.stalled" else None)
@@ -943,6 +947,32 @@ main()
     assert frames[-1]["status"] == "stalled"
     [boundary] = [frame for frame in frames if frame["type"] == "tools.stalled"]
     assert boundary["step"] == 1 and boundary["replayed"] is (cut == "tools.stalled")
+    assert boundary["reason"] == "repeated_tool_failure"
+    [synthesis] = [frame for frame in frames if frame["type"] == "model.started" and frame["step"] == 2]
+    assert synthesis["tool_stall_at"] == boundary["at"]
+    proposals = [row for row in frames if row["type"] == "tool.proposed"]
+    results = [row for row in frames if row["type"] == "tool.settled"]
+    assert len(boundary["rounds"]) == 2
+    for round_, proposal, result in zip(boundary["rounds"], proposals, results, strict=True):
+        assert (round_["proposal_at"], round_["attempt_at"], round_["step"]) == (
+            proposal["at"], proposal["attempt_at"], proposal["step"],
+        )
+        assert round_["result_count"] == round_["call_count"] == 1
+        assert round_["results"] == [{"at": result["at"], "name": "read_file_lines", "ok": False, "executed": True}]
+    assert report_activity(frames)["tool_stalls"] == [{"stop": boundary, "synthesis_attempts": [synthesis["at"]]}]
+
+    watch = []
+    watch_turn(turn.journal, str(workspace), turn.id, watch.append, after=proposals[-1]["at"], once=True)
+    watched = next(row for row in watch if row.get("sequence") == boundary["at"])
+    [stall] = watched["events"]
+    assert stall["rounds"] == boundary["rounds"] and "proposals #" in format_watch_record(watched)
+    with monkeypatch.context() as local:
+        local.chdir(workspace)
+        local.setattr("wairu.sessions.trace_loops.default_journal", lambda: turn.journal)
+        inspection = inspect_trace_loops(turn_id=turn.id)
+        assert inspection["stop"]["sequence"] == boundary["at"]
+        assert [r["results"] for r in inspection["stop"]["rounds"]] == [r["results"] for r in boundary["rounds"]]
+        assert f"read_file_lines #{results[0]['at']} (failed)" in format_trace_loops(inspection)
     if cut == "before-tool-stall":
         trace = inspect_trace(workspace / "stall-resume.jsonl")
         assert trace["counts"]["tools.stalled"] == 1
