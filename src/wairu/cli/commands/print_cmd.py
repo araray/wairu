@@ -588,7 +588,7 @@ def print_command(
                 swarm_scope = receipts.opened.get("swarm_scope")
                 pin_task = receipts.opened.get("pin_task") is True
                 allow_steering = receipts.opened.get("headless_steering") is True
-                offload_shell_feedback = receipts.opened.get("offload_shell_feedback") is True
+                offload_shell_feedback = receipts.opened.get("offload_shell_feedback")
                 if capture_workers and not swarm_scope:
                     raise ValueError("Headless worker tracing requires a recorded swarm")
                 if (swarm_scope and swarm_scope["budget_id"] and not receipts.pool_name
@@ -702,7 +702,7 @@ def print_command(
                     **({"headless_pause": True} if headless_pause else {}),
                     **({"headless_review": True} if review_tools else {}),
                     **({"headless_questions": True} if allow_questions else {}),
-                    **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
+                    **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
                 }
                 binding = contract_digest(binding_fields)
                 if resume_turn is not None:
@@ -766,7 +766,7 @@ def print_command(
                         **({"headless_review": True} if review_tools else {}),
                         **({"headless_questions": True, "question_version": QUESTION_FORM_VERSION}
                            if allow_questions else {}),
-                        **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
+                        **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
                         **({"output_reader": SEARCH_OUTPUT_READER_VERSION,
                             "shell_output_excerpt": SHELL_OUTPUT_EXCERPT_VERSION,
                             "mcp_output": MCP_OUTPUT_VERSION}

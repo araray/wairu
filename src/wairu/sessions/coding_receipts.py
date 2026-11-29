@@ -99,7 +99,7 @@ from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
-    DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FLAT_TOOL_REPAIR_POLICIES,
+    DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FINAL_SHELL_OFFLOAD_POLICY, FLAT_TOOL_REPAIR_POLICIES,
     HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_REDRAFT_POLICY,
@@ -109,7 +109,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_SYNTHESIS_EMPTY, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
     compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
     max_output_tokens_from_config, mixed_failed_tool_round, output_limited_answer, shell_result_summary, stalled_tool_response,
-    tool_error_summary, tool_failure, tool_outcome_ok, valid_tool_proposal_issue,
+    successful_shell_feedback, tool_error_summary, tool_failure, tool_outcome_ok, valid_tool_proposal_issue,
 )
 from wairu.sessions.tool_routes import ToolRoute
 from wairu.sessions.turn_pausing import PAUSE_FENCED, require_no_pause
@@ -823,11 +823,14 @@ class CodingReceipts(JournalWriter):
                 body["headless_review"] is not True or body.get("headless_pause") is not True
             ):
                 raise ValueError("Invalid recorded headless tool review profile")
-            if "offload_shell_feedback" in body and (
-                body["offload_shell_feedback"] is not True or self.stream_category != "coding"
-                or version == 1 or "plan_policy" in body or body.get("output_reader") not in _SEARCH_OUTPUT_READERS
-            ):
-                raise ValueError("Invalid recorded shell feedback policy")
+            if "offload_shell_feedback" in body:
+                offload = body["offload_shell_feedback"]
+                if (
+                    not (offload is True or type(offload) is int and offload == FINAL_SHELL_OFFLOAD_POLICY)
+                    or self.stream_category != "coding" or version == 1 or "plan_policy" in body
+                    or body.get("output_reader") not in _SEARCH_OUTPUT_READERS
+                ):
+                    raise ValueError("Invalid recorded shell feedback policy")
             if "local_skills" in body and (
                 (body["local_skills"] is not True and (
                     type(body["local_skills"]) is not int or body["local_skills"] != GRIMOIRE_SKILLDOC_PROFILE
@@ -1382,6 +1385,7 @@ class CodingReceipts(JournalWriter):
         elif kind == "feedback.offloaded":
             step, projected = body.get("step"), body.get("feedback")
             original_bytes, projected_bytes = body.get("original_bytes"), body.get("projected_bytes")
+            owner = body.get("reader") == "owner"
             if (
                 not self.opened.get("offload_shell_feedback") or self.inflight is not None or self.closed
                 or self.cancelled or self.archived or self.archive_request
@@ -1390,7 +1394,12 @@ class CodingReceipts(JournalWriter):
                 or type(original_bytes) is not int or type(projected_bytes) is not int
                 or not 0 < projected_bytes < original_bytes
                 or sum(len(content.encode()) for content in projected.values()) != projected_bytes
-                or not all(self._has_complete_shell_output(step - 1, call_id) for call_id in projected)
+                or not all(self._has_complete_shell_output(step - 1, call_id, all_streams=owner) for call_id in projected)
+                or ("reader" in body and (
+                    not owner or not self.final_shell_offload_allowed(step)
+                    or not all(successful_shell_feedback(self.results[self.call_key(step - 1, call_id)]["result"])
+                               for call_id in projected)
+                ))
             ):
                 raise ValueError("Invalid recorded shell feedback offload")
             self.offloaded_feedback[step] = {**body, "sequence": sequence}
@@ -2750,11 +2759,18 @@ class CodingReceipts(JournalWriter):
                 return False
         return True
 
-    def _has_complete_shell_output(self, step, call_id):
+    def _has_complete_shell_output(self, step, call_id, *, all_streams=False):
         result = self.results[self.call_key(step, call_id)]["result"]
-        return result.get("tool_name") == "run_command" and any(
+        artifacts = result.get("output_artifacts", {})
+        covered = all if all_streams else any
+        return result.get("tool_name") == "run_command" and bool(artifacts) and covered(
             record.get("artifact_id") and record["observed_bytes"] == record["retained_bytes"]
-            for record in result.get("output_artifacts", {}).values()
+            for record in artifacts.values()
+        )
+
+    def final_shell_offload_allowed(self, step):
+        return self.opened.get("offload_shell_feedback") == FINAL_SHELL_OFFLOAD_POLICY and (
+            step == self.tool_round_limit or self.tool_stall is not None
         )
 
     def require_context_retry_member(self, spending, step):
@@ -3256,7 +3272,7 @@ class CodingReceipts(JournalWriter):
             **({"truncated_tool_stream": True} if self.truncated_tool_stream else {}),
             **({"headless_route": self.opened["headless_route"]["choice"]} if "headless_route" in self.opened else {}),
             **({"pin_task": True} if self.opened.get("pin_task") is True else {}),
-            **({"offload_shell_feedback": True} if self.opened.get("offload_shell_feedback") is True else {}),
+            **({"offload_shell_feedback": True} if self.opened.get("offload_shell_feedback") else {}),
             **({"max_tool_rounds": self.opened["max_tool_rounds"]} if "max_tool_rounds" in self.opened else {}),
             **({"tool_round_limit_reached": limit_reached} if limit_reached is not None else {}),
             **({"tool_schema_budget": self.opened["tool_schema_budget"]} if "tool_schema_budget" in self.opened else {}),

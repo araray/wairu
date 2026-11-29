@@ -20,6 +20,7 @@ REPEATED_TOOL_FAILURE_POLICIES = (
     ORDERED_READ_CYCLE_POLICY, ORDER_INDEPENDENT_READ_POLICY, REPEATED_TOOL_FAILURE_POLICY,
 )
 HEADLESS_LOCAL_STALL_POLICY = 1
+FINAL_SHELL_OFFLOAD_POLICY = 2
 LEGACY_HOST_TOOL_VALIDATION_POLICY = 1
 TYPED_HOST_TOOL_VALIDATION_POLICY = 2
 # Version 3 allows one correction when the host rejects a flattened proposal.
@@ -133,11 +134,11 @@ def max_output_tokens_from_config(section: object) -> int | None:
     return value
 
 
-def offload_shell_feedback_from_config(section: object) -> bool:
+def offload_shell_feedback_from_config(section: object) -> int | None:
     policy = section.get("offload_shell_feedback", False) if isinstance(section, dict) else False
     if type(policy) is not bool:
         raise ValueError("wairu.protocol.offload_shell_feedback must be a boolean")
-    return policy
+    return FINAL_SHELL_OFFLOAD_POLICY if policy else None
 
 
 def tool_limit_notice(limit: int) -> str:
@@ -395,6 +396,11 @@ def shell_exit_details(tool_name: str, execution: dict) -> dict:
             and _shell_state(payload) not in ("blocked", "unconfirmed", "cancelled", "failed")):
         return {"exit_code": payload["returncode"], "timed_out": payload.get("timed_out") is True}
     return {}
+
+
+def successful_shell_feedback(result):
+    details = shell_exit_details(result.get("tool_name"), result)
+    return details == {"exit_code": 0, "timed_out": False}
 
 
 def shell_exit_label(details: dict) -> str:

@@ -215,6 +215,7 @@ from wairu.sessions.tool_outcomes import (
     shell_detached,
     shell_exit_details,
     stalled_tool_response,
+    successful_shell_feedback,
     tool_effect_ok,
     tool_error_summary,
     tool_failure,
@@ -3712,21 +3713,24 @@ class ToolDispatcher:
                         options = {**options, "request_guidance": "Continue the original task with the available evidence."}
         projection = receipts.compact_feedback.get(step)
         offloaded = receipts.offloaded_feedback.get(step)
+        model_reader = output_reader and any(tool.name == OUTPUT_READER_TOOL for tool in options.get("tools") or ())
+        owner_excerpt = not options.get("tools") and receipts.final_shell_offload_allowed(step)
         if (
-            not offloaded and receipts.opened.get("offload_shell_feedback") and output_reader
+            not offloaded and receipts.opened.get("offload_shell_feedback")
+            and (model_reader or owner_excerpt)
             and options.get("required_tool_result_ids") and (receipts.provider_attempt or {}).get("step") != step
-            and any(tool.name == OUTPUT_READER_TOOL for tool in options.get("tools") or ())
         ):
             feedback = await asyncio.to_thread(
                 self._compact_recorded_feedback, receipts, step, options,
-                output_reader=True, file_reader=False, complete_shell_only=True,
+                output_reader=model_reader, file_reader=False, complete_shell_only=True, shell_success_only=owner_excerpt,
             )
             if feedback:
                 original_bytes = sum(len(message.content.encode()) for message in options["extra_messages"][1:]
                                      if message.tool_call_id in feedback)
                 await receipts.add("feedback.offloaded", str(step), step=step, feedback=feedback,
                                    original_bytes=original_bytes,
-                                   projected_bytes=sum(len(content.encode()) for content in feedback.values()))
+                                   projected_bytes=sum(len(content.encode()) for content in feedback.values()),
+                                   **({"reader": "owner"} if owner_excerpt else {}))
                 offloaded = receipts.offloaded_feedback[step]
         if offloaded:
             options = self._project_feedback(options, offloaded["feedback"])
@@ -4330,13 +4334,15 @@ class ToolDispatcher:
 
     def _compact_recorded_feedback(
         self, receipts: CodingReceipts, step: int, options: dict[str, Any],
-        *, output_reader: bool, file_reader: bool, mcp_reader=None, complete_shell_only=False,
+        *, output_reader: bool, file_reader: bool, mcp_reader=None, complete_shell_only=False, shell_success_only=False,
     ) -> dict[str, str]:
         projected = {}
         for message in options["extra_messages"][1:]:
             saved = receipts.results[receipts.call_key(step - 1, message.tool_call_id)]["result"]
             compact = None
             if saved.get("output_artifacts"):
+                if shell_success_only and not successful_shell_feedback(saved):
+                    continue
                 compact = self._compact_shell_result(receipts, saved, output_reader=output_reader,
                                                      complete_only=complete_shell_only)
             elif mcp_reader and (record := saved.get("mcp_output") or saved.get("mcp_inline_output")):
@@ -4382,7 +4388,7 @@ class ToolDispatcher:
             del remaining[name]
         content = format_tool_result_content({**saved, "result": command})
         if complete_only:
-            if len(remaining) == len(saved["output_artifacts"]):
+            if len(remaining) == len(saved["output_artifacts"]) or remaining and not output_reader:
                 return None
             content = _append_output_references(content, remaining)
         return content

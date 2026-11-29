@@ -311,6 +311,8 @@ def project_coding_timeline(rows, needed=()):
                 entry["outcome"] = "answer incomplete"
             if body.get("tool_stop") == TOOL_SYNTHESIS_EMPTY:
                 entry["outcome"] = "final reply remained empty"
+        elif kind == "feedback.offloaded" and body.get("reader") == "owner":
+            entry["outcome"] = "retained output available to the operator"
         elif kind == "tools.stalled":
             if body.get("reason") == TOOL_READ_STALLED:
                 entry["stall_reason"] = TOOL_READ_STALLED

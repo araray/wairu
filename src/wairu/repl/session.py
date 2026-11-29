@@ -1479,7 +1479,7 @@ class REPLSession:
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
         max_output_tokens: int | None = None,
         tool_limit_synthesis: int | None = None,
-        offload_shell_feedback: bool = False,
+        offload_shell_feedback: bool | int | None = None,
         legacy_shell_feedback_config: bool = False,
     ) -> str:
         if project_context is None:
@@ -1527,7 +1527,7 @@ class REPLSession:
             **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
             **({"max_output_tokens": max_output_tokens} if max_output_tokens is not None else {}),
             **({"tool_limit_synthesis": tool_limit_synthesis} if tool_limit_synthesis is not None else {}),
-            **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
+            **({"offload_shell_feedback": offload_shell_feedback} if offload_shell_feedback else {}),
             "project_context": project,
             "engine": self.active_engine,
             "provider": self.provider, "model": self.model,
@@ -1885,7 +1885,7 @@ class REPLSession:
             context_options = {}
             offload = not planning and offload_shell_feedback_from_config(self._wairu_config_section("protocol"))
             if offload:
-                context_options["offload_shell_feedback"] = True
+                context_options["offload_shell_feedback"] = offload
             if compaction and compaction.get("reactive"):
                 from wairu.sessions.reactive_compaction import pin_retry_target, require_reactive_context
 
@@ -2260,7 +2260,7 @@ class REPLSession:
                            "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
                            "max_output_tokens": opened.get("max_output_tokens"),
                            "tool_limit_synthesis": opened.get("tool_limit_synthesis"),
-                           "offload_shell_feedback": opened.get("offload_shell_feedback") is True}
+                           "offload_shell_feedback": opened.get("offload_shell_feedback")}
         # Receipt format identifies which project context contributed to the
         # binding. Launcher defaults can change between admission and resume.
         if "workspace_instructions" in opened:
