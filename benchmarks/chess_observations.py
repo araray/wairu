@@ -539,6 +539,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
             "turn_id", "through_seq", "phase", "closed", "recorded_route", "serving_routes", "model_requests",
             "usage_sources", "metrics", "tool_stop", "output_truncated",
         )},
+        **{field: usage[field] for field in ("tool_round_limit_reached", "required_check") if field in usage},
         "tools": usage["tool_activity"]["by_tool"], "local_reads": usage["tool_activity"]["local_reads"],
         "slowest_tool_effect": slowest_tool,
         "tool_failures": [{"name": name, "error_code": code, "exit_code": exit_code, "count": count,
