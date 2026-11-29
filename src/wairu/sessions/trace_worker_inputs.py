@@ -169,11 +169,29 @@ def worker_history_positions(total):
 
 def verify_worker_input_basis(basis, entry, entries, start, origin, iteration):
     step, sequence = entry["step"], entry["sequence"]
-    if basis["feedback_count"]:
-        expected = [cursor for cursor, row in entries.items()
-                    if cursor < sequence and row["kind"] == "tool.result" and row.get("step") == step - 1]
-        if len(expected) != basis["feedback_count"] or basis["feedback_sequences"] != expected[:MAX_FEEDBACK]:
-            raise ValueError("Prepared feedback differs from the previous worker step's receipt order")
+    if count := basis["feedback_count"]:
+        feedback = [
+            (row.get("invocation"), cursor, row.get("proposal_sequence"))
+            for cursor, row in entries.items()
+            if cursor < sequence and row["kind"] == "tool.result" and row.get("step") == step - 1
+        ]
+        problem = "Prepared feedback differs from the previous worker step's proposal and receipt order"
+        if len(feedback) != count or any(
+            not _number(position) or not _number(proposal) or proposal >= cursor
+            for position, cursor, proposal in feedback
+        ):
+            raise ValueError(problem)
+        # Parallel results commit as they finish. The adapter receives them
+        # in proposal order, where each occurrence is scoped to its own step.
+        feedback.sort()
+        proposal = feedback[0][2]
+        if (
+            entries.get(proposal, {}).get("proposed_tools") != count
+            or any(position != ordinal or owner != proposal
+                   for ordinal, (position, _, owner) in enumerate(feedback, 1))
+            or basis["feedback_sequences"] != [cursor for _, cursor, _ in feedback[:MAX_FEEDBACK]]
+        ):
+            raise ValueError(problem)
     if (projection := basis["projection_sequence"]) is not None and (
         projection >= sequence or entries.get(projection, {}).get("kind") != "feedback.compacted"
         or entries[projection].get("step") != step

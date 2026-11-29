@@ -24,25 +24,30 @@ def test_query_probe_includes_guidance_without_persisting_its_text():
     assert "private" not in repr(probe)
 
 
-def test_feedback_receipts_keep_the_previous_step_order_after_compaction():
+def test_feedback_receipts_follow_the_previous_proposal_order_after_compaction():
     entries = {
-        3: {"kind": "tool.result", "step": 0},  # The same wire ID appeared in an earlier round.
-        7: {"kind": "tool.result", "step": 1},
-        8: {"kind": "tool.result", "step": 1},
+        3: {"kind": "tool.result", "step": 0, "proposal_sequence": 2, "invocation": 1},
+        5: {"kind": "attempt.settled", "step": 1, "proposed_tools": 2},
+        7: {"kind": "tool.result", "step": 1, "proposal_sequence": 5, "invocation": 2},
+        8: {"kind": "tool.result", "step": 1, "proposal_sequence": 5, "invocation": 1},
         10: {"kind": "feedback.compacted", "step": 2},
         11: {"kind": "attempt.started", "step": 2, "sequence": 11},
     }
     origin = {"system_source": "archived_grimoire_role", "prefix": {"source": "parent_fork", "messages": 4}}
-    basis = {"query": True, "feedback_count": 2, "feedback_sequences": [7, 8], "projection_sequence": 10}
+    basis = {"query": True, "feedback_count": 2, "feedback_sequences": [8, 7], "projection_sequence": 10}
     start = {"guarded_input": {"sequence": 21, "digest": "private"}}
     verified = verify_worker_input_basis(validate_worker_input_basis(basis), entries[11], entries, start, origin, 0)
     assert verified["status"] == "verified"
     assert verified["prefix"]["messages"] == 4 and verified["inbox_sequences"] == [21]
     assert verified["projection_sequence"] == 10
     assert "private" not in repr(verified)
-    for stale in ([3, 8], [8, 7]):
+    for stale in ([3, 7], [7, 8]):
         with pytest.raises(ValueError, match="receipt order"):
             verify_worker_input_basis({**basis, "feedback_sequences": stale}, entries[11], entries, start, origin, 0)
+    for unrelated in ({"invocation": 1}, {"proposal_sequence": 2}):
+        mismatched = {**entries, 7: {**entries[7], **unrelated}}
+        with pytest.raises(ValueError, match="receipt order"):
+            verify_worker_input_basis(basis, entries[11], mismatched, start, origin, 0)
     with pytest.raises(ValueError, match="another projection"):
         verify_worker_input_basis({**basis, "projection_sequence": 11}, entries[11], entries, start, origin, 0)
 

@@ -31,8 +31,19 @@ cut = os.environ.get('WAIRU_SWARM_TEST_CUT')
 add = CodingReceipts.add
 record = SwarmReceipts.record
 write = JournalWriter.record
+later_reads = {}
 
 async def coding(self, kind, key, **body):
+    if (cut == 'partial-multiread' and self.category == 'swarm-turn' and kind == 'tool.result'
+        and body['step'] == 1):
+        second_finished = later_reads.setdefault(self.worker.member, asyncio.Event())
+        if body['result']['call_id'].endswith('_additional'):
+            await add(self, kind, key, **body)
+            second_finished.set()
+        else:
+            await asyncio.wait_for(second_finished.wait(), timeout=8)
+            await add(self, kind, key, **body)
+        return
     if (cut in ('partial-saved', 'partial-council') and kind == 'attempt.settled' and self.category == 'swarm-turn'
         and self.worker.member != 1 and body['step'] == 1):
         (Path(os.environ['WAIRU_SWARM_TEST_MARKERS']) / f'worker-saved-{self.worker.member}').touch()
@@ -83,7 +94,7 @@ main()
 
 @pytest.mark.parametrize("cut", [
     "pending", "slot", "slot-timeout", "fork-slot", "fork-compact", "fork-compact-published", "open", "partial", "partial-inline", "partial-changed", "partial-authorized",
-    "partial-mixed-admitted", "partial-saved", "partial-council", "sealed",
+    "partial-mixed-admitted", "partial-multiread", "partial-saved", "partial-council", "sealed",
 ])
 def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut):
     pytest.importorskip("avui")
@@ -97,6 +108,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
     from wairu.sessions.handoff_summary import QUERY as SUMMARY_QUERY
 
     council = cut == "partial-council"
+    multi_read = cut == "partial-multiread"
     mixed_crash = cut == "partial-mixed-admitted"
     mixed = mixed_crash or cut == "partial-changed"
     if council:
@@ -112,7 +124,8 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
     (workspace / "checks").mkdir()
     for path, token in ITEMS.items():
         prefix = "# révision\r\n" if council else ""
-        (workspace / path).write_bytes((prefix + f"review_token = {token!r}\n").encode())
+        extra = f"retry_token = {token + '-second'!r}\nindependent = {token + '-third'!r}\n" if multi_read else ""
+        (workspace / path).write_bytes((prefix + f"review_token = {token!r}\n" + extra).encode())
     if council:
         fixture.git(workspace, "init", "-q", "--initial-branch=main")
         fixture.git(workspace, "add", "checks")
@@ -128,10 +141,12 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
     saved_replies = council or cut == "partial-saved"
     worker_traces = tmp_path / "worker captures"
     trace_workers = ()
-    if mixed or cut in {"partial-authorized", "partial-saved"}:
+    if mixed or multi_read or cut in {"partial-authorized", "partial-saved"}:
         worker_traces.mkdir()
         trace_workers = ("--trace-dir", str(worker_traces))
         trace_workers += ("--trace-worker-http-bodies", "10") if cut == "partial-saved" else ("--trace-workers", "--trace-http")
+        if multi_read:
+            trace_workers += ("--trace-context",)
     question = "Which recovered check should govern release?"
     compact = cut.startswith("fork-compact")
     published_cut = cut == "fork-compact-published"
@@ -198,7 +213,82 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                 assert seed_prompt in contents and seed_reply in contents
             return super().answer_worker(path, messages, advertised)
 
-    script = InterruptedSwarm("wairu", timeout) if partial and not saved_replies else ParentSwarm("wairu", timeout, "fresh")
+    class InterruptedMultiRead(InterruptedSwarm):
+        def __init__(self, arm, timeout):
+            super().__init__(arm, timeout)
+            self.multiple_reads = set()
+
+        @staticmethod
+        def read_ids(path):
+            reused = "q06_read_" + ITEMS[path].split("-")[0]
+            return reused, reused + "_additional"
+
+        def pairs(self, path, messages):
+            token = ITEMS[path]
+            reused, additional = self.read_ids(path)
+            history = fixture.native_feedback(messages, reused)
+            other = fixture.native_feedback(messages, additional)
+            assert [(row[0], row[1]) for row in history[::2] + other[::2]] == [
+                ("call", "read_file_lines"),
+            ] * 3
+            assert [row[0] for row in history] == ["call", "reply", "call", "reply"]
+            assert [row[0] for row in other] == ["call", "reply"]
+            for row, line, literal in zip((history[1], history[3], other[1]), (1, 2, 3),
+                                          (token, token + "-second", token + "-third"), strict=True):
+                assert row[2] is False
+                page = json.loads(row[1])
+                assert page["offset"] == line and len(page["lines"]) == 1 and repr(literal) in page["lines"][0]
+            relevant = [row for row in messages if row["role"] == "tool"]
+            assert [row["tool_call_id"] for row in relevant] == [reused, reused, additional]
+            return history, other
+
+        def answer_worker(self, path, messages, advertised):
+            if path not in PENDING:
+                return super().answer_worker(path, messages, advertised)
+            steps = self.workers[path]
+            reused, additional = self.read_ids(path)
+            if not steps:
+                first = super().answer_worker(path, messages, advertised)
+
+                def propose_first_read():
+                    call, tool, args = first()
+                    return call, tool, {**args, "offset": 1, "limit": 1}
+
+                return propose_first_read
+            if path not in self.multiple_reads:
+                first = fixture.native_feedback(messages, reused)
+                assert len(first) == 2 and repr(ITEMS[path]) in first[1][1]
+                self.multiple_reads.add(path)
+                return [
+                    (reused, "read_file_lines", {"path": path, "offset": 2, "limit": 1}),
+                    (additional, "read_file_lines", {"path": path, "offset": 3, "limit": 1}),
+                ]
+            if self.release.is_set():
+                return self.answer_retry(path, messages)
+            assert path not in self.held
+            self.held[path] = self.pairs(path, messages)
+            if self.held.keys() == set(PENDING):
+                self.ready.set()
+
+            def withhold_reply():
+                if not self.release.wait(self.timeout + 5):
+                    raise ValueError("Operator missed the multiple-read crash boundary")
+                return None
+
+            return withhold_reply
+
+        def answer_retry(self, path, messages):
+            assert path not in self.retries and self.pairs(path, messages) == self.held[path]
+            self.retries[path] = {"read": "retained", "exact": True, "finished": True}
+            self.workers[path].append("finding_emitted")
+            return finding(path, ITEMS[path]) + "\nGOAL_COMPLETE"
+
+    if multi_read:
+        script = InterruptedMultiRead("wairu", timeout)
+    elif partial and not saved_replies:
+        script = InterruptedSwarm("wairu", timeout)
+    else:
+        script = ParentSwarm("wairu", timeout, "fresh")
     if cut == "sealed":
         complete = fixture.completion
 
@@ -344,7 +434,7 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
 
         requests_at_death = len(script.requests)
         if partial:
-            assert requests_at_death == 7
+            assert requests_at_death == (9 if multi_read else 7)
             if not saved_replies:
                 script.retry("owner", {item["item"]: item["agent_id"] for item in prior})
         else:
@@ -645,6 +735,24 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
                         assert source["batch_start_sequence"] == row["batch_start_sequence"]
                         routes.extend(observation["routes"])
             assert any(exchange["status_code"] == 200 for route in routes for exchange in route["http"]["exchanges"])
+            if multi_read:
+                [second_result, first_result] = [
+                    row for row in joined["worker_events"] if row["kind"] == "tool.result" and row["step"] == 1
+                ]
+                assert (second_result["invocation"], first_result["invocation"]) == (2, 1)
+                ordered_sequences = [first_result["sequence"], second_result["sequence"]]
+                requests = [
+                    row for row in joined["worker_events"] if row["kind"] == "attempt.started" and row["step"] == 2
+                ]
+                assert [row["generation"] for row in requests] == [1, 2]
+                for row in requests:
+                    [observation] = row["observed_in"]
+                    basis = observation["input_basis"]
+                    assert basis["status"] == "verified" and basis["feedback_sequences"] == ordered_sequences
+                    [route] = observation["routes"]
+                    feedback = route["prepared_inputs"]["feedback"]
+                    assert [match["result_sequence"] for match in feedback] == ordered_sequences
+                    assert all(match["status"] == "matched" for match in feedback)
             if saved_replies:
                 [adopted] = [row for row in joined["worker_events"] if row["kind"] == "attempt.reconciled"]
                 [observed] = adopted["observed_in"]
@@ -716,6 +824,20 @@ def test_recorded_swarm_survives_parent_process_loss(tmp_path, monkeypatch, cut)
         payload = json.loads(feedback[1][1])
         assert payload["batch_id"] == batch and [m["item"] for m in payload["members"]] == list(ITEMS)
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        if multi_read:
+            from wairu.sessions.swarm_reads import read_receipts
+
+            for ordinal, path in enumerate(ITEMS, 1):
+                reads = read_receipts(journal, str(workspace), batch, member=ordinal)
+                assert all(row["source"] == path and row["confirmation"] for row in reads)
+                if path not in PENDING:
+                    assert len(reads) == 1
+                    continue
+                reused, additional = script.read_ids(path)
+                assert [(row["call"], row["first"]) for row in reads] == [(reused, 1), (reused, 2), (additional, 3)]
+                assert len({row["feedback"] for row in reads}) == 3
+                assert len({row["feedback_sha256"] for row in reads}) == 3
+                assert [row["confirmation"]["confirmed_generation"] for row in reads] == [1, 2, 2]
         if saved_replies:
             from llmcore import LLMCore
 
