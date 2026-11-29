@@ -18,13 +18,16 @@ _MEASUREMENTS = (
 
 def _context_summary(details, show_text):
     evidence = details.get("preparation_evidence") or {}
+    remaining = details["available_context_tokens"] - details["final_token_count"]
     result = {key: details[key] for key in _MEASUREMENTS if key in details}
     result.update(
         roles=dict(Counter(message["role"] for message in details["prepared_messages"])),
         sources=dict(Counter(evidence.get("sources", ()))),
         changes=evidence.get("changes", []),
-        remaining_input_tokens=max(0, details["available_context_tokens"] - details["final_token_count"]),
+        remaining_input_tokens=max(0, remaining),
     )
+    if remaining < 0:
+        result["estimated_overflow_tokens"] = -remaining
     if show_text:
         result["message_excerpts"] = _context_excerpt(details)
     return result
@@ -35,13 +38,19 @@ def _pool_candidate(candidate, show_text):
 
     offer = candidate["offer"]
     quote = SpendQuote(**offer["quote"])
-    result = {"route": f"{offer['instance']}:{offer['model']}", "guarded_limits": {
-        "input_limit": quote.input_limit, "output_limit": quote.output_limit, "ceiling_nusd": quote.ceiling_nusd,
-    }}
+    result = {
+        "route": f"{offer['instance']}:{offer['model']}",
+        "preparation_basis": candidate["preparation_basis"],
+        "guarded_limits": {
+            "input_limit": quote.input_limit, "output_limit": quote.output_limit, "ceiling_nusd": quote.ceiling_nusd,
+        },
+    }
     if "context" in candidate:
         result["context"] = _context_summary(candidate["context"], show_text)
     else:
         result["unavailable"] = candidate["unavailable"]
+        if "context_overflow" in candidate:
+            result["context_overflow"] = candidate["context_overflow"]
     return result
 
 

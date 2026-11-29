@@ -71,7 +71,9 @@ def format_alternate_context(candidates, *, tools, omissions=(), show_text=False
 
 
 def _context_fit(details):
-    remaining = max(0, details["available_context_tokens"] - details["final_token_count"])
+    remaining = details["available_context_tokens"] - details["final_token_count"]
+    if remaining < 0:
+        return f"Local · Window {details['max_context_length']:,} · {-remaining:,} tokens over budget"
     history = "context shortened" if details.get("context_truncation_applied") else "context fits"
     return f"Local · Window {details['max_context_length']:,} · {remaining:,} tokens left · {history}"
 
@@ -132,6 +134,10 @@ def format_pool_context(name, balance, candidates, *, tools, omissions=(), show_
         rows.extend(("", route,
                      f"Guarded window {quote.input_limit:,} tokens · output cap {quote.output_limit:,} tokens"
                      f" · ceiling {format_usd(quote.ceiling_nusd)} · {funds}"))
+        if candidate.get("preparation_basis") == "guarded_input_limit":
+            rows.append("Local preparation uses the quoted input limit.")
+        else:
+            rows.append("Local preparation uses the adapter's window on this llmcore version.")
         details = candidate.get("context")
         if details is None:
             rows.append(candidate["unavailable"])
@@ -166,7 +172,10 @@ def _context_rows(details, *, preview):
     rows = [_window_row(details)]
     if preview:
         remaining = details["available_context_tokens"] - details["final_token_count"]
-        rows.append(f"Estimated message budget left {max(0, remaining):,} tokens")
+        if remaining < 0:
+            rows.append(f"Prepared messages exceed the estimated budget by {-remaining:,} tokens")
+        else:
+            rows.append(f"Estimated message budget left {remaining:,} tokens")
     else:
         rows.append(f"Interaction usage {details['prompt_tokens']:,} input · {details['completion_tokens']:,} output")
     messages = details["prepared_messages"]

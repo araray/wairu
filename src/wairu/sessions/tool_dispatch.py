@@ -2284,15 +2284,25 @@ class ToolDispatcher:
         inspect_input = getattr(self._llmcore, "get_session_input_pin", None)
         pin = await inspect_input(self._session_id) if not fresh and len(offers) > 1 and callable(inspect_input) else None
         candidates = []
+        quoted_preparation = pool is not None and _accepts_kwarg(preview, "guarded_input_limit")
         for offer in offers:
             candidate = {"offer": offer}
             candidates.append(candidate)
+            route_request = request
+            if quoted_preparation:
+                route_request = dict(request, guarded_input_limit=offer["quote"]["input_limit"])
+                candidate["preparation_basis"] = "guarded_input_limit"
+            elif pool is not None:
+                candidate["preparation_basis"] = "adapter_local_limit"
             if routes and offer["instance"] not in loaded:
                 candidate["unavailable"] = f"Provider {offer['instance']} is unavailable. Check /auth or its configuration."
                 continue
             try:
-                details = await preview(provider_name=offer["instance"], model_name=offer["model"], **request)
+                details = await preview(provider_name=offer["instance"], model_name=offer["model"], **route_request)
             except RequiredContextOverflow as exc:
+                candidate["context_overflow"] = {
+                    "required_input_tokens": exc.required_input, "available_input_tokens": exc.available_input,
+                }
                 candidate["unavailable"] = (
                     f"Required input needs {exc.required_input:,} tokens with {exc.available_input:,} available locally."
                 )

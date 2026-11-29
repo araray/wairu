@@ -4014,12 +4014,13 @@ available during a live turn. It works offline with the local journal and
 shows counts and routes without including the saved prompt or tool contents.
 
 For a recorded session with `--pool`, the preview assembles the draft for each
-configured candidate. It shows the configured instance, local context estimate,
-guarded input window, output cap and reservation ceiling. The budget comparison
-uses the current shared balance and places no hold. If an adapter's local window
-differs from the guarded window, the two are shown separately. `--text` shows
-each candidate's prepared excerpts. The comparison uses the local preparations.
-The pool chooses the serving route at send time.
+configured candidate using the quoted input limit for that route. It compares
+which messages fit, which history was shortened and which routes cannot keep
+required input. `--text` shows each candidate's prepared excerpts. The report
+also includes the quoted output cap, reservation ceiling and current shared
+balance, with no hold placed. Older llmcore versions show the adapter window
+and label that estimate separately. The pool chooses the serving route at send
+time.
 
 ### Compare prepared context
 

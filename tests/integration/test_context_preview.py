@@ -79,12 +79,15 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
 
 
 def test_pool_context_preview_assembles_every_named_route_without_spending(tmp_path, monkeypatch):
+    import inspect
+
     for package in ("avui", "openai"):
         pytest.importorskip(package)
     from llmcore.api import LLMCore
 
     if getattr(LLMCore, "supports_guarded_chat_pools", False) is not True:
         pytest.skip("requires llmcore guarded pools")
+    quoted_preparation = "guarded_input_limit" in inspect.signature(LLMCore.preview_context_for_chat).parameters
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
     import replacement as fixture
     from replacement_interactive import Peer
@@ -93,6 +96,7 @@ def test_pool_context_preview_assembles_every_named_route_without_spending(tmp_p
 
     workspace = tmp_path / "checkout"
     workspace.mkdir()
+    (workspace / "WAIRU.md").write_text("Keep the complete draft and current workspace guidance.")
     draft = "Scoped preview input for two routes."
 
     class Script:
@@ -109,7 +113,8 @@ def test_pool_context_preview_assembles_every_named_route_without_spending(tmp_p
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
         profile = tmp_path / "wairu.toml"
         with profile.open("a") as config:
-            config.write(f'\n[providers.preview-kimi]\ntype="kimi"\nbase_url="{endpoint}/v1"\n'
+            config.write(f'\n[wairu.project]\nscoped_instructions=true\n'
+                         f'[providers.preview-kimi]\ntype="kimi"\nbase_url="{endpoint}/v1"\n'
                          f'api_key="{fixture.KEY}"\ndefault_model="moonshot-v1-8k"\n')
             config.write('\n[routing]\nenabled=true\n[routing.pools.review]\nstrategy="priority"\n'
                          f'targets=["deepseek:{fixture.MODEL}","kimi:moonshot-v1-8k#preview-kimi"]\n')
@@ -135,6 +140,22 @@ def test_pool_context_preview_assembles_every_named_route_without_spending(tmp_p
             row["quote"]["input_limit"] for row in members
         ]
         assert all(row["context"]["final_token_count"] > 0 for row in preview["candidates"])
+        expected_basis = "guarded_input_limit" if quoted_preparation else "adapter_local_limit"
+        assert {row["preparation_basis"] for row in preview["candidates"]} == {expected_basis}
+        if quoted_preparation:
+            assert all(
+                row["context"]["max_context_length"] == row["guarded_limits"]["input_limit"]
+                for row in preview["candidates"]
+            )
+            oversized = " record" * 10000
+            pressured = cli("--output-format", "json", "--engine", "lite", "--preview-context", "--record-turn",
+                            "--budget", budget, "--pool", "review", "-p", oversized)
+            primary, small = pressured["candidates"]
+            assert primary["context"]["final_token_count"] >= 10000
+            overflow = small["context_overflow"]
+            assert overflow["required_input_tokens"] > overflow["available_input_tokens"]
+            assert "context" not in small and "Required input needs" in small["unavailable"]
+            assert oversized not in json.dumps(pressured)
         assert not script.requests
         command = [str(entry), *common, "run", "--engine", "lite", "--record-turns", "--tui-backend", "avui",
                    "--budget", budget, "--pool", "review", "--session", "pool-preview"]
@@ -150,7 +171,10 @@ def test_pool_context_preview_assembles_every_named_route_without_spending(tmp_p
             second_window = members[1]["quote"]["input_limit"]
             peer.terminal(f"Guarded window {second_window:,} tokens".encode())
             peer.terminal(b"insufficient available funds")
-            peer.terminal(b"The local window differs")
+            if quoted_preparation:
+                peer.terminal(b"Local preparation uses the quoted input limit.")
+            else:
+                peer.terminal(b"The local window differs")
             peer.terminal(b"read_file_lines")
             peer.send(f"/context --text {draft}\r".encode())
             peer.terminal(b"Prepared message excerpts")
