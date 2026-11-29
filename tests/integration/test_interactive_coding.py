@@ -2736,6 +2736,7 @@ def test_recorded_output_limit_redraft_reuses_the_settled_tools_after_restart(wo
 
     with terminal("length-resumed.log", *session) as peer:
         peer.terminal(b"Enter sends")
+        peer.terminal(b"Turn is pending. Use /recovery")
         peer.send(b"/resume-turn\r")
         if repeated:
             peer.terminal(b"The saved answer is incomplete.")

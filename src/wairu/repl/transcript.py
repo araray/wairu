@@ -59,6 +59,8 @@ def recorded_turn_rows(turn: dict) -> Iterable[dict]:
             row["tool_round_limit_reached"] = limit
         if turn.get("output_truncated"):
             row["output_truncated"] = True
+        if turn.get("truncated_tool_stream"):
+            row["truncated_tool_stream"] = True
         if check:
             row["required_check"] = check
         yield row

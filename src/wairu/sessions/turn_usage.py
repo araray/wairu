@@ -141,6 +141,8 @@ def model_request_records(db, turn, snapshot, *, include_timing=False):
             continue
         request.update(state="not sent" if row["context_not_sent"] else _REQUEST_BOUNDARIES[kind],
                        boundary=kind, boundary_sequence=row["seq"])
+        if row["seq"] == turn.step_sequences.get(step) and turn.steps[step].get("truncated_tool_stream"):
+            request["truncated_tool_stream"] = True
         if include_timing and (elapsed := journal_elapsed_us(request["started_at"], row["at"])) is not None:
             request["receipt_elapsed_us"] = elapsed
 

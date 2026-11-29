@@ -605,7 +605,9 @@ def _attach_tool_previews(db, workspace, rows, through):
             row["tool_texts_omitted"] = row.get("tool_texts_omitted", 0) + 1
 
 
-_REPLY_OUTCOME_FIELDS = ("response_validation_reason", "tool_stop", "tool_round_limit_reached", "output_truncated")
+_REPLY_OUTCOME_FIELDS = (
+    "response_validation_reason", "tool_stop", "tool_round_limit_reached", "output_truncated", "truncated_tool_stream",
+)
 
 
 def _reply_outcome_columns(source):
@@ -614,6 +616,7 @@ def _reply_outcome_columns(source):
         json_extract({source}.body,'$.tool_stop') AS tool_stop,
         json_extract({source}.body,'$.tool_round_limit_reached') AS tool_round_limit_reached,
         CASE WHEN json_type({source}.body,'$.output_truncated')='true' THEN 1 END AS output_truncated,
+        CASE WHEN json_type({source}.body,'$.truncated_tool_stream')='true' THEN 1 END AS truncated_tool_stream,
         json_extract({source}.body,'$.required_check') AS required_check
     """
 

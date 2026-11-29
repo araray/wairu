@@ -949,6 +949,7 @@ def _valid_retained_proposal(calls, *, catalog, exclusive):
 
 
 _TOOL_PROPOSAL_REJECTION = "llmcore_tool_proposal_rejection"
+_TRUNCATED_NATIVE_TOOL_STREAM = "llmcore_truncated_native_tool_stream"
 _TOOL_REPAIR_PROMPT = (
     "Your last native tool proposal was rejected before any call was executed. "
     "Use only the available tools, with distinct call IDs and arguments matching each schema, or explain the blocker."
@@ -3202,6 +3203,8 @@ class ToolDispatcher:
                             binding["model_usage"] = model_usage
                     if finish := getattr(reply, "stream_finish_reason", None):
                         binding["stream_finish_reason"] = finish
+                    if reply.assistant.metadata.get(_TRUNCATED_NATIVE_TOOL_STREAM) is True:
+                        binding["truncated_tool_stream"] = True
                 if receipts.budget_id:
                     attempt = receipts.provider_attempt["completion"]["key"]
                     spend = self._recorded_spending(reply, attempt, receipts)
@@ -3474,7 +3477,7 @@ class ToolDispatcher:
             structured_output=structured_output,
             tool_stop=stop,
             tool_round_limit_reached=limit_reached,
-            output_truncated=output_truncated,
+            output_truncated=output_truncated or bool(receipts and receipts.truncated_tool_stream),
         )
 
     async def _prepare_file_guidance(self, receipts: CodingReceipts, step: int, tool_entries: list) -> str | None:
@@ -3774,6 +3777,14 @@ class ToolDispatcher:
                             "text" if completion.get("stream") else "buffered"
                         )
                     streaming = transport in ("tools", "text")
+                    if (
+                        transport == "tools" and receipts.opened.get("max_output_tokens")
+                        and receipts.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY
+                        and _accepts_kwarg(self._llmcore.chat, "accept_truncated_tool_stream")
+                    ):
+                        prepared_options = {**prepared_options, "route_options": {
+                            **prepared_options.get("route_options", {}), "accept_truncated_tool_stream": True,
+                        }}
                     live = (
                         publish_live_response(receipts.journal.path, receipts.id, receipts.tail)
                         if streaming and (receipts.category == "coding" or isinstance(receipts, RecordedWorkerTurn))

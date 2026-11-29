@@ -73,6 +73,7 @@ OUTPUT_LIMIT_REDRAFT = (
     "Do not repeat any action. State what remains unfinished or unverified."
 )
 OUTPUT_LIMIT_NOTICE = "The model reached its output limit. The saved answer is incomplete."
+TRUNCATED_TOOL_NOTICE = "The model reached its output limit during a tool proposal. The turn is incomplete."
 TOOL_ERROR_CODES = frozenset({
     "invalid_args", "unknown_tool", "denied", "stale_target", "unavailable", "timeout", "execution_failed",
     "outcome_unknown",
@@ -119,7 +120,9 @@ def stalled_tool_response(reason: str, text: str) -> str:
 def recorded_reply_notices(result: dict):
     if type(limit := result.get("tool_round_limit_reached")) is int and limit > 0:
         yield tool_limit_notice(limit)
-    if result.get("output_truncated"):
+    if result.get("truncated_tool_stream"):
+        yield TRUNCATED_TOOL_NOTICE
+    elif result.get("output_truncated"):
         yield OUTPUT_LIMIT_NOTICE
     if check := result.get("required_check"):
         yield f"Required shell check {required_check_summary(check)}."

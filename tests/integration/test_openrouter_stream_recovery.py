@@ -1,6 +1,7 @@
 """Run the installed recorded Lite loop against OpenRouter-shaped SSE."""
 
 import json
+import shlex
 import subprocess
 import sys
 import time
@@ -51,7 +52,9 @@ def stream_response(body, answer, *, fault, usage_total=25, repeat_finish=False)
             choice({"tool_calls": [{"index": 0, "function": {"arguments": payload[6:]}}]}),
             choice({}, "tool_calls"),
         ]
-        if name == "edit_file":
+        if fault == "truncated-tool":
+            frames = [*frames[:2], choice({}, "length")]
+        elif name == "edit_file":
             if fault == "missing-terminal":
                 frames.pop()
             elif fault == "late-reasoning":
@@ -274,6 +277,99 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
     else:
         assert settled == ["tool_calls"] * 3 + ["stop"]
         assert executions.read_text().splitlines() == ["verified"]
+
+
+def test_capped_native_tool_reply_is_adopted_without_running_partial_calls(tmp_path, monkeypatch):
+    pytest.importorskip("openrouter")
+    from inspect import signature
+
+    from llmcore import LLMCore
+
+    if "accept_truncated_tool_stream" not in signature(LLMCore.chat).parameters:
+        pytest.skip("requires llmcore cutoff receipts")
+    entry = Path(sys.executable).with_name("wairu")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu entry point")
+    monkeypatch.setattr(replacement, "MODEL", MODEL)
+
+    def completion(body, answer):
+        cutoff = isinstance(answer, tuple) and answer[0] == "cutoff-call"
+        return stream_response(body, answer, fault="truncated-tool" if cutoff else None, repeat_finish=True)
+
+    monkeypatch.setattr(replacement, "completion", completion)
+    workspace = tmp_path / "checkout"
+    replacement.seed(workspace)
+    marker = workspace / "calls"
+    command = f"exec {shlex.quote(sys.executable)} -B -c " + shlex.quote(
+        "from pathlib import Path; Path('calls').open('a').write('once\\n'); print('verified marker')",
+    )
+
+    class Script:
+        lock = Lock()
+        requests = []
+        failures = []
+
+        def answer(self, body):
+            assert body["max_tokens"] == 8192
+            if len(self.requests) == 1:
+                return "original-call", "run_command", {"command": command}
+            feedback = replacement.native_feedback(body["messages"], "original-call")
+            assert "verified marker" in json.dumps(feedback)
+            if len(self.requests) == 2:
+                return "cutoff-call", "run_command", {"command": command}
+            assert len(self.requests) == 3
+            assert not body.get("tools") and not replacement.native_feedback(body["messages"], "cutoff-call")
+            assert "opaque-fixture-cutoff-call" not in json.dumps(body["messages"])
+            assert any("Do not repeat any action" in (row.get("content") or "") for row in body["messages"])
+            return "The marker was verified. No further work ran."
+
+    program = """
+import os
+import runpy
+import sys
+from wairu.sessions.coding_receipts import CodingReceipts
+
+add = CodingReceipts.add
+async def cut_after_provider_save(self, kind, key, **body):
+    if kind == 'attempt.settled' and body.get('truncated_tool_stream') is True:
+        os._exit(73)
+    return await add(self, kind, key, **body)
+CodingReceipts.add = cut_after_provider_save
+runpy.run_path(sys.argv.pop(1), run_name='__main__')
+"""
+    script = Script()
+    with replacement.serve(script) as endpoint:
+        env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        profile.write_text(profile.read_text().replace(
+            "[wairu.protocol]\n", "[wairu.protocol]\nmax_output_tokens=8192\n",
+        ))
+        base = ["--config", str(profile)]
+        options = ["--model", f"openrouter:{MODEL}", "--engine", "lite", "--allowed-tools", "run_command",
+                   "--output-format", "jsonl"]
+
+        def cli(argv, expected=0):
+            result = subprocess.run(argv, cwd=workspace, env=env, text=True, capture_output=True, timeout=30)
+            assert result.returncode == expected, (result.stderr, script.failures)
+            return [json.loads(line) for line in result.stdout.splitlines()]
+
+        cli([sys.executable, "-B", "-c", program, str(entry), *base, *options,
+             "--pin-task", "-p", "Write one test marker and verify it."], expected=73)
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [turn] = journal.streams(str(workspace), "coding")
+        assert len(script.requests) == 2 and marker.read_text() == "once\n"
+        frames = cli([str(entry), *base, *options, "--resume-turn", turn["id"]], expected=8)
+        [cutoff] = [row for row in frames if row.get("truncated_tool_stream")]
+        assert cutoff["type"] == "model.settled" and cutoff["step"] == 1 and cutoff["recovered"] is True
+        assert not any(row["type"] == "tool.proposed" and row["step"] >= 1 for row in frames)
+        result = frames[-1]["result"]
+        assert frames[-1]["status"] == "incomplete" and "The marker was verified." in result["response"]
+        assert result["truncated_tool_stream"] is True
+        [usage] = cli([str(entry), *base, "turn", "usage", turn["id"], "--attempts", "--json"])
+        [record] = [row for row in usage["requests"] if row.get("truncated_tool_stream")]
+        assert record["request_sequence"] == cutoff["attempt_at"] and record["state"] == "settled"
+        assert record["usage"]["source"] == "provider-reported"
+    assert len(script.requests) == 3 and not script.failures
+    assert marker.read_text() == "once\n"
 
 
 def test_native_openrouter_trace_keeps_the_response_prefix_after_process_loss(tmp_path, monkeypatch):

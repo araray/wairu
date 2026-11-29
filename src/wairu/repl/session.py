@@ -2280,6 +2280,7 @@ class REPLSession:
                         **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
                         **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
                         **({"output_truncated": True} if turn.output_truncated else {}),
+                        **({"truncated_tool_stream": True} if receipts.truncated_tool_stream else {}),
                         before_insert=close_turn if receipts.steering_enabled or incomplete else None,
                     )
                 except SteeringAdvanced as exc:

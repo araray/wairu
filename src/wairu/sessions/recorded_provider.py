@@ -863,7 +863,7 @@ def valid_turn_attempts(report, turn_id, *, before, limit):
     for row in rows:
         required = {"request_sequence", "step", "state", "started_at"}
         if (not isinstance(row, dict) or not required <= row.keys() <= required | {
-                "boundary", "boundary_sequence", "provider_outcome", "receipt_elapsed_us"}):
+                "boundary", "boundary_sequence", "provider_outcome", "receipt_elapsed_us", "truncated_tool_stream"}):
             return False
         sequence, step, state = row["request_sequence"], row["step"], row["state"]
         if (type(sequence) is not int or not 1 < sequence < previous or type(step) is not int or step < 0
@@ -877,6 +877,8 @@ def valid_turn_attempts(report, turn_id, *, before, limit):
             elapsed = row["receipt_elapsed_us"]
             if boundary is None or type(elapsed) is not int or not 0 <= elapsed < 2**63:
                 return False
+        if "truncated_tool_stream" in row and (row["truncated_tool_stream"] is not True or state != "settled"):
+            return False
         if "provider_outcome" in row and not valid_provider_outcome(row["provider_outcome"], attempt_sequence=sequence, step=step):
             return False
         previous = sequence
@@ -897,6 +899,8 @@ def turn_attempt_rows(report):
         if "receipt_elapsed_us" in request:
             state += f" · {format_elapsed_us(request['receipt_elapsed_us'])} to receipt"
         rows.append((label, state))
+        if request.get("truncated_tool_stream"):
+            rows.append(("Output limit", "Provider cut off the tool proposal before execution"))
         if outcome := request.get("provider_outcome"):
             if failure := outcome.get("failure"):
                 rows.append(("Provider diagnosis", format_provider_failure(failure)))

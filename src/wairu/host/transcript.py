@@ -44,6 +44,7 @@ _RECORD_COLUMNS = f"""
     CASE WHEN kind='turn.closed' THEN json_extract(body,'$.tool_stop') END AS tool_stop,
     CASE WHEN kind='turn.closed' THEN json_extract(body,'$.tool_round_limit_reached') END AS tool_round_limit_reached,
     CASE WHEN kind='turn.closed' THEN json_type(body,'$.output_truncated')='true' END AS output_truncated,
+    CASE WHEN kind='turn.closed' THEN json_type(body,'$.truncated_tool_stream')='true' END AS truncated_tool_stream,
     CASE WHEN kind='turn.opened' THEN json_type(body,'$.background_reply')='object' END AS background_reply,
     CASE WHEN kind IN ('approval.requested','approval.decided')
          THEN json_extract(body,'$.request_id') END AS request_id,
@@ -88,6 +89,8 @@ def _record(row):
             record["tool_round_limit_reached"] = limit
         if row["output_truncated"]:
             record["output_truncated"] = True
+        if row["truncated_tool_stream"]:
+            record["truncated_tool_stream"] = True
     elif kind in ("approval.requested", "approval.decided") and row["request_id"]:
         record["request_id"] = row["request_id"]
         if kind == "approval.requested":

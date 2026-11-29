@@ -119,6 +119,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_LIMIT_SYNTHESIS_POLICY,
     TOOL_REJECTED,
     TOOL_SYNTHESIS_EMPTY,
+    TRUNCATED_TOOL_NOTICE,
     max_output_tokens_from_config,
     max_tool_rounds_from_config,
     offload_shell_feedback_from_config,
@@ -1214,6 +1215,7 @@ async def _publish_headless_result(turn, receipts, llmcore, session_id, usage_se
             "tool_calls": _summarize_tool_calls(turn),
             **({"tool_stop": turn.tool_stop} if turn.tool_stop else {}),
             **({"output_truncated": True} if turn.output_truncated else {}),
+            **({"truncated_tool_stream": True} if receipts and receipts.truncated_tool_stream else {}),
             **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
         }
         if receipts:
@@ -1253,7 +1255,7 @@ def _emit_headless(payload: dict[str, Any], output_format: str, stream: Headless
     if invalid:
         return EXIT_INVALID_RESPONSE
     if payload.get("output_truncated"):
-        print(OUTPUT_LIMIT_NOTICE, file=sys.stderr)
+        print(TRUNCATED_TOOL_NOTICE if payload.get("truncated_tool_stream") else OUTPUT_LIMIT_NOTICE, file=sys.stderr)
         return EXIT_OUTPUT_TRUNCATED
     stop_code = _tool_stop_code(payload.get("tool_stop"))
     if stop_code == EXIT_OK and check and check["status"] != "passed":

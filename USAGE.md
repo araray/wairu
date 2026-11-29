@@ -135,6 +135,12 @@ feedback and the final reply, including after a restart. `/usage turn TURN_ID`
 and `wairu turn usage TURN_ID` show the requested limit beside measured usage.
 Guarded turns use the output limit on their spending budget.
 
+If a capped tool stream reaches a verified output-limit ending, Wairu
+discards the tool proposal and asks once for a summary with tools disabled.
+The turn remains incomplete. Headless exits with code 8 and marks the request
+and result with `truncated_tool_stream`. `turn usage TURN_ID --attempts`
+identifies the original cutoff.
+
 On a compatible llmcore build, native tool results attach to the assistant
 message that requested them. A reviewer can read a file, read it again after
 an edit in a later assignment, and compare both results even when the service

@@ -1423,6 +1423,12 @@ class CodingReceipts(JournalWriter):
                 or (body["calls"] and finish != "tool_calls")
             ):
                 raise ValueError("Invalid settled native stream")
+            if "truncated_tool_stream" in body and (
+                body["truncated_tool_stream"] is not True or finish != "length" or body["calls"]
+                or not completion.get("tool_stream") or not self.opened.get("max_output_tokens")
+                or self.opened.get("output_limit_redraft") != OUTPUT_LIMIT_REDRAFT_POLICY
+            ):
+                raise ValueError("Invalid recorded native tool cutoff")
             if kind == "attempt.reconciled":
                 attempt = self.recoverable_provider_attempt
                 step, assistant = body["step"], body.get("assistant_id")
@@ -1898,7 +1904,10 @@ class CodingReceipts(JournalWriter):
             if body.get("tool_stop") != expected_stop or (last and last["repair"]):
                 raise ValueError("The closed result differs from the tool failure receipt")
             final = final_step.get("stream_finish_reason")
-            truncated = (
+            truncated_tools = self.truncated_tool_stream
+            if body.get("truncated_tool_stream") is not (True if truncated_tools else None):
+                raise ValueError("The closed result differs from the recorded tool cutoff")
+            truncated = truncated_tools or (
                 self.opened.get("output_limit_redraft") and not expected_stop and final != "stop"
                 and any(map(output_limited_answer, self.steps.values()))
             )
@@ -2483,6 +2492,10 @@ class CodingReceipts(JournalWriter):
         return None
 
     @property
+    def truncated_tool_stream(self) -> bool:
+        return any(step.get("truncated_tool_stream") is True for step in self.steps.values())
+
+    @property
     def final_redraft(self) -> tuple[int, str] | None:
         if self.tool_stall:
             return None
@@ -3021,6 +3034,7 @@ class CodingReceipts(JournalWriter):
             ]} if self.opened.get("headless_review") else {}),
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),
             **({"output_truncated": True} if self.closed and self.closed.get("output_truncated") else {}),
+            **({"truncated_tool_stream": True} if self.truncated_tool_stream else {}),
             **({"headless_route": self.opened["headless_route"]["choice"]} if "headless_route" in self.opened else {}),
             **({"pin_task": True} if self.opened.get("pin_task") is True else {}),
             **({"offload_shell_feedback": True} if self.opened.get("offload_shell_feedback") is True else {}),

@@ -415,6 +415,7 @@ class CodingFrames:
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             step = body["step"]
             self.emit("model.settled", step=step, recovered=kind == "attempt.reconciled",
+                      **({"truncated_tool_stream": True} if body.get("truncated_tool_stream") else {}),
                       **origin, **self._request_link(body), **_observations(body, "context_observation" if "context_observation" in body else "headless_context_observation"))
             if rejected := body.get("tool_rejection"):
                 self.emit("tools.rejected", step=step, **rejected, **origin)
