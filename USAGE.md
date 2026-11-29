@@ -878,6 +878,14 @@ session, a changed file or an interrupted command without a result stops recover
 Inspect `last_recovery_block` with `turn show`. Resuming a closed turn prints the
 saved answer, including the original token and tool summaries.
 
+New recorded headless turns save the rendered Grimoire instructions before
+their first model request. Resume uses the saved system prompt, continuation,
+and any verifier or response-schema instructions. A later overlay edit takes
+effect for new turns. `turn show` reports the saved prompt receipt number.
+Use `turn show TURN_ID --events` to see its private text and spell revisions.
+With `--trace-context`, `trace timeline --turn TURN_ID --tree` shows whether
+each observed route's prepared system slot matched the saved text.
+
 For an approved local built-in shell call, `turn show` can show a
 `shell_completion` on the settled call. The shell capture committed the exit
 status and output before returning to the coding loop. Resume reuses that

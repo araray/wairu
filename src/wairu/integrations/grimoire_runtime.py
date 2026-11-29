@@ -229,6 +229,18 @@ class GrimoireRuntime:
         """
         resolved = self.resolve_spell_id(spell_id)
         conjured = self._grimoire.conjure_spell(resolved, variables=dict(variables))
+        return self._system_text(resolved, conjured)
+
+    def capture_spell(self, spell_id: str, *, system: bool = False, **variables: Any) -> dict[str, Any]:
+        """Return one rendered spell and its source revision from the same render."""
+        resolved = self.resolve_spell_id(spell_id)
+        conjured = self._grimoire.conjure_spell(resolved, variables=dict(variables))
+        text = self._system_text(resolved, conjured) if system else "\n\n".join(block.content for block in conjured.blocks)
+        provenance = conjured.provenance
+        return {"spell": resolved, "layer": self._layer_hint(resolved),
+                "source_revision": provenance.spell_hash if provenance is not None else None, "text": text}
+
+    def _system_text(self, resolved: str, conjured: Any) -> str:
         bad_roles = sorted(
             {
                 str(getattr(block.role, "value", block.role))

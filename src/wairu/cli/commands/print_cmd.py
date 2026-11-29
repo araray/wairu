@@ -81,6 +81,17 @@ from wairu.sessions.coding_receipts import (
     UnsettledTurn,
 )
 from wairu.sessions.deferred_tools import tool_schema_budget_from_config
+from wairu.sessions.headless_prompt import (
+    BASE_SPELL,
+    CHECK_SPELL,
+    CONTINUATION_SPELL,
+    HEADLESS_PROMPT_EVENT,
+    HEADLESS_PROMPT_VERSION,
+    REPAIR_SPELL,
+    SCHEMA_SPELL,
+    capture_headless_prompt,
+    headless_prompt_text,
+)
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
 from wairu.sessions.required_check import (
@@ -257,8 +268,8 @@ def print_command(
         return EXIT_FATAL
 
     record_turn |= swarm or pin_task or allow_steering or review_tools or allow_questions
-    headless_cancellation = record_turn
-    headless_pause = record_turn
+    headless_cancellation = record_turn and CODING_RECEIPT_VERSION > 1
+    headless_pause = headless_cancellation
     if resume_turn is not None and (record_turn or prompt or image):
         print("Error: --resume-turn takes its prompt and attachments from the journal", file=sys.stderr)
         return EXIT_FATAL
@@ -594,12 +605,14 @@ def print_command(
                     tool_limits = {key: receipts.opened[key]
                                    for key in ("max_tool_rounds", "tool_limit_synthesis", "max_output_tokens")
                                    if key in receipts.opened}
+                    prompt_profile = receipts.opened.get("headless_prompt_version")
                 else:
                     tool_limits = {"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}
                     if output_limit is not None:
                         tool_limits["max_output_tokens"] = output_limit
                     if CODING_RECEIPT_VERSION > 1:
                         tool_limits["tool_limit_synthesis"] = TOOL_LIMIT_SYNTHESIS_POLICY
+                    prompt_profile = HEADLESS_PROMPT_VERSION if CODING_RECEIPT_VERSION > 1 else None
                 binding_fields = {
                     "provider": effective_provider,
                     "model": effective_model,
@@ -611,6 +624,7 @@ def print_command(
                     "allowed_tools": sorted(parse_allowed_tools(allowed_tools)),
                     "permission_mode": permission_mode,
                     "persona_allow": persona_tool_allow,
+                    **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                     **({"required_check": require_check} if require_check is not None else {}),
                     **tool_limits,
                     **({"mcp_sources": [source.server.binding_record() for source in mcp_sources]} if mcp_sources else {}),
@@ -662,6 +676,7 @@ def print_command(
                         BudgetLedger(receipts.journal, receipts.workspace).status(budget)
                     opening = dict(
                         version=version,
+                        **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                         repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
                         host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
                         **({"output_limit_redraft": OUTPUT_LIMIT_REDRAFT_POLICY}
@@ -678,8 +693,8 @@ def print_command(
                         **({"required_check": require_check} if require_check is not None else {}),
                         **({"pin_task": True} if pin_task else {}),
                         **({"headless_steering": True} if allow_steering else {}),
-                        headless_cancellation=True,
-                        headless_pause=True,
+                        **({"headless_cancellation": True} if headless_cancellation else {}),
+                        **({"headless_pause": True} if headless_pause else {}),
                         **({"headless_review": True} if review_tools else {}),
                         **({"headless_questions": True, "question_version": QUESTION_FORM_VERSION}
                            if allow_questions else {}),
@@ -1049,6 +1064,11 @@ async def _run_headless(
             if handled:
                 return exit_code
 
+        command = receipts.opened.get("required_check") if receipts else (opening_preview or {}).get("required_check")
+        saved_prompt = receipts.headless_prompt if receipts else None
+        if receipts and receipts.opened.get("headless_prompt_version") and saved_prompt is None:
+            saved_prompt = capture_headless_prompt(runtime, _headless_tools_prompt(tools), command, response_schema)
+        continuation = saved_prompt["spells"]["continuation"]["text"] if saved_prompt else runtime.render(CONTINUATION_SPELL)
         dispatcher = ToolDispatcher(
             llmcore,
             session_id,
@@ -1080,9 +1100,7 @@ async def _run_headless(
             # Answer the user directly with the tool results — the default
             # fly continuation ("...say GOAL_COMPLETE") makes some models emit
             # ONLY the completion token instead of the actual answer.
-            continuation_instruction=runtime.render(
-                "wairu/turn/continuation_direct_answer"
-            ),
+            continuation_instruction=continuation,
             # W3: catalog policy stamping (rune-carried, same as darwin).
             rune_catalog=rune_catalog,
             # W4: the configured persona default's allowlist restricts the
@@ -1120,16 +1138,17 @@ async def _run_headless(
                 if receipts.program_admission is None:
                     profile = await dispatcher.program_admission(receipts.workspace)
                     await receipts.add("program.admitted", "", profile=profile)
-            system_prompt = _build_system_prompt(runtime, tools)
-            command = receipts.opened.get("required_check") if receipts else (opening_preview or {}).get("required_check")
-            if command is not None:
-                system_prompt += "\n\n" + runtime.render("wairu/headless/required_check", command=json.dumps(command))
+            system_prompt = headless_prompt_text(saved_prompt) if saved_prompt else _build_system_prompt(runtime, tools)
+            if saved_prompt is None and command is not None:
+                system_prompt += "\n\n" + runtime.render(CHECK_SPELL, command=json.dumps(command))
             response_options = {}
             if response_schema:
-                system_prompt += "\n\n" + runtime.render("wairu/headless/response_schema", schema=response_schema.text)
+                if saved_prompt is None:
+                    system_prompt += "\n\n" + runtime.render(SCHEMA_SPELL, schema=response_schema.text)
+                repair = saved_prompt["spells"]["repair"]["text"] if saved_prompt else runtime.render(REPAIR_SPELL)
                 response_options = {
                     "response_schema": response_schema,
-                    "response_repair_instruction": runtime.render("wairu/headless/response_repair"),
+                    "response_repair_instruction": repair,
                 }
             if opening_preview:
                 from wairu.cli.context_preview import show_opening_context
@@ -1147,6 +1166,8 @@ async def _run_headless(
                 await resume_paused_turn(receipts)
                 if recorder:
                     recorder.receipt("turn.resumed", receipts.tail)
+            if receipts and saved_prompt is not None and receipts.headless_prompt is None:
+                await receipts.add(HEADLESS_PROMPT_EVENT, "", **saved_prompt)
             last_conflict = None
             with dispatcher.recorded_capacity(capacity) if capacity is not None else nullcontext():
                 while True:
@@ -1571,17 +1592,20 @@ def _build_system_prompt(runtime: Any, tools: list[Any]) -> str:
     the shared runtime (W2 — a user overlay can override it); the dynamic
     tool block stays code-composed so an overlay can never silently drop it.
     """
-    base = runtime.render_system("wairu/headless/system")
+    base = runtime.render_system(BASE_SPELL)
+    block = _headless_tools_prompt(tools)
+    return f"{base}\n\n{block}" if block else base
+
+
+def _headless_tools_prompt(tools: list[Any]) -> str:
     if tools:
         try:
             from wairu.plugins.registry import format_tools_for_prompt
 
-            block = format_tools_for_prompt(tools)
-            if block:
-                return f"{base}\n\n{block}"
+            return format_tools_for_prompt(tools) or ""
         except Exception as e:
             logger.debug("Headless tool-prompt build failed: %s", e)
-    return base
+    return ""
 
 
 def _summarize_tool_calls(turn: ToolTurnResult) -> list[dict[str, Any]]:

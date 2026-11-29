@@ -11,6 +11,7 @@ from wairu.sessions.trace_council_inputs import (
     validate_facilitator_input_basis,
 )
 from wairu.sessions.trace_council_wire import PREPARED_PASSAGES, validate_prepared_passages
+from wairu.sessions.headless_prompt import validate_prepared_system
 from wairu.sessions.trace_worker_inputs import validate_worker_input_matches
 from wairu.sessions.trace_feedback import validate_feedback_matches
 
@@ -253,6 +254,10 @@ class ProviderProjection:
             if phase != "adapter_entered":
                 raise ValueError("Invalid prepared feedback observation boundary")
             item["feedback_matches"] = validate_feedback_matches(row["feedback_matches"], event.get("messages"))
+        if "headless_system" in row:
+            if phase != "adapter_entered":
+                raise ValueError("Invalid headless system observation boundary")
+            item["headless_system"] = validate_prepared_system(row["headless_system"], event.get("messages"))
         item["producer_dropped_before"] = event["dropped_before"]
 
     def result(self):

@@ -76,8 +76,9 @@ from wairu.sessions.trace_tool_calls import (
     tool_call_timings,
     validate_hook_observation,
 )
-from wairu.sessions.trace_worker_inputs import validate_worker_input_basis, worker_input_matches
 from wairu.sessions.trace_feedback import adapter_feedback_matches, validate_feedback_basis
+from wairu.sessions.headless_prompt import validate_prepared_system
+from wairu.sessions.trace_worker_inputs import validate_worker_input_basis, worker_input_matches
 
 logger = logging.getLogger(__name__)
 _SCHEMA = "wairu.trace.v1"
@@ -263,6 +264,7 @@ class TraceRecorder:
         self._context_bindings: dict = {}
         self._worker_input_probe = None
         self._feedback_probe = None
+        self._headless_system = None
         self._worker_history = ()
         self._call = 0
         self._dropped = 0
@@ -372,9 +374,9 @@ class TraceRecorder:
     def bind_context_sequences(
         self, instructions: int | None, pressure: int | None, retry: int | None = None,
         *, ancestry: dict | None = None, model_start: tuple[int, int] | None = None, worker_input=None,
-        foreground_feedback=None,
+        foreground_feedback=None, headless_prompt=None,
     ):
-        previous = self._context_bindings, self._worker_input_probe, self._feedback_probe
+        previous = self._context_bindings, self._worker_input_probe, self._feedback_probe, self._headless_system
         self._context_bindings = {
             f"{kind}_sequence": at
             for kind, at in (("instruction", instructions), ("pressure", pressure), ("context_retry", retry))
@@ -386,6 +388,9 @@ class TraceRecorder:
             self._context_bindings.update(step=model_start[0], journal_seq=model_start[1])
         self._worker_input_probe = worker_input
         self._feedback_probe = foreground_feedback
+        self._headless_system = None
+        if headless_prompt is not None:
+            self._context_bindings["headless_prompt_sequence"], self._headless_system = headless_prompt
         if foreground_feedback is not None:
             self._context_bindings["feedback_basis"] = foreground_feedback.basis
         if worker_input is not None:
@@ -395,7 +400,7 @@ class TraceRecorder:
         try:
             yield
         finally:
-            self._context_bindings, self._worker_input_probe, self._feedback_probe = previous
+            self._context_bindings, self._worker_input_probe, self._feedback_probe, self._headless_system = previous
 
     @property
     def captures_ancestry(self) -> bool:
@@ -406,7 +411,7 @@ class TraceRecorder:
         return self._worker_bound and self._context_key is not None
 
     @property
-    def captures_foreground_feedback(self) -> bool:
+    def captures_foreground_inputs(self) -> bool:
         return self.captures_ancestry and not self._worker_bound
 
     def select_worker_history(self, prefix) -> None:
@@ -532,6 +537,7 @@ class TraceRecorder:
         foreground = self._feedback_probe
         feedback = worker_input.feedback if worker_input is not None else foreground.feedback if foreground else ()
         foreground_selected = 0
+        headless_system_probed = False
         if (key := self._context_key or self._http_key) is not None and context_supported:
             try:
                 from llmcore.routing.context_manifest import AttemptContextPolicy
@@ -559,7 +565,8 @@ class TraceRecorder:
                             options["http_body_observer"] = observe_body
                         elif self._http_bodies is not None:
                             options["http_body_observer"] = self._http_bodies.submit
-                if (council_inputs is not None or worker_input is not None) and "text_probe" in supported:
+                if (council_inputs is not None or worker_input is not None or self._headless_system is not None
+                        ) and "text_probe" in supported:
                     try:
                         from llmcore.routing.context_manifest import (
                             PreparedTextProbe,
@@ -570,11 +577,14 @@ class TraceRecorder:
                     else:
                         if worker_input is not None:
                             system, brief = worker_input.system, worker_input.query
-                        else:
+                        elif council_inputs is not None:
                             _, system, brief = council_inputs
+                        else:
+                            system, brief = self._headless_system, None
+                            headless_system_probed = True
                         probe = PreparedTextProbe(
                             system=prepared_text_identity(self._context_key, system),
-                            query=prepared_text_identity(self._context_key, brief),
+                            query=prepared_text_identity(self._context_key, brief) if brief is not None else None,
                         )
                         options["text_probe"] = probe
                         if brief_probe is not None and "prepared_query_observer" in supported:
@@ -617,6 +627,14 @@ class TraceRecorder:
                         matches = adapter_feedback_matches(manifest, fields.get("messages"), foreground_selected)
                         if matches is not None:
                             fields["feedback_matches"] = matches
+                    except (AttributeError, TypeError, ValueError):
+                        pass
+                if headless_system_probed and fields["phase"] == "adapter_entered":
+                    try:
+                        [system] = [item for item in manifest.prepared_text if item.source == "system"]
+                        fields["headless_system"] = validate_prepared_system(
+                            {"status": system.status, "position": system.position}, fields.get("messages"),
+                        )
                     except (AttributeError, TypeError, ValueError):
                         pass
                 if feedback_count is not None and probe is not None and fields["phase"] == "adapter_entered":
@@ -887,6 +905,16 @@ class TraceProjection:
             self.turn_id is None or self.worker is not None or not self.context_comparison or kind != "provider.observation"
         ):
             raise ValueError("Feedback matches require an opted-in foreground trace")
+        if "headless_prompt_sequence" in row and (
+            self.worker is not None or not self.context_comparison or start_link is None
+            or type(row["headless_prompt_sequence"]) is not int
+            or not 1 < row["headless_prompt_sequence"] < start_link["journal_seq"]
+        ):
+            raise ValueError("Headless prompt binding requires an opted-in request start")
+        if "headless_system" in row and (
+            self.turn_id is None or self.worker is not None or not self.context_comparison or kind != "provider.observation"
+        ):
+            raise ValueError("Headless system observation requires an opted-in foreground trace")
         if {"worker_input_basis", "worker_history_positions"} & row.keys():
             if self.worker is None or not self.context_comparison or start_link is None:
                 raise ValueError("Worker input basis requires an opted-in worker request start")

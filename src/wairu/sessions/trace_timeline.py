@@ -12,6 +12,7 @@ from pathlib import Path
 
 from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION, pending_interactive_in
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_parent
+from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT
 from wairu.sessions.journal import (
     SessionJournal,
     UninitializedJournal,
@@ -67,6 +68,7 @@ _RECEIPT_TARGETS = {
 }
 _CODING_LABELS = {
     "turn.opened": "Turn admitted",
+    HEADLESS_PROMPT_EVENT: "Headless prompt saved",
     "attempt.started": "Model request started",
     "attempt.not_sent": "Model request refused before send",
     "attempt.context_rejected": "Provider rejected context",
@@ -123,6 +125,8 @@ def read_timeline_capture(path, *, binding=None):
         if link is None and row["kind"] in _RECEIPT_TARGETS:
             link = {"kind": row["kind"], "journal_seq": row["journal_seq"]}
         if link is not None:
+            if "headless_prompt_sequence" in row:
+                link["headless_prompt_sequence"] = row["headless_prompt_sequence"]
             if "feedback_basis" in row:
                 link["feedback_basis"] = row["feedback_basis"]
             if "worker_input_basis" in row:
@@ -166,7 +170,8 @@ def read_timeline_capture(path, *, binding=None):
 
 def timeline_sequences(marks):
     needed = {mark[field] for mark in marks
-              for field in ("journal_seq", "proposal_sequence", "approval_sequence", "effect_sequence") if field in mark}
+              for field in ("journal_seq", "proposal_sequence", "approval_sequence", "effect_sequence",
+                            "headless_prompt_sequence") if field in mark}
     needed.update(row[field] for mark in marks for row in mark.get("feedback_basis", {}).get("selection", ())
                   for field in ("result_sequence", "projection_sequence") if row[field] is not None)
     return needed
@@ -402,6 +407,17 @@ def project_timeline_capture(number, report, marks, entries, receipts, *, input_
                 model_attempts.add(mark["attempt"])
                 model_cursors.add(sequence)
                 observation["routes"] = routes.pop(mark["attempt"], [])
+                if cursor := mark.get("headless_prompt_sequence"):
+                    if event(sequence)[1].get("headless_prompt_sequence") == cursor and event(cursor)[0] == HEADLESS_PROMPT_EVENT:
+                        observation["headless_prompt_sequence"] = cursor
+                        for route in observation["routes"]:
+                            provider = attempts[route["number"] - 1]
+                            route["prepared_system"] = provider.get("headless_system") or {"status": (
+                                "refused_before_adapter" if "required_input_tokens" in provider
+                                else "unavailable" if "adapter_entered" in provider["phases"] else "adapter_entry_unobserved"
+                            )}
+                    else:
+                        observation["headless_prompt_unavailable"] = True
                 if "feedback_basis" in mark:
                     try:
                         basis = verify_feedback_basis(mark["feedback_basis"], entries[sequence], entries, receipts)
@@ -631,6 +647,10 @@ def _format_route(route):
         text += "\n" + "\n".join(format_worker_route_inputs(prepared))
     if feedback := route.get("prepared_feedback"):
         text += "\n" + "\n".join(format_feedback_route(feedback))
+    if system := route.get("prepared_system"):
+        text += f"\n      Saved system prompt · {system['status'].replace('_', ' ')}"
+        if system.get("position") is not None:
+            text += f" · input {system['position']}"
     return text
 
 
@@ -769,6 +789,10 @@ def format_timeline_entry(entry):
         if disposition and disposition not in (label, "Succeeded", "Failed"):
             line += f" · {disposition}"
         lines.append(line)
+        if cursor := observation.get("headless_prompt_sequence"):
+            lines.append(f"  Saved headless prompt · journal #{cursor}")
+        elif observation.get("headless_prompt_unavailable"):
+            lines.append("  Saved headless prompt link unavailable")
         if basis := observation.get("input_basis"):
             lines.extend(format_worker_input_basis(basis))
         if basis := observation.get("feedback_basis"):

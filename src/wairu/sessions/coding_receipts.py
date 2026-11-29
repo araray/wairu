@@ -26,6 +26,7 @@ from wairu.sessions.coding_program_contract import (
 from wairu.sessions.context_observation import valid_context_observation
 from wairu.sessions.editor_edit import valid_editor_apply
 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR_TOOL
+from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, HEADLESS_PROMPT_VERSION, validate_headless_prompt
 from wairu.sessions.journal import (
     JournalConflict,
     JournalWriter,
@@ -482,6 +483,8 @@ class CodingReceipts(JournalWriter):
         self.response_repair: dict[str, Any] | None = None
         self.check_reminder_step: int | None = None
         self.opened: dict[str, Any] = {}
+        self.headless_prompt: dict[str, Any] | None = None
+        self.headless_prompt_sequence: int | None = None
         self.program_admission: dict[str, Any] | None = None
         self.steps: dict[int, dict[str, Any]] = {}
         self.step_sequences: dict[int, int] = {}
@@ -681,6 +684,12 @@ class CodingReceipts(JournalWriter):
                 *_BUDGETED_VERSIONS, *_INTERACTIVE_VERSIONS,
             ):
                 raise ValueError("Unsupported coding turn receipt version")
+            if "headless_prompt_version" in body and (
+                self.stream_category != "coding" or self.parent or body.get("parent_session")
+                or version not in _HEADLESS_CODING_VERSIONS
+                or type(body["headless_prompt_version"]) is not int or body["headless_prompt_version"] != HEADLESS_PROMPT_VERSION
+            ):
+                raise ValueError("Invalid headless prompt profile")
             if structured_interactive or version in STRUCTURED_CODING_VERSIONS.values():
                 self.response_schema = ResponseSchema.from_record(body.get("response_schema"))
             elif "response_schema" in body:
@@ -969,6 +978,14 @@ class CodingReceipts(JournalWriter):
                     query=body.get("display_prompt"), prompt=body.get("prompt"), system_prompt=body.get("system_prompt"),
                 )
             self.opened = body
+        elif kind == HEADLESS_PROMPT_EVENT:
+            if (not self.opened.get("headless_prompt_version") or self.headless_prompt is not None
+                    or self.provider_attempt or self.steps or self.closed or self.cancelled or self.archived or self.archive_request):
+                raise ValueError("Unexpected headless prompt admission")
+            validate_headless_prompt(body, required_check=self.opened.get("required_check") is not None,
+                                     structured=self.response_schema is not None)
+            self.headless_prompt = body
+            self.headless_prompt_sequence = sequence
         elif kind == "program.admitted":
             if (
                 not self.headless_program or self.program_admission is not None
@@ -1022,6 +1039,11 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid recorded required-check reminder")
             self.check_reminder_step = step
         elif kind == "attempt.started":
+            if self.opened.get("headless_prompt_version") and self.headless_prompt_sequence is None:
+                raise ValueError("The model request requires its saved headless prompt")
+            prompt_cursor = body.get("headless_prompt_sequence")
+            if (prompt_cursor is not None and type(prompt_cursor) is not int) or prompt_cursor != self.headless_prompt_sequence:
+                raise ValueError("The model request changed its headless prompt binding")
             if self.headless_program and self.program_admission is None:
                 raise ValueError("The headless program capability has no admission receipt")
             if self.headless_context and (not self.headless_context_binding or not body.get("completion")):
@@ -3121,6 +3143,7 @@ class CodingReceipts(JournalWriter):
                if instructions else {}),
             **({"file_instruction_scopes": scoped, "instruction_sequence": self.instruction_sequence}
                if self.tracks_file_instructions else {}),
+            **({"headless_prompt_sequence": self.headless_prompt_sequence} if self.headless_prompt_sequence is not None else {}),
             **({"memory_recall": self.opened["memory_recall"]} if "memory_recall" in self.opened else {}),
             **({"tool_output": outputs} if outputs else {}),
             "calls": calls,

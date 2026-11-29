@@ -715,7 +715,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     saved_step = int(crash.split("/")[1]) if crash and crash.startswith("response-saved/") else None
     if historic_shell or load_race.exists() or feedback_race.exists() or crash in {
         "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "attempt.reconciled",
-        "response.repair_requested", "attempt.settled", "tool.result",
+        "response.repair_requested", "attempt.settled", "tool.result", "prompt.headless_admitted",
         "tools.stalled", "turn.closed",
         "before-tool-stall", "before-read-stall", "before-read-cycle",
     } or saved_step is not None:
@@ -2367,6 +2367,37 @@ def test_resume_context_refusal_reuses_completed_patch_without_another_provider_
     reloaded = CodingReceipts(journal, str(workspace), turn.id)
     reloaded.load()
     assert reloaded.rejections == {2: 2} and reloaded.closed is not None
+
+
+def test_resume_keeps_headless_prompt_saved_before_the_first_provider_call(workspace):
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+
+    from tests.unit.test_grimoire_runtime import _scaffold_user_repo, _write_spell
+    from wairu.sessions.headless_prompt import BASE_SPELL, HEADLESS_PROMPT_EVENT
+    from wairu.sessions.trace_timeline import inspect_timeline
+
+    overlay = _scaffold_user_repo(workspace)
+    original = "Frozen opening instructions from the private test overlay."
+    _write_spell(overlay, BASE_SPELL, original, role="SYSTEM")
+    with (workspace / "fixture.toml").open("a") as profile:
+        profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n')
+    turn = interrupted(workspace, HEADLESS_PROMPT_EVENT)
+    assert turn.headless_prompt["spells"]["base"]["text"] == original
+    assert turn.provider_attempt is None and not (workspace / "requests").exists()
+    opened = turn.headless_prompt_sequence
+    _write_spell(overlay, BASE_SPELL, "Later revision for new turns only.", role="SYSTEM")
+    capture = workspace / "frozen-prompt.jsonl"
+    code, response, stderr = run_host(workspace, ["--resume-turn", turn.id, "--trace-context", "--trace-file", str(capture)])
+    assert code == 0 and response["response"] == "Verified the edit.", (response, stderr)
+    turn.load()
+    assert turn.headless_prompt_sequence == opened and turn.headless_prompt["spells"]["base"]["text"] == original
+    timeline = inspect_timeline([capture], journal=turn.journal, workspace=turn.workspace)
+    starts = [observation for row in timeline["events"] if row["kind"] == "attempt.started"
+              for observation in row.get("observed_in", ())]
+    assert len(starts) == 4 and all(row["headless_prompt_sequence"] == opened for row in starts)
+    if hasattr(AttemptContextPolicy, "text_probe"):
+        assert all(route["prepared_system"]["status"] == "matched" for row in starts for route in row["routes"])
+    assert original not in capture.read_text() and original not in json.dumps(timeline)
 
 
 @pytest.mark.parametrize("legacy_feedback", [False, True])

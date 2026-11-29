@@ -21,7 +21,7 @@ _RECORDS_PER_POLL = 256
 _FOLLOW_SCHEMA = "wairu.trace.follow.v1"
 _FOLLOW_NUMBERS = (
     "elapsed_ns", "unix_time_ns", "attempt", "step", "journal_seq", "instruction_sequence", "pressure_sequence",
-    "retry_sequence", "context_retry_sequence",
+    "retry_sequence", "context_retry_sequence", "headless_prompt_sequence",
     "call", "proposal_sequence", "invocation", "approval_sequence", "effect_sequence", "schemas", "feedback", "staged",
     "first_stream_text_at_ns", "dropped", "exit_code", "round", "seat", "brief_revision", "route_ordinal",
     "observation_sequence", "observed_ns", "dropped_before", "messages", "tools", "prompt_tokens",

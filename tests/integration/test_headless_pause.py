@@ -15,6 +15,8 @@ import pytest
 from benchmarks import replacement
 from benchmarks.chess_observations import report_trial
 from tests.integration.test_openrouter_stream_recovery import MODEL, configure, stream_response
+from tests.unit.test_grimoire_runtime import _scaffold_user_repo, _write_spell
+from wairu.sessions.headless_prompt import BASE_SPELL, CONTINUATION_SPELL, HEADLESS_PROMPT_EVENT
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.turn_pausing import EXIT_HEADLESS_PAUSED
 
@@ -35,6 +37,15 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
     shell_started, shell_release = workspace / "started", workspace / "release"
     calls = workspace / "calls"
     correction = "Include evidence from the preserved shell step."
+    inherited_system = "Original private system fixture."
+    inherited_continuation = "Original private continuation fixture."
+    updated_system = "Updated private system fixture."
+    updated_continuation = "Updated private continuation fixture."
+    overlay = None
+    if boundary == "shell-result":
+        overlay = _scaffold_user_repo(tmp_path)
+        _write_spell(overlay, BASE_SPELL, inherited_system, role="SYSTEM")
+        _write_spell(overlay, CONTINUATION_SPELL, inherited_continuation)
     (workspace / "stage.py").write_text(
         "from pathlib import Path\nimport time\n"
         "with Path('calls').open('a') as out: out.write('once\\n')\n"
@@ -51,6 +62,10 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             self.lock, self.requests, self.failures = Lock(), [], []
 
         def answer(self, body):
+            if overlay:
+                serialized = json.dumps(body["messages"])
+                assert inherited_system in serialized
+                assert updated_system not in serialized and updated_continuation not in serialized
             if len(self.requests) == 1:
                 def first():
                     provider_entered.set()
@@ -59,6 +74,8 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
 
                 return first
             if len(self.requests) == 2:
+                if overlay:
+                    assert inherited_continuation in serialized
                 exchange = replacement.native_feedback(body["messages"], "shell-call")
                 if len(exchange) != 2 or "verified shell receipt" not in json.dumps(exchange):
                     raise ValueError("Original native result is missing")
@@ -75,6 +92,9 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
         path.parent.mkdir(parents=True)
     with replacement.serve(script) as endpoint:
         env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        if overlay:
+            with profile.open("a") as handle:
+                handle.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n')
         route_flags = ["--provider", "openrouter", "--model", MODEL]
         if boundary == "model-proposal":
             profile.write_text(profile.read_text().replace(
@@ -127,6 +147,9 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                 if boundary == "model-proposal":
                     steering = cli("turn", "steer", identifier, correction, "--at", str(snapshot["through_seq"]))
                     assert steering["state"] == "queued"
+                if overlay:
+                    _write_spell(overlay, BASE_SPELL, updated_system, role="SYSTEM")
+                    _write_spell(overlay, CONTINUATION_SPELL, updated_continuation)
                 watch_output = tmp_path / "watched.jsonl"
                 watch_command = [*base, "turn", "watch", identifier, "--json", "--recorded-captures",
                                  "--capture", str(capture)]
@@ -177,6 +200,29 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                     owner.communicate(timeout=10)
 
         timeline = cli("trace", "timeline", str(capture), str(resume_capture))
+        [prompt_entry] = [row for row in timeline["events"] if row["kind"] == HEADLESS_PROMPT_EVENT]
+        observed_starts = [observation for row in timeline["events"] if row["kind"] == "attempt.started"
+                           for observation in row.get("observed_in", ())]
+        assert len(observed_starts) == 2
+        for observation in observed_starts:
+            assert observation["headless_prompt_sequence"] == prompt_entry["sequence"]
+            [system_route] = observation["routes"]
+            if hasattr(AttemptContextPolicy, "text_probe"):
+                assert system_route["prepared_system"] == {"status": "matched", "position": 1}
+            else:
+                assert system_route["prepared_system"] == {"status": "unavailable"}
+        assert all(marker not in json.dumps(timeline) for marker in (inherited_system, inherited_continuation))
+        if overlay:
+            from wairu.integrations.grimoire_runtime import build_grimoire_runtime
+
+            runtime = build_grimoire_runtime({"user_repo_path": str(overlay)})
+            [frozen] = [row["body"] for row in journal.replay(str(workspace), "coding", identifier)
+                        if row["kind"] == HEADLESS_PROMPT_EVENT]
+            assert frozen["spells"]["base"]["text"] == inherited_system
+            assert frozen["spells"]["continuation"]["text"] == inherited_continuation
+            replacement_system = runtime.capture_spell(BASE_SPELL, system=True)
+            assert replacement_system["text"] == updated_system
+            assert frozen["spells"]["base"]["source_revision"] != replacement_system["source_revision"]
         for boundary_kind in ("turn.paused", "turn.resumed"):
             [receipt] = [row for row in timeline["events"] if row["kind"] == boundary_kind]
             assert receipt["observed_in"][0]["kind"] == boundary_kind
@@ -204,7 +250,9 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             assert all("prepared_feedback" not in item for item in unavailable["routes"])
             exported = tmp_path / "shareable-feedback.jsonl"
             cli("trace", "export", str(resume_capture), "--profile", "shareable", "--output", str(exported))
-            assert all(field not in exported.read_text() for field in ("feedback_basis", "feedback_matches", "verified shell receipt"))
+            assert all(field not in exported.read_text() for field in (
+                "feedback_basis", "feedback_matches", "headless_prompt_sequence", "headless_system", "verified shell receipt",
+            ))
             offline = tmp_path / "resume-02" / "native" / "trace.jsonl"
             offline.parent.mkdir(parents=True)
             replay = cli(*options, "--resume-turn", identifier, "--trace-file", str(offline), jsonl=True)

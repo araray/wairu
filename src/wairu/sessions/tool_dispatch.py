@@ -3731,10 +3731,15 @@ class ToolDispatcher:
                 from wairu.sessions.trace_worker_inputs import worker_input_probe
 
                 traced_inputs = worker_input_probe(receipts, step, system_prompt, attempt_text, prepared_options)
-            elif self._recorder and self._recorder.captures_foreground_feedback:
+            elif self._recorder and self._recorder.captures_foreground_inputs:
                 from wairu.sessions.trace_feedback import foreground_feedback_probe
 
                 traced_feedback = foreground_feedback_probe(receipts, step, prepared_options)
+            traced_system = None
+            if self._recorder and self._recorder.captures_foreground_inputs and receipts.headless_prompt is not None:
+                from wairu.sessions.headless_prompt import headless_prompt_text
+
+                traced_system = (receipts.headless_prompt_sequence, headless_prompt_text(receipts.headless_prompt))
             inventory_receipt = None
             if tool_inventory is not None:
                 from wairu.sessions.tool_inventory_receipts import capture_tool_inventory
@@ -3753,6 +3758,8 @@ class ToolDispatcher:
                 await receipts.add(
                     "attempt.started", attempt, step=step,
                     **({"instruction_sequence": receipts.instruction_sequence} if receipts.tracks_file_instructions else {}),
+                    **({"headless_prompt_sequence": receipts.headless_prompt_sequence}
+                       if receipts.headless_prompt_sequence is not None else {}),
                     **({"pressure_sequence": pressure_sequence} if pressure_sequence else {}),
                     **({"context_retry_sequence": retry_sequence} if retry_sequence else {}),
                     **({"replay_pin": replay_pin} if replay_pin else {}),
@@ -3778,6 +3785,7 @@ class ToolDispatcher:
                         ancestry=ancestry, model_start=(step, receipts.tail),
                         **({"worker_input": traced_inputs} if traced_inputs is not None else {}),
                         **({"foreground_feedback": traced_feedback} if traced_feedback is not None else {}),
+                        **({"headless_prompt": traced_system} if traced_system is not None else {}),
                     ) if self._recorder else nullcontext()
                 ):
                     transport = None
