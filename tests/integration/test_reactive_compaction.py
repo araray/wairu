@@ -48,6 +48,16 @@ def test_terminal_recovers_shortened_native_feedback_without_repeating_the_verif
     profile = config.read_text() + '\n[wairu.compaction]\nauto="literal"\nreactive=true\n'
     config.write_text(profile)
     monkeypatch.setattr(MemoryManager, "_get_precise_context_length", AsyncMock(return_value=24_000))
+    if guarded:
+        original_card = LLMCore.get_model_card
+
+        def enlarged_card(self, provider, model):
+            card = original_card(self, provider, model)
+            if (provider, model) == ("deepseek", "deepseek-fixture"):
+                return card.model_copy(update={"context": card.context.model_copy(update={"max_input_tokens": 24_000})})
+            return card
+
+        monkeypatch.setattr(LLMCore, "get_model_card", enlarged_card)
     calls.stream_workers = guarded
     budget = create("0.001") if guarded else None
     (root / "verifier.py").write_text(

@@ -84,11 +84,34 @@ def run(args):
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
 @pytest.mark.parametrize("mode", ["literal", "model"])
 def test_pressure_seals_a_cut_before_native_tool_loop_then_measures_the_shorter_history(routes, monkeypatch, mode):
+    from wairu.repl import session
+
     _, start, calls, previous, initial, capture = prepare(
         routes, monkeypatch, f'auto="{mode}"\nsummary_route="deepseek:deepseek-fixture"',
     )
+    saved = routes[0].parent / "sessions/owner.json"
+    before = saved.read_bytes()
+
+    class Prompts:
+        def __init__(self, **kwargs):
+            self.prompts = iter(("/context Please request a file.", "Please request a file.",
+                                 "/context Confirm the evidence again.", "Confirm the evidence again.", "/quit"))
+
+        async def prompt_async(self, label):
+            prompt = next(self.prompts)
+            if prompt == "Please request a file.":
+                assert saved.read_bytes() == before
+                assert not calls
+                assert not previous.journal.streams(previous.workspace, CATEGORY)
+                assert not list(capture.iterdir())
+            return prompt
+
+    monkeypatch.setattr(session, "PromptSession", Prompts)
     calls.scripted_reply = model_reply
-    assert "Checked." in run(start)
+    output = run(start)
+    assert "Checked." in output
+    assert ("literal handoff would fit" if mode == "literal" else "model summary at send time") in output
+    assert "below watermark" in output
     offset = int(mode == "model")
     assert [payload["model"] for _, payload in calls] == ["deepseek-fixture"] * offset + ["kimi-fixture"] * 3
 
@@ -98,6 +121,10 @@ def test_pressure_seals_a_cut_before_native_tool_loop_then_measures_the_shorter_
     assert pressure["outcome"] == "compacted"
     assert pressure["before_tokens"] > pressure["watermark_tokens"] > pressure["after_tokens"]
     assert pressure["budget"]["tool_schema_tokens"] > 0
+    assert f"Pressure {pressure['before_tokens']:,} tokens" in output
+    assert f"watermark {pressure['watermark_tokens']:,}" in output
+    if mode == "literal":
+        assert f"{pressure['after_tokens']:,} estimated tokens after" in " ".join(output.split())
     assert latest["history_handoff"] == compacted["history_handoff"] == pressure["handoff"]
     assert latest["context_pressure"]["outcome"] == "below_watermark"
     stream, = previous.journal.streams(previous.workspace, CATEGORY)
@@ -117,6 +144,14 @@ def test_pressure_seals_a_cut_before_native_tool_loop_then_measures_the_shorter_
             assert trace["pressure_bindings"] == [
                 {"attempt": i, "journal_seq": pressure["sequence"]} for i in (1, 2)
             ]
+            progression = _command(["trace", "context", str(path)])
+            first = progression["attempts"][0]
+            assert first["pressure_sequence"] == pressure["sequence"]
+            handoff = first["input"]["history_handoff"]
+            assert handoff["end"] - handoff["start"] == len(body["source_ids"])
+            text = run(["trace", "context", str(path), "--tree"])
+            assert f"Launch pressure decision · turn sequence {pressure['sequence']}" in text
+            assert f"Observed history handoff · {len(body['source_ids'])} saved messages replaced" in text
             exported = path.with_suffix(".share")
             run(["trace", "export", str(path), "--output", str(exported)])
             assert "pressure_sequence" not in exported.read_text() and body["text"] not in exported.read_text()
@@ -129,6 +164,7 @@ def test_pressure_seals_a_cut_before_native_tool_loop_then_measures_the_shorter_
 ])
 def test_read_output_from_the_admitted_handoff_only(routes, monkeypatch, mode, condition):
     from wairu.sessions import coding_handoff
+    from wairu.sessions.coding_receipts import CodingReceipts, RecordedOutputReader
 
     config, _ = routes
     _, start, calls, previous, initial, capture = prepare(
@@ -168,7 +204,7 @@ def test_read_output_from_the_admitted_handoff_only(routes, monkeypatch, mode, c
             if condition == "unlisted":
                 assert requested not in wire
             reader = next(tool["function"] for tool in payload["tools"] if tool["function"]["name"] == "read_tool_output")
-            assert "authorized by this turn or its handoff" in reader["description"]
+            assert "this turn or its handoff" in reader["description"]
             blob = previous.output_directory / f"{expected_id}.bin"
             if condition == "tampered":
                 blob.write_bytes(b"!" * artifact["retained_bytes"])
@@ -187,7 +223,12 @@ def test_read_output_from_the_admitted_handoff_only(routes, monkeypatch, mode, c
     assert "Checked." in run(start)
     [content] = observed
     if expected_error:
-        assert expected_error in content and "calibration" not in content
+        assert content == "Error: [execution_failed] Tool read_tool_output failed while executing."
+        _, current, *_ = _command(["turn", "list"])
+        receipt = CodingReceipts(previous.journal, previous.workspace, current["id"], parent=previous.parent)
+        receipt.load()
+        with pytest.raises(ValueError, match=expected_error):
+            asyncio.run(RecordedOutputReader(receipt, lambda: True).read(requested, offset=8, limit=11))
     else:
         page = json.loads(content)
         assert page["source_turn"] == previous.id and page["source_sequence"] == sequence
@@ -233,7 +274,8 @@ def test_a_second_cut_must_reduce_the_current_projection(routes, monkeypatch):
 def test_available_input_uses_the_smallest_configured_lane_member(routes, monkeypatch):
     from llmcore.api import LLMCore
 
-    _, start, _, _, _, _ = prepare(routes, monkeypatch, 'auto="literal"')
+    args, _, _, _, _, _ = prepare(routes, monkeypatch, 'auto="literal"')
+    start = [*args, "--record-turns", "--session", "owner"]
     config = routes[0]
     with config.open("a") as stream:
         stream.write(

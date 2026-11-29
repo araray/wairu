@@ -22,7 +22,7 @@ from wairu.sessions.coding_handoff import (
 )
 from wairu.sessions.coding_receipts import CodingReceipts, UnsettledTurn, history_receipt
 from wairu.sessions.handoff_images import IMAGE_TOKEN_ESTIMATE
-from wairu.sessions.journal import JournalConflict, JournalWriter, contract_digest
+from wairu.sessions.journal import JournalConflict, JournalWriter, UninitializedJournal, contract_digest
 
 
 def compaction_policy(settings, *, admit_feedback_retry=False):
@@ -158,33 +158,137 @@ async def _measure(
     }
 
 
-def _previous_state(receipts):
-    source = receipts.opened["llmcore_session_id"]
-    with receipts.journal.transaction() as db:
+def _previous_state(journal, workspace, parent, source, *, worker=False):
+    with journal.transaction() as db:
         db.execute("BEGIN")
-        latest = None if receipts.stream_category == "swarm-turn" else _latest_closed(db, receipts.workspace, receipts.parent)
-        head, previous = _event(db, receipts.workspace, receipts.parent, source)
+        latest = None if worker else _latest_closed(db, workspace, parent)
+        head, previous = _event(db, workspace, parent, source)
     pin = {"sequence": head, "proposal": contract_digest(previous)} if previous is not None else None
     return latest, head, previous, pin
 
 
+async def _closed_source(journal, workspace, parent, source, latest):
+    closed = CodingReceipts(journal, workspace, latest["id"], parent=parent)
+    await asyncio.to_thread(closed.load)
+    if (closed.interactive and closed.closed and not closed.archived
+            and closed.opened.get("llmcore_session_id") == source and closed.tail == latest["tail"]):
+        return closed
+    return None
+
+
+def _above_watermark(policy, measure):
+    from llmcore.context.budgeting import should_compress_prompt
+
+    ceiling = measure["budget"]["prompt_tokens_available"]
+    threshold = policy["threshold"]
+    measure["watermark_tokens"] = int(threshold * ceiling)
+    return should_compress_prompt(
+        prompt_tokens=measure["before_tokens"], prompt_budget_tokens=ceiling, threshold=threshold,
+    )
+
+
+async def _replacement_pressure(measure, session, previous, covered, body):
+    from llmcore.context.history_handoff import resolve_history_handoff
+    from llmcore.tokens import LocalMessageCounter
+
+    replaced = body["estimate"]["source_tokens"]
+    if previous is not None:
+        old = resolve_history_handoff(session, _handoff(previous))
+        additional = covered[len(previous["source_ids"]):]
+        replaced = await LocalMessageCounter().count_message_tokens([old.message, *additional]) + _media_tokens(additional)
+    return {**measure, "after_tokens": measure["before_tokens"] - replaced + body["estimate"]["handoff_tokens"]}
+
+
+def _replacement_outcome(measure):
+    if measure["after_tokens"] >= measure["before_tokens"]:
+        return "no_reduction"
+    if measure["after_tokens"] > measure["budget"]["prompt_tokens_available"]:
+        return "still_over_budget"
+    return "compacted"
+
+
+async def preview_context_pressure(
+    client, journal, workspace, parent, source, policy, *, provider, model, tools,
+    prompt, guidance, attachments, handoff, pool=None, exact=False,
+):
+    """Project a possible foreground cut using the same read-only inputs as launch."""
+    from llmcore.exceptions import LLMCoreError
+
+    if not supports_handoff(client) or not hasattr(client, "routing"):
+        return {"outcome": "compaction_unavailable"}
+    scope = journal, workspace, parent, source
+    try:
+        latest, head, previous, pin = await asyncio.to_thread(_previous_state, *scope)
+    except (FileNotFoundError, UninitializedJournal):
+        return {"outcome": "no_closed_source"}
+    if latest is None:
+        return {"outcome": "no_closed_source"}
+    if handoff != (_handoff(previous) if previous is not None else None):
+        return {"outcome": "stale_source"}
+    closed = await _closed_source(*scope, latest)
+    if closed is None:
+        return {"outcome": "no_closed_source"}
+    try:
+        session = await client.get_session(source)
+        store = storage_binding(client)
+        if previous is not None and previous["storage"] != store:
+            return {"outcome": "stale_source"}
+        route_options = {"windows": _pool_windows(pool)} if pool is not None else {}
+        if exact and pool is None:
+            from llmcore.routing.models import Target
+
+            adapter = client.get_provider(provider)
+            instance = provider or adapter.get_name()
+            route_options["target"] = Target(instance, model or adapter.default_model, instance=instance).spec()
+        measure = await _measure(
+            client, session, handoff, provider=provider, model=model, tools=tools, prompt=prompt,
+            guidance=guidance, attachments=attachments, **route_options,
+        )
+    except (ValueError, LLMCoreError):
+        return {"outcome": "budget_unavailable"}
+    if measure is None:
+        return {"outcome": "budget_unavailable"}
+    if _above_watermark(policy, measure):
+        try:
+            session, covered, review = await _review_source(
+                client, closed, policy["keep_recent"], head, previous, store, session=session,
+                offload_images=bool(policy.get("offload_images")),
+            )
+            body, _ = await _literal_proposal(session, covered, review, coding_turn=closed)
+        except (ValueError, LLMCoreError):
+            result = {"outcome": "no_eligible_cut", **measure}
+        else:
+            result = await _replacement_pressure(measure, session, previous, covered, body)
+            result.update(outcome=_replacement_outcome(result), covered_messages=len(covered),
+                          previously_covered=len(previous["source_ids"]) if previous else 0)
+            if policy["auto"] == "model":
+                result["outcome"] = "model_draft_required"
+    else:
+        result = {"outcome": "below_watermark", **measure}
+    current, _, _, current_pin = await asyncio.to_thread(_previous_state, *scope)
+    if current != latest or current_pin != pin:
+        return {"outcome": "stale_source"}
+    return result
+
+
+def _pool_windows(pool):
+    return [
+        {"instance": offer["instance"], "model": offer["model"], "window": offer["quote"]["input_limit"]}
+        for offer in pool.offers
+    ]
+
+
 async def _automatic_candidate(client, receipts, policy, measure, source, state, *, session):
     from llmcore.context import history_handoff_digest
-    from llmcore.context.history_handoff import resolve_history_handoff
     from llmcore.exceptions import LLMCoreError
-    from llmcore.tokens import LocalMessageCounter
 
     latest, head, previous, _ = state
     worker = receipts.worker if receipts.stream_category == "swarm-turn" else None
     worker_evidence = worker is not None and "history_evidence" in policy
     closed = receipts
     if worker is None:
-        closed = CodingReceipts(receipts.journal, receipts.workspace, latest["id"], parent=receipts.parent)
-        await asyncio.to_thread(closed.load)
-        if (
-            not closed.interactive or not closed.closed or closed.archived
-            or closed.opened.get("llmcore_session_id") != source or closed.tail != latest["tail"]
-        ):
+        closed = await _closed_source(receipts.journal, receipts.workspace, receipts.parent, source, latest)
+        if closed is None:
             return {"outcome": "no_closed_source", **measure}
     try:
         store = storage_binding(client)
@@ -222,18 +326,10 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
                 body = {key: value for key, value in draft.items() if key != "proposal"}
     if summary_outcome:
         measure = {**measure, "summary_outcome": summary_outcome}
-    if previous is None:
-        replaced = body["estimate"]["source_tokens"]
-    else:
-        old = resolve_history_handoff(session, _handoff(previous))
-        additional = covered[len(previous["source_ids"]):]
-        replaced = await LocalMessageCounter().count_message_tokens([old.message, *additional]) + _media_tokens(additional)
-    after = measure["before_tokens"] - replaced + body["estimate"]["handoff_tokens"]
-    result = {**measure, "after_tokens": after}
-    if after >= measure["before_tokens"]:
-        return {"outcome": "no_reduction", **result}
-    if after > measure["budget"]["prompt_tokens_available"]:
-        return {"outcome": "still_over_budget", **result}
+    result = await _replacement_pressure(measure, session, previous, covered, body)
+    outcome = _replacement_outcome(result)
+    if outcome != "compacted":
+        return {"outcome": outcome, **result}
     if (
         storage_binding(client) != store
         or history_handoff_digest((await client.get_session(source)).messages) != review["reviewed_history"]
@@ -256,14 +352,16 @@ async def record_context_pressure(
     client, receipts, before_handoff, *, provider, model, tools, prompt, guidance, attachments, target=None,
 ):
     """Seal a decision before dispatch. A published cut survives a crash before the turn binds it."""
-    from llmcore.context.budgeting import should_compress_prompt
     from llmcore.exceptions import LLMCoreError
 
     policy = receipts.opened["compaction"]
     source = receipts.opened["llmcore_session_id"]
-    state = await asyncio.to_thread(_previous_state, receipts)
-    latest, head, previous, pin = state
     worker = receipts.worker if receipts.stream_category == "swarm-turn" else None
+    state = await asyncio.to_thread(
+        _previous_state, receipts.journal, receipts.workspace, receipts.parent, source,
+        worker=receipts.stream_category == "swarm-turn",
+    )
+    latest, head, previous, pin = state
     initial = receipts.opened.get("history_handoff")
     automatic = (previous or {}).get("automatic", {})
     if automatic.get("turn") == receipts.id:
@@ -290,10 +388,7 @@ async def record_context_pressure(
         try:
             route_options = {"target": target} if target else {}
             if receipts.pool:
-                route_options["windows"] = [
-                    {"instance": offer["instance"], "model": offer["model"], "window": offer["quote"]["input_limit"]}
-                    for offer in receipts.pool.offers
-                ]
+                route_options["windows"] = _pool_windows(receipts.pool)
             elif route := receipts.opened.get("budget_route"):
                 from wairu.sessions.swarm_routes import MemberRoute
 
@@ -309,14 +404,8 @@ async def record_context_pressure(
             measure = None
         if measure is None:
             decision = {"outcome": "budget_unavailable"}
+        elif _above_watermark(policy, measure):
+            decision = await _automatic_candidate(client, receipts, policy, measure, source, state, session=session)
         else:
-            ceiling = measure["budget"]["prompt_tokens_available"]
-            threshold = policy["threshold"]
-            measure["watermark_tokens"] = int(threshold * ceiling)
-            if not should_compress_prompt(
-                prompt_tokens=measure["before_tokens"], prompt_budget_tokens=ceiling, threshold=threshold,
-            ):
-                decision = {"outcome": "below_watermark", **measure}
-            else:
-                decision = await _automatic_candidate(client, receipts, policy, measure, source, state, session=session)
+            decision = {"outcome": "below_watermark", **measure}
     await receipts.add("context.pressure", "launch", **decision)

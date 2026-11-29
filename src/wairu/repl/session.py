@@ -27,6 +27,7 @@ import uuid
 from contextlib import AsyncExitStack, aclosing, asynccontextmanager, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
+from functools import partial
 from itertools import product
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -1642,7 +1643,7 @@ class REPLSession:
         return await self.preview_draft_context(draft, routes=routes, show_text=show_text)
 
     async def preview_draft_context(self, draft, *, routes=(), show_text=False, compact=False) -> str:
-        from wairu.repl.context_view import format_alternate_context, format_context, format_pool_context
+        from wairu.repl.context_view import format_alternate_context, format_context, format_pool_context, pressure_rows
 
         if self.active_engine != "lite" or self._tool_dispatcher is None or self._llmcore is None:
             raise ValueError("Draft context preview requires the Lite dispatcher")
@@ -1671,7 +1672,7 @@ class REPLSession:
         omissions = []
         guidance = planning = swarm_scope = None
         handoff = await asyncio.to_thread(self._read_history_handoff)
-        automatic_handoff = False
+        compaction = None
         questions = ()
         message = self._with_pending_persona(draft)
         if self._record_coding_turns:
@@ -1693,8 +1694,8 @@ class REPLSession:
                     questions += (BACKGROUND_QUESTION_TOOL,)
             if self._swarm is not None and not planning:
                 swarm_scope = self._swarm.recorded_scope()
-            automatic_handoff = bool(compaction_policy(self._wairu_config_section("compaction")))
-            if automatic_handoff:
+            compaction = compaction_policy(self._wairu_config_section("compaction"))
+            if compaction and routes:
                 omissions.append("Automatic compaction runs at send time. Published handoffs are included here.")
             if not planning and offload_shell_feedback_from_config(self._wairu_config_section("protocol")):
                 omissions.append("Later requests can use excerpts backed by complete shell output artifacts.")
@@ -1708,18 +1709,33 @@ class REPLSession:
             omissions.append("Staged image positions are included. Image token costs require provider accounting.")
         if self._wairu_config_section("memory").get("long_term"):
             omissions.append("Long-term memory recall runs at send time.")
-        instance = model = None
+        instance = model = pressure_preview = None
         if not routes:
             route = self._maybe_route(draft, announce=False)
             instance, model = ((route.provider, route.model) if route is not None
                                else (self.provider, self.model) if self.manual_route else (None, None))
-        details, tools = await self._tool_dispatcher.preview_context(
+            if compaction:
+                from wairu.sessions.automatic_compaction import preview_context_pressure
+
+                exact = (
+                    self._recorded_budget is not None or (route is None and self.manual_route)
+                    or (not planning and max_output_tokens_from_config(self._wairu_config_section("protocol")) is not None)
+                )
+                if self._recorded_budget is not None and pool is None:
+                    instance, model = instance or self.provider, model or self.model
+                pressure_preview = partial(
+                    preview_context_pressure, self._llmcore, default_journal(), str(workspace), self.session_id,
+                    self.llmcore_session_id, compaction, exact=exact,
+                )
+        details, tools, pressure = await self._tool_dispatcher.preview_context(
             message, self._build_repl_system_prompt(), workspace=workspace,
             recorded=self._record_coding_turns, planning=planning, questions=questions,
             swarm_scope=swarm_scope, attachments=tuple(self._pending_attachments), handoff=handoff,
-            guidance=guidance, omissions=omissions, automatic_handoff=automatic_handoff,
-            provider=instance, model=model, pool=pool, routes=routes,
+            guidance=guidance, omissions=omissions, automatic_handoff=bool(compaction),
+            provider=instance, model=model, pool=pool, routes=routes, pressure_preview=pressure_preview,
         )
+        if pressure is not None:
+            omissions.extend(pressure_rows(pressure))
         if pool is not None:
             return format_pool_context(pool.name, balance, details, tools=tools, omissions=omissions, show_text=show_text)
         if routes:

@@ -2217,7 +2217,7 @@ class ToolDispatcher:
     async def preview_context(
         self, message, system_prompt, *, workspace, recorded, planning, questions, swarm_scope,
         provider, model, attachments, handoff, guidance, omissions, automatic_handoff=False, pool=None, routes=(),
-        fresh=False,
+        fresh=False, pressure_preview=None,
     ):
         """Build the opening Lite request with a local, inspection-only catalog."""
         from wairu.sessions.session_plans import CRITERIA_PLAN_TURN_VERSION, plan_proposal_tool, trusted_plan_read
@@ -2274,15 +2274,26 @@ class ToolDispatcher:
             "history_handoff": handoff, "request_guidance": guidance,
         }
         tool_names = [td.name for td in definitions]
+        provider, model = provider or self._provider, model or self._model
+        check_pin = not fresh and (pressure_preview is not None or len(routes) > 1 or (pool and len(pool.offers) > 1))
+        inspect_input = getattr(self._llmcore, "get_session_input_pin", None)
+        pin = await inspect_input(self._session_id) if check_pin and callable(inspect_input) else None
+        pressure = None
+        if pressure_preview is not None:
+            pressure = await pressure_preview(
+                provider=provider, model=model, tools=request["tools"], prompt=message, guidance=guidance,
+                attachments=request["extra_messages"], handoff=handoff, pool=pool,
+            )
         if pool is None and not routes:
-            return await preview(provider_name=provider or self._provider, model_name=model or self._model, **request), tool_names
+            details = await preview(provider_name=provider, model_name=model, **request)
+            if pin is not None and pin != await inspect_input(self._session_id):
+                raise ValueError("Conversation history changed during preview. Run /context again.")
+            return details, tool_names, pressure
 
         from llmcore.exceptions import ConfigError, RequiredContextOverflow
 
         offers = pool.offers if pool is not None else [{"instance": name, "model": model} for name, model in routes]
         loaded = self._llmcore.get_available_providers() if routes else ()
-        inspect_input = getattr(self._llmcore, "get_session_input_pin", None)
-        pin = await inspect_input(self._session_id) if not fresh and len(offers) > 1 and callable(inspect_input) else None
         candidates = []
         quoted_preparation = pool is not None and _accepts_kwarg(preview, "guarded_input_limit")
         for offer in offers:
@@ -2316,7 +2327,7 @@ class ToolDispatcher:
                 candidate["context"] = details
         if pin is not None and pin != await inspect_input(self._session_id):
             raise ValueError("Conversation history changed during preview. Run the comparison again.")
-        return candidates, tool_names
+        return candidates, tool_names, pressure
 
     async def _program_host(self, workspace, entries):
         mode = getattr(self.program_editor, "program_editor_mode", None)

@@ -547,6 +547,7 @@ def context_progression(report, *, last=None):
     """Compare observed normalized inputs and pair each with its transport evidence."""
     rows, prior = [], {}
     capture = report.get("provider_capture", {})
+    pressure = {entry["attempt"]: entry["journal_seq"] for entry in report.get("pressure_bindings", ())}
     attempts = report.get("provider_attempts", ())
     omitted = max(0, len(attempts) - last) if last is not None else 0
     for number, attempt in enumerate(attempts, 1):
@@ -566,6 +567,8 @@ def context_progression(report, *, last=None):
         ) if key in attempt}}
         item["adapter_entry_observed"] = "adapter_entered" in attempt["phases"]
         item["usage"] = {key: attempt[key] for key in _USAGE_FIELDS if key in attempt}
+        if (sequence := pressure.get(attempt.get("attempt"))) is not None:
+            item["pressure_sequence"] = sequence
         evidence = attempt.get("context")
         if evidence is not None:
             item["input"] = evidence
@@ -610,6 +613,8 @@ def format_context_progression(report, *, capture_state=None):
         provider = row.get("configured_instance") or row.get("provider") or "unknown provider"
         lines.append(f"Attempt {row['number']} · host call {row['attempt']} · {provider} · "
                      f"{row.get('model') or 'unknown model'} · {row['outcome']}")
+        if sequence := row.get("pressure_sequence"):
+            lines.append(f"  Launch pressure decision · turn sequence {sequence}")
         if (required := row.get("required_input_tokens")) is not None:
             lines.append(f"  Preflight refused · {required:,} required · {row['available_input_tokens']:,} available")
         elif evidence := row.get("input"):
@@ -625,6 +630,8 @@ def format_context_progression(report, *, capture_state=None):
                         f"{_SOURCE_LABELS[key]} {count:,}" for key, count in sources.items()
                     ))
                 lines.extend(f"  {line}" for line in format_preparation_changes(preparation))
+            if handoff := evidence.get("history_handoff"):
+                lines.append(f"  Observed history handoff · {handoff['end'] - handoff['start']:,} saved messages replaced")
         else:
             lines.append("  Preparation evidence unavailable")
         if transition := row.get("transition"):

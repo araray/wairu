@@ -246,6 +246,7 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
         with profile.open("a") as config:
             if schema_budget:
                 config.write(f"tool_schema_budget={schema_budget}\n")
+            config.write('\n[wairu.compaction]\nauto="literal"\n')
             config.write('\n[wairu.project]\nscoped_instructions = true\n[wairu.mcp.servers.demo]\ndeferred = true\n')
             config.write(f'command = {json.dumps(sys.executable)}\n')
             config.write(f'args = {json.dumps([str(server), str(calls), "disconnect"])}\n')
@@ -265,6 +266,7 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             peer.terminal(b"No context from a completed interaction")
             peer.send(f"/context {first}\r".encode())
             peer.terminal(b"Tool source mcp:demo has no current local catalog")
+            peer.terminal(b"no settled history to compact")
             assert len(script.requests) == count
             assert not calls.with_suffix(".pid").exists() and not session.exists() and not journal.exists()
 
@@ -276,6 +278,7 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             count = len(script.requests)
             peer.send(f"/context {draft}\r".encode())
             peer.terminal(b"find_tools")
+            peer.terminal(b"below watermark")
             peer.send(f"/context --route preview-local:team/draft {draft}\r".encode())
             peer.terminal(b"Alternate route")
             peer.terminal(b"preview-local:team/draft")

@@ -4022,6 +4022,15 @@ balance, with no hold placed. Older llmcore versions show the adapter window
 and label that estimate separately. The pool chooses the serving route at send
 time.
 
+If automatic compaction is enabled, `/context DRAFT` also shows the estimated
+launch pressure, the configured watermark and the smallest available message
+budget. Above the watermark it reports how much settled history a literal
+handoff would cover and the estimated size after replacement. With model
+compaction it shows the literal fallback estimate. The draft excerpts show the
+currently published history. After sending, `/trace context latest` can show
+the recorded pressure decision sequence and the handoff observed in the provider
+input when context capture is enabled.
+
 ### Compare prepared context
 
 To compare the prepared inputs of two provider attempts, opt in when recording.

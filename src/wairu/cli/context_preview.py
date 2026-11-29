@@ -96,7 +96,7 @@ async def show_opening_context(
                             "quote_breached": balance["quote_breached"]}
     code = 0
     try:
-        details, tools = await dispatcher.preview_context(
+        details, tools, _ = await dispatcher.preview_context(
             prompt, system_prompt, workspace=workspace, recorded=options["recorded"], planning=None, questions=(),
             swarm_scope=options["swarm_scope"], provider=provider, model=model, attachments=attachments,
             handoff=None, guidance=guidance, omissions=omissions, pool=pool, fresh=True,

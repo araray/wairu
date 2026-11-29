@@ -45,6 +45,36 @@ def format_saved_context(details, observed_at):
     return "\n".join(rows)
 
 
+def pressure_rows(pressure):
+    labels = {
+        "below_watermark": "below watermark",
+        "compacted": "literal handoff would fit",
+        "model_draft_required": "model summary at send time",
+        "no_closed_source": "no settled history to compact",
+        "no_eligible_cut": "no eligible history cut",
+        "no_reduction": "literal handoff would grow or preserve input",
+        "still_over_budget": "literal handoff would still exceed the budget",
+        "stale_source": "history changed during preview",
+        "budget_unavailable": "route pressure unavailable",
+        "compaction_unavailable": "unavailable with this llmcore configuration",
+    }
+    outcome = pressure["outcome"]
+    rows = [f"Automatic compaction · local forecast · {labels[outcome]}"]
+    if "before_tokens" in pressure:
+        rows.append(
+            f"Pressure {pressure['before_tokens']:,} tokens · watermark {pressure['watermark_tokens']:,}"
+            f" · smallest message budget {pressure['budget']['prompt_tokens_available']:,}"
+        )
+    if "after_tokens" in pressure:
+        label = "Literal fallback estimate" if outcome == "model_draft_required" else "Projected literal handoff"
+        rows.append(
+            f"{label} · {pressure['covered_messages']:,} history messages covered"
+            f" · {pressure['previously_covered']:,} already covered"
+            f" · {pressure['after_tokens']:,} estimated tokens after"
+        )
+    return rows
+
+
 def format_alternate_context(candidates, *, tools, omissions=(), show_text=False, compact=False) -> str:
     if len(candidates) == 1:
         candidate = candidates[0]
