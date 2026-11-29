@@ -53,10 +53,14 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
         if row is None:
             raise ValueError("A memo export requires a closed council in this workspace")
         memo = json.loads(row["body"])
-        seals = [(e["seq"], json.loads(e["body"])) for e in db.execute(
-            "SELECT seq, body FROM events WHERE stream=? AND seq<? AND kind='round.sealed' ORDER BY seq",
-            (identifier, row["seq"]),
-        )]
+        if shareable:
+            seals = [(e["seq"], json.loads(e["body"])) for e in db.execute(
+                "SELECT seq, body FROM events WHERE stream=? AND seq<? AND kind='round.sealed' ORDER BY seq",
+                (identifier, row["seq"]),
+            )]
+        else:
+            events = list(journal.replay_in(db, workspace, "council", identifier, through=row["seq"]))
+            seals = [(e["seq"], e["body"]) for e in events if e["kind"] == "round.sealed"]
     rounds = closed_round_decisions(identifier, memo, seals)
     if "blind_swarm" in memo:
         from wairu.sessions.council_blind import validate_blind_swarm
@@ -68,7 +72,77 @@ def read_council_memo(journal, workspace: str, council_id: str, *, shareable: bo
         raise ValueError("Malformed evidence in the closed council memo") from None
     if not shareable:
         report["source"] = {"id": identifier, "memo_seq": row["seq"], "memo_sha256": contract_digest(memo)}
+        _attach_ballot_receipts(report["rounds"], events)
     return {**report, "sha256": contract_digest(report)}
+
+
+def read_council_ballots(journal, workspace, council_id, *, round_number=None, seat=None):
+    """Inspect a sealed round while its council is open or after it closes."""
+    from wairu.sessions.council_round_diff import sealed_council_rounds
+
+    try:
+        identifier = UUID(council_id).hex
+    except (ValueError, AttributeError):
+        raise ValueError("Supply a recorded council ID") from None
+    with journal.transaction() as db:
+        db.execute("BEGIN")
+        events = list(journal.replay_in(db, workspace, "council", identifier))
+    seals, decisions = sealed_council_rounds(identifier, events)
+    if not seals:
+        raise ValueError("This council has no sealed rounds.")
+    number = _ballot_round_number(round_number, len(seals))
+    if any(row is None for row in decisions[:number]):
+        raise ValueError("An older metadata-only seal needs its closed memo before ballot inspection.")
+    tail = events[-1]
+    source = {"id": identifier}
+    if tail["kind"] == "council.closed":
+        source.update(memo_seq=tail["seq"], memo_sha256=contract_digest(tail["body"]))
+    else:
+        source["through_seq"] = tail["seq"]
+    try:
+        names = events[0]["body"].get("options", decisions[number - 1]["options"])
+        options = {name: i for i, name in enumerate(names, 1)}
+        rounds = _project_ballot_rounds(decisions[:number], [(s["seq"], s["body"]) for s in seals[:number]],
+                                        options, shareable=False)
+        _attach_ballot_receipts(rounds[-1:], events)
+    except (KeyError, TypeError, AttributeError):
+        raise ValueError("Malformed evidence in the sealed council round") from None
+    return select_council_ballots({
+        "profile": "private", "source": source, "rounds": rounds,
+        "options": [{"number": i, "label": name} for name, i in options.items()],
+    }, round_number=number, seat=seat)
+
+
+def _attach_ballot_receipts(rounds, events):
+    """Reuse the timeline's digest and attempt links for the private ballot view."""
+    from wairu.sessions.trace_council_timeline import CouncilTimeline
+
+    if not rounds:
+        return
+    timeline = CouncilTimeline()
+    for event in events:
+        if event["seq"] > rounds[-1]["seal_seq"]:
+            break
+        timeline.accept(event["seq"], event["kind"], event["body"])
+    names = {ordinal: name for name, ordinal in timeline.roster.items()}
+    for decision in rounds:
+        seal = timeline.entries[decision["seal_seq"]]
+        receipts = {}
+        for sequence in seal.get("sealed_seat_sequences", ()):
+            entry = timeline.entries[sequence]
+            receipts[names[entry["ordinal"]]] = {key: entry[key] for key in (
+                "kind", "sequence", "start_sequence", "attempt", "source_seal_sequence",
+            ) if key in entry}
+        for vote in decision["seats"]:
+            if receipt := receipts.get(vote["label"]):
+                vote["receipt"] = receipt
+
+
+def _ballot_round_number(round_number, count):
+    number = count if round_number is None else round_number
+    if type(number) is not int or not 1 <= number <= count:
+        raise ValueError(f"Choose a sealed round from 1 to {count}.")
+    return number
 
 
 def select_council_ballots(memo, *, round_number=None, seat=None):
@@ -78,9 +152,7 @@ def select_council_ballots(memo, *, round_number=None, seat=None):
     rounds = memo["rounds"]
     if not rounds:
         raise ValueError("This council has no sealed rounds.")
-    number = len(rounds) if round_number is None else round_number
-    if not 1 <= number <= len(rounds):
-        raise ValueError(f"Choose a sealed round from 1 to {len(rounds)}.")
+    number = _ballot_round_number(round_number, len(rounds))
     record = rounds[number - 1]
     seats = record["seats"]
     if seat is not None:
@@ -97,8 +169,9 @@ def select_council_ballots(memo, *, round_number=None, seat=None):
 def format_council_ballots(report):
     options = {option["number"]: option["label"] for option in report["options"]}
     source = report["source"]
+    reference = f"memo #{source['memo_seq']}" if "memo_seq" in source else f"journal through #{source['through_seq']}"
     lines = [
-        f"Council {source['id']} · memo #{source['memo_seq']}",
+        f"Council {source['id']} · {reference}",
         f"Round {report['round']} · brief {report['brief_revision']} · seal #{report['seal_seq']}",
         f"Seal SHA-256 {report['seal_sha256']}",
         report["question"],
@@ -106,12 +179,25 @@ def format_council_ballots(report):
     ]
     recommendation = options.get(report["recommendation"])
     lines.append(f"Outcome · {report['status']}" + (f" · Recommendation {recommendation}" if recommendation else ""))
+    if quorum := report.get("quorum"):
+        names = {vote["seat"]: vote["label"] for vote in report["seats"]}
+        lines.extend(quorum_explanation(quorum, option_label=options.__getitem__,
+                                        seat_label=lambda number: names.get(number, f"Seat {number}")))
     for vote in report["seats"]:
         name = f"Seat {vote['seat']} · {vote['label']}"
         stance = options.get(vote["choice"], vote["status"].replace("_", " "))
         lines.extend(("", f"{name} · {stance}" + (" · dissent" if vote["dissent"] else "")))
         if prior := vote.get("carried_from_round"):
             lines.append(f"Carried from round {prior}")
+        if receipt := vote.get("receipt"):
+            detail = f"Receipt #{receipt['sequence']} · {receipt['kind']}"
+            if start := receipt.get("start_sequence"):
+                detail += f" · request #{start}"
+                if attempt := receipt.get("attempt"):
+                    detail += f" · attempt {attempt}"
+            if seal := receipt.get("source_seal_sequence"):
+                detail += f" · source seal #{seal}"
+            lines.append(detail)
         if route := vote.get("resolved_route"):
             lines.append(f"Served by · {route}")
         if usage := vote.get("usage"):
@@ -218,12 +304,11 @@ def closed_round_decisions(identifier, memo, seals):
     return rounds
 
 
-def _project(memo, rounds, seals, *, shareable):
-    options = {name: number for number, name in enumerate(memo["options"], 1)}
+def _project_ballot_rounds(rounds, seals, options, *, shareable):
     seats, passages, claims = {}, {}, {}
     history = []
     for number, (decision, (at, seal)) in enumerate(zip(rounds, seals, strict=True), 1):
-        if decision["options"] != memo["options"]:
+        if decision["options"] != list(options):
             raise ValueError("A sealed council round changed its decision options")
         revision = decision.get("brief_revision", 1)
         votes = [decision["votes"].get(option, 0) for option in options]
@@ -257,18 +342,23 @@ def _project(memo, rounds, seals, *, shareable):
             if failure := _provider_failure(facilitator):
                 summary["facilitator_failure"] = failure
         history.append(summary)
+    return history
+
+
+def _project(memo, rounds, seals, *, shareable):
+    options = {name: number for number, name in enumerate(memo["options"], 1)}
     report = {
         "schema": _SCHEMA, "profile": "shareable" if shareable else "private",
         "status": memo["status"], "recommendation": _choice(options, memo["recommendation"]),
         "options": [{"number": number, **({} if shareable else {"label": option})}
                     for option, number in options.items()],
-        "rounds": history,
+        "rounds": _project_ballot_rounds(rounds, seals, options, shareable=shareable),
     }
     if memo.get("decision_method") in METHODS:
         report["method"] = memo["decision_method"]
     if interrupted := memo.get("interrupted_round"):
         number = interrupted.get("round")
-        if type(number) is not int or number != len(history) + 1:
+        if type(number) is not int or number != len(rounds) + 1:
             raise ValueError("Invalid interrupted round in the closed council memo")
         report["interrupted_round"] = {"round": number, "unconfirmed": len(interrupted.get("unconfirmed", ()))}
     if not shareable:

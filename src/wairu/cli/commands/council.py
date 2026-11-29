@@ -548,10 +548,9 @@ def export_memo(
 
 
 def _ballots_output(journal, workspace, council_id, seat, round_number, json_output):
-    from wairu.sessions.council_memo import format_council_ballots, select_council_ballots
+    from wairu.sessions.council_memo import format_council_ballots, read_council_ballots
 
-    memo = read_council_memo(journal, workspace, council_id)
-    report = select_council_ballots(memo, round_number=round_number, seat=seat)
+    report = read_council_ballots(journal, workspace, council_id, round_number=round_number, seat=seat)
     return json.dumps(report, ensure_ascii=True, indent=2) if json_output else format_council_ballots(report)
 
 
@@ -562,7 +561,7 @@ def ballots(
     round_number: int | None = typer.Option(None, "--round", min=1, help="Defaults to the latest sealed round."),
     json_output: bool = typer.Option(False, "--json"),
 ) -> None:
-    """Inspect the saved ballots and seal for one round of a closed council."""
+    """Inspect the saved ballots and receipt links for a sealed round."""
     try:
         typer.echo(_ballots_output(default_journal(), str(Path.cwd().resolve()), council_id, seat, round_number, json_output))
     except (OSError, ValueError, sqlite3.Error) as exc:
@@ -2327,6 +2326,7 @@ def format_memo(report: dict) -> str:
         lines.append(
             f"Awaiting owner after round {boundary['round']}. Choose pass, redirect or end."
         )
+        lines.append(f"/council ballots {report['council_id']} --round {boundary['round']} inspects the sealed votes.")
         if "source_packet_sha256" in report:
             if report.get("mixed_sources"):
                 lines.append(

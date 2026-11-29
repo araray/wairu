@@ -4755,8 +4755,12 @@ sealed rounds, keeping the chosen seat when present. **Inspect round sources**
 opens the recorded passages when the round has citations. Esc returns to the memo.
 
 Use `/council ballots ID [SEAT] [--round N]` or `wairu council ballots ID`
-to read the same records. The latest sealed round is the default. `SEAT` is a
-name or number. Add `--json` for the seal hash and exact seat fields.
+to inspect a sealed round before choosing pass, redirect, or end, or to
+reopen it after the council closes. The latest sealed round is the default.
+`SEAT` is a name or number. Add `--json` for the seal hash, exact seat fields,
+and verified return or carry receipt. A return can link to its request and
+attempt. A carry links to its earlier seal. Late replies and votes in an
+unsealed round stay in the live council view.
 
 ### Bring a council decision into chat
 

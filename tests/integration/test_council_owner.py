@@ -749,6 +749,11 @@ def test_restart_selective_source_round_uses_saved_bytes_and_never_resends_the_c
     by_seat = {row["seat"]: row for row in diff["seats"]}
     assert diff["packet_changed"] and not diff["brief_changed"]
     assert by_seat["reviewer"]["after"]["carried_from_round"] == 1
+    ballots = invoke(["council", "ballots", identifier, "reviewer", "--json"])
+    [carried] = ballots["seats"]
+    assert carried["carried_from_round"] == 1 and carried["receipt"]["kind"] == "seat.carried"
+    assert carried["receipt"]["source_seal_sequence"] == first["boundary"]["seal_seq"]
+    assert carried["receipt"]["sequence"] < ballots["seal_seq"] and "start_sequence" not in carried["receipt"]
     [change] = by_seat["lead"]["evidence"]["replaced"]
     assert change["content_changed"] and change["from"] != change["to"]
     calls = [json.loads(line) for line in (workspace / "calls").read_text().splitlines()]

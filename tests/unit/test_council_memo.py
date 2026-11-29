@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from wairu.sessions.council_memo import format_council_discussion, format_council_memo, read_council_memo
+from wairu.sessions.council_memo import format_council_discussion, format_council_memo, read_council_ballots, read_council_memo
 from wairu.sessions.council_round_diff import read_council_round_diff
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest
 
@@ -142,13 +142,20 @@ async def test_export_requires_a_matching_closed_memo(tmp_path):
     writer = JournalWriter(journal, workspace, "owner", "council")
     original = decision("Sealed question", 1)
     await writer.record("open", "council.opened", {})
+    with pytest.raises(ValueError, match="no sealed rounds"):
+        read_council_ballots(journal, workspace, writer.id)
     await writer.record("seal", "round.sealed", {"round": 1, "decision": original})
+    open_round = read_council_ballots(journal, workspace, writer.id, seat="reviewer-private")
+    assert open_round["source"] == {"id": writer.id, "through_seq": 2}
+    assert open_round["seal_seq"] == 2 and "receipt" not in open_round["seats"][0]
     with pytest.raises(ValueError, match="requires a closed council"):
         read_council_memo(journal, workspace, writer.id)
     changed = decision("Substituted question", 1)
     await writer.record("memo", "council.closed", {**changed, "council_id": writer.id, "rounds": [changed]})
     with pytest.raises(ValueError, match="differs from its sealed rounds"):
         read_council_memo(journal, workspace, writer.id)
+    with pytest.raises(ValueError, match="differs from its sealed rounds"):
+        read_council_ballots(journal, workspace, writer.id)
     with pytest.raises(ValueError, match="in this workspace"):
         read_council_memo(journal, "/other-workspace", writer.id)
 

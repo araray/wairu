@@ -788,13 +788,21 @@ def test_terminal_browses_council_memos_and_adds_one_to_an_existing_draft(tmp_pa
             ballot = decision(question, 1)
             if question == "Older review question":
                 ballot["seats"][1]["ballot"]["strongest_objection"] = "Earlier author objection"
-            await writer.record("open", "council.opened", {"conversation_id": parent, "question": question})
-            await writer.record("seal", "round.sealed", {"round": 1, "decision": ballot})
+            await writer.record("open", "council.opened", {"conversation_id": parent, "question": question,
+                                "roster": [{"seat": row["seat"]} for row in ballot["seats"]]})
+            if question == "Older review question":
+                reviewer = ballot["seats"][0]
+                await writer.record("review-start", "seat.started", {"round": 1, "seat": reviewer["seat"]})
+                await writer.record("review-return", "seat.returned", {"round": 1, "record": reviewer})
+            first_seal = await writer.record("seal", "round.sealed", {"round": 1, "decision": ballot})
             rounds = [ballot]
             if question == "Older review question":
                 older = writer.id
                 revised = decision(question, 2, carry=1)
                 revised["seats"][1]["ballot"]["strongest_objection"] = "Latest rollout objection"
+                reviewer = revised["seats"][0]
+                reviewer["carried_from"]["seal_seq"] = first_seal
+                await writer.record("carry", "seat.carried", {"round": 2, "brief_revision": 2, "record": reviewer})
                 await writer.record("seal-2", "round.sealed", {"round": 2, "decision": revised})
                 rounds.append(revised)
             await writer.record("close", "council.closed", {**rounds[-1], "council_id": writer.id, "rounds": rounds})
@@ -802,7 +810,7 @@ def test_terminal_browses_council_memos_and_adds_one_to_an_existing_draft(tmp_pa
 
     older = asyncio.run(seal())
     exported = council_http.cli("council", "ballots", older, "author-private", "--json")
-    assert exported["round"] == 2 and exported["seal_seq"] == 3
+    assert exported["round"] == 2 and exported["seal_seq"] == 6
     assert [vote["label"] for vote in exported["seats"]] == ["author-private"]
     run_terminal_case(
         [*council_http.exe, "run", "--tui-backend", "avui", "--engine", "lite", "--session", "owner"],
@@ -813,7 +821,7 @@ def test_terminal_browses_council_memos_and_adds_one_to_an_existing_draft(tmp_pa
             (b"Enter sends", b"Which verifier should I use?\x1b[15~"),
             (b"Council history", b"\x1b[B\r"),
             ((b"Tab to scroll memo", b"Older review question"), b"\x1b[F\x1b[A\r"),
-            ((b"ballots \xc2\xb7 round 2/2", b"Carried from round 1"), b"\x1b[B\r"),
+            ((b"ballots \xc2\xb7 round 2/2", b"Carried from round 1", b"source seal #4"), b"\x1b[B\r"),
             (b"Latest rollout objection", b"["),
             (b"Earlier author", b"\x1b"),
             (b"Tab to scroll memo", b"\r"),

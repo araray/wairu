@@ -101,6 +101,7 @@ async def test_live_pause_gates_queued_seats_and_survives_two_continuations(work
         assert [seat["state"] for seat in retained["seats"]] == ["returned", *(["late_return"] * 3), "pending"]
         assert {seat["pause_sequence"] for seat in retained["seats"][1:4]} == {pause["pause_seq"]}
         assert not any(e["kind"] == "round.sealed" for e in first["events"])
+        await asyncio.to_thread(invoke, ["council", "ballots", identifier, "--json"], error="no sealed rounds")
         assert "late after pause" in council.format_memo(first)
         trace = inspect_trace(first_trace)
         assert trace["counts"]["owner.paused"] == 1
@@ -140,6 +141,18 @@ async def test_live_pause_gates_queued_seats_and_survives_two_continuations(work
     assert {row["sequence"] for row in late_rows}.isdisjoint(seal["sealed_seat_sequences"])
     assert len({mark["capture"] for row in timeline["events"] if row["sequence"] in seal["sealed_seat_sequences"]
                 for mark in row["observed_in"]}) > 1
+    total_calls = len(calls)
+    ballots = await second_terminal("ballots", identifier, "--json")
+    assert ballots["source"] == {"id": identifier, "through_seq": awaiting["through_seq"]}
+    assert ballots["round"] == 1 and ballots["seal_seq"] == seal["sequence"]
+    assert sorted(row["receipt"]["sequence"] for row in ballots["seats"]) == sorted(seal["sealed_seat_sequences"])
+    assert {row["receipt"]["sequence"] for row in ballots["seats"]}.isdisjoint(row["sequence"] for row in late_rows)
+    [vote] = [row for row in ballots["seats"] if row["label"] == "two"]
+    trace_return = next(row for row in timeline["events"] if row["sequence"] == vote["receipt"]["sequence"])
+    assert vote["receipt"]["attempt"] == 3
+    assert vote["receipt"]["start_sequence"] == trace_return["start_sequence"]
+    assert await second_terminal(*watch_args) == awaiting and len(calls) == total_calls
+    assert f"/council ballots {identifier} --round 1" in council.format_memo(result)
 
 
 @pytest.mark.parametrize("recorded_captures", [False, True])
@@ -328,6 +341,10 @@ def test_closing_a_revised_paused_round_keeps_prior_recommendation_in_history(wo
         pause = invoke([
             "council", "pause", identifier, "--round", "2", "--revision", "2", "--seal", seal,
         ])
+    sealed = invoke(["council", "ballots", identifier, "--json"])
+    assert sealed["round"] == 1 and sealed["question"] == "Ship?"
+    assert sealed["seal_seq"] == int(seal) and "memo_seq" not in sealed["source"]
+    invoke(["council", "ballots", identifier, "--round", "2"], error="Choose a sealed round from 1 to 1")
     monkeypatch.setattr(print_cmd, "_create_llmcore", install_provider(workspace, offline=True)[0])
     end = ["council", "review", identifier, "end", "--pause-seq", str(pause["pause_seq"])]
     trace = workspace / "close.jsonl"
@@ -340,4 +357,8 @@ def test_closing_a_revised_paused_round_keeps_prior_recommendation_in_history(wo
     assert report["rounds"][0]["recommendation"] == 1
     assert report["interrupted_round"] == {"round": 2, "unconfirmed": 0}
     assert "Defer?" not in json.dumps(report) and len(sent(workspace)) == 2
+    assert all("receipt" not in seat for seat in report["rounds"][0]["seats"])
+    after = invoke(["council", "ballots", identifier, "--json"])
+    assert "memo_seq" in after["source"]
+    assert {k: v for k, v in after.items() if k != "source"} == {k: v for k, v in sealed.items() if k != "source"}
     assert inspect_trace(trace)["counts"]["council.closed"] == 1
