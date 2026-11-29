@@ -89,6 +89,7 @@ from wairu.sessions.headless_prompt import (
     CONTINUATION_SPELL,
     HEADLESS_PROMPT_EVENT,
     HEADLESS_PROMPT_VERSION,
+    HEADLESS_RECALL_PROMPT_VERSION,
     REPAIR_SPELL,
     SCHEMA_SPELL,
     capture_headless_prompt,
@@ -403,6 +404,7 @@ def print_command(
     # this run's effective config (which honors --config), not from its own
     # user-config fallback.
     memory_section = wairu_config.get("memory", {}) if isinstance(wairu_config, dict) else {}
+    recall_enabled = isinstance(memory_section, dict) and memory_section.get("long_term") is True
     from wairu.plugins.registry import workspace_plugin_config
 
     plugin_config = workspace_plugin_config(
@@ -626,7 +628,9 @@ def print_command(
                         tool_limits["max_output_tokens"] = output_limit
                     if CODING_RECEIPT_VERSION > 1:
                         tool_limits["tool_limit_synthesis"] = TOOL_LIMIT_SYNTHESIS_POLICY
-                    prompt_profile = HEADLESS_PROMPT_VERSION if CODING_RECEIPT_VERSION > 1 else None
+                    prompt_profile = None
+                    if CODING_RECEIPT_VERSION > 1:
+                        prompt_profile = HEADLESS_RECALL_PROMPT_VERSION if recall_enabled else HEADLESS_PROMPT_VERSION
                 binding_fields = {
                     "provider": effective_provider,
                     "model": effective_model,
@@ -776,7 +780,7 @@ def print_command(
                     "required_check": require_check, "budget_id": budget, "pool_name": pool,
                     "pin_task": pin_task,
                     "offload_shell_feedback": offload_shell_feedback,
-                    "recall": bool(isinstance(memory_section, dict) and memory_section.get("long_term")),
+                    "recall": recall_enabled,
                 }} if preview_context else {}),
                 **({"direct_route": True, "effort": effort, "saved_route": saved_route,
                     "direct_opening": direct_opening} if direct_route else {}),
@@ -1094,8 +1098,17 @@ async def _run_headless(
 
         command = receipts.opened.get("required_check") if receipts else (opening_preview or {}).get("required_check")
         saved_prompt = receipts.headless_prompt if receipts else None
-        if receipts and receipts.opened.get("headless_prompt_version") and saved_prompt is None:
-            saved_prompt = capture_headless_prompt(runtime, _headless_tools_prompt(tools), command, response_schema)
+        profile = receipts.opened.get("headless_prompt_version") if receipts else None
+        recall = None
+        if not opening_preview and (
+            (profile == HEADLESS_RECALL_PROMPT_VERSION and saved_prompt is None)
+            or (receipts is None and (plugin_config or {}).get("memory", {}).get("long_term") is True)
+        ):
+            recall = await _headless_recall(registry, prompt)
+        if profile and saved_prompt is None:
+            saved_prompt = capture_headless_prompt(
+                runtime, _headless_tools_prompt(tools), command, response_schema, recall=recall,
+            )
         continuation = saved_prompt["spells"]["continuation"]["text"] if saved_prompt else runtime.render(CONTINUATION_SPELL)
         dispatcher = ToolDispatcher(
             llmcore,
@@ -1178,6 +1191,8 @@ async def _run_headless(
                     "response_schema": response_schema,
                     "response_repair_instruction": repair,
                 }
+            if saved_prompt is None and recall and recall[0]:
+                system_prompt += "\n\n" + recall[0]
             if opening_preview:
                 from wairu.cli.context_preview import show_opening_context
 
@@ -1641,6 +1656,18 @@ async def _load_tools(
     except Exception as e:
         logger.warning("Headless plugin load failed (running without tools): %s", e)
         return None, []
+
+
+async def _headless_recall(registry, query):
+    from wairu.long_term_memory import long_term_memory_from_registry, prepare_turn_recall
+
+    try:
+        memory = await long_term_memory_from_registry(registry)
+        if memory is not None:
+            return await prepare_turn_recall(memory, query)
+    except Exception as exc:
+        logger.debug("Headless memory recall unavailable (%s)", type(exc).__name__)
+    return "", None
 
 
 def _build_system_prompt(runtime: Any, tools: list[Any]) -> str:

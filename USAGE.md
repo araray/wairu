@@ -10347,6 +10347,13 @@ true`; requires semantiscan installed). When enabled:
   turn / iteration;
 - `/memory search|recent|forget` manages the store.
 
+Headless Lite uses the same scoped recall when the active profile enables
+long-term memory. A recorded run saves the selection with its opening prompt
+and reuses it on resume. `wairu turn show TURN_ID` shows the selection
+metadata and its preparation status. Headless JSONL and the trace timeline
+show the selected count and lookup time when available. `--preview-context`
+reports that recall is enabled and leaves the lookup for send time.
+
 ```toml
 [wairu.memory]
 long_term = true

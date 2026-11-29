@@ -2475,11 +2475,13 @@ def test_resume_context_refusal_reuses_completed_patch_without_another_provider_
     assert reloaded.rejections == {2: 2} and reloaded.closed is not None
 
 
-def test_resume_keeps_headless_prompt_saved_before_the_first_provider_call(workspace):
+@pytest.mark.parametrize("memory_mode", ["disabled", "selected", "empty"])
+def test_resume_keeps_headless_prompt_saved_before_the_first_provider_call(workspace, memory_mode):
     from llmcore.routing.context_manifest import AttemptContextPolicy
 
     from tests.unit.test_grimoire_runtime import _scaffold_user_repo, _write_spell
-    from wairu.sessions.headless_prompt import BASE_SPELL, HEADLESS_PROMPT_EVENT
+    from wairu.long_term_memory import LongTermMemory, LongTermMemoryConfig
+    from wairu.sessions.headless_prompt import BASE_SPELL, HEADLESS_PROMPT_EVENT, validate_headless_prompt
     from wairu.sessions.trace_timeline import inspect_timeline
 
     overlay = _scaffold_user_repo(workspace)
@@ -2487,10 +2489,66 @@ def test_resume_keeps_headless_prompt_saved_before_the_first_provider_call(works
     _write_spell(overlay, BASE_SPELL, original, role="SYSTEM")
     with (workspace / "fixture.toml").open("a") as profile:
         profile.write(f'\n[wairu.grimoire]\nuser_repo_path={json.dumps(str(overlay))}\n')
+    database = workspace / "memories.sqlite"
+    memory_settings = {"scope": "project", "owner": "maintainer", "purpose": "coding", "recall_top_k": 1}
+    memory_text = "Read the file and run the verifier using the saved project procedure."
+    substitute = "Read the file and run the verifier using the later project procedure."
+    foreign = "Read the file and run the verifier using the foreign workspace procedure."
+
+    async def update_memory(change=None):
+        store = metastore.SqliteMetaStore(str(database))
+        await store.ensure_schema()
+        service = memory_service.MemoryService(meta_store=store)
+        try:
+            scoped = LongTermMemory(service, scope=LongTermMemoryConfig.from_section(memory_settings).resolved_scope(workspace))
+            if change == "init":
+                await LongTermMemory(service, namespace=scoped.namespace).store(foreign, importance=1)
+                if memory_mode == "selected":
+                    return (await scoped.store(memory_text, importance=1))["id"]
+            elif change == "replace":
+                if saved_id:
+                    assert await scoped.forget(saved_id)
+                await scoped.store(substitute, importance=1)
+            return len(await store.get_events(event_type="memory_searched"))
+        finally:
+            await store.close()
+
+    if memory_mode != "disabled":
+        metastore = pytest.importorskip("semantiscan.metastore.sqlite_store")
+        memory_service = pytest.importorskip("semantiscan.memory.service")
+        with (workspace / "fixture.toml").open("a") as profile:
+            profile.write('\n[wairu.memory]\nlong_term=true\nscope="project"\nowner="maintainer"\n'
+                          'purpose="coding"\nrecall_top_k=1\n[wairu.memory.metastore]\nbackend="sqlite"\n'
+                          f"sqlite_path={json.dumps(str(database))}\n")
+        saved_id = asyncio.run(update_memory("init"))
+        if memory_mode == "empty":
+            saved_id = None
+        code, preview, stderr = run_host(workspace, ["--record-turn", "--preview-context", "--context-text", "-p", PROMPT])
+        assert code == 0, (preview, stderr)
+        assert memory_text not in json.dumps(preview) and "Long-term memory recall runs at send time." in preview["omissions"]
+        assert asyncio.run(update_memory()) == 0
+
     turn = interrupted(workspace, HEADLESS_PROMPT_EVENT)
     assert turn.headless_prompt["spells"]["base"]["text"] == original
     assert turn.provider_attempt is None and not (workspace / "requests").exists()
     opened = turn.headless_prompt_sequence
+    if memory_mode == "disabled":
+        assert turn.headless_prompt["version"] == 1 and "memory_recall_status" not in turn.status()
+    else:
+        assert turn.headless_prompt["version"] == 2
+        assert foreign not in turn.headless_prompt["memory_text"]
+        assert turn.status()["memory_recall_status"] == ("prepared" if saved_id else "no_matches")
+        observation = turn.status()["memory_recall"]
+        assert [row["id"] for row in observation["items"]] == ([saved_id] if saved_id else [])
+        if saved_id:
+            assert memory_text in turn.headless_prompt["memory_text"]
+            assert observation["placement"]["slot"] == "system_prompt"
+            forged = {**turn.headless_prompt, "memory_text": turn.headless_prompt["memory_text"].replace(memory_text, substitute)}
+            with pytest.raises(ValueError, match="Invalid recorded memory recall"):
+                validate_headless_prompt(forged, version=2, query=PROMPT, required_check=False, structured=False)
+        else:
+            assert not turn.headless_prompt["memory_text"] and observation["placement"] is None
+        assert asyncio.run(update_memory("replace")) == 1
     _write_spell(overlay, BASE_SPELL, "Later revision for new turns only.", role="SYSTEM")
     capture = workspace / "frozen-prompt.jsonl"
     code, response, stderr = run_host(workspace, ["--resume-turn", turn.id, "--trace-context", "--trace-file", str(capture)])
@@ -2504,6 +2562,12 @@ def test_resume_keeps_headless_prompt_saved_before_the_first_provider_call(works
     if hasattr(AttemptContextPolicy, "text_probe"):
         assert all(route["prepared_system"]["status"] == "matched" for row in starts for route in row["routes"])
     assert original not in capture.read_text() and original not in json.dumps(timeline)
+    if memory_mode != "disabled":
+        assert turn.status()["memory_recall"] == observation
+        assert substitute not in turn.headless_prompt["memory_text"]
+        assert memory_text not in json.dumps(turn.status()) and memory_text not in capture.read_text()
+        assert memory_text not in json.dumps(timeline)
+        assert asyncio.run(update_memory()) == 1
 
 
 @pytest.mark.parametrize("legacy_feedback", [False, True])

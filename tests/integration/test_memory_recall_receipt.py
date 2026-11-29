@@ -15,6 +15,71 @@ from wairu.long_term_memory import LongTermMemory, LongTermMemoryConfig
 from wairu.sessions.journal import SessionJournal
 
 
+@pytest.mark.parametrize("recorded", [False, True], ids=["plain", "recorded"])
+async def test_installed_headless_lite_delivers_scoped_recall_to_deepseek(plan_host, tmp_path, recorded):
+    service_module = pytest.importorskip("semantiscan.memory.service")
+    store_module = pytest.importorskip("semantiscan.metastore.sqlite_store")
+    workspace, _, model, transport, command, env = plan_host
+    database = tmp_path / "headless-memories.sqlite"
+    store = store_module.SqliteMetaStore(str(database))
+    await store.ensure_schema()
+    service = service_module.MemoryService(meta_store=store)
+    settings = {"scope": "project", "owner": "team", "purpose": "review"}
+    memory = LongTermMemory(service, scope=LongTermMemoryConfig.from_section(settings).resolved_scope(workspace))
+    text = "SQLite design uses the project review decision."
+    query = "Explain our SQLite design."
+    try:
+        saved = await memory.store(text, importance=1)
+        await LongTermMemory(service, namespace=memory.namespace).store("Foreign SQLite design.", importance=1)
+        with Path(command[-1]).open("a") as config:
+            config.write('\n[wairu.memory]\nlong_term=true\nscope="project"\nowner="team"\npurpose="review"\n'
+                         'recall_top_k=1\n[wairu.memory.metastore]\nbackend="sqlite"\n'
+                         f"sqlite_path={json.dumps(str(database))}\n")
+        model.answer = lambda body: "Checked the project decision."
+        flags = ["--provider", "deepseek", "--model", transport.MODEL, "--output-format", "jsonl"]
+        if recorded:
+            flags.extend(("--record-turn", "--trace-context", "--trace-file", str(workspace / "recall.jsonl")))
+        result = await asyncio.to_thread(
+            subprocess.run, [*command, *flags, "-p", query], cwd=workspace, env=env, capture_output=True, text=True,
+            timeout=30, check=True,
+        )
+        [request] = model.requests
+        messages = request["body"]["messages"]
+        assert messages[-1]["content"] == query
+        assert text in messages[0]["content"] and messages[0]["role"] == "system"
+        assert "Foreign SQLite design" not in json.dumps(messages)
+        assert text not in result.stdout
+        assert len(await store.get_events(event_type="memory_searched")) == 1
+        frames = [json.loads(line) for line in result.stdout.splitlines()]
+        reports = [frame for frame in frames if frame["type"] == "context.memory_recall"]
+        if recorded:
+            from wairu.sessions.trace_timeline import inspect_timeline
+
+            [recall] = reports
+            assert recall["status"] == "prepared" and recall["selected_items"] == 1 and recall["retrieval_time_ms"] >= 0
+            assert saved["id"] not in result.stdout
+            assert recall["seq"] < next(frame["seq"] for frame in frames if frame["type"] == "model.started")
+            journal = SessionJournal(workspace / ".local/share/wairu/journal")
+            capture = workspace / "recall.jsonl"
+            timeline = inspect_timeline([capture], journal=journal, workspace=str(workspace))
+            [prompt] = [event for event in timeline["events"] if event["kind"] == "prompt.headless_admitted"]
+            assert prompt["sequence"] == recall["at"] and prompt["memory_recall"]["selected_items"] == 1
+            assert text not in capture.read_text() and text not in json.dumps(timeline)
+            opened = await asyncio.to_thread(
+                subprocess.run, [*command, "--output-format", "jsonl", "--resume-turn", recall["turn_id"]],
+                cwd=workspace, env=env, capture_output=True, text=True, timeout=30, check=True,
+            )
+            replay = [json.loads(line) for line in opened.stdout.splitlines()]
+            [restored] = [frame for frame in replay if frame["type"] == "context.memory_recall"]
+            assert restored["replayed"] is True
+            assert all(restored[key] == recall[key] for key in ("at", "status", "selected_items", "retrieval_time_ms"))
+            assert len(model.requests) == 1 and len(await store.get_events(event_type="memory_searched")) == 1
+        else:
+            assert not reports
+    finally:
+        await store.close()
+
+
 async def test_recorded_acp_recall_reopens_after_forget_without_retrieval(plan_host, tmp_path):
     service_module = pytest.importorskip("semantiscan.memory.service")
     store_module = pytest.importorskip("semantiscan.metastore.sqlite_store")

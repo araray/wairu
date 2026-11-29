@@ -12,7 +12,7 @@ from pathlib import Path
 
 from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION, pending_interactive_in
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_parent
-from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT
+from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
 from wairu.sessions.hooks import valid_hook_outcome
 from wairu.sessions.journal import (
     SessionJournal,
@@ -275,6 +275,8 @@ def project_coding_timeline(rows, needed=()):
         elif kind in ("question.resolved", "question.form.resolved", "question.background.resolved"):
             if body.get("state") in ("answered", "expired", "pending"):
                 entry["outcome"] = body["state"]
+        elif kind == HEADLESS_PROMPT_EVENT and (recall := headless_recall_summary(body)) is not None:
+            entry["memory_recall"] = recall
         elif kind == "attempt.context_rejected" and body.get("request_not_sent") is True:
             entry["request_not_sent"] = True
             if isinstance(rejection := body.get("rejection"), dict):
@@ -800,6 +802,9 @@ def format_timeline_entry(entry):
         lines.append(f"  {format_resource_usage(usage)}")
     if "image_count" in entry and "offload_count" in entry:
         lines.append(f"  Image occurrences · {entry['image_count']} present · {entry['offload_count']} to offload")
+    if recall := entry.get("memory_recall"):
+        detail = f" · {recall['retrieval_time_ms']:,} ms retrieval" if "retrieval_time_ms" in recall else ""
+        lines.append(f"  Memory recall · {recall['status'].replace('_', ' ')} · {recall['selected_items']} items{detail}")
     if entry["kind"] == "context.pressure":
         if "summary_outcome" in entry:
             lines.append(f"  Summary · {entry['summary_outcome'].replace('_', ' ')}")

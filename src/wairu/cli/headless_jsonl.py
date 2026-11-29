@@ -13,6 +13,7 @@ from contextlib import contextmanager, redirect_stdout, suppress
 from functools import partial
 
 from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
+from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.process_usage import recorded_shell_usage
 from wairu.sessions.required_check import EXIT_REQUIRED_CHECK_FAILED
@@ -390,6 +391,8 @@ class CodingFrames:
                       **({"task_pinned": True} if self._pin_task and body["step"] > 0 else {}))
         elif kind == "context.pressure":
             self.emit("context.pressure", **origin, **context_pressure_fields(body))
+        elif kind == HEADLESS_PROMPT_EVENT and (recall := headless_recall_summary(body)) is not None:
+            self.emit("context.memory_recall", **origin, **recall)
         elif kind == "attempt.not_sent":
             self.emit("model.preflight_refused", **origin, **self._request_link(body), **{
                 key: body[key] for key in ("step", "required_input_tokens", "available_input_tokens", "context_source")

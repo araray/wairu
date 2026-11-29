@@ -26,7 +26,13 @@ from wairu.sessions.coding_program_contract import (
 from wairu.sessions.context_observation import valid_context_observation
 from wairu.sessions.editor_edit import valid_editor_apply
 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR_TOOL
-from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, HEADLESS_PROMPT_VERSION, validate_headless_prompt
+from wairu.sessions.headless_prompt import (
+    HEADLESS_PROMPT_EVENT,
+    HEADLESS_PROMPT_VERSIONS,
+    HEADLESS_RECALL_PROMPT_VERSION,
+    headless_recall_summary,
+    validate_headless_prompt,
+)
 from wairu.sessions.journal import (
     JournalConflict,
     JournalWriter,
@@ -688,7 +694,8 @@ class CodingReceipts(JournalWriter):
             if "headless_prompt_version" in body and (
                 self.stream_category != "coding" or self.parent or body.get("parent_session")
                 or version not in _HEADLESS_CODING_VERSIONS
-                or type(body["headless_prompt_version"]) is not int or body["headless_prompt_version"] != HEADLESS_PROMPT_VERSION
+                or type(body["headless_prompt_version"]) is not int
+                or body["headless_prompt_version"] not in HEADLESS_PROMPT_VERSIONS
             ):
                 raise ValueError("Invalid headless prompt profile")
             if structured_interactive or version in STRUCTURED_CODING_VERSIONS.values():
@@ -983,8 +990,10 @@ class CodingReceipts(JournalWriter):
             if (not self.opened.get("headless_prompt_version") or self.headless_prompt is not None
                     or self.provider_attempt or self.steps or self.closed or self.cancelled or self.archived or self.archive_request):
                 raise ValueError("Unexpected headless prompt admission")
-            validate_headless_prompt(body, required_check=self.opened.get("required_check") is not None,
-                                     structured=self.response_schema is not None)
+            validate_headless_prompt(
+                body, version=self.opened["headless_prompt_version"], query=self.opened["prompt"],
+                required_check=self.opened.get("required_check") is not None, structured=self.response_schema is not None,
+            )
             self.headless_prompt = body
             self.headless_prompt_sequence = sequence
         elif kind == "program.admitted":
@@ -3061,6 +3070,14 @@ class CodingReceipts(JournalWriter):
         return {**public_output_record(record), **output_match_fields(match, record["retained_bytes"])}, start, data
 
     def status(self) -> dict[str, Any]:
+        recall = self.opened.get("memory_recall")
+        recall_status = None
+        if self.opened.get("headless_prompt_version") == HEADLESS_RECALL_PROMPT_VERSION:
+            if self.headless_prompt is not None:
+                recall = self.headless_prompt["memory_recall"]
+                recall_status = headless_recall_summary(self.headless_prompt)["status"]
+            elif not (self.closed or self.cancelled or self.archived):
+                recall_status = "pending"
         calls = []
         for step in self.steps.values():
             for call in step["calls"]:
@@ -3194,7 +3211,8 @@ class CodingReceipts(JournalWriter):
             **({"file_instruction_scopes": scoped, "instruction_sequence": self.instruction_sequence}
                if self.tracks_file_instructions else {}),
             **({"headless_prompt_sequence": self.headless_prompt_sequence} if self.headless_prompt_sequence is not None else {}),
-            **({"memory_recall": self.opened["memory_recall"]} if "memory_recall" in self.opened else {}),
+            **({"memory_recall": recall} if recall is not None else {}),
+            **({"memory_recall_status": recall_status} if recall_status else {}),
             **({"tool_output": outputs} if outputs else {}),
             "calls": calls,
             **{key: self.opened[key] for key in ("plan_policy", "accepted_plan", "task_policy") if key in self.opened},
