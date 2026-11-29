@@ -41,6 +41,7 @@ composed instance, so one overlay directory can override both surfaces.
 | `wairu/turn/continuation_direct_answer` | Direct-answer continuation (headless + REPL) |
 | `wairu/subagents/worker_system` | Research worker system prompt |
 | `wairu/subagents/continuation` | Research worker continuation |
+| `wairu/subagents/continue_after_tool_limit` | Resume unfinished checks from the latest worker report |
 | `wairu/solvers/premature_complete` | Solver nudge: completion claimed too early |
 | `wairu/solvers/plan_exhausted` | Solver nudge: plan exhausted, goal open |
 | `research/goal` | `wairu research` goal template |

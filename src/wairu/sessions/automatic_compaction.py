@@ -176,12 +176,16 @@ async def _closed_source(journal, workspace, parent, source, latest):
     return None
 
 
-def _above_watermark(policy, measure):
+def _above_watermark(policy, measure, *, worker_iteration=None):
     from llmcore.context.budgeting import should_compress_prompt
 
     ceiling = measure["budget"]["prompt_tokens_available"]
     threshold = policy["threshold"]
     measure["watermark_tokens"] = int(threshold * ceiling)
+    continuation = policy.get("continuation_threshold_tokens") if worker_iteration else None
+    if continuation is not None and continuation <= measure["watermark_tokens"]:
+        measure["watermark_tokens"] = continuation
+        return measure["before_tokens"] >= continuation
     return should_compress_prompt(
         prompt_tokens=measure["before_tokens"], prompt_budget_tokens=ceiling, threshold=threshold,
     )
@@ -300,8 +304,10 @@ async def _automatic_candidate(client, receipts, policy, measure, source, state,
         )
         if worker is None and history_receipt(session.messages) != receipts.opened["history"]:
             raise JournalConflict("The saved llmcore history changed during compaction")
+        compact_worker_reads = worker is not None and receipts.iteration > 0 and "continuation_threshold_tokens" in policy
         body, excerpts = await _literal_proposal(
             session, covered, review, coding_turn=closed if worker is None else None, worker_evidence=worker_evidence,
+            compact_worker_reads=compact_worker_reads,
         )
     except JournalConflict:
         raise
@@ -404,7 +410,7 @@ async def record_context_pressure(
             measure = None
         if measure is None:
             decision = {"outcome": "budget_unavailable"}
-        elif _above_watermark(policy, measure):
+        elif _above_watermark(policy, measure, worker_iteration=receipts.iteration if worker else None):
             decision = await _automatic_candidate(client, receipts, policy, measure, source, state, session=session)
         else:
             decision = {"outcome": "below_watermark", **measure}

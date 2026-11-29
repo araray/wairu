@@ -3036,8 +3036,8 @@ the cut. The worker keeps its own assignment and native tool route. The full
 conversation stays saved. Resume uses the batch's original policy and reuses any
 published handoff. Following a crash, use `/swarm recover` on the inspected
 generation. The worker timeline shows the decision and the original request
-boundary. Add `--trace-context` to a private worker capture to inspect the
-prepared replacement positions.
+boundary. Use `swarm run --trace-dir DIR` to inspect the prepared replacement
+positions in a private worker capture.
 
 Set `rolling_threshold_tokens` to also compact settled exchanges during a
 worker's tool loop. The first request after a read still gets the exact
@@ -3052,10 +3052,18 @@ rolling_threshold_tokens = 12000
 ```
 
 The threshold counts estimated message tokens. Mid-turn cuts use local
-extracts in both modes. The existing `threshold` still governs compaction
-before the worker turn starts. In `wairu swarm timeline BATCH`, find **Worker
+extracts in both modes. In `wairu swarm timeline BATCH`, find **Worker
 history compacted** and follow its cursor from each affected model request.
 Use `wairu swarm receipt BATCH TURN RECEIPT --output` to page the saved result.
+
+Set `continuation_threshold_tokens` to also check an absolute watermark at
+the start of a worker's second and later iterations. Wairu uses the lower of
+that setting and the route-based `threshold`. After a tool-cap report that
+still needs work, the next prompt restates the assignment and asks for the
+remaining checks. New direct `--stream` workers on a compatible llmcore use
+literal mode with a 6,000-token continuation watermark and retain the latest
+assistant report by default. An explicit `[wairu.swarm_compaction]` overrides
+that default. Set `auto = false` to turn it off for new batches.
 
 Both handoff modes keep previously delivered peer observations as attributed
 historical evidence. For newly recorded guarded deliveries, `wairu swarm

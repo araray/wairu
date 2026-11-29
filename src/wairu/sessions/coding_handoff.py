@@ -563,7 +563,8 @@ async def _model_proposal(
         return {"proposal": None, **body}
 
 
-async def _literal_proposal(session, covered, review, *, coding_turn=None, worker_evidence=False):
+async def _literal_proposal(session, covered, review, *, coding_turn=None, worker_evidence=False,
+                            compact_worker_reads=False):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
 
     footer = await asyncio.to_thread(capture_footer, coding_turn) if coding_turn is not None else None
@@ -572,6 +573,8 @@ async def _literal_proposal(session, covered, review, *, coding_turn=None, worke
     # Reserve space for the work snapshot from the optional assistant and
     # tool excerpts. User text keeps the same verbatim contract.
     excerpt_limits = {"head_chars": 160, "tail_chars": 256} if suffix else {}
+    if compact_worker_reads:
+        excerpt_limits = {"head_chars": 96, "tail_chars": 192, "native_calls": True, "line_evidence": True}
     literal, excerpts = _literal_extract(
         covered, MAX_HANDOFF_BYTES - len(suffix.encode()), worker_evidence=worker_evidence, **excerpt_limits,
     )

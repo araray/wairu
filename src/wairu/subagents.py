@@ -592,6 +592,8 @@ class SubagentRunner:
                 message = runtime.render(
                     "wairu/subagents/cross_peer_assignment", worker=peers.worker_id, assignment=message,
                 )
+        compaction = self._recorded_worker.compaction if self._recorded_worker else None
+        focused_continuation = "continuation_threshold_tokens" in (compaction or {}).get("policy", {})
         hard_cap = self._max_iterations + 3
         turns = checkpoint["iteration"] if checkpoint else 0
         pending_error: Optional[str] = None
@@ -735,6 +737,13 @@ class SubagentRunner:
             if text.strip():
                 result.summary = text.strip()
             message = self._continuation
+            if turn.tool_round_limit_reached is not None and focused_continuation:
+                from wairu.integrations.grimoire_runtime import bundled_runtime
+
+                message = bundled_runtime().render(
+                    "wairu/subagents/continue_after_tool_limit",
+                    continuation=message, assignment=self._initial_message(description),
+                )
 
         result.iterations = turns
         self._fold_usage(dispatcher, result)

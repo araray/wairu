@@ -1477,6 +1477,11 @@ class LocalSwarm:
                     }
                 schedule = self._can_schedule()
                 compaction = None
+                compaction_policy = self.worker_compaction
+                if native_stream and not self._worker_compaction_config:
+                    from wairu.sessions.swarm_compaction import streaming_worker_compaction_policy
+
+                    compaction_policy = streaming_worker_compaction_policy(self.dispatcher._llmcore)
                 if nested_parent:
                     compaction = _delegating_worker.compaction if _delegating_worker.nested_compaction else None
                 elif _wake_request:
@@ -1485,13 +1490,13 @@ class LocalSwarm:
                     compaction = await asyncio.to_thread(
                         wake_compaction, self.journal, receipt.workspace, receipt.parent, _wake_request,
                     )
-                elif self.worker_compaction and (_parent_effect or guarded or worker_checkpoint):
+                elif compaction_policy and (_parent_effect or guarded or worker_checkpoint):
                     from wairu.sessions.swarm_compaction import admit_worker_compaction
 
                     if not (guarded or worker_checkpoint):
                         raise ValueError("Swarm compaction requires recorded native workers")
                     compaction = await asyncio.to_thread(
-                        admit_worker_compaction, self.dispatcher._llmcore, receipt, self.worker_compaction,
+                        admit_worker_compaction, self.dispatcher._llmcore, receipt, compaction_policy,
                     )
                 if guarded and (not routes or not all(pinned_route(route) for route in routes)):
                     raise ValueError("Guarded workers require a configured route or pool for every member")

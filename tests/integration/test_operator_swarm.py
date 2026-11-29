@@ -901,6 +901,99 @@ main()
         assert metrics["deltas"]["provider_input_tokens"] == -40
 
 
+def test_streaming_worker_recovers_compacted_continuation_at_tool_limit(tmp_path):
+    from benchmarks import replacement
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    old_line = "repeated archived context " * 420
+    for number in range(6):
+        (workspace / f"source-{number}.txt").write_text(f"{number} {old_line}\n")
+    (workspace / "pending.txt").write_text("Final source agrees.\n")
+    assignment = "Verify the six sources and check whether the final source agrees."
+    report = "Checked the six sources. Verify pending.txt before concluding."
+
+    class Review(DirectReviews):
+        def answer(self, body):
+            step = len(self.requests) - 1
+            messages = body["messages"]
+            assert body["stream"] is True
+            if 0 < step <= 6:
+                previous = step - 1
+                pair = replacement.native_feedback(messages, f"read-{previous}")
+                assert json.loads(pair[-1][1])["lines"] == [f"1|{previous} {old_line}"]
+            if step < 6:
+                return f"read-{step}", "read_file_lines", {"path": f"source-{step}.txt", "limit": 1}
+            if step == 6:
+                assert not body.get("tools")
+                return report
+            if step == 7:
+                assert body.get("tools")
+                assert messages[-2]["content"] == report
+                assert "verify the remaining checks" in messages[-1]["content"]
+                assert assignment in messages[-1]["content"]
+                [handoff] = [row["content"] for row in messages if (row.get("content") or "").startswith(
+                    "Handoff from settled conversation history",
+                )]
+                assert old_line not in handoff
+                excerpts = [json.loads(line) for line in handoff.splitlines() if line.startswith("{")]
+                reads = [record for record in excerpts if record.get("result_for", "").startswith("read-")]
+                assert len(reads) == 6 and all(record["read_again"]["expected_revision"] for record in reads)
+                return "pending", "read_file_lines", {"path": "pending.txt", "limit": 1}
+            assert step == 8
+            pair = replacement.native_feedback(messages, "pending")
+            assert json.loads(pair[-1][1])["lines"] == ["1|Final source agrees."]
+            return "The final source agrees. GOAL_COMPLETE"
+
+    cutoff = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def stop_after_cut(self, kind, *args, **kwargs):
+    await record(self, kind, *args, **kwargs)
+    if kind == "context.pressure" and kwargs["outcome"] == "compacted":
+        os._exit(74)
+
+RecordedWorkerTurn.add = stop_after_cut
+main()
+"""
+    script = Review(False)
+    with replacement.serve(script) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        common = [*flags[:2], "swarm"]
+        initial = ["run", "--task", assignment, "--model", f"deepseek:{replacement.MODEL}", "--stream"]
+        code, expired, _, error = replacement.invoke(
+            sys.executable, ["-B", "-c", cutoff, *common, *initial], env, workspace, 45,
+        )
+        assert code == 74 and not expired, (error, script.failures)
+        assert len(script.requests) == 7
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        turns = journal.streams(str(workspace), "swarm-turn")
+        assert len(turns) == 2
+        histories = [list(journal.replay(str(workspace), "swarm-turn", turn["id"])) for turn in turns]
+        [(second_id, second)] = [(turn["id"], rows) for turn, rows in zip(turns, histories, strict=True)
+                                 if rows[0]["body"]["worker"]["iteration"] == 1]
+        [cut] = [row for row in second if row["kind"] == "context.pressure"]
+        assert cut["body"]["after_tokens"] < cut["body"]["watermark_tokens"] == 6000 < cut["body"]["before_tokens"]
+        profile.write_text(profile.read_text() + "\n[wairu.swarm_compaction]\nauto=false\n")
+        entry = Path(sys.executable).with_name("wairu")
+        code, expired, output, error = replacement.invoke(
+            entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1"], env, workspace, 45,
+        )
+        assert code == 0 and not expired, (error, script.failures)
+        assert len(script.requests) == 9 and not script.failures
+        [member] = json.loads(output)["members"]
+        assert member["state"] == "completed" and member["result"]["iterations"] == 2
+        assert member["result"]["summary"] == "The final source agrees."
+        rows = list(journal.replay(str(workspace), "swarm-turn", second_id))
+        assert [row["seq"] for row in rows if row["kind"] == "context.pressure"] == [cut["seq"]]
+        assert next(row["body"]["pressure_sequence"] for row in rows if row["kind"] == "attempt.started") == cut["seq"]
+
+
 @pytest.mark.parametrize(("guarded", "answer"), [
     (False, "Verified six independent source files. GOAL_COMPLETE"),
     (False, ""),

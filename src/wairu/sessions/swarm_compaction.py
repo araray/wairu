@@ -8,15 +8,17 @@ from wairu.sessions.automatic_compaction import compaction_policy
 from wairu.sessions.headless_compaction import ROLLING_READ_EVIDENCE
 
 HISTORICAL_EVIDENCE = 1
+STREAMING_CONTINUATION_TOKENS = 6000
 
 
 def _base_policy(settings):
     policy = compaction_policy(settings)
-    if "rolling_threshold_tokens" in settings:
-        threshold = settings["rolling_threshold_tokens"]
-        if policy is None or type(threshold) is not int or not 0 < threshold < 2**53:
-            raise ValueError("Swarm rolling compaction needs an automatic mode and a positive token threshold")
-        policy["rolling_threshold_tokens"] = threshold
+    for setting in ("rolling_threshold_tokens", "continuation_threshold_tokens"):
+        if setting in settings:
+            threshold = settings[setting]
+            if policy is None or type(threshold) is not int or not 0 < threshold < 2**53:
+                raise ValueError(f"{setting} needs a swarm automatic compaction mode and a positive token threshold")
+            policy[setting] = threshold
     if policy is not None and (policy.get("reactive") or (policy["auto"] == "model" and not policy.get("summary_budget"))):
         raise ValueError("Swarm compaction is proactive and model mode needs an explicit summary budget")
     return policy
@@ -29,6 +31,16 @@ def worker_compaction_policy(settings):
     if "rolling_threshold_tokens" in policy:
         policy["rolling_read_evidence"] = ROLLING_READ_EVIDENCE
     return {**policy, "history_evidence": HISTORICAL_EVIDENCE}
+
+
+def streaming_worker_compaction_policy(client):
+    from wairu.sessions.coding_handoff import supports_handoff
+
+    if not supports_handoff(client):
+        return None
+    return worker_compaction_policy({
+        "auto": "literal", "keep_recent": 1, "continuation_threshold_tokens": STREAMING_CONTINUATION_TOKENS,
+    })
 
 
 def validate_worker_compaction_policy(policy):
