@@ -6,15 +6,20 @@ from types import SimpleNamespace
 import pytest
 
 from wairu.sessions.trace_council_wire import (
-    WIRE_FINDINGS, WIRE_GRANT_SCOPE, WIRE_PASSAGES, make_wire_probe,
+    WIRE_FINDINGS, WIRE_GRANT_SCOPE, WIRE_PASSAGES, make_brief_probe, make_wire_probe,
     validate_wire_findings, validate_wire_grant_scope, validate_wire_passages,
 )
+
+
+def wire_probe(brief, passage_count, *, finding_count=None):
+    compare = make_brief_probe(b"fixture-context-key", json.dumps(brief), passage_count, finding_count=finding_count)
+    return make_wire_probe(compare, finding_count=finding_count)
 
 
 def test_wire_passages_refuse_ambiguous_slots_and_distinguish_missing_grants():
     passage = {"entry_id": "first", "source": "evidence.md", "text": "original", "start": 0, "end": 8}
     brief = {"question": "Proceed?", "options": ["yes", "no"], "source_passages": [passage]}
-    probe = make_wire_probe(b"fixture-context-key", json.dumps(brief), 1)
+    probe = wire_probe(brief, 1)
 
     def request(query):
         return json.dumps({"messages": [{"role": "user", "content": query}]}).encode()
@@ -46,7 +51,7 @@ def test_wire_passages_refuse_ambiguous_slots_and_distinguish_missing_grants():
 def test_wire_probes_match_one_endpoint_specific_user_text_slot(endpoint, field, block_type):
     passages = [{"entry_id": name, "text": name} for name in ("first", "second", "third")]
     brief = {"question": "Proceed?", "options": ["yes", "no"], "source_passages": passages}
-    probe = make_wire_probe(b"fixture-context-key", json.dumps(brief), 3)
+    probe = wire_probe(brief, 3)
     edited = {**brief, "source_passages": [{**passages[1], "text": "modified"}, passages[0]]}
     [first, second] = [json.dumps(value) for value in (brief, edited)]
     block = {"type": block_type, "text": second}
@@ -74,7 +79,7 @@ def test_wire_probes_match_one_endpoint_specific_user_text_slot(endpoint, field,
 def test_grant_scope_checks_unsampled_grants_and_bounds_wire_positions():
     admitted = [{"entry_id": f"admitted-{i}", "text": "fixture"} for i in range(25)]
     brief = {"question": "Proceed?", "options": ["yes", "no"], "source_passages": admitted}
-    probe = make_wire_probe(b"fixture-context-key", json.dumps(brief), 25)
+    probe = wire_probe(brief, 25)
     actual = [admitted[-1], *admitted[:24], *({"entry_id": f"outside-{i}"} for i in range(28))]
     payload = {"messages": [{"role": "user", "content": json.dumps({**brief, "source_passages": actual})}]}
     observed = probe(json.dumps(payload).encode())
@@ -92,7 +97,7 @@ def test_grant_scope_checks_unsampled_grants_and_bounds_wire_positions():
 
 def test_grant_scope_checks_briefs_with_no_admitted_passages():
     brief = {"question": "Proceed?", "options": ["yes", "no"], "source_round": 1}
-    probe = make_wire_probe(b"fixture-context-key", json.dumps(brief), 0)
+    probe = wire_probe(brief, 0)
     for actual in ([], [{"entry_id": "not-granted"}]):
         payload = {"input": json.dumps({**brief, "source_passages": actual})}
         observed = probe(json.dumps(payload).encode(), endpoint="responses")
@@ -104,7 +109,7 @@ def test_grant_scope_checks_briefs_with_no_admitted_passages():
 def test_wire_findings_handle_duplicate_identity_and_independent_passage_failures():
     first, second = ({"id": f"finding-{i}", "summary": "private"} for i in (1, 2))
     brief = {"question": "Proceed?", "options": ["yes", "no"], "review_evidence": {"findings": [first, second]}}
-    probe = make_wire_probe(b"fixture-context-key", json.dumps(brief), 0, finding_count=2)
+    probe = wire_probe(brief, 0, finding_count=2)
 
     def observe(value):
         return probe(json.dumps({"input": json.dumps(value)}).encode(), endpoint="responses")
