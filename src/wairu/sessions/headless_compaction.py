@@ -6,6 +6,7 @@ import re
 from itertools import product
 
 HEADLESS_COMPACTION_EVENT = "context.headless_compacted"
+HEADLESS_COMPACTION_SKIPPED = "context.headless_compaction_skipped"
 WORKER_COMPACTION_EVENT = "context.worker_compacted"
 ROLLING_COMPACTION_EVENTS = (HEADLESS_COMPACTION_EVENT, WORKER_COMPACTION_EVENT)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -13,6 +14,7 @@ ROLLING_READ_EVIDENCE = 1
 WORKTREE_ROLLING_READ_EVIDENCE = 2
 _WATERMARK_UNITS = ("tokens", "bytes")
 _REPLAY_FIELDS = {"role", "content", "tool_calls", "tool_call_id", "reasoning_content", "reasoning_details"}
+_SKIP_OUTCOMES = {"no_eligible_cut", "compaction_unavailable", "no_reduction"}
 
 
 def headless_compaction_policy(settings):
@@ -71,6 +73,20 @@ def _reduces_pressure(before, after, watermarks):
         elif after[unit] >= watermark:
             return False
     return exceeded
+
+
+def valid_rolling_skip(body, policy):
+    watermarks = _rolling_watermarks(policy)
+    if ("bytes" not in watermarks or body.keys() != {
+        "step", "outcome", "before_tokens", "before_bytes", *(f"watermark_{unit}" for unit in watermarks),
+    } or not isinstance(body["outcome"], str) or body["outcome"] not in _SKIP_OUTCOMES):
+        return False
+    return (
+        all(type(body[f"before_{unit}"]) is int and 0 < body[f"before_{unit}"] < 2**53 for unit in _WATERMARK_UNITS)
+        and all(type(body[f"watermark_{unit}"]) is int and body[f"watermark_{unit}"] == bound
+                for unit, bound in watermarks.items())
+        and any(body[f"before_{unit}"] >= bound for unit, bound in watermarks.items())
+    )
 
 
 def valid_rolling_cut(body, policy, previous, *, worker=False):
@@ -135,12 +151,17 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
         if history_receipt(session.messages)["digest"] != receipts.steps[step - 1]["history"]:
             raise UnsettledTurn("history_changed", "The settled history changed before rolling compaction")
         checkout = receipts.worker.checkout if policy.get("preserve_worktree_reads") else None
-        cut = await _prepare_cut(session, policy, current, receipts.opened["prompt"], request, options,
-                                 worker=worker, checkout=checkout)
-        if cut is not None:
+        diagnostic = not worker and "threshold_bytes" in policy and (receipts.rolling_skip or {}).get("step") != step
+        decision = await _prepare_cut(
+            session, policy, current, receipts.opened["prompt"], request, options,
+            worker=worker, checkout=checkout, diagnose_skip=diagnostic,
+        )
+        if decision and decision["outcome"] == "compacted":
             kind = WORKER_COMPACTION_EVENT if worker else HEADLESS_COMPACTION_EVENT
-            await receipts.add(kind, str(step), step=step, store=store, **cut)
+            await receipts.add(kind, str(step), step=step, store=store, **decision)
             current = receipts.rolling_cut
+        elif decision:
+            await receipts.add(HEADLESS_COMPACTION_SKIPPED, str(step), step=step, **decision)
     if current is None:
         return options
     prepared = {**options, "history_handoff": _handoff(current)}
@@ -176,7 +197,7 @@ def _replay_bytes(messages):
     return size
 
 
-async def _prepare_cut(session, policy, current, task, request, options, *, worker=False, checkout=None):
+async def _prepare_cut(session, policy, current, task, request, options, *, worker=False, checkout=None, diagnose_skip=False):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, history_handoff_digest, resolve_history_handoff
     from llmcore.exceptions import ContextError
     from llmcore.models import Message, Role
@@ -203,7 +224,8 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     covered, _, _ = _select_sources(messages[start:-1], policy["keep_recent"] - 1)
     ids = [message.id for message in covered]
     old = current["source_ids"] if current else list(base.source_message_ids) if base else []
-    if len(ids) <= len(old) or ids[:len(old)] != old or task_index == len(messages):
+    eligible = len(ids) > len(old) and ids[:len(old)] == old and task_index != len(messages)
+    if not eligible and not diagnose_skip:
         return None
     projected = [*messages[:active.start], active.message, *messages[active.end:]] if active else messages
     # The assistant declaration in extras repeats the last saved assistant message.
@@ -228,6 +250,10 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     before = await measures(projected, before_guidance)
     if not any(before[unit] >= bound for unit, bound in watermarks.items()):
         return None
+    observation = {**{f"watermark_{unit}": bound for unit, bound in watermarks.items()},
+                   **{f"before_{unit}": count for unit, count in before.items()}}
+    if not eligible:
+        return {"outcome": "no_eligible_cut", **observation}
     prefix = base.text + "\n\n" if base else ""
     sources = covered[len(base.source_message_ids):] if base else covered
     exact_pages = None
@@ -240,6 +266,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     digest = history_handoff_digest(covered)
     line_formats = (True, False) if "rolling_read_evidence" in policy else (False,)
     excerpt_sizes = ((96, 192), (32, 64)) if "bytes" in watermarks else ((96, 192),)
+    declined = "compaction_unavailable"
     for (head_chars, tail_chars), line_evidence in product(excerpt_sizes, line_formats):
         try:
             text, _ = await asyncio.to_thread(
@@ -257,8 +284,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             continue
         after = await measures([*messages[:candidate.start], candidate.message, *messages[candidate.end:]], after_guidance)
         if _reduces_pressure(before, after, watermarks):
-            return {**cut, "outcome": "compacted",
-                    **{f"watermark_{unit}": bound for unit, bound in watermarks.items()},
-                    **{f"before_{unit}": count for unit, count in before.items()},
+            return {**cut, "outcome": "compacted", **observation,
                     **{f"after_{unit}": count for unit, count in after.items()}}
-    return None
+        declined = "no_reduction"
+    return {"outcome": declined, **observation} if diagnose_skip else None

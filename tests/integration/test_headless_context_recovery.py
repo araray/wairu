@@ -415,11 +415,12 @@ main()
         assert script.handoff not in trace.read_text()
 
 
-@pytest.mark.parametrize("watermark", ["tokens", "bytes", "both"])
+@pytest.mark.parametrize("watermark", ["tokens", "bytes", "both", "keep-recent"])
 def test_headless_compaction_tracks_reasoning_replay_without_losing_the_verifier(tmp_path, monkeypatch, watermark):
     from benchmarks import replacement as fixture
+    from benchmarks.chess_observations import report_trial
     from wairu.cli.turn_watch import format_watch_record
-    from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT
+    from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.trace import inspect_trace
     from wairu.sessions.trace_timeline import inspect_timeline
@@ -433,7 +434,9 @@ def test_headless_compaction_tracks_reasoning_replay_without_losing_the_verifier
     task = "Read the evidence and run the required verifier exactly once before finishing."
     verifier = "echo once >> verifier.calls; echo confirmed-verification"
     reasoning = "Earlier model reasoning detail. " * 950
-    byte_pressure = watermark != "tokens"
+    byte_pressure = watermark in ("bytes", "both")
+    retained_suffix = watermark == "keep-recent"
+    interrupted = byte_pressure or retained_suffix
     old_completion = fixture.completion
 
     def completion_with_reasoning(body, answer):
@@ -475,14 +478,14 @@ def test_headless_compaction_tracks_reasoning_replay_without_losing_the_verifier
             return "old-read", "read_file_lines", {"path": "evidence.txt"}
 
     script = Script()
-    crash = """from wairu.cli.main import main
+    interrupt_at = HEADLESS_COMPACTION_SKIPPED if retained_suffix else HEADLESS_COMPACTION_EVENT
+    crash = f"""from wairu.cli.main import main
 from wairu.sessions.coding_receipts import CodingReceipts
-from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT
 import os
 add = CodingReceipts.add
 async def cut_then_exit(self, kind, *args, **kwargs):
     await add(self, kind, *args, **kwargs)
-    if kind == HEADLESS_COMPACTION_EVENT:
+    if kind == {interrupt_at!r}:
         os._exit(74)
 CodingReceipts.add = cut_then_exit
 main()
@@ -492,19 +495,19 @@ main()
         profile = Path(flags[1])
         config = profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"')
         config = config.replace('[providers.deepseek]', '[providers.openrouter]')
-        config += '\n[wairu.compaction]\nkeep_recent=2\n'
+        config += f'\n[wairu.compaction]\nkeep_recent={16 if retained_suffix else 2}\n'
         if watermark != "bytes":
             config += 'headless_threshold_tokens=50000\n'
-        profile.write_text(config + ('headless_threshold_bytes=16000\n' if byte_pressure else ''))
+        profile.write_text(config + ('headless_threshold_bytes=16000\n' if interrupted else ''))
         trace = tmp_path / "native.jsonl"
         common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--allowed-tools", "run_command"]
         options = [*common, "--trace-file", str(trace), "--trace-http", "--trace-context"]
-        initial = [sys.executable, "-B", "-c", crash] if byte_pressure else [str(entry)]
+        initial = [sys.executable, "-B", "-c", crash] if interrupted else [str(entry)]
         code, expired, stdout, stderr = fixture.invoke(
             initial[0], [*initial[1:], *options, "--record-turn", "--require-check", verifier, "-p", task],
             env, workspace, 40,
         )
-        assert not expired and code == (74 if byte_pressure else 0), (stdout, stderr, script.failures)
+        assert not expired and code == (74 if interrupted else 0), (stdout, stderr, script.failures)
         frames = [json.loads(line) for line in stdout.splitlines()]
         capture_paths = [trace]
         cut = next((row for row in frames if row["type"] == HEADLESS_COMPACTION_EVENT), None)
@@ -513,19 +516,23 @@ main()
             assert cut.get("watermark_tokens") == (50000 if watermark == "both" else None)
             assert cut["after_bytes"] < cut["watermark_bytes"] < cut["before_bytes"]
             assert len(script.requests) == 2 and (workspace / "verifier.calls").read_text() == "once\n"
+        else:
+            assert cut is None
+        if retained_suffix:
+            assert len(script.requests) == 1 and not (workspace / "verifier.calls").exists()
+        if interrupted:
+            [stopped] = [row for row in frames if row["type"] == interrupt_at]
             profile.write_text(config)
             later = tmp_path / "resume.jsonl"
             code, expired, stdout, stderr = fixture.invoke(
-                entry, [*common, "--trace-file", str(later), "--trace-http", "--trace-context", "--resume-turn", cut["turn_id"]],
+                entry, [*common, "--trace-file", str(later), "--trace-http", "--trace-context", "--resume-turn", stopped["turn_id"]],
                 env, workspace, 40,
             )
             assert code == 0 and not expired, (stdout, stderr, script.failures)
             frames = [json.loads(line) for line in stdout.splitlines()]
-            [replayed] = [row for row in frames if row["type"] == HEADLESS_COMPACTION_EVENT]
-            assert replayed["replayed"] and replayed["at"] == cut["at"]
+            [replayed] = [row for row in frames if row["type"] == interrupt_at and row.get("replayed")]
+            assert replayed["at"] == stopped["at"]
             capture_paths.append(later)
-        else:
-            assert cut is None
 
     assert frames[-1]["status"] == "ok" and frames[-1]["result"]["response"] == "Verified."
     assert len(script.requests) == 3 and not script.failures
@@ -536,6 +543,15 @@ main()
     assert len(wire) == 3
     if not byte_pressure:
         assert wire[2] > wire[1] > len(reasoning)
+        if retained_suffix:
+            skips = [row for row in frames if row["type"] == HEADLESS_COMPACTION_SKIPPED]
+            assert [(row["step"], row["replayed"]) for row in skips] == [(1, True), (2, False)]
+            assert all(row["outcome"] == "no_eligible_cut" and row["before_bytes"] >= row["watermark_bytes"] for row in skips)
+            summary = report_trial(tmp_path, workspace, summary=True)
+            assert [row["outcome"] for row in summary["headless_compaction_skips"]] == ["no_eligible_cut"] * 2
+            assert "headless_compaction" not in summary
+            watch = format_watch_record({"type": "watch.events", "sequence": skips[0]["at"], "events": skips[:1]})
+            assert "no eligible cut" in watch and "estimated bytes" in watch
         return
     assert wire[2] < wire[1] - len(reasoning) / 2
     journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")

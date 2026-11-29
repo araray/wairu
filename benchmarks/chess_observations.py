@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from uuid import UUID, uuid4
 
 from wairu.cli.headless_jsonl import QUESTION_REQUEST_EVENTS, QUESTION_RESOLUTION_EVENTS
+from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED
 from wairu.sessions.hooks import valid_hook_outcome
 from wairu.sessions.trace_context import compare_contexts, context_progression
 from wairu.sessions.trace_links import model_start_link
@@ -528,7 +529,9 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
     pressure_fields = ("at", "step", "before_tokens", "after_tokens", "watermark_tokens",
                        "before_bytes", "after_bytes", "watermark_bytes")
     headless_cuts = [{key: event[key] for key in pressure_fields if key in event}
-                     for event in activity["context_events"] if event["type"] == "context.headless_compacted"]
+                     for event in activity["context_events"] if event["type"] == HEADLESS_COMPACTION_EVENT]
+    headless_skips = [{key: event[key] for key in (*pressure_fields, "outcome") if key in event}
+                      for event in activity["context_events"] if event["type"] == HEADLESS_COMPACTION_SKIPPED]
     rejections = [row["tool_rejection"] for row in activity["model_requests"] if "tool_rejection" in row]
     return {
         "schema": "wairu.chess.trial-summary.v1", "trial": trial,
@@ -549,6 +552,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
                        "slowest_by_phase": slowest_hooks},
         "context_events": dict(Counter(event["type"] for event in activity["context_events"])),
         **({"headless_compaction": headless_cuts} if headless_cuts else {}),
+        **({"headless_compaction_skips": headless_skips} if headless_skips else {}),
         **_request_evidence(trial, activity["model_requests"]),
         "observed_provider_outcomes": dict(outcomes), "omitted_captures": omitted,
         "captures": [{field: capture[field] for field in (

@@ -12,6 +12,7 @@ from wairu.cli.headless_jsonl import (
     CodingFrames,
 )
 from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED
 from wairu.sessions.journal import UninitializedJournal, format_elapsed_us, journal_elapsed_us
 from wairu.sessions.live_process_usage import format_live_process_activity
 from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, JobError, ProcessJobs, recorded_job_id
@@ -376,7 +377,7 @@ def format_watch_record(record):
             label += f" · exit {event['exit_code']}"
         if usage := event.get("resource_usage"):
             label += f" · {format_resource_usage(usage)}"
-        if event["type"] in ("context.pressure", "context.headless_compacted"):
+        if event["type"] in ("context.pressure", HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED):
             for field in ("outcome", "summary_outcome"):
                 if value := event.get(field):
                     label += f" · {value.replace('_', ' ')}"

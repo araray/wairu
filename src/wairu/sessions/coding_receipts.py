@@ -27,10 +27,12 @@ from wairu.sessions.context_observation import valid_context_observation
 from wairu.sessions.editor_edit import valid_editor_apply
 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR_TOOL
 from wairu.sessions.headless_compaction import (
+    HEADLESS_COMPACTION_SKIPPED,
     ROLLING_COMPACTION_EVENTS,
     WORKER_COMPACTION_EVENT,
     valid_headless_compaction_policy,
     valid_rolling_cut,
+    valid_rolling_skip,
     worker_rolling_policy,
 )
 from wairu.sessions.headless_prompt import (
@@ -552,6 +554,7 @@ class CodingReceipts(JournalWriter):
         self.context_retry_stop: dict[str, Any] | None = None
         self.headless_context_binding: dict[str, Any] | None = None
         self.rolling_cut: dict[str, Any] | None = None
+        self.rolling_skip: dict[str, Any] | None = None
 
     def _apply(self, kind: str, body: dict[str, Any], sequence: int) -> None:
         reviewed_decision = kind == "approval.decided" and self.opened.get("headless_review") and "request_id" in body
@@ -1368,8 +1371,9 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded automatic compaction decision")
             self.context_pressure = {**body, "sequence": sequence}
-        elif kind in ROLLING_COMPACTION_EVENTS:
+        elif kind in (*ROLLING_COMPACTION_EVENTS, HEADLESS_COMPACTION_SKIPPED):
             worker = kind == WORKER_COMPACTION_EVENT
+            skipped = kind == HEADLESS_COMPACTION_SKIPPED
             policy = worker_rolling_policy(self.opened) if worker else self.opened.get("headless_compaction")
             step = body.get("step")
             prior = self.steps.get(step - 1) if type(step) is int else None
@@ -1378,11 +1382,18 @@ class CodingReceipts(JournalWriter):
                 or not policy or not prior or self.inflight is not None or self.closed or self.cancelled or self.context_retry
                 or (self.provider_attempt or {}).get("step", -1) >= step
                 or (self.rolling_cut or {}).get("step", -1) >= step
+                or (skipped and (self.rolling_skip or {}).get("step", -1) >= step)
                 or not prior["calls"] or any(self.call_key(step - 1, call["id"]) not in self.results for call in prior["calls"])
-                or not valid_rolling_cut(body, policy, self.rolling_cut, worker=worker)
             ):
                 raise ValueError("Invalid rolling context compaction receipt")
-            self.rolling_cut = {**body, "sequence": sequence}
+            if skipped:
+                if not valid_rolling_skip(body, policy):
+                    raise ValueError("Invalid rolling context skip receipt")
+                self.rolling_skip = {**body, "sequence": sequence}
+            else:
+                if not valid_rolling_cut(body, policy, self.rolling_cut, worker=worker):
+                    raise ValueError("Invalid rolling context compaction receipt")
+                self.rolling_cut = {**body, "sequence": sequence}
         elif kind == "feedback.offloaded":
             step, projected = body.get("step"), body.get("feedback")
             original_bytes, projected_bytes = body.get("original_bytes"), body.get("projected_bytes")

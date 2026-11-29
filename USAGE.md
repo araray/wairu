@@ -9350,6 +9350,10 @@ It can cross its watermark before the token estimate does. The saved cut
 and watermarks survive `--resume-turn`. Check `wairu turn watch ID --once`
 or the private trace timeline for before and after estimates.
 
+When the byte policy reaches a watermark and cannot use a cut, the same
+watch shows `context.headless_compaction_skipped` with its reason and size
+estimates. The turn continues with its active history projection.
+
 ### Keep large shell logs out of the model prompt
 
 Set `offload_shell_feedback = true` under `[wairu.protocol]` in a recorded Lite

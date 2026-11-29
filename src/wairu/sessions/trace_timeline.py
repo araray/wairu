@@ -14,6 +14,7 @@ from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION, pending_in
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_parent
 from wairu.sessions.headless_compaction import (
     HEADLESS_COMPACTION_EVENT,
+    HEADLESS_COMPACTION_SKIPPED,
     ROLLING_COMPACTION_EVENTS,
     WORKER_COMPACTION_EVENT,
 )
@@ -92,6 +93,7 @@ _CODING_LABELS = {
     "feedback.offloaded": "Shell feedback offloaded",
     "context.pressure": "History compaction decision",
     HEADLESS_COMPACTION_EVENT: "Headless history compacted",
+    HEADLESS_COMPACTION_SKIPPED: "Headless history compaction skipped",
     WORKER_COMPACTION_EVENT: "Worker history compacted",
     "context.retry.prepared": "Context retry prepared",
     "context.retry.stopped": "Context retry stopped",
@@ -329,7 +331,7 @@ def project_coding_timeline(rows, needed=()):
                 entry["original_attempt_sequence"] = source
                 if kind == "attempt.throttled_retry" and type(body.get("retry_at_ms")) is int:
                     entry["retry_at_ms"] = body["retry_at_ms"]
-        if kind in ("context.pressure", *ROLLING_COMPACTION_EVENTS):
+        if kind in ("context.pressure", *ROLLING_COMPACTION_EVENTS, HEADLESS_COMPACTION_SKIPPED):
             entry.update(context_pressure_fields(body))
         if kind == "attempt.started":
             if body.get("worker_synthesis") in ("tool_limit", "empty_reply_redraft"):
@@ -843,7 +845,9 @@ def format_timeline_entry(entry):
     if recall := entry.get("memory_recall"):
         detail = f" · {recall['retrieval_time_ms']:,} ms retrieval" if "retrieval_time_ms" in recall else ""
         lines.append(f"  Memory recall · {recall['status'].replace('_', ' ')} · {recall['selected_items']} items{detail}")
-    if entry["kind"] in ("context.pressure", *ROLLING_COMPACTION_EVENTS):
+    if entry["kind"] in ("context.pressure", *ROLLING_COMPACTION_EVENTS, HEADLESS_COMPACTION_SKIPPED):
+        if entry["kind"] == HEADLESS_COMPACTION_SKIPPED and "outcome" in entry:
+            lines.append(f"  Outcome · {entry['outcome'].replace('_', ' ')}")
         if "summary_outcome" in entry:
             lines.append(f"  Summary · {entry['summary_outcome'].replace('_', ' ')}")
         for unit in ("tokens", "bytes"):
