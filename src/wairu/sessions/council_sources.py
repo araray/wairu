@@ -613,7 +613,7 @@ def _packet(commit, order, entries, seats, origins=None, *, index=None, schema=N
 
 
 def packet_at(events, through):
-    from wairu.sessions.council_blind import LINKED_BLIND_SWARM_PROTOCOL, passage_protocol
+    from wairu.sessions.council_blind import LINKED_BLIND_SWARM_PROTOCOLS, passage_protocol
 
     packet = events[0]["body"].get("source_packet")
     for event in reversed(events):
@@ -626,7 +626,7 @@ def packet_at(events, through):
             break
     opening = events[0]["body"]
     version = passage_protocol(opening)
-    if opening.get("source_protocol") == LINKED_BLIND_SWARM_PROTOCOL:
+    if opening.get("source_protocol") in LINKED_BLIND_SWARM_PROTOCOLS:
         if not isinstance(packet, dict) or packet.get("sha256") != contract_digest({
             key: value for key, value in packet.items() if key != "sha256"
         }):
@@ -804,7 +804,7 @@ def inspect_sources(
     recorded_only=False, sealed_sources=False, against_index=None, config_path=None, stop=None,
 ):
     """Project one sealed round, preserving the comparison's disclosure and approval scope."""
-    from wairu.sessions.council_blind import LINKED_BLIND_SWARM_PROTOCOL, finding_origins, findings_for_reads
+    from wairu.sessions.council_blind import LINKED_BLIND_SWARM_PROTOCOLS, finding_origins, findings_for_reads
     from wairu.sessions.council_review import OWNER_VERSIONS, CouncilReview
 
     events = list(default_journal().replay(str(Path.cwd().resolve()), "council", council_id))
@@ -816,7 +816,7 @@ def inspect_sources(
     packet = packet_at(events, report["seal_seq"])
     passages = _visible_passages(report, packet, successor["packet"])
     opening = events[0]["body"]
-    linked = opening.get("source_protocol") == LINKED_BLIND_SWARM_PROTOCOL
+    linked = opening.get("source_protocol") in LINKED_BLIND_SWARM_PROTOCOLS
     review = (CouncilReview(council_id, events)
               if linked or (not recorded_only and opening.get("version") in OWNER_VERSIONS) else None)
     origins = finding_origins(opening["blind_swarm"]) if linked else {}

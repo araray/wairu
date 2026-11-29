@@ -685,6 +685,99 @@ def test_blind_source_links_require_exact_generation_and_common_origin():
     assert finding_source_links(origins, packet, ["critic", "reader"], granted) == {"finding-current": ["first"]}
 
 
+def test_linked_blind_council_only_forwards_ballots_with_the_same_evidence_grants(tmp_path, monkeypatch):
+    from wairu.sessions import council_sources
+    from wairu.sessions.journal import contract_digest, default_journal
+
+    pytest.importorskip("semantiscan.indexing.passages")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    subprocess.run(["git", "init", "-q"], check=True)
+    source = b"Common passage."
+    (tmp_path / "shared.txt").write_bytes(source)
+    batch = "a" * 32
+    journal = default_journal()
+    scope = {"stream": batch, "workspace": str(tmp_path), "parent": "parent", "category": "swarm"}
+    journal.append(**scope, expected_tail=0, command="open", kind="batch.opened", body={
+        "version": 1, "session_id": "parent", "description": "Read", "items": ["private assignment"],
+    })
+    journal.append(**scope, expected_tail=1, command="finding", kind="member.result", body={
+        "ordinal": 1, "result": {"ok": True, "summary": "The document describes a migration."},
+    })
+    journal.append(**scope, expected_tail=2, command="close", kind="batch.closed", body={"state": "completed"})
+    receipt = {
+        "batch": batch, "id": "b" * 64, "member": 1, "generation": 1, "source": "shared.txt",
+        "first": 1, "last": 1, "first_column": 0, "end_column": len("Common passage."),
+        "revision": "sha256:" + hashlib.sha256(source).hexdigest(),
+        "rows_sha256": contract_digest({"lines": ["1|Common passage."]}),
+        "request": "private request", "call": "private call", "confirmation": {"confirmed_generation": 1},
+    }
+    monkeypatch.setattr(council_sources, "_checked_read", lambda *_: receipt)
+    marker = "This association came from a privately granted worker read."
+    omitted = {"seat": "one", "status": "withheld", "ballot": None}
+
+    def vote(brief, target):
+        route, model = target.split("#")[0].split(":")
+        answer = {"choice": "A", "rationale": marker if model == "a" else "The passage is relevant.",
+                  "strongest_objection": "Verify the evidence.", "verification": "Read the passage."}
+        if model == "mod":
+            assert brief["previous_round"][0] == omitted
+            assert brief["previous_round"][1] == {**omitted, "seat": "two"}
+            assert brief["previous_round"][2]["status"] == "voted"
+            assert "finding_sources" not in brief and marker not in json.dumps(brief)
+            answer = {"challenges": []}
+        return json.dumps(answer), SimpleNamespace(provider=route, configured_instance=route, model=model,
+                                                   prompt_tokens=5, completion_tokens=5, total_tokens=10)
+
+    run, provider = run_council(
+        tmp_path, monkeypatch, ["one=p/a", "two=q/b", "three=t/c"],
+        {target: vote for target in ("p:a#p", "q:b#q", "t:c#t", "p:mod#p")},
+        "--blind-swarm", "--swarm-evidence", batch, "--source-workspace",
+        "--cite-read", f"one={batch}/{receipt['id']}", "--cite-read", f"two={batch}/{receipt['id']}",
+        "--cite", "three=shared.txt:1-1", "--order", "fixed", "--knowledge", "latest",
+        "--facilitator", "p/mod", "--max-rounds", "2", "--review-between-rounds",
+    )
+    assert run.exit_code == 0, (run.output, run.exception)
+    opened = json.loads(run.stdout)
+    identifier = opened["council_id"]
+    initial = list(journal.replay(str(tmp_path), "council", identifier))
+    assert initial[0]["body"]["source_protocol"] == 13
+    grants = initial[0]["body"]["source_packet"]["seats"]
+    assert grants["one"] == grants["two"] == grants["three"]
+    boundary = opened["boundary"]
+    result = CliRunner().invoke(app, ["council", "review", identifier, "pass",
+        "--seal", str(boundary["seal_seq"]), "--revision", str(boundary["brief_revision"])])
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert len(provider.calls) == 7
+    by_target = {}
+    for raw, target, _ in provider.calls:
+        by_target.setdefault(target, []).append(json.loads(raw))
+        assert batch not in raw and receipt["id"] not in raw
+    assert by_target["p:mod#p"][0]["source_passages"] == by_target["t:c#t"][0]["source_passages"]
+    for brief in by_target["q:b#q"]:
+        assert brief["earlier_ballots"][0]["ballot"]["rationale"] == marker and brief["finding_sources"]
+    for brief in by_target["t:c#t"]:
+        assert brief["earlier_ballots"][:2] == [omitted, {**omitted, "seat": "two"}]
+        assert "finding_sources" not in brief and marker not in json.dumps(brief)
+    assert by_target["t:c#t"][1]["previous_round"][0] == omitted
+    third_seats = [event["body"] for event in journal.replay(str(tmp_path), "council", identifier)
+                   if event["kind"] == "seat.started" and event["body"]["seat"] == "three"]
+    assert [[row["state"] for row in event["peer_ballots"]] for event in third_seats] == [["withheld"] * 2] * 2
+
+
+def test_carried_ballot_scope_includes_withdrawn_finding_notices():
+    from wairu.sessions.council_blind import scoped_linked_ballots
+
+    record = {"seat": "one", "status": "voted", "ballot": {"choice": "A"}, "source_basis": ["original"],
+              "source_delivery": {"status": "carried", "entries": []}, "withdrawn_finding_basis": ["finding-a"]}
+    for allowed, material in [(["replacement"], {}), (["original"], {})]:
+        assert scoped_linked_ballots([record], {}, allowed, material) == [
+            {"seat": "one", "status": "withheld", "ballot": None},
+        ]
+    projected = scoped_linked_ballots([record], {}, ["original"], {"findings_with_withdrawn_sources": ["finding-a"]})
+    assert projected == [{"seat": "one", "status": "voted", "ballot": {"choice": "A"}}]
+
+
 def test_blind_council_uses_exact_findings_from_multiple_batches(tmp_path, monkeypatch):
     from wairu.sessions.journal import default_journal
 

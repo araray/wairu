@@ -7,7 +7,9 @@ from wairu.sessions.journal import contract_digest
 # Older hosts must refuse to replay a brief whose order they cannot reproduce.
 BLIND_SWARM_PROTOCOL = 11
 LINKED_BLIND_SWARM_PROTOCOL = 12
-BLIND_SWARM_PROTOCOLS = (BLIND_SWARM_PROTOCOL, LINKED_BLIND_SWARM_PROTOCOL)
+SCOPED_BLIND_BALLOTS_PROTOCOL = 13
+LINKED_BLIND_SWARM_PROTOCOLS = (LINKED_BLIND_SWARM_PROTOCOL, SCOPED_BLIND_BALLOTS_PROTOCOL)
+BLIND_SWARM_PROTOCOLS = (BLIND_SWARM_PROTOCOL, *LINKED_BLIND_SWARM_PROTOCOLS)
 _SCHEMA = "wairu.council.blind-swarm.v1"
 _MULTI_SCHEMA = "wairu.council.blind-swarm.v2"
 _SAVED_ID = re.compile(r"([0-9a-f]{32})/[1-9][0-9]{0,2}@([1-9][0-9]{0,11})")
@@ -185,3 +187,30 @@ def finding_source_links(origins, packet, recipients, allowed):
     for finding, entry in sorted(pairs):
         links.setdefault(finding, []).append(entry)
     return links
+
+
+def scoped_linked_ballots(records, origins, allowed, material, *, legacy_refresh=()):
+    """Forward a ballot only within its own recorded evidence scope."""
+    entries = set(allowed)
+    links = material.get("finding_sources", {})
+    withdrawn = set(material.get("findings_with_withdrawn_sources", ()))
+    visible = []
+    for record in records:
+        seat = record["seat"]
+        ballot = record.get("ballot")
+        status = record["status"]
+        if ballot is not None:
+            delivery = record.get("source_delivery", {})
+            source_entries = record.get("source_basis", delivery.get("entries", ()))
+            source_reads = record.get("source_basis_reads", delivery.get("worker_reads", {}))
+            source_withdrawals = record.get("withdrawn_finding_basis", ())
+            if (
+                not delivery or not entries.issuperset(source_entries)
+                or not withdrawn.issuperset(source_withdrawals)
+                or (seat in legacy_refresh and "withdrawn_finding_basis" not in record)
+                or any(entry not in links.get(finding, ()) for entry in source_entries
+                       for finding in findings_for_reads(origins, source_reads.get(entry, ())))
+            ):
+                ballot, status = None, "withheld"
+        visible.append({"seat": seat, "status": status, "ballot": ballot})
+    return visible

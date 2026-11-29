@@ -6,7 +6,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 
-from wairu.sessions.council_blind import BLIND_SWARM_PROTOCOLS, LINKED_BLIND_SWARM_PROTOCOL, passage_protocol, validate_blind_swarm
+from wairu.sessions.council_blind import BLIND_SWARM_PROTOCOLS, LINKED_BLIND_SWARM_PROTOCOLS, passage_protocol, validate_blind_swarm
 from wairu.sessions.council_decision import (
     active_seats,
     council_quorum,
@@ -245,7 +245,7 @@ class CouncilReview:
             if not self.live or type(self.opened.get("pause_between_rounds")) is not bool:
                 raise ValueError("Blind swarm evidence requires a recorded review policy")
             validate_blind_swarm(self.opened.get("review_evidence"), self.opened["blind_swarm"])
-            if wire_protocol == LINKED_BLIND_SWARM_PROTOCOL:
+            if wire_protocol in LINKED_BLIND_SWARM_PROTOCOLS:
                 packet = self.opened.get("source_packet") or {}
                 if not packet.get("worker_reads") or packet.get("sha256") != contract_digest({
                     key: value for key, value in packet.items() if key != "sha256"

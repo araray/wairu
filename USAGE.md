@@ -5097,6 +5097,10 @@ The named voter sees the anonymous finding ID and its granted passage ID.
 approved refresh replaces or withdraws that passage, the affected voter
 sees which finding lost its source. Other eligible ballots carry forward.
 
+A linked council shares ballot text only with voters or a facilitator
+whose brief covers the author's passage grants and finding associations.
+An unavailable ballot appears as withheld and still counts in the result.
+
 A blind council from a budgeted swarm uses that swarm's spending limit.
 The AVUI brief and CLI roster preview show the inherited budget. You can
 omit `--budget` or pass the source budget explicitly. Council seats and the

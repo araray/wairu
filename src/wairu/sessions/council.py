@@ -22,9 +22,12 @@ from wairu.sessions.coding_pool import CodingPool, checked_destination
 from wairu.sessions.council_blind import (
     BLIND_SWARM_PROTOCOL,
     LINKED_BLIND_SWARM_PROTOCOL,
+    LINKED_BLIND_SWARM_PROTOCOLS,
+    SCOPED_BLIND_BALLOTS_PROTOCOL,
     blind_material,
     finding_origins,
     finding_source_links,
+    scoped_linked_ballots,
     validate_blind_swarm,
 )
 from wairu.sessions.council_decision import (
@@ -689,15 +692,17 @@ def _facilitator_plan(text, prior, number, *, choose_order):
     return result
 
 
+def _facilitator_brief(material, source_round, sort_brief_keys):
+    return json.dumps({**material, "source_round": source_round}, ensure_ascii=False, sort_keys=sort_brief_keys)
+
+
 async def _facilitate(
     llm, facilitator, material, system, number, seat_seconds, guard, publish, *,
     sort_brief_keys, ordinals, source_seal_sequence, choose_order=False,
     trace=None, revision=1, attempt=1, guarded_stream=False, schedule=None, writer=None, blind_swarm=None,
 ) -> dict:
     prior = material["previous_round"]
-    brief = json.dumps(
-        {**material, "source_round": number - 1}, ensure_ascii=False, sort_keys=sort_brief_keys
-    )
+    brief = _facilitator_brief(material, number - 1, sort_brief_keys)
     receipt = {
         "source_round": number - 1,
         "for_round": number,
@@ -795,20 +800,25 @@ async def deliberate(
     blind_swarm = previous.opened.get("blind_swarm") if previous else blind_swarm
     blind_protocol = None
     blind_origins = {}
+    legacy_refresh = set()
     prior_source_packet = None
     if blind_swarm is not None:
         if writer is None:
             raise ValueError("Blind swarm evidence requires a recorded council")
         validate_blind_swarm(evidence, blind_swarm)
         blind_protocol = previous.opened["source_protocol"] if previous else (
-            LINKED_BLIND_SWARM_PROTOCOL if source_packet and source_packet.get("worker_reads") else BLIND_SWARM_PROTOCOL
+            SCOPED_BLIND_BALLOTS_PROTOCOL if source_packet and source_packet.get("worker_reads") else BLIND_SWARM_PROTOCOL
         )
-        if blind_protocol == LINKED_BLIND_SWARM_PROTOCOL:
+        if blind_protocol in LINKED_BLIND_SWARM_PROTOCOLS:
             blind_origins = finding_origins(blind_swarm)
             if source_refresh and previous and intent:
                 from wairu.sessions.council_sources import packet_at
 
                 prior_source_packet = packet_at(previous.events, intent["seal_seq"])
+        if blind_protocol == LINKED_BLIND_SWARM_PROTOCOL and previous:
+            legacy_refresh = {seat for event in previous.events if event["kind"] == "owner.decided"
+                              for seat in event["body"].get("applied_sources", {}).get("review_seats", ())}
+    linked_ballots = blind_protocol in LINKED_BLIND_SWARM_PROTOCOLS
     evidence_requests = previous.opened.get("evidence_requests") == REQUEST_PROTOCOL if previous else evidence_requests
     if evidence_requests and writer is None:
         raise ValueError("Evidence requests require a recorded council")
@@ -980,9 +990,11 @@ async def deliberate(
     previous_starts = {}
     carried = {}
     prior_agenda = None
+    prior_facilitator_start = None
     prior_agenda_sequence = None
     attempts = {}
     retry_target = None
+    previous_records = []
     if previous and intent:
         seal = previous.seals[-1]["body"]
         decision = seal["decision"]
@@ -1021,7 +1033,8 @@ async def deliberate(
                     "source_basis": mapped_basis,
                 }
         else:
-            material["previous_round"] = ballot_projection(decision["seats"])
+            previous_records = decision["seats"]
+            material["previous_round"] = ballot_projection(previous_records)
             material["previous_round_context"] = {
                 "question": decision["question"],
                 "brief_revision": decision["brief_revision"],
@@ -1030,7 +1043,8 @@ async def deliberate(
         if previous.automatic and previous.seals and intent is None:
             seal = previous.seals[-1]["body"]
             first_round, revision = seal["round"] + 1, seal["decision"]["brief_revision"]
-            material["previous_round"] = ballot_projection(seal["decision"]["seats"])
+            previous_records = seal["decision"]["seats"]
+            material["previous_round"] = ballot_projection(previous_records)
             material["previous_round_context"] = {"question": seal["decision"]["question"], "brief_revision": revision}
         if active := previous.active_boundary():
             first_round, revision = active["round"], active["brief_revision"]
@@ -1059,6 +1073,8 @@ async def deliberate(
             elif event["kind"] == "facilitator.returned":
                 prior_agenda = event["body"]
                 prior_agenda_sequence = event["seq"]
+            elif event["kind"] == "facilitator.started":
+                prior_facilitator_start = event["body"]
     if owner_review:
         material["brief_revision"] = revision
         if previous and (redirect := previous.live_redirect):
@@ -1311,15 +1327,18 @@ async def deliberate(
             )
         return None
 
+    def check_voter_brief(name, brief_digest, peer_ballots=None, voting_order_sequence=None):
+        if prior := previous_starts.get(name):
+            if (prior["brief_sha256"] != brief_digest or prior.get("peer_ballots") != peer_ballots
+                or prior.get("voting_order_sequence") != voting_order_sequence):
+                raise ValueError("The recorded voter brief, order or earlier ballot receipts changed")
+
     async def consult(
         seat: Seat, brief: str, number: int, peer_ballots: list[dict] | None = None,
         voting_order_sequence: int | None = None,
     ) -> dict | None:
         brief_digest = hashlib.sha256(brief.encode()).hexdigest()
-        if prior := previous_starts.get(seat.name):
-            if (prior["brief_sha256"] != brief_digest or prior.get("peer_ballots") != peer_ballots
-                or prior.get("voting_order_sequence") != voting_order_sequence):
-                raise ValueError("The recorded voter brief, order or earlier ballot receipts changed")
+        check_voter_brief(seat.name, brief_digest, peer_ballots, voting_order_sequence)
         if seat.name in returned:
             return returned[seat.name]
         if seat.name in carried:
@@ -1403,6 +1422,8 @@ async def deliberate(
                     for key in ("worker_reads", "search_hits", "code_receipts"):
                         if origins := source_packet.get(key, {}).get(seat.name):
                             record["source_delivery"][key] = origins
+                    if linked_ballots:
+                        record["withdrawn_finding_basis"] = seat_material[seat.name].get("findings_with_withdrawn_sources", [])
             if owner_review:
                 record["attempt"] = attempt
             if writer or trace:
@@ -1439,6 +1460,10 @@ async def deliberate(
                         )]
                         if affected:
                             scoped["findings_with_withdrawn_sources"] = affected
+                if linked_ballots and previous_records:
+                    scoped["previous_round"] = scoped_linked_ballots(
+                        previous_records, blind_origins, allowed, scoped, legacy_refresh=legacy_refresh,
+                    )
             seat_material[seat.name] = scoped
         if answer_request:
             name = answer_request["seat"]
@@ -1473,6 +1498,15 @@ async def deliberate(
                 moderator_material = scoped_material(moderator_material, source_packet, common)
                 if blind_origins and (links := finding_source_links(blind_origins, source_packet, tuple(grants), common)):
                     moderator_material["finding_sources"] = links
+                if linked_ballots:
+                    moderator_material["previous_round"] = scoped_linked_ballots(
+                        previous_records, blind_origins, common, moderator_material, legacy_refresh=legacy_refresh,
+                    )
+            if linked_ballots and (prior_agenda or prior_facilitator_start):
+                recorded = prior_agenda or prior_facilitator_start
+                moderator_brief = _facilitator_brief(moderator_material, number - 1, sort_brief_keys)
+                if recorded["brief_sha256"] != hashlib.sha256(moderator_brief.encode()).hexdigest():
+                    raise ValueError("The recorded facilitator brief no longer matches the council's evidence grants")
             agenda = prior_agenda or await _facilitate(
                 llm,
                 facilitator,
@@ -1540,10 +1574,14 @@ async def deliberate(
                 seat = seats_by_name[name]
                 peer_ballots = None
                 if latest and name in review_seats:
-                    visible = (
-                        scoped_ballots(earlier, source_packet, source_packet["seats"][name])
-                        if source_packet else earlier
-                    )
+                    visible = ballot_projection(earlier)
+                    if linked_ballots:
+                        visible = scoped_linked_ballots(
+                            earlier, blind_origins, source_packet["seats"][name], seat_material[name],
+                            legacy_refresh=legacy_refresh,
+                        )
+                    elif source_packet:
+                        visible = scoped_ballots(visible, source_packet, source_packet["seats"][name])
                     briefs[name] = json.dumps(
                         {**seat_material[name], "earlier_ballots": visible},
                         ensure_ascii=False, sort_keys=sort_brief_keys,
@@ -1562,9 +1600,12 @@ async def deliberate(
                 if pause_seq is not None:
                     break
                 if latest and name in review_seats:
-                    earlier.extend(ballot_projection([record]))
+                    earlier.append(record)
             records = list(outcomes.values()) if pause_seq is not None else [outcomes[seat.name] for seat in current_seats]
         else:
+            if linked_ballots:
+                for name, value in briefs.items():
+                    check_voter_brief(name, hashlib.sha256(value.encode()).hexdigest())
             try:
                 async with asyncio.TaskGroup() as group:
                     tasks = [group.create_task(consult(seat, briefs[seat.name], number)) for seat in seats]
@@ -1646,9 +1687,11 @@ async def deliberate(
             carried.clear()
             attempts.clear()
             prior_agenda = None
+            prior_facilitator_start = None
             prior_agenda_sequence = None
         history.append(decision)
-        material["previous_round"] = ballot_projection(records)
+        previous_records = records
+        material["previous_round"] = ballot_projection(previous_records)
     report = dict(history[-1])
     if roles:
         report.update(voter_roles=roles, ballot_instructions=system)
