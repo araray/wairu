@@ -26,6 +26,7 @@ import math
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any, Optional
 
 __all__ = [
@@ -36,6 +37,38 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
+
+
+class WorkerSpendStopped(RuntimeError):
+    """A new model request was denied by the worker's observed-spend limit."""
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.tools: list[str] = []
+
+
+class WorkerSpendLimit:
+    """Track one fee or estimate per request for the worker's entire run."""
+
+    def __init__(self, limit: float):
+        self.limit = Decimal(str(limit))
+        self.spent = Decimal(0)
+        self.missing = False
+
+    def record(self, fee, estimate):
+        amount = nonnegative_usd(fee)
+        if amount is None:
+            amount = nonnegative_usd(estimate)
+        if amount is None:
+            self.missing = True
+        else:
+            self.spent += Decimal(str(amount))
+
+    def require_next_request(self):
+        if self.spent >= self.limit:
+            raise WorkerSpendStopped(f"worker_cost_limit: Observed worker spend ${self.spent:f} reached ${self.limit:f}")
+        if self.missing:
+            raise WorkerSpendStopped("worker_cost_unavailable: A completed model request had no fee or usable estimate")
 
 _TOKEN_SOURCE_LABELS = {
     "provider": "provider-reported", "estimate": "locally estimated", "ledger": "from spending receipts",

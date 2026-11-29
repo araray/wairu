@@ -53,6 +53,10 @@ _BATCH_LABELS = {
     "batch.closed": "Generation closed",
 }
 _BATCH_OUTCOMES = {"completed", "partial", "timed_out", "cancelled", "failed"}
+_WORKER_SPEND_STOPS = {
+    "worker_cost_limit": "Observed worker spending threshold reached",
+    "worker_cost_unavailable": "Worker fee and estimate unavailable",
+}
 
 
 def _batch_timeline(rows, size, batch):
@@ -128,6 +132,10 @@ def _batch_timeline(rows, size, batch):
                 )
                 if entry["outcome"] == "failed" and result.get("timed_out") is True:
                     entry["outcome"] = "timed_out"
+                if entry["outcome"] == "failed" and isinstance(error := result.get("error"), str):
+                    reason, colon, _ = error.partition(": ")
+                    if colon and reason in _WORKER_SPEND_STOPS:
+                        entry["spend_stop"] = reason
                 results[ordinal] = entry
         elif kind == "batch.closed":
             if body.get("state") in _BATCH_OUTCOMES:
@@ -712,6 +720,8 @@ def format_swarm_batch_entry(entry, parent):
                          f"batch #{result['sequence']}")
     if "start_sequence" in entry:
         lines.append(f"  Member start · batch #{entry['start_sequence']}")
+    if stop := _WORKER_SPEND_STOPS.get(entry.get("spend_stop")):
+        lines.append(f"  {stop}")
     if failure := entry.get("verification_feedback"):
         lines.extend((
             f"  Failed check {failure['check']} · receipt #{failure['seq']}",

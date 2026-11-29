@@ -250,7 +250,7 @@ from wairu.sessions.turn_steering import (
     queued_steering,
     with_steering_guidance,
 )
-from wairu.sessions.usage import UsageRoute, UsageTally, estimate_route_cost
+from wairu.sessions.usage import UsageRoute, UsageTally, WorkerSpendLimit, WorkerSpendStopped, estimate_route_cost
 from wairu.sessions.user_questions import (
     BACKGROUND_QUESTION_TOOL,
     QUESTION_FORM_TOOL,
@@ -1741,6 +1741,7 @@ class ToolDispatcher:
         continuation_instruction: Optional[str] = None,
         rune_catalog: Optional[Any] = None,
         spend_guard: BudgetGuard | None = None,
+        worker_spend: WorkerSpendLimit | None = None,
         request_schedule: MemberSchedule | None = None,
         member_route: MemberRoute | None = None,
         coding_pool: CodingPool | None = None,
@@ -1751,6 +1752,7 @@ class ToolDispatcher:
         detached_review_check: Callable[[Iterable[MemberRoute]], None] | None = None,
     ) -> None:
         self._spend_guard = spend_guard
+        self._worker_spend = worker_spend
         self._request_schedule = request_schedule
         self._recorded_capacity: MemberSchedule | None = None
         self._member_route = member_route
@@ -3223,6 +3225,8 @@ class ToolDispatcher:
                         exclusive=exclusive, typed=sdk_proposal_issues,
                     )
                 try:
+                    if self._worker_spend is not None:
+                        self._worker_spend.require_next_request()
                     chat_options = {
                         "tools": llmcore_tools, "provider": provider, "model": model, **request_options,
                         **({"route_options": route_options} if route_options else {}),
@@ -3256,6 +3260,9 @@ class ToolDispatcher:
                                 observation = context_observation(details, self.last_service)
                     else:
                         response = await self._chat(request_text, system_prompt, **chat_options)
+                except WorkerSpendStopped as exc:
+                    exc.tools = [entry["tool_name"] for entry in tools_executed if entry.get("tool_name")]
+                    raise
                 except Exception as exc:
                     if (guard and guard.failure_status(exc) == "budget_denied"
                             and guard.admissions == admissions):
@@ -6983,17 +6990,21 @@ class ToolDispatcher:
         else:
             self._usage_tally.record_provider_tool(provider_tool)
         route = UsageRoute.observed(provider, service.get("model"), service.get("configured_instance"))
+        fee = getattr(usage, "reported_cost_usd", None)
         if provider_tool is not None:
             from wairu.sessions.provider_tool_usage import provider_tool_usage_fields
 
             self._usage_tally.record_token_details(provider_tool_usage_fields(usage), route=route)
-            self._usage_tally.record_reported_fee(getattr(usage, "reported_cost_usd", None), route=route)
+            self._usage_tally.record_reported_fee(fee, route=route)
         if sample is not None:
             fields = sample["fields"]
             self._record_provider_usage_details(fields)
             prompt, completion = fields.get("prompt_tokens"), fields.get("completion_tokens")
+            fee = fields.get("reported_cost_usd")
             source = "provider" if sample["source"] == "provider-reported" else "estimate"
         else:
+            if provider_tool is None:
+                self._usage_tally.record_reported_fee(fee, route=route)
             prompt = getattr(usage, "prompt_tokens", None)
             completion = getattr(usage, "completion_tokens", None)
         if self._recorder is not None and trace_usage and provider_tool is None:
@@ -7001,6 +7012,8 @@ class ToolDispatcher:
         has_prompt = type(prompt) is int and prompt >= 0
         has_completion = type(completion) is int and completion >= 0
         if not (has_prompt or has_completion):
+            if self._worker_spend is not None:
+                self._worker_spend.record(fee, None)
             self._usage_tally.record_unmetered(route=route)
             return
         complete = has_prompt and has_completion
@@ -7009,6 +7022,8 @@ class ToolDispatcher:
         cost = estimated_cost if estimated_cost != "current-card" else (
             estimate_route_cost(self._llmcore, route, prompt_tokens, completion_tokens) if route and complete else None
         )
+        if self._worker_spend is not None:
+            self._worker_spend.record(fee, cost)
         self._usage_tally.record_call(
             prompt_tokens, completion_tokens, cost_usd=cost, route=route, complete=complete, source=source,
         )
@@ -7047,6 +7062,8 @@ class ToolDispatcher:
                 self._record_usage(ChatUsage(), defer=True)
                 return
             self._usage_tally.record_unmetered()
+            if self._worker_spend is not None:
+                self._worker_spend.record(None, None)
             return
         self._record_usage(details, defer=defer, source="estimate")
 

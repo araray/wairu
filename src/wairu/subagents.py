@@ -61,6 +61,7 @@ from wairu.sessions.signals import (
 )
 from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_control import MEMBER_STOP, StopBeforeDispatch
+from wairu.sessions.usage import WorkerSpendLimit, WorkerSpendStopped, nonnegative_usd
 from wairu.sessions.swarm_inbox import SteeringError, WorkerInbox
 from wairu.sessions.coding_pool import CodingPool
 from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedWorkerSlots, WorkerRoute
@@ -318,7 +319,7 @@ def scope_tool_entries(
     return scoped
 
 
-def _make_circuit_breaker(max_iterations: int, max_cost: Optional[float]) -> Any:
+def _make_circuit_breaker(max_iterations: int) -> Any:
     """Build a started :class:`AgentCircuitBreaker`, or ``None`` if unavailable.
 
     Soft dependency on llmcore's resilience package: a missing/renamed module
@@ -330,14 +331,12 @@ def _make_circuit_breaker(max_iterations: int, max_cost: Optional[float]) -> Any
         logger.debug("AgentCircuitBreaker unavailable (iteration cap only): %s", e)
         return None
     # Keep progress-stall from interfering: we lack a semantic progress signal,
-    # so the authoritative guards are iteration count, cost, and repeated error.
+    # so the authoritative guards here are iteration count and repeated error.
     stall_threshold = max(1, min(50, int(max_iterations) + 5))
-    cost_limit = float(max_cost) if (max_cost is not None and max_cost > 0) else 1e9
     try:
         breaker = AgentCircuitBreaker(
             max_iterations=max(1, int(max_iterations)),
             max_same_errors=3,
-            max_total_cost=cost_limit,
             progress_stall_threshold=stall_threshold,
         )
         breaker.start()
@@ -365,8 +364,8 @@ class SubagentRunner:
             approval-gated tools so a mis-scoped caller cannot smuggle them in.
         max_iterations: Hard cap on worker turns (also the circuit breaker's
             iteration limit).
-        max_cost: Optional USD budget for the worker (circuit breaker cost
-            limit); ``None`` means iteration-bounded only.
+        max_cost: Optional observed USD threshold. Once reached, the worker
+            cannot send another model request. ``None`` disables the threshold.
         provider / model: Optional provider/model overrides for the worker.
         child_index: 1-based ordinal used in the child session/correlation ids.
         escalation_manager: Optional llmcore ``EscalationManager``; used to
@@ -437,7 +436,7 @@ class SubagentRunner:
             )
         ]
         self._max_iterations = max(1, int(max_iterations))
-        self._max_cost = max_cost
+        self._max_cost = nonnegative_usd(max_cost) or None
         self._provider = provider
         self._model = model
         self._child_index = int(child_index)
@@ -555,6 +554,7 @@ class SubagentRunner:
                 [self._inbox.peers] if self._inbox and self._inbox.peers else []
             ) + ([self._delegation] if self._delegation else []),
             spend_guard=self._spend_guard,
+            worker_spend=WorkerSpendLimit(self._max_cost) if self._max_cost is not None else None,
             request_schedule=self._request_schedule,
             member_route=self._member_route,
             coding_pool=pool,
@@ -566,7 +566,7 @@ class SubagentRunner:
             on_tool_activity=self._child_activity if self._on_activity else None,
         )
 
-        breaker = _make_circuit_breaker(self._max_iterations, self._max_cost)
+        breaker = _make_circuit_breaker(self._max_iterations)
         message = checkpoint["prompt"] if checkpoint else self._initial_message(description)
         required_reads = self._recorded_worker.required_reads if self._recorded_worker else ()
         if required_reads and not checkpoint:
@@ -599,7 +599,6 @@ class SubagentRunner:
         hard_cap = self._max_iterations + 3
         turns = checkpoint["iteration"] if checkpoint else 0
         pending_error: Optional[str] = None
-        pending_cost = 0.0
         worker_output = None
 
         while True:
@@ -608,10 +607,8 @@ class SubagentRunner:
                     iteration=turns,
                     progress=min(0.99, turns / float(self._max_iterations)),
                     error=pending_error,
-                    cost=pending_cost,
                 )
                 pending_error = None
-                pending_cost = 0.0
                 if check.tripped:
                     result.error = f"circuit breaker tripped: {check.message}"
                     break
@@ -641,6 +638,11 @@ class SubagentRunner:
                 result.iterations = turns
                 self._fold_usage(dispatcher, result)
                 raise
+            except WorkerSpendStopped as exc:
+                turns += 1
+                result.error = str(exc)
+                result.tools_used.extend(exc.tools)
+                break
             except Exception as e:
                 turns += 1
                 pending_error = str(e)
@@ -676,7 +678,6 @@ class SubagentRunner:
                 continue
 
             turns += 1
-            pending_cost = float(getattr(dispatcher.usage_tally, "turn_cost_usd", 0.0) or 0.0)
             for executed in turn.tools_executed:
                 name = executed.get("tool_name")
                 if name:

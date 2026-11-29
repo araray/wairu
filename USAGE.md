@@ -3210,6 +3210,14 @@ position. Esc returns to your composer or pending approval.
 
 ### Share one spending limit across workers and council seats
 
+Set `[wairu.subagents] max_cost_per_child` to a positive USD amount to stop a
+worker before its next model request once its observed spend reaches that
+threshold. Wairu counts the reported fee for each completed request when
+available and uses its estimate otherwise. A completed request with neither
+observation stops further model requests. An in-flight request can take spending
+over the threshold. Use a reserved workspace budget on supported routes when
+you need pre-dispatch spending authorization.
+
 From the working directory where you intend to run the review, create a budget
 and copy the returned `budget_id`. The example allocates five US dollars at
 the installed model-card tariffs and caps each completion at 1,200 tokens.

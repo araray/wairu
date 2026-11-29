@@ -22,9 +22,27 @@ import pytest
 from wairu.sessions.usage import (
     BudgetWatcher,
     UsageTally,
+    WorkerSpendLimit,
+    WorkerSpendStopped,
     build_budget_watcher,
     format_usage_footer,
 )
+
+def test_worker_spend_combines_one_preferred_amount_per_request():
+    spend = WorkerSpendLimit(0.005)
+    spend.record(0.002, 0.009)
+    spend.record(0, 1)
+    spend.require_next_request()
+    spend.record(None, 0.003)
+    with pytest.raises(WorkerSpendStopped, match="worker_cost_limit"):
+        spend.require_next_request()
+
+
+def test_worker_spend_refuses_the_next_request_if_the_amount_is_unknown():
+    spend = WorkerSpendLimit(0.005)
+    spend.record(float("nan"), None)
+    with pytest.raises(WorkerSpendStopped, match="worker_cost_unavailable"):
+        spend.require_next_request()
 
 # =========================================================================
 # UsageTally

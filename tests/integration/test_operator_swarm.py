@@ -72,6 +72,84 @@ class DirectReviews:
         return f"Verified {name}. GOAL_COMPLETE"
 
 
+@pytest.mark.parametrize("cut", [False, True])
+def test_worker_stops_before_another_openrouter_request_at_its_observed_cost_limit(tmp_path, monkeypatch, cut):
+    from benchmarks import replacement as fixture
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "alpha.txt").write_text("A measured read.\n")
+    model = "z-ai/glm-5.3-flash"
+
+    class Review:
+        lock = threading.Lock()
+        requests, failures = [], []
+
+        def answer(self, body):
+            assert len(self.requests) == 1 and body["model"] == model
+            return "read", "read_file_lines", {"path": "alpha.txt"}
+
+    render = fixture.completion
+
+    def reported_fee(body, answer):
+        mime, content = render(body, answer)
+        if mime == "application/json":
+            parsed = json.loads(content)
+            parsed["usage"]["cost"] = 0.006
+            return mime, json.dumps(parsed)
+        return mime, content.replace('"total_tokens": 25', '"total_tokens": 25, "cost": 0.006')
+
+    monkeypatch.setattr(fixture, "completion", reported_fee)
+    script = Review()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        config = Path(flags[1])
+        with config.open("a") as stream:
+            stream.write(f'\n[providers.openrouter]\napi_key="{fixture.KEY}"\nbase_url="{endpoint}/v1"\n'
+                         f'default_model="{model}"\n[wairu.subagents]\nmax_cost_per_child=0.005\n')
+        cli = Path(sys.executable).with_name("wairu")
+        command = [*flags[:2], "swarm", "run", "--task", "Read alpha.txt and return the finding",
+                   "--model", f"openrouter:{model}", "--stream", "--request-id", REQUEST_ID]
+
+        def run(*arguments, status=0):
+            code, expired, out, err = fixture.invoke(cli, [*flags[:2], *arguments], env, workspace, 45)
+            assert code == status and not expired, (out, err)
+            return json.loads(out)
+
+        if cut:
+            runner = """
+import os
+import signal
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+original = RecordedWorkerTurn.add
+async def after_tool(self, kind, key, **body):
+    await original(self, kind, key, **body)
+    if kind == 'tool.result':
+        os.killpg(os.getpid(), signal.SIGKILL)
+RecordedWorkerTurn.add = after_tool
+main()
+"""
+            code, expired, out, err = fixture.invoke(sys.executable, ["-B", "-c", runner, *command], env, workspace, 45)
+            assert code == -signal.SIGKILL and not expired, (out, err)
+            [batch] = run("swarm", "list")
+            report = run("swarm", "resume", batch["id"], "--generation", "1", "--member", "1", "--retry-unknown", status=1)
+        else:
+            report = run(*command[2:])
+        assert report["state"] == "partial" and len(script.requests) == 1 and not script.failures
+        [member] = report["members"]
+        assert member["state"] == "failed"
+        assert member["result"]["error"] == "worker_cost_limit: Observed worker spend $0.006 reached $0.005"
+        assert member["result"]["tools_used"] == ["read_file_lines"]
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        with journal.transaction() as db:
+            assert db.execute("SELECT count(*) FROM events WHERE kind='attempt.started'").fetchone()[0] == 1
+        usage = run("swarm", "usage", report["batch_id"], "--attempts")
+        assert usage["reported_fees_usd"] == 0.006 and len(usage["provider_requests"]) == 1
+        timeline = run("swarm", "timeline", report["batch_id"], "--member", "1")
+        assert [e["spend_stop"] for e in timeline["batch_events"] if "spend_stop" in e] == ["worker_cost_limit"]
+
+
 def test_recorded_swarm_follows_a_stalled_worker_from_its_verified_reads(tmp_path):
     pytest.importorskip("openai")
     from benchmarks import replacement

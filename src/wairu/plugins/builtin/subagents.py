@@ -26,7 +26,7 @@ Configuration (via ``[wairu.subagents]``)::
     max_parallel = 3              # concurrent children for batch_task
     max_iterations_per_child = 8  # per-child turn budget (ceiling)
     allow_tools = []              # default child allowlist (empty → low-risk)
-    max_cost_per_child = 0.0      # optional per-child USD budget (0 → off)
+    max_cost_per_child = 0.0      # observed USD threshold before the next model request (0 → off)
 
 The parent session wires the live context after building its dispatcher via
 :meth:`configure_parent` (the parent dispatcher supplies the tool inventory,
@@ -48,6 +48,7 @@ from wairu.sessions.spending import BudgetGuard
 from wairu.sessions.swarm_routes import MemberRoute, WorkerRoute, pool_grant, split_worker_route
 from wairu.sessions.swarm_scheduling import MemberSchedule
 from wairu.sessions.swarm_worktrees import WORKTREE_EDITS, WORKTREE_READS
+from wairu.sessions.usage import nonnegative_usd
 from wairu.subagents import (
     MemberObserver,
     MemberStops,
@@ -99,8 +100,7 @@ class SubagentsPlugin(WairuPlugin):
             self._max_cost: Optional[float] = float(self.config.get("max_cost_per_child", 0.0) or 0.0)
         except (TypeError, ValueError):
             self._max_cost = 0.0
-        if not self._max_cost or self._max_cost <= 0:
-            self._max_cost = None
+        self._max_cost = nonnegative_usd(self._max_cost) or None
 
         # Live parent context (wired post-dispatcher via configure_parent).
         self._llmcore: Any = None
