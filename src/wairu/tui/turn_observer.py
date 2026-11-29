@@ -303,7 +303,7 @@ class TurnObserver:
                         hint = hint.replace("Ctrl+Q", "/artifacts · Ctrl+Q")
                     if "job.list" in methods:
                         hint = hint.replace("Ctrl+Q", "/jobs · Ctrl+Q")
-                    hint = hint.replace("/notices", "/history · /notices")
+                    hint = f"/history · {hint}"
                     self.help.set_text(hint)
                     await self._open_transcript(client)
                     while True:
