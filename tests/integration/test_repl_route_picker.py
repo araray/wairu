@@ -504,7 +504,7 @@ async def test_cancelling_route_activation_releases_unpublished_resources(tmp_pa
         assert current_route(session) == previous
 
 
-@pytest.mark.parametrize("selection", ["model", "auth", "placeholder"])
+@pytest.mark.parametrize("selection", ["model", "auth", "placeholder", "dotenv"])
 async def test_session_key_reaches_the_installed_http_adapter(tmp_path, monkeypatch, capsys, selection):
     from wairu import credentials
 
@@ -517,6 +517,8 @@ async def test_session_key_reaches_the_installed_http_adapter(tmp_path, monkeypa
     reader = AsyncMock(return_value=key)
     monkeypatch.setattr(credentials, "read_provider_secret", reader)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY_NEW", raising=False)
 
     authorization = {"GET": [], "POST": []}
 
@@ -532,6 +534,8 @@ async def test_session_key_reaches_the_installed_http_adapter(tmp_path, monkeypa
     name, adapter = ("gateway", "vllm") if gateway else ("openai", "openai")
     startup = "public-endpoint" if gateway else "offline-startup"
     model = "gpt-4.1-mini"
+    if selection == "dotenv":
+        name, adapter, model = "openrouter", "openrouter", "team/chess"
     fake = Script()
     with replacement.serve(fake) as base:
         config = setup_workspace(tmp_path, monkeypatch, base, startup=startup, name=name, adapter=adapter, model=model)
@@ -553,6 +557,12 @@ async def test_session_key_reaches_the_installed_http_adapter(tmp_path, monkeypa
             elif selection == "auth":
                 assert client is None
                 command = f"/auth session {name}"
+            elif selection == "dotenv":
+                assert client is None
+                source = tmp_path / "selected keys.env"
+                source.write_text(f"OPENROUTER_API_KEY_NEW={key}\nOPENROUTER_API_KEY=unused-fixture-key\n"
+                                  "OPENROUTER_BASE_URL=https://unused.example/v1\n")
+                command = f'/auth session {name} --env-file "{source}" --env-var OPENROUTER_API_KEY_NEW'
             else:
                 assert client is None
                 command = f"/model {name}:{model}"
@@ -564,7 +574,11 @@ async def test_session_key_reaches_the_installed_http_adapter(tmp_path, monkeypa
             assert credentials.credential_states(session)[name] == "session key"
             assert "api_key" not in session._llmcore.config.get("providers")[name]
             assert "WAIRU_PICKER_FIXTURE_KEY" not in os.environ and "OPENAI_API_KEY" not in os.environ
-            reader.assert_awaited_once_with(f"Enter session-only key for {name} ({base}): ")
+            if selection == "dotenv":
+                reader.assert_not_awaited()
+                assert "OPENROUTER_API_KEY_NEW" not in os.environ and "OPENROUTER_API_KEY" not in os.environ
+            else:
+                reader.assert_awaited_once_with(f"Enter session-only key for {name} ({base}): ")
 
             await session.process_input(f"/provider refresh {name}")
             assert any(value == f"Bearer {key}" for value in authorization["GET"])

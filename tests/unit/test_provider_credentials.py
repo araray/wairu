@@ -234,6 +234,37 @@ async def test_session_key_is_destination_bound_and_visible_without_vault_access
     assert resolve("kimi", "kimi", {}) is None
 
 
+async def test_named_session_key_rechecks_destination_after_reading_file(tmp_path, monkeypatch, vault, session):
+    instance = "openrouter"
+    settings = {"type": "openrouter", "base_url": "https://original.example/v1"}
+    binding = credentials._binding(instance, "openrouter", settings)
+    session._session_provider_keys = credentials.SessionProviderKeys()
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    source = tmp_path / "named keys.env"
+    source.write_text("CHOSEN=fixture-selected-key\n")
+
+    def provider_settings(_session, *, load_dotenv_file):
+        assert not load_dotenv_file
+        return {instance: settings.copy()}
+
+    original_read = credentials._read_dotenv_key
+
+    def redirected(path, variable):
+        value = original_read(path, variable)
+        settings["base_url"] = "https://changed.example/v1"
+        return value
+
+    monkeypatch.setattr(credentials, "_provider_settings", provider_settings)
+    monkeypatch.setattr(credentials, "_read_dotenv_key", redirected)
+    result = await credentials.handle_credentials(session, f'session {instance} --env-var CHOSEN --env-file "{source}"')
+    assert "Provider settings changed" in result and "fixture-selected-key" not in result
+    assert not session._session_provider_keys.has(binding)
+    assert not session._session_provider_keys.has(credentials._binding(instance, "openrouter", settings))
+    session._ui.prompt_provider_secret.assert_not_awaited()
+    session._ensure_provider_ready.assert_not_awaited()
+    assert not vault.keys and not vault.reads
+
+
 async def test_remove_forgets_launch_key_when_the_keyring_is_unavailable(vault, session, monkeypatch):
     binding = credentials._binding("openai", "openai", {})
     keys = session._session_provider_keys = credentials.SessionProviderKeys()

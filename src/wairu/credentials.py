@@ -8,6 +8,7 @@ import inspect
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -31,7 +32,9 @@ class DetachedReviewCredentialsError(ValueError):
 
 
 AUTH_PROVIDER_OPERATIONS = frozenset({"add", "session", "save", "remove"})
-_USAGE = "Usage: /auth [list | add PROVIDER | session PROVIDER | save PROVIDER | remove PROVIDER]. Enter keys only in the hidden prompt."
+AUTH_DOTENV_FLAGS = {"--env-file": "Read a named key from a dotenv file", "--env-var": "Select the exact variable"}
+_USAGE = ("Use /auth [list], /auth add INSTANCE, /auth session INSTANCE, /auth save INSTANCE or /auth remove INSTANCE. "
+          "Add and session accept --env-file FILE --env-var NAME together. Enter key values only at the hidden prompt.")
 _UNAVAILABLE = (
     "Linux Secret Service is unavailable. Use /auth session, export the provider's key, or unlock the system keyring."
 )
@@ -902,7 +905,9 @@ def load_launch_provider_key(
     return keys
 
 
-async def _register_session_key(session, binding: _Binding, settings) -> tuple[bool, str]:
+async def _register_session_key(
+    session, binding: _Binding, settings, *, dotenv_source: tuple[Path, str] | None = None,
+) -> tuple[bool, str]:
     keys = getattr(session, "_session_provider_keys", None)
     if keys is None:
         raise CredentialError("Session keys require the local terminal REPL or AVUI.")
@@ -911,12 +916,15 @@ async def _register_session_key(session, binding: _Binding, settings) -> tuple[b
     if (_has_authenticated_client(session, binding.instance)
             and _private_provider_binding(session, binding.instance) != binding):
         raise CredentialError("This provider already has an active client. Reopen Wairu to enter a different key.")
-    key = await _read_key(
-        session, f"Enter session-only key for {binding.instance} ({binding.destination}): ",
-    )
+    if dotenv_source is None:
+        key = await _read_key(session, f"Enter session-only key for {binding.instance} ({binding.destination}): ")
+    else:
+        key = await asyncio.to_thread(_read_dotenv_key, *dotenv_source)
     if binding.provider_type == "vllm" and key == "EMPTY":
         raise CredentialError("Enter the API key required by this endpoint.")
-    current, current_settings = _require_binding(await asyncio.to_thread(_provider_settings, session), binding.instance)
+    read_settings = _provider_settings if dotenv_source is None else partial(_provider_settings, load_dotenv_file=False)
+    providers = await asyncio.to_thread(read_settings, session)
+    current, current_settings = _require_binding(providers, binding.instance)
     if (current != binding or _existing_source(current, current_settings)
             or (_has_authenticated_client(session, binding.instance)
                 and _private_provider_binding(session, binding.instance) != binding)):
@@ -926,7 +934,8 @@ async def _register_session_key(session, binding: _Binding, settings) -> tuple[b
 
     await invalidate_catalog(session, binding.instance)
     suffix = await _refresh_private_provider(session, binding, settings)
-    return True, f"Key available for {binding.instance} in this interactive session.{suffix}"
+    target = binding.instance if dotenv_source is None else f"{binding.instance} ({binding.destination})"
+    return True, f"Key available for {target} in this interactive session.{suffix}"
 
 
 async def register_provider_credential(
@@ -937,8 +946,6 @@ async def register_provider_credential(
     try:
         read_settings = _provider_settings
         if dotenv_source is not None:
-            if session_only:
-                raise CredentialError("Dotenv import saves to the system keyring.")
             read_settings = partial(_provider_settings, load_dotenv_file=False)
         providers = await asyncio.to_thread(read_settings, session)
         binding, settings = _require_binding(providers, instance)
@@ -949,7 +956,7 @@ async def register_provider_credential(
             if current != binding:
                 raise CredentialError("Provider settings changed on disk. Use /reload before setting its key here.")
         if session_only:
-            return await _register_session_key(session, binding, settings)
+            return await _register_session_key(session, binding, settings, dotenv_source=dotenv_source)
         vault = SecretServiceKeyring()
         temporary = (dotenv_source is None and allow_session
                      and getattr(session, "_session_provider_keys", None) is not None)
@@ -1190,18 +1197,40 @@ async def apply_provider_key_action(session: Any, menu: ProviderKeyMenu, action:
     return message
 
 
+def parse_auth_arguments(args: str) -> tuple[str, str, tuple[Path, str] | None]:
+    """Validate the same private command grammar before echo and dispatch."""
+    try:
+        fields = shlex.split(args)
+    except ValueError:
+        raise CredentialError(_USAGE) from None
+    if fields in ([], ["list"]):
+        return "list", "", None
+    if len(fields) < 2 or fields[0] not in AUTH_PROVIDER_OPERATIONS or not (instance := provider_instance_name(fields[1])):
+        raise CredentialError(_USAGE)
+    action, _, *options = fields
+    if not options:
+        return action, instance, None
+    if action in {"add", "session"} and len(options) == 4 and set(options[::2]) == AUTH_DOTENV_FLAGS.keys():
+        flags = dict(zip(options[::2], options[1::2]))
+        if flags["--env-file"] and not flags["--env-file"].startswith("--") and _ENV_VARIABLE.fullmatch(flags["--env-var"]):
+            return action, instance, (Path(flags["--env-file"]), flags["--env-var"])
+    raise CredentialError(_USAGE)
+
+
 async def handle_credentials(session: Any, args: str) -> str:
     """Implement `/auth` using only safe operator-visible messages."""
-    fields = args.strip().split()
-    listing = fields in ([], ["list"])
-    if not listing and (len(fields) != 2 or fields[0] not in AUTH_PROVIDER_OPERATIONS):
-        return _USAGE
-    if not listing and fields[0] == "save":
-        return await _save_session_provider_credential(session, fields[1])
-    if not listing and fields[0] in {"add", "session"}:
-        instance = fields[1].lower()
+    try:
+        action, instance, source = parse_auth_arguments(args)
+    except CredentialError as exc:
+        return str(exc)
+    if action == "save":
+        return await _save_session_provider_credential(session, instance)
+    if action in {"add", "session"}:
         active = _has_authenticated_client(session, instance)
-        saved, message = await register_provider_credential(session, instance, session_only=fields[0] == "session")
+        config = getattr(getattr(session, "_llmcore", None), "config", None) if source is not None else None
+        saved, message = await register_provider_credential(
+            session, instance, session_only=action == "session", dotenv_source=source, active_config=config,
+        )
         if not saved:
             return message
         client = getattr(session, "_llmcore", None)
@@ -1236,8 +1265,8 @@ async def handle_credentials(session: Any, args: str) -> str:
                 return message + " This provider is ready for the next request."
             return message + " You can select this provider with /provider now."
         return message + " The provider could not be loaded in this session."
-    if not listing:
-        return await _remove_provider_credentials(session, fields[1])
+    if action == "remove":
+        return await _remove_provider_credentials(session, instance)
     try:
         providers = await asyncio.to_thread(_provider_settings, session)
         keys = getattr(session, "_session_provider_keys", None)

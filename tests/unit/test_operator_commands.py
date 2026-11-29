@@ -270,6 +270,9 @@ async def test_malformed_credential_command_never_reaches_the_auth_handler(capsy
     assert await handler.handle("/login openai " + marker)
     assert await handler.handle("//logout openai " + marker)
     assert await handler.handle('/provider "credentials" openai ' + marker)
+    assert await handler.handle(f"/auth session openai --env-file keys.env --env-var KEY {marker}")
+    assert await handler.handle(f"/auth add openai --env-file keys.env --env-file {marker}")
+    assert await handler.handle(f"/auth remove openai --env-file keys.env --env-var {marker}")
     printed = capsys.readouterr().out
     assert "hidden prompt" in printed and marker not in printed
 
@@ -342,6 +345,12 @@ def test_route_completion_uses_only_bound_public_metadata(monkeypatch):
     assert [text for text, _ in complete("/auth session ot")] == ["/auth session other"]
     assert [text for text, _ in complete("/auth save ot")] == ["/auth save other"]
     assert not complete("/auth add openrouter fixture-private-key")
+    assert [text for text, _ in complete("/auth session openrouter --env-")] == [
+        "/auth session openrouter --env-file", "/auth session openrouter --env-var",
+    ]
+    import_key = '/auth add openrouter --env-file "my keys.env"'
+    assert [text for text, _ in complete(import_key + " --env-")] == [import_key + " --env-var"]
+    assert not complete("/auth session openrouter --env-file ")
     assert [text for text, _ in complete("/model openr")] == ["/model openrouter:"]
     assert complete("/models use de") == [("/models use deep", f"openrouter:{route} · effort high")]
     assert [text for text, _ in complete("/model forget de")] == ["/model forget deep"]

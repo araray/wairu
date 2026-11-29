@@ -897,7 +897,8 @@ def test_installed_conversation_uses_its_latest_explicit_route_after_reopen(tmp_
     assert not model.failures and profile.read_bytes() == original
 
 
-def test_installed_next_reopens_a_settled_conversation_on_a_new_provider(tmp_path, monkeypatch):
+@pytest.mark.parametrize("source", ["prompt", "dotenv"])
+def test_installed_next_reopens_a_settled_conversation_on_a_new_provider(tmp_path, monkeypatch, source):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -935,12 +936,19 @@ def test_installed_next_reopens_a_settled_conversation_on_a_new_provider(tmp_pat
 
         del env["OLD_PROVIDER_KEY"]
         switch = ["--resume", "owner", "--model", "openai:gpt-5.2", "--effort", "high"]
+        source_file = tmp_path / "chosen keys.env"
+        unused = "fixture-ignored-provider-key"
+        if source == "dotenv":
+            source_file.write_text(f"CHOSEN_KEY={key}\nOPENAI_API_KEY={unused}\n")
         with Peer([*command, *switch], env, tmp_path, 40, tmp_path / "override.log") as peer:
             peer.terminal(b"The revision was recorded.")
             assert len(script.requests) == 1
-            peer.send(b"/auth session openai\r")
-            peer.terminal(b"Enter session-only key for openai")
-            peer.send(key.encode() + b"\r")
+            if source == "dotenv":
+                peer.send(f'/auth session openai --env-file "{source_file}" --env-var CHOSEN_KEY\r'.encode())
+            else:
+                peer.send(b"/auth session openai\r")
+                peer.terminal(b"Enter session-only key for openai")
+                peer.send(key.encode() + b"\r")
             peer.terminal(b"Using openai:gpt-5.2")
             peer.send(followup.encode() + b"\r")
             peer.terminal(b"The original revision is orchid.")
@@ -963,6 +971,7 @@ def test_installed_next_reopens_a_settled_conversation_on_a_new_provider(tmp_pat
     assert first["path"] == "/v1/chat/completions"
     assert second["path"] == "/alternate/v1/chat/completions"
     assert second["body"]["model"] == "gpt-5.2" and second["body"]["reasoning_effort"] == "high"
-    assert key.encode() not in (tmp_path / "override.log").read_bytes()
+    log = (tmp_path / "override.log").read_bytes()
+    assert key.encode() not in log and unused.encode() not in log
     history = [message["content"] for message in second["body"]["messages"] if message["role"] in {"user", "assistant"}]
     assert history == [opening, "The revision was recorded.", followup]

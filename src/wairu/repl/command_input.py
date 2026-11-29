@@ -6,7 +6,7 @@ from io import StringIO
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory
 
-from wairu.credentials import AUTH_PROVIDER_OPERATIONS
+from wairu.credentials import CredentialError, parse_auth_arguments
 
 CREDENTIAL_COMMANDS = frozenset({"auth", "login", "logout"})
 PRIVATE_HISTORY_COMMANDS = CREDENTIAL_COMMANDS | {"btw", "side"}
@@ -48,19 +48,20 @@ def is_credential_command(line: str) -> bool:
 
 def credential_command_has_extra_input(line: str) -> bool:
     """Recognize malformed credential lines without copying any input into errors."""
-    parts = line.split()
     token = command_token(line)
     if token == "auth":
-        args = parts[1:]
-        return not (not args or args == ["list"] or (
-            len(args) == 2 and args[0] in AUTH_PROVIDER_OPERATIONS
-        ))
+        parts = line.split(maxsplit=1)
+        try:
+            parse_auth_arguments(parts[1] if len(parts) == 2 else "")
+        except CredentialError:
+            return True
+        return False
     if token in {"provider", "providers"} and _provider_key_action(line) == "credentials":
         try:
             return len(shlex.split(line)) > 3
         except ValueError:
             return True
-    return token in CREDENTIAL_COMMANDS and len(parts) > 2
+    return token in CREDENTIAL_COMMANDS and len(line.split()) > 2
 
 
 class OperatorHistory(FileHistory):

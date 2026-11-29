@@ -55,8 +55,12 @@ export OPENROUTER_API_KEY=sk-or-...
 # Ollama (local) needs no key; point at it with [llmcore.providers.ollama].
 ```
 
-If you keep keys in a `.env` file, load them into the environment before running
-wairu, e.g. `set -a; . ./.env; set +a`.
+Inside Wairu, use `/auth session openrouter --env-file "/path/to/private.env" --env-var OPENROUTER_API_KEY_NEW`
+to read one entry for the current process. Use `/auth add` with the same flags
+to save that entry in the system keyring. Both flags are required. Wairu binds
+the key to the selected provider and endpoint. A configured or exported key
+takes precedence. Then `/model openrouter:z-ai/glm-5.3-flash` selects the exact
+model.
 
 Pick a provider/model per invocation with `--provider` / `--model`, or set a
 default in config (`wairu init` writes a starter file). The shipped

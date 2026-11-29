@@ -1365,8 +1365,8 @@ class REPLCommandHandler:
         options=("list", "add", "session", "save", "remove"),
         help=(
             "Manage provider keys\n"
-            "/auth [list]\n/auth add INSTANCE       Save in the system keyring\n"
-            "/auth session INSTANCE   Use a key in this interactive session\n"
+            "/auth [list]\n/auth add INSTANCE [--env-file FILE --env-var NAME]       Save in the system keyring\n"
+            "/auth session INSTANCE [--env-file FILE --env-var NAME]   Use a key in this interactive session\n"
             "/auth save INSTANCE      Save the current session key in the system keyring\n"
             "/auth remove INSTANCE    Clear the session and vault keys\n"
             "Enter the key only at the hidden prompt."

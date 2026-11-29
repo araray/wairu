@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from wairu.credentials import AUTH_PROVIDER_OPERATIONS, configured_providers, provider_instance_name
+from shlex import split
+
+from wairu.credentials import AUTH_DOTENV_FLAGS, AUTH_PROVIDER_OPERATIONS, configured_providers, provider_instance_name
 from wairu.repl.model_catalog import MODEL_ID, catalog_status, discovered_models
 from wairu.repl.route_picker import (
     current_route,
@@ -190,6 +192,11 @@ def route_argument_completions(session, command, suffix):
         return []
     stem, space, fragment = suffix.rpartition(" ")
     context = stem.split()
+    if command == "auth":
+        try:
+            context = split(stem)
+        except ValueError:
+            return []
     if command == "context":
         if not context or context[-1] != "--route":
             return []
@@ -232,6 +239,12 @@ def route_argument_completions(session, command, suffix):
                     if command == "provider" and not context else set())
         options = ((name, "Provider client loaded" if name in loaded else "Configured provider")
                    for name in providers if name not in reserved)
+    elif (command == "auth" and len(context) in (2, 4) and context[0] in {"add", "session"}
+          and provider_instance_name(context[1]) in providers):
+        used = context[2::2]
+        if any(flag not in AUTH_DOTENV_FLAGS for flag in used):
+            return []
+        options = [(flag, hint) for flag, hint in AUTH_DOTENV_FLAGS.items() if flag not in used]
     elif (command == "provider" and len(context) == 2 and context[0].casefold() == "default"
           and (instance := provider_instance_name(context[1])) in providers):
         options = [("--clear", "Restore the configured default"), *(
