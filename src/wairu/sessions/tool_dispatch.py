@@ -147,10 +147,13 @@ from wairu.sessions.process_jobs import (
     SWARM_REVIEW_TOOLS,
     SWARM_REVIEW_RECONCILED,
     TERMINAL_ADOPTED,
+    TERMINAL_CONTROL_ADOPTED,
     TERMINAL_CONTROL_TOOLS,
     TERMINAL_TOOLS,
     WAIT_SWARM,
     recorded_job_id,
+    terminal_control_proof,
+    terminal_control_result,
     valid_job_wait_seconds,
 )
 from wairu.sessions.resilience import RetryPolicy, retry_call
@@ -4712,6 +4715,18 @@ class ToolDispatcher:
                     result["recovery"] = SWARM_REVIEW_RECONCILED
                 elif self._recorder:
                     self._recorder.receipt("effect.reconciled", receipts.effect_sequences[key])
+            elif "terminal_control" in proof:
+                jobs = _recorded_job_store(definition, receipts, call["name"])
+                if jobs is None or (self._hooks and (self._hooks.has_pre_tool or self._hooks.has_post_tool)):
+                    raise UnsettledTurn("outcome_unknown", "Current policy blocks terminal dispatch recovery")
+                try:
+                    acknowledged = await asyncio.to_thread(jobs.terminal_dispatch_acknowledged, proof)
+                except (ValueError, OSError, sqlite3.Error):
+                    acknowledged = False
+                if not acknowledged:
+                    raise UnsettledTurn("outcome_unknown", "Terminal input or signal may already have been delivered")
+                result = {"tool_name": call["name"], "call_id": call_id, "success": True,
+                          "result": terminal_control_result(call), "recovery": TERMINAL_CONTROL_ADOPTED}
             elif call["name"] in TERMINAL_CONTROL_TOOLS and _native_job_plugin(definition, call["name"]):
                 raise UnsettledTurn("outcome_unknown", "Terminal input or signal may already have been delivered")
             elif job_id := proof.get("foreground_job"):
@@ -4820,7 +4835,8 @@ class ToolDispatcher:
             status = "success" if tool_outcome_ok(call["name"], saved_result["result"]) else "error"
             await self._emit_tool_activity(call["name"], details, status)
         reconciled = saved_result["result"].get("recovery") in (
-            "post_image_observed", PATCH_OBSERVED, TERMINAL_ADOPTED, MANAGED_ADOPTED, SWARM_REVIEW_RECONCILED,
+            "post_image_observed", PATCH_OBSERVED, TERMINAL_ADOPTED, TERMINAL_CONTROL_ADOPTED,
+            MANAGED_ADOPTED, SWARM_REVIEW_RECONCILED,
         )
         hook = await observe_post_tool_hook(self._hooks, *post_tool[0]) if post_tool else None
         if recorder and ref is not None and saved_result["executed"] is True and saved_result["pending"] is None:
@@ -5440,6 +5456,8 @@ class ToolDispatcher:
                     raise UnsettledTurn("contract_changed", "The planning tool is not a verified local read")
             job_id = None
             foreground = None
+            terminal_control = None
+            terminal_jobs = None
             if (receipts and tool_source is None and call["name"] in JOB_START_TOOLS
                     and _recorded_job_store(tool_def, receipts, call["name"])):
                 job_id = recorded_job_id(receipts.id, step, call["id"])
@@ -5474,6 +5492,15 @@ class ToolDispatcher:
                         proof["command_sha256"] = index_review["index_job"]["command_sha256"]
                     if swarm_launch is not None:
                         proof["command_sha256"] = review_binding["swarm_job"]["command_sha256"]
+                if (call["name"] in TERMINAL_CONTROL_TOOLS and tool_source is None and not has_tool_hooks
+                        and execution_arguments == call["arguments"]
+                        and receipts.approvals.get(receipts.call_key(step, call["id"]), {}).get("approved") is True
+                        and (terminal_jobs := _recorded_job_store(tool_def, receipts, call["name"])) is not None
+                        and (candidate := terminal_control_proof(receipts.id, step, call)) is not None):
+                    from wairu.sessions.job_terminal import supports_terminal_dispatch_receipt
+
+                    if await asyncio.to_thread(supports_terminal_dispatch_receipt, terminal_jobs, candidate["job_id"]):
+                        proof = terminal_control = candidate
                 if swarm_message is not None:
                     from wairu.sessions.swarm_job_control import steering_operation
 
@@ -5587,6 +5614,14 @@ class ToolDispatcher:
                 )
             elif swarm_message is not None:
                 exec_result = await self._send_recorded_swarm_instruction(receipts, step, call, swarm_jobs)
+            elif terminal_control is not None:
+                from wairu.sessions.job_terminal import dispatch_recorded_terminal_control
+
+                try:
+                    await asyncio.to_thread(dispatch_recorded_terminal_control, terminal_jobs, call, terminal_control)
+                except (ValueError, OSError, sqlite3.Error):
+                    raise UnsettledTurn("outcome_unknown", "Terminal input or signal may already have been delivered") from None
+                exec_result = {"success": True, "result": terminal_control_result(call)}
             elif managed_review is not None:
                 from llmcore.agents.sandbox.managed import ManagedStartUnknown
 

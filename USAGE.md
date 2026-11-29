@@ -3534,9 +3534,10 @@ Ctrl+] or let the command exit to return to the conversation. The
 attached view opened with `/jobs follow JOB_ID` shows output for the job.
 
 Model-supplied input is stored as a tool argument. Use your attached
-terminal for secrets. If a recorded turn stops after sending input or a
-signal without saving the result, inspect the job before continuing.
-Wairu marks delivery as uncertain and keeps the action out of replay.
+terminal for secrets. A recorded turn can recover a supervisor acknowledgment
+after a restart, including after an approved signal ended the terminal job.
+The action is sent once. If the acknowledgment is missing, Wairu leaves the
+action uncertain. Inspect the job before continuing.
 Set `terminal = false` under `[wairu.plugins.jobs]` to hide the native
 terminal control tools.
 

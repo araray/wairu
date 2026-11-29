@@ -60,7 +60,10 @@ from wairu.sessions.process_jobs import (
     START_TERMINAL,
     STEER_SWARM,
     SWARM_JOB_START_TOOLS,
+    TERMINAL_CONTROL_ADOPTED,
     recorded_job_id,
+    terminal_control_proof,
+    terminal_control_result,
     valid_job_wait_seconds,
 )
 from wairu.sessions.provider_tool_usage import read_tool_usage
@@ -1678,6 +1681,14 @@ class CodingReceipts(JournalWriter):
                     or not valid_job_wait_seconds(wait["arguments"].get("wait_seconds", MAX_JOB_WAIT_SECONDS))
                 ):
                     raise ValueError("Invalid recorded job wait binding")
+            if isinstance(proof, dict) and "terminal_control" in proof:
+                step = body.get("step")
+                call = next((row for row in self.steps.get(step, {}).get("calls", ()) if row["id"] == body["call_id"]), None)
+                if (not self.step_scoped or self.stream_category != "coding" or self.planning
+                        or key in self.effects or key in self.results or call is None
+                        or self.approvals.get(key, {}).get("approved") is not True
+                        or proof != terminal_control_proof(self.id, step, call)):
+                    raise ValueError("Recorded terminal dispatch differs from its approval")
             self.effects[key] = body
             self.effect_sequences[key] = sequence
         elif kind == "tool.result":
@@ -1687,6 +1698,15 @@ class CodingReceipts(JournalWriter):
                 validate_mcp_owner_result(self, body, sequence)
             if "shell_owner_result" in body or result.get("recovery") == SHELL_OWNER_RESULT:
                 validate_shell_owner_result(self, body, sequence)
+            proof = self.effects.get(key, {}).get("proof") or {}
+            if "terminal_control" in proof or result.get("recovery") == TERMINAL_CONTROL_ADOPTED:
+                step = body.get("step")
+                call = next((row for row in self.steps.get(step, {}).get("calls", ()) if row["id"] == result["call_id"]), None)
+                if ("terminal_control" not in proof or key in self.results or body.get("executed") is not True
+                        or body.get("pending") is not None or call is None or result.get("tool_name") != call["name"]
+                        or result.get("success") is not True or result.get("result") != terminal_control_result(call)
+                        or result.get("recovery") not in (None, TERMINAL_CONTROL_ADOPTED)):
+                    raise ValueError("Recorded terminal result differs from its dispatch")
             mcp_fields = result.keys() & {"mcp_output", "mcp_inline_output"}
             if mcp_fields:
                 field = next(iter(mcp_fields))

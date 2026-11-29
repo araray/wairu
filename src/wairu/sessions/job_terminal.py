@@ -10,6 +10,7 @@ import os
 import select
 import signal
 import socket
+import sqlite3
 import stat
 import struct
 import sys
@@ -20,13 +21,20 @@ from contextlib import suppress
 from pathlib import Path
 
 from wairu.sessions.live_process_usage import observe_local_process
-from wairu.sessions.process_jobs import ACTIVE_JOB_STATES, PAGE_BYTES, JobError
+from wairu.sessions.process_jobs import (
+    ACTIVE_JOB_STATES,
+    PAGE_BYTES,
+    TERMINAL_INPUT_BYTES,
+    JobError,
+    terminal_control_digest,
+)
 
-MAX_INPUT = 16 * 1024
+MAX_INPUT = TERMINAL_INPUT_BYTES
 _SIZE = struct.Struct("!HH")
 _READY_WAIT = 2
 _REQUEST_WAIT = 2
 _SIGNALS = {"interrupt": signal.SIGINT, "terminate": signal.SIGTERM}
+_SIGNAL_NAMES = {number: name for name, number in _SIGNALS.items()}
 
 # Acquire the controlling terminal in the child before replacing it with the
 # requested command. The supervisor can spawn safely while its threads run.
@@ -71,22 +79,39 @@ async def _write_bytes(fd, data):
             await asyncio.sleep(0.01)
 
 
-async def _handle_input(master, reader, lock):
-    operation, size = await reader.readexactly(1), await reader.readexactly(_SIZE.size)
-    first, second = _SIZE.unpack(size)
+async def _handle_input(master, reader, lock, jobs, job_id):
+    operation = await reader.readexactly(1)
+    dispatch = None
+    if operation == b"A":
+        dispatch = (await reader.readexactly(16)).hex()
+        operation = await reader.readexactly(1)
+    first, second = _SIZE.unpack(await reader.readexactly(_SIZE.size))
+    if dispatch is None and operation == b"V" and (first, second) == (0, 0):
+        return
+    if dispatch is None and operation == b"R":
+        _resize(master, first, second)
+        return
     if operation == b"I" and 0 < first <= MAX_INPUT and second == 0:
         data = await reader.readexactly(first)
-        async with lock:
-            await _write_bytes(master, data)
-    elif operation == b"R":
-        _resize(master, first, second)
-    elif operation == b"S" and first in _SIGNALS.values() and second == 0:
-        group = os.tcgetpgrp(master)
-        if group <= 1:
-            raise ValueError("There is no terminal foreground group")
-        os.killpg(group, first)
+        if dispatch:
+            digest = terminal_control_digest("send_terminal", {"job_id": job_id, "text": data.decode("utf-8")})
+    elif operation == b"S" and first in _SIGNAL_NAMES and second == 0:
+        if dispatch:
+            digest = terminal_control_digest("signal_terminal", {"job_id": job_id, "signal": _SIGNAL_NAMES[first]})
     else:
         raise ValueError("Invalid terminal request")
+    async with lock:
+        if dispatch and not await asyncio.to_thread(jobs.begin_terminal_dispatch, job_id, dispatch, digest):
+            return
+        if operation == b"I":
+            await _write_bytes(master, data)
+        else:
+            group = os.tcgetpgrp(master)
+            if group <= 1:
+                raise ValueError("There is no terminal foreground group")
+            os.killpg(group, first)
+        if dispatch:
+            await asyncio.to_thread(jobs.acknowledge_terminal_dispatch, job_id, dispatch, digest)
 
 
 async def _stop_terminal(process, master, done):
@@ -135,8 +160,8 @@ async def run_terminal(jobs, job_id, argv, *, cwd, timeout_seconds, output, on_p
         try:
             try:
                 async with asyncio.timeout(_REQUEST_WAIT):
-                    await _handle_input(master, reader, lock)
-            except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError):
+                    await _handle_input(master, reader, lock, jobs, job_id)
+            except (OSError, ValueError, TimeoutError, asyncio.IncompleteReadError, sqlite3.Error):
                 writer.write(b"E")
             else:
                 writer.write(b"K")
@@ -194,6 +219,10 @@ async def run_terminal(jobs, job_id, argv, *, cwd, timeout_seconds, output, on_p
     finally:
         if server is not None:
             server.close()
+        # A foreground signal can end the job before its acknowledgment is
+        # committed. Let accepted control requests drain under their deadline.
+        if clients:
+            await asyncio.wait(tuple(clients), timeout=_REQUEST_WAIT)
         for client in clients:
             client.cancel()
         if clients:
@@ -219,7 +248,7 @@ def terminal_job(jobs, job_id):
     return job
 
 
-def _request(jobs, job_id, data):
+def _request(jobs, job_id, data, *, probe=False):
     deadline = time.monotonic() + _READY_WAIT
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(_REQUEST_WAIT + 1)
@@ -236,8 +265,11 @@ def _request(jobs, job_id, data):
                 break
         try:
             client.sendall(data)
-            if client.recv(1) == b"K":
-                return
+            reply = client.recv(1)
+            if probe and reply == b"E":
+                return False
+            if reply == b"K":
+                return True
         except OSError as exc:
             raise JobError("No confirmation from the job's terminal") from exc
         raise JobError("The job's terminal did not confirm the request")
@@ -260,6 +292,33 @@ def signal_foreground(jobs, job_id, name):
     if signum is None:
         raise JobError("Use interrupt or terminate for the terminal foreground")
     _request(jobs, job_id, b"S" + _SIZE.pack(signum, 0))
+
+
+def supports_terminal_dispatch_receipt(jobs, job_id):
+    try:
+        return _request(jobs, job_id, b"V" + _SIZE.pack(0, 0), probe=True)
+    except (JobError, OSError, sqlite3.Error):
+        return False
+
+
+def dispatch_recorded_terminal_control(jobs, call, proof):
+    args = call["arguments"]
+    if args["job_id"] != proof["job_id"] or terminal_control_digest(call["name"], args) != proof["request_sha256"]:
+        raise JobError("The terminal request differs from its recorded dispatch")
+    if call["name"] == "send_terminal":
+        data = args["text"].encode("utf-8")
+        frame = b"I" + _SIZE.pack(len(data), 0) + data
+    else:
+        frame = b"S" + _SIZE.pack(_SIGNALS[args["signal"]], 0)
+    try:
+        _request(jobs, proof["job_id"], b"A" + bytes.fromhex(proof["terminal_control"]) + frame)
+    except JobError:
+        # The acknowledgment can be lost after the supervisor commits it.
+        if jobs.terminal_dispatch_acknowledged(proof):
+            return
+        raise
+    if not jobs.terminal_dispatch_acknowledged(proof):
+        raise JobError("The terminal did not save a matching dispatch receipt")
 
 
 async def _read_keys(fd, *, wait):

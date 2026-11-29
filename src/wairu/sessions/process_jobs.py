@@ -30,6 +30,8 @@ START_TERMINAL = "start_terminal"
 TERMINAL_CONTROL_TOOLS = frozenset({"send_terminal", "signal_terminal"})
 TERMINAL_TOOLS = TERMINAL_CONTROL_TOOLS | {START_TERMINAL}
 TERMINAL_ADOPTED = "terminal_admission_reused"
+TERMINAL_CONTROL_ADOPTED = "terminal_dispatch_reused"
+TERMINAL_INPUT_BYTES = 16 * 1024
 SWARM_REVIEW_RECONCILED = "swarm_review_admission_reconciled"
 SWARM_JOB_START_TOOLS = frozenset({START_SWARM_REVIEW, FOLLOW_SWARM_REVIEW})
 SWARM_JOB_APPROVAL_TOOLS = SWARM_JOB_START_TOOLS | {STEER_SWARM}
@@ -73,6 +75,35 @@ def job_command_digest(argv, cwd, label, timeout_seconds) -> str:
     return contract_digest({
         "argv": argv, "cwd": cwd, "label": label, "timeout_seconds": timeout_seconds,
     })
+
+
+def terminal_control_digest(tool, arguments):
+    return contract_digest({"tool": tool, "arguments": arguments})
+
+
+def terminal_control_result(call):
+    args = call["arguments"]
+    job = args.get("job_id")
+    if not isinstance(job, str) or not _ID.fullmatch(job):
+        return None
+    if call["name"] == "send_terminal" and args.keys() == {"job_id", "text"} and isinstance(args["text"], str):
+        try:
+            size = len(args["text"].encode("utf-8"))
+        except UnicodeError:
+            return None
+        if 0 < size <= TERMINAL_INPUT_BYTES:
+            return {"job_id": job, "sent_bytes": size}
+    if (call["name"] == "signal_terminal" and args.keys() == {"job_id", "signal"}
+            and args["signal"] in ("interrupt", "terminate")):
+        return {"job_id": job, "signal": args["signal"]}
+    return None
+
+
+def terminal_control_proof(turn, step, call):
+    if terminal_control_result(call) is None:
+        return None
+    return {"terminal_control": recorded_job_id(turn, step, call["id"]), "job_id": call["arguments"]["job_id"],
+            "request_sha256": terminal_control_digest(call["name"], call["arguments"])}
 
 
 class ProcessJobs:
@@ -147,6 +178,12 @@ class ProcessJobs:
                         workspace TEXT NOT NULL, owner TEXT NOT NULL, sequence INTEGER NOT NULL,
                         job TEXT NOT NULL UNIQUE REFERENCES local_jobs(id),
                         PRIMARY KEY(workspace, owner, sequence)
+                    ) WITHOUT ROWID
+                """)
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS terminal_dispatches (
+                        operation TEXT PRIMARY KEY, job TEXT NOT NULL REFERENCES local_jobs(id),
+                        request_sha256 TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0
                     ) WITHOUT ROWID
                 """)
                 db.execute("""
@@ -425,6 +462,46 @@ class ProcessJobs:
                 return self._view(self._row(db, job_id), include_sample=include_sample)
         except FileNotFoundError as exc:
             raise JobError("Unknown local job in this scope") from exc
+
+    def begin_terminal_dispatch(self, job_id, operation, digest):
+        """Reserve one supervisor dispatch. An unanswered reservation never dispatches again."""
+        with self._db(write=True) as db:
+            job = self._row(db, job_id)
+            if not job["terminal"] or job["cancel_requested"] or job["state"] not in _ACTIVE:
+                raise JobError("The job's terminal is no longer accepting input")
+            inserted = db.execute("""
+                INSERT INTO terminal_dispatches (operation, job, request_sha256) VALUES (?, ?, ?)
+                ON CONFLICT(operation) DO NOTHING
+            """, (operation, job_id, digest)).rowcount
+            if inserted:
+                return True
+            if self._terminal_acknowledged(db, job_id, operation, digest):
+                return False
+            raise JobError("The original terminal dispatch is unconfirmed")
+
+    def acknowledge_terminal_dispatch(self, job_id, operation, digest):
+        with self._db(write=True) as db:
+            self._row(db, job_id)
+            updated = db.execute("""
+                UPDATE terminal_dispatches SET acknowledged=1
+                WHERE operation=? AND job=? AND request_sha256=? AND acknowledged=0
+            """, (operation, job_id, digest)).rowcount
+            if updated != 1:
+                raise JobError("The terminal dispatch receipt does not match its reservation")
+
+    @staticmethod
+    def _terminal_acknowledged(db, job_id, operation, digest):
+        return db.execute("""
+            SELECT 1 FROM terminal_dispatches WHERE operation=? AND job=? AND request_sha256=? AND acknowledged=1
+        """, (operation, job_id, digest)).fetchone() is not None
+
+    def terminal_dispatch_acknowledged(self, proof):
+        with self._db() as db:
+            job_id = proof["job_id"]
+            if (not self._row(db, job_id)["terminal"]
+                    or not db.execute("SELECT 1 FROM sqlite_schema WHERE name='terminal_dispatches'").fetchone()):
+                return False
+            return self._terminal_acknowledged(db, job_id, proof["terminal_control"], proof["request_sha256"])
 
     def swarm_review(self, job_id):
         """Resolve a typed review admission in one conversation."""

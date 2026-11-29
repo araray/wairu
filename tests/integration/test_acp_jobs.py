@@ -51,9 +51,18 @@ import asyncio, os
 from pathlib import Path
 from wairu.cli.main import main
 from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions import job_terminal
 original = CodingReceipts.add_call
+mode = os.environ['WAIRU_TEST_TERMINAL_CUT']
+if mode == 'legacy-type-pty':
+    job_terminal.supports_terminal_dispatch_receipt = lambda *_: False
 async def cut(self, kind, step, wire_id, **body):
-    if kind == 'tool.result' and wire_id == os.environ['WAIRU_TEST_TERMINAL_CUT']:
+    if mode == 'before-type-pty' and kind == 'effect.started' and wire_id == 'type-pty':
+        assert 'terminal_control' in body['proof']
+        await original(self, kind, step, wire_id, **body)
+        Path('terminal-cut').touch()
+        await asyncio.Event().wait()
+    if kind == 'tool.result' and wire_id == mode.removeprefix('legacy-'):
         assert body['result']['success']
         Path('terminal-cut').touch()
         await asyncio.Event().wait()
@@ -369,7 +378,7 @@ async def test_recover_approved_swarm_job_from_the_original_turn(plan_host, stag
 
 
 @pytest.mark.parametrize("plan_host", ["without-tool-hooks"], indirect=True)
-@pytest.mark.parametrize("cut", [None, "open-pty", "type-pty"])
+@pytest.mark.parametrize("cut", [None, "open-pty", "type-pty", "interrupt-pty", "before-type-pty", "legacy-type-pty"])
 async def test_native_terminal_approval_input_and_restart(plan_host, cut):
     workspace, connect, model, transport, command, env = plan_host
     config = Path(command[-1])
@@ -445,11 +454,36 @@ async def test_native_terminal_approval_input_and_restart(plan_host, cut):
     job = admitted["id"]
     try:
         approvals = [permission.title for permission in editor.permissions]
+        unconfirmed = cut in {"before-type-pty", "legacy-type-pty"}
         assert approvals == {
             None: ["start_terminal", "send_terminal", "signal_terminal"],
             "open-pty": ["start_terminal"],
             "type-pty": ["start_terminal", "send_terminal"],
+            "interrupt-pty": ["start_terminal", "send_terminal", "signal_terminal"],
+            "before-type-pty": ["start_terminal", "send_terminal"],
+            "legacy-type-pty": ["start_terminal", "send_terminal"],
         }[cut]
+        if cut in {"type-pty", "before-type-pty"}:
+            from wairu.sessions.job_terminal import dispatch_recorded_terminal_control
+            from wairu.sessions.process_jobs import JobError, terminal_control_digest
+
+            turn = _turn(workspace, session)
+            [proof] = [row["proof"] for row in turn.effects.values() if "terminal_control" in (row.get("proof") or {})]
+            call = {"name": "send_terminal", "arguments": {"job_id": job, "text": text}}
+            if cut == "type-pty":
+                assert await asyncio.to_thread(jobs.terminal_dispatch_acknowledged, proof)
+                await asyncio.to_thread(dispatch_recorded_terminal_control, jobs, call, proof)
+                changed = {**call, "arguments": {"job_id": job, "text": "duplicate with changed text\n"}}
+                conflicting = {**proof, "request_sha256": terminal_control_digest(changed["name"], changed["arguments"])}
+                with pytest.raises(JobError):
+                    await asyncio.to_thread(dispatch_recorded_terminal_control, jobs, changed, conflicting)
+            else:
+                # Model the supervisor's durable admission whose I/O outcome is unknown.
+                assert await asyncio.to_thread(
+                    jobs.begin_terminal_dispatch, job, proof["terminal_control"], proof["request_sha256"],
+                )
+                with pytest.raises(JobError):
+                    await asyncio.to_thread(dispatch_recorded_terminal_control, jobs, call, proof)
         later = EditorClient(workspace)
         if cut:
             traces = workspace / "terminal-traces"
@@ -462,29 +496,38 @@ async def test_native_terminal_approval_input_and_restart(plan_host, cut):
                 await connection.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
                 request_count = len(model.requests)
                 assert (await _prompt(connection, session, "resume")).stop_reason == "end_turn"
-                if cut == "type-pty":
+                if unconfirmed:
                     assert len(model.requests) == request_count
                     assert "may already have been delivered" in _messages(later, "agent_message_chunk")
                     assert not later.permissions
                     assert not returned
                 else:
-                    assert [permission.title for permission in later.permissions] == ["send_terminal", "signal_terminal"]
+                    assert [permission.title for permission in later.permissions] == {
+                        "open-pty": ["send_terminal", "signal_terminal"],
+                        "type-pty": ["signal_terminal"],
+                        "interrupt-pty": [],
+                    }[cut]
                     turn = _turn(workspace, session)
                     [capture] = traces.glob("*.jsonl")
                     trace = await asyncio.to_thread(inspect_trace, capture)
                     [link] = [link for link in trace["effect_links"] if link["kind"] == "effect.reconciled"]
                     detail = await asyncio.to_thread(inspect_effect_link, journal, str(workspace), turn.id, link)
-                    assert detail["disposition"] == "Saved terminal admission reused"
+                    assert detail["disposition"] == (
+                        "Saved terminal admission reused" if cut == "open-pty" else "Saved terminal dispatch reused"
+                    )
         op = next(permission for permission in [*editor.permissions, *later.permissions] if permission.title == "send_terminal")
         assert json.loads(op.content[0].content.text) == {"job_id": job, "text": text}
-        await asyncio.to_thread(until, (workspace / "typed").exists)
-        assert (workspace / "typed").read_bytes() == text.encode()
+        if cut == "before-type-pty":
+            assert not (workspace / "typed").exists()
+        else:
+            await asyncio.to_thread(until, (workspace / "typed").exists)
+            assert (workspace / "typed").read_bytes() == text.encode()
         assert [row["id"] for row in await asyncio.to_thread(jobs.list)] == [job]
-        if cut != "type-pty":
-            client = later if cut else editor
+        if not unconfirmed:
+            updates = [*editor.updates, *later.updates]
             assert any(
                 (getattr(update, "field_meta", None) or {}).get("wairu.dev/job") == {"id": job, "terminal": "pty"}
-                for _, update in client.updates
+                for _, update in updates
             )
             assert returned == [{"job_id": job, "signal": "interrupt"}]
             exit_state = await asyncio.to_thread(settled, jobs, job)

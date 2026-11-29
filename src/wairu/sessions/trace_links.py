@@ -21,6 +21,8 @@ from wairu.sessions.process_jobs import (
     SWARM_JOB_START_TOOLS,
     SWARM_REVIEW_RECONCILED,
     TERMINAL_ADOPTED,
+    TERMINAL_CONTROL_ADOPTED,
+    TERMINAL_CONTROL_TOOLS,
 )
 from wairu.sessions.process_usage import format_resource_usage, recorded_shell_usage
 from wairu.sessions.tool_outcomes import (
@@ -177,6 +179,10 @@ def _reconciled(kind, body, sequence):
             if not isinstance(payload, dict) or payload.get("terminal") != "pty":
                 raise ValueError("Recovery receipt lacks a terminal admission")
             disposition = "Saved terminal admission reused"
+        elif tool in TERMINAL_CONTROL_TOOLS and result.get("recovery") == TERMINAL_CONTROL_ADOPTED and step is not None:
+            if not isinstance(result.get("result"), dict):
+                raise ValueError("Recovery receipt lacks a terminal dispatch")
+            disposition = "Saved terminal dispatch reused"
         elif tool == START_MANAGED_JOB and result.get("recovery") == MANAGED_ADOPTED and step is not None:
             payload = result.get("result")
             if not isinstance(payload, dict) or not isinstance(payload.get("generation"), str):
