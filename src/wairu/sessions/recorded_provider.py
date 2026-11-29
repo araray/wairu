@@ -180,6 +180,30 @@ class ProviderObservation:
             self._wire.attempts.clear()
             self._wire_capability = None
 
+    def observe_response_progress(self, event):
+        if self._wire_capability != "enabled" or self.resolved is None:
+            return
+        identity, _ = self.resolved
+        if identity != (event.request_id, event.attempt_id) or type(event.exchange) is not int:
+            return
+        evidence = self._wire.attempts.get(identity[1], {})
+        exchange = evidence.get("exchanges", {}).get(event.exchange)
+        if exchange is None or "headers" not in exchange or "end" in exchange:
+            return
+        fields = {key: getattr(event, key) for key in ("elapsed_ns", "byte_count", "fragments")}
+        if not all(type(value) is int and 0 <= value < 2**63 for value in fields.values()):
+            return
+        samples = exchange["response_samples"]
+        previous = exchange.get("live_response_progress") or (samples[-1] if samples else {})
+        if (
+            fields["elapsed_ns"] < previous.get("elapsed_ns", exchange["headers"]["elapsed_ns"])
+            or fields["fragments"] <= previous.get("fragments", 0)
+            or fields["byte_count"] < previous.get("byte_count", 0)
+        ):
+            return
+        exchange["live_response_progress"] = fields
+        self._publish(progress=True)
+
     def _attach_wire(self, route, evidence):
         if wire := summarize_wire(evidence, self._wire_capability):
             route["http"] = wire
@@ -313,6 +337,7 @@ def observe_provider_options(method, options, observation: ProviderObservation):
 
     policy = options.get("attempt_context")
     prior_http = getattr(policy, "http_observer", None)
+    prior_progress = getattr(policy, "http_progress_observer", None)
     attached = False
     if "attempt_context" in parameters:
         try:
@@ -325,14 +350,21 @@ def observe_provider_options(method, options, observation: ProviderObservation):
                     observation.observe_http(event)
                     return prior_http(event) if prior_http is not None else None
 
+                def observe_progress(event):
+                    observation.observe_response_progress(event)
+                    return prior_progress(event) if prior_progress is not None else None
+
                 can_capture_preparation = hasattr(AttemptContextPolicy, "capture_preparation")
                 preparation = {"capture_preparation": True} if can_capture_preparation else {}
+                progress = {"http_progress_observer": observe_progress} if hasattr(
+                    AttemptContextPolicy, "http_progress_observer",
+                ) else {}
                 legacy_manifest = observation.prepared_counts and not can_capture_preparation
                 policy = (AttemptContextPolicy(secrets.token_bytes(32), capture_manifest=legacy_manifest,
-                                               http_observer=observe_http, **preparation)
+                                               http_observer=observe_http, **preparation, **progress)
                           if policy is None else replace(
                               policy, http_observer=observe_http,
-                              capture_manifest=policy.capture_manifest or legacy_manifest, **preparation,
+                              capture_manifest=policy.capture_manifest or legacy_manifest, **preparation, **progress,
                           ))
                 attached = True
 

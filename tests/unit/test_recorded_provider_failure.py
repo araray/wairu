@@ -193,3 +193,40 @@ async def test_progress_burst_publishes_first_latest_and_final_snapshots(monkeyp
         await asyncio.wait_for(received.wait(), 5)
         assert writes == [10, 240]
     assert writes == [10, 240, 240]
+
+
+def test_late_http_progress_advances_only_the_bound_open_exchange():
+    from wairu.sessions.recorded_provider import ProviderObservation, provider_activity_fields
+
+    publications = []
+    observation = ProviderObservation(lambda summary, *, progress: publications.append(summary))
+    origin = {"request_id": "b" * 32, "attempt_id": "c" * 32, "dropped_before": 0}
+    for sequence, phase in enumerate(("resolved", "adapter_entered"), 1):
+        observation.observe(SimpleNamespace(
+            **origin, sequence=sequence, elapsed_ns=sequence, ordinal=1, provider="fixture", model="model",
+            phase=phase, streaming=True, http_observation="enabled" if sequence == 2 else None,
+        ))
+    for sequence, phase, fields in (
+        (1, "request", {"byte_count": 12, "fragments": 1}),
+        (2, "headers", {"status_code": 200, "response_mode": "raw_stream"}),
+        (3, "progress", {"byte_count": 240, "fragments": 24}),
+    ):
+        observation.observe_http(SimpleNamespace(**origin, sequence=sequence, elapsed_ns=sequence + 10,
+                                                phase=phase, exchange=1, **fields))
+    progress = {"request_id": origin["request_id"], "attempt_id": origin["attempt_id"], "exchange": 1,
+                "elapsed_ns": 80, "byte_count": 4096, "fragments": 400}
+    previous = len(publications)
+    observation.observe_response_progress(SimpleNamespace(**{**progress, "attempt_id": "d" * 32}))
+    observation.observe_response_progress(SimpleNamespace(**{**progress, "byte_count": 239}))
+    assert len(publications) == previous
+    observation.observe_response_progress(SimpleNamespace(**progress))
+    transfer = provider_activity_fields(publications[-1])["http_transfer"]
+    assert transfer["response_bytes"] == 4096 and transfer["response_fragments"] == 400
+    assert transfer["body_sample_after_request_ns"] == 2
+    observation.observe_http(SimpleNamespace(
+        **origin, sequence=4, elapsed_ns=100, exchange=1, phase="end", byte_count=4100, fragments=401, outcome="eof",
+    ))
+    previous = len(publications)
+    observation.observe_response_progress(SimpleNamespace(**{**progress, "fragments": 900}))
+    assert len(publications) == previous
+    assert provider_activity_fields(publications[-1])["http_transfer"]["response_bytes"] == 4100

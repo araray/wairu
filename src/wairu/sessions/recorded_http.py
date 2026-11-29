@@ -38,7 +38,7 @@ def wire_transfers(evidence):
         request = exchange.get("request", {})
         headers = exchange.get("headers", {})
         samples = exchange["response_samples"]
-        response = exchange.get("end") or (samples[-1] if samples else {})
+        response = exchange.get("end") or exchange.get("live_response_progress") or (samples[-1] if samples else {})
         row = {"exchange": number}
         if "byte_count" in request:
             row["request_bytes"] = request["byte_count"]
