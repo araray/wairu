@@ -4,6 +4,7 @@ import json
 import re
 from typing import Any
 
+from wairu.plugins.patch_files import DIRECTORY_BUSY, PATCH_FILES
 from wairu.sessions.journal import contract_digest
 from wairu.sessions.required_check import required_check_summary
 
@@ -76,7 +77,7 @@ OUTPUT_LIMIT_NOTICE = "The model reached its output limit. The saved answer is i
 TRUNCATED_TOOL_NOTICE = "The model reached its output limit during a tool proposal. The turn is incomplete."
 TOOL_ERROR_CODES = frozenset({
     "invalid_args", "unknown_tool", "denied", "stale_target", "unavailable", "timeout", "execution_failed",
-    "outcome_unknown",
+    "outcome_unknown", DIRECTORY_BUSY,
 })
 
 
@@ -156,6 +157,14 @@ def tool_error_summary(result: dict) -> dict[str, str]:
     code = result.get("error_code")
     if result.get("success") is False and isinstance(code, str) and code in TOOL_ERROR_CODES:
         return {"error_code": code}
+    payload = result.get("result")
+    if (
+        "error_code" not in result and result.get("success") is True
+        and result.get("tool_name") in ("write_file", "patch_file", "edit_file", PATCH_FILES)
+        and isinstance(payload, dict) and payload.get("error_code") == DIRECTORY_BUSY
+        and isinstance(payload.get("error"), str) and payload["error"]
+    ):
+        return {"error_code": DIRECTORY_BUSY}
     return {}
 
 
@@ -326,9 +335,10 @@ def shell_exit_label(details: dict) -> str:
 class ObservedToolArguments(dict):
     """Keep the callback's argument mapping and carry trusted dispatch observations."""
 
-    def __init__(self, arguments: dict, elapsed_ns: int, result: Any):
+    def __init__(self, arguments: dict, elapsed_ns: int, result: Any, *, error_code: str | None = None):
         super().__init__(arguments)
         self.elapsed_ns = elapsed_ns
+        self.error_code = error_code
         self.result_sequence: int | None = None
         self.turn_id: str | None = None
         self.counts = {

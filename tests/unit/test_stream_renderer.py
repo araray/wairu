@@ -60,6 +60,10 @@ class TestFormatToolActivityLine:
         observed.result_sequence = 9
         result = format_tool_activity_line("read_file_lines", observed, "success")
         assert "2 lines · 18.2 ms · receipt #9" in result and "private content" not in result
+        busy = ObservedToolArguments({"path": "src/demo.py"}, 4_000_000, {"error": "private error detail"},
+                                     error_code="directory_busy")
+        result = format_tool_activity_line("write_file", busy, "error")
+        assert "directory busy · wait for the other writer" in result and "private error detail" not in result
         command = format_tool_activity_line("run_command", {"command": "validate --token example-private"}, "start")
         assert "validate" not in command and "example-private" not in command
         token = "sk-fixture_PRIVATEkey1234"

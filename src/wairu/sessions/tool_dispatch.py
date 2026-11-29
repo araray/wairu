@@ -5882,8 +5882,9 @@ class ToolDispatcher:
             if recorder and receipts is None:
                 recorder.tool_event("effect.succeeded" if ok else "effect.failed", ref,
                                     **({"hook": hook.trace_fields("post_tool")} if hook is not None else {}))
+            result = {"tool_name": call["name"], "call_id": call["id"], **exec_result}
             activity = ObservedToolArguments(shell_exit or activity_arguments, time.perf_counter_ns() - activity_started_ns,
-                                             exec_result.get("result"))
+                                             exec_result.get("result"), **tool_error_summary(result))
             status = "detached" if shell_detached(call["name"], exec_result) else "success" if ok else "error"
             logger.log(logging.INFO if ok else logging.WARNING, "Tool %s %s", tool_def.name, status)
             if not (foreground and status == "detached"):
@@ -5891,14 +5892,8 @@ class ToolDispatcher:
                     observed_activity.append((activity, status))
                 elif not (shell_exit and receipts):
                     await self._emit_tool_activity(call["name"], activity, status)
-            round_results.append(
-                {
-                    "tool_name": call["name"],
-                    "call_id": call["id"],
-                    **exec_result,
-                }
-            )
-            tools_executed.append(round_results[-1])
+            round_results.append(result)
+            tools_executed.append(result)
         return round_results
 
     async def _confirm_editor_handoff(self, receipts, step, call, definition, offer):

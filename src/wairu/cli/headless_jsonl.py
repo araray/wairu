@@ -323,7 +323,7 @@ class HeadlessJsonl:
             result = body["result"]
             self.emit("swarm.tool.settled", step=step, call_id=result["call_id"], name=result["tool_name"],
                       executed=body["executed"], ok=tool_outcome_ok(result["tool_name"], result), **origin,
-                      **recorded_shell_usage(body))
+                      **tool_error_summary(result), **recorded_shell_usage(body))
 
     def receipt(self, turn_id, kind, body, at, *, replayed=False):
         self.turn_id = turn_id

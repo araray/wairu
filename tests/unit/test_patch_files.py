@@ -135,10 +135,11 @@ def test_pinned_writer_and_batch_respect_a_competing_directory_lock(tmp_path, re
             if exc.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
                 pytest.skip("The filesystem does not support directory locks")
             raise
-        with pytest.raises(ValueError, match="Another writer"):
+        with pytest.raises(patch_files.PatchDirectoryBusy, match="Another writer"):
             patch_files.write_revision(target, b"proposed", operand["expected_revision"])
         batch = patch_files.apply_prepared_files(plan, TOKEN, resolve, Event())
         assert batch["status"] == "stopped" and "Another writer" in batch["error"]
+        assert batch["error_code"] == "directory_busy" and batch["files"][0]["state"] == "before"
         assert target.read_text() == "original"
 
     patch_files.write_revision(target, b"proposed", operand["expected_revision"])

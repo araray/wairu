@@ -18,12 +18,20 @@ from wairu.plugins.text_edits import apply_text_edits, byte_revision, decode_edi
 from wairu.plugins.workspace import open_canonical_directory
 
 PATCH_FILES = "patch_files"
+DIRECTORY_BUSY = "directory_busy"
 MAX_FILES = 16
 MAX_BYTES = 4 * 1024 * 1024
 MAX_DIFF_BYTES = 64 * 1024
 _REVISION = re.compile(r"sha256:[a-f0-9]{64}")
 _PATCH_WRITER = Lock()
 _WRITE_IMAGES = ContextVar("wairu_write_images", default=None)
+
+
+class PatchDirectoryBusy(ValueError):
+    """Another writer holds a required directory before file installation."""
+
+    def tool_result(self) -> dict[str, str]:
+        return {"error": str(self), "error_code": DIRECTORY_BUSY}
 
 
 @dataclass(frozen=True)
@@ -229,7 +237,10 @@ def _open_write_parents(paths: set[Path], cleanup: ExitStack, *, create: bool = 
             # The opened descriptor holds the lock until ExitStack closes it.
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise ValueError(f"Another writer holds the patch directory: {path}") from exc
+            raise PatchDirectoryBusy(
+                f"Another writer holds the patch directory: {path}. "
+                "Wait for that writer to finish, then re-read the target before proposing another edit."
+            ) from exc
         except OSError as exc:
             if exc.errno not in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
                 raise
@@ -425,7 +436,7 @@ def apply_prepared_files(
 ) -> dict:
     """Stage all images, then install individually with last-moment checks."""
     manifest = [edit.receipt() for edit in plan]
-    error = None
+    failure = None
     with _PATCH_WRITER:
         if resume:
             _inspect_locked(manifest, token, resolve)
@@ -472,9 +483,13 @@ def apply_prepared_files(
                             before_install()
                         target.install(_stage_name(token, index), edit)
                     installed_targets[edit.path] = target, edit
+        except PatchDirectoryBusy as exc:
+            failure = exc.tool_result()
         except (OSError, ValueError, RuntimeError) as exc:
-            error = str(exc)
+            failure = {"error": str(exc)}
         observed = _inspect_locked(manifest, token, resolve)
-    if error is None and all(row["state"] == "after" for row in observed):
+    if failure is None and all(row["state"] == "after" for row in observed):
         return {"files": observed, "status": "applied"}
-    return {"files": observed, "status": "stopped", "error": error or "Patch targets changed during installation"}
+    if not failure or not failure["error"]:
+        failure = {"error": "Patch targets changed during installation"}
+    return {"files": observed, "status": "stopped", **failure}

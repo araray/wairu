@@ -26,7 +26,7 @@ from typing import Any, ClassVar
 
 from wairu.credentials import provider_command_environment
 from wairu.plugins.base import WairuPlugin, tool
-from wairu.plugins.patch_files import write_revision
+from wairu.plugins.patch_files import PatchDirectoryBusy, write_revision
 from wairu.plugins.workspace import open_canonical_file, resolve_workspace_path
 from wairu.sessions.local_process import (
     ShellOutputSink as ShellOutputSink,
@@ -257,6 +257,8 @@ class ShellPlugin(WairuPlugin):
                 "path": str(file_path),
             }
 
+        except PatchDirectoryBusy as exc:
+            return exc.tool_result()
         except Exception as e:
             logger.error("write_file failed for %s: %s", path, e)
             return {"error": str(e)}

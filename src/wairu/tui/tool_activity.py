@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from wairu.plugins.patch_files import DIRECTORY_BUSY
 from wairu.sessions.journal import format_elapsed_us
 from wairu.sessions.session_redaction import redact_known_secrets
 from wairu.sessions.tool_outcomes import ObservedToolArguments, shell_exit_label
@@ -51,6 +52,8 @@ def tool_activity_label(name: str, arguments: dict | None, status: str, *, width
         labels.append(shell_exit_label(arguments))
     elif status == "error" and arguments.get("error_code") == "stale_target":
         labels.append("target changed · fresh approval required")
+    elif status == "error" and getattr(arguments, "error_code", arguments.get("error_code")) == DIRECTORY_BUSY:
+        labels.append("directory busy · wait for the other writer")
     else:
         labels.append({"start": "running", "success": "succeeded", "error": "failed", "denied": "denied",
                        "detached": "detached", "foreground": "in foreground"}.get(status, "updated"))

@@ -1,11 +1,94 @@
 """Review two file edits with one real AVUI approval and native model feedback."""
 
+import errno
 import json
 import sys
 from pathlib import Path
 from threading import Lock
 
 import pytest
+
+
+@pytest.mark.parametrize("tool", ["write_file", "patch_file", "edit_file"])
+def test_headless_reports_a_busy_directory_and_accepts_a_fresh_edit(tmp_path, tool):
+    fcntl = pytest.importorskip("fcntl")
+    pytest.importorskip("openai")
+    from benchmarks import replacement as fixture
+    from benchmarks.chess_observations import report_trial
+    from wairu.plugins.text_edits import byte_revision
+    from wairu.plugins.workspace import open_canonical_directory
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    target = workspace / "private-target.txt"
+    target.write_text("original\n")
+    arguments = {"path": target.name, "expected_revision": byte_revision(b"original\n")}
+    if tool == "write_file":
+        arguments["content"] = "revised\n"
+    elif tool == "patch_file":
+        arguments.update(old_string="original", new_string="revised")
+    else:
+        arguments["edits"] = [{"old": "original", "new": "revised"}]
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, request):
+            messages = request["messages"]
+            step = len(self.requests)
+            if step == 1:
+                return "blocked-edit", tool, arguments
+            if step == 2:
+                declaration, reply = fixture.native_feedback(messages, "blocked-edit")
+                assert declaration == ("call", tool)
+                refusal = json.loads(reply[1])
+                assert refusal["error_code"] == "directory_busy" and "re-read the target" in refusal["error"]
+                assert target.read_text() == "original\n" and not list(workspace.glob(".wairu-patch-*"))
+                fcntl.flock(directory, fcntl.LOCK_UN)
+                return "read-again", "read_file_lines", {"path": target.name}
+            if step == 3:
+                _, reply = fixture.native_feedback(messages, "read-again")
+                assert json.loads(reply[1])["revision"] == arguments["expected_revision"]
+                return "fresh-edit", tool, arguments
+            assert step == 4 and fixture.native_feedback(messages, "fresh-edit")
+            assert target.read_text() == "revised\n"
+            return "The requested edit is in place."
+
+    script = Script()
+    with open_canonical_directory(workspace) as directory, fixture.serve(script) as endpoint:
+        if directory is None:
+            pytest.skip("The platform does not expose directory descriptors")
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+                pytest.skip("The filesystem does not support directory locks")
+            raise
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--allowed-tools", f"{tool},read_file_lines"]
+
+        def run(*args):
+            code, expired, stdout, stderr = fixture.invoke(entry, [*common, *args], env, workspace, 30)
+            assert code == 0 and not expired, (stdout, stderr)
+            return list(map(json.loads, stdout.splitlines()))
+
+        frames = run("--record-turn", "-p", "Revise the workspace document.")
+        [refusal] = [row for row in frames if row["type"] == "tool.settled" and not row["ok"]]
+        assert refusal["executed"] and refusal["error_code"] == "directory_busy" and refusal["name"] == tool
+        assert target.name not in json.dumps(refusal)
+        assert frames[-1]["result"]["tool_calls"][0]["error_code"] == "directory_busy"
+        replay = run("--resume-turn", refusal["turn_id"])
+        [saved] = [row for row in replay if row["type"] == "tool.settled" and not row["ok"]]
+        assert saved["replayed"] and saved["at"] == refusal["at"] and saved["error_code"] == "directory_busy"
+
+    assert len(script.requests) == 4 and not script.failures
+    summary = report_trial(tmp_path, workspace, summary=True)
+    assert summary["tool_failures"] == [{"name": tool, "error_code": "directory_busy", "exit_code": None, "count": 1}]
 
 
 @pytest.mark.parametrize("move_and_delete", [False, True], ids=["edit", "move-delete"])
