@@ -1,7 +1,9 @@
 """Compact settled history before a subsequent native tool request."""
 
 import asyncio
+import json
 import re
+from itertools import product
 
 HEADLESS_COMPACTION_EVENT = "context.headless_compacted"
 WORKER_COMPACTION_EVENT = "context.worker_compacted"
@@ -9,18 +11,25 @@ ROLLING_COMPACTION_EVENTS = (HEADLESS_COMPACTION_EVENT, WORKER_COMPACTION_EVENT)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 ROLLING_READ_EVIDENCE = 1
 WORKTREE_ROLLING_READ_EVIDENCE = 2
+_WATERMARK_UNITS = ("tokens", "bytes")
+_REPLAY_FIELDS = {"role", "content", "tool_calls", "tool_call_id", "reasoning_content", "reasoning_details"}
 
 
 def headless_compaction_policy(settings):
-    if not isinstance(settings, dict) or "headless_threshold_tokens" not in settings:
+    if not isinstance(settings, dict):
+        return None
+    thresholds = {
+        f"threshold_{unit}": settings[key]
+        for unit in _WATERMARK_UNITS if (key := f"headless_threshold_{unit}") in settings
+    }
+    if not thresholds:
         return None
     from wairu.sessions.coding_handoff import DEFAULT_KEEP_RECENT
 
-    policy = {"threshold_tokens": settings["headless_threshold_tokens"],
-              "keep_recent": settings.get("keep_recent", DEFAULT_KEEP_RECENT),
+    policy = {**thresholds, "keep_recent": settings.get("keep_recent", DEFAULT_KEEP_RECENT),
               "rolling_read_evidence": ROLLING_READ_EVIDENCE}
     if not valid_headless_compaction_policy(policy):
-        raise ValueError("Headless compaction needs a positive token threshold and a positive keep_recent")
+        raise ValueError("Headless compaction watermarks and keep_recent must be positive integers")
     return policy
 
 
@@ -29,8 +38,9 @@ def valid_headless_compaction_policy(policy):
         return False
     base = dict(policy)
     version = base.pop("rolling_read_evidence", ROLLING_READ_EVIDENCE)
+    thresholds = base.keys() - {"keep_recent"}
     return (type(version) is int and version == ROLLING_READ_EVIDENCE
-            and base.keys() == {"threshold_tokens", "keep_recent"}
+            and "keep_recent" in base and bool(thresholds) and thresholds <= {"threshold_tokens", "threshold_bytes"}
             and all(type(value) is int and 0 < value < 2**53 for value in base.values()))
 
 
@@ -47,9 +57,28 @@ def worker_rolling_policy(opened):
     return None
 
 
+def _rolling_watermarks(policy):
+    return {unit: policy[key] for unit in _WATERMARK_UNITS if (key := f"threshold_{unit}") in policy}
+
+
+def _reduces_pressure(before, after, watermarks):
+    exceeded = False
+    for unit, watermark in watermarks.items():
+        if before[unit] >= watermark:
+            exceeded = True
+            if after[unit] >= before[unit]:
+                return False
+        elif after[unit] >= watermark:
+            return False
+    return exceeded
+
+
 def valid_rolling_cut(body, policy, previous, *, worker=False):
-    fields = {"step", "store", "source_ids", "source_digest", "text", "outcome", "watermark_tokens",
-              "before_tokens", "after_tokens"}
+    watermarks = _rolling_watermarks(policy)
+    units = ("tokens", "bytes") if "bytes" in watermarks else ("tokens",)
+    fields = {"step", "store", "source_ids", "source_digest", "text", "outcome"}
+    fields.update(f"{prefix}_{unit}" for unit in units for prefix in ("before", "after"))
+    fields.update(f"watermark_{unit}" for unit in watermarks)
     if worker:
         fields.add("retain_assignment")
         if (type(body.get("retain_assignment")) is not bool
@@ -61,12 +90,15 @@ def valid_rolling_cut(body, policy, previous, *, worker=False):
             return False
     if body.keys() != fields or body["outcome"] != "compacted":
         return False
-    before, after, watermark = (body[key] for key in ("before_tokens", "after_tokens", "watermark_tokens"))
+    before = {unit: body[f"before_{unit}"] for unit in units}
+    after = {unit: body[f"after_{unit}"] for unit in units}
     ids, digest, text, store = (body[key] for key in ("source_ids", "source_digest", "text", "store"))
     old = previous["source_ids"] if previous else []
     return (
-        all(type(value) is int for value in (before, after, watermark))
-        and watermark == policy["threshold_tokens"] <= before < 2**53 and 0 < after < before
+        all(type(value) is int and 0 < value < 2**53 for value in (*before.values(), *after.values()))
+        and all(type(body[f"watermark_{unit}"]) is int and body[f"watermark_{unit}"] == bound
+                for unit, bound in watermarks.items())
+        and _reduces_pressure(before, after, watermarks)
         and isinstance(ids, list) and len(old) < len(ids)
         and body.get("exact_read_pages", 0) <= len(ids)
         and all(isinstance(ident, str) and ident for ident in ids) and len(set(ids)) == len(ids)
@@ -127,6 +159,23 @@ def _assignment_guidance(guidance, task):
     return f"{guidance}\n\n{assignment}" if guidance else assignment
 
 
+def _replay_bytes(messages):
+    """Size the projected message array and known native replay fields locally."""
+    size = 2 + max(0, len(messages) - 1)  # Array brackets and commas.
+    for message in messages:
+        fields = message.model_dump(mode="json", include=_REPLAY_FIELDS, exclude_none=True)
+        if message.role == "assistant":
+            for name in ("tool_calls", "reasoning_content", "reasoning_details"):
+                if not fields.get(name) and (value := message.metadata.get(name)):
+                    fields[name] = value
+            if not fields.get("reasoning_content") and (value := message.metadata.get("reasoning")):
+                fields["reasoning_content"] = value
+        elif message.role == "tool" and not fields.get("tool_call_id") and (call := message.metadata.get("tool_call_id")):
+            fields["tool_call_id"] = call
+        size += len(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode())
+    return size
+
+
 async def _prepare_cut(session, policy, current, task, request, options, *, worker=False, checkout=None):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, history_handoff_digest, resolve_history_handoff
     from llmcore.exceptions import ContextError
@@ -166,11 +215,18 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     if retain_assignment and len(after_guidance.encode()) > MAX_GUIDANCE_BYTES:
         return None
     counter = LocalMessageCounter()
-    before = await counter.count_message_tokens([*projected, *feedback,
-        Message(role=Role.USER, content=f"{before_guidance}\n\n{request}" if before_guidance else request),
-    ])
-    threshold = policy["threshold_tokens"]
-    if before < threshold:
+    watermarks = _rolling_watermarks(policy)
+
+    async def measures(history, request_guidance):
+        query = f"{request_guidance}\n\n{request}" if request_guidance else request
+        inputs = [*history, *feedback, Message(role=Role.USER, content=query)]
+        totals = {"tokens": await counter.count_message_tokens(inputs)}
+        if "bytes" in watermarks:
+            totals["bytes"] = await asyncio.to_thread(_replay_bytes, inputs)
+        return totals
+
+    before = await measures(projected, before_guidance)
+    if not any(before[unit] >= bound for unit, bound in watermarks.items()):
         return None
     prefix = base.text + "\n\n" if base else ""
     sources = covered[len(base.source_message_ids):] if base else covered
@@ -182,12 +238,13 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             active_worktree_read_pages, checkout, [*messages[:-1], *options["extra_messages"]], {m.id for m in sources},
         )
     digest = history_handoff_digest(covered)
-    formats = (True, False) if "rolling_read_evidence" in policy else (False,)
-    for line_evidence in formats:
+    line_formats = (True, False) if "rolling_read_evidence" in policy else (False,)
+    excerpt_sizes = ((96, 192), (32, 64)) if "bytes" in watermarks else ((96, 192),)
+    for (head_chars, tail_chars), line_evidence in product(excerpt_sizes, line_formats):
         try:
             text, _ = await asyncio.to_thread(
                 _literal_extract, sources, MAX_HANDOFF_BYTES - len(prefix.encode()),
-                head_chars=96, tail_chars=192, native_calls=True, worker_evidence=worker, line_evidence=line_evidence,
+                head_chars=head_chars, tail_chars=tail_chars, native_calls=True, worker_evidence=worker, line_evidence=line_evidence,
                 worktree_read_pages=exact_pages,
             )
             cut = {"source_ids": ids, "source_digest": digest, "text": prefix + text}
@@ -198,11 +255,10 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
             candidate = resolve_history_handoff(session, _handoff(cut))
         except (ValueError, ContextError):
             continue
-        after = await counter.count_message_tokens([
-            *messages[:candidate.start], candidate.message, *messages[candidate.end:], *feedback,
-            Message(role=Role.USER, content=f"{after_guidance}\n\n{request}" if after_guidance else request),
-        ])
-        if after < before:
-            return {**cut, "outcome": "compacted", "watermark_tokens": threshold,
-                    "before_tokens": before, "after_tokens": after}
+        after = await measures([*messages[:candidate.start], candidate.message, *messages[candidate.end:]], after_guidance)
+        if _reduces_pressure(before, after, watermarks):
+            return {**cut, "outcome": "compacted",
+                    **{f"watermark_{unit}": bound for unit, bound in watermarks.items()},
+                    **{f"before_{unit}": count for unit, count in before.items()},
+                    **{f"after_{unit}": count for unit, count in after.items()}}
     return None

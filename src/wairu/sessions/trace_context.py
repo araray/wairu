@@ -70,7 +70,8 @@ def context_pressure_fields(body):
     return {
         **{key: value for key in ("outcome", "summary_outcome")
            if isinstance(value := body.get(key), str) and value in _PRESSURE_OUTCOMES},
-        **{key: value for key in ("before_tokens", "after_tokens", "watermark_tokens", "media_tokens", "exact_read_pages")
+        **{key: value for key in ("before_tokens", "after_tokens", "watermark_tokens", "media_tokens", "exact_read_pages",
+                                  "before_bytes", "after_bytes", "watermark_bytes")
            if _count(value := body.get(key))},
     }
 

@@ -846,9 +846,10 @@ def format_timeline_entry(entry):
     if entry["kind"] in ("context.pressure", *ROLLING_COMPACTION_EVENTS):
         if "summary_outcome" in entry:
             lines.append(f"  Summary · {entry['summary_outcome'].replace('_', ' ')}")
-        for field, label in (("watermark_tokens", "Watermark"), ("before_tokens", "Before"), ("after_tokens", "After")):
-            if field in entry:
-                lines.append(f"  {label} · {entry[field]} estimated tokens")
+        for unit in ("tokens", "bytes"):
+            for label in ("watermark", "before", "after"):
+                if (field := f"{label}_{unit}") in entry:
+                    lines.append(f"  {label.capitalize()} · {entry[field]} estimated {unit}")
         if "exact_read_pages" in entry:
             lines.append(f"  Exact numbered pages · {entry['exact_read_pages']}")
     if "job_id" in entry:

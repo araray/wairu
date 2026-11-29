@@ -525,7 +525,9 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
                 slowest_hooks[phase] = {"name": proposal.get("name"), "call_id": call["call_id"],
                                         "step": call["step"], **hook}
     observation = turn_usage_observation(usage)
-    headless_cuts = [{key: event[key] for key in ("at", "step", "before_tokens", "after_tokens", "watermark_tokens")}
+    pressure_fields = ("at", "step", "before_tokens", "after_tokens", "watermark_tokens",
+                       "before_bytes", "after_bytes", "watermark_bytes")
+    headless_cuts = [{key: event[key] for key in pressure_fields if key in event}
                      for event in activity["context_events"] if event["type"] == "context.headless_compacted"]
     rejections = [row["tool_rejection"] for row in activity["model_requests"] if "tool_rejection" in row]
     return {

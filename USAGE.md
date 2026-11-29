@@ -9332,19 +9332,23 @@ independently of provider-rejection recovery.
 
 ### Compact history during a recorded headless turn
 
-Set an estimated message-token threshold for a long recorded Lite run.
+Set a rolling watermark for a long recorded Lite run. Use estimated message
+tokens, estimated request message bytes, or both.
 
 ```toml
 [wairu.compaction]
 headless_threshold_tokens = 16000
+headless_threshold_bytes = 128000
 keep_recent = 8
 ```
 
 Start the run with `--record-turn`. Wairu can replace older settled tool
 exchanges with a local extract before the next model request. It keeps the
-original task, recent messages and current native tool feedback. The saved
-cut survives `--resume-turn`. Check `wairu turn watch ID --once` or the private
-trace timeline for its before and after estimates.
+original task, recent messages and current native tool feedback. The byte
+estimate includes replayed reasoning and tool data in the projected messages.
+It can cross its watermark before the token estimate does. The saved cut
+and watermarks survive `--resume-turn`. Check `wairu turn watch ID --once`
+or the private trace timeline for before and after estimates.
 
 ### Keep large shell logs out of the model prompt
 

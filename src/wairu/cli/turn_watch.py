@@ -380,10 +380,10 @@ def format_watch_record(record):
             for field in ("outcome", "summary_outcome"):
                 if value := event.get(field):
                     label += f" · {value.replace('_', ' ')}"
-            for field, title in (("before_tokens", "before"), ("after_tokens", "after"),
-                                 ("watermark_tokens", "watermark")):
-                if field in event:
-                    label += f" · {title} {event[field]:,} estimated tokens"
+            for unit in ("tokens", "bytes"):
+                for title in ("before", "after", "watermark"):
+                    if (field := f"{title}_{unit}") in event:
+                        label += f" · {title} {event[field]:,} estimated {unit}"
         for field, title in (("request_elapsed_us", "request"), ("approval_wait_us", "approval"),
                              ("approval_to_effect_us", "approval to effect"),
                              ("effect_to_result_us", "effect to result")):

@@ -415,6 +415,171 @@ main()
         assert script.handoff not in trace.read_text()
 
 
+@pytest.mark.parametrize("watermark", ["tokens", "bytes", "both"])
+def test_headless_compaction_tracks_reasoning_replay_without_losing_the_verifier(tmp_path, monkeypatch, watermark):
+    from benchmarks import replacement as fixture
+    from wairu.cli.turn_watch import format_watch_record
+    from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT
+    from wairu.sessions.journal import SessionJournal
+    from wairu.sessions.trace import inspect_trace
+    from wairu.sessions.trace_timeline import inspect_timeline
+
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file():
+        pytest.skip("Requires the installed Wairu NEXT entry point")
+    workspace = tmp_path / "checkout"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("An earlier numbered result.\n")
+    task = "Read the evidence and run the required verifier exactly once before finishing."
+    verifier = "echo once >> verifier.calls; echo confirmed-verification"
+    reasoning = "Earlier model reasoning detail. " * 950
+    byte_pressure = watermark != "tokens"
+    old_completion = fixture.completion
+
+    def completion_with_reasoning(body, answer):
+        mime, content = old_completion(body, answer)
+        if isinstance(answer, tuple) and answer[0] == "old-read":
+            detail = [{"type": "reasoning.text", "index": 0, "text": reasoning}]
+            if body.get("stream"):
+                first, rest = content.split("\n\n", 1)
+                reply = json.loads(first.removeprefix("data: "))
+                reply["choices"][0]["delta"]["reasoning_details"] = detail
+                content = "data: " + json.dumps(reply) + "\n\n" + rest
+            else:
+                reply = json.loads(content)
+                reply["choices"][0]["message"]["reasoning_details"] = detail
+                content = json.dumps(reply)
+        return mime, content
+
+    monkeypatch.setattr(fixture, "completion", completion_with_reasoning)
+
+    class Script:
+        def __init__(self):
+            self.lock = Lock()
+            self.requests, self.failures = [], []
+
+        def answer(self, body):
+            messages = body["messages"]
+            if check := fixture.native_feedback(messages, "verify"):
+                assert "confirmed-verification" in check[-1][1]
+                saved_read = fixture.native_feedback(messages, "old-read")
+                assert bool(saved_read) is not byte_pressure
+                rendered = json.dumps(messages)
+                assert (reasoning in rendered) is not byte_pressure
+                assert ("Handoff from settled conversation history." in rendered) is byte_pressure
+                assert any(task in (msg.get("content") or "") for msg in messages if msg["role"] == "user")
+                return "Verified."
+            if fixture.native_feedback(messages, "old-read"):
+                assert reasoning in json.dumps(messages)
+                return "verify", "run_command", {"command": verifier}
+            return "old-read", "read_file_lines", {"path": "evidence.txt"}
+
+    script = Script()
+    crash = """from wairu.cli.main import main
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT
+import os
+add = CodingReceipts.add
+async def cut_then_exit(self, kind, *args, **kwargs):
+    await add(self, kind, *args, **kwargs)
+    if kind == HEADLESS_COMPACTION_EVENT:
+        os._exit(74)
+CodingReceipts.add = cut_then_exit
+main()
+"""
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        profile = Path(flags[1])
+        config = profile.read_text().replace('default_provider="deepseek"', 'default_provider="openrouter"')
+        config = config.replace('[providers.deepseek]', '[providers.openrouter]')
+        config += '\n[wairu.compaction]\nkeep_recent=2\n'
+        if watermark != "bytes":
+            config += 'headless_threshold_tokens=50000\n'
+        profile.write_text(config + ('headless_threshold_bytes=16000\n' if byte_pressure else ''))
+        trace = tmp_path / "native.jsonl"
+        common = [*flags[:2], "--engine", "lite", "--output-format", "jsonl", "--allowed-tools", "run_command"]
+        options = [*common, "--trace-file", str(trace), "--trace-http", "--trace-context"]
+        initial = [sys.executable, "-B", "-c", crash] if byte_pressure else [str(entry)]
+        code, expired, stdout, stderr = fixture.invoke(
+            initial[0], [*initial[1:], *options, "--record-turn", "--require-check", verifier, "-p", task],
+            env, workspace, 40,
+        )
+        assert not expired and code == (74 if byte_pressure else 0), (stdout, stderr, script.failures)
+        frames = [json.loads(line) for line in stdout.splitlines()]
+        capture_paths = [trace]
+        cut = next((row for row in frames if row["type"] == HEADLESS_COMPACTION_EVENT), None)
+        if byte_pressure:
+            assert cut["step"] == 2 and cut["before_tokens"] < 50000
+            assert cut.get("watermark_tokens") == (50000 if watermark == "both" else None)
+            assert cut["after_bytes"] < cut["watermark_bytes"] < cut["before_bytes"]
+            assert len(script.requests) == 2 and (workspace / "verifier.calls").read_text() == "once\n"
+            profile.write_text(config)
+            later = tmp_path / "resume.jsonl"
+            code, expired, stdout, stderr = fixture.invoke(
+                entry, [*common, "--trace-file", str(later), "--trace-http", "--trace-context", "--resume-turn", cut["turn_id"]],
+                env, workspace, 40,
+            )
+            assert code == 0 and not expired, (stdout, stderr, script.failures)
+            frames = [json.loads(line) for line in stdout.splitlines()]
+            [replayed] = [row for row in frames if row["type"] == HEADLESS_COMPACTION_EVENT]
+            assert replayed["replayed"] and replayed["at"] == cut["at"]
+            capture_paths.append(later)
+        else:
+            assert cut is None
+
+    assert frames[-1]["status"] == "ok" and frames[-1]["result"]["response"] == "Verified."
+    assert len(script.requests) == 3 and not script.failures
+    assert (workspace / "verifier.calls").read_text() == "once\n"
+    wire = [exchange["request"]["byte_count"] for capture in capture_paths
+            for attempt in inspect_trace(capture)["provider_attempts"]
+            for exchange in attempt["http"]["exchanges"]]
+    assert len(wire) == 3
+    if not byte_pressure:
+        assert wire[2] > wire[1] > len(reasoning)
+        return
+    assert wire[2] < wire[1] - len(reasoning) / 2
+    journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+    timeline = inspect_timeline(capture_paths, journal=journal, workspace=str(workspace))
+    [decision] = [row for row in timeline["events"] if row["kind"] == HEADLESS_COMPACTION_EVENT]
+    assert decision["after_bytes"] == cut["after_bytes"]
+    assert "estimated bytes" in format_watch_record({"type": "watch.events", "sequence": cut["at"], "events": [cut]})
+    assert all(reasoning[:1000] not in path.read_text() for path in capture_paths)
+
+
+async def test_byte_watermark_can_fit_a_long_cut_with_shorter_excerpts():
+    from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, resolve_history_handoff
+    from llmcore.models import ChatSession, Message
+    from wairu.sessions.coding_handoff import _handoff
+    from wairu.sessions.headless_compaction import _prepare_cut, headless_compaction_policy
+
+    task = "Keep the original task."
+    messages = [Message(role="user", content=task)]
+    quote = "Keep the operator instruction verbatim while compacting complete native interactions."
+    for number in range(110):
+        call = _call(f"read-{number}", "run_command", {"command": "echo saved"})
+        messages.extend((
+            Message(role="user", content=quote),
+            Message(role="assistant", content="Inspecting the saved output.", tool_calls=call["tool_calls"]),
+            Message(role="tool", content="Settled output. " * 150, tool_call_id=f"read-{number}"),
+        ))
+    last_call = _call("check", "run_command", {"command": "echo verified"})
+    latest = Message(role="assistant", content="", tool_calls=last_call["tool_calls"])
+    feedback = Message(role="tool", content="verified", tool_call_id="check")
+    session = ChatSession(messages=[*messages, latest])
+    options = {"extra_messages": [latest, feedback]}
+    token_policy = headless_compaction_policy({"headless_threshold_tokens": 1000, "keep_recent": 2})
+    byte_policy = headless_compaction_policy({"headless_threshold_bytes": 10000, "keep_recent": 2})
+    assert await _prepare_cut(session, token_policy, None, task, "Finish.", options) is None
+    cut = await _prepare_cut(session, byte_policy, None, task, "Finish.", options)
+    assert cut["after_bytes"] < cut["before_bytes"]
+    assert len(cut["text"].encode()) <= MAX_HANDOFF_BYTES
+    resolved = resolve_history_handoff(session, _handoff(cut))
+    assert resolved.start == 1 and len(session.messages) - resolved.end >= 2
+    preserved = sum(message.role == "user" for message in messages[resolved.start:resolved.end])
+    assert preserved >= 100 and cut["text"].count(quote) == preserved
+    assert latest.id not in cut["source_ids"]
+
+
 def _invoke(config, args, *, expected=0):
     from wairu.cli.main import app
 
