@@ -251,6 +251,7 @@ def test_headless_shell_reports_bytes_before_the_command_exits(tmp_path, supervi
 
 def test_headless_model_reports_wait_and_http_boundary_without_a_trace(tmp_path):
     from benchmarks import replacement as fixture
+    from llmcore.routing.context_manifest import AttemptContextPolicy
 
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -357,7 +358,11 @@ runpy.run_path(entry, run_name="__main__")
         assert progress[-1]["state"] == "wait_ended" and progress[-1]["provider_outcome"] == "returned"
         assert progress[-1]["status_code"] == 200 and progress[-1]["http_outcome"] in ("eof", "closed")
         prepared = next(row for row in progress if "http_transfer" in row)
-        assert "context_packing" not in prepared  # The plain request has no context manifest.
+        if hasattr(AttemptContextPolicy, "capture_preparation"):
+            assert prepared["context_packing"]["estimated_budget"]["tool_schema_tokens"] >= 0
+            assert prepared["context_packing"] == progress[-1]["context_packing"]
+        else:
+            assert "context_packing" not in prepared
         assert prepared["prepared_context"]["messages"] >= 2
         assert progress[-1]["prepared_context"] == prepared["prepared_context"]
         timing = prepared["dispatch_timing"]

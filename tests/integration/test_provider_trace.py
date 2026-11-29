@@ -397,11 +397,13 @@ async def test_native_tool_history_matches_the_catalogs_sent_to_the_sdk(routes, 
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)
-async def test_real_fallback_explains_native_exchange_budget_pruning(routes, monkeypatch):
+@pytest.mark.parametrize("trace_enabled", [True, False], ids=["manifest", "metadata"])
+async def test_real_fallback_explains_native_exchange_budget_pruning(routes, monkeypatch, trace_enabled):
     from llmcore.memory.manager import MemoryManager
     from llmcore.models import Message
     from llmcore.providers.deepseek_provider import DeepSeekProvider
     from llmcore.providers.kimi_provider import KimiProvider
+    from llmcore.routing import context_manifest
 
     from wairu.cli.commands.print_cmd import _create_llmcore
     from wairu.sessions.journal import JournalWriter, SessionJournal
@@ -411,6 +413,13 @@ async def test_real_fallback_explains_native_exchange_budget_pruning(routes, mon
 
     if "observe_preparation" not in inspect.signature(MemoryManager.prepare_context).parameters:
         pytest.skip("requires llmcore preparation provenance")
+    if not trace_enabled and not hasattr(context_manifest.AttemptContextPolicy, "capture_preparation"):
+        pytest.skip("requires llmcore lightweight context packing")
+    if not trace_enabled:
+        def fingerprints(*args):
+            pytest.fail("Default recorded diagnostics enabled the full context manifest")
+
+        monkeypatch.setattr(context_manifest, "_Fingerprints", fingerprints)
     config, sends = routes
     with config.open("a") as stream:
         stream.write(
@@ -441,7 +450,7 @@ async def test_real_fallback_explains_native_exchange_budget_pruning(routes, mon
     writer = JournalWriter(journal, str(config.parent), "prep-fixture", "coding")
     await writer.record("open", "turn.opened", {})
     sequence = await writer.record("start", "attempt.started", {"step": 0})
-    recorder = TraceRecorder(trace_file, provider_attempts=True, trace_context=True)
+    recorder = TraceRecorder(trace_file, provider_attempts=True, trace_context=True) if trace_enabled else None
     try:
         dispatcher = ToolDispatcher(backend, "prep-fixture", recorder=recorder, continuation_instruction="")
         async with record_provider_outcomes(writer, 0, sequence):
@@ -449,15 +458,32 @@ async def test_real_fallback_explains_native_exchange_budget_pruning(routes, mon
                                                 save_session=False, extra_messages=[native, feedback])
         assert reply.startswith("Checked.")
     finally:
-        recorder.close(0)
+        if recorder is not None:
+            recorder.close(0)
         await backend.close()
     assert [[message["role"] for message in body["messages"]] for _, body in sends] == [
         ["assistant", "tool", "user"], ["user"],
     ]
+    before = {"source_counts": {"query": 1, "tool_exchange": 2}, "changes": []}
+    after = {"source_counts": {"query": 1}, "changes": [["history_budget", "tool_exchange", 2]]}
+    if trace_enabled:
+        check_packing_trace(trace_file, before, after)
+        trace_file.unlink()
+    assert not trace_file.exists()
+    with journal.transaction() as db:
+        checkpoint = provider_outcomes_in(db, writer.id, attempt_sequence=sequence, step=0)
+    first, second = (route["context_packing"] for route in checkpoint["routes"])
+    assert first["preparation"] == before and second["preparation"] == after
+    assert first["truncation_observed"] is False and second["truncation_observed"] is True
+    assert first["estimated_budget"]["max_tokens_for_model"] == 8192
+    assert second["estimated_budget"]["max_tokens_for_model"] == 1200
+    assert "private-fixture-tool-id" not in json.dumps(checkpoint)
+    assert "positions" not in json.dumps((first, second))
+
+
+def check_packing_trace(trace_file, before, after):
     report = cli(["trace", "diff", str(trace_file), "1", "2"])
-    before, after = (report["preparation"][side] for side in ("before", "after"))
-    assert before == {"source_counts": {"query": 1, "tool_exchange": 2}, "changes": []}
-    assert after == {"source_counts": {"query": 1}, "changes": [["history_budget", "tool_exchange", 2]]}
+    assert report["preparation"] == {"before": before, "after": after}
     assert report["truncation_observed"] == {"before": False, "after": True}
     removed = [row for row in report["messages"]["changes"] if row["changes"] == ["removed"]]
     assert [item["source_before"] for item in removed] == ["tool_exchange", "tool_exchange"]
@@ -468,20 +494,10 @@ async def test_real_fallback_explains_native_exchange_budget_pruning(routes, mon
 
     tree = CliRunner().invoke(app, ["trace", "diff", str(trace_file), "1", "2", "--tree"])
     assert tree.exit_code == 0 and "Omitted by history budget · 2 messages" in tree.stdout
-    exported = config.parent / "portable.jsonl"
+    exported = trace_file.with_name("portable.jsonl")
     cli(["trace", "export", str(trace_file), "--output", str(exported)])
     assert "private-fixture-tool-id" not in trace_file.read_text()
     assert "history_budget" not in exported.read_text() and "tool_exchange" not in exported.read_text()
-    trace_file.unlink()
-    with journal.transaction() as db:
-        checkpoint = provider_outcomes_in(db, writer.id, attempt_sequence=sequence, step=0)
-    first, second = (route["context_packing"] for route in checkpoint["routes"])
-    assert first["preparation"] == before and second["preparation"] == after
-    assert first["truncation_observed"] is False and second["truncation_observed"] is True
-    assert first["estimated_budget"]["max_tokens_for_model"] == 8192
-    assert second["estimated_budget"]["max_tokens_for_model"] == 1200
-    assert "private-fixture-tool-id" not in json.dumps(checkpoint)
-    assert "positions" not in json.dumps((first, second))
 
 
 @pytest.mark.parametrize("routes", ["unbudgeted"], indirect=True)

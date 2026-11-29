@@ -218,6 +218,34 @@ def context_packing_fields(manifest, messages):
     return packing
 
 
+def observed_packing_fields(observation, messages):
+    """Validate the lightweight llmcore observation before it becomes journal metadata."""
+    if observation is None:
+        return {}
+    try:
+        raw_budget, sources, changes = observation.estimated_budget, observation.source_counts, observation.changes
+        if not isinstance(raw_budget, tuple) or len(raw_budget) > len(_BUDGET_LABELS):
+            return {}
+        budget = dict(raw_budget)
+        if len(budget) != len(raw_budget):
+            return {}
+        packing = {"estimated_budget": budget} if budget else {}
+        if (truncated := observation.truncation_observed) is not None:
+            packing["truncation_observed"] = truncated
+        if sources is not None:
+            if (not isinstance(sources, tuple) or len(sources) > len(_SOURCE_LABELS)
+                    or not isinstance(changes, tuple) or len(changes) > len(_ACTION_LABELS) * len(_SOURCE_LABELS)
+                    or not all(isinstance(change, tuple) and len(change) == 3 for change in changes)):
+                return {}
+            source_counts = dict(sources)
+            if len(source_counts) != len(sources):
+                return {}
+            packing["preparation"] = {"source_counts": source_counts, "changes": [list(change) for change in changes]}
+    except (AttributeError, TypeError, ValueError):
+        return {}
+    return packing if valid_context_packing(packing, messages) else {}
+
+
 def valid_context_packing(packing, messages):
     if not (isinstance(packing, dict) and packing
             and packing.keys() <= {"estimated_budget", "truncation_observed", "preparation"}):

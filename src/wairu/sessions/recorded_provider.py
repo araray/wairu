@@ -34,6 +34,7 @@ from wairu.sessions.recorded_http import (
 from wairu.sessions.trace_context import (
     context_packing_fields,
     context_packing_rows,
+    observed_packing_fields,
     valid_context_packing,
 )
 from wairu.sessions.trace_http import HttpProjection, http_fields
@@ -118,9 +119,13 @@ class ProviderObservation:
             if active and self._advance_phase(phase, stamp):
                 if phase == "adapter_entered":
                     self._wire_capability = fields.get("http_observation")
-                    if counts := _prepared_counts(fields, event):
+                    messages = fields.get("messages")
+                    packing = observed_packing_fields(getattr(event, "context_packing", None), messages)
+                    if not packing:
+                        packing = context_packing_fields(getattr(event, "context_manifest", None), messages)
+                    if counts := _prepared_counts(fields, event, packing):
                         self._current["prepared_context"] = counts
-                    if packing := context_packing_fields(getattr(event, "context_manifest", None), fields.get("messages")):
+                    if packing:
                         self._current["context_packing"] = packing
                     if timing := self._current.get("dispatch_timing"):
                         self._current["dispatch_timing"] = {**timing, "adapter_entered_ns": monotonic_ns() - self.started_ns}
@@ -225,14 +230,16 @@ def _valid_prepared_counts(value):
             and all(type(count) is int and 0 <= count < 2**63 for count in value.values()))
 
 
-def _prepared_counts(fields, event):
+def _prepared_counts(fields, event, packing):
     counts = {key: fields[key] for key in ("messages", "tools") if key in fields}
-    manifest = getattr(event, "context_manifest", None)
-    raw_budget = getattr(manifest, "estimated_budget", ())
-    try:
-        budget = dict(raw_budget) if isinstance(raw_budget, (dict, tuple)) and len(raw_budget) <= 8 else {}
-    except (TypeError, ValueError):
-        budget = {}
+    budget = packing.get("estimated_budget")
+    if budget is None:
+        manifest = getattr(event, "context_manifest", None)
+        raw_budget = getattr(manifest, "estimated_budget", ())
+        try:
+            budget = dict(raw_budget) if isinstance(raw_budget, (dict, tuple)) and len(raw_budget) <= 8 else {}
+        except (TypeError, ValueError):
+            budget = {}
     for original, name in (
         ("final_token_count", "estimated_input_tokens"), ("available_context_tokens", "context_capacity_tokens"),
     ):
@@ -318,11 +325,14 @@ def observe_provider_options(method, options, observation: ProviderObservation):
                     observation.observe_http(event)
                     return prior_http(event) if prior_http is not None else None
 
-                policy = (AttemptContextPolicy(secrets.token_bytes(32), capture_manifest=observation.prepared_counts,
-                                               http_observer=observe_http)
+                can_capture_preparation = hasattr(AttemptContextPolicy, "capture_preparation")
+                preparation = {"capture_preparation": True} if can_capture_preparation else {}
+                legacy_manifest = observation.prepared_counts and not can_capture_preparation
+                policy = (AttemptContextPolicy(secrets.token_bytes(32), capture_manifest=legacy_manifest,
+                                               http_observer=observe_http, **preparation)
                           if policy is None else replace(
                               policy, http_observer=observe_http,
-                              capture_manifest=policy.capture_manifest or observation.prepared_counts,
+                              capture_manifest=policy.capture_manifest or legacy_manifest, **preparation,
                           ))
                 attached = True
 
