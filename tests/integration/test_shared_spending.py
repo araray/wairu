@@ -4163,6 +4163,12 @@ async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_r
                     and row["worker_turn_id"] == stall["worker_turn_id"]]
         assert [row["at"] for round_ in stall["rounds"] for row in round_["results"]] == [row["at"] for row in receipts]
         assert all(path not in json.dumps(stall) for path in ("missing.py", "retained.py"))
+        loops = cli(["trace", "loops", "--turn", stall["worker_turn_id"]])
+        assert loops["worker"]["member"] == 1
+        assert loops["stop"]["reason"] == reason and loops["stop"]["sequence"] == stall["at"]
+        assert loops["stop"]["rounds"] == stall["rounds"]
+        [attempt] = loops["stop"]["resolution"]["model_attempts"]
+        assert attempt["at"] == synthesis["at"] and attempt["outcome"] == "reply recorded"
     finally:
         await client.close()
 

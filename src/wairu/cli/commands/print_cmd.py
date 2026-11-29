@@ -139,6 +139,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_LIMIT_SYNTHESIS_POLICY,
     TOOL_REJECTED,
     TOOL_STALLED,
+    TOOL_STALL_CONTINUATIONS,
     TOOL_SYNTHESIS_EMPTY,
     TRUNCATED_TOOL_NOTICE,
     max_output_tokens_from_config,
@@ -1426,6 +1427,14 @@ def _emit_headless(payload: dict[str, Any], output_format: str, stream: Headless
         print(payload["response"])
         if limit := payload.get("tool_round_limit_reached"):
             print(tool_limit_notice(limit), file=sys.stderr)
+        turn_id = payload.get("turn_id")
+        if payload.get("tool_stop") in TOOL_STALL_CONTINUATIONS and isinstance(turn_id, str):
+            try:
+                coordinate = uuid.UUID(turn_id).hex
+            except ValueError:
+                pass
+            else:
+                print(f"Saved tool results · wairu trace loops --turn {coordinate} --tree", file=sys.stderr)
     if invalid:
         return EXIT_INVALID_RESPONSE
     if payload.get("output_truncated"):

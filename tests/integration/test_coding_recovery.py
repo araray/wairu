@@ -511,8 +511,17 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": key, "type": "function", "function": {"name": name, "arguments": args},
             } for key, name, args in calls]}}
-        if repeat_case in {"mixed", "mixed-progress"}:
+        if repeat_case in {"mixed", "mixed-progress", "mixed-after-progress"}:
             progress = repeat_case == "mixed-progress"
+            if repeat_case == "mixed-after-progress":
+                if not feedback:
+                    return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "first-read", "type": "function", "function": {
+                            "name": "read_file_lines", "arguments": '{"path":"answer.py"}',
+                        },
+                    }]}}
+                assert feedback[0].tool_call_id == "first-read"
+                feedback = feedback[1:]
             if len(feedback) < 4:
                 assert any(tool.name == "read_file_lines" for tool in tools)
                 if progress and len(feedback) == 2:
@@ -1051,6 +1060,10 @@ print_cmd._create_llmcore = unexpected_provider
         inspection = inspect_trace_loops(turn_id=turn.id)
         assert inspection["stop"]["sequence"] == boundary["at"]
         assert [r["results"] for r in inspection["stop"]["rounds"]] == [r["results"] for r in boundary["rounds"]]
+        assert [r["attempt_at"] for r in inspection["stop"]["rounds"]] == [p["attempt_at"] for p in proposals]
+        resolution = inspection["stop"]["resolution"]
+        assert resolution["state"] == ("closed_locally" if local_close else "closed_after_model_attempt")
+        assert [row["at"] for row in resolution["model_attempts"]] == [row["at"] for row in synthesis]
         assert f"read_file_lines #{results[0]['at']} (failed)" in format_trace_loops(inspection)
     if cut == "before-tool-stall":
         trace = inspect_trace(workspace / "stall-resume.jsonl")
@@ -1278,6 +1291,40 @@ def test_mixed_round_preserves_tools_only_when_the_read_changes(workspace, case,
     expected = (0, None) if case == "mixed-progress" else (6, TOOL_MIXED_STALLED)
     assert (code, result.get("tool_stop")) == expected, (result, error)
     assert [call["ok"] for call in result["tool_calls"]] == [False, True] * 2
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+
+
+def test_mixed_stall_report_keeps_earlier_progress_outside_the_causal_rounds(workspace, monkeypatch):
+    from wairu.sessions.trace_explain import explain_trace_call
+    from wairu.sessions.trace_loops import format_trace_loops, inspect_trace_loops
+
+    (workspace / "repeat-failure").write_text("mixed-after-progress")
+    trace = workspace / "recovery.jsonl"
+    code, result, error = run_host(workspace, ["--record-turn", "-p", PROMPT, "--trace-file", str(trace)])
+    assert code == 6, (result, error)
+    with monkeypatch.context() as local:
+        local.chdir(workspace)
+        local.setenv("HOME", str(workspace))
+        report = inspect_trace_loops(path=trace)
+        previous = explain_trace_call(trace, "1")
+        cause = explain_trace_call(trace, "2")
+    stop = report["stop"]
+    assert stop["reason"] == "repeated_mixed_tool_round"
+    assert [row["step"] for row in stop["rounds"]] == [1, 2]
+    [first] = stop["earlier_progress"]["results"]
+    assert (first["step"], first["name"]) == (0, "read_file_lines")
+    assert stop["earlier_progress"]["count"] == 1
+    assert previous["journal"]["state"] == "verified" and previous["journal"]["related_stall_sequences"] == []
+    assert cause["journal"]["related_stall_sequences"] == [stop["sequence"]]
+    assert f"read_file_lines #{first['at']}" in format_trace_loops(report)
+    assert "answer.py" not in json.dumps(report)
+    replay = subprocess.run(
+        [str(Path(sys.executable).with_name("wairu")), "--config", "fixture.toml", "--resume-turn", result["turn_id"],
+         "--allowed-tools", "run_command,patch_file,read_file_lines"],
+        cwd=workspace, env={**os.environ, "HOME": str(workspace)}, capture_output=True, text=True, timeout=20,
+    )
+    assert replay.returncode == 6 and replay.stdout.strip() == result["response"], replay.stderr
+    assert f"wairu trace loops --turn {result['turn_id']} --tree" in replay.stderr
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
 
 

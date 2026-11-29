@@ -15,23 +15,19 @@ from wairu.sessions.tool_outcomes import format_tool_proposal_issue
 def _worker_outcome(journal, workspace, start):
     from wairu.sessions.swarm_timeline import (
         _request_admission,
-        replay_worker_turn,
-        swarm_batch_events,
-        swarm_reader,
-        swarm_worker_turns,
+        resolve_worker_tool_turn_in,
     )
 
     scope = start["worker"]
     turn_id, sequence, step = start["turn_id"], start["sequence"], start["step"]
     with journal.transaction() as db:
         db.execute("BEGIN")
-        owner = swarm_reader(journal, db, workspace, scope["batch"])
-        _, manifest, _, admissions = swarm_batch_events(db, owner, scope["member"])
-        [(member, origin, iteration, _, _, worker)] = swarm_worker_turns(
-            journal, db, owner, manifest, admissions, scope["member"], {}, turn_id=turn_id,
+        turn, admissions = resolve_worker_tool_turn_in(
+            journal, db, workspace, scope["batch"], turn_id, member=scope["member"],
         )
+        worker = turn.worker
         if (
-            (member, origin, iteration) != (scope["member"], scope["origin"], scope["iteration"])
+            (worker.origin, turn.iteration) != (scope["origin"], scope["iteration"])
             or sequence <= scope["after"]
         ):
             raise ValueError("The capture does not bind this worker attempt")
@@ -45,10 +41,6 @@ def _worker_outcome(journal, workspace, start):
         _request_admission(admissions, worker, body)
         if (body.get("step"), body.get("worker_generation")) != (step, scope["generation"]):
             raise ValueError("The worker attempt differs from the capture")
-        generation = max(
-            g for (m, g), admission in admissions.items() if m == member and admission.get("origin") == origin
-        )
-        turn = replay_worker_turn(worker, iteration, manifest, generation)
         return model_tool_outcome_in(db, turn, sequence, step, include_timing=True)
 
 

@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 
 from wairu.sessions.journal import UninitializedJournal, default_journal
+from wairu.sessions.tool_stall import tool_stall_steps
 from wairu.sessions.trace_context import PUBLIC_TOOLS
 from wairu.sessions.trace_export import SHAREABLE_HTTP_SCHEMA, SHAREABLE_SCHEMA, read_trace_report
 from wairu.sessions.trace_follow import open_capture
@@ -169,11 +170,8 @@ def _journal_call(report, proposition, links, *, journal, workspace):
     for entry in entries.values():
         if entry["kind"] != "tools.stalled" or "step" not in entry:
             continue
-        if length := entry.get("cycle_length"):
-            distance = 2 * length - 1
-        else:
-            distance = 2 if entry.get("stall_reason") else 1
-        if 0 <= entry["step"] - proposal["step"] <= distance:
+        stop = {"step": entry["step"], "reason": entry.get("stall_reason"), "cycle_length": entry.get("cycle_length")}
+        if proposal["step"] in tool_stall_steps(stop):
             stalls.append(entry["sequence"])
     return {"state": "verified", "proposal": proposal, "events": events, "disposition": _disposition(events),
             "journal_tail": tail, "turn_state": turn_state, "related_stall_sequences": stalls}

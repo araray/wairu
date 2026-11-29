@@ -252,25 +252,32 @@ def replay_worker_turn(worker, iteration, manifest, generation):
     ).turn(iteration)
 
 
+def resolve_worker_tool_turn_in(journal, db, workspace, batch, turn_id, *, member=None):
+    owner = swarm_reader(journal, db, workspace, batch)
+    _, manifest, _, starts = swarm_batch_events(db, owner, member)
+    turns = swarm_worker_turns(journal, db, owner, manifest, starts, member, {}, turn_id=turn_id)
+    if not turns:
+        raise ToolReceiptNotFound("No matching recorded worker turn in this swarm.")
+    [(ordinal, origin, iteration, _, _, worker)] = turns
+    generation = max(g for (m, g), start in starts.items() if m == ordinal and start.get("origin") == origin)
+    return replay_worker_turn(worker, iteration, manifest, generation), starts
+
+
 def read_swarm_tool_receipt(journal, workspace, batch, turn_id, sequence, *, output=False, offset=0, limit=TOOL_OUTPUT_PAGE):
     """Read a worker's exact native tool result in its original batch."""
     batch, turn_id = UUID(batch).hex, UUID(turn_id).hex
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            owner = swarm_reader(journal, db, workspace, batch)
-            _, manifest, _, starts = swarm_batch_events(db, owner, None)
-            turns = swarm_worker_turns(journal, db, owner, manifest, starts, None, {}, turn_id=turn_id)
-            if not turns:
-                raise ToolReceiptNotFound("No matching recorded worker turn in this swarm.")
-            [(member, origin, iteration, _, _, worker)] = turns
-            generation = max(g for (m, g), start in starts.items() if m == member and start.get("origin") == origin)
-            turn = replay_worker_turn(worker, iteration, manifest, generation)
+            turn, starts = resolve_worker_tool_turn_in(journal, db, workspace, batch, turn_id)
+            worker = turn.worker
             result = read_tool_receipt_in(db, turn, sequence, output=output, offset=offset, limit=limit)
             for row in db.execute("SELECT body FROM events WHERE stream=? AND kind='attempt.started' AND seq<=?",
                                   (turn_id, sequence)):
                 _request_admission(starts, worker, json.loads(row["body"]))
-            return {**result, "worker": {"batch": batch, "member": member, "origin": origin, "iteration": iteration}}
+            return {**result, "worker": {
+                "batch": batch, "member": worker.member, "origin": worker.origin, "iteration": turn.iteration,
+            }}
     except (FileNotFoundError, UninitializedJournal):
         raise ToolReceiptNotFound("No recorded swarm journal in this workspace.") from None
 

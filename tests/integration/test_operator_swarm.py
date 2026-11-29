@@ -450,6 +450,27 @@ def test_operator_swarm_uses_one_named_key_and_indexes_worker_transports(tmp_pat
         assert call["tool"] == "read_file_lines" and call["state"] == "succeeded"
         assert call["receipts"]["effect_start"] < call["receipts"]["result"]
         assert b"Alpha source" not in output and b"alpha.txt" not in output
+        for selector in ([str(capture)], ["--turn", start["turn_id"]]):
+            code, expired, output, error = replacement.invoke(
+                entry, ["trace", "loops", *selector], env, workspace, 35,
+            )
+            assert code == 0 and not expired, error
+            loops = json.loads(output)
+            assert loops["worker"]["batch"] == batch["batch_id"] and loops["turn_id"] == start["turn_id"]
+            assert loops["coverage"]["settled"] == 1 and loops["stop"] is None
+            assert b"Alpha source" not in output and b"alpha.txt" not in output
+        code, expired, _, error = replacement.invoke(
+            entry, ["trace", "loops", str(capture)], env, tmp_path, 35,
+        )
+        assert code == 2 and not expired and b"No recorded turn in this workspace" in error
+        from wairu.sessions.trace import TraceRecorder
+
+        unscoped = tmp_path / "unscoped.jsonl"
+        TraceRecorder(unscoped, turn_id=start["turn_id"]).close(0)
+        code, expired, _, error = replacement.invoke(
+            entry, ["trace", "loops", str(unscoped)], env, workspace, 35,
+        )
+        assert code == 2 and not expired and b"Worker capture is missing its swarm scope" in error
         original = config.read_text()
         before = len(auth)
         config.write_text(original.replace("/selected/v1", "/changed/v1"))

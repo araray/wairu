@@ -4213,7 +4213,8 @@ metadata and omits raw schemas, extension names, and fingerprint values.
 
 Run `/trace loops` in AVUI or the classic terminal to inspect the pending or
 most recent recorded turn in your conversation. Supply `--turn TURN_ID` or a
-private coding-turn capture to inspect another turn from this workspace.
+private capture to inspect a foreground turn or swarm worker in its
+original workspace. Worker turn IDs appear in the swarm timeline.
 
 ```sh
 wairu trace loops --turn TURN_ID --tree
@@ -4222,9 +4223,13 @@ wairu trace loops capture.jsonl
 
 The report verifies the turn's journal receipts, so it covers recorded work
 across restarts and works without a capture file. A saved stop lists the
-proposal and result receipts for the rounds that caused it. These receipts
-also appear in `wairu turn watch TURN_ID --json` and recorded headless JSONL. The
-following synthesis request points to the stop through `tool_stall_at`. For advisory
+model starts, proposals, and result receipts for the rounds that caused it.
+It also lists earlier successful results and the exact closure, including
+any model attempts recorded after the stop. The text view gives a
+`turn receipt` or `swarm receipt` command to open a saved result.
+These receipts also appear in `wairu turn watch TURN_ID --json` and recorded
+headless JSONL. A recorded synthesis request points to the stop through
+`tool_stall_at`. For advisory
 patterns, it reports equal tool inputs and outcomes across at least three
 model steps within 20 proposals. Steering and a missing tool result start a
 new window. Completed shell commands compare by their outcome without local
@@ -4232,7 +4237,8 @@ job IDs or elapsed time. An equal outcome can be a valid recheck. Inspect the
 cited steps and result sequences with `/trace timeline --turn TURN_ID`.
 
 JSON is the shell default. Both forms show coverage and omit tool arguments,
-result bodies, extension names and equality fingerprints.
+result bodies, extension names and equality fingerprints. A recorded
+headless text run prints the inspection command on stderr when it stops.
 
 ### Save private notes and reopen their trace checkpoint
 
