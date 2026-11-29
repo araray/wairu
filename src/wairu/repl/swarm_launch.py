@@ -183,7 +183,7 @@ def _request_id(value):
 
 
 def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential_session=None) -> str:
-    usage = 'Use /swarm follow WORKER "INSTRUCTION" [--verification RUN_ID] [--request-id UUID].'
+    usage = 'Use /swarm follow WORKER "INSTRUCTION" [--verification RUN_ID [--recheck]] [--request-id UUID].'
     fields = shlex.split(arguments)
     jobs = ProcessJobs(default_journal(), Path.cwd(), owner)
     if not fields or fields[0] == "--before":
@@ -193,15 +193,22 @@ def follow_operator_swarm(arguments: str, *, owner: str, config_path, credential
                 raise ValueError("Use /swarm follow [--before CURSOR].")
             before = int(fields[1])
         return _format_saved_reviewers(saved_reviewer_page(jobs, before=before))
-    if len(fields) not in (2, 4, 6):
+    if len(fields) < 2:
         raise ValueError(usage)
-    options = dict(zip(fields[2::2], fields[3::2], strict=True))
-    if len(options) != (len(fields) - 2) // 2 or options.keys() - {"--verification", "--request-id"}:
-        raise ValueError(usage)
+    options = {}
+    arguments = iter(fields[2:])
+    for option in arguments:
+        if option in options or option not in {"--verification", "--request-id", "--recheck"}:
+            raise ValueError(usage)
+        value = True if option == "--recheck" else next(arguments, None)
+        if value is None or (isinstance(value, str) and value.startswith("--")):
+            raise ValueError(usage)
+        options[option] = value
     request = _request_id(options.get("--request-id"))
     return _format_launch(queue_swarm_follow(jobs, *fields[:2], request, config_path=config_path,
                                              credential_session=credential_session,
-                                             verification=options.get("--verification")))
+                                             verification=options.get("--verification"),
+                                             recheck=options.get("--recheck", False)))
 
 
 def _format_saved_reviewers(page):
@@ -542,12 +549,12 @@ class OperatorSwarmLaunch:
         self.continued, self.reviewed_sources, self.budget = continued, submission.source_pins, budget
         self.inherited_code_index = index
 
-    def submit_verified_follow_up(self, reviewer, pin, instruction):
+    def submit_verified_follow_up(self, reviewer, pin, instruction, *, recheck=False):
         jobs = ProcessJobs(default_journal(), self.workspace, self.owner)
         receipt = queue_swarm_follow(
             jobs, reviewer.pin["agent_id"], instruction, self.request, config_path=self.config_path,
             credential_session=self.session, verification=pin["run"], expected_pin=reviewer.pin,
-            expected_verification=pin,
+            expected_verification=pin, recheck=recheck,
         )
         return SwarmLaunchReceipt(receipt["batch_id"], receipt.get("job_id"), receipt["budget_id"])
 

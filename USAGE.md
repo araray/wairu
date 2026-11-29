@@ -7886,9 +7886,11 @@ run `worktree verify-profile` for the exact commit you intend to review.
 
 In AVUI, open `/swarm watch BATCH`, select the writer, and press `o` for its
 result. Press `F` for **Failed checks**. Choose a check, preview the output,
-and enter the repair instruction. Enter queues the follow-up on the
-original worker. You can also type `/swarm follow WORKER "INSTRUCTION"
---verification RUN_ID` in the terminal.
+and write the repair instruction. Press `F4` in the preview to toggle the
+selected local check after edits. Enter queues the follow-up on the original
+worker. The typed equivalent is `/swarm follow WORKER "INSTRUCTION"
+--verification RUN_ID --recheck`. Omit `--recheck` to send the original
+diagnostics alone.
 
 #### Ask a model council to review a worktree
 

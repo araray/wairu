@@ -44,6 +44,7 @@ class SwarmLaunchView(Stack):
         self.saved_selected_reviewers = {}
         self.failed_checks = ()
         self.selected_failure = None
+        self.recheck_after_edit = False
         self.model_overrides = {}
         self.saved_model_routes: dict[str | None, StartupRoute] = {}
         self.role_overrides = {}
@@ -101,13 +102,15 @@ class SwarmLaunchView(Stack):
         )
         self.follow_editor.set_submission_handler(self._submit_follow)
         self.follow_source, self.follow_status = Label(""), Label("")
+        self.follow_check_policy = Label("")
         self.follow_summary = TextView(WidgetConfig("review-prior-finding", focusable=True, tab_index=2))
         self.follow_summary.set_wrap(TextWrap.WORD)
         self.follow_summary.set_selectable(True)
         self.follow_panel = Stack(
-            self.follow_source, self.follow_summary, self.follow_editor, self.follow_status, id="review-follow-editor",
+            self.follow_source, self.follow_summary, self.follow_check_policy, self.follow_editor, self.follow_status,
+            id="review-follow-editor",
         )
-        self.follow_panel.set_tracks([Length.cells(1), Length.cells(6), Length.fill(), Length.cells(1)])
+        self.follow_panel.set_tracks([Length.cells(1), Length.cells(6), Length.cells(0), Length.fill(), Length.cells(1)])
         self.follow_panel.set_visibility(Visibility.HIDDEN)
         self.worktree_editor = AgentComposer(
             WidgetConfig("review-worktree-input", focusable=True, tab_index=1),
@@ -449,6 +452,7 @@ class SwarmLaunchView(Stack):
     def _show_failed_checks(self):
         self.saved_index = None
         self.selected_failure = None
+        self.recheck_after_edit = False
         self._show_options("Failed checks for the committed writer result", "Enter previews check · Esc result",
                            [f"{pin['check']} · exit {data['exit_code']} · receipt {pin['seq']}"
                             for pin, data in self.failed_checks])
@@ -487,6 +491,10 @@ class SwarmLaunchView(Stack):
             self.roster_hint.set_text("Open the source page to edit · Delete removes this selection")
             return
         self.saved_index = index
+        self.follow_panel.set_tracks([
+            Length.cells(1), Length.cells(6), Length.cells(int(self.selected_failure is not None)),
+            Length.fill(), Length.cells(1),
+        ])
         if self.selected_failure is not None:
             pin, evidence = self.selected_failure
             self.follow_source.set_text(f"Repair {pin['check']} · exit {evidence['exit_code']} · {pin['head'][:12]}")
@@ -494,6 +502,7 @@ class SwarmLaunchView(Stack):
                       for name in ("stderr", "stdout") if name in evidence]
             self.follow_summary.set_text(plain_output("\n\n".join(output) or "The check produced no diagnostic output."))
             self.follow_status.set_text("Enter sends check and instruction · Tab scrolls output · Esc checks")
+            self._update_recheck_label()
         else:
             self.follow_source.set_text(plain_output(f"Follow up · {' '.join(reviewer.item.split())[:90]}"))
             self.follow_summary.set_text(plain_output(reviewer.summary or "No summary was recorded."))
@@ -502,6 +511,12 @@ class SwarmLaunchView(Stack):
         self.follow_summary.scroll_to_line(0)
         self.follow_editor.set_text(self.launch.continued.get(worker, ""))
         self._show_page(self.follow_panel, self.follow_editor)
+
+    def _update_recheck_label(self):
+        self.follow_check_policy.set_text(
+            "Recheck on · Runs selected check after edits under your account · F4 turns off"
+            if self.recheck_after_edit else "Recheck off · F4 enables the selected local check after edits"
+        )
 
     def _submit_follow(self, draft, done):
         if self.task is not None:
@@ -519,7 +534,7 @@ class SwarmLaunchView(Stack):
         try:
             if self.selected_failure is not None:
                 receipt = await asyncio.to_thread(self.launch.submit_verified_follow_up, reviewer,
-                                                  self.selected_failure[0], instruction)
+                                                  self.selected_failure[0], instruction, recheck=self.recheck_after_edit)
             else:
                 await asyncio.to_thread(self.launch.select_reviewer, reviewer, instruction)
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -863,6 +878,11 @@ class SwarmLaunchView(Stack):
               or self.budget_choices is not None or self.index_choices is not None):
             return
         elif self.saved_index is not None:
+            if key != "F4" or self.selected_failure is None or self.task is not None:
+                return
+            self.recheck_after_edit = not self.recheck_after_edit
+            action = self._update_recheck_label
+        elif self.failed_checks:
             return
         elif self.saved_reviewers is not None:
             if (key == "Delete" and self.task is None and self.saved_index is None

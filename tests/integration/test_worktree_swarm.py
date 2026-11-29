@@ -186,6 +186,7 @@ def test_operator_launch_recovers_and_continues_an_isolated_writer(tmp_path, lau
 def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatch, surface):
     from benchmarks import replacement as fixture
 
+    recheck = surface.startswith("recheck-") or surface == "avui"
     origin, checkout = tmp_path / "origin", tmp_path / "writer"
     origin.mkdir()
     (origin / "source.txt").write_text("original\n")
@@ -251,10 +252,10 @@ def test_operator_writer_follow_attaches_a_verified_failure(tmp_path, monkeypatc
                                              "new_string": "still broken" if surface == "recheck-failed" else "verified",
                                              "expected_revision": json.loads(pair[-1][1])["revision"]}
             assert step == 5
-            if surface.startswith("recheck-"):
+            if recheck:
                 pair = fixture.native_feedback(messages, "fix")
                 self.draft = json.loads(pair[-1][1])["draft_check"]
-                assert self.draft["check"] == "candidate"
+                assert self.draft["check"] == ("second_check" if surface == "avui" else "candidate")
                 if surface == "recheck-failed":
                     assert self.draft["state"] == "failed" and self.draft["exit_code"] == 9
                     assert "[REDACTED]" in self.draft["stderr"] and self.draft["stdout_truncated"]
@@ -382,27 +383,43 @@ main()
                 peer.send(b"\x1b[B\r")
                 peer.terminal(b"Repair second_check")
                 peer.terminal(b"[REDACTED]")
+                peer.terminal(b"Recheck off")
                 peer.terminal(b"sends check and instruction")
+                peer.send(b"Repair the failed check")
+                peer.send(b"\x1bOS")
+                peer.terminal(b"Runs selected check after edits")
                 assert not jobs.list() and len(script.requests) == 3
-                peer.send(b"Repair the failed check\r")
+                checks_before_submit = len(checks.read_text().splitlines())
+                peer.send(b"\r")
                 peer.terminal(b"Follow-up queued")
                 [job] = jobs.list()
                 with jobs.journal.transaction() as db:
                     argv = json.loads(db.execute("SELECT argv FROM local_jobs WHERE id=?", (job["id"],)).fetchone()[0])
+                assert "--local-recheck" in argv
+                assert f"--local-verification={script.selection}" in argv
                 request = next(arg.split("=", 1)[1] for arg in argv if arg.startswith("--request-id="))
             deadline = time.monotonic() + 40
             while jobs.inspect(job["id"])["state"] in {"queued", "running"}:
                 assert time.monotonic() < deadline
                 time.sleep(0.05)
             fixed = run("swarm", "status", job["swarm_batch"])
-            command = (*follow, "--verification", script.selection, "--request-id", request)
+            assert len(checks.read_text().splitlines()) == checks_before_submit + 1
+            command = (*follow, "--verification", script.selection, "--recheck", "--request-id", request)
+            with Peer(terminal, env, origin, 45, tmp_path / "verify-follow-replay.log") as peer:
+                peer.terminal(b"Enter sends")
+                peer.send(f'/swarm follow {agent} "Repair the failed check" --recheck\r'.encode())
+                peer.terminal(b"--recheck requires --verification")
+                peer.send(f'/swarm follow {agent} "Repair the failed check" --verification {script.selection} '
+                          f'--request-id {request} --recheck\r'.encode())
+                peer.terminal(b"is already admitted")
+            assert len(jobs.list()) == 1 and len(script.requests) == 6
         assert fixed["members"][0]["agent_id"] == agent
         assert fixed["verification_feedback"]["head"] == head and fixed["verification_feedback"]["run"] == script.selection
         assert secret not in json.dumps(fixed) and "The committed text should be verified" not in json.dumps(fixed)
         timeline = run("swarm", "timeline", fixed["batch_id"], "--member", "1")
         assert timeline["batch_events"][0]["verification_feedback"] == fixed["verification_feedback"]
         assert secret not in json.dumps(timeline) and "The committed text should be verified" not in json.dumps(timeline)
-        if surface.startswith("recheck-"):
+        if recheck:
             [check] = [entry["draft_check"] for entry in timeline["worker_events"] if "draft_check" in entry]
             assert check == {key: script.draft[key] for key in ("check", "state", "run", "draft_commit")}
         if surface == "recheck-failed":
