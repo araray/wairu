@@ -20,7 +20,7 @@ from benchmarks.chess_observations import report_trial
 from tests.integration.test_openrouter_stream_recovery import MODEL, configure, stream_response
 from tests.unit.test_grimoire_runtime import _scaffold_user_repo, _write_spell
 from wairu.sessions.headless_prompt import BASE_SPELL, CONTINUATION_SPELL, HEADLESS_PROMPT_EVENT
-from wairu.sessions.journal import SessionJournal, UninitializedJournal
+from wairu.sessions.journal import SessionJournal, UninitializedJournal, journal_elapsed_us
 from wairu.sessions.turn_pausing import EXIT_HEADLESS_PAUSED, pause_receipt_in
 
 
@@ -53,6 +53,7 @@ def test_installed_headless_pause_parks_a_native_job_wait(tmp_path, monkeypatch)
     monkeypatch.setattr(replacement, "completion", partial(stream_response, fault=None))
     workspace = tmp_path / "checkout"
     replacement.seed(workspace)
+    wait_seconds = 10
     release = workspace / "release-background"
     (workspace / "background.py").write_text(
         "from pathlib import Path\nfrom time import monotonic, sleep\n"
@@ -77,7 +78,7 @@ def test_installed_headless_pause_parks_a_native_job_wait(tmp_path, monkeypatch)
             if len(self.requests) == 2:
                 exchange = replacement.native_feedback(body["messages"], "background")
                 self.job = json.loads(exchange[1][1])["job_id"]
-                return "wait", "wait_jobs", {"job_ids": [self.job], "wait_seconds": 10}
+                return "wait", "wait_jobs", {"job_ids": [self.job], "wait_seconds": wait_seconds}
             if len(self.requests) == 3:
                 exchange = replacement.native_feedback(body["messages"], "wait")
                 if len(exchange) != 2:
@@ -133,12 +134,16 @@ def test_installed_headless_pause_parks_a_native_job_wait(tmp_path, monkeypatch)
 
                 time.sleep(max(0, job_deadline - time.time()) + .05)
                 resumed = subprocess.run([*base, *options, "--resume-turn", turn_id], cwd=workspace, env=env,
-                                         capture_output=True, text=True, timeout=6)
+                                         capture_output=True, text=True, timeout=20)
                 assert resumed.returncode == 0, (resumed.stderr, script.failures)
                 final = json.loads(resumed.stdout.splitlines()[-1])
                 assert final["result"]["response"] == "The background job is still running."
                 history = list(journal.replay(str(workspace), "coding", turn_id))
                 assert [row for row in history if row["kind"] == "effect.started" and row["body"]["call_id"] == "wait"] == [wait]
+                [admitted] = [row for row in history if row["kind"] == "turn.resumed"]
+                [settled] = [row for row in history if row["kind"] == "tool.result" and row["body"]["result"]["call_id"] == "wait"]
+                resumed_wait = journal_elapsed_us(admitted["at"], settled["at"])
+                assert resumed_wait is not None and resumed_wait < wait_seconds * 1_000_000
                 assert len(jobs.list()) == 1 and len(script.requests) == 3 and not script.failures
             finally:
                 release.touch()
