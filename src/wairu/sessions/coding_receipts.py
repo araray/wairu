@@ -106,10 +106,11 @@ from wairu.sessions.tool_outcomes import (
     ORDERED_READ_CYCLE_POLICY, ORDER_INDEPENDENT_READ_POLICY, REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_MIXED_STALLED, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
     TOOL_REJECTED, TOOL_STALLED, UNCHANGED_READ_TOOL_FAILURE_POLICY, local_read_round, repeated_local_reads,
-    TOOL_SYNTHESIS_EMPTY, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
+    TOOL_SYNTHESIS_EMPTY, WORKER_SYNTHESIS_POLICIES,
     compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
     max_output_tokens_from_config, mixed_failed_tool_round, output_limited_answer, shell_result_summary, stalled_tool_response,
     successful_shell_feedback, tool_error_summary, tool_failure, tool_outcome_ok, valid_tool_proposal_issue,
+    worker_synthesis_signal,
 )
 from wairu.sessions.tool_routes import ToolRoute
 from wairu.sessions.turn_pausing import PAUSE_FENCED, require_no_pause
@@ -577,7 +578,7 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Invalid headless tool stall policy")
             if "tool_limit_synthesis" in body:
                 policy = body["tool_limit_synthesis"]
-                supported = (WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,) if self.stream_category == "swarm-turn" else (
+                supported = WORKER_SYNTHESIS_POLICIES if self.stream_category == "swarm-turn" else (
                     TOOL_LIMIT_SYNTHESIS_POLICIES if self.stream_category == "coding" else ()
                 )
                 if type(policy) is not int or policy not in supported:
@@ -2690,7 +2691,7 @@ class CodingReceipts(JournalWriter):
     @property
     def empty_synthesis_limit(self) -> int | None:
         policy = self.opened.get("tool_limit_synthesis")
-        if self.response_schema is None and policy in (TOOL_LIMIT_SYNTHESIS_POLICY, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY):
+        if self.response_schema is None and policy in (TOOL_LIMIT_SYNTHESIS_POLICY, *WORKER_SYNTHESIS_POLICIES):
             return self.tool_round_limit_reached
         return None
 
@@ -2709,7 +2710,7 @@ class CodingReceipts(JournalWriter):
         for number, step in self.steps.items():
             if prompt := final_redraft_prompt(
                 step, output_redraft=output_redraft, empty_limit=empty_limit,
-                worker=self.opened.get("tool_limit_synthesis") == WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
+                worker_signal=worker_synthesis_signal(self.opened.get("tool_limit_synthesis")),
             ):
                 return number + 1, prompt
         return None

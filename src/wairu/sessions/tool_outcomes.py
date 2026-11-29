@@ -38,6 +38,8 @@ LEGACY_TOOL_LIMIT_SYNTHESIS_POLICY = 1
 TOOL_LIMIT_SYNTHESIS_POLICY = 2
 TOOL_LIMIT_SYNTHESIS_POLICIES = (LEGACY_TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_LIMIT_SYNTHESIS_POLICY)
 WORKER_TOOL_LIMIT_SYNTHESIS_POLICY = 3
+CONTINUABLE_WORKER_SYNTHESIS_POLICY = 4
+WORKER_SYNTHESIS_POLICIES = (WORKER_TOOL_LIMIT_SYNTHESIS_POLICY, CONTINUABLE_WORKER_SYNTHESIS_POLICY)
 HOST_TOOL_REJECTION = "host_validation"
 _TOOL_PROPOSAL_ISSUES = {
     "exclusive_tool": "must run alone in its own tool round",
@@ -92,6 +94,12 @@ EMPTY_SYNTHESIS_REDRAFT = (
 WORKER_SYNTHESIS_SIGNAL = (
     f"Give the report as visible text. Finish with {GOAL_COMPLETE} if the assignment is complete. "
     f"If blocked, give the findings so far and finish with {NEEDS_ESCALATION}: <reason>."
+)
+CONTINUABLE_WORKER_SYNTHESIS_SIGNAL = (
+    f"Give the report as visible text. Finish with {GOAL_COMPLETE} if the assignment is complete. "
+    "This tool limit applies only to the current iteration. If further tool work can finish the assignment, "
+    "state what remains and the next useful action, then end without a completion or escalation signal. "
+    f"Use {NEEDS_ESCALATION}: <reason> only for a blocker that another iteration cannot resolve."
 )
 EMPTY_SYNTHESIS_NOTICE = "The model returned no final text after the tool round limit. Saved tool results are available."
 OUTPUT_LIMIT_REDRAFT_POLICY = 1
@@ -181,11 +189,20 @@ def empty_tool_synthesis(step: dict, limit: int | None) -> bool:
             and not step.get("tool_rejection"))
 
 
-def final_redraft_prompt(step: dict, *, output_redraft: bool, empty_limit: int | None, worker=False) -> str | None:
+def worker_synthesis_signal(policy: int | None) -> str | None:
+    if policy == CONTINUABLE_WORKER_SYNTHESIS_POLICY:
+        return CONTINUABLE_WORKER_SYNTHESIS_SIGNAL
+    if policy == WORKER_TOOL_LIMIT_SYNTHESIS_POLICY:
+        return WORKER_SYNTHESIS_SIGNAL
+    return None
+
+
+def final_redraft_prompt(step: dict, *, output_redraft: bool, empty_limit: int | None,
+                         worker_signal: str | None = None) -> str | None:
     if output_redraft and output_limited_answer(step):
         return OUTPUT_LIMIT_REDRAFT
     if empty_tool_synthesis(step, empty_limit):
-        return f"{EMPTY_SYNTHESIS_REDRAFT} {WORKER_SYNTHESIS_SIGNAL}" if worker else EMPTY_SYNTHESIS_REDRAFT
+        return f"{EMPTY_SYNTHESIS_REDRAFT} {worker_signal}" if worker_signal else EMPTY_SYNTHESIS_REDRAFT
     return None
 
 

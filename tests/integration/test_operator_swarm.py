@@ -911,7 +911,7 @@ def test_streaming_worker_recovers_compacted_continuation_at_tool_limit(tmp_path
         (workspace / f"source-{number}.txt").write_text(f"{number} {old_line}\n")
     (workspace / "pending.txt").write_text("Final source agrees.\n")
     assignment = "Verify the six sources and check whether the final source agrees."
-    report = "Checked the six sources. Verify pending.txt before concluding."
+    report = "Checked the six sources. Verify pending.txt before concluding.\n\nNEEDS_ESCALATION"
 
     class Review(DirectReviews):
         def answer(self, body):
@@ -926,6 +926,8 @@ def test_streaming_worker_recovers_compacted_continuation_at_tool_limit(tmp_path
                 return f"read-{step}", "read_file_lines", {"path": f"source-{step}.txt", "limit": 1}
             if step == 6:
                 assert not body.get("tools")
+                assert "This tool limit applies only to the current iteration" in messages[-1]["content"]
+                assert "end without a completion or escalation signal" in messages[-1]["content"]
                 return report
             if step == 7:
                 assert body.get("tools")
@@ -994,12 +996,14 @@ main()
         assert next(row["body"]["pressure_sequence"] for row in rows if row["kind"] == "attempt.started") == cut["seq"]
 
 
-@pytest.mark.parametrize(("guarded", "answer"), [
-    (False, "Verified six independent source files. GOAL_COMPLETE"),
-    (False, ""),
-    (True, "Verified six independent source files. GOAL_COMPLETE"),
-], ids=["buffered", "empty-again", "guarded"])
-def test_worker_redrafts_an_empty_tools_disabled_reply_after_restart(tmp_path, guarded, answer):
+@pytest.mark.parametrize(("guarded", "answer", "iterations"), [
+    (False, "Verified six independent source files. GOAL_COMPLETE", 1),
+    (False, "", 1),
+    (True, "Verified six independent source files. GOAL_COMPLETE", 1),
+    (False, "Verified six independent source files. GOAL_COMPLETE", 2),
+    (False, "NEEDS_ESCALATION: The operator must supply an external input.", 2),
+], ids=["buffered", "empty-again", "guarded", "can-continue", "external-blocker"])
+def test_worker_redrafts_an_empty_tools_disabled_reply_after_restart(tmp_path, guarded, answer, iterations):
     from benchmarks import replacement
 
     from wairu.sessions.swarm_recovery_view import read_swarm_recovery
@@ -1027,6 +1031,7 @@ def test_worker_redrafts_an_empty_tools_disabled_reply_after_restart(tmp_path, g
             assert not body.get("tools")
             prompt = messages[-1]["content"]
             assert "GOAL_COMPLETE" in prompt and "NEEDS_ESCALATION" in prompt
+            assert ("This tool limit applies only to the current iteration" in prompt) == (iterations == 2)
             if step == 6:
                 assert "Tools are disabled for this answer" in prompt
                 return ""
@@ -1052,7 +1057,7 @@ main()
     with replacement.serve(script) as endpoint:
         env, flags = replacement.configure("wairu", tmp_path, endpoint)
         profile = Path(flags[1])
-        profile.write_text(profile.read_text() + "\n[wairu.subagents]\nmax_iterations_per_child=1\n")
+        profile.write_text(profile.read_text() + f"\n[wairu.subagents]\nmax_iterations_per_child={iterations}\n")
         common = [*flags[:2], "swarm"]
         budget = []
         if guarded:
@@ -1078,13 +1083,15 @@ main()
         code, expired, output, error = replacement.invoke(
             entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1"], env, workspace, 45,
         )
-        assert code == (0 if answer else 1) and not expired, (error, script.failures, output)
+        complete = answer.endswith(" GOAL_COMPLETE")
+        assert code == (0 if complete else 1) and not expired, (error, script.failures, output)
         assert len(script.requests) == 8 and not script.failures
         [member] = json.loads(output)["members"]
-        assert member["state"] == ("completed" if answer else "failed")
+        assert member["state"] == ("completed" if complete else "failed")
         assert member["result"]["iterations"] == 1
         assert member["result"]["summary"] == (answer.removesuffix(" GOAL_COMPLETE") if answer else EMPTY_SYNTHESIS_NOTICE)
-        assert member["result"].get("error") == (None if answer else TOOL_SYNTHESIS_EMPTY)
+        expected_error = None if complete else "subagent requested escalation" if answer else TOOL_SYNTHESIS_EMPTY
+        assert member["result"].get("error") == expected_error
         rows = list(journal.replay(str(workspace), "swarm-turn", turn["id"]))
         assert sum(row["kind"] == "tool.result" for row in rows) == 6
         assert rows[-1]["body"]["tool_round_limit_reached"] == 6

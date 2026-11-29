@@ -201,8 +201,6 @@ from wairu.sessions.tool_outcomes import (
     TOOL_STALLED,
     TOOL_STALL_CONTINUATIONS,
     TOOL_SYNTHESIS_EMPTY,
-    WORKER_SYNTHESIS_SIGNAL,
-    WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
     TYPED_HOST_TOOL_VALIDATION_POLICY,
     compact_search_feedback,
     empty_tool_synthesis,
@@ -216,6 +214,7 @@ from wairu.sessions.tool_outcomes import (
     shell_detached,
     shell_exit_details,
     stalled_tool_response,
+    worker_synthesis_signal,
     successful_shell_feedback,
     tool_effect_ok,
     tool_error_summary,
@@ -2577,10 +2576,10 @@ class ToolDispatcher:
             max_tool_rounds = self.max_tool_rounds
         synthesis_policy = (receipts.opened.get("tool_limit_synthesis") if receipts else
                             TOOL_LIMIT_SYNTHESIS_POLICY if self._tool_limit_synthesis else None)
-        worker_synthesis = synthesis_policy == WORKER_TOOL_LIMIT_SYNTHESIS_POLICY
-        limit_synthesis = self.coding_loop and (worker_synthesis or synthesis_policy in TOOL_LIMIT_SYNTHESIS_POLICIES)
+        worker_signal = worker_synthesis_signal(synthesis_policy)
+        limit_synthesis = self.coding_loop and (worker_signal is not None or synthesis_policy in TOOL_LIMIT_SYNTHESIS_POLICIES)
         repair_empty = limit_synthesis and response_schema is None and (
-            worker_synthesis or synthesis_policy == TOOL_LIMIT_SYNTHESIS_POLICY
+            worker_signal is not None or synthesis_policy == TOOL_LIMIT_SYNTHESIS_POLICY
         )
         limit_reached = receipts.tool_round_limit_reached if receipts and limit_synthesis else None
         output_limit = receipts.opened.get("max_output_tokens") if receipts else None
@@ -3374,7 +3373,7 @@ class ToolDispatcher:
                          "tool_round_rejected": rejected_round, "tool_rejection": tool_rejection}
             empty_limit = limit_reached if repair_empty else None
             redraft = final_redraft_prompt(
-                candidate, output_redraft=output_redraft, empty_limit=empty_limit, worker=worker_synthesis,
+                candidate, output_redraft=output_redraft, empty_limit=empty_limit, worker_signal=worker_signal,
             )
             needs_check = (check_tool is not None and check_step in (None, _round + 1) and not tool_calls
                            and not rejected_round and not tool_stall and not redraft and not tool_rejection
@@ -3700,8 +3699,8 @@ class ToolDispatcher:
                 continuation = TOOL_STALL_CONTINUATIONS[tool_stall.get("reason", TOOL_STALLED)]
             elif limit_reached:
                 continuation = TOOL_LIMIT_SYNTHESIS
-                if worker_synthesis:
-                    continuation = f"{continuation} {WORKER_SYNTHESIS_SIGNAL}"
+                if worker_signal:
+                    continuation = f"{continuation} {worker_signal}"
             results_text = format_tool_results_as_message(
                 round_results, continuation=continuation, include_error_code=include_error_code,
             )

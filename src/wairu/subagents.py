@@ -56,6 +56,7 @@ from wairu.sessions.signals import (
     NEEDS_ESCALATION as _ESCALATE_MARKER,
 )
 from wairu.sessions.signals import (
+    parse_control_signal,
     token_regex as _token_regex,
 )
 from wairu.sessions.spending import BudgetGuard
@@ -66,6 +67,7 @@ from wairu.sessions.swarm_routes import MemberRoute, RouteEvidenceError, RoutedW
 from wairu.sessions.swarm_scheduling import MemberSchedule, ScheduleDeadline
 from wairu.sessions.swarm_streams import RecordedWorker
 from wairu.sessions.tool_dispatch import ToolDispatcher, ToolTurnResult
+from wairu.sessions.tool_outcomes import CONTINUABLE_WORKER_SYNTHESIS_POLICY
 
 logger = logging.getLogger(__name__)
 
@@ -622,9 +624,10 @@ class SubagentRunner:
 
             peers = self._inbox.peers if self._inbox else None
             last_peer_receipt = peers.last_receipt if peers else None
+            synthesis_policy = None
             try:
                 if self._recorded_worker:
-                    turn, worker_output = await self._run_recorded_worker_turn(
+                    turn, worker_output, synthesis_policy = await self._run_recorded_worker_turn(
                         dispatcher, turns, message, instruction, worker_output, prefix=prefix,
                     )
                 else:
@@ -688,7 +691,11 @@ class SubagentRunner:
                 if turn.tool_stop in TOOL_STALL_CONTINUATIONS:
                     result.stall_output_pin = worker_output
                 break
-            if required_reads and _COMPLETE_RE.search(text):
+            complete = bool(_COMPLETE_RE.search(text))
+            escalate = bool(_ESCALATE_RE.search(text))
+            if escalate and turn.tool_round_limit_reached is not None and synthesis_policy == CONTINUABLE_WORKER_SYNTHESIS_POLICY:
+                escalate = bool(parse_control_signal(text).escalation_message)
+            if required_reads and complete:
                 result.read_evidence = turn.read_evidence
                 if not result.read_evidence:
                     result.error = "required_read_evidence_unavailable"
@@ -700,7 +707,7 @@ class SubagentRunner:
                         break
                     message = required_read_prompt(required_reads, review=result.read_evidence)
                     continue
-            if self._recorded_worker and (_COMPLETE_RE.search(text) or _ESCALATE_RE.search(text)):
+            if self._recorded_worker and (complete or escalate):
                 if self._recorded_worker.steering and await asyncio.to_thread(self._recorded_worker.turn(turns).started):
                     # A later closed or reserved turn already claimed the next instruction.
                     message = ""
@@ -709,7 +716,7 @@ class SubagentRunner:
                 if pin != worker_output:
                     result.error = "history_changed: The terminal recorded worker reply changed"
                     break
-            if self._inbox and (_COMPLETE_RE.search(text) or _ESCALATE_RE.search(text)):
+            if self._inbox and (complete or escalate):
                 try:
                     closed = await asyncio.to_thread(self._inbox.close_if_empty)
                 except (StopBeforeDispatch, asyncio.CancelledError) as exc:
@@ -724,12 +731,12 @@ class SubagentRunner:
                         break
                     message = ""
                     continue
-            if _COMPLETE_RE.search(text):
+            if complete:
                 result.ok = True
                 result.error = None
                 result.summary = _COMPLETE_RE.sub("", text).strip()
                 break
-            if _ESCALATE_RE.search(text):
+            if escalate:
                 result.ok = False
                 result.summary = text.strip()
                 result.error = "subagent requested escalation"
@@ -801,14 +808,14 @@ class SubagentRunner:
                         tool_stop=receipts.closed.get("tool_stop"),
                         tool_round_limit_reached=receipts.closed.get("tool_round_limit_reached"),
                         read_evidence=receipts.closed.get("read_evidence"),
-                    ), receipts.closed["output_pin"])
+                    ), receipts.closed["output_pin"], receipts.opened.get("tool_limit_synthesis"))
             else:
                 pin = asdict(await self._llmcore.get_session_input_pin(self._recorded_worker.session))
                 if previous_output is not None and pin != previous_output:
                     raise UnsettledTurn("history_changed", "The recorded worker history changed between turns")
                 await receipts.open(prompt, system, self._max_tool_rounds, input_pin={
                     "session": pin, "store": storage_binding(self._llmcore),
-                }, send_system=pin["digest"] is None)
+                }, send_system=pin["digest"] is None, can_continue=iteration + 1 < self._max_iterations)
             capture = self._recorded_worker.capture
             async with capture(receipts) if capture else nullcontext() as recorder:
                 if recorder and prefix:
@@ -830,7 +837,7 @@ class SubagentRunner:
                                    **({"read_evidence": evidence} if evidence is not None else {}),
                                    **({"tool_round_limit_reached": reached}
                                       if (reached := receipts.tool_round_limit_reached) is not None else {}))
-            return result, output
+            return result, output, receipts.opened.get("tool_limit_synthesis")
 
     async def _ensure_session(self, child_session_id: str) -> None:
         """Best-effort ``LLMCore.create_session`` for the child (isolation).

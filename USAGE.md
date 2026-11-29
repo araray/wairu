@@ -3007,9 +3007,12 @@ result links the exact evidence IDs, which can be opened with
 ### Finish a recorded swarm worker at the tool cap
 
 Recorded workers that reach their tool-round limit get a final-answer request
-with the settled results and tools disabled. If the model returns no visible
-text, Wairu can ask once more within the original deadline and budget. The
-timeline identifies both requests. If the coordinator exits after saving the
+with the settled results and tools disabled. If another worker iteration is
+available, the prompt asks for the remaining work and the next tool action.
+A bare escalation marker at that boundary stays a partial report. An
+escalation with a reason still stops the worker. If the model returns no
+visible text, Wairu can ask once more within the original deadline and budget.
+The timeline identifies both requests. If the coordinator exits after saving the
 empty reply, `swarm recovery` can show the pending redraft for a buffered
 reader. A second empty reply reports `empty_tool_synthesis` and leaves the
 original tool receipts available.

@@ -42,7 +42,7 @@ from wairu.sessions.swarm_worktrees import WorkerCheckout
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_VALIDATION_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
-    WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
+    CONTINUABLE_WORKER_SYNTHESIS_POLICY, WORKER_SYNTHESIS_POLICIES, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
 )
 from wairu.sessions.turn_steering import SteeringAdvanced
 from wairu.sessions.usage import nonnegative_usd
@@ -365,7 +365,7 @@ class RecordedWorkerTurn(CodingReceipts):
         return self.worker.turn_identity(self.iteration, checkout.binding if checkout else None)
 
     def synthesis_phase(self, step):
-        if self.opened.get("tool_limit_synthesis") == WORKER_TOOL_LIMIT_SYNTHESIS_POLICY and not self.tool_stall:
+        if self.opened.get("tool_limit_synthesis") in WORKER_SYNTHESIS_POLICIES and not self.tool_stall:
             if step == self.tool_round_limit_reached:
                 return "tool_limit"
             if self.is_final_redraft(step):
@@ -420,7 +420,7 @@ class RecordedWorkerTurn(CodingReceipts):
             self.load()
         return bool(exists)
 
-    async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system) -> None:
+    async def open(self, prompt, system_prompt, rounds, *, input_pin, send_system, can_continue=False) -> None:
         pool = self.worker.route if isinstance(self.worker.route, CodingPool) else None
         context = {}
         if self.worker.compaction:
@@ -446,7 +446,7 @@ class RecordedWorkerTurn(CodingReceipts):
             "turn.opened", "", version=self._receipt_version(),
             repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
             host_tool_validation=HOST_TOOL_VALIDATION_POLICY,
-            tool_limit_synthesis=WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
+            tool_limit_synthesis=CONTINUABLE_WORKER_SYNTHESIS_POLICY if can_continue else WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
             **({"budget_id": self.worker.budget} if self.worker.guarded else {}),
             llmcore_session_id=self.worker.session, worker=self._identity(),
             **({"pool_name": pool.name} if pool else {}),
