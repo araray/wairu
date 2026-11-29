@@ -3950,18 +3950,18 @@ class REPLSession:
         return self._grimoire_runtime
 
     def _build_repl_system_prompt(self, memory_block: str = "") -> str:
-        """Build the interactive system prompt, including the tool list.
+        """Build the interactive system prompt and tool-use guidance.
 
         The base text is the ``wairu/repl/system`` spell (W2 — a user
-        overlay can override it); the dynamic blocks below (persona overlay,
-        project context, memory, tools) stay code-composed so an overlay can
-        never silently drop the tools block.
+        overlay can override it). The persona, project, memory and tool
+        sections are composed by the session.
 
         Args:
             memory_block: Optional pre-rendered "Long-term memory" section
                 for this turn (F6); empty string injects nothing.
         """
-        prompt = self._require_grimoire_runtime().render_system("wairu/repl/system")
+        runtime = self._require_grimoire_runtime()
+        prompt = runtime.render_system("wairu/repl/system")
         # F7: active persona overlay (system_prompt / grimoire spell).  The
         # REPL renders text personas only — grimoire spells degrade to
         # system_prompt/none (grimoire is a fly-manager feature).
@@ -3978,7 +3978,10 @@ class REPLSession:
             try:
                 from wairu.plugins.registry import format_tools_for_prompt
 
-                block = format_tools_for_prompt(self._plugin_registry.get_all_tools())
+                native = (self._tool_dispatcher is not None
+                          and self._tool_dispatcher.supports_native_tool_feedback())
+                tools = [] if native and not self.tool_round_limit else self._plugin_registry.get_all_tools()
+                block = format_tools_for_prompt(tools, native_runtime=runtime if native else None)
                 if block:
                     prompt = f"{prompt}\n\n{block}"
             except Exception as e:

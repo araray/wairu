@@ -173,6 +173,9 @@ discovery tool must allow `find_tools`.
 
 Use `/context PROMPT` to see the opening schema estimate. `wairu turn show TURN_ID`
 reports the recorded budget. Set the budget to zero for the regular catalog.
+Native Lite prompts use the current tool schemas as their catalog. The
+`wairu/tools/native_guidance` Grimoire spell supplies concise workspace and
+verification guidance that applies across tool rounds.
 
 #### Recover an interactive coding turn
 

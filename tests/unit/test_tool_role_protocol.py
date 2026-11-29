@@ -208,23 +208,23 @@ class TestToolRoleDetection:
     async def test_new_api_backend_detected(self):
         llm = ToolRoleLLMCore(chat_texts=[], raw_seq=[])
         d = ToolDispatcher(llm, "sid", tools=[])
-        assert d._tool_role_supported() is True
+        assert d.supports_native_tool_feedback() is True
 
     async def test_legacy_backend_not_detected(self):
         """A **kwargs catch-all does NOT count as extra_messages support."""
         llm = LegacyLLMCore(chat_texts=[], raw_seq=[])
         d = ToolDispatcher(llm, "sid", tools=[])
-        assert d._tool_role_supported() is False
+        assert d.supports_native_tool_feedback() is False
 
     async def test_uninspectable_mock_not_detected(self):
         """AsyncMock backends (signature ``*args, **kwargs``) stay legacy."""
         d = ToolDispatcher(AsyncMock(), "sid", tools=[])
-        assert d._tool_role_supported() is False
+        assert d.supports_native_tool_feedback() is False
 
     async def test_off_mode_short_circuits_even_on_capable_backend(self):
         llm = ToolRoleLLMCore(chat_texts=[], raw_seq=[])
         d = ToolDispatcher(llm, "sid", tools=[], tool_role="off")
-        assert d._tool_role_supported() is False
+        assert d.supports_native_tool_feedback() is False
 
     async def test_chat_with_usage_without_extra_messages_disables(self):
         """A hybrid backend (usage entry predating R-2) stays legacy."""
@@ -235,7 +235,7 @@ class TestToolRoleDetection:
 
         llm.chat_with_usage = chat_with_usage
         d = ToolDispatcher(llm, "sid", tools=[])
-        assert d._tool_role_supported() is False
+        assert d.supports_native_tool_feedback() is False
 
 
 # =========================================================================

@@ -377,6 +377,35 @@ def supports_request_guidance(client) -> bool:
     )
 
 
+def _usage_method(client):
+    # A dynamic attribute alone cannot establish a dispatch capability.
+    if inspect.getattr_static(client, "chat_with_usage", None) is None:
+        return None
+    method = client.chat_with_usage
+    return method if callable(method) else None
+
+
+def native_tool_feedback_supported(client, mode: str = "auto") -> bool:
+    """Check that the client can carry native call and result messages."""
+    if mode == "off":
+        return False
+    try:
+        from llmcore.models import Message
+    except Exception:
+        return False
+    fields = getattr(Message, "model_fields", None)
+    if isinstance(fields, dict):
+        if "tool_call_id" not in fields or "tool_calls" not in fields:
+            return False
+    elif not (hasattr(Message, "tool_call_id") and hasattr(Message, "tool_calls")):
+        return False
+    chat = getattr(client, "chat", None)
+    with_usage = _usage_method(client)
+    return _accepts_kwarg(chat, "extra_messages") and (
+        with_usage is None or _accepts_kwarg(with_usage, "extra_messages")
+    )
+
+
 def coding_loop_from_config(section: Any) -> bool:
     """Enable dependent tool rounds for the coding loop or a configured schema budget."""
     return isinstance(section, dict) and (section.get("tool_loop") == "coding" or bool(tool_schema_budget_from_config(section)))
@@ -2475,7 +2504,7 @@ class ToolDispatcher:
             self._spend_guard is None or self._spend_guard.budget != receipts.budget_id
             or (self._member_route is None and self._coding_pool is None) or attachments
             or receipts.pool != self._coding_pool
-            or self._context_window is not None or not self._tool_role_supported()
+            or self._context_window is not None or not self.supports_native_tool_feedback()
             or not self._retains_tool_requests()
             or getattr(self._llmcore, "supports_saved_guarded_streams", False) is not True
         ):
@@ -2771,7 +2800,7 @@ class ToolDispatcher:
         host_validation_policy = receipts.opened.get("host_tool_validation") if receipts else HOST_TOOL_VALIDATION_POLICY
         include_error_code = host_validation_policy in (TYPED_HOST_TOOL_VALIDATION_POLICY, HOST_TOOL_VALIDATION_POLICY)
         repair_flat_proposal = (self.coding_loop and host_validation_policy == HOST_TOOL_VALIDATION_POLICY
-                                and not self._tool_role_supported())
+                                and not self.supports_native_tool_feedback())
         start = 0
         output_redraft = bool(receipts and receipts.opened.get("output_limit_redraft") == OUTPUT_LIMIT_REDRAFT_POLICY)
         if receipts:
@@ -2789,7 +2818,7 @@ class ToolDispatcher:
             runtime = {
                 "provider": active_provider.get_name() if active_provider else None,
                 "model": model or self._model or (active_provider.default_model if active_provider else None),
-                "native_feedback": self._tool_role_supported(),
+                "native_feedback": self.supports_native_tool_feedback(),
                 "system": system_prompt,
                 "continuation": self._continuation,
                 "round_limit": max_tool_rounds,
@@ -6153,7 +6182,7 @@ class ToolDispatcher:
             return await callback(tool_def, arguments, context)
         return await callback(tool_def, arguments)
 
-    def _tool_role_supported(self) -> bool:
+    def supports_native_tool_feedback(self) -> bool:
         """Whether the native tool-role feedback path may be used (R-2).
 
         ``False`` immediately when the config guard is ``"off"``.  Otherwise
@@ -6169,7 +6198,7 @@ class ToolDispatcher:
         if self._tool_role_mode == "off":
             return False
         if self._tool_role_support_cache is None:
-            self._tool_role_support_cache = self._detect_tool_role_support()
+            self._tool_role_support_cache = native_tool_feedback_supported(self._llmcore)
             logger.debug(
                 "Tool-role protocol %s by llmcore backend",
                 "supported" if self._tool_role_support_cache else "not supported",
@@ -6177,44 +6206,16 @@ class ToolDispatcher:
         return self._tool_role_support_cache
 
     def _retains_tool_requests(self) -> bool:
-        return self._tool_role_supported() and self._supports_chat_field("retain_tool_requests")
+        return self.supports_native_tool_feedback() and self._supports_chat_field("retain_tool_requests")
 
     def _supports_required_feedback(self) -> bool:
         return self._supports_chat_field("required_tool_result_ids")
 
-    def _usage_method(self):
-        # This optional entry point must be exposed by the client. Probing a
-        # dynamic attribute alone cannot establish a dispatch capability.
-        if inspect.getattr_static(self._llmcore, "chat_with_usage", None) is None:
-            return None
-        method = self._llmcore.chat_with_usage
-        return method if callable(method) else None
-
     def _supports_chat_field(self, field: str) -> bool:
-        with_usage = self._usage_method()
+        with_usage = _usage_method(self._llmcore)
         return _accepts_kwarg(self._llmcore.chat, field) and (
             with_usage is None or _accepts_kwarg(with_usage, field)
         )
-
-    def _detect_tool_role_support(self) -> bool:
-        """One-shot probe of the llmcore backend for R-2 support."""
-        try:
-            from llmcore.models import Message
-        except Exception:
-            return False
-        fields = getattr(Message, "model_fields", None)
-        if isinstance(fields, dict):
-            if "tool_call_id" not in fields or "tool_calls" not in fields:
-                return False
-        elif not (hasattr(Message, "tool_call_id") and hasattr(Message, "tool_calls")):
-            return False
-        chat = getattr(self._llmcore, "chat", None)
-        if chat is None or not _accepts_kwarg(chat, "extra_messages"):
-            return False
-        chat_with_usage = self._usage_method()
-        if chat_with_usage is not None:
-            return _accepts_kwarg(chat_with_usage, "extra_messages")
-        return True
 
     def _extra_messages_supported(self) -> bool:
         """Whether image attachments can be carried this run (F12, cached).
@@ -6238,7 +6239,7 @@ class ToolDispatcher:
         chat = getattr(self._llmcore, "chat", None)
         if chat is None or not _accepts_kwarg(chat, "extra_messages"):
             return False
-        chat_with_usage = self._usage_method()
+        chat_with_usage = _usage_method(self._llmcore)
         if chat_with_usage is not None:
             return _accepts_kwarg(chat_with_usage, "extra_messages")
         return True
@@ -6302,7 +6303,7 @@ class ToolDispatcher:
         for any reason — the caller then falls back to the legacy
         :func:`format_tool_results_as_message` text block.
         """
-        if not tool_calls or not self._tool_role_supported():
+        if not tool_calls or not self.supports_native_tool_feedback():
             return None
         try:
             from llmcore.models import Message, Role
@@ -6677,7 +6678,7 @@ class ToolDispatcher:
                 "history_handoff", "request_guidance", "context_recovery", "session_input_pin", "request_schedule",
             ))
         )
-        metered = self._usage_method()
+        metered = _usage_method(self._llmcore)
         if metered is not None and (required_context or _accepts_arguments(metered, kwargs)):
             result = await self._metered_chat(kwargs)
             if isinstance(result, tuple) and len(result) == 2:

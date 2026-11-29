@@ -31,6 +31,7 @@ composed instance, so one overlay directory can override both surfaces.
 |----------|-------------------|
 | `wairu/headless/system` | Headless (`wairu -p`) system prompt |
 | `wairu/repl/system` | REPL base system prompt |
+| `wairu/tools/native_guidance` | Guidance alongside the active native Lite tool schemas |
 | `wairu/fly/system` | Fly (autonomous) static system prompt |
 | `wairu/fly/iteration` | Per-iteration fly prompt (goal, budget, plan, augmentation) |
 | `wairu/fly/continuation_tool_results` | Continuation instruction after tool results |

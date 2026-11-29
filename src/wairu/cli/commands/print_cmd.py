@@ -119,6 +119,7 @@ from wairu.sessions.tool_dispatch import (
     ToolDispatcher,
     ToolTurnResult,
     coding_loop_from_config,
+    native_tool_feedback_supported,
     tool_outcome_ok,
     tool_role_mode_from_config,
 )
@@ -1112,6 +1113,8 @@ async def _run_headless(
         command = receipts.opened.get("required_check") if receipts else (opening_preview or {}).get("required_check")
         saved_prompt = receipts.headless_prompt if receipts else None
         prompt_profile = receipts.opened.get("headless_prompt_version") if receipts else None
+        native_tools = native_tool_feedback_supported(llmcore, tool_role)
+        tools_for_prompt = [] if native_tools and not max_tool_rounds else tools
         recall = None
         if not opening_preview and draft_context is None and (
             (prompt_profile == HEADLESS_RECALL_PROMPT_VERSION and saved_prompt is None)
@@ -1119,8 +1122,9 @@ async def _run_headless(
         ):
             recall = await _headless_recall(registry, prompt)
         if prompt_profile and saved_prompt is None:
+            tools_text = _headless_tools_prompt(runtime, tools_for_prompt, native=native_tools)
             saved_prompt = capture_headless_prompt(
-                runtime, _headless_tools_prompt(tools), command, response_schema, recall=recall,
+                runtime, tools_text, command, response_schema, recall=recall,
             )
         continuation = saved_prompt["spells"]["continuation"]["text"] if saved_prompt else runtime.render(CONTINUATION_SPELL)
         dispatcher = ToolDispatcher(
@@ -1203,7 +1207,8 @@ async def _run_headless(
                 if receipts.program_admission is None:
                     profile = await dispatcher.program_admission(receipts.workspace)
                     await receipts.add("program.admitted", "", profile=profile)
-            system_prompt = headless_prompt_text(saved_prompt) if saved_prompt else _build_system_prompt(runtime, tools)
+            system_prompt = (headless_prompt_text(saved_prompt) if saved_prompt else
+                             _build_system_prompt(runtime, tools_for_prompt, native=native_tools))
             if saved_prompt is None and command is not None:
                 system_prompt += "\n\n" + runtime.render(CHECK_SPELL, command=json.dumps(command))
             response_options = {}
@@ -1701,24 +1706,19 @@ async def _headless_recall(registry, query):
     return "", None
 
 
-def _build_system_prompt(runtime: Any, tools: list[Any]) -> str:
-    """Build the headless system prompt, including the tool list block.
-
-    The base text is the ``wairu/headless/system`` spell rendered through
-    the shared runtime (W2 — a user overlay can override it); the dynamic
-    tool block stays code-composed so an overlay can never silently drop it.
-    """
+def _build_system_prompt(runtime: Any, tools: list[Any], *, native: bool = False) -> str:
+    """Compose the Grimoire headless prompt and its tool-use guidance."""
     base = runtime.render_system(BASE_SPELL)
-    block = _headless_tools_prompt(tools)
+    block = _headless_tools_prompt(runtime, tools, native=native)
     return f"{base}\n\n{block}" if block else base
 
 
-def _headless_tools_prompt(tools: list[Any]) -> str:
+def _headless_tools_prompt(runtime: Any, tools: list[Any], *, native: bool = False) -> str:
     if tools:
         try:
             from wairu.plugins.registry import format_tools_for_prompt
 
-            return format_tools_for_prompt(tools) or ""
+            return format_tools_for_prompt(tools, native_runtime=runtime if native else None) or ""
         except Exception as e:
             logger.debug("Headless tool-prompt build failed: %s", e)
     return ""

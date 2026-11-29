@@ -84,6 +84,7 @@ class RequiredSpell:
 #: gates the bundled ``wairu-core`` pack on the same manifest.
 REQUIRED_SPELLS: tuple[RequiredSpell, ...] = (
     RequiredSpell("wairu/headless/system"),
+    RequiredSpell("wairu/tools/native_guidance"),
     RequiredSpell("wairu/headless/response_schema", {"schema": '{"type":"object"}'}),
     RequiredSpell("wairu/headless/response_repair"),
     RequiredSpell("wairu/council/independent_review"),

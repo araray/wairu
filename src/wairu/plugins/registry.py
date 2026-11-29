@@ -539,19 +539,12 @@ def format_tool_for_prompt(tool: ToolDefinition) -> str:
     return f"  - {tool.name}({params}){risk}: {tool.description}"
 
 
-def format_tools_for_prompt(tools: list[ToolDefinition]) -> str:
-    """Render an ``--- Available Tools ---`` block for a system prompt.
-
-    Shared by fly and REPL so both describe the same tool surface to the model.
-
-    Args:
-        tools: Tool definitions to describe (typically ``registry.get_all_tools()``).
-
-    Returns:
-        The formatted block, or an empty string when there are no tools.
-    """
+def format_tools_for_prompt(tools: list[ToolDefinition], *, native_runtime=None) -> str:
+    """Guide tool use with native declarations or render the legacy catalog."""
     if not tools:
         return ""
+    if native_runtime is not None:
+        return native_runtime.render_system("wairu/tools/native_guidance")
     tool_lines = [format_tool_for_prompt(tool) for tool in tools]
     return (
         "--- Available Tools ---\n"

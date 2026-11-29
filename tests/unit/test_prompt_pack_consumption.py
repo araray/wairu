@@ -44,7 +44,7 @@ RETIRED_LITERAL_FRAGMENTS: tuple[str, ...] = (
     # the direct-answer continuation (print_cmd + repl duplicates)
     "Use the tool results above to answer the user's request",
     # fly.py retry augmentation (both duplicated sites)
-    "IMPORTANT: The following tools have been approved",
+    "The operator approved one retry of each call below.",
     # research goal template
     "Research the following topic and produce a structured report",
     # subagent worker system prompt

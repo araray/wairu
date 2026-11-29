@@ -41,7 +41,9 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
         profile = Path(flags[1])
         profile.write_text(profile.read_text().replace(
             'default_provider="deepseek"', 'default_provider="openrouter"',
-        ).replace('[providers.deepseek]', '[providers.openrouter]') +
+        ).replace('[providers.deepseek]', '[providers.openrouter]').replace(
+            '[wairu.protocol]\n', '[wairu.protocol]\ntool_schema_budget=2304\n',
+        ) +
             '\n[wairu.hooks]\nsession_start="touch session-started"\n')
         common = [*flags[:2], "--output-format", "jsonl", "--engine", "lite", "--record-turn",
                   "--model", f"openrouter:{fixture.MODEL}", "--swarm", "--allowed-tools", "run_command,agent_swarm",
@@ -59,7 +61,7 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
         assert preview["context"]["provider"] == "openrouter"
         assert preview["context"]["model"] == fixture.MODEL
         assert preview["context"]["tool_schema_tokens"] > 0
-        assert "agent_swarm" in preview["tools"]
+        assert {"agent_swarm", "find_tools"} <= set(preview["tools"]) and "web_search" not in preview["tools"]
         assert "message_excerpts" not in preview["context"] and draft not in json.dumps(preview)
         _, opt_in = run("--preview-context", "--context-text")
         excerpts = "\n".join(opt_in["result"]["context"]["message_excerpts"])
@@ -70,12 +72,24 @@ def test_installed_headless_preview_matches_opening_tool_set_without_starting_a_
         assert not list((tmp_path / "sessions").glob("*.json"))
 
         script.send = True
-        frames = run()
+        trace = tmp_path / "opening.jsonl"
+        frames = run("--trace-draft", "--trace-file", str(trace))
         assert frames[-1]["result"]["required_check"]["status"] == "passed"
         assert (workspace / "session-started").is_file()
         assert len(script.requests) == 2 and not script.failures
+        system = script.requests[0]["body"]["messages"][0]["content"]
+        assert "Use the tools declared on the current request" in system
+        assert "Available Tools" not in system and "web_search" not in system
         wire_tools = [item["function"]["name"] for item in script.requests[0]["body"]["tools"]]
         assert preview["tools"] == wire_tools
+        from wairu.sessions.trace import inspect_trace
+        from wairu.sessions.trace_context import context_progression
+
+        opening, followup = context_progression(inspect_trace(trace, include_context=True))["attempts"]
+        comparison = opening["draft_context"]
+        assert comparison["status"] == "compared" and "changed" not in comparison["block_changes"]["messages"]
+        assert comparison["counts"]["tools"]["draft"] == comparison["counts"]["tools"]["observed"] == len(wire_tools)
+        assert "draft_context" not in followup
 
 
 def test_pool_context_preview_is_free_and_tracked_send_compares_each_reached_route(tmp_path, monkeypatch):
@@ -280,6 +294,8 @@ def test_context_preview_in_avui_does_not_send_or_start_a_cold_tool_source(tmp_p
             names = {tool["function"]["name"] for tool in request["tools"]}
             assert {"read_file_lines", "find_tools"} <= names and "demo__record_message" not in names
             assert ("web_search" in names) == (schema_budget == 0)
+            assert "Use the tools declared on the current request" in messages[0]["content"]
+            assert "Available Tools" not in messages[0]["content"] and "web_search" not in messages[0]["content"]
             assert "Workspace guidance for the preview fixture." in messages[-1]["content"]
             feedback = fixture.native_feedback(messages, "context-read")
             if draft in messages[-1]["content"]:
