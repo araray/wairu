@@ -730,6 +730,9 @@ async def test_last_turn_counts_local_tools_and_measures_completed_receipt_inter
     assert rows["Journal wall time"] == "5.50 s covered once · 4.50 s outside measured windows"
     assert rows["Wall time by category"] == "requests 1.00 s · approvals 2.00 s · tool effects 2.50 s"
     assert rows["Wall timing gaps"] == "1 without an end receipt · 1 with unmeasurable bounds"
+    assert rows["Turn opening to first request"] == "1/1 intervals measured · 1.00 s summed · longest #1 → #2 1.00 s"
+    assert rows["Model receipt to next request"] == "0/1 intervals measured"
+    assert rows["Model receipt to first tool receipt"] == "1/1 intervals measured · 1.00 s summed · longest #5 → #6 1.00 s"
 
     rendered = await asyncio.to_thread(CliRunner().invoke, app, ["usage", turn.id, "--json"])
     assert rendered.exit_code == 0, rendered.output
@@ -790,6 +793,40 @@ def test_wall_time_counts_shared_windows_once():
     assert timing["outside_measured_windows_us"] == 3_000_000
     assert timing["categories"]["approval_wait"]["wall_us"] == 5_000_000
     assert timing["categories"]["effect_to_result"]["open"] == 1
+
+
+def test_request_transitions_attribute_only_bounded_handoffs():
+    from wairu.sessions.turn_timing import request_transition_timing
+
+    stamps = {seq: f"2026-11-26T12:00:{offset:02}+00:00"
+              for seq, offset in enumerate((0, 1, 3, 4, 5, 6, 7, 8, 11, 12, 16, 18, 20, 22, 23, 25, 26), 1)}
+    requests = [
+        {"request_sequence": 2, "boundary_sequence": 3},
+        {"request_sequence": 10, "boundary_sequence": 11},
+        {"request_sequence": 12},  # An interrupted send has no known boundary.
+        {"request_sequence": 13, "boundary_sequence": 14},
+    ]
+    timing = request_transition_timing(
+        stamps, requests, tool_starts=[4, 5, 15], tool_results=[6, 7, 16], close=17, pauses=[(8, 9)],
+    )
+    assert timing["pauses"] == {
+        "boundaries": 1, "measured": 1, "sum_us": 3_000_000, "longest_us": 3_000_000, "open": 0,
+    }
+    stages = timing["stages"]
+    assert stages["model_to_tool"]["sum_us"] == 2_000_000
+    assert stages["tool_to_request"]["longest"] == {
+        "from_sequence": 7, "to_sequence": 10, "elapsed_us": 5_000_000, "paused_us": 3_000_000,
+    }
+    assert stages["model_to_request"]["measured"] == 1 and stages["model_to_request"]["boundaries"] == 2
+    assert stages["model_to_request"]["sum_us"] == 2_000_000
+    assert stages["tool_to_close"]["longest"] == {
+        "from_sequence": 16, "to_sequence": 17, "elapsed_us": 1_000_000, "paused_us": 0,
+    }
+    pending = request_transition_timing(
+        stamps, requests[:1], tool_starts=[4], tool_results=[6], close=None, pauses=[(8, None)],
+    )
+    assert pending["pauses"]["open"] == 1 and pending["pauses"]["sum_us"] is None
+    assert set(pending["stages"]) == {"opening_to_request", "model_to_tool"}
 
 
 async def test_turn_comparison_compares_exact_receipts_and_marks_partial_samples(tmp_path, monkeypatch):

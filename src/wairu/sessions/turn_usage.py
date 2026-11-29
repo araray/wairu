@@ -16,7 +16,7 @@ from wairu.sessions.provider_tool_usage import (
     tool_usage_observations,
     valid_recorded_usage_fields,
 )
-from wairu.sessions.turn_timing import covered_turn_timing
+from wairu.sessions.turn_timing import covered_turn_timing, request_transition_timing
 
 _SOURCES = {"provider-reported", "locally estimated"}
 _REQUEST_BOUNDARIES = {
@@ -318,7 +318,19 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
     model_timing = summarize_intervals(
         record.get("receipt_elapsed_us") for record in request_records if "boundary_sequence" in record
     )
-    stamps = dict(db.execute("SELECT seq, at FROM events WHERE stream=? AND seq<=?", (turn.id, turn.tail)))
+    stamps, pauses, close = {}, {}, None
+    for sequence, stamp, kind, paused_at in db.execute("""
+        SELECT seq,at,kind,CASE WHEN kind='turn.resumed' THEN json_extract(body,'$.pause_seq') END
+        FROM events WHERE stream=? AND seq<=?
+    """, (turn.id, turn.tail)):
+        stamps[sequence] = stamp
+        if kind == "turn.closed":
+            close = sequence
+        if turn.opened.get("headless_pause"):
+            if kind == "turn.paused":
+                pauses[sequence] = None
+            elif kind == "turn.resumed" and paused_at in pauses:
+                pauses[paused_at] = sequence
     journal_span = journal_elapsed_us(stamps.get(1), stamps.get(turn.tail)) if turn.tail > 1 else None
     tool_activity, tool_windows = recorded_tool_activity_in(db, turn, live=snapshot["coordinator_active"], stamps=stamps)
     wall_timing = covered_turn_timing(stamps, turn.tail, {
@@ -326,6 +338,11 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
         "approval_wait": tool_windows["approval_wait_us"],
         "effect_to_result": tool_windows["effect_to_result_us"],
     })
+    transitions = request_transition_timing(
+        stamps, request_records, close=close, pauses=pauses.items(),
+        tool_starts=(start for windows in tool_windows.values() for start, _ in windows),
+        tool_results=turn.result_sequences.values(),
+    )
     tools = tool_usage_observations(turn.results.values())
     check = snapshot.get("required_check")
     closing = turn.closed or {}
@@ -344,7 +361,8 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
         "steps": list(_model_steps(db, turn, snapshot.get("recorded_route"))),
         "model_requests": requests,
         "model_request_timing": model_timing, "journal_span_us": journal_span,
-        "wall_timing": wall_timing, "first_stream_text_timing": _first_text_stats(request_records, first_text),
+        "wall_timing": wall_timing, "request_transitions": transitions,
+        "first_stream_text_timing": _first_text_stats(request_records, first_text),
         **({"model_request_details": request_records} if include_requests else {}),
         "tool_activity": tool_activity,
         **({"shell_feedback_offload": shell_feedback} if shell_feedback else {}),

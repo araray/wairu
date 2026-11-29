@@ -6248,6 +6248,15 @@ use the recorded UTC clock and may span a restart. When streaming samples
 exist, the report also shows p50 and p95 for first assistant text from
 dispatch, with the number of measured requests. JSON exposes the wall
 breakdown in microseconds and first-text percentiles in nanoseconds.
+
+The same view measures when each stage hands off to the next. It shows the
+time from turn opening to the first request, from a model receipt to the
+first tool boundary, from the last tool result to the next request, and from
+the final model or tool receipt to turn close. Each measured group lists its
+longest pair of journal receipts. Time spent in an explicitly recorded pause
+is included in its containing interval and shown separately. An open pause
+stays open until its resume receipt is recorded.
+
 If llmcore saved the exact reply before a restart, `/status` and `/recovery`
 show that it is available for `/resume-turn`. `/usage last` shows its token
 counts and any reported fee. For a guarded request, these views verify the

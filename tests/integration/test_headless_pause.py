@@ -430,6 +430,14 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             [receipt] = [row for row in timeline["events"] if row["kind"] == boundary_kind]
             assert receipt["observed_in"][0]["kind"] == boundary_kind
         [shell_result] = [row for row in timeline["events"] if row["kind"] == "tool.result"]
+        usage_timing = cli("turn", "usage", identifier, "--json")["request_transitions"]
+        pause_timing = usage_timing["pauses"]
+        assert pause_timing["open"] == 0 and pause_timing["measured"] == pause_timing["boundaries"] == 1
+        assert pause_timing["sum_us"] > 0
+        stages = usage_timing["stages"]
+        parked = "model_to_tool" if boundary == "model-proposal" else "tool_to_request"
+        assert stages[parked]["paused_us"] == pause_timing["sum_us"]
+        assert stages["tool_to_request"]["longest"]["from_sequence"] == shell_result["sequence"]
         [followup] = [obs for row in timeline["events"] if row["kind"] == "attempt.started" and row["step"] == 1
                       for obs in row.get("observed_in", ())]
         assert followup["feedback_basis"]["selection"] == [{"result_sequence": shell_result["sequence"], "tool": "run_command"}]
@@ -524,6 +532,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             assert summary["through_seq"] == trial["through_seq"]
             assert summary["model_requests"] == {"settled": 2}
             assert summary["metrics"]["provider_input_tokens"] == {"value": 40, "measured": 2, "possible": 2}
+            assert summary["request_transitions"] == trial["usage"]["request_transitions"] == usage_timing
             assert summary["coverage"] == {
                 "linked_requests": 2, "linked_attempts": 2, "prepared_attempts": 2, "prepared_estimates": 2,
                 "wire_request_sizes": 2, "matching_retained_requests": 2, "measured_wire_summaries": 2,
@@ -557,6 +566,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             assert "cross_capture_context" not in second["provider_attempts"][0]
             assert second["context_change"] == change
             gap_summary = report_trial(tmp_path, workspace, summary=True)
+            assert gap_summary["request_transitions"] == usage_timing
             assert gap_summary["metrics"] == summary["metrics"] and gap_summary["tools"] == summary["tools"]
             assert gap_summary["coverage"]["linked_requests"] == 1
             assert gap_summary["coverage"]["matching_retained_requests"] == 1

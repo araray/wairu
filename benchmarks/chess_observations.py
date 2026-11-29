@@ -481,6 +481,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
             "usage_sources", "metrics", "tool_stop", "output_truncated",
         )},
         "tools": usage["tool_activity"]["by_tool"], "slowest_tool_effect": slowest_tool,
+        "request_transitions": usage["request_transitions"],
         "tool_hooks": {"outcomes_by_phase": {phase: dict(counts) for phase, counts in hook_counts.items()},
                        "slowest_by_phase": slowest_hooks},
         "context_events": dict(Counter(event["type"] for event in activity["context_events"])),
@@ -581,7 +582,8 @@ def report_trial(run, workspace, *, summary=False):
         return _trial_summary(run.name, usage, activity, captures, omitted, outcomes)
     _compare_trial_context(activity["model_requests"], traces)
     usage_fields = ("phase", "closed", "recorded_route", "model_requests", "model_request_timing", "journal_span_us",
-                    "wall_timing", "first_stream_text_timing", "tool_activity", "output_truncated", "tool_stop", "steps",
+                    "wall_timing", "request_transitions", "first_stream_text_timing", "tool_activity",
+                    "output_truncated", "tool_stop", "steps",
                     "shell_feedback_offload", "max_output_tokens")
     return {
         "schema": "wairu.chess.trial.v1", "trial": run.name, "turn_id": turn_id, "through_seq": usage["through_seq"],

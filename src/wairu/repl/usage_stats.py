@@ -1467,6 +1467,31 @@ def _recorded_activity_rows(report) -> Rows:
     unmeasured = sum(category["unmeasured"] for category in categories.values())
     if unpaired or unmeasured:
         rows.append(("Wall timing gaps", f"{unpaired:,} without an end receipt · {unmeasured:,} with unmeasurable bounds"))
+    transitions = report["request_transitions"]
+    for key, label in (
+        ("opening_to_request", "Turn opening to first request"),
+        ("model_to_tool", "Model receipt to first tool receipt"),
+        ("tool_to_request", "Last tool result to next request"),
+        ("model_to_request", "Model receipt to next request"),
+        ("tool_to_close", "Last tool result to turn close"),
+        ("model_to_close", "Model receipt to turn close"),
+    ):
+        if timing := transitions["stages"].get(key):
+            detail = f"{timing['measured']:,}/{timing['boundaries']:,} intervals measured"
+            if longest := timing.get("longest"):
+                detail += f" · {format_elapsed_us(timing['sum_us'])} summed"
+                detail += f" · longest #{longest['from_sequence']} → #{longest['to_sequence']} {format_elapsed_us(longest['elapsed_us'])}"
+                if paused := timing.get("paused_us"):
+                    detail += f" · includes {format_elapsed_us(paused)} paused"
+            rows.append((label, detail))
+    pauses = transitions["pauses"]
+    if pauses["boundaries"] or pauses["open"]:
+        detail = f"{pauses['measured']:,}/{pauses['boundaries']:,} completed intervals measured"
+        if pauses["measured"]:
+            detail += f" · {format_elapsed_us(pauses['sum_us'])} paused"
+        if pauses["open"]:
+            detail += f" · {pauses['open']:,} awaiting a resume receipt"
+        rows.append(("Recorded pauses", detail))
     first_text = report["first_stream_text_timing"]
     if first_text["measured"]:
         p50, p95 = (format_elapsed_us(first_text[key] // 1000) for key in ("p50_ns", "p95_ns"))
