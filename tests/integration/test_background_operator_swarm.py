@@ -2017,6 +2017,26 @@ def test_background_launch_rejects_a_pool_without_a_budget_before_creating_a_job
     assert ProcessJobs(journal, tmp_path, "owner").list() == []
 
 
+def test_background_owner_and_coordinator_refuse_a_malformed_profile_before_dispatch(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with replacement.serve(script := Script()) as base:
+        env, flags = replacement.configure("wairu", tmp_path, base)
+        monkeypatch.setenv("HOME", env["HOME"])
+        profile = Path(flags[1])
+        profile.write_text('[providers.openrouter]\napi_key_env_var="FIRST"\napi_key_env_var="SECOND"\n')
+        arguments = '--stream --task "Read the test file" --model openrouter:z-ai/glm-5.3-flash'
+        with pytest.raises(ValueError, match=r"selected swarm profile as TOML \(at line 3"):
+            launch_operator_swarm(arguments, owner="owner", config_path=profile, inherited_budget=None)
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        assert ProcessJobs(journal, tmp_path, "owner").list() == []
+        entry = Path(sys.executable).with_name("wairu")
+        code, expired, _, stderr = replacement.invoke(
+            entry, [*flags[:2], "swarm", "run", *shlex.split(arguments)], env, tmp_path, 15,
+        )
+        assert code == 2 and not expired and b"selected swarm profile as TOML" in stderr
+        assert not script.requests and not journal.path.exists()
+
+
 @pytest.mark.parametrize("override", [None, "explicit-budget"])
 def test_launch_carries_the_effective_budget_and_pins_a_namespaced_model(tmp_path, monkeypatch, override):
     monkeypatch.chdir(tmp_path)

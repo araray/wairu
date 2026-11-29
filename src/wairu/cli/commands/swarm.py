@@ -55,6 +55,7 @@ from wairu.sessions.swarm_submissions import (
     operator_manifest,
     operator_swarm,
     read_submission,
+    require_operator_profile,
     role_options,
     validate_submission,
     worktree_options,
@@ -130,6 +131,7 @@ async def _coordinate_operator(
     from wairu.integrations.grimoire_runtime import build_grimoire_runtime
 
     options = ctx.obj or {}
+    require_operator_profile(options.get("config_path"))
     config = options.get("early_config", {})
     if preset_selector is not None or recovering_preset or reader_grants is not None or worktrees or code_index:
         from wairu.config.resolver import resolve_config

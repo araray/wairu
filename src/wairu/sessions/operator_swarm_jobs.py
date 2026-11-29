@@ -28,7 +28,7 @@ from wairu.sessions.swarm_routes import (
     pool_grant,
     split_worker_route,
 )
-from wairu.sessions.swarm_submissions import operator_manifest
+from wairu.sessions.swarm_submissions import operator_manifest, require_operator_profile
 
 
 def require_detached_credentials(session, routes: Callable[[], Iterable[str | WorkerRoute]]) -> None:
@@ -104,6 +104,7 @@ def queue_operator_swarm(
     batch = submission.batch
     if operator_manifest(jobs.session_journal, jobs.workspace, batch, submission=submission):
         return {"batch_id": batch, "state": "admitted"}
+    require_operator_profile(config_path)
     if preflight is not None:
         preflight()
 
