@@ -310,6 +310,17 @@ async def test_second_process_stops_active_and_queued_members_while_siblings_fin
         stopped_all = stop_selected("--all")
         assert stopped_all.exit_code == 0, stopped_all.output
         assert json.loads(stopped_all.stdout) == {**selection, "finished": [1, 4]}
+        timeline = cli.invoke(app, ["swarm", "timeline", batch])
+        assert timeline.exit_code == 0, timeline.output
+        report = json.loads(timeline.stdout)
+        active, queued = report["stop_requests"]
+        assert active["member"] == 2 and queued["member"] == 3
+        assert "start_sequence" in active and "start_sequence" not in queued
+        for request, original in zip((active, queued), selection["requested"], strict=True):
+            assert request["requested_at"] == original["requested_at"]
+            assert request["state"] == "acknowledged" and request["result_outcome"] == "cancelled"
+            assert any(row["sequence"] == request["result_sequence"] and row.get("member") == request["member"]
+                       and row["kind"] == "member.result" for row in report["batch_events"])
         recovered = await make_swarm(tmp_path)
         recovered.journal = journal
         assert "No eligible members" in (await recovered.resume(batch, retry_unknown=True))["error"]
@@ -330,6 +341,8 @@ async def test_durable_stop_before_coordinator_death_fences_retry_unknown(tmp_pa
 
     from wairu.sessions.journal import default_journal
     from wairu.sessions.swarm_control import request_member_stop
+    from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+    from wairu.sessions.swarm_watch import format_swarm_watch, swarm_watch_snapshot
 
     if not hasattr(signal, "SIGSTOP"):
         pytest.skip("requires suspending the coordinator before it can observe the stop")
@@ -345,8 +358,14 @@ async def test_durable_stop_before_coordinator_death_fences_retry_unknown(tmp_pa
         os.kill(host.pid, signal.SIGSTOP)
         await asyncio.to_thread(os.waitpid, host.pid, os.WUNTRACED)
         batch = journal.streams(str(tmp_path), "swarm")[0]["id"]
-        request_member_stop(journal, str(tmp_path), batch, 2, 1)
+        stop = request_member_stop(journal, str(tmp_path), batch, 2, 1)
         assert read_swarm(journal, str(tmp_path), batch)["members"][1]["state"] == "stop_requested"
+        active = swarm_watch_snapshot(journal, str(tmp_path), batch, [2])
+        assert active["members"] == [{"member": 2, "generation": 1, "state": "stop_requested",
+                                      "stop_requested_at": stop["requested_at"]}]
+        assert "stop requested at " in format_swarm_watch(active)
+        [pending] = inspect_swarm_timeline(journal, str(tmp_path), batch, 2)["stop_requests"]
+        assert pending["state"] == "requested" and "start_sequence" in pending
     finally:
         if host.is_alive():
             host.kill()
@@ -359,6 +378,11 @@ async def test_durable_stop_before_coordinator_death_fences_retry_unknown(tmp_pa
     roster = read_swarm(journal, str(tmp_path), batch)
     assert roster["generation"] == 2 and roster["state"] == "partial"
     assert roster["members"][1]["state"] == "stop_unconfirmed"
+    report = inspect_swarm_timeline(journal, str(tmp_path), batch, 2)
+    [unconfirmed] = report["stop_requests"]
+    [resumed] = [entry for entry in report["batch_events"] if entry["kind"] == "batch.resumed"]
+    assert unconfirmed == {**pending, "state": "unconfirmed", "successor_sequence": resumed["sequence"]}
+    assert 2 not in resumed["selected_members"]
     assert (tmp_path / "invocations").read_text().splitlines() == [
         "alpha",
         "beta",
@@ -372,6 +396,7 @@ async def test_stop_committed_before_a_worker_failure_remains_in_force(tmp_path,
     from wairu.sessions.swarm_control import request_member_stop
     from wairu.sessions.swarm_receipts import SwarmReceipts
     from wairu.sessions.swarm_retry import select_retry_members
+    from wairu.sessions.swarm_timeline import inspect_swarm_timeline
     from wairu.subagents import SubagentResult
 
     monkeypatch.chdir(tmp_path)
@@ -393,15 +418,21 @@ async def test_stop_committed_before_a_worker_failure_remains_in_force(tmp_path,
         select_retry_members(roster, [1], retry_unknown=True)
     report = swarm._parent_report(roster, {"generation": 1})
     assert report["members"][1]["summary"] == "saved sibling" and not report["ok"]
+    timeline = inspect_swarm_timeline(swarm.journal, receipt.workspace, receipt.id)
+    [stop] = timeline["stop_requests"]
+    assert stop["result_outcome"] == "failed" and stop["result_sequence"] == 3
     if recovery_state:
         assert report["members"][0]["state"] == "stop_unconfirmed"
+        assert stop["state"] == "unconfirmed"
     else:
         assert report["members"][0]["error"] == "saved failure"
+        assert stop["state"] == "result_recorded"
 
 
 async def test_old_generation_stop_committed_during_resume_fences_first_send(tmp_path, monkeypatch):
     from wairu.sessions.swarm_control import request_member_stop
     from wairu.sessions.swarm_receipts import SwarmReceipts
+    from wairu.sessions.swarm_timeline import inspect_swarm_timeline
 
     monkeypatch.chdir(tmp_path)
     swarm = await make_swarm(tmp_path)
@@ -439,6 +470,10 @@ async def test_old_generation_stop_committed_during_resume_fences_first_send(tmp
     roster = read_swarm(swarm.journal, workspace, receipt.id)
     assert roster["members"][0]["history"][0]["stop_requested_at"] > 0
     assert roster["members"][1]["state"] == "completed"
+    [stop] = inspect_swarm_timeline(swarm.journal, workspace, receipt.id, 1)["stop_requests"]
+    assert stop["generation"] == 1 and stop["admission_sequence"] == 1
+    assert stop["state"] == "no_start_recorded" and stop["successor_sequence"] == 2
+    assert "start_sequence" not in stop and "result_sequence" not in stop
 
 
 async def test_selected_retry_is_atomic_generation_fenced_and_preserves_skipped_work(

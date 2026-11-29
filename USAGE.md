@@ -2853,6 +2853,12 @@ a started member's stop, a successor reports `stop_unconfirmed`. Ordinary
 resume and `--retry-unknown` both respect the operator's stop. To run that
 item again, submit it as part of a new batch.
 
+`wairu swarm timeline BATCH_ID --member 2 --tree` shows the original stop
+request and links it to the member start, result and generation boundaries
+that were recorded. In the attached roster, enter `/timeline 2` for the
+same view. `wairu swarm watch BATCH_ID --member 2` displays the request time
+as soon as it appears in the roster.
+
 For a recorded parent, `wairu run --resume-turn TURN_ID` can finish the original
 swarm call as soon as every member has a result or a durable stop. The partial
 report keeps completed findings and identifies any `stop_unconfirmed` outcome.

@@ -12,6 +12,7 @@ from pathlib import Path
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest, default_journal
 from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in, provider_summary
 from wairu.sessions.swarm_continuations import continuation_records
+from wairu.sessions.swarm_control import member_stops_in
 from wairu.sessions.swarm_history_inputs import inspect_copied_inputs, inspect_handoff_inputs
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_nested import nested_child_in, nested_parent_start
@@ -408,6 +409,50 @@ def swarm_batch_events(db, receipt, member):
     return rows, manifest, roster, starts
 
 
+def _stop_requests(rows, roster, starts, requests, member):
+    """Join owner requests to original coordinates without assigning a journal sequence to a stop."""
+    if not requests:
+        return []
+    admissions, results, closes = {}, {}, {}
+    for row, entry in zip(rows, roster, strict=True):
+        generation, kind = entry["generation"], entry["kind"]
+        if kind in {"batch.opened", "batch.resumed"}:
+            admitted = (range(1, entry["roster_size"] + 1) if kind == "batch.opened" else entry["selected_members"])
+            admissions[generation] = entry["sequence"], admitted, row["body"].get("member_control") == 1
+        elif kind == "member.result":
+            results[generation, entry["member"]] = entry, bool(row["body"]["result"].get("recovery_state"))
+        elif kind == "batch.closed":
+            closes.setdefault(generation, entry["sequence"])
+
+    report = []
+    for (generation, ordinal), requested_at in sorted(requests.items()):
+        if member is not None and member != ordinal:
+            continue
+        sequence, admitted, enabled = admissions.get(generation, (None, (), False))
+        if (not enabled or ordinal not in admitted or type(requested_at) not in (int, float)
+                or not 0 < requested_at < 253402300800):
+            raise ValueError("Swarm stop receipt is outside its recorded admission")
+        start, close, successor = starts.get((ordinal, generation)), closes.get(generation), admissions.get(generation + 1)
+        entry = {"generation": generation, "member": ordinal, "requested_at": requested_at,
+                 "admission_sequence": sequence, "state": "requested"}
+        if start:
+            entry["start_sequence"] = start["sequence"]
+        if close is not None:
+            entry["close_sequence"] = close
+        if successor:
+            entry["successor_sequence"] = successor[0]
+        if saved := results.get((generation, ordinal)):
+            result, uncertain = saved
+            outcome = result["outcome"]
+            state = ("acknowledged" if outcome == "cancelled" else
+                     "unconfirmed" if uncertain and outcome in {"failed", "timed_out"} else "result_recorded")
+            entry.update(state=state, result_sequence=result["sequence"], result_outcome=outcome)
+        elif close is not None or successor:
+            entry["state"] = "unconfirmed" if start else "no_start_recorded"
+        report.append(entry)
+    return report
+
+
 def replay_coding_swarm_in(db, turn, effect):
     """Follow a coding effect through committed batch and worker rows in insertion order."""
     if effect["turn"] != turn.id:
@@ -449,6 +494,7 @@ def swarm_timeline_in(db, receipt, member, selected, *, unavailable=()):
     """Project an admitted roster and worker turns in the caller's read transaction."""
     batch, journal = receipt.id, receipt.journal
     rows, manifest, roster, starts = swarm_batch_events(db, receipt, member)
+    stops = _stop_requests(rows, roster, starts, member_stops_in(db, receipt.workspace, batch), member)
     workers, summaries = _worker_events(journal, db, receipt, manifest, starts, member, selected)
     tower_events = None
     if (manifest.get("operator_submission") or {}).get("version") == 2:
@@ -475,6 +521,7 @@ def swarm_timeline_in(db, receipt, member, selected, *, unavailable=()):
         "batch_events": [entry for entry in roster if member is None or entry.get("member", member) == member],
         "worker_events": workers,
         **({"tower_events": tower_events} if tower_events is not None else {}),
+        **({"stop_requests": stops} if stops else {}),
     }
 
 
@@ -635,7 +682,31 @@ def format_swarm_worker_entry(entry):
 
 
 def swarm_event_count(report):
-    return len(report["batch_events"]) + len(report.get("tower_events", ())) + max(1, len(report["worker_events"]))
+    return (len(report["batch_events"]) + len(report.get("tower_events", ()))
+            + max(1, len(report["worker_events"])) + len(report.get("stop_requests", ())))
+
+
+def _format_stop_request(entry):
+    status = {
+        "requested": "Awaiting a recorded outcome",
+        "acknowledged": "Member cancellation recorded",
+        "unconfirmed": "Stop outcome unconfirmed",
+        "no_start_recorded": "Generation ended without a recorded member start",
+        "result_recorded": "Member result recorded",
+    }[entry["state"]]
+    timestamp = datetime.fromtimestamp(entry["requested_at"], timezone.utc).isoformat(timespec="milliseconds")
+    lines = [f"Stop requested · generation {entry['generation']} · member {entry['member']}",
+             f"  {timestamp} · {status}", f"  Admission · batch #{entry['admission_sequence']}"]
+    if "start_sequence" in entry:
+        lines.append(f"  Member start · batch #{entry['start_sequence']}")
+    if "result_sequence" in entry:
+        result = entry["result_outcome"].replace("_", " ")
+        lines.append(f"  Result · batch #{entry['result_sequence']} · {result}")
+    if "close_sequence" in entry:
+        lines.append(f"  Generation closed · batch #{entry['close_sequence']}")
+    if "successor_sequence" in entry:
+        lines.append(f"  Next admission · batch #{entry['successor_sequence']}")
+    return "\n".join(lines)
 
 
 def format_swarm_event(report, index):
@@ -648,9 +719,12 @@ def format_swarm_event(report, index):
         from wairu.sessions.tower_timeline import format_tower_event
 
         return format_tower_event(tower[index])
-    if workers:
-        return format_swarm_worker_entry(workers[index - len(tower)])
-    return "No recorded worker turn receipts for this selection."
+    index -= len(tower)
+    if index < len(workers):
+        return format_swarm_worker_entry(workers[index])
+    if not workers and index == 0:
+        return "No recorded worker turn receipts for this selection."
+    return _format_stop_request(report["stop_requests"][index - max(1, len(workers))])
 
 
 def format_swarm_timeline(report):

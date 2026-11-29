@@ -114,14 +114,17 @@ async def test_socket_avui_stops_marked_members_with_one_generation_request(tmp_
                 assert set(member_stops(journal, str(workspace), batch.id)) == {(1, 1), (1, 2)}
                 return b"\t/stop 1 all\r"
 
-            def all_requested():
-                return set(member_stops(journal, str(workspace), batch.id)) == {(1, 1), (1, 2), (1, 3)}
+            def open_timeline():
+                assert set(member_stops(journal, str(workspace), batch.id)) == {(1, 1), (1, 2), (1, 3)}
+                return b"/timeline 2\r"
 
             await asyncio.to_thread(
                 run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
                 [(b"roster verified", b"\x1b[B \x1b[B c"),
                  (b"stop requested for members 1, 2", stop_all),
-                 (all_requested, b"\x11")],
+                 (b", 3", open_timeline),
+                 ((b"Swarm timeline", b"Stop requested", b"member 2"), b"\x1b"),
+                 (b"beta", b"\x11")],
                 cwd=workspace, dimensions=(24, 110), line_input=False,
             )
             assert set(member_stops(journal, str(workspace), batch.id)) == {(1, 1), (1, 2), (1, 3)}

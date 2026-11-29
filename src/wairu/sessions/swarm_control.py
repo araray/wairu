@@ -225,14 +225,19 @@ def member_stops(
 ) -> dict[tuple[int, int], float]:
     """Return durably requested generation/member pairs in this workspace."""
     with journal.transaction() as db:
-        if not db.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_member_stops'"
-        ).fetchone():
-            return {}
-        rows = db.execute(
-            """SELECT generation,member,requested_at FROM swarm_member_stops
-            JOIN streams ON streams.id=swarm_member_stops.batch
-            WHERE batch=? AND streams.workspace=? AND streams.category='swarm'""",
-            (batch, workspace),
-        )
-        return {(r["generation"], r["member"]): r["requested_at"] for r in rows}
+        return member_stops_in(db, workspace, batch)
+
+
+def member_stops_in(db, workspace: str, batch: str) -> dict[tuple[int, int], float]:
+    """Read stop receipts in the caller's roster snapshot."""
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_member_stops'"
+    ).fetchone():
+        return {}
+    rows = db.execute(
+        """SELECT generation,member,requested_at FROM swarm_member_stops
+        JOIN streams ON streams.id=swarm_member_stops.batch
+        WHERE batch=? AND streams.workspace=? AND streams.category='swarm'""",
+        (batch, workspace),
+    )
+    return {(r["generation"], r["member"]): r["requested_at"] for r in rows}

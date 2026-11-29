@@ -11,6 +11,7 @@ import pytest
 import wairu
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.swarm_lineage import inspect_swarm_lineage
+from wairu.sessions.swarm_timeline import inspect_swarm_timeline
 
 
 @pytest.mark.parametrize("cut", ["crash-stopped", "crash-with-sibling"])
@@ -41,13 +42,21 @@ def test_recorded_mixed_parent_seals_after_a_durable_selected_stop(tmp_path, mon
     evidence = json.loads((fixture / "evidence.json").read_text())
     member = evidence["roster"]["members"][0]
     journal = SessionJournal(fixture / "home/.local/share/wairu/journal")
+    workspace = str(fixture / "workspace")
+    stopped = inspect_swarm_timeline(journal, workspace, evidence["mixed_batch"], member=3)
+    [stop] = stopped["stop_requests"]
+    assert stop["requested_at"] == evidence["stop"]["requested_at"]
+    assert (stop["generation"], stop["member"], stop["state"]) == (1, 3, "unconfirmed")
+    assert "start_sequence" in stop and "result_sequence" not in stop
+    assert ("close_sequence" in stop if cut == "crash-stopped" else "successor_sequence" in stop)
     paths = list(trace_dir.glob(f"swarm-{evidence['mixed_batch']}-1-*.jsonl"))
     assert paths
-    report = inspect_swarm_lineage(journal, str(fixture / "workspace"), member["agent_id"], captures=paths)
+    report = inspect_swarm_lineage(journal, workspace, member["agent_id"], captures=paths)
     original, continued = report["positions"]
     assert report["head"] == member["id"]
     assert original["batch_id"] == evidence["original_batch"] and original["parent"]["kind"] == "coding"
     assert continued["batch_id"] == evidence["mixed_batch"] and continued["parent"]["turn_id"] == evidence["turn"]
+    assert "stop_requests" not in continued
     assert continued["continued_from"]["batch_id"] == original["batch_id"]
     [receipt] = [entry for entry in continued["batch_events"] if entry["kind"] == "member.result"]
     assert receipt["generation"] == 1

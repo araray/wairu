@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from datetime import datetime, timezone
 from time import sleep, time
 
 from wairu.host.job_access import plain_output
@@ -125,6 +126,8 @@ def swarm_watch_snapshot(journal, workspace, batch, members=()):
         if members and ordinal not in members:
             continue
         row = {"member": ordinal, "generation": member.get("generation", 1), "state": member["state"]}
+        if "stop_requested_at" in member:
+            row["stop_requested_at"] = member["stop_requested_at"]
         if data := activity["workers"].get(ordinal):
             row["activity"] = data
         if member.get("generation", 1) == roster["generation"] and ordinal in routing:
@@ -194,6 +197,9 @@ def format_swarm_watch(snapshot):
         lines.append("Roster advanced during the observation")
     for member in snapshot["members"]:
         label = f"  Member {member['member']} · g{member['generation']} · {member['state']}"
+        if "stop_requested_at" in member:
+            requested = datetime.fromtimestamp(member["stop_requested_at"], timezone.utc).isoformat(timespec="milliseconds")
+            label += f" · stop requested at {requested}"
         if scheduled := member.get("scheduling"):
             label += f" · {scheduled['state']} · {scheduled['detail']}"
         if row := member.get("activity"):

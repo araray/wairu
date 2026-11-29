@@ -862,6 +862,7 @@ class HostClient:
         report = await self._read_view("swarm.timeline", "swarm.timeline.page", batch_id=batch, **scope)
         if (report.get("schema") != "wairu.swarm.timeline.v1" or report.get("batch_id") != batch
                 or report.get("member") != member or report.get("captures") != []
+                or ("stop_requests" in report and not isinstance(report["stop_requests"], list))
                 or any(not isinstance(report.get(key), list) for key in ("batch_events", "worker_events"))):
             raise HostConnectionError("The host returned a different swarm timeline")
         return report
