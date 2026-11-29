@@ -236,7 +236,10 @@ def test_read_output_from_the_admitted_handoff_only(routes, monkeypatch, mode, c
     assert "Checked." in run(start)
     [content] = observed
     if expected_error:
-        assert content == "Error: [execution_failed] Tool read_tool_output failed while executing."
+        if condition == "missing":
+            assert content == "Error: [unavailable] Stored tool output is unavailable"
+        else:
+            assert content == "Error: [execution_failed] Tool read_tool_output failed while executing."
         _, current, *_ = _command(["turn", "list"])
         receipt = CodingReceipts(previous.journal, previous.workspace, current["id"], parent=previous.parent)
         receipt.load()
