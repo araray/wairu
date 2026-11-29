@@ -1387,6 +1387,8 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
         rows.append(recorded_route_row(route))
     if limit := report.get("tool_round_limit_reached"):
         rows.append(("Tool round limit", f"Reached at step {limit} · tools disabled for the final response"))
+    if limit := report.get("max_output_tokens"):
+        rows.append(("Requested output limit", f"{limit:,} tokens per model request"))
     if check := report.get("required_check"):
         rows.append(("Required shell check", required_check_summary(check)))
     counts = report["model_requests"].copy()

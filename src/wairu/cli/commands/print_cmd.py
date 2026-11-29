@@ -119,6 +119,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_LIMIT_SYNTHESIS_POLICY,
     TOOL_REJECTED,
     TOOL_SYNTHESIS_EMPTY,
+    max_output_tokens_from_config,
     max_tool_rounds_from_config,
     offload_shell_feedback_from_config,
     shell_result_summary,
@@ -338,6 +339,7 @@ def print_command(
         offload_shell_feedback = record_turn and offload_policy
         tool_schema_budget = tool_schema_budget_from_config(protocol_section)
         max_tool_rounds = max_tool_rounds_from_config(round_settings)
+        output_limit = max_output_tokens_from_config(protocol_section) if record_turn and budget is None else None
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return EXIT_FATAL
@@ -588,10 +590,13 @@ def print_command(
                 if swarm_scope and hook_runner and (hook_runner.has_pre_tool or hook_runner.has_post_tool):
                     raise ValueError("Recorded headless swarms require a profile without pre-tool or post-tool hooks")
                 if resume_turn is not None:
-                    tool_limits = {key: receipts.opened[key] for key in ("max_tool_rounds", "tool_limit_synthesis")
+                    tool_limits = {key: receipts.opened[key]
+                                   for key in ("max_tool_rounds", "tool_limit_synthesis", "max_output_tokens")
                                    if key in receipts.opened}
                 else:
                     tool_limits = {"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}
+                    if output_limit is not None:
+                        tool_limits["max_output_tokens"] = output_limit
                     if CODING_RECEIPT_VERSION > 1:
                         tool_limits["tool_limit_synthesis"] = TOOL_LIMIT_SYNTHESIS_POLICY
                 binding_fields = {

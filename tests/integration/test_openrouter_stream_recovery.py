@@ -127,6 +127,7 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
     if backend == "native":
         pytest.importorskip("openrouter")
     use_picker = backend == "openai" and fault is None
+    output_limit = 8192 if backend == "native" and fault is None else None
     entry = Path(sys.executable).with_name("wairu-next" if use_picker else "wairu")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
@@ -146,6 +147,10 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
 
     with replacement.serve(script) as endpoint:
         env, profile = configure(tmp_path, endpoint, provider, backend)
+        if output_limit is not None:
+            profile.write_text(profile.read_text().replace(
+                "[wairu.protocol]\n", f"[wairu.protocol]\nmax_output_tokens={output_limit}\n",
+            ))
         argv = [str(entry), "--config", str(profile)]
         launch = [*argv, "run", "--session", "owner", "--trace-dir", str(captures), "--trace-http"]
         if backend == "native" and not fault:
@@ -199,6 +204,10 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
             assert (workspace / "quote.py").read_text() == replacement.ORIGINAL and not executions.exists()
             assert len(script.requests) == 2
 
+        if output_limit is not None:
+            content = profile.read_text()
+            assert f"max_output_tokens={output_limit}" in content
+            profile.write_text(content.replace(f"max_output_tokens={output_limit}", "max_output_tokens=4096"))
         with Peer([*argv, "--resume", "owner"], env, workspace, 90, tmp_path / "after.log") as peer:
             peer.terminal(b"provider_outcome_unknown" if fault else b"/allow 1")
             assert len(script.requests) == 2
@@ -247,6 +256,14 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
     [turn] = journal.streams(str(workspace), "coding")
     events = journal.events(str(workspace), "coding", turn["id"])
     assert events[0]["body"]["options"].get("effort") == effort
+    if output_limit is not None:
+        assert events[0]["body"]["max_output_tokens"] == output_limit
+        assert [request["body"]["max_tokens"] for request in script.requests] == [output_limit] * 4
+        usage = subprocess.run(
+            [*argv, "turn", "usage", turn["id"], "--json"], cwd=workspace, env=env,
+            text=True, capture_output=True, check=True, timeout=25,
+        )
+        assert json.loads(usage.stdout)["max_output_tokens"] == output_limit
     starts = [row["body"]["completion"] for row in events if row["kind"] == "attempt.started"]
     assert starts and all(binding.get("tool_stream") is True for binding in starts)
     settled = [row["body"]["stream_finish_reason"] for row in events if row["kind"] == "attempt.settled"]

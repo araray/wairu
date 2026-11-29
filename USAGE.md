@@ -128,6 +128,13 @@ the redraft still lacks a verified normal ending, Wairu shows the saved
 answer as incomplete and pauses queued follow-ups. The turn journal and
 `/trace` retain both endings.
 
+For new unbudgeted recorded Lite turns, add `max_output_tokens = 8192` to
+`[wairu.protocol]` to request an output limit on each provider call. The
+selected model route is pinned for the turn. The same limit applies to tool
+feedback and the final reply, including after a restart. `/usage turn TURN_ID`
+and `wairu turn usage TURN_ID` show the requested limit beside measured usage.
+Guarded turns use the output limit on their spending budget.
+
 On a compatible llmcore build, native tool results attach to the assistant
 message that requested them. A reviewer can read a file, read it again after
 an edit in a later assignment, and compare both results even when the service

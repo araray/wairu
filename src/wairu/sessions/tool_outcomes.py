@@ -86,6 +86,15 @@ def max_tool_rounds_from_config(section: object) -> int:
     return rounds
 
 
+def max_output_tokens_from_config(section: object) -> int | None:
+    if not isinstance(section, dict) or "max_output_tokens" not in section:
+        return None
+    value = section["max_output_tokens"]
+    if type(value) is not int or not 0 < value < 2**31:
+        raise ValueError("wairu.protocol.max_output_tokens must be a positive 32-bit integer")
+    return value
+
+
 def offload_shell_feedback_from_config(section: object) -> bool:
     policy = section.get("offload_shell_feedback", False) if isinstance(section, dict) else False
     if type(policy) is not bool:

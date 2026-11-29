@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 def can_observe_direct_throttle(client, provider, route) -> bool:
     """Check HTTP evidence support for a route without a dynamic fallback."""
-    if set(route) - {"target", "effort", "reasoning_effort"}:
+    if set(route) - {"target", "effort", "reasoning_effort", "max_tokens", "max_completion_tokens", "max_output_tokens"}:
         return False
     try:
         from llmcore.exceptions import LLMCoreError

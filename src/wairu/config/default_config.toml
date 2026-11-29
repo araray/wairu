@@ -230,6 +230,10 @@ tool_loop = "coding"
 # Cap tool-capable steps per new Lite turn. Set 0 for replies without tools.
 # max_tool_rounds = 5
 
+# Set the requested output-token limit for each model call in a new,
+# unbudgeted recorded Lite turn. Guarded runs use the selected budget's limit.
+# max_output_tokens = 8192
+
 # A positive schema token budget enables the Lite coding loop and loads
 # additional tools through find_tools.
 # tool_schema_budget = 2304

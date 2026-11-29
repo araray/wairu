@@ -75,8 +75,14 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
         path.parent.mkdir(parents=True)
     with replacement.serve(script) as endpoint:
         env, profile = configure(tmp_path, endpoint, "openrouter", "native")
+        route_flags = ["--provider", "openrouter", "--model", MODEL]
+        if boundary == "model-proposal":
+            profile.write_text(profile.read_text().replace(
+                "[wairu.protocol]\n", "[wairu.protocol]\nmax_output_tokens=8192\n",
+            ).replace('default_provider="offline-startup"', 'default_provider="openrouter"'))
+            route_flags = []
         base = [str(entry), "--config", str(profile)]
-        options = ["--engine", "lite", "--provider", "openrouter", "--model", MODEL,
+        options = ["--engine", "lite", *route_flags,
                    "--allowed-tools", "run_command", "--output-format", "jsonl",
                    "--trace-context", "--trace-http-bodies", "10"]
 
@@ -133,6 +139,9 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
                             assert watcher.poll() is None and time.monotonic() < deadline
                             time.sleep(.02)
                         assert not resume_capture.exists()
+                        if boundary == "model-proposal":
+                            content = profile.read_text()
+                            profile.write_text(content.replace("max_output_tokens=8192", "max_output_tokens=4096"))
                         resumed = cli(*options, "--resume-turn", identifier, "--trace-file", str(resume_capture), jsonl=True)
                         _, error = watcher.communicate(timeout=10)
                         assert watcher.returncode == 0, error
@@ -172,6 +181,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             [receipt] = [row for row in timeline["events"] if row["kind"] == boundary_kind]
             assert receipt["observed_in"][0]["kind"] == boundary_kind
         if boundary == "model-proposal":
+            assert [request["body"]["max_tokens"] for request in script.requests] == [8192, 8192]
             offline = tmp_path / "resume-02" / "native" / "trace.jsonl"
             offline.parent.mkdir(parents=True)
             replay = cli(*options, "--resume-turn", identifier, "--trace-file", str(offline), jsonl=True)
@@ -182,6 +192,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             shutil.copy2(resume_capture, duplicate)
             trial = report_trial(tmp_path, workspace)
             assert trial["usage"]["model_requests"] == {"settled": 2}
+            assert trial["usage"]["max_output_tokens"] == 8192
             assert trial["observed_provider_outcomes"] == {"returned": 2}
             assert [source["state"] for source in trial["captures"]] == ["read", "read", "read", "missing", "duplicate"]
             assert trial["tool_outcomes"] == {"succeeded": 1}

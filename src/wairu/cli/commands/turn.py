@@ -228,6 +228,8 @@ def turn_usage(
         payload = {key: report[key] for key in fields}
         if limit := report.get("tool_round_limit_reached"):
             payload["tool_round_limit_reached"] = limit
+        if limit := report.get("max_output_tokens"):
+            payload["max_output_tokens"] = limit
         if check := report.get("required_check"):
             payload["required_check"] = check
         if feedback := report.get("shell_feedback_offload"):

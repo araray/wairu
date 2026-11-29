@@ -388,7 +388,7 @@ def report_trial(run, workspace):
     _compare_trial_context(activity["model_requests"], traces)
     usage_fields = ("phase", "closed", "recorded_route", "model_requests", "model_request_timing", "journal_span_us",
                     "wall_timing", "first_stream_text_timing", "tool_activity", "output_truncated", "tool_stop", "steps",
-                    "shell_feedback_offload")
+                    "shell_feedback_offload", "max_output_tokens")
     return {
         "schema": "wairu.chess.trial.v1", "trial": run.name, "turn_id": turn_id, "through_seq": usage["through_seq"],
         "usage": {field: usage[field] for field in usage_fields if field in usage},

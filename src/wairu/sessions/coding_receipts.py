@@ -86,7 +86,8 @@ from wairu.sessions.tool_outcomes import (
     TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
     TOOL_REJECTED, TOOL_STALLED, UNCHANGED_READ_TOOL_FAILURE_POLICY, local_read_round, repeated_local_reads,
     TOOL_SYNTHESIS_EMPTY, compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
-    output_limited_answer, shell_result_summary, stalled_tool_response, tool_error_summary, tool_failure, tool_outcome_ok,
+    max_output_tokens_from_config, output_limited_answer, shell_result_summary, stalled_tool_response,
+    tool_error_summary, tool_failure, tool_outcome_ok,
 )
 from wairu.sessions.tool_routes import ToolRoute
 from wairu.sessions.turn_pausing import PAUSE_FENCED, require_no_pause
@@ -811,6 +812,10 @@ class CodingReceipts(JournalWriter):
                 or type(body["max_tool_rounds"]) is not int or body["max_tool_rounds"] < 0
             ):
                 raise ValueError("Invalid recorded tool round limit")
+            if "max_output_tokens" in body:
+                if self.stream_category != "coding" or version == 1 or "budget_id" in body or "plan_policy" in body:
+                    raise ValueError("Invalid recorded output-token limit")
+                max_output_tokens_from_config(body)
             worker_context = self.stream_category == "swarm-turn" and "compaction" in body
             if worker_context:
                 from wairu.sessions.swarm_compaction import validate_worker_compaction_policy

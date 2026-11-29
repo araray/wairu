@@ -85,8 +85,8 @@ from wairu.sessions.tool_dispatch import (
     tool_role_mode_from_config,
 )
 from wairu.sessions.tool_outcomes import (
-    DEFAULT_TOOL_ROUNDS, TOOL_LIMIT_SYNTHESIS_POLICY, max_tool_rounds_from_config, offload_shell_feedback_from_config,
-    recorded_reply_notices, tool_limit_notice, tool_outcome_status,
+    DEFAULT_TOOL_ROUNDS, TOOL_LIMIT_SYNTHESIS_POLICY, max_output_tokens_from_config, max_tool_rounds_from_config,
+    offload_shell_feedback_from_config, recorded_reply_notices, tool_limit_notice, tool_outcome_status,
 )
 from wairu.sessions.usage import UsageTally
 from wairu.tui.components import (
@@ -1475,6 +1475,7 @@ class REPLSession:
         config: dict[str, Any] | None = None,
         project_context: ProjectContextSnapshot | None = None,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
+        max_output_tokens: int | None = None,
         tool_limit_synthesis: int | None = None,
         offload_shell_feedback: bool = False,
         legacy_shell_feedback_config: bool = False,
@@ -1490,7 +1491,7 @@ class REPLSession:
         config = self._config if config is None else config
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
-            frozen_keys = {"max_tool_rounds"}
+            frozen_keys = {"max_tool_rounds", "max_output_tokens"}
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
             if isinstance(protocol, dict) and frozen_keys.intersection(protocol):
@@ -1522,6 +1523,7 @@ class REPLSession:
             "config": config,
             **({"reference_dirs": self._reference_dirs} if self._reference_dirs else {}),
             **({"max_tool_rounds": max_tool_rounds} if max_tool_rounds != DEFAULT_TOOL_ROUNDS else {}),
+            **({"max_output_tokens": max_output_tokens} if max_output_tokens is not None else {}),
             **({"tool_limit_synthesis": tool_limit_synthesis} if tool_limit_synthesis is not None else {}),
             **({"offload_shell_feedback": True} if offload_shell_feedback else {}),
             "project_context": project,
@@ -1789,6 +1791,8 @@ class REPLSession:
             compaction = compaction_policy(self._wairu_config_section("compaction"), admit_feedback_retry=True)
             spending = None
             budget_fields = {}
+            output_limit = (max_output_tokens_from_config(self._wairu_config_section("protocol"))
+                            if not planning and self._recorded_budget is None else None)
             if self._recorded_budget is not None:
                 if options.get("attachments"):
                     raise UnsettledTurn("contract_changed", "Budgeted interactive turns require text-only input")
@@ -1859,6 +1863,8 @@ class REPLSession:
             tool_limits = {"tool_limit_synthesis": TOOL_LIMIT_SYNTHESIS_POLICY}
             if max_tool_rounds != DEFAULT_TOOL_ROUNDS:
                 tool_limits["max_tool_rounds"] = max_tool_rounds
+            if output_limit is not None:
+                tool_limits["max_output_tokens"] = output_limit
             runtime = getattr(self._llmcore, "config", None)
             defaults = runtime.get("llmcore", {}) if callable(getattr(runtime, "get", None)) else {}
             bootstrap = {key: defaults.get(f"default_{key}") for key in ("provider", "model")}
@@ -2181,6 +2187,7 @@ class REPLSession:
         frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
         binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
                            "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
+                           "max_output_tokens": opened.get("max_output_tokens"),
                            "tool_limit_synthesis": opened.get("tool_limit_synthesis"),
                            "offload_shell_feedback": opened.get("offload_shell_feedback") is True}
         # Receipt format identifies which project context contributed to the
