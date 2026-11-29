@@ -1497,6 +1497,10 @@ def _recorded_activity_rows(report) -> Rows:
         p50, p95 = (format_elapsed_us(first_text[key] // 1000) for key in ("p50_ns", "p95_ns"))
         rows.append(("First streamed text", f"p50 {p50} · p95 {p95} · "
                      f"{first_text['measured']:,}/{first_text['requests']:,} requests measured from dispatch"))
+    if provider_latency := report.get("provider_latency"):
+        from wairu.sessions.provider_latency import provider_latency_rows
+
+        rows.extend(provider_latency_rows(provider_latency))
     return rows
 
 

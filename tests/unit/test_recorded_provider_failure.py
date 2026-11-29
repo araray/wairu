@@ -209,6 +209,71 @@ async def test_observation_sidecars_are_keyed_to_the_original_status_row(tmp_pat
         assert provider_outcomes_in(db, writer.id, attempt_sequence=at, step=0) == core
 
 
+async def test_provider_latency_keeps_fallbacks_http_retries_and_gaps_scoped(tmp_path):
+    from wairu.sessions.provider_latency import provider_latency_profile, provider_latency_rows
+    from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
+
+    journal = SessionJournal(tmp_path / "journal")
+    writer = JournalWriter(journal, str(tmp_path), "operator", "coding")
+    await writer.record("open", "turn.opened", {})
+    ms = 1_000_000
+    resolved = {"phase": "resolved", "elapsed_ns": 0}
+    entering = {"phase": "adapter_entered", "elapsed_ns": 3 * ms}
+    response = {"instance": "primary", "model": "team/chess", "outcome": "failed", "duration_ns": 63 * ms,
+                "phases": [resolved, entering, {"phase": "finished", "elapsed_ns": 63 * ms}],
+                "dispatch_timing": {"resolved_ns": 7 * ms, "adapter_entered_ns": 10 * ms},
+                "http": {"state": "observed", "missing": 1, "limited": True, "exchanges": [
+                    {"exchange": 1, "outcome": "eof", "status_code": 429, "duration_ns": 20 * ms},
+                    {"exchange": 2, "outcome": "unconfirmed", "status_code": 200},
+                ]}, "http_transfers": [
+                    {"exchange": 1, "headers_after_request_ns": 15 * ms},
+                    {"exchange": 2, "headers_after_request_ns": 4 * ms, "body_sample_after_request_ns": 5 * ms},
+                ]}
+    second = {"instance": "fallback", "model": "team/chess", "outcome": "returned", "duration_ns": 73 * ms,
+              "phases": [resolved, entering, {"phase": "finished", "elapsed_ns": 73 * ms}],
+              "dispatch_timing": {"resolved_ns": 76 * ms, "adapter_entered_ns": 79 * ms},
+              "http": {"state": "observed", "missing": 0, "limited": False, "exchanges": [
+                  {"exchange": 1, "outcome": "eof", "status_code": 200, "duration_ns": 35 * ms},
+              ]}, "http_transfers": [
+                  {"exchange": 1, "headers_after_request_ns": 8 * ms, "body_sample_after_request_ns": 10 * ms},
+              ]}
+    pending = {"instance": "primary", "model": "team/chess", "outcome": "unconfirmed", "phases": [resolved],
+               "dispatch_timing": {"resolved_ns": 0}}
+    clipped = {"instance": "older", "model": "team/chess", "outcome": "failed", "phases": [
+        resolved, {"phase": "finished", "elapsed_ns": 1},
+    ], "duration_ns": 1, "dispatch_timing": {"resolved_ns": 200 * ms}}
+    requests = []
+    for step, (observed, routes) in enumerate(((2, [response, second]), (1, [pending]), (9, [clipped] * 8), (0, []))):
+        at = await writer.record(str(step), "attempt.started", {"step": step})
+        requests.append({"request_sequence": at, "step": step})
+        if observed:
+            _record(journal, writer.workspace, writer.id, at, {
+                "attempt_sequence": at, "step": step, "observed_routes": observed, "routes": routes,
+            })
+
+    with journal.transaction() as db:
+        profile = provider_latency_profile(requests, provider_outcomes_for_turn_in(db, writer.id))
+    assert profile["coverage"] == dict(requests=4, requests_with_routes=3, observed_routes=12, retained_routes=11,
+                                       routes_with_http_observations=2, observed_http_exchanges=3,
+                                       http_observation_gaps=1, routes_with_http_limit=1)
+    stages = profile["stages"]
+    opening = stages["dispatch_to_first_resolution"]
+    assert (opening["measured"], opening["possible"], opening["p50_ns"], opening["p95_ns"]) == (2, 4, 0, 7 * ms)
+    assert opening["longest"]["request_sequence"] == 2 and opening["longest"]["route_position"] == 1
+    adapter = stages["adapter_to_finish"]
+    assert (adapter["measured"], adapter["possible"]) == (2, 12)
+    assert adapter["longest"]["instance"] == "fallback" and adapter["p95_ns"] == 70 * ms
+    headers = stages["http_to_headers"]
+    assert headers["longest"]["status_code"] == 429 and headers["longest"]["exchange"] == 1
+    assert (headers["measured"], headers["p50_ns"]) == (3, 8 * ms)
+    body = stages["body_sample_to_end"]
+    assert (body["measured"], body["possible"], body["p95_ns"]) == (1, 3, 25 * ms)
+    assert body["longest"]["route_position"] == 2 and body["longest"]["http_outcome"] == "eof"
+    rows = dict(provider_latency_rows(profile))
+    assert "missing HTTP observations" in rows["Provider timing coverage"]
+    assert rows["HTTP first observed body sample to end"].endswith("at request #2 route 2 exchange #1")
+
+
 async def test_prepared_comparison_uses_the_adjacent_request_and_matching_route(tmp_path):
     from wairu.sessions.recorded_provider import provider_activity_in
 

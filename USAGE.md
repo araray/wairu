@@ -6221,6 +6221,13 @@ recorded. The count distinguishes settled replies, known pre-send stops,
 rate limits and unconfirmed replies. An unanswered request stays visible
 after a successful resend. Token and fee totals use the available usage evidence.
 
+The turn report also shows p50 and p95 for dispatch, adapter and HTTP
+intervals, with measured counts and the request, route and exchange behind
+each longest sample. The JSON view keeps the nanosecond values under
+`provider_latency`. The clocks overlap. Use the journal wall-time rows for
+the elapsed time of the whole turn. These measurements come from the
+recorded journal, so they remain available without trace capture files.
+
 Use `/usage last --attempts`, `/usage turn TURN_ID --attempts`, or
 `wairu turn usage TURN_ID --attempts [--json]` for a request-by-request view.
 It shows the receipt and observed provider routes for each request, the saved

@@ -285,12 +285,12 @@ def _read_turn_usage(journal, workspace, parent, turn_id):
     try:
         with journal.transaction() as db:
             db.execute("BEGIN")
-            return turn_usage_in(db, journal, workspace, parent, turn_id)
+            return turn_usage_in(db, journal, workspace, parent, turn_id, include_provider_latency=True)
     except (FileNotFoundError, UninitializedJournal):
         return None
 
 
-def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=False):
+def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=False, include_provider_latency=False):
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.recorded_provider import read_first_stream_text_in
     from wairu.sessions.tool_inventory_receipts import recorded_tool_activity_in
@@ -310,10 +310,18 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
     snapshot = turn_recovery_in(db, turn, live=turn.claimed())
     request_records = model_request_records(db, turn, snapshot, include_timing=True)
     first_text = read_first_stream_text_in(db, turn.id, [item["request_sequence"] for item in request_records])
+    detail = {}
+    if include_provider_latency or include_requests:
+        from wairu.sessions.provider_latency import provider_latency_profile
+        from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in
+
+        checkpoints = provider_outcomes_for_turn_in(db, turn.id)
+        detail["provider_latency"] = provider_latency_profile(request_records, checkpoints)
     if include_requests:
         add_request_usage(db, turn, request_records)
         for request in request_records:
             request["first_stream_text_ns"] = first_text.get(request["request_sequence"])
+        detail.update(model_request_details=request_records, provider_checkpoints=checkpoints)
     requests = Counter(record["state"] for record in request_records)
     model_timing = summarize_intervals(
         record.get("receipt_elapsed_us") for record in request_records if "boundary_sequence" in record
@@ -363,7 +371,7 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
         "model_request_timing": model_timing, "journal_span_us": journal_span,
         "wall_timing": wall_timing, "request_transitions": transitions,
         "first_stream_text_timing": _first_text_stats(request_records, first_text),
-        **({"model_request_details": request_records} if include_requests else {}),
+        **detail,
         "tool_activity": tool_activity,
         **({"shell_feedback_offload": shell_feedback} if shell_feedback else {}),
         **({"required_check": check} if check else {}),

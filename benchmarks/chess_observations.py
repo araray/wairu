@@ -493,7 +493,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
             "usage_sources", "metrics", "tool_stop", "output_truncated",
         )},
         "tools": usage["tool_activity"]["by_tool"], "slowest_tool_effect": slowest_tool,
-        "request_transitions": usage["request_transitions"],
+        "request_transitions": usage["request_transitions"], "provider_latency": usage["provider_latency"],
         "tool_hooks": {"outcomes_by_phase": {phase: dict(counts) for phase, counts in hook_counts.items()},
                        "slowest_by_phase": slowest_hooks},
         "context_events": dict(Counter(event["type"] for event in activity["context_events"])),
@@ -508,7 +508,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
 
 def report_trial(run, workspace, *, summary=False):
     """Join one workspace's durable turn and its original and successor observations."""
-    from wairu.sessions.recorded_provider import prepared_request_change, provider_outcomes_for_turn_in, provider_summary
+    from wairu.sessions.recorded_provider import prepared_request_change, provider_summary
     from wairu.sessions.trace_catalog import recorded_turn_captures
     from wairu.sessions.trace_follow import TraceSourceChanged
     from wairu.sessions.turn_usage import turn_usage_in
@@ -562,7 +562,7 @@ def report_trial(run, workspace, *, summary=False):
         if usage is None or usage["parent_session"]:
             raise ValueError("Choose a recorded headless trial")
         activity = _recorded_trial_activity(db, journal, workspace, turn_id, usage["through_seq"])
-        checkpoints = provider_outcomes_for_turn_in(db, turn_id)
+        checkpoints = usage["provider_checkpoints"]
 
     requests = {row["start"]["at"]: row for row in activity["model_requests"]}
     for receipt in usage["model_request_details"]:
@@ -608,7 +608,7 @@ def report_trial(run, workspace, *, summary=False):
         return _trial_summary(run.name, usage, activity, captures, omitted, outcomes)
     _compare_trial_context(activity["model_requests"], traces)
     usage_fields = ("phase", "closed", "recorded_route", "model_requests", "model_request_timing", "journal_span_us",
-                    "wall_timing", "request_transitions", "first_stream_text_timing", "tool_activity",
+                    "wall_timing", "request_transitions", "first_stream_text_timing", "provider_latency", "tool_activity",
                     "output_truncated", "tool_stop", "steps",
                     "shell_feedback_offload", "max_output_tokens")
     return {

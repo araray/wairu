@@ -430,7 +430,17 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             [receipt] = [row for row in timeline["events"] if row["kind"] == boundary_kind]
             assert receipt["observed_in"][0]["kind"] == boundary_kind
         [shell_result] = [row for row in timeline["events"] if row["kind"] == "tool.result"]
-        usage_timing = cli("turn", "usage", identifier, "--json")["request_transitions"]
+        usage_report = cli("turn", "usage", identifier, "--json")
+        usage_timing = usage_report["request_transitions"]
+        latency = usage_report["provider_latency"]
+        assert latency["coverage"]["requests_with_routes"] == latency["coverage"]["observed_http_exchanges"] == 2
+        for stage in latency["stages"].values():
+            assert stage["measured"] == stage["possible"] == 2
+            assert 0 <= stage["p50_ns"] <= stage["p95_ns"] == stage["longest"]["elapsed_ns"]
+        headers = latency["stages"]["http_to_headers"]["longest"]
+        assert headers["request_sequence"] in {item["attempt_at"] for item in started}
+        assert headers["route_position"] == headers["exchange"] == 1 and headers["status_code"] == 200
+        assert any(row["metric"] == "HTTP request to headers" for row in usage_report["rows"])
         pause_timing = usage_timing["pauses"]
         assert pause_timing["open"] == 0 and pause_timing["measured"] == pause_timing["boundaries"] == 1
         assert pause_timing["sum_us"] > 0
@@ -541,6 +551,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             assert visible_sources["journal_dispatch"]["measured"] == 1
             assert visible_sources["trace_host_attempt"] == {"measured": 0, "longest": None}
             assert summary["request_transitions"] == trial["usage"]["request_transitions"] == usage_timing
+            assert summary["provider_latency"] == trial["usage"]["provider_latency"] == latency
             assert summary["coverage"] == {
                 "linked_requests": 2, "linked_attempts": 2, "prepared_attempts": 2, "prepared_estimates": 2,
                 "wire_request_sizes": 2, "matching_retained_requests": 2, "measured_wire_summaries": 2,
@@ -575,6 +586,7 @@ def test_installed_headless_pause_resumes_the_original_step(tmp_path, monkeypatc
             assert second["context_change"] == change
             gap_summary = report_trial(tmp_path, workspace, summary=True)
             assert gap_summary["request_transitions"] == usage_timing
+            assert gap_summary["provider_latency"] == latency
             assert gap_summary["metrics"] == summary["metrics"] and gap_summary["tools"] == summary["tools"]
             assert gap_summary["first_visible_text"] == summary["first_visible_text"]
             assert gap_summary["coverage"]["linked_requests"] == 1

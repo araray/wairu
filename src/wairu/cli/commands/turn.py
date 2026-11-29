@@ -254,7 +254,7 @@ def turn_usage(
         fields = (
             "turn_id", "through_seq", "phase", "recorded_route", "model_requests",
             "journal_span_us", "model_request_timing", "wall_timing", "request_transitions",
-            "first_stream_text_timing", "tool_activity",
+            "first_stream_text_timing", "provider_latency", "tool_activity",
             "steps", "tools", "budget_id", "spending",
         )
         payload = {key: report[key] for key in fields}
