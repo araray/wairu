@@ -506,7 +506,13 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 return {"message": {"role": "assistant", "content": "Found the file."}}
             assert [row.tool_call_id for row in feedback] == ["read-0", "read-1"]
             assert feedback[0].content == feedback[1].content and "missing.py" in feedback[0].content
-            assert not tools and context[-1].content.startswith("The last two tool rounds failed in the same way.")
+            assert not tools
+            if repeat_case == "steered":
+                assert context[-1].content.startswith("Operator steering for this turn")
+                assert "Confirm the previous failure before finishing." in context[-1].content
+                assert "The last two tool rounds failed in the same way." in context[-1].content
+            else:
+                assert context[-1].content.startswith("The last two tool rounds failed in the same way.")
             return {"message": {"role": "assistant", "content": "Incorrect completion claim. GOAL_COMPLETE"}}
         if (workspace / "one-tool-round").exists() and feedback:
             assert not tools and len(feedback) == 1
@@ -914,13 +920,18 @@ def test_empty_capped_synthesis_redrafts_once_after_restart(workspace, answer):
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
 
 
-@pytest.mark.parametrize("cut", ["before-tool-stall", "tools.stalled"])
-def test_repeated_failed_rounds_survive_a_kill_and_report_a_stalled_turn(workspace, cut, monkeypatch):
+@pytest.mark.parametrize(("cut", "local_close"), [
+    ("before-tool-stall", True), ("tools.stalled", True), ("tools.stalled", False),
+], ids=["local-before-stall", "local-after-stall", "model-after-stall"])
+def test_repeated_failed_rounds_survive_a_kill_and_report_a_stalled_turn(workspace, cut, local_close, monkeypatch):
     from benchmarks.chess_observations import report_activity
     from wairu.cli.turn_watch import format_watch_record, watch_turn
     from wairu.sessions.trace_loops import format_trace_loops, inspect_trace_loops
 
     (workspace / "repeat-failure").touch()
+    if not local_close:
+        settings = workspace / "fixture.toml"
+        settings.write_text(settings.read_text() + '\n[wairu.protocol]\nheadless_stall_synthesis="model"\n')
     turn = interrupted(workspace, cut)
     assert (turn.tool_stall or {}).get("step") == (1 if cut == "tools.stalled" else None)
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * 2
@@ -931,8 +942,15 @@ from pathlib import Path
 from tests.integration.test_coding_recovery import install_coding_provider
 from wairu.cli.main import main
 install_coding_provider(Path.cwd(), None, None)
-main()
 """
+    if local_close and cut == "tools.stalled":
+        entry += """
+from wairu.cli.commands import print_cmd
+async def unexpected_provider(*args, **kwargs):
+    raise AssertionError("A committed local stop should close without initializing llmcore")
+print_cmd._create_llmcore = unexpected_provider
+"""
+    entry += "main()\n"
     completed = subprocess.run(
         [sys.executable, "-c", entry, "--config", "fixture.toml", "--allowed-tools",
          "run_command,patch_file,read_file_lines", "--resume-turn", turn.id,
@@ -948,8 +966,7 @@ main()
     [boundary] = [frame for frame in frames if frame["type"] == "tools.stalled"]
     assert boundary["step"] == 1 and boundary["replayed"] is (cut == "tools.stalled")
     assert boundary["reason"] == "repeated_tool_failure"
-    [synthesis] = [frame for frame in frames if frame["type"] == "model.started" and frame["step"] == 2]
-    assert synthesis["tool_stall_at"] == boundary["at"]
+    synthesis = [frame for frame in frames if frame["type"] == "model.started" and frame["step"] == 2]
     proposals = [row for row in frames if row["type"] == "tool.proposed"]
     results = [row for row in frames if row["type"] == "tool.settled"]
     assert len(boundary["rounds"]) == 2
@@ -959,7 +976,15 @@ main()
         )
         assert round_["result_count"] == round_["call_count"] == 1
         assert round_["results"] == [{"at": result["at"], "name": "read_file_lines", "ok": False, "executed": True}]
-    assert report_activity(frames)["tool_stalls"] == [{"stop": boundary, "synthesis_attempts": [synthesis["at"]]}]
+    [activity] = report_activity(frames)["tool_stalls"]
+    assert activity["stop"] == boundary
+    if local_close:
+        [closure] = [frame for frame in frames if frame["type"] == "tools.stall_closed"]
+        assert closure["tool_stall_at"] == boundary["at"] and activity["closed_locally_at"] == closure["at"]
+        assert not synthesis and not activity["synthesis_attempts"]
+    else:
+        [final_request] = synthesis
+        assert final_request["tool_stall_at"] == boundary["at"] and activity["synthesis_attempts"] == [final_request["at"]]
 
     watch = []
     watch_turn(turn.journal, str(workspace), turn.id, watch.append, after=proposals[-1]["at"], once=True)
@@ -978,13 +1003,35 @@ main()
         assert trace["counts"]["tools.stalled"] == 1
     payload = frames[-1]["result"]
     assert payload["tool_stop"] == "repeated_tool_failure"
+    assert payload.get("local_tool_stop_at") == (boundary["at"] if local_close else None)
+    if local_close:
+        assert payload["tokens_used_source"] == "settled_requests"
     assert payload["response"] == "Tool loop stopped after two identical failed rounds."
     assert [call["ok"] for call in payload["tool_calls"]] == [False, False]
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * 2
-    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+    request_count = 2 if local_close else 3
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * request_count
 
     code, replay, _ = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 6 and replay == payload
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * request_count
+
+
+def test_committed_stall_delivers_a_correction_queued_before_closure(workspace):
+    from uuid import uuid4
+
+    from wairu.sessions.turn_steering import queue_steering
+
+    (workspace / "repeat-failure").write_text("steered")
+    turn = interrupted(workspace, "tools.stalled", launch_options=("--allow-steering",))
+    correction = "Confirm the previous failure before finishing."
+    queued = queue_steering(turn.journal, str(workspace), turn.id, uuid4().hex, turn.tail, correction, headless=True)
+    assert queued["state"] == "queued" and queued["at"] == turn.tool_stall["sequence"]
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 6 and "local_tool_stop_at" not in result, (result, stderr)
+    turn.load()
+    assert any(row["text"] == correction for row in turn.steering_steps[2])
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * 2
     assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
 
 
@@ -1146,7 +1193,7 @@ def test_noisy_shell_failures_compare_the_complete_saved_output(workspace, chang
     assert (first["sha256"] != second["sha256"]) is changed
     assert first["head"] == second["head"] and first["tail"] == second["tail"]
     assert (workspace / "verifier-runs").read_text() == "ran\n" * 2
-    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * (3 if changed else 2)
 
 
 @pytest.mark.parametrize("cut", [None, "response-saved/1"])

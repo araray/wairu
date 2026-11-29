@@ -131,12 +131,15 @@ from wairu.sessions.tool_outcomes import (
     EXIT_OUTPUT_TRUNCATED,
     EXIT_TOOL_REJECTED,
     EXIT_TOOL_STALLED,
+    HEADLESS_LOCAL_STALL_POLICY,
     HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_NOTICE,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICY,
     TOOL_REJECTED,
+    TOOL_STALLED,
+    TOOL_STALL_MESSAGE,
     TOOL_SYNTHESIS_EMPTY,
     TRUNCATED_TOOL_NOTICE,
     max_output_tokens_from_config,
@@ -497,6 +500,12 @@ def print_command(
         return EXIT_FATAL
     try:
         response_schema = ResponseSchema.read(response_schema_path) if response_schema_path is not None else None
+        stall_synthesis = "local"
+        if record_turn and isinstance(protocol_section, dict):
+            stall_synthesis = protocol_section.get("headless_stall_synthesis", "local")
+        if record_turn and stall_synthesis not in ("local", "model"):
+            raise ValueError("wairu.protocol.headless_stall_synthesis must be local or model")
+        local_stall = HEADLESS_LOCAL_STALL_POLICY if record_turn and response_schema is None and stall_synthesis == "local" else None
         workspace_instructions = None
         if effective_engine == "lite" and resume_turn is None:
             from wairu.workspace_instructions import (
@@ -629,6 +638,18 @@ def print_command(
                     root, chain = instruction_scope(Path.cwd())
                     if (str(root), chain[-1].relative_to(root).as_posix()) != (instructions["root"], instructions["scope"]):
                         raise UnsettledTurn("instruction_scope_changed", "The admitted workspace instruction scope changed")
+                if receipts.local_stall_at is not None and not receipts.paused:
+                    from wairu.sessions.turn_steering import SteeringAdvanced
+
+                    close_stall = partial(_finish_headless_stall, receipts, output_format, stream)
+                    try:
+                        exit_code = asyncio.run(_run_cancellable_headless(
+                            receipts, close_stall, recorder, stream, output_format,
+                        ) if headless_cancellation else close_stall())
+                    except SteeringAdvanced:
+                        pass  # A queued correction uses the ordinary recorded continuation.
+                    else:
+                        return exit_code
             # Old recorded print turns opened with the builtin catalog only.
             # Resolve configured sources for fresh turns and for their own resumes.
             mcp_sources = []
@@ -638,6 +659,7 @@ def print_command(
                 if swarm_scope and hook_runner and (hook_runner.has_pre_tool or hook_runner.has_post_tool):
                     raise ValueError("Recorded headless swarms require a profile without pre-tool or post-tool hooks")
                 if resume_turn is not None:
+                    local_stall = receipts.opened.get("headless_local_stall")
                     tool_limits = {key: receipts.opened[key]
                                    for key in ("max_tool_rounds", "tool_limit_synthesis", "max_output_tokens")
                                    if key in receipts.opened}
@@ -667,6 +689,7 @@ def print_command(
                     "persona_allow": persona_tool_allow,
                     **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                     **({"headless_compaction": headless_compaction} if headless_compaction else {}),
+                    **({"headless_local_stall": local_stall} if local_stall is not None else {}),
                     **({"required_check": require_check} if require_check is not None else {}),
                     **tool_limits,
                     **({"mcp_sources": [source.server.binding_record() for source in mcp_sources]} if mcp_sources else {}),
@@ -719,6 +742,7 @@ def print_command(
                         version=version,
                         **({"headless_prompt_version": prompt_profile} if prompt_profile is not None else {}),
                         **({"headless_compaction": headless_compaction} if headless_compaction else {}),
+                        **({"headless_local_stall": local_stall} if local_stall is not None else {}),
                         **({"llmcore_session_id": f"headless-{receipts.id}"}
                            if headless_compaction or headless_context or swarm_scope is not None else {}),
                         repeated_tool_failure=REPEATED_TOOL_FAILURE_POLICY,
@@ -1318,8 +1342,9 @@ async def _run_headless(
 
 async def _publish_headless_result(turn, receipts, llmcore, session_id, usage_session, *, response_schema, output_format, stream):
     from wairu.repl.session import clean_assistant_text
-    from wairu.sessions.turn_steering import require_steering_drained
 
+    if receipts and receipts.local_stall_at is not None:
+        return await _finish_headless_stall(receipts, output_format, stream)
     if response_schema and turn.structured_output is None:
         raise ValueError("The structured turn produced no validated outcome")
     answer = turn.structured_output or {"response": clean_assistant_text(turn.response_text)}
@@ -1337,21 +1362,51 @@ async def _publish_headless_result(turn, receipts, llmcore, session_id, usage_se
             **({"tool_round_limit_reached": turn.tool_round_limit_reached} if turn.tool_round_limit_reached else {}),
         }
         if receipts:
-            payload["turn_id"] = receipts.id
-            payload.update(receipts.question_markers)
-            if receipts.budget_id:
-                payload["budget_id"] = receipts.budget_id
-            if receipts.pool_name:
-                payload["pool"] = receipts.pool_name
-            if check := required_check_report(receipts):
-                payload["required_check"] = check
-            before_insert = partial(require_steering_drained, receipts=receipts) if receipts.steering_enabled else None
-            await receipts.add("turn.closed", "", before_insert=before_insert, **payload)
+            await _record_headless_result(receipts, payload)
         return _emit_headless(payload, output_format, stream)
     print(answer["response"])
     if turn.tool_round_limit_reached:
         print(tool_limit_notice(turn.tool_round_limit_reached), file=sys.stderr)
     return _tool_stop_code(turn.tool_stop)
+
+
+async def _finish_headless_stall(receipts, output_format, stream):
+    from wairu.sessions.turn_usage import settled_model_tokens
+
+    stop = receipts.local_stall_at
+    saved = [receipts.results[receipts.call_key(step, call["id"])]
+             for step, proposal in sorted(receipts.steps.items()) for call in proposal["calls"]]
+    turn = ToolTurnResult(tools_executed=[row["result"] for row in saved if row["executed"]],
+                          pending_approvals=[row["pending"] for row in saved if row.get("pending")])
+    with receipts.journal.transaction() as db:
+        db.execute("BEGIN")
+        tokens_used = settled_model_tokens(db, receipts)
+    payload = {
+        "response": TOOL_STALL_MESSAGE, "session_id": f"headless-{receipts.id}",
+        "engine": "lite", "turns": 1, "tokens_used": tokens_used, "tokens_used_source": "settled_requests",
+        "tool_calls": _summarize_tool_calls(turn), "tool_stop": TOOL_STALLED, "local_tool_stop_at": stop,
+    }
+    if limit := receipts.tool_round_limit_reached:
+        payload["tool_round_limit_reached"] = limit
+    if receipts.truncated_tool_stream:
+        payload.update(truncated_tool_stream=True, output_truncated=True)
+    await _record_headless_result(receipts, payload)
+    return _emit_headless(payload, output_format, stream)
+
+
+async def _record_headless_result(receipts, payload):
+    from wairu.sessions.turn_steering import require_steering_drained
+
+    payload["turn_id"] = receipts.id
+    payload.update(receipts.question_markers)
+    if receipts.budget_id:
+        payload["budget_id"] = receipts.budget_id
+    if receipts.pool_name:
+        payload["pool"] = receipts.pool_name
+    if check := required_check_report(receipts):
+        payload["required_check"] = check
+    before_insert = partial(require_steering_drained, receipts=receipts) if receipts.steering_enabled else None
+    await receipts.add("turn.closed", "", before_insert=before_insert, **payload)
 
 
 def _emit_headless(payload: dict[str, Any], output_format: str, stream: HeadlessJsonl | None = None) -> int:

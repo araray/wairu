@@ -3471,6 +3471,11 @@ class ToolDispatcher:
                     else:
                         recent_reads.clear()
 
+            if receipts and receipts.local_stall_at is not None and (
+                not steering_enabled or not await asyncio.to_thread(queued_steering, receipts)
+            ):
+                break
+
             # The legacy profile reserves feedback for the answer. A coding
             # turn can take dependent steps until its last execution round.
             # Honor any allowlist revocation since the previous advertisement.

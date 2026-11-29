@@ -9317,6 +9317,11 @@ arguments and failures stop further tool calls for that turn. JSONL shows a
 `tools.stalled` receipt for recorded turns and a final `status: stalled`.
 The result has `tool_stop: repeated_tool_failure` and the process exits with
 code 6. Reopening a closed turn returns the same outcome.
+New recorded headless text turns close repeated failures from the saved
+results. `local_tool_stop_at` selects the stop receipt. In the local result,
+`tokens_used` counts settled model requests and is zero if token coverage is
+incomplete. To request a final model synthesis for new turns, set
+`headless_stall_synthesis = "model"` under `[wairu.protocol]`.
 For a failed shell command with output saved to disk, Wairu compares the
 digests of the complete stdout or stderr it retained. Output retained only
 in part cannot establish a repeated failure.

@@ -400,6 +400,8 @@ class CodingFrames:
                       **origin)
         elif kind == "tools.stalled":
             self.emit(kind, **origin, **self._tool_stall.stop(body, at))
+        elif kind == "turn.closed" and "local_tool_stop_at" in body:
+            self.emit("tools.stall_closed", tool_stall_at=body["local_tool_stop_at"], **origin)
         elif kind == "response.repair_requested":
             self.emit(kind, step=body["step"], reason=body["reason"], **origin)
         elif kind == "attempt.started":

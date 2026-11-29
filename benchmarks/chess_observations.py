@@ -236,6 +236,9 @@ def report_activity(frames, trace=None, starts=(), *, retention=None):
                     stall["synthesis_attempts"].append(frame["at"])
         elif kind == "tools.stalled":
             tool_stalls[turn, frame["at"]] = {"stop": frame, "synthesis_attempts": []}
+        elif kind == "tools.stall_closed":
+            if stall := tool_stalls.get((turn, frame["tool_stall_at"])):
+                stall["closed_locally_at"] = frame["at"]
         elif kind in _CONTEXT_OUTCOMES:
             if request := requests.get((turn, frame.get("attempt_at"))):
                 step = request["start"]["step"]

@@ -97,7 +97,8 @@ from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
-    DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, HOST_TOOL_REJECTION, HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY,
+    DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
+    HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_REDRAFT_POLICY,
     ORDERED_READ_CYCLE_POLICY, REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
     TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
@@ -564,6 +565,12 @@ class CodingReceipts(JournalWriter):
         if kind not in {"recovery.blocked", "archive.requested", "turn.archived"}:
             self.blocked = None
         if kind == "turn.opened":
+            if "headless_local_stall" in body and (
+                self.stream_category != "coding" or self.parent or body.get("parent_session") or "response_schema" in body
+                or type(body["headless_local_stall"]) is not int or body["headless_local_stall"] != HEADLESS_LOCAL_STALL_POLICY
+                or body.get("repeated_tool_failure") not in REPEATED_TOOL_FAILURE_POLICIES
+            ):
+                raise ValueError("Invalid headless tool stall policy")
             if "tool_limit_synthesis" in body and (
                 self.stream_category != "coding" or type(body["tool_limit_synthesis"]) is not int
                 or body["tool_limit_synthesis"] not in TOOL_LIMIT_SYNTHESIS_POLICIES
@@ -1994,6 +2001,12 @@ class CodingReceipts(JournalWriter):
                 expected_stop = TOOL_SYNTHESIS_EMPTY
             if body.get("tool_stop") != expected_stop or (last and last["repair"]):
                 raise ValueError("The closed result differs from the tool failure receipt")
+            if "local_tool_stop_at" in body and (
+                type(body["local_tool_stop_at"]) is not int or body["local_tool_stop_at"] != self.local_stall_at
+            ):
+                raise ValueError("A local closure requires the exact repeated failure receipt and no later model attempt")
+            if self.local_stall_at is not None and "local_tool_stop_at" not in body:
+                raise ValueError("Missing local tool stop closure evidence")
             final = final_step.get("stream_finish_reason")
             truncated_tools = self.truncated_tool_stream
             if body.get("truncated_tool_stream") is not (True if truncated_tools else None):
@@ -2542,6 +2555,16 @@ class CodingReceipts(JournalWriter):
     @property
     def headless_task_context(self) -> bool:
         return self.opened.get("pin_task") is True or self._headless_profile == HEADLESS_TASK_CONTEXT_TURN_VERSION
+
+    @property
+    def local_stall_at(self) -> int | None:
+        stall = self.tool_stall
+        if (self.opened.get("headless_local_stall") != HEADLESS_LOCAL_STALL_POLICY or not stall
+                or stall.get("reason", TOOL_STALLED) != TOOL_STALLED or self.inflight is not None
+                or stall["step"] != max(self.steps, default=-1)
+                or (self.provider_attempt or {}).get("step", -1) > stall["step"]):
+            return None
+        return stall["sequence"]
 
     @property
     def _headless_profile(self) -> int | None:

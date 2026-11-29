@@ -95,6 +95,18 @@ def _model_steps(db, turn, recorded_route):
         yield {**usage, "requested_effort": effort} if effort else usage
 
 
+def settled_model_tokens(db, turn):
+    """Count a closed headless turn from settled usage with complete coverage."""
+    total = 0
+    for _, usage, _ in _model_step_receipts(db, turn, turn.steps):
+        fields = usage.get("fields", {})
+        prompt, completion = fields.get("prompt_tokens"), fields.get("completion_tokens")
+        if prompt is None or completion is None:
+            return 0
+        total += prompt + completion
+    return total
+
+
 def add_request_usage(db, turn, page):
     """Attach usage to the exact settlement, even when a step was resent."""
     settled_requests = {}
@@ -367,6 +379,7 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
     return {
         "turn_id": turn.id, "through_seq": turn.tail, "phase": describe_recovery_phase(snapshot),
         "closed": turn.closed is not None, "tool_stop": closing.get("tool_stop"),
+        **({"local_tool_stop_at": closing["local_tool_stop_at"]} if "local_tool_stop_at" in closing else {}),
         "output_truncated": closing.get("output_truncated", False),
         "recorded_route": snapshot.get("recorded_route"),
         "session_id": turn.opened.get("llmcore_session_id"), "parent_session": row["parent"],

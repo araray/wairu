@@ -366,6 +366,29 @@ def _call(ident, name, arguments):
     }
 
 
+@pytest.mark.parametrize("routes", ["budgeted"], indirect=True)
+def test_guarded_headless_stall_closes_without_a_third_request_or_charge(routes):
+    config, calls = routes
+    budget = create("0.001")
+    calls.stream_workers = True
+
+    async def reply(wire, _message):
+        feedback = [row for row in wire["messages"] if row["role"] == "tool"]
+        assert len(feedback) < 2, "No model synthesis after a local tool stop"
+        return _call(f"read-{len(feedback)}", "read_file_lines", {"path": "missing.py"})
+
+    calls.scripted_reply = reply
+    frames = _invoke(config, ["--record-turn", "--budget", budget, "--allowed-tools", "read_file_lines",
+                              "-p", "Read the workspace file."], expected=6)
+    [stop] = [frame for frame in frames if frame["type"] == "tools.stalled"]
+    result = frames[-1]["result"]
+    assert result["local_tool_stop_at"] == stop["at"] and result["tokens_used"] == 22
+    assert result["tokens_used_source"] == "settled_requests"
+    assert len(calls) == 2
+    spending = _command(["budget", "show", budget, "--attempts"])
+    assert [attempt["state"] for attempt in spending["attempts"]] == ["settled", "settled"]
+
+
 @pytest.mark.parametrize(("routes", "mode", "budgeted"), [
     ("budgeted", "history", True), ("budgeted", "history_exhausted", True),
     ("budgeted", "feedback", True), ("unbudgeted", "feedback", False),
