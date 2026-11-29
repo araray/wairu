@@ -2594,16 +2594,24 @@ class LocalSwarm:
         except TimeoutError:
             state = "timed_out"
             held = schedule and await asyncio.to_thread(read_dispatch_hold, self.journal, receipt.id) is not None
-            result = {
-                "batch_id": receipt.id,
-                "ok": False,
-                "error": (
+            roster = await asyncio.to_thread(
+                read_swarm, self.journal, receipt.workspace, receipt.id, reconcile_stops=True,
+            )
+            result = self._parent_report(roster, {
+                "description": description, "batch_id": receipt.id, "generation": receipt.generation,
+            }, allow_pending=True)
+            if result["ok"]:
+                state = "completed"
+            else:
+                result["timed_out"] = True
+                result["error"] = (
                     "Swarm reached its generation deadline while dispatch was paused. Clear the hold before recovery."
                     if held else "Swarm reached its generation deadline."
-                ),
-            }
-            if recorded_parent and receipt.generation == 1 and receipt.goal_at is None and not held:
-                parent_result = {**result, "generation": receipt.generation}
+                )
+            if budget_id:
+                result["budget"] = await asyncio.to_thread(ledger.status, budget_id)
+            if recorded_parent and receipt.goal_at is None and not held and not result.get("unresolved_members"):
+                parent_result = result
             return result
         except asyncio.CancelledError:
             state = "cancelled"
@@ -2618,12 +2626,12 @@ class LocalSwarm:
                 self._active_batch = None
 
     @staticmethod
-    def _parent_report(roster, result):
-        if any(
+    def _parent_report(roster, result, *, allow_pending=False):
+        unresolved = [member["ordinal"] for member in roster["members"] if (
             member["state"] not in {"completed", "failed", "cancelled", "stop_unconfirmed"}
             or (member["state"] != "stop_unconfirmed" and (member.get("result") or {}).get("recovery_state"))
-            for member in roster["members"]
-        ):
+        )]
+        if unresolved and not allow_pending:
             return None
         fields = ("ordinal", "id", "agent_id", "item", "role", "requested_route", "source_id", "source_generation",
                   "worker_profile")
@@ -2635,6 +2643,13 @@ class LocalSwarm:
                     "ok": False, "state": "stop_unconfirmed",
                     "summary": "Stopped by operator. The outcome of the earlier worker attempt is unconfirmed.",
                 }
+            elif data is None and member["state"] in {"queued", "started"}:
+                queued = member["state"] == "queued"
+                data = {
+                    "ok": False, "state": "queued" if queued else "unconfirmed",
+                    "summary": ("The worker had not started when the generation ended." if queued else
+                                "The worker started, and its final result is unconfirmed."),
+                }
             elif data is None:
                 data = {"ok": False, "cancelled": True, "summary": "Cancelled before dispatch."}
             worktree = member.get("worktree")
@@ -2642,7 +2657,10 @@ class LocalSwarm:
                 **data, **{key: member[key] for key in fields if key in member},
                 **({"worktree_assignment": worktree["assignment"]} if worktree else {}),
             })
-        parent = {**result, "members": members, "count": len(members), "ok": all(member["ok"] for member in members)}
+        parent = {**result, "members": members, "count": len(members),
+                  "ok": not unresolved and all(member["ok"] for member in members)}
+        if unresolved:
+            parent["unresolved_members"] = unresolved
         for key in ("remaining_members", "unresolved_attempts"):
             parent.pop(key, None)
         return parent

@@ -4927,6 +4927,7 @@ class ToolDispatcher:
             except (ValueError, OSError, sqlite3.Error) as exc:
                 raise UnsettledTurn("outcome_unknown", "Could not verify the recorded swarm batch") from exc
 
+        reason = ""
         admitted, sealed = await observe()
         if admitted and sealed is None and (retry is None or (not retry.get("members") and not retry.get("restart"))):
             try:
@@ -4963,11 +4964,13 @@ class ToolDispatcher:
             admitted, sealed = await observe()
             if not admitted:
                 return outcome
+            if (report := outcome.get("result")) and report.get("timed_out") is True:
+                reason = report["error"] + " "
         if sealed is None:
             recovery = (f"/swarm recover {batch} --generation G" if receipts.interactive else
                         f"wairu --resume-turn {receipts.id} --swarm-retry '{batch} --generation G'")
             raise UnsettledTurn(
-                "swarm_pending", f"Inspect with wairu swarm status {batch}. Then use {recovery}.",
+                "swarm_pending", f"{reason}Inspect with wairu swarm status {batch}. Then use {recovery}.",
             )
         return {"success": True, "result": sealed}
 

@@ -1640,6 +1640,12 @@ the provider, review the roster and use `--retry-unknown` to retry it.
 With `/swarm on`, the setting applies to new model-delegated swarms in that
 conversation. A recorded turn keeps the setting it opened with.
 
+If the whole swarm generation reaches its deadline, completed worker results
+remain available. A recorded parent waits at the original swarm call while
+any unstopped workers need recovery. Run `wairu swarm recovery BATCH_ID`
+to see the eligible positions and the command for the original turn. An
+unconfirmed provider send may require `--retry-unknown`.
+
 Use `/swarm find "retry behavior"` to search completed findings in this
 workspace, including earlier worker generations. Add `--batch BATCH_ID`
 to search one roster. Search matches a literal phrase without regard to case.

@@ -68,7 +68,7 @@ next_main()
 """
 
 
-@pytest.mark.parametrize("profile", ["buffered", "open", "sealed", "unseen-seal", "guarded", "pool", "denied"])
+@pytest.mark.parametrize("profile", ["buffered", "open", "sealed", "unseen-seal", "guarded", "pool", "denied", "deadline"])
 def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, profile):
     from tests.integration.test_recorded_swarm_parent import FAULT_HOST
     from wairu.sessions.spending import BudgetLedger
@@ -112,7 +112,12 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
 
             return slow_worker
 
-    script = HeadlessSwarm("wairu", 45, "fresh")
+    if profile == "deadline":
+        from replacement_swarm_recovery import InterruptedSwarm
+
+        script = InterruptedSwarm("wairu", 45)
+    else:
+        script = HeadlessSwarm("wairu", 45, "fresh")
     with fixture.serve(script) as endpoint:
         env, flags = fixture.configure("wairu", tmp_path, endpoint)
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
@@ -151,6 +156,14 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
         elif profile == "buffered":
             env["WAIRU_TEST_BUFFERED_INSTRUCTION"] = instruction
             frames = run(sys.executable, ["-c", QUEUE_BUFFERED_STEERING, *start])
+        elif profile == "deadline":
+            short_generation = (
+                "import wairu.plugins.swarm as swarm\n"
+                "from wairu.cli.main import next_main\n"
+                "swarm.GENERATION_SECONDS = 8\n"
+                "next_main()\n"
+            )
+            frames = run(sys.executable, ["-c", short_generation, *start], expected=1)
         else:
             frames = run(entry, start)
         if profile == "denied":
@@ -173,6 +186,39 @@ def test_recorded_headless_swarm_recovers_native_reviews(tmp_path, monkeypatch, 
             )
 
         original = observations(frames, replayed=False)
+        if profile == "deadline":
+            assert frames[-1]["status"] == "unsettled" and frames[-1]["state"] == "swarm_pending"
+            assert not any(row["type"] == "tool.settled" and row["name"] == "agent_swarm" for row in frames)
+            [closed] = [row for row in original if row["type"] == "swarm.batch.closed"]
+            assert closed["state"] == "timed_out" and closed["generation"] == 1
+            before = read_swarm(journal, str(workspace), batch, include_result_sequences=True)
+            assert not before.get("coding_result_sealed")
+            assert [row["state"] for row in before["members"]] == ["completed", "started", "started"]
+            assert script.ready.is_set() and len(script.requests) == 7 and not script.failures
+            recovery = read_swarm_recovery(journal, str(workspace), batch)
+            [choice] = recovery["choices"]
+            assert choice["members"] == [2, 3] and "--retry-unknown" in choice["command"]
+            assert not recovery["blockers"]
+            _, *action = shlex.split(choice["command"])
+            unsafe = [part.replace(" --retry-unknown", "") for part in action]
+            declined = run(entry, [*options, *unsafe], expected=1)
+            assert declined[-1]["state"] == "swarm_pending" and len(script.requests) == 7
+            assert read_swarm(journal, str(workspace), batch)["generation"] == 1
+
+            script.retry("owner", {row["item"]: row["agent_id"] for row in before["members"]})
+            recovered = run(entry, [*options, *action])
+            assert FINAL in recovered[-1]["result"]["response"]
+            after = read_swarm(journal, str(workspace), batch, include_result_sequences=True)
+            assert after["generation"] == 2 and after["coding_result_sealed"]
+            assert after["members"][0] == before["members"][0]
+            assert all(row["state"] == "completed" for row in after["members"])
+            assert all(value == {"read": "retained", "exact": True, "finished": True} for value in script.retries.values())
+            assert len(script.retries) == 2 and len(script.requests) == 10 and not script.failures
+            assert script.aggregate["finding_order"] == list(ITEMS)
+            replay = run(entry, [*options, "--resume-turn", turn])
+            assert replay[-1]["replayed"] and replay[-1]["result"] == recovered[-1]["result"]
+            assert len(script.requests) == 10
+            return
         if cut:
             assert len(script.requests) == (1 if cut == "open" else 7)
             recovery = read_swarm_recovery(journal, str(workspace), batch)
