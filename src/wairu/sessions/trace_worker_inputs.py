@@ -160,6 +160,13 @@ def worker_input_origin(manifest, opening, role, continuation):
     return origin
 
 
+def worker_history_positions(total):
+    half = MAX_HISTORY // 2
+    if total <= MAX_HISTORY:
+        return list(range(1, total + 1))
+    return [*range(1, half + 1), *range(total - half + 1, total + 1)]
+
+
 def verify_worker_input_basis(basis, entry, entries, start, origin, iteration):
     step, sequence = entry["step"], entry["sequence"]
     if basis["feedback_count"]:
@@ -174,11 +181,10 @@ def verify_worker_input_basis(basis, entry, entries, start, origin, iteration):
         raise ValueError("Prepared feedback refers to another projection")
     if selected := basis.get("history_positions"):
         total = origin.get("prefix", {}).get("messages", 0)
-        half = MAX_HISTORY // 2
-        expected = (list(range(1, total + 1)) if total <= MAX_HISTORY
-                    else [*range(1, half + 1), *range(total - half + 1, total + 1)])
-        if selected != expected:
+        if selected != worker_history_positions(total):
             raise ValueError("Prepared history differs from the admitted prefix selection")
+    elif "copied_inputs" in origin:
+        origin = {key: value for key, value in origin.items() if key != "copied_inputs"}
     guarded = start.get("guarded_input") or {}
     inbox = guarded.get("sequences") or ([guarded["sequence"]] if "sequence" in guarded else [])
     return {
@@ -207,7 +213,13 @@ def worker_route_inputs(route, basis):
         rows = matches.get("history")
         history = [] if not prefix["messages"] else None
         if positions and rows is not None and len(rows) == len(positions):
+            deliveries = {}
+            for entry in (basis.get("copied_inputs") or {}).get("entries", ()):
+                deliveries.setdefault(entry["prefix_position"], []).append(entry["sequence"])
             history = [{"prefix_position": position, **row} for position, row in zip(positions, rows, strict=True)]
+            for row in history:
+                if inbox := deliveries.get(row["prefix_position"]):
+                    row["original_inbox_sequences"] = inbox
         result["history"] = history
     return result
 
@@ -242,6 +254,15 @@ def format_worker_input_basis(basis):
         lines.append(f"  Bound inbox receipts · {details}" + (f" · {omitted} more" if omitted else ""))
     if delivery := basis.get("inbox_delivery"):
         lines.extend(format_worker_inbox_delivery(delivery))
+    if copied := basis.get("copied_inputs"):
+        for source in copied["entries"]:
+            lines.append(f"  Copied prefix {source['prefix_position']} · original batch {source['batch_id']}")
+            lines.append(f"    Member {source['member']} · request #{source['attempt_sequence']}")
+            lines.extend(format_worker_inbox_delivery({"status": "verified", "entries": [source]}))
+        if copied["unavailable"]:
+            lines.append("  Some copied inbox evidence is unavailable")
+        if copied.get("truncated"):
+            lines.append("  Additional copied inbox receipts are outside this view")
     if projection := basis["projection_sequence"]:
         lines.append(f"  Compacted feedback · journal #{projection}")
     if basis["feedback_count"]:
@@ -272,5 +293,7 @@ def format_worker_route_inputs(inputs):
                 position = (f" · message {row['position']}" if row["position"] is not None else "")
                 if row["request_position"] is not None:
                     position += f" · assistant {row['request_position']}"
+                if inbox := row.get("original_inbox_sequences"):
+                    position += " · original inbox " + ", ".join(f"#{sequence}" for sequence in inbox)
                 lines.append(f"      Prefix message {row['prefix_position']} · {row['status']}{position}")
     return lines

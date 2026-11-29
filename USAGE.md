@@ -2896,6 +2896,13 @@ operator instructions and observations from other branches. Continued workers
 retain the link through the verified copy of their earlier messages. The view
 keeps message text private and works without a context capture.
 
+With `--trace-context`, a continuation also links sampled copied messages to
+their original inbox receipts. In `wairu swarm lineage WORKER --tree`, find the
+original batch, member and request under **Copied prefix**, then check the
+prepared position and disposition for each model route. A matched copied
+message stays part of the old conversation. The current request's inbox list
+shows what the worker received for this request.
+
 In the local AVUI timeline or lineage view, select a handoff event with Enter
 and press `r` to open its archived inbox. If several receipts are available,
 select one with Enter. Wairu rechecks the receipt before showing the saved

@@ -39,15 +39,29 @@ def inherit_input_occurrences(worker, history, original, copied):
         if not rows:
             return
         worker.require_current(db)
-        queries = {source.id: target for source, target in zip(original, copied, strict=True) if source.role == "user"}
-        records = []
+        db.execute("""CREATE TABLE IF NOT EXISTS swarm_copied_input_positions (
+            session TEXT NOT NULL, message INTEGER NOT NULL, generation INTEGER NOT NULL,
+            query_id TEXT NOT NULL, position INTEGER NOT NULL, prefix_digest TEXT NOT NULL,
+            PRIMARY KEY(session,message,generation,query_id),
+            FOREIGN KEY(session,message,generation,query_id)
+                REFERENCES swarm_input_occurrences(session,message,generation,query_id))""")
+        db.execute("""CREATE INDEX IF NOT EXISTS swarm_copied_input_position
+                      ON swarm_copied_input_positions(session,position)""")
+        queries = {source.id: (position, target) for position, (source, target) in enumerate(
+            zip(original, copied, strict=True), 1,
+        ) if source.role == target.role == "user"}
+        records, positions = [], []
         for row in rows:
-            target = queries.get(row["query_id"])
-            if target is None or contract_digest({"text": target.content}) != row["query_digest"]:
+            if (entry := queries.get(row["query_id"])) is None:
+                continue
+            position, target = entry
+            if contract_digest({"text": target.content}) != row["query_digest"]:
                 continue
             records.append((row["message"], row["generation"], row["turn"], row["attempt"], worker.session,
                             target.id, row["query_digest"]))
+            positions.append((worker.session, row["message"], row["generation"], target.id, position, history["digest"]))
         db.executemany("INSERT OR IGNORE INTO swarm_input_occurrences VALUES(?,?,?,?,?,?,?)", records)
+        db.executemany("INSERT OR IGNORE INTO swarm_copied_input_positions VALUES(?,?,?,?,?,?)", positions)
 
 
 def _handoff_queries(body):
@@ -97,6 +111,52 @@ def _original_delivery(db, worker, row):
     }
 
 
+def _input_rows(db, worker, lineage, occurrence_keys, *, copied=False):
+    if copied:
+        fields = ", cp.position AS prefix_position, cp.prefix_digest"
+        source = """JOIN swarm_copied_input_positions cp ON cp.position=q.value
+                    JOIN swarm_input_occurrences x USING(session,message,generation,query_id)"""
+    else:
+        fields = ""
+        source = "JOIN swarm_input_occurrences x ON x.query_id=q.value"
+    return db.execute(
+        f"""SELECT x.*, m.batch,m.member, o.body AS opening,b.body AS manifest,e.body AS start {fields}
+           FROM json_each(?) q {source}
+           JOIN swarm_messages m ON m.seq=x.message
+           JOIN json_each(?) p ON p.value=m.batch || '/' || m.member
+           JOIN streams s ON s.id=x.turn AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'
+           JOIN events o ON o.stream=x.turn AND o.seq=1 AND o.kind='turn.opened'
+           JOIN events b ON b.stream=m.batch AND b.seq=1 AND b.kind='batch.opened'
+           JOIN events e ON e.stream=x.turn AND e.seq=x.attempt AND e.kind='attempt.started'
+           WHERE x.session=? ORDER BY x.message LIMIT ?""",
+        (json.dumps(list(occurrence_keys)), json.dumps(lineage), worker.workspace, worker.parent, worker.session,
+         MAX_ARCHIVED_INPUTS + 1),
+    ).fetchall()
+
+
+def inspect_copied_inputs(db, worker, manifest, positions):
+    """Join sampled positions from a continuation to its original delivered inputs."""
+    sources = continuation_records(manifest)
+    if worker.member > len(sources) or not db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='swarm_copied_input_positions' AND type='table'",
+    ).fetchone():
+        return None
+    prefix = sources[worker.member - 1]["history"]
+    rows = _input_rows(db, worker, _lineage_positions(db, worker, manifest)[:-1], positions, copied=True)
+    if not rows:
+        return None
+    entries, unavailable = [], False
+    counts = Counter(row["message"] for row in rows)
+    for row in rows[:MAX_ARCHIVED_INPUTS]:
+        try:
+            if counts[row["message"]] != 1 or row["prefix_digest"] != prefix["digest"]:
+                raise ValueError("The input differs from its copied prefix")
+            entries.append({"prefix_position": row["prefix_position"], **_original_delivery(db, worker, row)})
+        except (KeyError, TypeError, ValueError):
+            unavailable = True
+    return {"entries": entries, "unavailable": unavailable, "truncated": len(rows) > MAX_ARCHIVED_INPUTS}
+
+
 def inspect_handoff_inputs(db, worker, manifest, pin, *, publishing_turn=None):
     """Return typed, verified pointers while keeping query text and hashes private."""
     if not _has_occurrences(db) or db.execute(
@@ -111,20 +171,7 @@ def inspect_handoff_inputs(db, worker, manifest, pin, *, publishing_turn=None):
     queries = _handoff_queries(body)
     if not queries:
         return None
-    positions = _lineage_positions(db, worker, manifest)
-    rows = db.execute(
-        """SELECT x.*, m.batch,m.member, o.body AS opening,b.body AS manifest,e.body AS start
-           FROM json_each(?) q JOIN swarm_input_occurrences x ON x.query_id=q.value
-           JOIN swarm_messages m ON m.seq=x.message
-           JOIN json_each(?) p ON p.value=m.batch || '/' || m.member
-           JOIN streams s ON s.id=x.turn AND s.workspace=? AND s.parent=? AND s.category='swarm-turn'
-           JOIN events o ON o.stream=x.turn AND o.seq=1 AND o.kind='turn.opened'
-           JOIN events b ON b.stream=m.batch AND b.seq=1 AND b.kind='batch.opened'
-           JOIN events e ON e.stream=x.turn AND e.seq=x.attempt AND e.kind='attempt.started'
-           WHERE x.session=? ORDER BY x.message LIMIT ?""",
-        (json.dumps(list(queries)), json.dumps(positions), worker.workspace, worker.parent, worker.session,
-         MAX_ARCHIVED_INPUTS + 1),
-    ).fetchall()
+    rows = _input_rows(db, worker, _lineage_positions(db, worker, manifest), queries)
     if not rows:
         return None
     entries, unavailable = [], False

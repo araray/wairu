@@ -74,7 +74,7 @@ FOLLOWUP_FINAL = "Q06_ARCHIVED_PEER_COMPLETE"
 
 
 class CompactedPeerScript:
-    def __init__(self):
+    def __init__(self, followup_mode):
         self.lock = threading.Lock()
         self.sender_settled = threading.Event()
         self.requests = []
@@ -85,6 +85,8 @@ class CompactedPeerScript:
         self.saved_peer_query = None
         self.receiver_id = None
         self.continued_handoff = None
+        self.followup_mode = followup_mode
+        self.retained_followup = False
 
     def answer(self, body):
         messages = body["messages"]
@@ -131,6 +133,11 @@ class CompactedPeerScript:
             return FOLLOWUP_FINAL if result["tool_call_id"] == "peer-continuation" else FINAL
         assert body["stream"] and "agent_swarm" not in tools
         contents = [message["content"] or "" for message in messages]
+        if self.followup_mode == "off" and (query == CONTINUED or query.endswith(f"\n\nTask: {CONTINUED}")):
+            assert contents.count(self.saved_peer_query) == 1 and OBSERVATION not in query
+            assert messages[contents.index(self.saved_peer_query)]["role"] == "user"
+            self.retained_followup = True
+            return "The earlier observation stays attributed to member 2. GOAL_COMPLETE"
         [note] = [
             content for content in contents
             if content.startswith(("Automatic handoff from settled", "Handoff from settled"))
@@ -173,7 +180,7 @@ class CompactedPeerScript:
         return "Receiver checked the original read. GOAL_COMPLETE"
 
 
-@pytest.mark.parametrize("followup_mode", ["model", "literal"])
+@pytest.mark.parametrize("followup_mode", ["model", "literal", "off"])
 def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeypatch, followup_mode):
     pytest.importorskip("avui")
     pytest.importorskip("openai")
@@ -188,7 +195,7 @@ def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeyp
     traces = tmp_path / "private captures"
     traces.mkdir()
     turn_ready = tmp_path / "recorded-turn-ready"
-    script = CompactedPeerScript()
+    script = CompactedPeerScript(followup_mode)
     with fixture.serve(script) as endpoint:
         env, _ = fixture.configure("wairu", tmp_path, endpoint)
         env.update(TERM="xterm-256color", PYTHONPATH=str(Path(wairu.__file__).resolve().parents[1]))
@@ -253,7 +260,6 @@ def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeyp
         assert queued["state"] == "unconfirmed" and queued["source"] == {"kind": "peer", "member": 2, "generation": 1}
         assert script.receiver_input is None and len(script.summaries) == len(set(script.summaries)) == 2
         calls_at_cut = len(script.requests)
-        evidence.write_text("Evidence after the cut.\n")
         cli("swarm", "revoke-peers", batch, "--generation", "1", "--parent", "owner")
         [turn] = cli("turn", "list", "--limit", "1")
         with Peer([*cli_prefix[:3], *launch, "--resume-turn", turn["id"]],
@@ -320,11 +326,16 @@ def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeyp
         finally:
             replace_sender(queued["source"]["member"])
 
+        # The recovered request has now confirmed the read. Change the file
+        # while the later continuation is still only a historical consumer.
+        evidence.write_text("Evidence after the cut.\n")
         script.receiver_id = final["members"][0]["agent_id"]
-        path.write_text(path.read_text().replace('auto="model"', f'auto="{followup_mode}"').replace(
+        auto = "false" if followup_mode == "off" else json.dumps(followup_mode)
+        path.write_text(path.read_text().replace('auto="model"', f"auto={auto}").replace(
             "keep_recent=2", "keep_recent=1",
         ))
-        with Peer([sys.executable, "-c", PAUSE_AFTER_ARCHIVED_PEER_CUT, *launch,
+        program = cli_prefix[2] if followup_mode == "off" else PAUSE_AFTER_ARCHIVED_PEER_CUT
+        with Peer([sys.executable, "-c", program, *launch,
                    "--record-turns", "--session", "owner"],
                   env, workspace, 40, tmp_path / "archived-peer.log") as peer:
             peer.terminal(b"Enter sends")
@@ -333,16 +344,55 @@ def test_compacted_worker_recovers_native_peer_sender_and_read(tmp_path, monkeyp
             peer.send(FOLLOWUP.encode() + b"\r")
             peer.terminal(b"/allow 1")
             peer.send(b"/allow 1\r")
-            deadline = time.monotonic() + 25
-            while not (workspace / "archived-peer-handoff").exists():
-                assert peer.process.poll() is None and time.monotonic() < deadline
-                time.sleep(.025)
+            if followup_mode == "off":
+                assert peer.terminal(FOLLOWUP_FINAL.encode(), b"Connection error") == FOLLOWUP_FINAL.encode()
+            else:
+                deadline = time.monotonic() + 25
+                while not (workspace / "archived-peer-handoff").exists():
+                    assert peer.process.poll() is None and time.monotonic() < deadline
+                    time.sleep(.025)
             [continued_stream, original_stream] = journal.streams(str(workspace), "swarm")
             assert original_stream["id"] == batch
             continued_batch = continued_stream["id"]
-            peer.kill()
+            [started] = journal.streams(str(workspace), "coding", limit=1)
+            if followup_mode == "off":
+                quit_after_settlement(peer, started["id"])
+            else:
+                peer.kill()
 
-        [started] = journal.streams(str(workspace), "coding", limit=1)
+        if followup_mode == "off":
+            assert script.retained_followup and not script.failures and len(script.summaries) == 2
+            requests_before_inspection = len(script.requests)
+            # Include the continuation's own capture alongside the original recovery captures.
+            both = [*paths, *sorted(traces.glob(f"swarm-{continued_batch}-1-*.jsonl"))]
+            evidence_args = [flag for trace in both for flag in ("--capture", str(trace))]
+            lineage = cli("swarm", "lineage", script.receiver_id, *evidence_args)
+            original, continuation = lineage["positions"]
+            assert original["batch_id"] == batch
+            [start] = [event for event in continuation["worker_events"] if event["kind"] == "attempt.started"]
+            [observed] = start["observed_in"]
+            assert observed["input_basis"]["inbox_sequences"] == []
+            [historical] = observed["input_basis"]["copied_inputs"]["entries"]
+            assert historical["batch_id"] == batch and historical["member"] == 1
+            assert historical["sequence"] == delivered["sequence"] and historical["source"] == queued["source"]
+            [prepared] = observed["routes"]
+            [match] = [row for row in prepared["prepared_inputs"]["history"] if "original_inbox_sequences" in row]
+            assert match["status"] == "matched" and match["prefix_position"] == historical["prefix_position"]
+            assert match["original_inbox_sequences"] == [delivered["sequence"]]
+            assert OBSERVATION not in json.dumps(lineage)
+
+            with journal.transaction(write=True) as db:
+                assert db.execute("UPDATE swarm_copied_input_positions SET prefix_digest=? WHERE message=?",
+                                  ("0" * 64, delivered["sequence"])).rowcount == 1
+            reopened = cli("swarm", "lineage", script.receiver_id, *evidence_args)["positions"][-1]
+            [start] = [event for event in reopened["worker_events"] if event["kind"] == "attempt.started"]
+            [observed] = start["observed_in"]
+            assert observed["input_basis"]["copied_inputs"] == {"entries": [], "unavailable": True, "truncated": False}
+            [prepared] = observed["routes"]
+            assert all("original_inbox_sequences" not in row for row in prepared["prepared_inputs"]["history"])
+            assert len(script.requests) == requests_before_inspection
+            return
+
         summary_calls = 3 if followup_mode == "model" else 2
         assert script.continued_handoff is None and len(script.summaries) == summary_calls
         [seal] = [

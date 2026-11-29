@@ -12,7 +12,7 @@ from pathlib import Path
 from wairu.sessions.journal import JournalWriter, SessionJournal, contract_digest, default_journal
 from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in, provider_summary
 from wairu.sessions.swarm_continuations import continuation_records
-from wairu.sessions.swarm_history_inputs import inspect_handoff_inputs
+from wairu.sessions.swarm_history_inputs import inspect_copied_inputs, inspect_handoff_inputs
 from wairu.sessions.swarm_member_limits import check_member_timeout
 from wairu.sessions.swarm_nested import nested_child_in, nested_parent_start
 from wairu.sessions.swarm_parent import coding_parent_start, workflow_parent_start
@@ -28,7 +28,12 @@ from wairu.sessions.trace_timeline import (
     read_timeline_capture,
     timeline_sequences,
 )
-from wairu.sessions.trace_worker_inputs import MAX_FEEDBACK, format_worker_inbox_delivery, worker_input_origin
+from wairu.sessions.trace_worker_inputs import (
+    MAX_FEEDBACK,
+    format_worker_inbox_delivery,
+    worker_history_positions,
+    worker_input_origin,
+)
 
 _BATCH_LABELS = {
     "batch.opened": "Roster admitted",
@@ -182,6 +187,16 @@ def _worker_events(journal, db, receipt, manifest, starts, member, captures):
         journal, db, receipt, manifest, starts, member, captures,
     ):
         selected = captures.pop(stream, ())
+        prefix = trace_inputs.get("prefix") if trace_inputs else None
+        if prefix and prefix["source"] == "continued_worker" and any(
+            mark.get("worker_input_basis", {}).get("history_positions") for _, _, marks in selected for mark in marks
+        ):
+            try:
+                copied = inspect_copied_inputs(db, worker, manifest, worker_history_positions(prefix["messages"]))
+            except (KeyError, TypeError, ValueError, sqlite3.Error):
+                copied = {"entries": [], "unavailable": True}
+            if copied is not None:
+                trace_inputs["copied_inputs"] = copied
         needed = set().union(*(timeline_sequences(marks) for _, _, marks in selected))
         rows = journal.replay_in(db, receipt.workspace, "swarm-turn", stream)
         worker_turn = worker.turn(iteration)
