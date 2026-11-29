@@ -3857,6 +3857,12 @@ If a capture contains both an earlier completion link and a reconciliation
 link for the same result, the timeline shows one reconciliation observation
 after checking both links against the local journal.
 
+For recorded Lite hooks, the timeline shows guard and observer starts and
+outcomes beside their tool calls. A guard links to the invocation start and
+an observer links to the saved result. Hook duration and exit code appear on
+the hook outcome. An interrupted hook stays unconfirmed, and a saved tool
+result remains visible. The same entries are available without trace capture.
+
 Add `--trace-context` when recording a Lite turn to see which native tool
 results reached each model route. Open the following **Model request started**
 entry. It links the tool result and any saved feedback projection, then shows

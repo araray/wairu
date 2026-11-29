@@ -1442,6 +1442,7 @@ def test_recorded_tool_effects_join_their_own_journal_and_export_without_private
 
 @pytest.mark.parametrize("denied", [False, True])
 def test_saved_tool_hooks_are_visible_without_a_trace(workspace, monkeypatch, denied):
+    from benchmarks.chess_observations import report_trial
     from wairu.cli.main import app
 
     for name in ("OPENROUTER_API_KEY_NEW", "FIXTURE_PRIVATE_TOKEN"):
@@ -1509,6 +1510,40 @@ def test_saved_tool_hooks_are_visible_without_a_trace(workspace, monkeypatch, de
     )
     [result] = [frame for frame in frames if frame["type"] == "tool.settled"]
     assert (result["executed"], result["ok"]) == (not denied, not denied)
+
+    timeline = runner.invoke(app, ["trace", "timeline", "--turn", turn_id])
+    assert timeline.exit_code == 0, timeline.output
+    trace_view = json.loads(timeline.stdout)
+    tree = runner.invoke(app, ["trace", "timeline", "--turn", turn_id, "--tree"])
+    assert tree.exit_code == 0, tree.output
+    assert trace_view["captures"] == []
+    assert ("Pre-tool guard · timeout" if denied else "Post-tool observer · nonzero") in tree.stdout
+    entries = {entry["sequence"]: entry for entry in trace_view["events"]}
+    for hook in patch["hooks"]:
+        source, start, settled = (entries[hook[key]] for key in (
+            "source_sequence", "started_sequence", "settled_sequence",
+        ))
+        assert source["hook_start_sequence"] == start["sequence"]
+        assert start["hook"]["settled_sequence"] == settled["sequence"]
+        assert settled["hook"]["started_sequence"] == start["sequence"]
+        assert (settled["hook"]["state"], settled["hook"]["elapsed_ns"]) == (hook["state"], hook["elapsed_ns"])
+        assert source["invocation"] == start["invocation"] == settled["invocation"]
+    trial_directory = workspace / "trial-evidence"
+    trial_directory.mkdir()
+    (trial_directory / "home").symlink_to(workspace, target_is_directory=True)
+    trial = report_trial(trial_directory, workspace)
+    [activity] = [call for call in trial["tool_calls"] if call["step"] == patch["step"] and call["call_id"] == patch["id"]]
+    assert activity["outcome"] == ("skipped" if denied else "succeeded")
+    assert activity["hooks"] == patch["hooks"]
+    summary = report_trial(trial_directory, workspace, summary=True)
+    assert summary["tool_hooks"]["outcomes_by_phase"] == (
+        {"pre_tool": {"passed": 1, "timeout": 1}, "post_tool": {"nonzero": 1}} if denied
+        else {"pre_tool": {"passed": 3}, "post_tool": {"nonzero": 3}}
+    )
+    if denied:
+        assert summary["tool_hooks"]["slowest_by_phase"]["pre_tool"]["settled_sequence"] == guard["settled_sequence"]
+    evidence = timeline.stdout + tree.stdout + json.dumps(trial) + json.dumps(summary)
+    assert all(private not in evidence for private in ("observer-private-output", "fixture-private-value"))
 
 
 def test_shell_spill_read_is_scoped_to_the_settled_turn(workspace, monkeypatch):

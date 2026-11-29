@@ -192,6 +192,39 @@ def test_native_timeline_measures_linked_approval_and_invocation_boundaries():
     assert events[5]["effect_start_sequence"] == 4 and events[5]["receipt_elapsed_us"] == 2_000_000
 
 
+def test_timeline_hook_links_stay_with_the_same_proposal_and_phase():
+    tool = {"id": "private-wire", "name": "run_command"}
+    first = {"step": 0, "call_id": tool["id"]}
+    second = {**first, "step": 1}
+    outcome = {"allowed": False, "state": "nonzero", "elapsed_ns": 2_500_000, "exit_code": 7}
+    rows = [
+        ("attempt.settled", {"step": 0, "calls": [tool]}),
+        ("effect.started", first),
+        ("tool_hook.started", {**first, "phase": "pre_tool", "source_sequence": 2}),
+        ("attempt.settled", {"step": 1, "calls": [tool]}),
+        ("effect.started", second),
+        ("tool_hook.started", {**second, "phase": "pre_tool", "source_sequence": 2}),
+        ("tool_hook.settled", {**second, "phase": "pre_tool", "started_sequence": 3, "outcome": outcome}),
+        ("tool_hook.started", {**second, "phase": "pre_tool", "source_sequence": 5}),
+        ("tool_hook.settled", {**second, "phase": "post_tool", "started_sequence": 8, "outcome": outcome}),
+        ("tool_hook.settled", {**second, "phase": "pre_tool", "started_sequence": 8,
+                              "outcome": {**outcome, "stdout": "private-hook-output"}}),
+        ("tool_hook.settled", {**second, "phase": "pre_tool", "started_sequence": 8, "outcome": outcome}),
+    ]
+    entries, related, tail = project_coding_timeline(
+        ({"seq": seq, "kind": kind, "body": body} for seq, (kind, body) in enumerate(rows, 1)),
+        needed={6, 7, 9, 10},
+    )
+    assert tail == 11 and not related
+    assert list(entries) == [1, 2, 3, 4, 5, 8, 11]
+    assert entries[3]["hook"]["state"] == "unconfirmed"
+    assert entries[8]["hook"]["settled_sequence"] == 11
+    assert entries[11]["hook"]["source_sequence"] == 5
+    assert entries[11]["hook"]["started_sequence"] == 8
+    rendered = json.dumps(entries)
+    assert "private-wire" not in rendered and "private-hook-output" not in rendered
+
+
 def test_timeline_preserves_routes_with_missing_or_mismatched_links(tmp_path, scoped_turn):
     turn, journal, workspace = scoped_turn
     valid, wrong, old = (tmp_path / name for name in ("valid.jsonl", "wrong.jsonl", "old.jsonl"))

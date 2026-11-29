@@ -304,6 +304,7 @@ class TestDispatcherHookWiring:
     async def test_recorded_effect_is_durable_when_cancelled_during_post_hook(self, tmp_path, monkeypatch):
         from wairu.sessions.coding_receipts import CodingReceipts
         from wairu.sessions.journal import SessionJournal
+        from wairu.sessions.trace_timeline import format_timeline_entry, project_coding_timeline
 
         journal = SessionJournal(tmp_path / "journal")
         turn = CodingReceipts(journal, str(tmp_path), parent="owner")
@@ -348,6 +349,11 @@ class TestDispatcherHookWiring:
         assert await asyncio.wait_for(run(resumed), timeout=3) == saved["result"]
         resumed.load()
         assert resumed.status()["calls"][0]["hooks"] == [hook]
+        entries, _, _ = project_coding_timeline(journal.replay(str(tmp_path), "coding", turn.id))
+        start = entries[hook["started_sequence"]]
+        assert start["hook"]["state"] == "unconfirmed"
+        assert entries[hook["source_sequence"]]["outcome"] == "succeeded"
+        assert "Post-tool observer · unconfirmed" in format_timeline_entry(start)
         handler.assert_awaited_once()
 
     async def test_post_tool_receives_execution_summary(self, tmp_path):

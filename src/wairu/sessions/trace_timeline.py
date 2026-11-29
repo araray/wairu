@@ -13,6 +13,7 @@ from pathlib import Path
 from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION, pending_interactive_in
 from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_parent
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT
+from wairu.sessions.hooks import valid_hook_outcome
 from wairu.sessions.journal import (
     SessionJournal,
     UninitializedJournal,
@@ -93,6 +94,8 @@ _CODING_LABELS = {
     "question.background.resolved": "Background question resolved",
     "effect.started": "Invocation start recorded",
     "tool.result": "Tool result recorded",
+    "tool_hook.started": "Tool hook started",
+    "tool_hook.settled": "Tool hook settled",
     "tools.stalled": "Repeated tool failure stopped the loop",
     "recovery.blocked": "Turn suspended",
     "turn.closed": "Turn settled",
@@ -264,6 +267,11 @@ def project_coding_timeline(rows, needed=()):
             start = entry.get("approval_request_sequence") if kind == "approval.decided" else entry.get("effect_start_sequence")
             if (elapsed := journal_elapsed_us(started_at.get(start), row.get("at"))) is not None:
                 entry["receipt_elapsed_us"] = elapsed
+        elif kind in ("tool_hook.started", "tool_hook.settled"):
+            _project_tool(entry, body, proposals, effect_starts, requests, decisions)
+            if not _project_tool_hook(entry, body, entries):
+                del entries[tail]
+                receipts.pop(tail, None)
         elif kind in ("question.resolved", "question.form.resolved", "question.background.resolved"):
             if body.get("state") in ("answered", "expired", "pending"):
                 entry["outcome"] = body["state"]
@@ -359,6 +367,44 @@ def _project_tool(entry, body, proposals, effect_starts, requests, decisions):
         entry.update(shell_exit_details(tool, result))
         if body.get("shell_completion") == entry.get("effect_start_sequence"):
             entry.update(recorded_shell_usage(body))
+
+
+def _project_tool_hook(entry, body, entries):
+    phase = body.get("phase")
+    if phase not in ("pre_tool", "post_tool") or "proposal_sequence" not in entry:
+        return False
+    starting = entry["kind"] == "tool_hook.started"
+    link = body.get("source_sequence" if starting else "started_sequence")
+    if type(link) is not int or not 0 < link < entry["sequence"]:
+        return False
+    source = entries.get(link, {})
+    if (
+        source.get("proposal_sequence") != entry["proposal_sequence"]
+        or source.get("invocation") != entry["invocation"]
+    ):
+        return False
+    if starting:
+        before_tool = phase == "pre_tool"
+        if (
+            source.get("kind") != ("effect.started" if before_tool else "tool.result")
+            or "hook_start_sequence" in source
+            or (not before_tool and source.get("outcome") not in ("succeeded", "failed", "detached"))
+        ):
+            return False
+        source["hook_start_sequence"] = entry["sequence"]
+        entry["hook"] = {"phase": phase, "state": "unconfirmed", "source_sequence": link}
+    else:
+        start = source.get("hook", {})
+        outcome = body.get("outcome")
+        if (
+            source.get("kind") != "tool_hook.started" or start.get("phase") != phase
+            or start.get("state") != "unconfirmed" or not valid_hook_outcome(phase, outcome)
+        ):
+            return False
+        start.update(state="settled", settled_sequence=entry["sequence"])
+        entry["hook"] = {"phase": phase, "source_sequence": start["source_sequence"], "started_sequence": link,
+                         **outcome}
+    return True
 
 
 def project_timeline_capture(number, report, marks, entries, receipts, *, input_origin=None):
@@ -592,6 +638,7 @@ def focus_coding_timeline(report: dict) -> int:
         routes = entry.get("provider_diagnostics", {}).get("routes", ())
         if (entry["kind"] in {"attempt.not_sent", "attempt.context_rejected", "context.retry.stopped", "tools.stalled"}
                 or entry.get("outcome") in {"failed", "denied", "output limit reached", "answer incomplete"}
+                or entry.get("hook", {}).get("state") in {"nonzero", "timeout", "unavailable", "unconfirmed"}
                 or entry.get("error_code")
                 or any(route["outcome"] in {"failed", "schedule_denied", "schedule_release_failed", "budget_denied"}
                        for route in routes)):
@@ -733,6 +780,22 @@ def format_timeline_entry(entry):
     if "exit_code" in entry:
         title += f" · shell exit {entry['exit_code']}" + (" · timed out" if entry["timed_out"] else "")
     lines = [title]
+    if hook := entry.get("hook"):
+        label = "Pre-tool guard" if hook["phase"] == "pre_tool" else "Post-tool observer"
+        details = [label, hook["state"]]
+        if "elapsed_ns" in hook:
+            details.append(format_elapsed_us(hook["elapsed_ns"] // 1_000))
+            if hook["phase"] == "pre_tool":
+                details.append("allowed" if hook["allowed"] else "denied")
+            if hook["exit_code"] is not None:
+                details.append(f"exit {hook['exit_code']}")
+        lines.append("  " + " · ".join(details))
+        source_label = "Invocation start" if hook["phase"] == "pre_tool" else "Saved tool result"
+        lines.append(f"  {source_label} · journal #{hook['source_sequence']}")
+        if "started_sequence" in hook:
+            lines.append(f"  Hook start · journal #{hook['started_sequence']}")
+        if "settled_sequence" in hook:
+            lines.append(f"  Hook outcome · journal #{hook['settled_sequence']}")
     if usage := entry.get("resource_usage"):
         lines.append(f"  {format_resource_usage(usage)}")
     if "image_count" in entry and "offload_count" in entry:
@@ -754,7 +817,8 @@ def format_timeline_entry(entry):
         lines.append(f"  {label} · {format_elapsed_us(entry['receipt_elapsed_us'])}")
     for key, label in (("proposal_sequence", "Model proposal"), ("approval_request_sequence", "Approval request"),
                        ("approval_sequence", "Approval decision"),
-                       ("effect_start_sequence", "Invocation start"), ("original_attempt_sequence", "Original model start"),
+                       ("effect_start_sequence", "Invocation start"), ("hook_start_sequence", "Hook start"),
+                       ("original_attempt_sequence", "Original model start"),
                        ("source_seal_sequence", "Source seal"), ("pause_sequence", "Pause resolved"),
                        ("previous_resolution_sequence", "Previous pause resolution"),
                        ("late_at", "Late after pause"), ("owner_boundary_sequence", "Owner boundary"),

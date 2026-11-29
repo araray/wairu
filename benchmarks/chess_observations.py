@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from uuid import UUID, uuid4
 
 from wairu.cli.headless_jsonl import QUESTION_REQUEST_EVENTS, QUESTION_RESOLUTION_EVENTS
+from wairu.sessions.hooks import valid_hook_outcome
 from wairu.sessions.trace_context import compare_contexts, context_progression
 from wairu.sessions.trace_links import model_start_link
 from wairu.sessions.trace_tools import inspect_tool_surfaces
@@ -17,6 +18,7 @@ _CONTEXT_MARKS = {
 }
 _TOOL_MARKS = {
     "tool.proposed", "tool.approval_requested", "tool.approval", "tool.started", "tool.settled",
+    "tool.hook.started", "tool.hook.settled",
     *QUESTION_REQUEST_EVENTS, *QUESTION_RESOLUTION_EVENTS,
 }
 _SHELL_SAMPLE = (
@@ -265,6 +267,8 @@ def report_activity(frames, trace=None, starts=(), *, retention=None):
         result = next((event for event in reversed(call["events"]) if event["type"].endswith("tool.settled")), None)
         call["outcome"] = ("pending" if result is None else "succeeded" if result["ok"] else
                            "failed" if result["executed"] else "skipped")
+        if hooks := _tool_hook_activity(call["events"]):
+            call["hooks"] = hooks
         usage = (result or {}).get("resource_usage") or call.get("latest_shell_sample", {}).get("resource_usage")
         if usage:
             call["resource_usage"] = usage
@@ -280,6 +284,36 @@ def report_activity(frames, trace=None, starts=(), *, retention=None):
         "tool_calls": tool_calls,
         "live_tool_outcomes": dict(tool_outcomes),
     }
+
+
+def _tool_hook_activity(events):
+    boundaries, hooks = {}, {}
+    for event in events:
+        kind, sequence = event["type"], event.get("at")
+        if type(sequence) is not int or sequence <= 0:
+            continue
+        if kind in ("tool.started", "tool.settled"):
+            boundaries.setdefault(sequence, event)
+        elif kind == "tool.hook.started":
+            phase, source = event.get("phase"), event.get("source_at")
+            if phase not in ("pre_tool", "post_tool") or type(source) is not int or not 0 < source < sequence:
+                continue
+            call = boundaries.get(source, {})
+            matched = (call.get("type") == "tool.started" if phase == "pre_tool"
+                       else call.get("type") == "tool.settled" and call.get("executed") is True)
+            if matched:
+                hooks.setdefault(sequence, {"phase": phase, "state": "unconfirmed",
+                                            "source_sequence": source, "started_sequence": sequence})
+        elif kind == "tool.hook.settled":
+            started = event.get("started_at")
+            if type(started) is not int or not 0 < started < sequence:
+                continue
+            hook = hooks.get(started, {})
+            outcome = {key: event[key] for key in ("state", "allowed", "elapsed_ns", "exit_code") if key in event}
+            if (hook.get("state") == "unconfirmed" and hook["phase"] == event.get("phase")
+                    and valid_hook_outcome(hook["phase"], outcome)):
+                hook.update(outcome, settled_sequence=sequence)
+    return list(hooks.values())
 
 
 def _recorded_trial_activity(db, journal, workspace, turn_id, through):
@@ -415,6 +449,8 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
     from wairu.sessions.turn_comparison import turn_usage_observation
 
     slowest_tool = None
+    hook_counts = defaultdict(Counter)
+    slowest_hooks = {}
     for call in activity["tool_calls"]:
         proposal = next((row for row in call["events"] if row["type"] == "tool.proposed"), {})
         result = next((row for row in call["events"] if row["type"] == "tool.settled"), {})
@@ -423,6 +459,12 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
         ):
             slowest_tool = {"name": proposal.get("name"), "call_id": call["call_id"], "step": call["step"],
                             "outcome": call["outcome"], "result_sequence": result["at"], "elapsed_us": elapsed}
+        for hook in call.get("hooks", ()):
+            phase = hook["phase"]
+            hook_counts[phase][hook["state"]] += 1
+            if "elapsed_ns" in hook and hook["elapsed_ns"] > slowest_hooks.get(phase, {}).get("elapsed_ns", -1):
+                slowest_hooks[phase] = {"name": proposal.get("name"), "call_id": call["call_id"],
+                                        "step": call["step"], **hook}
     observation = turn_usage_observation(usage)
     return {
         "schema": "wairu.chess.trial-summary.v1", "trial": trial,
@@ -431,6 +473,8 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
             "usage_sources", "metrics", "tool_stop", "output_truncated",
         )},
         "tools": usage["tool_activity"]["by_tool"], "slowest_tool_effect": slowest_tool,
+        "tool_hooks": {"outcomes_by_phase": {phase: dict(counts) for phase, counts in hook_counts.items()},
+                       "slowest_by_phase": slowest_hooks},
         "context_events": dict(Counter(event["type"] for event in activity["context_events"])),
         **_request_evidence(trial, activity["model_requests"]),
         "observed_provider_outcomes": dict(outcomes), "omitted_captures": omitted,
