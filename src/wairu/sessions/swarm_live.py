@@ -95,7 +95,7 @@ def read_swarm_live(journal, workspace, batch, ordinal, *, generation=None):
         return {**result, "state": "generation_changed"}
     if roster["state"] != "open" or current != roster["generation"] or member["state"] not in {"queued", "started"}:
         return {**result, "state": "ended"}
-    if not roster.get("worker_transport"):
+    if not (roster.get("worker_transport") or roster.get("worker_stream")):
         return {**result, "state": "buffered"}
     activity = None
     if member["state"] == "started":

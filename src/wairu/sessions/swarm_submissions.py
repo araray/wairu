@@ -36,7 +36,7 @@ _FIELDS = {
     "description", "prompt_template", "items", "resume_agent_ids",
     "model", "member_models", "role", "member_roles",
     "preset", "worker", "member_workers", "member_worktrees", "code_index", "member_timeout_seconds",
-    "compare_models", "expected_destinations", "member_required_reads",
+    "compare_models", "expected_destinations", "member_required_reads", "stream",
 }
 _EXPLICIT_CHOICES = {"model", "member_models", "role", "member_roles"}
 _MAX_MANIFEST = 1024 * 1024
@@ -69,9 +69,9 @@ def read_manifest(path: Path, label: str):
 
 
 def read_submission(path: Path, *, preset: str | None = None, code_index: str | None = None,
-                    member_timeout: int | None = None) -> dict:
+                    member_timeout: int | None = None, stream: bool = False) -> dict:
     return validate_submission(read_manifest(path, "swarm"), preset=preset, code_index=code_index,
-                               member_timeout=member_timeout)
+                               member_timeout=member_timeout, stream=stream)
 
 
 def comparison_routes(routes, *, minimum=2) -> list[str]:
@@ -139,11 +139,19 @@ def _positioned_options(count, options, label, usage, valid):
 
 
 def validate_submission(args, *, preset: str | None = None, code_index: str | None = None,
-                        member_timeout: int | None = None, minimum_fresh: int = 1) -> dict:
+                        member_timeout: int | None = None, minimum_fresh: int = 1, stream: bool = False) -> dict:
     from wairu.plugins.swarm import _review_inputs
 
     if not isinstance(args, dict) or args.keys() - _FIELDS:
         raise ValueError("Use a JSON object with supported swarm manifest fields: " + ", ".join(sorted(_FIELDS)))
+    if type(args.get("stream", False)) is not bool:
+        raise ValueError("The manifest stream field must be a boolean")
+    if stream and args.get("stream") is False:
+        raise ValueError("The manifest stream field differs from --stream")
+    if stream:
+        args["stream"] = True
+    elif args.get("stream") is False:
+        args.pop("stream")
     if member_timeout is not None:
         if args.get("member_timeout_seconds", member_timeout) != member_timeout:
             raise ValueError("The manifest member_timeout_seconds differs from --member-timeout")
@@ -254,6 +262,7 @@ class OperatorSubmission:
     expected_destinations: dict | None = None
     key_destination: str | None = None
     requires_reads: bool = False
+    stream: bool = False
 
     @classmethod
     def bind(cls, workspace, request_id, args, budget, *, readers=None, destinations=None, source_pins=None,
@@ -273,9 +282,13 @@ class OperatorSubmission:
             if len(worktrees) != len(set(worktrees)) or readers is not None or "preset" in args:
                 raise ValueError("Use distinct managed assignments and explicit routes for a writable swarm")
             request["worktrees"] = worktrees
+        stream = args.get("stream") is True
+        if stream and (budget or worktrees or readers is not None or args.get("resume_agent_ids")):
+            raise ValueError("--stream requires a fresh standalone read-only swarm without --budget")
         return cls(batch, contract_digest(request), readers=readers, destinations=destinations, source_pins=source_pins,
                    worktrees=worktrees, compare_models=args.get("compare_models") is True,
-                   expected_destinations=args.get("expected_destinations"), requires_reads="member_required_reads" in args)
+                   expected_destinations=args.get("expected_destinations"), requires_reads="member_required_reads" in args,
+                   stream=stream)
 
     def record(self):
         if self.tower_plan is not None:

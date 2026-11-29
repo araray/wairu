@@ -21,7 +21,13 @@ from wairu.sessions.swarm_nested import nested_child_in, nested_parent_start
 from wairu.sessions.swarm_parent import coding_parent_start, workflow_parent_start
 from wairu.sessions.swarm_roles import manifest_roles
 from wairu.sessions.swarm_routes import manifest_routes
-from wairu.sessions.swarm_streams import GUARDED_PEER_EFFECTS, GUARDED_WAKE_INPUTS, GUARDED_WORKER_INPUTS, RecordedWorker
+from wairu.sessions.swarm_streams import (
+    GUARDED_PEER_EFFECTS,
+    GUARDED_WAKE_INPUTS,
+    GUARDED_WORKER_INPUTS,
+    OPERATOR_WORKER_STREAM,
+    RecordedWorker,
+)
 from wairu.sessions.swarm_worktrees import WorkerCheckout, member_worktrees
 from wairu.sessions.tool_inventory_receipts import TOOL_OUTPUT_PAGE, ToolReceiptNotFound, read_tool_receipt_in
 from wairu.sessions.trace_timeline import (
@@ -171,6 +177,7 @@ def swarm_worker_turns(journal, db, receipt, manifest, starts, member, captures,
             task_board=manifest.get("task_board"),
             tower_context=worker_context(manifest.get("operator_submission", {}).get("tower"), ordinal),
             required_reads=tuple(manifest["member_required_reads"][ordinal - 1]) if "member_required_reads" in manifest else (),
+            native_stream=manifest.get("worker_checkpoint", {}).get("transport") == OPERATOR_WORKER_STREAM,
         )
         worktree = worktrees[ordinal - 1]
         if (

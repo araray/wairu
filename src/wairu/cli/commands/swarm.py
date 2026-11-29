@@ -217,6 +217,7 @@ def _submit_operator(
         selector = args.pop("preset", None)
         args.pop("compare_models", None)
         args.pop("expected_destinations", None)
+        args.pop("stream", None)
         code_index = follow_review_index(journal, workspace, submission, args.pop("code_index", None))
         routes, roles = [], []
         if selector is None:
@@ -267,6 +268,7 @@ def run_swarm(
     compare_models: bool = typer.Option(False, "--compare-models",
                                         help="Give several explicit model routes the same read-only assignment."),
     budget: str | None = typer.Option(None, "--budget", help="Use this workspace budget with native guarded streaming."),
+    stream: bool = typer.Option(False, "--stream", help="Use saved native streaming for fresh direct read-only reviewers."),
     request_id: str | None = typer.Option(None, "--request-id", help="Reuse this UUID to read the same batch."),
     preset: str | None = typer.Option(None, "--preset", help="Use a configured worker preset, optionally pinned as NAME@SHA256."),
     code_index: str | None = typer.Option(None, "--code-index", metavar="COLLECTION[@GENERATION]",
@@ -331,7 +333,7 @@ def run_swarm(
                 raise ValueError("Invalid saved provider configuration for the inline swarm launch")
         if local_job is not None or local_owner is not None:
             if (manifest is not None or preset is not None or code_index is not None or changes is not None
-                    or member_timeout is not None or task or item
+                    or member_timeout is not None or stream or task or item
                     or not all((local_job, local_owner, request_id, expected_submission))):
                 raise ValueError("Invalid inline swarm launch")
             batch = OperatorSubmission.bind(workspace, request_id, {}, budget).batch
@@ -345,7 +347,8 @@ def run_swarm(
             if submission.sha256 != expected_submission:
                 raise ValueError("The inline swarm assignments differ from the original launch")
         elif manifest is not None:
-            args = read_submission(manifest, preset=preset, code_index=code_index, member_timeout=member_timeout)
+            args = read_submission(manifest, preset=preset, code_index=code_index, member_timeout=member_timeout,
+                                   stream=stream)
         elif task or item or changes is not None:
             description = "Operator review"
             tasks = item or task
@@ -370,7 +373,7 @@ def run_swarm(
                 args["member_roles"] = role_options(len(tasks), member_role)
             if worktree:
                 args["member_worktrees"] = worktree_options(len(tasks), worktree)
-            args = validate_submission(args, preset=preset, code_index=code_index, member_timeout=member_timeout)
+            args = validate_submission(args, preset=preset, code_index=code_index, member_timeout=member_timeout, stream=stream)
         else:
             raise ValueError("Use --task, --template with --item, --manifest or --changes.")
         report = _submit_operator(ctx, journal, workspace, args, budget, request_id,
@@ -706,7 +709,7 @@ def live(
     generation: int | None = typer.Option(None, "--generation", min=1),
     follow: bool = typer.Option(False, "--follow", help="Emit changed snapshots as JSON lines until the worker ends."),
 ) -> None:
-    """Read the visible response of an active guarded swarm worker."""
+    """Read the visible response of an active streaming swarm worker."""
     from wairu.sessions.swarm_live import TERMINAL_LIVE_STATES, read_swarm_live
 
     try:

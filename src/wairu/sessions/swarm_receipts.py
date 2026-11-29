@@ -48,7 +48,7 @@ from wairu.sessions.swarm_retry import (
     validate_owner_recovery,
 )
 from wairu.sessions.swarm_roles import manifest_roles, public_role
-from wairu.sessions.swarm_routes import SWARM_POOL_VERSION, manifest_routes, pinned_route
+from wairu.sessions.swarm_routes import SWARM_POOL_VERSION, MemberRoute, manifest_routes, pinned_route
 from wairu.sessions.swarm_scheduling import RouteScheduler
 from wairu.sessions.swarm_streams import (
     BUFFERED_WORKER_CHECKPOINT,
@@ -56,6 +56,7 @@ from wairu.sessions.swarm_streams import (
     GUARDED_WAKE_INPUTS,
     GUARDED_WORKER_INPUTS,
     GUARDED_WORKER_TRANSPORT,
+    OPERATOR_WORKER_STREAM,
     RecordedWorker,
 )
 from wairu.sessions.swarm_submissions import operator_admission
@@ -354,7 +355,7 @@ def _buffered_checkpoint(body: dict[str, Any]) -> dict | None:
         return None
     checkpoint = body["worker_checkpoint"]
     if (
-        not isinstance(checkpoint, dict) or set(checkpoint) != {"version", "store", "system", "readers"}
+        not isinstance(checkpoint, dict) or checkpoint.keys() - {"transport"} != {"version", "store", "system", "readers"}
         or type(checkpoint["version"]) is not int or checkpoint["version"] != BUFFERED_WORKER_CHECKPOINT
         or not isinstance(checkpoint["readers"], list)
         or not all(isinstance(checkpoint[key], str) and checkpoint[key] for key in ("store", "system"))
@@ -362,6 +363,15 @@ def _buffered_checkpoint(body: dict[str, Any]) -> dict | None:
         or any(field in body for field in ("worker_transport", "budget_id", "peer_messages", "peer_group", "wake_request"))
     ):
         raise ValueError("Invalid buffered worker checkpoint admission")
+    if "transport" in checkpoint:
+        routes = manifest_routes(body)
+        if (
+            checkpoint["transport"] != OPERATOR_WORKER_STREAM
+            or body.get("operator_submission", {}).get("version") != 1
+            or body.get("parent_effect") or continuation_records(body) or not routes
+            or not all(isinstance(route, MemberRoute) and route.destination_revision for route in routes)
+        ):
+            raise ValueError("Invalid native streaming worker checkpoint")
     return checkpoint
 
 
@@ -467,6 +477,7 @@ def _mark_saved_worker_requests(journal, workspace, batch, opened, members, rout
                 forked=bool(opened.get("fork")) or ordinal <= source_count,
                 compaction=compaction, steering=opened.get("steering") == 1,
                 required_reads=tuple(member.get("required_reads", ())),
+                native_stream=opened.get("worker_checkpoint", {}).get("transport") == OPERATOR_WORKER_STREAM,
             )
             if boundary := _saved_worker_boundary(db, worker):
                 member["dispatch_state"] = boundary
@@ -780,6 +791,7 @@ def read_swarm(
         **({"steering": 1} if opened.get("steering") == 1 else {}),
         **({"worker_transport": transport} if transport else {}),
         **({"worker_checkpoint": checkpoint["version"]} if checkpoint else {}),
+        **({"worker_stream": checkpoint["transport"]} if checkpoint and "transport" in checkpoint else {}),
         **({"owner_recovery": True} if owner_recovery and state == "open" else {}),
         **({"worker_compaction": compaction["policy"]["auto"]} if compaction else {}),
         **({"nested_reviewers": opened["nested_reviewers"]} if "nested_reviewers" in opened else {}),

@@ -168,9 +168,9 @@ def _guarded_rows(db, receipt, manifest, starts, member, provider_requests=None)
     return list(ledger.values())
 
 
-def _buffered_rows(db, receipt, manifest, starts, member, provider_requests=None):
+def _worker_step_rows(db, receipt, manifest, starts, member, provider_requests=None):
     journal, workspace = receipt.journal, receipt.workspace
-    for ordinal, origin, iteration, stream, _, _ in swarm_worker_turns(
+    for ordinal, origin, iteration, stream, _, worker in swarm_worker_turns(
         journal, db, receipt, manifest, starts, member, {},
     ):
         observations = provider_outcomes_for_turn_in(db, stream) if provider_requests is not None else {}
@@ -182,11 +182,12 @@ def _buffered_rows(db, receipt, manifest, starts, member, provider_requests=None
                 start = starts.get((ordinal, generation), {}) if type(generation) is int else {}
                 if (pending is not None or start.get("origin") != origin
                         or type(step) is not int or step < 0):
-                    raise ValueError("Buffered model usage has no matching worker admission")
+                    raise ValueError("Model usage has no matching worker admission")
                 if observation := observations.get(seq):
                     provider_requests.append(_worker_request(observation, ordinal, start, stream))
                 pending = {
-                    "member": ordinal, "generation": generation, "source": "buffered_step",
+                    "member": ordinal, "generation": generation,
+                    "source": "stream_step" if worker.native_stream else "buffered_step",
                     "origin": origin, "iteration": iteration, "turn_id": stream, "step": step,
                     "start_sequence": seq, "batch_start_sequence": start["sequence"],
                     "state": "unconfirmed", "usage": None,
@@ -195,7 +196,7 @@ def _buffered_rows(db, receipt, manifest, starts, member, provider_requests=None
                 if not pending or pending["step"] != body.get("step") or (
                     "attempt_sequence" in body and body["attempt_sequence"] != pending["start_sequence"]
                 ):
-                    raise ValueError("Buffered model usage does not match its recorded attempt")
+                    raise ValueError("Model usage does not match its recorded worker attempt")
                 state = _BUFFERED_END[kind]
                 if kind == "attempt.context_rejected" and body.get("request_not_sent") is True:
                     state = "not_sent"
@@ -203,7 +204,7 @@ def _buffered_rows(db, receipt, manifest, starts, member, provider_requests=None
                 if kind in ("attempt.settled", "attempt.reconciled"):
                     usage = body.get("worker_usage")
                     if not isinstance(usage, dict):
-                        raise ValueError("Buffered worker settlement has no usage receipt")
+                        raise ValueError("Worker settlement has no usage receipt")
                     legacy = body.get("worker_provider_usage")
                     if "worker_provider_usage" in body and not valid_worker_provider_usage(legacy):
                         raise ValueError("Invalid recorded provider token counts")
@@ -302,7 +303,7 @@ def _batch_usage_in(db, receipt, member=None, generation=None, *, provider_reque
     budget = manifest.get("budget_id")
     rows = (
         _guarded_rows(db, receipt, manifest, starts, member, provider_requests) if budget is not None else
-        [*_buffered_rows(db, receipt, manifest, starts, member, provider_requests), *_legacy_rows(events, roster, starts)]
+        [*_worker_step_rows(db, receipt, manifest, starts, member, provider_requests), *_legacy_rows(events, roster, starts)]
     )
     return {
         "through_seq": roster[-1]["sequence"], "current_generation": latest, "budget_id": budget,
@@ -582,7 +583,7 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
                 label += f" · {format_usd(row['settled'])} settled"
             if row["held"]:
                 label += f" · {format_usd(row['held'])} held"
-        elif row["source"] == "buffered_step":
+        elif row["source"] in {"buffered_step", "stream_step"}:
             label += f" · turn {row['turn_id']} #{row['start_sequence']}"
         else:
             label += f" · worker result #{row['result_sequence']}"

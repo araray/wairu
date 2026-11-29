@@ -107,6 +107,7 @@ from wairu.sessions.swarm_streams import (
     GUARDED_WAKE_INPUTS,
     GUARDED_WORKER_INPUTS,
     GUARDED_WORKER_TRANSPORT,
+    OPERATOR_WORKER_STREAM,
     RecordedWorker,
 )
 from wairu.sessions.swarm_submissions import OperatorSubmission, comparison_routes, operator_manifest, require_comparison_size
@@ -1417,6 +1418,9 @@ class LocalSwarm:
                 elif not guarded and routes and len(sources) < len(routes) and not (self.worker_preset or _wake_request):
                     fresh_routes = await asyncio.to_thread(self._pin_direct_worker_destinations, routes[len(sources):])
                     routes = routes[:len(sources)] + fresh_routes
+                native_stream = bool(_operator_submission and _operator_submission.stream)
+                if native_stream:
+                    await asyncio.to_thread(self._require_streaming_workers, routes)
                 if _operator_submission and (expected := _operator_submission.expected_destinations):
                     observed = {route.grant: route.destination_bindings() for route in routes if route is not None}
                     if any(observed.get(grant) != bindings for grant, bindings in expected.items()):
@@ -1469,6 +1473,7 @@ class LocalSwarm:
                         "version": BUFFERED_WORKER_CHECKPOINT, "store": worker_store,
                         "system": role_manifest.get("default_system") or subagent_system_prompt(),
                         "readers": reader_catalog(scoped),
+                        **({"transport": OPERATOR_WORKER_STREAM} if native_stream else {}),
                     }
                 schedule = self._can_schedule()
                 compaction = None
@@ -1659,6 +1664,7 @@ class LocalSwarm:
                     budget_id=budget_id,
                     stream_origins=dict.fromkeys(ordinals, receipt.generation) if guarded or worker_checkpoint else None,
                     buffered_checkpoint=bool(worker_checkpoint),
+                    native_stream=native_stream,
                     scoped_replay=scoped_replay,
                     worker_compaction=compaction,
                     member_required_reads=required_reads,
@@ -1940,6 +1946,9 @@ class LocalSwarm:
                             await self.plugin.verify_review_prefix(source["history"])
                 if destinations := (manifest.get("operator_submission") or {}).get("destinations"):
                     await asyncio.to_thread(self._require_background_destinations, routes, destinations)
+                native_stream = bool(checkpoint and checkpoint.get("transport") == OPERATOR_WORKER_STREAM)
+                if native_stream:
+                    await asyncio.to_thread(self._require_streaming_workers, routes)
                 await verify_worker_efforts(self.dispatcher._llmcore, routes)
                 from wairu.sessions.swarm_assignments import recorded_worker_prompt
 
@@ -2064,6 +2073,7 @@ class LocalSwarm:
                         for m in selected
                     } if guarded or checkpoint else None,
                     buffered_checkpoint=bool(checkpoint),
+                    native_stream=native_stream,
                     scoped_replay=manifest.get("worker_replay_scope") == OPERATOR_REPLAY_SCOPE,
                     worker_compaction=manifest.get("worker_compaction"),
                     member_required_reads=manifest.get("member_required_reads"),
@@ -2344,6 +2354,19 @@ class LocalSwarm:
         check = getattr(self.plugin, "supports_guarded_workers", None)
         return callable(check) and check() is True
 
+    def _require_streaming_workers(self, routes) -> None:
+        client = self.dispatcher._llmcore
+        supports = getattr(client, "can_observe_scheduled_stream_results", None)
+        if (
+            getattr(client, "supports_scheduled_recorded_streams", False) is not True
+            or getattr(client, "supports_saved_text_streams", False) is not True
+            or getattr(client, "supports_saved_stream_tool_results", False) is not True
+            or not callable(supports) or not routes
+            or not all(isinstance(route, MemberRoute) and route.destination_revision
+                       and supports(route.target) is True for route in routes)
+        ):
+            raise ValueError("Native worker streaming requires exact Chat Completions routes with saved tool-result evidence")
+
     async def _launch(
         self,
         receipt: SwarmReceipts,
@@ -2371,6 +2394,7 @@ class LocalSwarm:
         budget_id: str | None = None,
         stream_origins: dict[int, int] | None = None,
         buffered_checkpoint: bool = False,
+        native_stream: bool = False,
         scoped_replay: bool = False,
         worker_compaction=None,
         member_required_reads: list | None = None,
@@ -2510,6 +2534,7 @@ class LocalSwarm:
                     scoped_replay=scoped_replay,
                     role_reader_tools=reader_tools[index],
                     on_receipt=self._on_worker_receipt,
+                    native_stream=native_stream,
                 )
                 for index, (ordinal, route, prefix) in enumerate(zip(
                     ordinals, routes or [None] * len(items), histories or [history] * len(items), strict=True,

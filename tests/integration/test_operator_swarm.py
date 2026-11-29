@@ -506,13 +506,18 @@ def test_required_read_coverage_does_not_join_different_revisions_or_skip_column
     assert complete["verified"] and complete["ranges"] == [{"receipts": [prefix["id"], rest["id"]]}]
 
 
-@pytest.mark.parametrize(("recover", "guarded"), [(False, False), (True, False), (True, True)],
-                         ids=["refuse-incomplete", "recover-buffered", "recover-guarded"])
-def test_operator_swarm_requires_delivered_line_coverage(tmp_path, recover, guarded):
+@pytest.mark.parametrize(("recover", "transport"), [
+    (False, "buffered"), (True, "buffered"), (True, "guarded"), (True, "native"),
+], ids=["refuse-incomplete", "recover-buffered", "recover-guarded", "recover-native"])
+def test_operator_swarm_requires_delivered_line_coverage(tmp_path, recover, transport):
     from benchmarks import replacement
 
     from wairu.sessions.swarm_reads import read_receipts
     from wairu.sessions.swarm_retry import SAVED_READ_CHECK
+    from wairu.sessions.swarm_streams import OPERATOR_WORKER_STREAM
+
+    guarded = transport == "guarded"
+    native = transport == "native"
 
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -526,6 +531,8 @@ def test_operator_swarm_requires_delivered_line_coverage(tmp_path, recover, guar
         council = False
 
         def answer(self, body):
+            if not self.council:
+                assert body["stream"] is (transport != "buffered")
             messages = body["messages"]
             step = len(self.requests) - 1
             query = messages[-1]["content"]
@@ -597,7 +604,8 @@ main()
             )
             assert code == 0 and not expired, error
             budget = ["--budget", json.loads(output)["budget_id"]]
-        launch = ["run", "--manifest", str(manifest), "--request-id", REQUEST_ID, *budget]
+        launch = ["run", "--manifest", str(manifest), "--request-id", REQUEST_ID, *budget,
+                  *(["--stream"] if native else [])]
         args = ["-B", "-c", crash, *common, *launch] if recover else [*common, *launch]
         code, expired, output, error = replacement.invoke(sys.executable if recover else entry, args, env, workspace, 45)
         assert code == (74 if recover else 0) and not expired, (error, output, script.failures)
@@ -605,6 +613,7 @@ main()
         journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
         [batch] = journal.streams(str(workspace), "swarm")
         roster = read_swarm(journal, str(workspace), batch["id"])
+        assert roster.get("worker_stream") == (OPERATOR_WORKER_STREAM if native else None)
         assert roster["members"][0]["required_reads"][0]["revision"] == script.continuation["expected_revision"]
         if recover:
             if not guarded:
@@ -632,7 +641,7 @@ main()
         assert replay["submission_reused"] and replay["members"][0]["result"]["read_evidence"] == evidence
         assert len(script.requests) == (4 if recover else 2) and not script.failures
 
-        if recover and not guarded:
+        if recover and transport == "buffered":
             pytest.importorskip("semantiscan.indexing.passages")
             (workspace / "evidence.txt").write_text(content)
             assert [row["confirmation"]["confirmed_generation"] for row in receipts] == [1, 2]
@@ -968,8 +977,9 @@ main()
         ]
 
 
-@pytest.mark.parametrize("interrupted", [False, True], ids=["settled", "owner-killed"])
-def test_installed_watch_observes_buffered_worker_and_reports_owner_loss(tmp_path, interrupted):
+@pytest.mark.parametrize(("native", "interrupted"), [(False, False), (False, True), (True, False)],
+                         ids=["buffered-settled", "buffered-owner-killed", "native-settled"])
+def test_installed_watch_observes_worker_and_reports_owner_loss(tmp_path, native, interrupted):
     from benchmarks import replacement
 
     entry = Path(sys.executable).with_name("wairu-next")
@@ -985,7 +995,7 @@ def test_installed_watch_observes_buffered_worker_and_reports_owner_loss(tmp_pat
             self.lock, self.requests, self.failures = threading.Lock(), [], []
 
         def answer(self, body):
-            assert not body.get("stream")
+            assert bool(body.get("stream")) is native
             entered.set()
             assert release.wait(40)
             return f"{finding}. GOAL_COMPLETE"
@@ -996,12 +1006,20 @@ def test_installed_watch_observes_buffered_worker_and_reports_owner_loss(tmp_pat
         options = {"env": env, "cwd": workspace, "stderr": subprocess.PIPE, "start_new_session": True}
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         with subprocess.Popen([str(entry), *flags[:2], "swarm", "run", "--task", assignment,
-                               "--model", f"deepseek:{replacement.MODEL}", "--role", ROLE],
+                               "--model", f"deepseek:{replacement.MODEL}", "--role", ROLE,
+                               *(["--stream"] if native else [])],
                               stdout=subprocess.PIPE, **options) as owner:
             try:
                 assert entered.wait(25)
                 [row] = journal.streams(str(workspace), "swarm")
                 batch = row["id"]
+                if native:
+                    code, expired, output, error = replacement.invoke(
+                        entry, ["swarm", "live", batch, "1"], env, workspace, 15,
+                    )
+                    assert code == 0 and not expired, error
+                    live = json.loads(output)
+                    assert live["state"] == "streaming" and live["text"] == ""
                 with capture.open("wb") as output, subprocess.Popen(
                     [str(entry), "swarm", "watch", batch, "--json"], stdout=output, **options,
                 ) as watcher:
@@ -1014,7 +1032,7 @@ def test_installed_watch_observes_buffered_worker_and_reports_owner_loss(tmp_pat
                         [worker] = initial["members"]
                         assert initial["coordinator_active"] and initial["observation"] == "observed"
                         assert worker["activity"]["phase"] == "model_request"
-                        assert worker["activity"]["streaming"] is False
+                        assert worker["activity"]["streaming"] is native
                         assert worker["activity"]["instance"] == "deepseek"
                         if interrupted:
                             owner.kill()
@@ -1049,6 +1067,93 @@ def test_installed_watch_observes_buffered_worker_and_reports_owner_loss(tmp_pat
         assert final["members"] == [{"member": 1, "generation": 1, "state": "completed"}]
     assert assignment not in reported and finding not in reported
     assert len(script.requests) == 1 and not script.failures
+
+
+@pytest.mark.parametrize("terminal", [True, False], ids=["reconcile-sealed", "authorize-incomplete"])
+def test_native_operator_stream_recovers_without_replaying_an_unknown_request(tmp_path, monkeypatch, terminal):
+    from benchmarks import replacement
+
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    (workspace / "evidence.txt").write_text("Known evidence.\n")
+
+    class Review(DirectReviews):
+        def answer(self, body):
+            assert body["stream"] is True
+            if pair := replacement.native_feedback(body["messages"], "inspect"):
+                assert json.loads(pair[-1][1])["lines"] == ["1|Known evidence."]
+                return "Completed the read. GOAL_COMPLETE"
+            return "inspect", "read_file_lines", {"path": "evidence.txt", "limit": 1}
+
+    script = Review(False)
+    completion = replacement.completion
+
+    def scripted_completion(body, answer):
+        mime, frames = completion(body, answer)
+        if not terminal and len(script.requests) == 1:
+            frames = frames.partition("\n\n")[0] + "\n\n"
+        return mime, frames
+
+    monkeypatch.setattr(replacement, "completion", scripted_completion)
+    crash = """
+import os
+from wairu.cli.main import main
+from wairu.sessions.swarm_streams import RecordedWorkerTurn
+
+record = RecordedWorkerTurn.add
+async def before_settling(self, kind, *args, **kwargs):
+    if kind == "attempt.settled":
+        os._exit(74)
+    await record(self, kind, *args, **kwargs)
+
+RecordedWorkerTurn.add = before_settling
+main()
+"""
+    entrypoint = Path(sys.executable).with_name("wairu")
+    with replacement.serve(script) as endpoint:
+        env, flags = replacement.configure("wairu", tmp_path, endpoint)
+
+        def cli(*args, lose_owner=False):
+            command = [*flags[:2], "swarm", *args]
+            if lose_owner:
+                command = ["-B", "-c", crash, *command]
+            code, expired, output, error = replacement.invoke(
+                sys.executable if lose_owner else entrypoint, command, env, workspace, 35,
+            )
+            assert not expired and not script.failures, (output, error, script.failures)
+            return code, output, error
+
+        launch = ["run", "--task", "Read evidence.txt", "--model", f"deepseek:{replacement.MODEL}",
+                  "--request-id", REQUEST_ID]
+        code, _, error = cli(*launch, "--stream", lose_owner=terminal)
+        assert code == (74 if terminal else 0), error
+        assert len(script.requests) == 1
+        journal = SessionJournal(Path(env["HOME"]) / ".local/share/wairu/journal")
+        [batch] = journal.streams(str(workspace), "swarm")
+        code, _, error = cli(*launch)
+        assert code != 0 and b"request ID" in error
+        code, output, error = cli("resume", batch["id"], "--generation", "1", "--member", "1")
+        assert code == (0 if terminal else 1), error
+        read = json.loads(output)
+        if not terminal:
+            assert len(script.requests) == 1
+            assert read["members"][0]["state"] == "failed"
+            assert read["members"][0]["result"]["recovery_state"] == "provider_outcome_unknown"
+            code, output, error = cli("resume", batch["id"], "--generation", str(read["generation"]),
+                                      "--member", "1", "--retry-unknown")
+            assert code == 0, error
+            read = json.loads(output)
+        assert read["members"][0]["state"] == "completed"
+        assert len(script.requests) == (2 if terminal else 3)
+        receipts = [row["kind"] for stream in journal.streams(str(workspace), "swarm-turn")
+                    for row in journal.replay(str(workspace), "swarm-turn", stream["id"])]
+        assert receipts.count("tool.result") == 1
+        assert ("attempt.reconciled" in receipts) is terminal
+        assert ("attempt.owner_retry" in receipts) is (not terminal)
+        code, output, error = cli("usage", batch["id"], "--member", "1", "--attempts")
+        assert code == 0, error
+        usage = json.loads(output)
+        assert {row["source"] for row in usage["attempts"]} == {"stream_step"}
 
 
 @pytest.mark.parametrize("templated", [False, True], ids=["literal", "template"])

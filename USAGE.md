@@ -1623,6 +1623,20 @@ route when both fields are omitted. Use `--budget ID` for guarded streaming or
 for a `pool:NAME` route. The unbudgeted path uses persistent llmcore storage for
 native recovery.
 
+Add `--stream` to a fresh standalone read-only batch to receive live output
+while keeping saved replies and file-read evidence. A JSON manifest can set
+`"stream": true`. Use exact Chat Completions routes, such as
+`openrouter:z-ai/glm-5.3-flash` through the OpenAI-compatible OpenRouter
+backend. Wairu saves this mode with the batch. Run `swarm resume` as usual
+after an interruption. A saved completion is recovered directly. An
+unconfirmed request requires `--retry-unknown` before Wairu resends it.
+
+```sh
+wairu swarm run --stream --manifest reviews.json
+wairu swarm watch BATCH_ID --member 1
+wairu swarm live BATCH_ID 1 --follow
+```
+
 Use `--key-from-dotenv FILE VARIABLE` on `swarm run`, `swarm follow`, or
 `swarm resume` when the selected workers share one direct provider instance.
 This uses the named value for the current launch and binds it to that

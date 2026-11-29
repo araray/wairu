@@ -2626,7 +2626,7 @@ class ToolDispatcher:
             or self._member_route != worker_turn.worker.route or not self._retains_tool_requests()
             or not self._supports_required_feedback()
         ):
-            raise UnsettledTurn("contract_changed", "The worker requires its admitted buffered native tool protocol")
+            raise UnsettledTurn("contract_changed", "The worker requires its admitted native tool protocol")
         if receipts and receipts.budget_id and (
             self._spend_guard is None or self._spend_guard.budget != receipts.budget_id
             or (self._member_route is None and self._coding_pool is None) or attachments
@@ -4084,7 +4084,7 @@ class ToolDispatcher:
                                 **({"single_attempt": True} if owner_retry or streaming or throttle else {}),
                             )
                     if (
-                        (worker_turn and not worker_turn.worker.guarded)
+                        (worker_turn and not streaming)
                         or (self._tool_proposal_validator is not None and not streaming)
                     ):
                         saved = await self._lookup_saved_completion(receipts)
@@ -4267,6 +4267,8 @@ class ToolDispatcher:
                 self._recorded_spending(saved, binding["key"], receipts)
             elif getattr(saved, "spend_attempt_id", None) is not None:
                 raise UnsettledTurn("budget_unconfirmed", "The saved reply belongs to an unexpected spending attempt")
+            if isinstance(receipts, RecordedWorkerTurn) and receipts.worker.native_stream:
+                self._verify_worker_reply(receipts.worker.route, saved.usage)
         return (attempt, saved) if saved else None
 
     async def _confirmed_completion_session(self, saved):
@@ -4283,14 +4285,20 @@ class ToolDispatcher:
 
     async def _bind_saved_completion(self, receipts, step, initial, options, runtime, *, original=None,
                                      prefer_text_stream=False):
+        native_worker = isinstance(receipts, RecordedWorkerTurn) and receipts.worker.native_stream
+        if native_worker:
+            supports = getattr(self._llmcore, "can_observe_scheduled_stream_results", None)
+            if (not self._member_route or not callable(supports)
+                    or supports(self._member_route.target) is not True):
+                raise UnsettledTurn("contract_changed", "The worker requires its admitted native stream")
         if original is None:
-            tool_stream = bool(receipts.budget_id) or self._can_stream_recorded_tools(options)
+            tool_stream = native_worker or bool(receipts.budget_id) or self._can_stream_recorded_tools(options)
             streams = tool_stream or self._can_stream_recorded_text(options, use_preferences=not prefer_text_stream)
         else:
             tool_stream = original.get("tool_stream") is True
             streams = original.get("stream") is True
             if streams and not (
-                (receipts.budget_id or self._can_stream_recorded_tools(options, use_preferences=False))
+                (native_worker or receipts.budget_id or self._can_stream_recorded_tools(options, use_preferences=False))
                 if tool_stream else self._can_stream_recorded_text(options, use_preferences=False)
             ):
                 raise UnsettledTurn("provider_retry_changed", "This route cannot reuse the original request transport")
@@ -6748,9 +6756,9 @@ class ToolDispatcher:
                 if destinations := route.destination_bindings():
                     if verify_direct_destination:
                         self._require_worker_destination(route)
-                    elif not self._supports_chat_field("expected_destinations"):
-                        raise UnsettledTurn("contract_changed", "The worker requires guarded native destination binding")
-                    else:
+                    if recorded_tool_stream or not verify_direct_destination:
+                        if not self._supports_chat_field("expected_destinations"):
+                            raise UnsettledTurn("contract_changed", "The worker requires native destination binding")
                         kwargs["expected_destinations"] = destinations
             if self._request_schedule is not None:
                 kwargs["request_schedule"] = self._request_schedule
@@ -6812,6 +6820,8 @@ class ToolDispatcher:
                         raise
                     if keyed:
                         self._stream_completion = await self._read_stream_completion(kwargs, text)
+                        if verify_direct_destination:
+                            self._verify_worker_reply(route, self._stream_completion.usage)
                         self._record_usage(self._stream_completion.usage, defer=True)
                     else:
                         await self._record_usage_from_context_info()
@@ -6834,6 +6844,13 @@ class ToolDispatcher:
             raise UnsettledTurn("contract_changed", "The admitted worker destination is unavailable") from exc
         if current != route.destination_revision:
             raise UnsettledTurn("contract_changed", "The admitted worker destination changed")
+
+    def _verify_worker_reply(self, route: MemberRoute, usage) -> None:
+        self._require_worker_destination(route)
+        if (usage.adapter_provider, usage.configured_instance, usage.model) != (
+            route.provider, route.instance, route.model,
+        ) or getattr(usage, "destination_revision", None) != route.destination_revision:
+            raise RouteEvidenceError("Completion did not confirm the pinned route")
 
     async def _read_stream_completion(self, kwargs, text):
         from llmcore.exceptions import LLMCoreError, SessionInputChanged

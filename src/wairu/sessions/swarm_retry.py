@@ -150,7 +150,8 @@ def select_retry_members(roster, members, retry_unknown):
     selected = [
         member for member in roster["members"]
         if retry_candidate(member)
-        and (retry_unknown or roster.get("worker_transport") or not needs_replay_authority(member))
+        and (retry_unknown or roster.get("worker_transport") or roster.get("worker_stream")
+             or not needs_replay_authority(member))
     ]
     if members is not None:
         if (

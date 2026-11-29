@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from wairu.sessions.trace import TraceRecorder
 
 GUARDED_WORKER_TRANSPORT = "guarded-native-v1"
+OPERATOR_WORKER_STREAM = "native-stream-v1"
 BUFFERED_WORKER_CHECKPOINT = 1
 GUARDED_WORKER_INPUTS = 1
 GUARDED_PEER_EFFECTS = 1
@@ -98,6 +99,7 @@ class RecordedWorker:
     role_reader_tools: tuple[str, ...] | None = None
     on_receipt: Callable[[RecordedWorker, int, str, str, dict, int], None] | None = None
     required_reads: tuple[dict, ...] = ()
+    native_stream: bool = False
 
     @property
     def review_depth(self) -> int:
@@ -127,6 +129,7 @@ class RecordedWorker:
             **({"worktree": worktree} if worktree is not None else {}),
             **({"task_board": self.task_board} if self.task_board is not None else {}),
             **({"tower_context": contract_digest(self.tower_context)} if self.tower_context else {}),
+            **({"transport": OPERATOR_WORKER_STREAM} if self.native_stream else {}),
         }
 
     def owner(self, generation: int) -> str:
@@ -176,6 +179,10 @@ class RecordedWorker:
             "SELECT body FROM events WHERE stream=? AND seq=1 AND kind='batch.opened'", (self.batch,),
         ).fetchone()
         manifest = json.loads(opened["body"])
+        if manifest.get("worker_checkpoint", {}).get("transport") != (
+            OPERATOR_WORKER_STREAM if self.native_stream else None
+        ):
+            raise ValueError("The worker's native stream mode differs from admission")
         requirements = manifest.get("member_required_reads")
         if self.required_reads != (tuple(requirements[self.member - 1]) if requirements else ()):
             raise ValueError("The worker's required reads differ from admission")
@@ -293,11 +300,12 @@ class RecordedWorkerTurn(CodingReceipts):
             if (
                 type(generation) is not int or not self.worker.origin <= generation <= self.worker.generation
                 or not isinstance(body.get("completion"), dict)
-                or bool(body["completion"].get("stream")) != self.worker.guarded
+                or bool(body["completion"].get("stream")) != (self.worker.guarded or self.worker.native_stream)
+                or (self.worker.native_stream and body["completion"].get("tool_stream") is not True)
                 or not isinstance(feedback, list) or any(not isinstance(key, str) or not key for key in feedback)
                 or len(set(feedback)) != len(feedback)
             ):
-                raise ValueError("Invalid guarded worker attempt scope")
+                raise ValueError("Invalid recorded worker attempt scope")
             if body.get("worker_synthesis") != self.synthesis_phase(body["step"]):
                 raise ValueError("The request differs from the saved worker synthesis boundary")
             if self.worker.steering:
