@@ -418,7 +418,10 @@ async def test_socket_swarm_keeps_the_selected_result_across_host_restart(tmp_pa
     first = "First sealed finding.\n"
     report = first.ljust(1800, "x") + "Older report tail."
     await batch.member_event(1, None)
-    await batch.member_event(1, SubagentResult(summary=report, error="Verifier stopped."))
+    await batch.member_event(1, SubagentResult(
+        summary=report, error="Verifier stopped.", cost_usd=0.0001, priced_calls=1,
+        reported_fees_usd=0.00043, fee_calls=1, metered_calls=1,
+    ))
     ref = WorkerResultRef(batch.id, 1, 1, batch.tail)
     await batch.record("close", "batch.closed", {"state": "partial"})
     scope = {**ref.coordinates(), "page": 2}
@@ -426,6 +429,11 @@ async def test_socket_swarm_keeps_the_selected_result_across_host_restart(tmp_pa
         HostService(journal, str(observer), read_only=True).call(SWARM_RESULT_READ, scope)
     with pytest.raises(HostError, match="refused the requested operation"):
         HostService(journal, str(workspace), read_only=True).call(SWARM_RESULT_READ, {**scope, "receipt": ref.receipt + 1})
+    host = HostService(journal, str(workspace), read_only=True)
+    summary = host.call(SWARM_RESULT_READ, {**scope, "page": 1})
+    assert "Estimated cost" not in summary["text"]
+    assert "$0.000100" in summary["usage_detail"] and "$0.000430" in summary["usage_detail"]
+    assert "usage_detail" not in host.call(SWARM_RESULT_READ, scope)
 
     async def retry():
         batch.generation = 2
@@ -454,7 +462,7 @@ async def test_socket_swarm_keeps_the_selected_result_across_host_restart(tmp_pa
             run_terminal_case, command, {**os.environ, "TERM": "xterm-256color", "HOME": str(observer)},
             [
                 (b"roster verified", b"\x1bOBo"),
-                (b"First sealed finding.", disconnect),
+                ((b"First sealed finding.", b"Provider fees"), disconnect),
                 (b"Cannot read result page", restart),
                 (b"Shared host reconnected", b"\x1bOC"),
                 (b"Older report tail.", b"t"),

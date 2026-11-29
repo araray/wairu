@@ -1646,6 +1646,13 @@ launch must have saved the same provider destination. `--trace-dir DIRECTORY`
 saves private worker context and HTTP metadata. Add `--trace-http-bodies MINUTES`
 to retain request and response bodies for that duration.
 
+Use `wairu swarm usage BATCH_ID --member 1 --generation 1 --attempts --text`
+to see the model-card estimate and the provider's observed fees with
+separate coverage counts. A budgeted batch also shows workspace ledger
+settlement and holds. `swarm result BATCH_ID 1` and the AVUI result show
+the worker session's totals, including earlier calls restored on resume.
+Use the usage command to isolate the calls sent by a particular generation.
+
 To watch from before admission, generate a UUID and use it in both terminals.
 The watcher waits in the same workspace and uses the same Wairu journal home.
 
@@ -1768,7 +1775,7 @@ Omitting `@GENERATION` uses the member's current generation. Add
 `--left-page N` or `--right-page N` to open either report at a later page.
 Use `OTHER_BATCH:2@3` to read a report from another batch in this workspace.
 Add `--metrics` to the same command in the shell or terminal to compare
-recorded requests, provider tokens and fees, HTTP request bytes, and time
+recorded requests, provider tokens and fees, estimated cost, HTTP request bytes, and time
 from member start to result. Its per-request rows label prepared-token
 estimates separately and show the serving route. The measurements cover
 requests started in the selected generations. Use `--metrics --json` in the

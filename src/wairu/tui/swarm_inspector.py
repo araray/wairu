@@ -168,7 +168,7 @@ class _WorkerResultView(Stack):
         ref = page.ref
         state = page.state.replace("_", " ")
         self.title.set_text(f"Worker {ref.ordinal} · generation {ref.generation} · {state} · {page.label}")
-        self.text.set_text(page.text)
+        self.text.set_text(page.display_text)
         self.text.scroll_to_line(0)
         self.show_hint()
 

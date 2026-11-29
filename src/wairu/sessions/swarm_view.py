@@ -28,6 +28,7 @@ from wairu.sessions.swarm_retry import (
     needs_replay_authority,
     retry_candidate,
 )
+from wairu.sessions.usage import format_estimated_cost, format_reported_fees, nonnegative_usd
 
 SWARM_VIEW = "wairu.swarm.view.v1"
 SWARM_RESULT_READ = "swarm.result.page"
@@ -326,6 +327,8 @@ def _summary(record: dict, *, include_output=True) -> str:
         if source and source.get("batch_id"):
             lines.append(f"Sender {source['batch_id']}/{source['member']} · generation {source['generation']}")
     if include_output:
+        if usage := _worker_cost_summary(result):
+            lines.append(usage)
         lines.extend(text[:2000] for text in (result.get("summary"), result.get("error")) if text)
     return "\n".join(lines)
 
@@ -372,6 +375,7 @@ class WorkerResultPage:
     number: int
     count: int
     text: str
+    usage_detail: str = ""
 
     @property
     def label(self) -> str:
@@ -379,7 +383,12 @@ class WorkerResultPage:
 
     def record(self) -> dict:
         return {"schema": _RESULT_SCHEMA, **self.ref.coordinates(), "state": self.state,
-                "page": self.number, "page_count": self.count, "text": self.text}
+                "page": self.number, "page_count": self.count, "text": self.text,
+                **({"usage_detail": self.usage_detail} if self.usage_detail else {})}
+
+    @property
+    def display_text(self) -> str:
+        return f"{self.usage_detail}\n\n{self.text}" if self.usage_detail else self.text
 
     def quote(self) -> str:
         """Quote the reviewed page as evidence in an operator's draft."""
@@ -398,7 +407,11 @@ def decode_worker_result_page(data: dict, ref: WorkerResultRef, page: int) -> Wo
             or not isinstance(data.get("text"), str) or not 1 <= len(data["text"]) <= _RESULT_PAGE_CHARS
             or _CONTROL.search(data["text"])):
         raise ValueError("The host returned a different worker result page.")
-    return WorkerResultPage(ref, data["state"], page, data["page_count"], data["text"])
+    usage = data.get("usage_detail", "")
+    if (not isinstance(usage, str) or len(usage) > 320 or _CONTROL.search(usage)
+            or "\n" in usage or "\t" in usage or (usage and page != 1)):
+        raise ValueError("The host returned invalid worker usage details.")
+    return WorkerResultPage(ref, data["state"], page, data["page_count"], data["text"], usage)
 
 
 def worker_result_ref(batch: str, ordinal: int, attempt: dict) -> WorkerResultRef | None:
@@ -418,6 +431,25 @@ def worker_result_page_number(offset: int) -> int:
     return offset // _RESULT_PAGE_CHARS + 1
 
 
+def _worker_cost_summary(result: dict) -> str:
+    usage = result.get("usage")
+    if not isinstance(usage, dict):
+        return ""
+    metered, unmetered = (usage.get(key) for key in ("metered_calls", "unmetered_calls"))
+    calls = metered + unmetered if all(type(n) is int and 0 <= n < 2**63 for n in (metered, unmetered)) else 0
+    estimate = nonnegative_usd(usage.get("estimated_cost_usd"))
+    subtotal = nonnegative_usd(usage.get("reported_fees_usd"))
+    priced, fees = (usage.get(key) for key in ("priced_calls", "fee_calls"))
+    parts = []
+    if estimate is not None and type(priced) is int and 0 < priced <= calls:
+        parts.append(f"Estimated cost {format_estimated_cost(estimate, priced, calls)}")
+    elif (legacy := nonnegative_usd(usage.get("cost_usd"))) is not None:
+        parts.append(f"Estimated cost ${legacy:.6f} USD")
+    if subtotal is not None and type(fees) is int and 0 < fees <= calls:
+        parts.append(f"Provider fees {format_reported_fees(subtotal, fees, calls)}")
+    return clip_swarm_text("Worker session · " + " · ".join(parts), 320) if parts else ""
+
+
 def worker_result_page(ref: WorkerResultRef, attempt: dict, page: int) -> WorkerResultPage:
     if (ref.generation, ref.receipt) != (attempt.get("generation", 1), attempt.get("result_sequence")):
         raise ValueError("The worker result receipt changed. Inspect the requested generation again.")
@@ -427,7 +459,8 @@ def worker_result_page(ref: WorkerResultRef, attempt: dict, page: int) -> Worker
         raise ValueError(f"Use a result page from 1 through {count}.")
     offset = (page - 1) * _RESULT_PAGE_CHARS
     return WorkerResultPage(ref, attempt["state"], page, count,
-                            output[offset:offset + _RESULT_PAGE_CHARS] or "The worker saved no report text.")
+                            output[offset:offset + _RESULT_PAGE_CHARS] or "The worker saved no report text.",
+                            _worker_cost_summary(attempt["result"]) if page == 1 else "")
 
 
 def select_worker_attempt(roster: dict, ordinal: int, generation: int | None) -> tuple[dict, dict]:
@@ -462,7 +495,8 @@ class ComparedWorkerResult:
 
     def text(self) -> str:
         context = (self.assignment, self.role, self.service, self.reads) if self.page.number == 1 else ()
-        return "\n".join(filter(None, (f"Batch {self.page.ref.batch}", self.page.label, *context))) + "\n\n" + self.page.text
+        return ("\n".join(filter(None, (f"Batch {self.page.ref.batch}", self.page.label, *context)))
+                + "\n\n" + self.page.display_text)
 
 
 def parse_worker_result_selector(selector: str) -> tuple[int, int | None]:
@@ -687,7 +721,7 @@ def swarm_result_report(journal, workspace, batch, ordinal, *, generation=None, 
     details = clip_swarm_text(_summary(attempt, include_output=False), 1800) if page == 1 else None
     reads = _read_detail(batch, attempt, ordinal) if page == 1 else None
     more = f"Next page · {ref.command(page + 1, prefix)}" if page < result.count else None
-    return "\n".join(filter(None, (title, result.label, follow, reads, details, result.text, more)))
+    return "\n".join(filter(None, (title, result.label, follow, reads, details, result.display_text, more)))
 
 
 def _node(identity, label, state, detail, *, parent=None, result=None, worktree=False, worker_id=None, activity=None):

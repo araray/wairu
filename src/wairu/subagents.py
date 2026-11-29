@@ -140,6 +140,8 @@ class SubagentResult:
         error: A short failure reason when ``ok`` is ``False`` (else ``None``).
         correlation_id: The S-3 child correlation id this worker ran under.
         input_tokens / output_tokens / cost_usd: Best-effort usage totals.
+        priced_calls: Calls included in the local cost estimate.
+        reported_fees_usd / fee_calls: Provider fees and their observed coverage.
     """
 
     ok: bool = False
@@ -162,6 +164,9 @@ class SubagentResult:
     timed_out: bool = False
     read_evidence: dict[str, Any] | None = None
     stall_output_pin: dict | None = field(default=None, repr=False, compare=False)
+    priced_calls: int = 0
+    reported_fees_usd: float = 0.0
+    fee_calls: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         """Render as the JSON-friendly tool-result payload."""
@@ -197,10 +202,14 @@ class SubagentResult:
         }
         if self.cancelled or self.timed_out:
             usage["partial"] = True
-        if self.unmetered_calls:
+        if self.unmetered_calls or self.priced_calls or self.fee_calls:
             usage.update(metered_calls=self.metered_calls, unmetered_calls=self.unmetered_calls)
         if self.cost_usd:
             usage["cost_usd"] = round(self.cost_usd, 6)
+        if self.priced_calls:
+            usage.update(estimated_cost_usd=self.cost_usd, priced_calls=self.priced_calls)
+        if self.fee_calls:
+            usage.update(reported_fees_usd=self.reported_fees_usd, fee_calls=self.fee_calls)
         payload["usage"] = usage
         return payload
 
@@ -857,6 +866,9 @@ class SubagentRunner:
             result.cost_usd = float(getattr(tally, "cost_usd", 0.0) or 0.0)
             result.metered_calls = int(getattr(tally, "calls", 0) or 0)
             result.unmetered_calls = int(getattr(tally, "unmetered_calls", 0) or 0)
+            result.priced_calls = int(getattr(tally, "priced_calls", 0) or 0)
+            result.reported_fees_usd = float(getattr(tally, "reported_fees_usd", 0.0) or 0.0)
+            result.fee_calls = int(getattr(tally, "fee_calls", 0) or 0)
         except (TypeError, ValueError):
             return
         if self._parent_usage_tally is not None:

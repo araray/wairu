@@ -107,6 +107,13 @@ def format_reported_fees(total: float | None, reported: int, calls: int) -> str 
     return f"{amount} · {reported:,}/{calls:,} reported"
 
 
+def format_estimated_cost(total: float | None, priced: int, calls: int) -> str | None:
+    if not priced:
+        return None
+    amount = f"${total:.6f} USD" if nonnegative_usd(total) is not None else "Subtotal unavailable"
+    return f"{amount} · {priced:,}/{calls:,} priced"
+
+
 @dataclass
 class TokenDetails:
     """Optional provider counts and their independent sample coverage."""

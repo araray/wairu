@@ -4232,9 +4232,10 @@ async def test_guarded_worker_reports_its_rejected_proposal_and_repairs(pinned_r
 
 
 @pytest.mark.parametrize("pooled", [False, True], ids=["direct", "pool"])
-async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapter(pinned_routes, pooled):
+async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapter(pinned_routes, pooled, monkeypatch):
     from llmcore.api import LLMCore
 
+    from wairu.sessions import tool_dispatch
     from wairu.sessions.swarm_reads import read_receipts
     from wairu.sessions.swarm_receipts import read_swarm
     from wairu.sessions.swarm_usage import read_swarm_usage
@@ -4243,6 +4244,7 @@ async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapt
         pytest.skip("requires saved guarded tool-result observations")
     if pooled and not getattr(LLMCore, "supports_guarded_chat_pools", False):
         pytest.skip("requires guarded pool streaming")
+    monkeypatch.setattr(tool_dispatch, "estimate_route_cost", lambda *args: 0.000017)
     config, calls = pinned_routes
     kimi_route = KIMI
     if pooled:
@@ -4295,6 +4297,12 @@ async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapt
         assert usage["usage_entries"] == usage["fee_calls"] == 6
         assert usage["token_sources"] == {"provider": 6}
         assert usage["reported_fees_usd"] == pytest.approx(0.000150)
+        assert usage["priced_calls"] == 6 and usage["estimated_cost_usd"] == pytest.approx(0.000102)
+        for member in roster["members"]:
+            worker_usage = member["result"]["usage"]
+            assert worker_usage["fee_calls"] == worker_usage["priced_calls"] == worker_usage["metered_calls"] == 3
+            assert worker_usage["reported_fees_usd"] == pytest.approx(0.000075)
+            assert worker_usage["estimated_cost_usd"] == pytest.approx(0.000051)
         assert usage["cached_input_tokens"] == 12 and usage["reasoning_tokens"] == 6
         assert all(row["provider_usage"]["reported_cost_usd"] == 0.000025 for row in usage["attempts"])
 

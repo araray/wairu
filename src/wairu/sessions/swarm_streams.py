@@ -45,6 +45,7 @@ from wairu.sessions.tool_outcomes import (
     WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
 )
 from wairu.sessions.turn_steering import SteeringAdvanced
+from wairu.sessions.usage import nonnegative_usd
 from wairu.sessions.worktree_retirement import require_active_assignment
 
 if TYPE_CHECKING:
@@ -64,6 +65,14 @@ _PROVIDER_TOKEN_FIELDS = {"prompt_tokens", "completion_tokens"}
 def valid_worker_provider_usage(value):
     return (isinstance(value, dict) and value.keys() == _PROVIDER_TOKEN_FIELDS
             and all(type(tokens) is int and tokens >= 0 for tokens in value.values()))
+
+
+def recorded_worker_cost_estimate(body: dict) -> float | None:
+    value = body.get("worker_estimated_cost_usd")
+    amount = nonnegative_usd(value)
+    if value is not None and amount is None:
+        raise ValueError("Invalid recorded worker cost estimate")
+    return amount
 
 
 @dataclass(frozen=True)
@@ -339,6 +348,8 @@ class RecordedWorkerTurn(CodingReceipts):
                 or ("worker_provider_usage" in body and not valid_worker_provider_usage(body["worker_provider_usage"]))
             ):
                 raise ValueError("Invalid recorded buffered worker usage")
+        if kind in {"attempt.settled", "attempt.reconciled"}:
+            recorded_worker_cost_estimate(body)
         if kind == "turn.closed" and "read_evidence" in body and (
             not self.worker.required_reads or not valid_read_evidence(body["read_evidence"], self.worker.required_reads)
         ):

@@ -571,11 +571,17 @@ def test_operator_swarm_requires_delivered_line_coverage(tmp_path, recover, tran
 import os
 from wairu.cli.main import main
 from wairu.sessions.swarm_streams import RecordedWorkerTurn
+from wairu.sessions import tool_dispatch
+
+price = os.getenv("WAIRU_TEST_WORKER_PRICE")
+if price is not None:
+    tool_dispatch.estimate_route_cost = lambda *args: float(price)
 
 record = RecordedWorkerTurn.add
 async def stop_before_more_reads(self, kind, *args, **kwargs):
     await record(self, kind, *args, **kwargs)
-    if kind == "turn.closed" and (kwargs.get("read_evidence") or {}).get("verified") is False:
+    if (kind == "turn.closed" and (kwargs.get("read_evidence") or {}).get("verified") is False
+            and os.getenv("WAIRU_TEST_WORKER_RESUMING") is None):
         os._exit(74)
 
 RecordedWorkerTurn.add = stop_before_more_reads
@@ -592,6 +598,8 @@ main()
     entry = Path(sys.executable).with_name("wairu")
     with replacement.serve(script) as endpoint:
         env, flags = replacement.configure("wairu", tmp_path, endpoint)
+        if native:
+            env["WAIRU_TEST_WORKER_PRICE"] = "0.00002"
         profile = Path(flags[1])
         with profile.open("a") as config:
             config.write(f"\n[wairu.subagents]\nmax_iterations_per_child={2 if recover else 1}\n")
@@ -618,12 +626,28 @@ main()
         if recover:
             if not guarded:
                 assert roster["members"][0]["dispatch_state"] == SAVED_READ_CHECK
+            resume = [*common, "resume", batch["id"], "--generation", "1", "--member", "1"]
+            resume_entry = entry
+            if native:
+                env.update(WAIRU_TEST_WORKER_PRICE="0.00003", WAIRU_TEST_WORKER_RESUMING="1")
+                resume = ["-B", "-c", crash, *resume]
+                resume_entry = sys.executable
             code, expired, output, error = replacement.invoke(
-                entry, [*common, "resume", batch["id"], "--generation", "1", "--member", "1"], env, workspace, 45,
+                resume_entry, resume, env, workspace, 45,
             )
             assert code == 0 and not expired, (error, output, script.failures)
             assert len(script.requests) == 4
         [member] = json.loads(output)["members"]
+        if native:
+            from wairu.sessions.swarm_usage import read_swarm_usage
+
+            lifetime = member["result"]["usage"]
+            assert lifetime["priced_calls"] == lifetime["metered_calls"] == 4
+            assert lifetime["estimated_cost_usd"] == pytest.approx(0.00010)
+            by_generation = read_swarm_usage(journal, str(workspace), batch["id"], details=True)
+            assert [row["priced_calls"] for row in by_generation["members"]] == [2, 2]
+            assert [row["estimated_cost_usd"] for row in by_generation["members"]] == pytest.approx([0.00004, 0.00006])
+            assert by_generation["estimated_cost_usd"] == pytest.approx(lifetime["estimated_cost_usd"])
         evidence = member["result"]["read_evidence"]
         assert evidence["verified"] is recover
         receipts = read_receipts(journal, str(workspace), batch["id"], member=1)

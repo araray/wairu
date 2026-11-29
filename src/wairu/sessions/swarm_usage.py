@@ -20,12 +20,12 @@ from wairu.sessions.spending import BudgetLedger, format_usd
 from wairu.sessions.swarm_job_notices import owned_background_batches, review_job_snapshot
 from wairu.sessions.swarm_nested import nested_parent_start
 from wairu.sessions.swarm_parent import coding_parent_start
-from wairu.sessions.swarm_streams import valid_worker_provider_usage
+from wairu.sessions.swarm_streams import recorded_worker_cost_estimate, valid_worker_provider_usage
 from wairu.sessions.swarm_submissions import operator_admission
 from wairu.sessions.swarm_timeline import swarm_batch_events, swarm_reader, swarm_worker_turns
 from wairu.sessions.swarm_wake import recorded_wake_source
 from wairu.sessions.turn_usage import valid_model_usage
-from wairu.sessions.usage import UsageRoute, format_reported_fees, nonnegative_usd
+from wairu.sessions.usage import UsageRoute, format_estimated_cost, format_reported_fees, nonnegative_usd
 from wairu.sessions.usage import format_token_sources as format_swarm_token_sources
 
 SWARM_USAGE = "wairu.swarm.usage.v1"
@@ -144,8 +144,11 @@ def _guarded_rows(db, receipt, manifest, starts, member, provider_requests=None)
                     if admission is None or admission.get("origin") != origin:
                         raise ValueError("Worker provider observation has no matching admission")
                     provider_requests.append(_worker_request(observation, ordinal, admission, stream))
-            elif (event["kind"] in ("attempt.settled", "attempt.reconciled")
-                  and (usage := _provider_usage(body)) is not None):
+            elif event["kind"] in ("attempt.settled", "attempt.reconciled"):
+                usage = _provider_usage(body)
+                estimate = recorded_worker_cost_estimate(body)
+                if usage is None and estimate is None:
+                    continue
                 spend = body["spend"]
                 charge = ledger.get(spend["attempt"], {})
                 opening = start["body"] if start else {}
@@ -159,12 +162,17 @@ def _guarded_rows(db, receipt, manifest, starts, member, provider_requests=None)
                         or spend["attempt"] not in candidates
                         or spend["model"] != charge["model"]
                         or _token_pair(spend, "prompt_tokens", "completion_tokens") != charge["usage"]
-                        or _token_pair(usage, "prompt_tokens", "completion_tokens") != charge["usage"]
-                        or any(usage.get(key) != charge[key] for key in ("provider", "configured_instance", "model")
-                               if key in charge) or "provider_usage" in charge):
+                        or (usage is not None and (
+                            _token_pair(usage, "prompt_tokens", "completion_tokens") != charge["usage"]
+                            or any(usage.get(key) != charge[key] for key in ("provider", "configured_instance", "model")
+                                   if key in charge)
+                        )) or "start_sequence" in charge):
                     raise ValueError("Worker model usage does not match its spending receipt")
-                charge.update(provider_usage=usage, token_source="provider", turn_id=stream,
-                              start_sequence=start["seq"], step=body["step"])
+                charge.update(turn_id=stream, start_sequence=start["seq"], step=body["step"])
+                if estimate is not None:
+                    charge["estimated_cost_usd"] = estimate
+                if usage is not None:
+                    charge.update(provider_usage=usage, token_source="provider")
     return list(ledger.values())
 
 
@@ -211,6 +219,8 @@ def _worker_step_rows(db, receipt, manifest, starts, member, provider_requests=N
                     observed = _provider_usage(body) or legacy
                     pending.update(_route({**usage, **(observed or {})}),
                                    usage=_token_pair(observed or usage, "prompt_tokens", "completion_tokens"))
+                    if (estimate := recorded_worker_cost_estimate(body)) is not None:
+                        pending["estimated_cost_usd"] = estimate
                     if observed:
                         pending["token_source"] = "provider"
                         pending["provider_usage"] = observed
@@ -248,6 +258,7 @@ def _totals(rows: list[dict], metered: bool) -> dict:
                       for row in rows if row["usage"] is not None)
     observed = [row["provider_usage"] for row in rows if "provider_usage" in row]
     fees = [usage["reported_cost_usd"] for usage in observed if "reported_cost_usd" in usage]
+    estimates = [row["estimated_cost_usd"] for row in rows if "estimated_cost_usd" in row]
     cached = [usage["cached_tokens"] for usage in observed if 0 <= usage.get("cached_tokens", -1) <= usage["prompt_tokens"]]
     reasoning = [usage["reasoning_tokens"] for usage in observed
                  if 0 <= usage.get("reasoning_tokens", -1) <= usage["completion_tokens"]]
@@ -257,6 +268,7 @@ def _totals(rows: list[dict], metered: bool) -> dict:
         "token_sources": dict(sources),
         "partial_entries": sum(row.get("partial", False) for row in rows),
         **({"reported_fees_usd": nonnegative_usd(sum(fees)), "fee_calls": len(fees)} if fees else {}),
+        **({"estimated_cost_usd": nonnegative_usd(sum(estimates)), "priced_calls": len(estimates)} if estimates else {}),
         **({"cached_input_tokens": sum(cached), "cached_input_samples": len(cached)} if cached else {}),
         **({"reasoning_tokens": sum(reasoning), "reasoning_samples": len(reasoning)} if reasoning else {}),
         **{key: sum(sample[key] for sample in samples) if samples else None
@@ -545,6 +557,8 @@ def _summary(row: dict) -> str:
         parts.append(f"{row['reasoning_tokens']:,} reasoning tokens · {samples:,} records")
     if fees := format_reported_fees(row.get("reported_fees_usd"), row.get("fee_calls", 0), row["usage_entries"]):
         parts.append(f"Provider fees {fees}")
+    if estimate := format_estimated_cost(row.get("estimated_cost_usd"), row.get("priced_calls", 0), row["usage_entries"]):
+        parts.append(f"Estimated cost {estimate}")
     return " · ".join(parts)
 
 
@@ -591,6 +605,8 @@ def format_swarm_usage(report: dict, *, row_limit: int | None = None) -> str:
             label += f" · {row['usage']['input_tokens']:,} in / {row['usage']['output_tokens']:,} out"
         if (fee := row.get("provider_usage", {}).get("reported_cost_usd")) is not None:
             label += f" · provider fee ${fee:.6f} USD"
+        if (estimate := row.get("estimated_cost_usd")) is not None:
+            label += f" · estimated cost ${estimate:.6f} USD"
         lines.append(label)
     if requests:
         lines.append("Observed provider requests")

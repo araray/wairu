@@ -3418,6 +3418,15 @@ class ToolDispatcher:
                         usage_fields = model_usage["fields"]
                         if receipts.stream_category == "coding" or model_usage["source"] == "provider-reported":
                             binding["model_usage"] = model_usage
+                        if worker_turn:
+                            route = UsageRoute.observed(
+                                usage_fields.get("provider"), usage_fields.get("model"), usage_fields.get("configured_instance"),
+                            )
+                            prompt, output = usage_fields.get("prompt_tokens"), usage_fields.get("completion_tokens")
+                            binding["worker_estimated_cost_usd"] = (
+                                estimate_route_cost(self._llmcore, route, prompt, output)
+                                if route and prompt is not None and output is not None else None
+                            )
                     if finish := getattr(reply, "stream_finish_reason", None):
                         binding["stream_finish_reason"] = finish
                     if reply.assistant.metadata.get(_TRUNCATED_NATIVE_TOOL_STREAM) is True:
@@ -3482,7 +3491,8 @@ class ToolDispatcher:
                     raise UnsettledTurn(state, "The worker could not commit its saved reply and read evidence") from exc
                 pending_usage, self._pending_recorded_usage = self._pending_recorded_usage, None
                 if reply and (saved or pending_usage is not None):
-                    self._record_usage(reply.usage, sample=model_usage, trace_usage=not saved)
+                    estimate = binding["worker_estimated_cost_usd"] if worker_turn else "current-card"
+                    self._record_usage(reply.usage, sample=model_usage, trace_usage=not saved, estimated_cost=estimate)
                 elif pending_usage is not None:
                     meter, source = pending_usage
                     self._record_usage(meter, source=source)
@@ -4239,7 +4249,8 @@ class ToolDispatcher:
 
         if not receipts.worker.guarded:
             for saved in receipts.steps.values():
-                self._record_usage(ChatUsage(**saved["worker_usage"]), sample=saved.get("model_usage"), trace_usage=False)
+                self._record_usage(ChatUsage(**saved["worker_usage"]), sample=saved.get("model_usage"), trace_usage=False,
+                                   estimated_cost=saved.get("worker_estimated_cost_usd", "current-card"))
             return
         route = receipts.worker.route
         for saved in receipts.steps.values():
@@ -4251,7 +4262,8 @@ class ToolDispatcher:
                 provider=instance, configured_instance=instance, model=spend["model"],
                 adapter_provider=adapter, reported_model=spend["model"], prompt_tokens=spend["prompt_tokens"],
                 completion_tokens=spend["completion_tokens"],
-            ), sample=saved.get("model_usage"), trace_usage=False, source="ledger")
+            ), sample=saved.get("model_usage"), trace_usage=False, source="ledger",
+                estimated_cost=saved.get("worker_estimated_cost_usd", "current-card"))
 
     async def _lookup_saved_completion(self, receipts):
         from wairu.sessions.coding_archive import read_bound_saved_completion
@@ -6933,7 +6945,8 @@ class ToolDispatcher:
         self._usage_tally.record_reported_fee(fields.get("reported_cost_usd"), route=route)
 
     def _record_usage(self, usage: Any, *, trace_usage: bool = True, provider_tool: str | None = None,
-                      defer: bool = False, sample: dict | None = None, source: str = "unclassified") -> None:
+                      defer: bool = False, sample: dict | None = None, source: str = "unclassified",
+                      estimated_cost: float | Literal["current-card"] | None = "current-card") -> None:
         """Fold one ``ChatUsage``-shaped object into the tally (F12).
 
         Duck-typed (``prompt_tokens`` / ``completion_tokens`` / ``provider``
@@ -6985,7 +6998,9 @@ class ToolDispatcher:
         complete = has_prompt and has_completion
         prompt_tokens = prompt if has_prompt else 0
         completion_tokens = completion if has_completion else 0
-        cost = estimate_route_cost(self._llmcore, route, prompt_tokens, completion_tokens) if route and complete else None
+        cost = estimated_cost if estimated_cost != "current-card" else (
+            estimate_route_cost(self._llmcore, route, prompt_tokens, completion_tokens) if route and complete else None
+        )
         self._usage_tally.record_call(
             prompt_tokens, completion_tokens, cost_usd=cost, route=route, complete=complete, source=source,
         )

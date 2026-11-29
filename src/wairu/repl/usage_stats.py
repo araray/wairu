@@ -19,7 +19,8 @@ from wairu.sessions.context_observation import read_live_context, read_saved_con
 from wairu.sessions.provider_tool_usage import saved_provider_usage
 from wairu.sessions.required_check import required_check_summary
 from wairu.sessions.usage import (
-    TokenDetails, UsageRoute, UsageTally, estimate_route_cost, format_reported_fees, format_token_sources, nonnegative_usd,
+    TokenDetails, UsageRoute, UsageTally, estimate_route_cost, format_estimated_cost, format_reported_fees,
+    format_token_sources, nonnegative_usd,
 )
 
 logger = logging.getLogger(__name__)
@@ -1865,6 +1866,9 @@ def _saved_coordination_rows(label: str, scope: str, report: dict, *, details: b
         rows.append((f"{label} reasoning", f"{report['reasoning_tokens']:,} tokens · {samples:,}/{report['usage_entries']:,} records"))
     if fees := format_reported_fees(report.get("reported_fees_usd"), report.get("fee_calls", 0), report["usage_entries"]):
         rows.append((f"{label} provider-reported fees", fees))
+    if estimate := format_estimated_cost(report.get("estimated_cost_usd"), report.get("priced_calls", 0),
+                                         report["usage_entries"]):
+        rows.append((f"{label} estimated cost", estimate))
     if unconfirmed := sum(report["states"].get(state, 0) for state in ("started", "unknown", "unconfirmed")):
         rows.append((f"{label} unresolved", _records(unconfirmed)))
     if spending := report["spending"]:
@@ -1878,6 +1882,9 @@ def _saved_coordination_rows(label: str, scope: str, report: dict, *, details: b
                 summary += f" · {sources}"
             if fees := format_reported_fees(totals.get("reported_fees_usd"), totals.get("fee_calls", 0), totals["usage_entries"]):
                 summary += f" · Provider fees {fees}"
+            if estimate := format_estimated_cost(totals.get("estimated_cost_usd"), totals.get("priced_calls", 0),
+                                                 totals["usage_entries"]):
+                summary += f" · Estimated cost {estimate}"
             if ledger := totals.get("ledger_entries"):
                 summary += (f" · {format_usd(totals['settled'])} settled · {format_usd(totals['held'])} held "
                             f"({format_usd(totals['unconfirmed_hold'])} unconfirmed) · {ledger:,} ledger records")

@@ -17,6 +17,7 @@ _METRICS = (
     ("provider_input_tokens", "Provider input tokens"),
     ("provider_output_tokens", "Provider output tokens"),
     ("provider_fees_usd", "Provider fees (USD)"),
+    ("estimated_cost_usd", "Estimated cost (USD)"),
     ("request_bytes", "HTTP request bytes"),
     ("peak_estimated_input_tokens", "Peak estimated input tokens"),
     ("member_elapsed_us", "Member start to result"),
@@ -102,6 +103,8 @@ def _worker_metrics(db, journal, workspace, ref):
             "provider_output_tokens": _sample([row["completion_tokens"] for row in observed], possible),
             "provider_fees_usd": _sample([row["reported_cost_usd"] for row in observed if "reported_cost_usd" in row],
                                          possible, total=fsum),
+            "estimated_cost_usd": _sample([row["estimated_cost_usd"] for row in selected if "estimated_cost_usd" in row],
+                                          possible, total=fsum),
             "request_bytes": _sample([row["request_bytes"] for row in requests if row["request_bytes"] is not None],
                                      len(requests)),
             "peak_estimated_input_tokens": _sample(
@@ -137,7 +140,7 @@ def format_swarm_metrics_comparison(report):
             return "unavailable"
         if key == "member_elapsed_us":
             return format_elapsed_us(number)
-        if key == "provider_fees_usd":
+        if key in {"provider_fees_usd", "estimated_cost_usd"}:
             return f"${number:.6f}"
         return f"{number:,}"
 

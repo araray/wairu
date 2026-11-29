@@ -664,7 +664,7 @@ class TaskBrowser(Stack):
         self.panel.set_tracks([Length.cells(1), Length.cells(0), Length.fill(), Length.cells(1), Length.cells(0), Length.cells(0)])
         state = result.state.replace("_", " ")
         self.title.set_text(f"Worker {ref.ordinal} · generation {ref.generation} · {state} · {result.label}")
-        self.detail.set_text(result.text)
+        self.detail.set_text(result.display_text)
         self.detail.scroll_to_line(0)
         pages = "←/→ pages · [/] saved generations" if len(refs) > 1 else "←/→ pages"
         edits = " · p edits" if ref in self.edit_targets.get(self.worker, ()) else ""
