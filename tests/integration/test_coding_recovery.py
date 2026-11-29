@@ -511,6 +511,26 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": key, "type": "function", "function": {"name": name, "arguments": args},
             } for key, name, args in calls]}}
+        if repeat_case in {"mixed", "mixed-progress"}:
+            progress = repeat_case == "mixed-progress"
+            if len(feedback) < 4:
+                assert any(tool.name == "read_file_lines" for tool in tools)
+                if progress and len(feedback) == 2:
+                    (workspace / "answer.py").write_text("value = 2\n")
+                return {"message": {"role": "assistant", "content": "", "tool_calls": [
+                    {"id": f"mixed-{len(feedback)}-{ordinal}", "type": "function", "function": {
+                        "name": "read_file_lines", "arguments": json.dumps({"path": source}),
+                    }}
+                    for ordinal, source in enumerate(("missing.py", "answer.py"), 1)
+                ]}}
+            assert len(feedback) == 4 and "value = 1" in feedback[1].content
+            assert feedback[0].content == feedback[2].content
+            if progress:
+                assert tools and "value = 2" in feedback[3].content
+                return {"message": {"role": "assistant", "content": "Read the newer revision."}}
+            assert feedback[1].content == feedback[3].content and not tools
+            assert "same failures and unchanged local reads" in context[-1].content
+            return {"message": {"role": "assistant", "content": "Read completed, but the other file is missing."}}
         if repeat_case is not None:
             changed = repeat_case == "recover"
             repair_between = repeat_case == "repair-between"
@@ -754,11 +774,14 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
         "attempt.not_sent", "feedback.compacted", "shell-before-receipt", "shell-receipt-error", "attempt.reconciled",
         "response.repair_requested", "attempt.settled", "tool.result", "prompt.headless_admitted",
         "tools.stalled", "turn.closed",
-        "before-tool-stall", "before-read-stall", "before-read-cycle",
+        "before-tool-stall", "before-read-stall", "before-read-cycle", "before-mixed-stop",
     } or saved_step is not None:
         add = CodingReceipts.add
 
         async def checkpoint(self, kind, *args, **kwargs):
+            if crash == "before-mixed-stop" and kind == "tools.stalled":
+                reached.set()
+                await asyncio.Event().wait()
             if historic_shell and kind == "turn.opened":
                 kwargs.pop("shell_output_excerpt", None)
             if saved_step is not None and kind == "attempt.settled" and kwargs["step"] == saved_step:
@@ -1216,6 +1239,46 @@ def test_invalid_native_group_recovers_after_saved_reply_and_repairs_once(worksp
         assert code == 0 and result["response"] == "Read the corrected target.", (result, stderr)
         assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"]
         assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
+
+
+@pytest.mark.parametrize("cut", ["before-mixed-stop", "tools.stalled"])
+def test_repeated_failure_with_an_unchanged_read_closes_after_restart(workspace, monkeypatch, cut):
+    from wairu.sessions.tool_outcomes import TOOL_MIXED_STALLED, TOOL_MIXED_STALL_MESSAGE
+    from wairu.sessions.trace_loops import format_trace_loops, inspect_trace_loops
+
+    (workspace / "repeat-failure").write_text("mixed")
+    turn = interrupted(workspace, cut)
+    assert len(turn.results) == 4
+    assert (turn.tool_stall is not None) is (cut == "tools.stalled")
+    assert turn.tool_stall_evidence(1)["reason"] == TOOL_MIXED_STALLED
+    code, result, error = run_host(workspace, ["--resume-turn", turn.id])
+    turn.load()
+    assert code == 6 and result["tool_stop"] == TOOL_MIXED_STALLED, (result, error)
+    assert result["response"] == TOOL_MIXED_STALL_MESSAGE
+    assert result["local_tool_stop_at"] == turn.tool_stall["sequence"]
+    assert [call["ok"] for call in result["tool_calls"]] == [False, True] * 2
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+    with monkeypatch.context() as local:
+        local.chdir(workspace)
+        local.setattr("wairu.sessions.trace_loops.default_journal", lambda: turn.journal)
+        report = inspect_trace_loops(turn_id=turn.id)
+    assert [round_["result_count"] for round_ in report["stop"]["rounds"]] == [2, 2]
+    assert "repeated failures with unchanged local reads" in format_trace_loops(report)
+    replayed, replay, _ = run_host(workspace, ["--resume-turn", turn.id])
+    assert (replayed, replay) == (code, result)
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 2
+
+
+@pytest.mark.parametrize(("case", "recorded"), [("mixed", False), ("mixed-progress", True), ("mixed-progress", False)])
+def test_mixed_round_preserves_tools_only_when_the_read_changes(workspace, case, recorded):
+    from wairu.sessions.tool_outcomes import TOOL_MIXED_STALLED
+
+    (workspace / "repeat-failure").write_text(case)
+    code, result, error = run_host(workspace, [*(["--record-turn"] if recorded else []), "-p", PROMPT])
+    expected = (0, None) if case == "mixed-progress" else (6, TOOL_MIXED_STALLED)
+    assert (code, result.get("tool_stop")) == expected, (result, error)
+    assert [call["ok"] for call in result["tool_calls"]] == [False, True] * 2
+    assert (workspace / "requests").read_text().splitlines() == ["request"] * 3
 
 
 def test_changed_failed_arguments_allow_a_repair_in_the_same_turn(workspace):

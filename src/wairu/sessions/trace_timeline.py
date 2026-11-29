@@ -35,6 +35,7 @@ from wairu.sessions.recorded_provider import (
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION,
     TOOL_READ_CYCLE_STALLED,
+    TOOL_MIXED_STALLED,
     TOOL_READ_STALLED,
     TOOL_SYNTHESIS_EMPTY,
     format_tool_proposal_issue,
@@ -313,6 +314,8 @@ def project_coding_timeline(rows, needed=()):
         elif kind == "tools.stalled":
             if body.get("reason") == TOOL_READ_STALLED:
                 entry["stall_reason"] = TOOL_READ_STALLED
+            elif body.get("reason") == TOOL_MIXED_STALLED:
+                entry["stall_reason"] = TOOL_MIXED_STALLED
             elif body.get("reason") == TOOL_READ_CYCLE_STALLED:
                 length = body.get("cycle_length")
                 if type(length) is int and length in (2, 3):
@@ -787,6 +790,8 @@ def format_timeline_entry(entry):
     label = _LABELS[entry["kind"]]
     if entry.get("stall_reason") == TOOL_READ_STALLED:
         label = "Unchanged local reads stopped the loop"
+    elif entry.get("stall_reason") == TOOL_MIXED_STALLED:
+        label = "Repeated failures with unchanged reads stopped the loop"
     elif entry.get("stall_reason") == TOOL_READ_CYCLE_STALLED:
         label = f"Repeated {entry['cycle_length']}-round read cycle stopped the loop"
     if rejected := entry.get("tool_rejection"):

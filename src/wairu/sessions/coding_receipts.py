@@ -99,15 +99,16 @@ from wairu.sessions.swarm_parent import swarm_effect, validate_swarm_scope
 from wairu.sessions.swarm_routes import MemberRoute
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT, artifact_directory, find_artifact, output_match_fields, read_artifact
 from wairu.sessions.tool_outcomes import (
-    DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FLAT_TOOL_REPAIR_POLICIES, HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
+    DEFAULT_TOOL_ROUNDS, EMPTY_SYNTHESIS_NOTICE, FAILURE_STALL_REASONS, FLAT_TOOL_REPAIR_POLICIES,
+    HEADLESS_LOCAL_STALL_POLICY, HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICIES, HOST_TOOL_VALIDATION_POLICY,
     OUTPUT_LIMIT_REDRAFT_POLICY,
-    ORDERED_READ_CYCLE_POLICY, REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
-    TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
+    ORDERED_READ_CYCLE_POLICY, ORDER_INDEPENDENT_READ_POLICY, REPEATED_TOOL_FAILURE_POLICIES, REPEATED_TOOL_FAILURE_POLICY,
+    TOOL_LIMIT_SYNTHESIS_POLICIES, TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_MIXED_STALLED, TOOL_READ_CYCLE_STALLED, TOOL_READ_STALLED,
     TOOL_REJECTED, TOOL_STALLED, UNCHANGED_READ_TOOL_FAILURE_POLICY, local_read_round, repeated_local_reads,
     TOOL_SYNTHESIS_EMPTY, WORKER_TOOL_LIMIT_SYNTHESIS_POLICY,
     compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
-    max_output_tokens_from_config, output_limited_answer, shell_result_summary, stalled_tool_response,
+    max_output_tokens_from_config, mixed_failed_tool_round, output_limited_answer, shell_result_summary, stalled_tool_response,
     tool_error_summary, tool_failure, tool_outcome_ok, valid_tool_proposal_issue,
 )
 from wairu.sessions.tool_routes import ToolRoute
@@ -1553,12 +1554,14 @@ class CodingReceipts(JournalWriter):
             self.steps[body["step"]] = body
             self.step_sequences[body["step"]] = sequence
             loop_policy = self.opened.get("repeated_tool_failure")
-            if loop_policy in (ORDERED_READ_CYCLE_POLICY, REPEATED_TOOL_FAILURE_POLICY) and body["calls"]:
+            if body["calls"] and loop_policy in (
+                ORDERED_READ_CYCLE_POLICY, ORDER_INDEPENDENT_READ_POLICY, REPEATED_TOOL_FAILURE_POLICY,
+            ):
                 read_context = (
                     self.instruction_sequence, contract_digest(self.active_handoff),
                     (self.context_retry or {}).get("sequence"),
                 )
-                if loop_policy == REPEATED_TOOL_FAILURE_POLICY:
+                if loop_policy in (ORDER_INDEPENDENT_READ_POLICY, REPEATED_TOOL_FAILURE_POLICY):
                     read_context += (body.get("tool_route"), body.get("runtime"))
                 self._read_cycle_context[body["step"]] = read_context
             self.inflight = None
@@ -2128,14 +2131,21 @@ class CodingReceipts(JournalWriter):
     def has_step_input(self, step: int) -> bool:
         return bool(self.steering_steps.get(step))
 
-    def failed_tool_round(self, step: int) -> str | None:
+    def failed_tool_round(self, step: int, *, mixed=False) -> str | None:
         calls = self.steps.get(step, {}).get("calls", [])
         results = []
+        read_proofs = []
         for call in calls:
-            settled = self.results.get(self.call_key(step, call["id"]))
+            key = self.call_key(step, call["id"])
+            settled = self.results.get(key)
             if settled is None:
                 return None
             results.append(settled["result"])
+            if mixed:
+                read_proofs.append(settled.get("executed") is True
+                                   and self.effects.get(key, {}).get("proof") == {"local_read": True})
+        if mixed:
+            return mixed_failed_tool_round(calls, results, read_proofs)
         policy = self.opened.get("repeated_tool_failure", REPEATED_TOOL_FAILURE_POLICY)
         return failed_tool_round(calls, results, policy=policy)
 
@@ -2157,8 +2167,14 @@ class CodingReceipts(JournalWriter):
             return None
         if (failure := self.failed_tool_round(step)) and failure == self.failed_tool_round(step - 1):
             return {"step": step, "sha256": failure}
-        if policy == REPEATED_TOOL_FAILURE_POLICY and self.repeatable_file_reads:
+        if policy in (ORDER_INDEPENDENT_READ_POLICY, REPEATED_TOOL_FAILURE_POLICY) and self.repeatable_file_reads:
             context = self._read_cycle_context.get(step)
+            if (policy == REPEATED_TOOL_FAILURE_POLICY and context is not None
+                    and self._read_cycle_context.get(step - 1) == context
+                    and "review_notice_cursor" not in self.steps[step]
+                    and (mixed := self.failed_tool_round(step, mixed=True))
+                    and mixed == self.failed_tool_round(step - 1, mixed=True)):
+                return {"step": step, "sha256": mixed, "reason": TOOL_MIXED_STALLED}
             rounds = []
             for number in range(step, max(-1, step - 6), -1):
                 if context is None or self._read_cycle_context.get(number) != context:
@@ -2574,7 +2590,7 @@ class CodingReceipts(JournalWriter):
     def local_stall_at(self) -> int | None:
         stall = self.tool_stall
         if (self.opened.get("headless_local_stall") != HEADLESS_LOCAL_STALL_POLICY or not stall
-                or stall.get("reason", TOOL_STALLED) != TOOL_STALLED or self.inflight is not None
+                or stall.get("reason", TOOL_STALLED) not in FAILURE_STALL_REASONS or self.inflight is not None
                 or stall["step"] != max(self.steps, default=-1)
                 or (self.provider_attempt or {}).get("step", -1) > stall["step"]):
             return None

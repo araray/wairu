@@ -195,6 +195,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_LIMIT_SYNTHESIS,
     TOOL_LIMIT_SYNTHESIS_POLICIES,
     TOOL_LIMIT_SYNTHESIS_POLICY,
+    TOOL_MIXED_STALLED,
     TOOL_REJECTED,
     TOOL_STALLED,
     TOOL_STALL_CONTINUATIONS,
@@ -208,6 +209,7 @@ from wairu.sessions.tool_outcomes import (
     final_redraft_prompt,
     format_tool_proposal_issue,
     local_read_round,
+    mixed_failed_tool_round,
     output_limited_answer,
     repeated_local_reads,
     shell_detached,
@@ -3012,6 +3014,7 @@ class ToolDispatcher:
             receipts.opened.get("repeated_tool_failure") in REPEATED_TOOL_FAILURE_POLICIES)
         tool_stall = receipts.tool_stall if receipts else None
         previous_failure = None
+        previous_mixed_failure = None
         recent_reads = []
         read_context = None
         structured_output = None
@@ -3401,6 +3404,7 @@ class ToolDispatcher:
                 if tool_rejection:
                     if tool_rejection["repair"]:
                         previous_failure = None
+                        previous_mixed_failure = None
                         repaired_tool_proposal = True
                         request_text, request_options = _TOOL_REPAIR_PROMPT, {}
                         if host_validation_policy in EXCLUSIVE_TOOL_REPAIR_POLICIES:
@@ -3515,8 +3519,15 @@ class ToolDispatcher:
                     context = (tool_route, tuple(tool.name for tool in llmcore_tools or ()))
                     if input_changed or context != read_context:
                         recent_reads.clear()
+                        previous_mixed_failure = None
                     read_context = context
-                    if all(self._local_read_eligible(*self._resolve_tool(call["name"], tool_entries)) for call in tool_calls):
+                    read_proofs = [self._local_read_eligible(*self._resolve_tool(call["name"], tool_entries))
+                                   for call in tool_calls]
+                    mixed = mixed_failed_tool_round(tool_calls, round_results, read_proofs)
+                    if mixed and mixed == previous_mixed_failure:
+                        tool_stall = {"step": _round, "sha256": mixed, "reason": TOOL_MIXED_STALLED}
+                    previous_mixed_failure = mixed
+                    if all(read_proofs):
                         read = local_read_round(tool_calls, round_results, order_independent=True)
                     else:
                         read = None

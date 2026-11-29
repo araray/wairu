@@ -9471,6 +9471,13 @@ For a failed shell command with output saved to disk, Wairu compares the
 digests of the complete stdout or stderr it retained. Output retained only
 in part cannot establish a repeated failure.
 
+Two consecutive rounds can also stop with
+`tool_stop: repeated_mixed_tool_round`. This happens when the failures
+repeat and all successful calls were local reads that returned the same
+evidence. A successful edit, a changed read, or new model input allows
+the loop to continue. The stop shows both the failed and successful
+result receipts in `trace loops` and `turn watch`.
+
 Lite coding stops after three consecutive rounds of unchanged local reads,
 or after two passes through the same two- or three-round read sequence.
 It compares exact arguments and results, including available file revisions.
@@ -10301,7 +10308,7 @@ approved" tool result and still produces a final answer.
 | 0 | Success |
 | 1 | Fatal error (bad flags, empty prompt, turn failure) |
 | 3 | Provider / llmcore unavailable |
-| 6 | Coding loop stopped after identical failed tool rounds, unchanged reads, or a repeated read cycle |
+| 6 | Coding loop stopped on identical failures, repeated failures with unchanged reads, or unchanged read rounds |
 | 7 | Coding loop stopped on an invalid native tool proposal |
 | 8 | The saved response is incomplete after reaching an output limit or returning blank at the tool round limit |
 | 9 | A required local shell check lacks a qualifying successful exit |

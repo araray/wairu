@@ -13,10 +13,11 @@ LEGACY_REPEATED_TOOL_FAILURE_POLICY = 1
 ARTIFACT_TOOL_FAILURE_POLICY = 2
 UNCHANGED_READ_TOOL_FAILURE_POLICY = 3
 ORDERED_READ_CYCLE_POLICY = 4
-REPEATED_TOOL_FAILURE_POLICY = 5
+ORDER_INDEPENDENT_READ_POLICY = 5
+REPEATED_TOOL_FAILURE_POLICY = 6
 REPEATED_TOOL_FAILURE_POLICIES = (
     LEGACY_REPEATED_TOOL_FAILURE_POLICY, ARTIFACT_TOOL_FAILURE_POLICY, UNCHANGED_READ_TOOL_FAILURE_POLICY,
-    ORDERED_READ_CYCLE_POLICY, REPEATED_TOOL_FAILURE_POLICY,
+    ORDERED_READ_CYCLE_POLICY, ORDER_INDEPENDENT_READ_POLICY, REPEATED_TOOL_FAILURE_POLICY,
 )
 HEADLESS_LOCAL_STALL_POLICY = 1
 LEGACY_HOST_TOOL_VALIDATION_POLICY = 1
@@ -46,11 +47,14 @@ EXIT_TOOL_STALLED = 6
 EXIT_TOOL_REJECTED = 7
 EXIT_OUTPUT_TRUNCATED = 8
 TOOL_STALLED = "repeated_tool_failure"
+TOOL_MIXED_STALLED = "repeated_mixed_tool_round"
+FAILURE_STALL_REASONS = (TOOL_STALLED, TOOL_MIXED_STALLED)
 TOOL_READ_STALLED = "repeated_unchanged_reads"
 TOOL_READ_CYCLE_STALLED = "repeated_read_cycle"
 TOOL_REJECTED = "invalid_tool_proposal"
 TOOL_SYNTHESIS_EMPTY = "empty_tool_synthesis"
 TOOL_STALL_MESSAGE = "Tool loop stopped after two identical failed rounds."
+TOOL_MIXED_STALL_MESSAGE = "Tool loop stopped after two rounds with the same failures and unchanged local reads."
 TOOL_STALL_SYNTHESIS = (
     "The last two tool rounds failed in the same way. Explain the blocker and any verified progress. "
     "Do not call tools or claim that the failed operations succeeded."
@@ -63,6 +67,10 @@ TOOL_READ_STALL_SYNTHESIS = (
 TOOL_READ_CYCLE_MESSAGE = "Tool loop stopped after repeating a cycle of unchanged local reads."
 TOOL_STALL_CONTINUATIONS = {
     TOOL_STALLED: TOOL_STALL_SYNTHESIS,
+    TOOL_MIXED_STALLED: (
+        "Two consecutive rounds returned the same failures and unchanged local reads. Tools are disabled. "
+        "Answer from the saved evidence and explain what remains blocked."
+    ),
     TOOL_READ_STALLED: TOOL_READ_STALL_SYNTHESIS,
     TOOL_READ_CYCLE_STALLED: (
         "The same sequence of local reads returned unchanged evidence twice. Tools are disabled for this answer. "
@@ -137,6 +145,8 @@ def tool_limit_notice(limit: int) -> str:
 
 
 def stalled_tool_response(reason: str, text: str) -> str:
+    if reason == TOOL_MIXED_STALLED:
+        return TOOL_MIXED_STALL_MESSAGE
     notice = {
         TOOL_READ_STALLED: TOOL_READ_STALL_MESSAGE,
         TOOL_READ_CYCLE_STALLED: TOOL_READ_CYCLE_MESSAGE,
@@ -274,6 +284,36 @@ def failed_tool_round(
             entry["shell_output"] = streams
         entries.append(entry)
     return contract_digest({"failures": entries})
+
+
+def mixed_failed_tool_round(calls, results, local_reads) -> str | None:
+    """Fingerprints failures and unchanged, execution-verified local reads together."""
+    if len(calls) != len(results) or len(calls) != len(local_reads):
+        return None
+    read_calls, read_results, positions = [], [], []
+    failed_calls, failed_results = [], []
+    for index, (call, result, verified) in enumerate(zip(calls, results, local_reads, strict=True)):
+        if result.get("call_id") != call["id"]:
+            return None
+        if tool_effect_ok(call["name"], result):
+            if not verified or result.get("mcp_output") or result.get("output_artifacts"):
+                return None
+            read_calls.append(call)
+            read_results.append(result)
+            positions.append(index)
+        else:
+            failed_calls.append(call)
+            failed_results.append(result)
+    if not (read_calls and failed_calls):
+        return None
+    reads = local_read_round(read_calls, read_results)
+    failures = failed_tool_round(failed_calls, failed_results)
+    if reads and failures:
+        return contract_digest({
+            "read_positions": positions, "reads": reads, "failures": failures,
+            "failure_codes": [tool_error_summary(result) for result in failed_results],
+        })
+    return None
 
 
 def local_read_round(calls, results, *, order_independent=False) -> str | None:

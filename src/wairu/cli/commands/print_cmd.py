@@ -139,13 +139,13 @@ from wairu.sessions.tool_outcomes import (
     TOOL_LIMIT_SYNTHESIS_POLICY,
     TOOL_REJECTED,
     TOOL_STALLED,
-    TOOL_STALL_MESSAGE,
     TOOL_SYNTHESIS_EMPTY,
     TRUNCATED_TOOL_NOTICE,
     max_output_tokens_from_config,
     max_tool_rounds_from_config,
     offload_shell_feedback_from_config,
     shell_result_summary,
+    stalled_tool_response,
     tool_error_summary,
     tool_limit_notice,
 )
@@ -1381,10 +1381,11 @@ async def _finish_headless_stall(receipts, output_format, stream):
     with receipts.journal.transaction() as db:
         db.execute("BEGIN")
         tokens_used = settled_model_tokens(db, receipts)
+    reason = receipts.tool_stall.get("reason", TOOL_STALLED)
     payload = {
-        "response": TOOL_STALL_MESSAGE, "session_id": f"headless-{receipts.id}",
+        "response": stalled_tool_response(reason, ""), "session_id": f"headless-{receipts.id}",
         "engine": "lite", "turns": 1, "tokens_used": tokens_used, "tokens_used_source": "settled_requests",
-        "tool_calls": _summarize_tool_calls(turn), "tool_stop": TOOL_STALLED, "local_tool_stop_at": stop,
+        "tool_calls": _summarize_tool_calls(turn), "tool_stop": reason, "local_tool_stop_at": stop,
     }
     if limit := receipts.tool_round_limit_reached:
         payload["tool_round_limit_reached"] = limit

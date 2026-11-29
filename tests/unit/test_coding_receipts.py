@@ -72,6 +72,46 @@ def test_shell_repeat_signature_requires_complete_output_and_keeps_legacy_policy
     assert failed_tool_round(calls, [spilled]) is None
 
 
+def test_mixed_stall_requires_the_same_proven_reads_failures_and_inputs(tmp_path):
+    from wairu.sessions.tool_outcomes import (
+        ORDER_INDEPENDENT_READ_POLICY, REPEATED_TOOL_FAILURE_POLICY, TOOL_MIXED_STALLED,
+    )
+
+    turn = CodingReceipts(SessionJournal(tmp_path / "journal"), str(tmp_path))
+    turn.opened = {"version": CODING_RECEIPT_VERSION, "repeated_tool_failure": REPEATED_TOOL_FAILURE_POLICY}
+    for step in (0, 1):
+        calls = []
+        for path in ("existing.py", "missing.py"):
+            call_id = f"{path}-{step}"
+            key = turn.call_key(step, call_id)
+            calls.append({"id": call_id, "name": "read_file_lines", "arguments": {"path": path}})
+            result = {"success": True, "result": {"revision": "same", "lines": ["1|source"]}}
+            if path == "missing.py":
+                result = {"success": False, "result": None, "error": "unavailable", "error_code": "unavailable"}
+            turn.results[key] = {"executed": True, "result": {"call_id": call_id, **result}}
+            turn.effects[key] = {"proof": {"local_read": True}}
+        turn.steps[step] = {"calls": calls}
+        turn._read_cycle_context[step] = (0, "history", None, "route", "runtime")
+    assert turn.tool_stall_evidence(1)["reason"] == TOOL_MIXED_STALLED
+
+    turn.opened["repeated_tool_failure"] = ORDER_INDEPENDENT_READ_POLICY
+    assert turn.tool_stall_evidence(1) is None
+    turn.opened["repeated_tool_failure"] = REPEATED_TOOL_FAILURE_POLICY
+    key = turn.call_key(1, "existing.py-1")
+    proof = turn.effects.pop(key)
+    assert turn.tool_stall_evidence(1) is None
+    turn.effects[key] = proof
+    result = turn.results[turn.call_key(1, "missing.py-1")]["result"]
+    result["error_code"] = "stale_target"
+    assert turn.tool_stall_evidence(1) is None
+    result["error_code"] = "unavailable"
+    turn._read_cycle_context[1] = (0, "history", None, "another route", "runtime")
+    assert turn.tool_stall_evidence(1) is None
+    turn._read_cycle_context[1] = turn._read_cycle_context[0]
+    turn.steps[1]["review_notice_cursor"] = 42
+    assert turn.tool_stall_evidence(1) is None
+
+
 def test_read_cycle_requires_local_read_proof_and_respects_new_input(tmp_path):
     from wairu.sessions.tool_outcomes import (
         ORDERED_READ_CYCLE_POLICY, REPEATED_TOOL_FAILURE_POLICY, TOOL_READ_CYCLE_STALLED,

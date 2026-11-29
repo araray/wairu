@@ -4100,28 +4100,40 @@ async def test_recorded_swarm_worker_runs_reads_in_parallel_and_recovers(
         await client.close()
 
 
-@pytest.mark.parametrize("guarded", [False, True], ids=["buffered", "recorded"])
-async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_routes, guarded):
+@pytest.mark.parametrize(("guarded", "mixed"), [(False, False), (True, False), (True, True)],
+                         ids=["buffered", "recorded", "unchanged-read"])
+async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_routes, guarded, mixed):
     from io import StringIO
 
     from wairu.cli.headless_jsonl import HeadlessJsonl
+    from wairu.sessions.tool_outcomes import TOOL_MIXED_STALLED, TOOL_STALLED
 
     config, calls = pinned_routes
+    if mixed:
+        (config.parent / "retained.py").write_text("Verified fixture source\n")
+    width = 2 if mixed else 1
 
     async def respond(payload, default):
         if payload["model"] == "kimi-fixture":
             return default
         feedback = [m for m in payload["messages"] if m["role"] == "tool"]
-        if len(feedback) == 2:
-            assert feedback[0]["content"] == feedback[1]["content"]
+        if len(feedback) == 2 * width:
+            assert [row["content"] for row in feedback[:width]] == [
+                row["content"] for row in feedback[width:]
+            ]
             assert not payload.get("tools")
             return {"role": "assistant", "content": "False success. GOAL_COMPLETE"}
-        assert len(feedback) < 2
-        return {"role": "assistant", "content": None, "tool_calls": [{
+        assert len(feedback) < 2 * width
+        group = [{
             "id": f"missing-{len(feedback)}", "type": "function", "function": {
                 "name": "read_file_lines", "arguments": '{"path":"missing.py"}',
             },
-        }]}
+        }]
+        if mixed:
+            group.append({"id": f"retained-{len(feedback)}", "type": "function", "function": {
+                "name": "read_file_lines", "arguments": '{"path":"retained.py"}',
+            }})
+        return {"role": "assistant", "content": None, "tool_calls": group}
 
     calls.scripted_reply = respond
     calls.stream_workers = guarded
@@ -4136,20 +4148,21 @@ async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_r
         result = await swarm.run("inspect", "Inspect {{item}}", ["one", "two"], member_models=[DEEP, KIMI])
         assert "members" in result, result
         member, sibling = result["members"]
-        assert not member["ok"] and member["error"] == "repeated_tool_failure" and sibling["ok"], result
-        assert member["tools_used"] == ["read_file_lines"] * 2 and len(calls) == 4
+        reason = TOOL_MIXED_STALLED if mixed else TOOL_STALLED
+        assert not member["ok"] and member["error"] == reason and sibling["ok"], result
+        assert member["tools_used"] == ["read_file_lines"] * (2 * width) and len(calls) == 4
         frames = [json.loads(line) for line in output.getvalue().splitlines()]
         if not guarded:
             assert not frames
             return
         [stall] = [row for row in frames if row["type"] == "swarm.tools.stalled"]
-        assert stall["ordinal"] == 1 and stall["reason"] == "repeated_tool_failure"
+        assert stall["ordinal"] == 1 and stall["reason"] == reason
         [synthesis] = [row for row in frames if "tool_stall_at" in row]
         assert synthesis["worker_turn_id"] == stall["worker_turn_id"] and synthesis["tool_stall_at"] == stall["at"]
         receipts = [row for row in frames if row["type"] == "swarm.tool.settled"
                     and row["worker_turn_id"] == stall["worker_turn_id"]]
-        assert [round_["results"][0]["at"] for round_ in stall["rounds"]] == [row["at"] for row in receipts]
-        assert "missing.py" not in json.dumps(stall)
+        assert [row["at"] for round_ in stall["rounds"] for row in round_["results"]] == [row["at"] for row in receipts]
+        assert all(path not in json.dumps(stall) for path in ("missing.py", "retained.py"))
     finally:
         await client.close()
 
