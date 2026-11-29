@@ -4564,6 +4564,26 @@ and results before their calls get separate states. The view shows names,
 IDs and positions. Use the private body inspector when you need payload bytes.
 Request retention, expiry and workspace checks apply to every read.
 
+### Inspect one retained provider response
+
+```sh
+wairu trace wire-response capture.jsonl 2.1 --tree
+```
+
+Use `/trace wire-response FILE ATTEMPT.EXCHANGE` in AVUI or the plain REPL.
+For Chat Completions JSON and SSE, see the HTTP status, finish reasons,
+visible and reasoning byte counts, usage frames and proposed tool calls.
+Streamed calls show which frames carried their fragments and whether
+the assembled arguments form a JSON object. An SSE finish reason and a
+`[DONE]` marker are separate observations. The report describes the
+provider's response. Use `trace explain` for the host's validation,
+approval and execution receipts.
+
+Retained replies support identity, gzip and deflate encodings. A sealed
+SSE prefix shows only complete observed events and is labeled as a prefix.
+The report shows known tool names and counts. Text, argument values,
+private tool names and call IDs stay in the retained body.
+
 ### Export a shareable trace
 
 ```sh

@@ -1353,6 +1353,16 @@ def inspect_trace_command(args: str, *, conversation=None) -> str:
         if len(parts) != 3:
             raise ValueError(WIRE_TOOLS_USAGE)
         return format_wire_tools(inspect_wire_tools(Path(parts[1]).expanduser(), parts[2]))
+    if parts[:1] == ["wire-response"]:
+        from wairu.sessions.trace_wire_response import (
+            WIRE_RESPONSE_USAGE,
+            format_wire_response,
+            inspect_wire_response,
+        )
+
+        if len(parts) != 3:
+            raise ValueError(WIRE_RESPONSE_USAGE)
+        return format_wire_response(inspect_wire_response(Path(parts[1]).expanduser(), parts[2]))
     if parts[:1] == ["tools"]:
         from wairu.sessions.trace_tools import format_tool_surfaces, inspect_tool_surfaces
 

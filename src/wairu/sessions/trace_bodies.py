@@ -475,7 +475,7 @@ def _load_http_body(path, selector, exchange, direction, *, expected_run=None, i
         return unavailable("unsupported")
     observed = next((row for row in http.get("exchanges", ()) if row["exchange"] == exchange), None)
     if direction == "response" and observed:
-        result.update({key: observed["response"][key] for key in ("content_encoding", "response_mode")
+        result.update({key: observed["response"][key] for key in ("status_code", "content_encoding", "response_mode")
                        if key in observed["response"]})
     with _open_retained_capture(trace, info, policy) as (directory, state):
         if directory is None:
@@ -483,7 +483,8 @@ def _load_http_body(path, selector, exchange, direction, *, expected_run=None, i
         receipt, data = _read_direction(directory, name, direction, observed[direction] if observed else None)
     if time.time() >= policy["expires_at"]:
         return unavailable("expired")
-    if require_transport and receipt["state"] == "complete" and not _matches_transport(
+    check_transport = receipt["state"] == "complete" or direction == "response" and receipt["state"] == "prefix"
+    if require_transport and check_transport and not _matches_transport(
         receipt, observed[direction] if observed else None,
     ):
         return unavailable("transport_mismatch" if observed else "transport_unobserved")

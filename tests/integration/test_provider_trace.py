@@ -1206,6 +1206,14 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     assert pair["call_id"] == "edit-1" and pair["state"] == "paired"
     assert pair["calls"][0]["name"] == "patch_file" and pair["calls"][0]["message"] < pair["results"][0]["message"]
     assert secret not in json.dumps(inventory) and "example.py" not in json.dumps(inventory)
+    wire_return = cli(["trace", "wire-response", str(trace), "1.1"])
+    assert wire_return["format"] == "chat_completions_json" and wire_return["usage_frames"] == 1
+    assert wire_return["http_status"] == 200
+    [choice] = wire_return["choices"]
+    [proposal] = choice["tool_calls"]
+    assert choice["content_bytes"] == 0 and proposal["name"] == "patch_file"
+    assert proposal["arguments"] == "object" and proposal["id_present"]
+    assert all(private not in json.dumps(wire_return) for private in (secret, "example.py", "edit-1"))
     retention = cli(["trace", "retention", str(trace)])
     assert retention["capture_closed"] and retention["writer_active"] is False
     assert retention["counts"] == {"complete": 4}
@@ -1244,6 +1252,7 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     assert cli(["trace", "body", str(copy), "1", "1", "--direction", "request"])["state"] == "different_trace"
     assert inspect_retained_prompt(copy, "1", 1, expected_run=run)["state"] == "different_trace"
     assert cli(["trace", "wire-tools", str(copy), "2.1"])["state"] == "different_trace"
+    assert cli(["trace", "wire-response", str(copy), "1.1"])["state"] == "different_trace"
     assert cli(["trace", "retention", str(copy)])["state"] == "different_trace"
     sibling = root / "other-workspace"
     sibling.mkdir()
@@ -1251,6 +1260,7 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
         current.chdir(sibling)
         assert cli([*body, "request"])["state"] == "capture_unavailable"
         assert inspect_retained_prompt(trace, "1", 1, expected_run=run)["state"] == "capture_unavailable"
+        assert cli(["trace", "wire-response", str(trace), "1.1"])["state"] == "capture_unavailable"
         assert cli(["trace", "retention", str(trace)])["state"] == "capture_unavailable"
     portable = root / "portable.jsonl"
     cli(["trace", "export", str(trace), "--output", str(portable)])
@@ -1260,6 +1270,7 @@ def test_retained_http_bodies_expire_without_changing_an_approved_effect(routes,
     assert cli([*body, "request"])["state"] == "expired"
     assert inspect_retained_prompt(trace, "1", 1, expected_run=run)["state"] == "expired"
     assert cli(["trace", "wire-tools", str(trace), "2.1"])["state"] == "expired"
+    assert cli(["trace", "wire-response", str(trace), "1.1"])["state"] == "expired"
     expired = cli(["trace", "retention", str(trace)])
     assert expired["state"] == "expired" and "directions" not in expired
     assert cli(["trace", "prune-bodies"]) == {"remaining_runs": 0, "removed_runs": 1}

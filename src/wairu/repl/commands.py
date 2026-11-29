@@ -2027,7 +2027,7 @@ class REPLCommandHandler:
         "trace", options=("ancestry", "body", "capture", "capture on", "capture http", "capture context", "capture off", "capture default",
                           "checkpoint", "context", "context latest", "diff", "effect", "explain", "find", "http", "http latest", "inputs",
                           "latest", "loops", "metrics", "metrics --recent", "note", "notes", "open", "queries", "recent", "retention",
-                          "timeline", "timing", "tools", "wire-diff", "wire-size", "wire-tools"),
+                          "timeline", "timing", "tools", "wire-diff", "wire-response", "wire-size", "wire-tools"),
         help=("Inspect private or shareable traces\n"
               "/trace                             Inspect the pending or newest turn from the journal\n"
               "/trace capture [on|http|context|off|default]    Configure capture for upcoming turns\n"
@@ -2041,6 +2041,7 @@ class REPLCommandHandler:
               "/trace open CAPTURE_ID             Open a capture from the list\n"
               "/trace diff FILE LEFT RIGHT [--against OTHER_FILE]    Compare prepared inputs\n"
               "/trace wire-diff FILE ATTEMPT.EXCHANGE ATTEMPT.EXCHANGE [--against OTHER_FILE]    Compare retained requests\n"
+              "/trace wire-response FILE ATTEMPT.EXCHANGE    Inspect finish reasons and proposed tool calls\n"
               "/trace wire-size FILE ATTEMPT.EXCHANGE    Measure the retained request by component\n"
               "/trace wire-tools FILE ATTEMPT.EXCHANGE    Inspect the retained catalog and tool pairs\n"
               "/trace retention FILE [ATTEMPT]    Audit private HTTP body retention\n"

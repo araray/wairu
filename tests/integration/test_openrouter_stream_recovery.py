@@ -157,7 +157,7 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
         argv = [str(entry), "--config", str(profile)]
         launch = [*argv, "run", "--session", "owner", "--trace-dir", str(captures), "--trace-http"]
         if backend == "native" and not fault:
-            launch.append("--trace-context")
+            launch.extend(("--trace-context", "--trace-http-bodies", "5"))
         with Peer(launch, env, workspace, 90, tmp_path / "before.log") as peer:
             peer.terminal(b"Enter sends")
             if use_picker:
@@ -195,10 +195,28 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                     assert any(row["trace"].get("status_code") == 200 for row in provider_rows)
                     assert any(row["type"] == "watch.tools" and row["pending"][0]["stage"] == "awaiting_approval" for row in watched)
                     assert all(private not in watch.stdout for private in (replacement.KEY, replacement.PROMPT, "opaque-fixture-"))
+                    [capture] = captures.glob("*.jsonl")
+                    response_args = ["wire-response", str(capture), "2.1"]
+                    wire = subprocess.run(
+                        [str(entry), "trace", *response_args], cwd=workspace, env=env, text=True,
+                        capture_output=True, check=True, timeout=15,
+                    )
+                    response = json.loads(wire.stdout)
+                    assert response["state"] == "readable", response
+                    assert response["format"] == "chat_completions_sse" and response["done_frames"] == 1
+                    assert (response["body_state"], response["outcome"]) in {("prefix", "closed"), ("complete", "eof")}
+                    assert response["usage_frames"] == 1 and response["malformed_frames"] == 0
+                    [choice] = response["choices"]
+                    assert choice["finish_reason"] == "tool_calls" and choice["finish_count"] == 2
+                    assert choice["reasoning_detail_items"] == 1 and choice["content_bytes"] == 0
+                    [tool] = choice["tool_calls"]
+                    assert (tool["name"], tool["arguments"], tool["fragments"]) == ("edit_file", "object", 2)
+                    assert "opaque-fixture-" not in wire.stdout and "quote.py" not in wire.stdout
                 peer.send(b"/usage last\r")
                 peer.terminal("Provider-reported fees · $0.000025 USD · 2/2 reported".encode())
                 peer.send(b"/status\r")
-                peer.terminal(f"Model route · {provider}:{MODEL}".encode())
+                # The redraw may retain the label's existing terminal cells.
+                peer.terminal(f"{provider}:{MODEL} · effort {effort}".encode())
                 peer.terminal("This run · cache read · 24 tokens · 2/2 calls · 60.0% of input where known".encode())
                 # AVUI can reuse the existing cells at the end of a line on redraw.
                 peer.terminal("This run · reasoning output · 4 tokens within output · 2/2".encode())
@@ -230,6 +248,10 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
                 peer.terminal(b"$0.000050 USD")
                 peer.terminal(f"{provider}:{MODEL} · 4 records".encode())
                 peer.terminal(b"$0.000050 USD")
+                if backend == "native":
+                    peer.send(("/trace " + shlex.join(response_args) + "\r").encode())
+                    peer.terminal(b"Retained wire response")
+                    peer.terminal(b"argument bytes")
             peer.send(b"/quit\r")
             assert peer.process.wait(timeout=10) == 0
 
@@ -250,7 +272,7 @@ def test_installed_openrouter_streams_replay_the_exact_tool_turn(tmp_path, monke
         assert exchange["response"]["state"] in ("eof", "closed")
     private = capture.read_bytes()
     assert all(value not in private for value in (b"opaque-fixture-", replacement.KEY.encode(), replacement.PROMPT.encode()))
-    assert "http_bodies" not in evidence
+    assert ("http_bodies" in evidence) == (backend == "native" and fault is None)
     portable = tmp_path / "portable.json"
     export_shareable_trace(capture, portable)
     public = portable.read_bytes()

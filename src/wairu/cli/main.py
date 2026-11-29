@@ -784,6 +784,17 @@ def trace(
                 raise ValueError(WIRE_TOOLS_USAGE)
             inventory = inspect_wire_tools(path, left)
             typer.echo(format_wire_tools(inventory) if tree else json.dumps(inventory, indent=2))
+        elif action == "wire-response":
+            from wairu.sessions.trace_wire_response import (
+                WIRE_RESPONSE_USAGE,
+                format_wire_response,
+                inspect_wire_response,
+            )
+
+            if left is None or right is not None:
+                raise ValueError(WIRE_RESPONSE_USAGE)
+            response = inspect_wire_response(path, left)
+            typer.echo(format_wire_response(response) if tree else json.dumps(response, indent=2))
         elif action == "context" and left is None and right is None:
             from wairu.sessions.trace_context import format_context_progression
 
@@ -824,7 +835,7 @@ def trace(
             timeline = inspect_local_timeline(paths, turn_id=turn_id)
             typer.echo(format_timeline(timeline) if tree else json.dumps(timeline, indent=2))
         else:
-            raise ValueError("Choose a trace action such as show, follow, context, prompt, find, diff, wire-size, or timeline.")
+            raise ValueError("Choose a trace action such as show, follow, context, find, wire-response, or timeline.")
     except (OSError, ValueError, sqlite3.Error) as exc:
         raise typer.BadParameter(str(exc)) from exc
 
