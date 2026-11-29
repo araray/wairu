@@ -33,6 +33,7 @@ from wairu.host.protocol import (
     TURN_PROVIDER_PHASES,
     TURN_RECEIPT_TIMING,
     TURN_TOOLS_TRANSPORT,
+    TURN_TOOL_PROPOSAL_ISSUES,
     VIEW_CHUNK,
     HostError,
 )
@@ -487,6 +488,8 @@ class HostClient:
             scope["include_timing"] = True
         if TURN_PROVIDER_PHASES in capabilities:
             scope["include_phases"] = True
+        if TURN_TOOL_PROPOSAL_ISSUES in capabilities:
+            scope["include_issues"] = True
         method = TURN_TOOLS_TRANSPORT if TURN_TOOLS_TRANSPORT in capabilities else "turn.tools"
         view = await self._read_view(method, "turn.tools.page", **scope)
         tail, sequence = view.get("through_seq"), view.get("selected_attempt")

@@ -220,11 +220,13 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     noisy_case = noisy.read_text() if noisy.exists() else None
     reject = workspace / "proposal-repair"
     reject_case = reject.read_text() if reject.exists() else None
-    if reject_case == "exclusive-legacy" and crash:
+    if reject_case in {"exclusive-legacy", "exclusive-v4"} and crash:
         from wairu.cli.commands import print_cmd
-        from wairu.sessions.tool_outcomes import FLAT_TOOL_REPAIR_POLICY
+        from wairu.sessions.tool_outcomes import EXCLUSIVE_TOOL_REPAIR_POLICY, FLAT_TOOL_REPAIR_POLICY
 
-        print_cmd.HOST_TOOL_VALIDATION_POLICY = FLAT_TOOL_REPAIR_POLICY
+        print_cmd.HOST_TOOL_VALIDATION_POLICY = (
+            EXCLUSIVE_TOOL_REPAIR_POLICY if reject_case == "exclusive-v4" else FLAT_TOOL_REPAIR_POLICY
+        )
     host_proposal = workspace / "host-proposal"
     host_rejection_case = host_proposal.read_text() if host_proposal.exists() else None
     if host_rejection_case == "legacy" and crash:
@@ -477,21 +479,35 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             assert any(tool.name == "read_file_lines" for tool in tools)
             assert all(not row.tool_calls for row in context)
             if repair and reject_case != "again":
-                if reject_case in {"exclusive", "exclusive-legacy"}:
-                    if reject_case == "exclusive":
+                if reject_case in {"exclusive", "exclusive-legacy", "exclusive-v4"}:
+                    if reject_case in {"exclusive", "exclusive-v4"}:
                         assert "Send exactly one native tool call" in context[-1].content
                         assert "`todo_write`" in context[-1].content
                         assert "must-not-edit" not in context[-1].content
                     else:
                         assert "Send exactly one native tool call" not in context[-1].content
+                diagnoses = {
+                    "exclusive": "Call 2 must run alone in its own tool round.",
+                    "schema": "Call 2 did not match the tool's argument schema.",
+                    "unadvertised": "Call 2 named a tool outside the advertised catalog.",
+                }
+                if diagnosis := diagnoses.get(reject_case):
+                    from llmcore.api import LLMCore
+
+                    assert (diagnosis in context[-1].content) is getattr(LLMCore, "supports_tool_proposal_issues", False)
+                assert "provider-only-tool-marker" not in context[-1].content
+                if reject_case == "exclusive-v4":
+                    assert "Call 2 must run alone" not in context[-1].content
                 calls = [("fixed", "read_file_lines", '{"path":"answer.py"}')]
             else:
                 argument = '{"path":42}' if reject_case == "schema" else "{malformed"
                 calls = [("must-not-edit", "patch_file", '{"path":"answer.py","old_string":"1","new_string":"2"}'),
                          ("broken", "read_file_lines", argument)]
-                if reject_case in {"exclusive", "exclusive-legacy"}:
+                if reject_case in {"exclusive", "exclusive-legacy", "exclusive-v4"}:
                     assert any(tool.name == "todo_write" for tool in tools)
                     calls[1] = ("task-update", "todo_write", '{"expected_at":0,"todos":[]}')
+                if reject_case == "unadvertised":
+                    calls[1] = ("broken", "provider-only-tool-marker", '{}')
             return {"message": {"role": "assistant", "content": "", "tool_calls": [{
                 "id": key, "type": "function", "function": {"name": name, "arguments": args},
             } for key, name, args in calls]}}
@@ -1140,21 +1156,58 @@ def test_local_read_loop_uses_completed_results_in_live_and_recorded_turns(works
     assert (workspace / "requests").read_text().splitlines() == ["request"] * (rounds + 1)
 
 
-@pytest.mark.parametrize("case", ["malformed", "schema", "again", "exclusive", "exclusive-legacy"])
+@pytest.mark.parametrize("case", ["malformed", "schema", "again", "exclusive", "exclusive-legacy", "exclusive-v4", "unadvertised"])
 def test_invalid_native_group_recovers_after_saved_reply_and_repairs_once(workspace, case):
+    from io import StringIO
+
     from llmcore.api import LLMCore
+
+    from wairu.cli.headless_jsonl import HeadlessJsonl
+    from wairu.sessions.tool_inventory_receipts import read_tool_inventory
 
     if not getattr(LLMCore, "supports_tool_proposal_validation", False):
         pytest.skip("requires saved native tool proposal validation")
     (workspace / "proposal-repair").write_text(case)
     turn = interrupted(workspace, "response-saved/0")
     assert not turn.steps and not (workspace / "handlers").exists()
-    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    trace = workspace / "proposal-repair.jsonl"
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id, "--trace-file", str(trace)])
     assert (workspace / "answer.py").read_text() == "value = 1\n"
     turn.load()
-    reason = "rejected" if case in {"schema", "exclusive", "exclusive-legacy"} else "malformed"
-    assert turn.steps[0]["tool_rejection"] == {"reason": reason, "repair": True}
+    reason = "malformed" if case in {"malformed", "again"} else "rejected"
+    expected = {"reason": reason, "repair": True}
+    issue = {"schema": "argument_schema", "exclusive": "exclusive_tool", "unadvertised": "unadvertised_tool"}.get(case)
+    if issue and getattr(LLMCore, "supports_tool_proposal_issues", False):
+        expected["issue"] = {"code": issue, "call": 2}
+    assert turn.steps[0]["tool_rejection"] == expected
     assert not turn.steps[0]["calls"]
+    timeline = inspect_timeline([trace], journal=turn.journal, workspace=turn.workspace)
+    [settlement] = [row for row in timeline["events"] if row["sequence"] == turn.step_sequences[0]]
+    assert settlement["tool_rejection"] == expected
+    output = StringIO()
+    HeadlessJsonl(output).replay(turn)
+    frames = [json.loads(line) for line in output.getvalue().splitlines()]
+    first = next(frame for frame in frames if frame["type"] == "tools.rejected")
+    assert first["at"] == settlement["sequence"] and first["replayed"] is True
+    assert {key: first[key] for key in expected} == expected
+    execution = read_tool_inventory(turn.journal, turn.workspace, turn.id, first["attempt_at"])["tool_execution"]
+    assert {key: execution[key] for key in expected} == expected
+    assert "provider-only-tool-marker" not in output.getvalue()
+    if case == "exclusive" and "issue" in expected:
+        from base64 import b64decode
+
+        from benchmarks.chess_observations import report_activity
+
+        from wairu.host.service import HostService
+
+        requests = report_activity(frames)["model_requests"]
+        assert requests[0]["tool_rejection"] == first
+        assert all("tool_rejection" not in row for row in requests[1:])
+        service = HostService(turn.journal, turn.workspace, read_only=True)
+        scope = {"turn_id": turn.id, "attempt": first["attempt_at"]}
+        legacy = json.loads(b64decode(service.call("turn.tools", scope)["data"]))["tool_execution"]
+        diagnosed = json.loads(b64decode(service.call("turn.tools", {**scope, "include_issues": True})["data"]))["tool_execution"]
+        assert diagnosed == {**legacy, "issue": expected["issue"]}
     if case == "again":
         assert code == 7 and result["tool_stop"] == "invalid_tool_proposal", (result, stderr)
         assert not (workspace / "handlers").exists()
@@ -1245,7 +1298,10 @@ def test_owner_can_retry_an_interrupted_tool_correction_without_repeating_the_ed
     (workspace / "repair-verifier").touch()
     turn = interrupted(workspace, "repair-verifier-wire")
     assert not turn.steering_enabled and turn.inflight == 3
-    assert turn.steps[2]["tool_rejection"] == {"reason": "rejected", "repair": True}
+    expected = {"reason": "rejected", "repair": True}
+    if getattr(LLMCore, "supports_tool_proposal_issues", False):
+        expected["issue"] = {"code": "argument_schema", "call": 1}
+    assert turn.steps[2]["tool_rejection"] == expected
     assert turn.status()["provider_retry_eligible"] is True
     assert (workspace / "answer.py").read_text() == "value = 2\n"
     assert not (workspace / "checks").exists()

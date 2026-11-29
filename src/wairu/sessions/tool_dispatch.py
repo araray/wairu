@@ -185,6 +185,7 @@ from wairu.sessions.tool_artifacts import (
 from wairu.sessions.tool_outcomes import (
     DEFAULT_TOOL_ROUNDS,
     EMPTY_SYNTHESIS_NOTICE,
+    EXCLUSIVE_TOOL_REPAIR_POLICIES,
     FLAT_TOOL_REPAIR_POLICIES,
     HOST_TOOL_REJECTION,
     HOST_TOOL_VALIDATION_POLICY,
@@ -203,6 +204,7 @@ from wairu.sessions.tool_outcomes import (
     empty_tool_synthesis,
     failed_tool_round,
     final_redraft_prompt,
+    format_tool_proposal_issue,
     local_read_round,
     output_limited_answer,
     repeated_local_reads,
@@ -213,6 +215,7 @@ from wairu.sessions.tool_outcomes import (
     tool_error_summary,
     tool_failure,
     tool_outcome_ok,
+    valid_tool_proposal_issue,
 )
 from wairu.sessions.tool_routes import (
     ToolRoute,
@@ -965,13 +968,33 @@ def validate_tool_arguments(arguments: dict[str, Any], schema: dict[str, Any], *
         raise ValueError(f"{label} has an invalid schema or non-JSON arguments") from None
 
 
+class _ToolProposalError(ValueError):
+    def __init__(self, message, code, call):
+        super().__init__(message)
+        self.issue = {"code": code, "call": call}
+
+
+def _validate_exclusive_group(calls, exclusive):
+    if len(calls) > 1 and exclusive:
+        for position, call in enumerate(calls, 1):
+            if call["name"] in exclusive:
+                raise _ToolProposalError(
+                    "an exclusive tool must be the only call in its round", "exclusive_tool", position,
+                )
+
+
 def _validate_coding_group(calls: list[dict[str, Any]], catalog: dict[str, Any]) -> None:
     """Validate every invocation against the advertised schema before permitting effects."""
     for position, call in enumerate(calls, 1):
         schema = catalog.get(call["name"])
         if schema is None:
-            raise ValueError(f"call {position} requested a tool outside the advertised catalog")
-        validate_tool_arguments(call["arguments"], schema, label=f"call {position}")
+            raise _ToolProposalError(
+                f"call {position} requested a tool outside the advertised catalog", "unadvertised_tool", position,
+            )
+        try:
+            validate_tool_arguments(call["arguments"], schema, label=f"call {position}")
+        except ValueError as exc:
+            raise _ToolProposalError(str(exc), "argument_schema", position) from exc
 
 
 def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -981,18 +1004,24 @@ def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return fields
 
 
-def _valid_retained_proposal(calls, *, catalog, exclusive):
+def _valid_retained_proposal(calls, *, catalog, exclusive, typed=False):
     try:
         group = extract_tool_calls({"message": {"tool_calls": calls}}, strict=True)
-        if len(group) > 1 and any(call["name"] in exclusive for call in group):
-            return False
+        _validate_exclusive_group(group, exclusive)
         _validate_coding_group(group, catalog)
+    except _ToolProposalError as exc:
+        if typed and valid_tool_proposal_issue(exc.issue):
+            from llmcore.context.tool_feedback import ToolProposalIssue, ToolProposalIssueCode
+
+            return ToolProposalIssue(ToolProposalIssueCode(exc.issue["code"]), exc.issue["call"])
+        return False
     except ValueError:
         return False
     return bool(group)
 
 
 _TOOL_PROPOSAL_REJECTION = "llmcore_tool_proposal_rejection"
+_TOOL_PROPOSAL_ISSUE = "llmcore_tool_proposal_issue"
 _TRUNCATED_NATIVE_TOOL_STREAM = "llmcore_truncated_native_tool_stream"
 _TOOL_REPAIR_PROMPT = (
     "Your last native tool proposal was rejected before any call was executed. "
@@ -2802,6 +2831,8 @@ class ToolDispatcher:
             and getattr(self._llmcore, "supports_tool_proposal_validation", False) is True
         )
         host_validation_policy = receipts.opened.get("host_tool_validation") if receipts else HOST_TOOL_VALIDATION_POLICY
+        diagnose_proposals = host_validation_policy == HOST_TOOL_VALIDATION_POLICY
+        sdk_proposal_issues = diagnose_proposals and getattr(self._llmcore, "supports_tool_proposal_issues", False) is True
         include_error_code = host_validation_policy in (TYPED_HOST_TOOL_VALIDATION_POLICY, *FLAT_TOOL_REPAIR_POLICIES)
         repair_flat_proposal = (self.coding_loop and host_validation_policy in FLAT_TOOL_REPAIR_POLICIES
                                 and not self.supports_native_tool_feedback())
@@ -3088,7 +3119,7 @@ class ToolDispatcher:
                 if repair_tools and llmcore_tools:
                     self._tool_proposal_validator = partial(
                         _valid_retained_proposal, catalog={tool.name: tool.parameters for tool in llmcore_tools},
-                        exclusive=exclusive,
+                        exclusive=exclusive, typed=sdk_proposal_issues,
                     )
                 try:
                     chat_options = {
@@ -3152,19 +3183,24 @@ class ToolDispatcher:
             finish_reason = cached.get("stream_finish_reason") if cached else getattr(reply, "stream_finish_reason", None)
             tool_rejection = cached.get("tool_rejection") if cached else None
             if repair_tools and not cached and _round < max_tool_rounds and llmcore_tools:
-                rejection = reply.assistant.metadata.get(_TOOL_PROPOSAL_REJECTION) if reply else None
-                if not rejection and receipts is None and self._assistant_message_id:
+                metadata = reply.assistant.metadata if reply else {}
+                if not metadata.get(_TOOL_PROPOSAL_REJECTION) and receipts is None and self._assistant_message_id:
                     persistent = await self._llmcore.get_session(self._session_id)
                     newest = persistent.messages[-1] if persistent and persistent.messages else None
                     if newest and newest.id == self._assistant_message_id:
-                        rejection = newest.metadata.get(_TOOL_PROPOSAL_REJECTION)
+                        metadata = newest.metadata
+                rejection = metadata.get(_TOOL_PROPOSAL_REJECTION)
                 if rejection in ("malformed", "rejected"):
-                    if self._recorder:
-                        self._recorder.round_rejected()
                     tool_rejection = {"reason": rejection, "repair": (
                         _round != check_step and not repaired_tool_proposal and _round + 1 < max_tool_rounds
                     )}
                     response_text = "Tool round rejected before execution."
+                    issue = metadata.get(_TOOL_PROPOSAL_ISSUE)
+                    if diagnose_proposals and rejection == "rejected" and valid_tool_proposal_issue(issue):
+                        tool_rejection["issue"] = issue
+                        response_text += " " + format_tool_proposal_issue(issue)
+                    if self._recorder:
+                        self._recorder.round_rejected(issue=tool_rejection.get("issue"))
                     rejected_round = True
             unexpected_response_call = False
             if _round == repair_step:
@@ -3211,10 +3247,7 @@ class ToolDispatcher:
                     elif observe_reads and not cached and any(c["name"] == "read_file_lines" for c in tool_calls):
                         # A native reader in the single-round profile can also prove its request.
                         request_id = await self._native_request_id(tool_calls, raw_response)
-                    if len(tool_calls) > 1 and any(
-                        call["name"] in exclusive for call in tool_calls
-                    ):
-                        raise ValueError("an exclusive tool must be the only call in its round")
+                    _validate_exclusive_group(tool_calls, exclusive)
                     if strict and tool_calls:
                         _validate_coding_group(
                             tool_calls, {t.name: t.parameters for t in llmcore_tools or []}
@@ -3224,8 +3257,6 @@ class ToolDispatcher:
                         raise UnsettledTurn(
                             "contract_changed", "Saved tool group failed preflight"
                         ) from exc
-                    if self._recorder:
-                        self._recorder.round_rejected()
                     response_text = f"Tool round rejected: {exc}."
                     tool_calls = []
                     rejected_round = True
@@ -3233,6 +3264,10 @@ class ToolDispatcher:
                         repair = (_round != check_step and repair_flat_proposal
                                   and not repaired_tool_proposal and _round + 1 < max_tool_rounds)
                         tool_rejection = {"reason": HOST_TOOL_REJECTION, "repair": repair}
+                        if diagnose_proposals and isinstance(exc, _ToolProposalError) and valid_tool_proposal_issue(exc.issue):
+                            tool_rejection["issue"] = exc.issue
+                    if self._recorder:
+                        self._recorder.round_rejected(issue=(tool_rejection or {}).get("issue"))
             candidate = {"step": _round, "text": response_text, "calls": tool_calls, "stream_finish_reason": finish_reason,
                          "tool_round_rejected": rejected_round, "tool_rejection": tool_rejection}
             empty_limit = limit_reached if repair_empty else None
@@ -3360,7 +3395,7 @@ class ToolDispatcher:
                         previous_failure = None
                         repaired_tool_proposal = True
                         request_text, request_options = _TOOL_REPAIR_PROMPT, {}
-                        if host_validation_policy == HOST_TOOL_VALIDATION_POLICY:
+                        if host_validation_policy in EXCLUSIVE_TOOL_REPAIR_POLICIES:
                             available_exclusive = sorted(tool.name for tool in llmcore_tools or () if tool.name in exclusive)
                             if available_exclusive:
                                 names = ", ".join(f"`{name}`" for name in available_exclusive)
@@ -3371,6 +3406,8 @@ class ToolDispatcher:
                                 )
                         if tool_rejection["reason"] == HOST_TOOL_REJECTION:
                             request_text += f"\n{response_text}"
+                        elif issue := tool_rejection.get("issue"):
+                            request_text += "\n" + format_tool_proposal_issue(issue)
                         continue
                     if response_schema:
                         structured_output = response_schema.result(AnswerCheck("tool_proposal_rejected"), repair_step is not None)

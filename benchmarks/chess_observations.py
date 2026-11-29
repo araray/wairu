@@ -239,6 +239,11 @@ def report_activity(frames, trace=None, starts=(), *, retention=None):
         elif kind == "tools.stall_closed":
             if stall := tool_stalls.get((turn, frame["tool_stall_at"])):
                 stall["closed_locally_at"] = frame["at"]
+        elif kind == "tools.rejected":
+            if request := requests.get((turn, frame.get("attempt_at"))):
+                settlement = request.get("settlement", {})
+                if (settlement.get("at"), settlement.get("step")) == (frame["at"], frame["step"]):
+                    request["tool_rejection"] = frame
         elif kind in _CONTEXT_OUTCOMES:
             if request := requests.get((turn, frame.get("attempt_at"))):
                 step = request["start"]["step"]
@@ -522,6 +527,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
     observation = turn_usage_observation(usage)
     headless_cuts = [{key: event[key] for key in ("at", "step", "before_tokens", "after_tokens", "watermark_tokens")}
                      for event in activity["context_events"] if event["type"] == "context.headless_compacted"]
+    rejections = [row["tool_rejection"] for row in activity["model_requests"] if "tool_rejection" in row]
     return {
         "schema": "wairu.chess.trial-summary.v1", "trial": trial,
         **{field: observation[field] for field in (
@@ -532,6 +538,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
         "tool_failures": [{"name": name, "error_code": code, "exit_code": exit_code, "count": count}
                           for (name, code, exit_code), count in tool_failures.most_common()],
         "tool_stalls": activity["tool_stalls"],
+        **({"tool_proposal_rejections": rejections} if rejections else {}),
         **({"task_list": usage["task_list"]} if "task_list" in usage else {}),
         "request_transitions": usage["request_transitions"], "provider_latency": usage["provider_latency"],
         "tool_hooks": {"outcomes_by_phase": {phase: dict(counts) for phase, counts in hook_counts.items()},

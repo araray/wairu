@@ -327,6 +327,8 @@ class HeadlessJsonl:
                 stall.proposal(step, at, attempt_at, len(body["calls"]))
             self.emit("swarm.model.settled", step=step, attempt_at=attempt_at, recovered=kind == "attempt.reconciled",
                       **origin, **_observations(body, "worker_context_observation"))
+            if rejected := body.get("tool_rejection"):
+                self.emit("swarm.tools.rejected", step=step, attempt_at=attempt_at, **origin, **rejected)
             for call in body["calls"]:
                 self.emit("swarm.tool.proposed", step=step, call_id=call["id"], name=call["name"],
                           attempt_at=attempt_at, **origin)
@@ -451,7 +453,7 @@ class CodingFrames:
                       **({"truncated_tool_stream": True} if body.get("truncated_tool_stream") else {}),
                       **origin, **link, **_observations(body, "context_observation" if "context_observation" in body else "headless_context_observation"))
             if rejected := body.get("tool_rejection"):
-                self.emit("tools.rejected", step=step, **rejected, **origin)
+                self.emit("tools.rejected", step=step, **rejected, **origin, **link)
             for call in body["calls"]:
                 self._legacy_steps[call["id"]] = step
                 self.emit("tool.proposed", step=step, call_id=call["id"], name=call["name"],

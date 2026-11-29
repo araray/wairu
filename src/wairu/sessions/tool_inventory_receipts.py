@@ -12,8 +12,8 @@ from uuid import UUID
 from wairu.sessions.journal import contract_digest, format_elapsed_us, journal_elapsed_us, summarize_intervals
 from wairu.sessions.recorded_provider import provider_outcomes_in
 from wairu.sessions.tool_outcomes import (
-    HOST_TOOL_REJECTION, TOOL_ERROR_CODES, shell_detached, shell_exit_details, shell_exit_label, tool_error_summary,
-    tool_outcome_ok,
+    HOST_TOOL_REJECTION, TOOL_ERROR_CODES, format_tool_proposal_issue, shell_detached, shell_exit_details,
+    shell_exit_label, tool_error_summary, tool_outcome_ok, valid_tool_proposal_issue,
 )
 
 _VERSION = 1
@@ -204,7 +204,9 @@ def _execution(db, journal, workspace, turn_id, parent, step, sequence, proposal
     rejection = proposal.get("tool_rejection")
     if (isinstance(rejection, dict) and isinstance(reason := rejection.get("reason"), str)
             and reason in _REJECTIONS and type(rejection.get("repair")) is bool):
-        return {"state": "rejected", "proposal_sequence": sequence, "reason": reason, "repair": rejection["repair"]}
+        issue = rejection.get("issue")
+        return {"state": "rejected", "proposal_sequence": sequence, "reason": reason, "repair": rejection["repair"],
+                **({"issue": issue} if reason != "malformed" and valid_tool_proposal_issue(issue) else {})}
     if not proposal.get("calls"):
         return None
     turn = CodingReceipts(journal, workspace, turn_id, parent=parent)
@@ -279,6 +281,8 @@ def tool_execution_lines(execution):
     elif state == "rejected":
         reason = execution["reason"].replace("_", " ")
         yield f"Tool proposal rejected · receipt #{sequence} · {reason}"
+        if issue := execution.get("issue"):
+            yield "  " + format_tool_proposal_issue(issue)
     else:
         yield f"Tool execution · proposal #{sequence} · {execution['count']} calls"
         for call in execution["calls"]:
@@ -307,8 +311,10 @@ def valid_tool_execution(view, *, proposal, through):
     if state == "unavailable":
         return view.keys() == base
     if state == "rejected":
-        return (view.keys() == base | {"reason", "repair"} and isinstance(view["reason"], str)
-                and view["reason"] in _REJECTIONS and type(view["repair"]) is bool)
+        required = base | {"reason", "repair"}
+        return (required <= view.keys() <= required | {"issue"} and isinstance(view["reason"], str)
+                and view["reason"] in _REJECTIONS and type(view["repair"]) is bool
+                and ("issue" not in view or (view["reason"] != "malformed" and valid_tool_proposal_issue(view["issue"]))))
     if state != "observed" or view.keys() != base | {"count", "calls"}:
         return False
     rows, count = view["calls"], view["count"]

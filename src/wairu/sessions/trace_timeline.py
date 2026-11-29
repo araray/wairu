@@ -32,10 +32,12 @@ from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION,
     TOOL_READ_CYCLE_STALLED,
     TOOL_READ_STALLED,
+    format_tool_proposal_issue,
     shell_detached,
     shell_exit_details,
     tool_error_summary,
     tool_outcome_ok,
+    valid_tool_proposal_issue,
 )
 from wairu.sessions.trace_catalog import recorded_council_captures, recorded_turn_captures
 from wairu.sessions.trace_context import PUBLIC_TOOLS, context_pressure_fields
@@ -262,6 +264,8 @@ def project_coding_timeline(rows, needed=()):
             if (isinstance(rejected, dict) and rejected.get("reason") in ("malformed", "rejected", HOST_TOOL_REJECTION)
                     and type(rejected.get("repair")) is bool):
                 entry["tool_rejection"] = {"reason": rejected["reason"], "repair": rejected["repair"]}
+                if valid_tool_proposal_issue(issue := rejected.get("issue")) and rejected["reason"] != "malformed":
+                    entry["tool_rejection"]["issue"] = issue
         elif kind in ("approval.requested", "approval.decided", "effect.started", "tool.result"):
             _project_tool(entry, body, proposals, effect_starts, requests, decisions)
             if kind in ("approval.requested", "effect.started"):
@@ -784,6 +788,8 @@ def format_timeline_entry(entry):
     if "exit_code" in entry:
         title += f" · shell exit {entry['exit_code']}" + (" · timed out" if entry["timed_out"] else "")
     lines = [title]
+    if rejected and (issue := rejected.get("issue")):
+        lines.append("  " + format_tool_proposal_issue(issue))
     if hook := entry.get("hook"):
         label = "Pre-tool guard" if hook["phase"] == "pre_tool" else "Post-tool observer"
         details = [label, hook["state"]]

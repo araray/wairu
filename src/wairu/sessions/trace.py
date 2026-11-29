@@ -677,8 +677,11 @@ class TraceRecorder:
 
         return {"attempt_observer": observe, **({"attempt_context": policy} if policy else {})}
 
-    def round_rejected(self) -> None:
-        self._event("round.rejected", attempt=self._attempt)
+    def round_rejected(self, *, issue=None) -> None:
+        from wairu.sessions.tool_outcomes import valid_tool_proposal_issue
+
+        self._event("round.rejected", attempt=self._attempt,
+                    **({"issue": issue} if valid_tool_proposal_issue(issue) else {}))
 
     def propose(self, name: str, *, catalog=None, step=None, proposal_sequence=None, invocation=None) -> int:
         self._call += 1

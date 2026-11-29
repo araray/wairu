@@ -4154,6 +4154,63 @@ async def test_coding_swarm_worker_stops_after_repeated_native_failures(pinned_r
         await client.close()
 
 
+async def test_guarded_worker_reports_its_rejected_proposal_and_repairs(pinned_routes):
+    from io import StringIO
+
+    from llmcore.api import LLMCore
+
+    from wairu.cli.headless_jsonl import HeadlessJsonl
+    from wairu.sessions.swarm_timeline import inspect_swarm_timeline
+
+    if not getattr(LLMCore, "supports_tool_proposal_issues", False):
+        pytest.skip("requires typed native proposal diagnostics")
+    config, calls = pinned_routes
+    (config.parent / "fixture.txt").write_text("Worker recovered.\n")
+    unadvertised = "private-unknown-tool-marker"
+
+    async def respond(payload, default):
+        if payload["model"] == "kimi-fixture":
+            return default
+        history = payload["messages"]
+        assert unadvertised not in json.dumps(history)
+        if any(row["role"] == "tool" for row in history):
+            return {"role": "assistant", "content": "Checked the file. GOAL_COMPLETE"}
+        repair = "Call 1 named a tool outside the advertised catalog." in history[-1]["content"]
+        return {"role": "assistant", "content": None, "tool_calls": [{
+            "id": "repair" if repair else "bad-proposal", "type": "function", "function": {
+                "name": "read_file_lines" if repair else unadvertised,
+                "arguments": '{"path":"fixture.txt"}',
+            },
+        }]}
+
+    calls.scripted_reply = respond
+    calls.stream_workers = True
+    journal, budget = default_journal(), create("0.0005")
+    client = await _create_llmcore(config, "deepseek", "deepseek-fixture")
+    try:
+        swarm = await make_guarded_swarm(config, client, journal, budget, "repair-worker", "deepseek", 1)
+        swarm.dispatcher.coding_loop = True
+        swarm.set_enabled(True, budget_id=budget, routes=[DEEP, KIMI], guarded_streams=True)
+        output = StringIO()
+        swarm._on_worker_receipt = HeadlessJsonl(output).worker_receipt
+        result = await swarm.run("inspect", "Inspect {{item}}", ["one", "two"], member_models=[DEEP, KIMI])
+        assert result["ok"], result
+        assert result["members"][0]["tools_used"] == ["read_file_lines"] and len(calls) == 4
+        frames = [json.loads(line) for line in output.getvalue().splitlines()]
+        [rejected] = [row for row in frames if row["type"] == "swarm.tools.rejected"]
+        settled = next(row for row in frames if row["type"] == "swarm.model.settled"
+                       and row["worker_turn_id"] == rejected["worker_turn_id"])
+        assert rejected["at"] == settled["at"] and rejected["attempt_at"] == settled["attempt_at"]
+        assert rejected["ordinal"] == 1 and rejected["repair"] is True
+        assert rejected["issue"] == {"code": "unadvertised_tool", "call": 1}
+        timeline = inspect_swarm_timeline(journal, str(config.parent), result["batch_id"])
+        [proposal] = [row for row in timeline["worker_events"] if "tool_rejection" in row]
+        assert proposal["sequence"] == rejected["at"] and proposal["tool_rejection"]["issue"] == rejected["issue"]
+        assert unadvertised not in output.getvalue() and unadvertised not in json.dumps(timeline)
+    finally:
+        await client.close()
+
+
 @pytest.mark.parametrize("pooled", [False, True], ids=["direct", "pool"])
 async def test_scheduled_guarded_swarm_confirms_two_occurrences_per_native_adapter(pinned_routes, pooled):
     from llmcore.api import LLMCore

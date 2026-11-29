@@ -23,8 +23,11 @@ TYPED_HOST_TOOL_VALIDATION_POLICY = 2
 # Version 3 allows one correction when the host rejects a flattened proposal.
 FLAT_TOOL_REPAIR_POLICY = 3
 # Version 4 includes the active exclusive tools in the correction request.
-HOST_TOOL_VALIDATION_POLICY = 4
-FLAT_TOOL_REPAIR_POLICIES = (FLAT_TOOL_REPAIR_POLICY, HOST_TOOL_VALIDATION_POLICY)
+EXCLUSIVE_TOOL_REPAIR_POLICY = 4
+# Version 5 records the bounded tool diagnosis and includes it in the correction.
+HOST_TOOL_VALIDATION_POLICY = 5
+EXCLUSIVE_TOOL_REPAIR_POLICIES = (EXCLUSIVE_TOOL_REPAIR_POLICY, HOST_TOOL_VALIDATION_POLICY)
+FLAT_TOOL_REPAIR_POLICIES = (FLAT_TOOL_REPAIR_POLICY, *EXCLUSIVE_TOOL_REPAIR_POLICIES)
 HOST_TOOL_VALIDATION_POLICIES = (LEGACY_HOST_TOOL_VALIDATION_POLICY, TYPED_HOST_TOOL_VALIDATION_POLICY,
                                  *FLAT_TOOL_REPAIR_POLICIES)
 DEFAULT_TOOL_ROUNDS = 5
@@ -32,6 +35,11 @@ LEGACY_TOOL_LIMIT_SYNTHESIS_POLICY = 1
 TOOL_LIMIT_SYNTHESIS_POLICY = 2
 TOOL_LIMIT_SYNTHESIS_POLICIES = (LEGACY_TOOL_LIMIT_SYNTHESIS_POLICY, TOOL_LIMIT_SYNTHESIS_POLICY)
 HOST_TOOL_REJECTION = "host_validation"
+_TOOL_PROPOSAL_ISSUES = {
+    "exclusive_tool": "must run alone in its own tool round",
+    "unadvertised_tool": "named a tool outside the advertised catalog",
+    "argument_schema": "did not match the tool's argument schema",
+}
 EXIT_TOOL_STALLED = 6
 EXIT_TOOL_REJECTED = 7
 EXIT_OUTPUT_TRUNCATED = 8
@@ -83,6 +91,16 @@ TOOL_ERROR_CODES = frozenset({
     "invalid_args", "unknown_tool", "denied", "stale_target", "unavailable", "timeout", "execution_failed",
     "outcome_unknown", DIRECTORY_BUSY,
 })
+
+
+def valid_tool_proposal_issue(issue: object) -> bool:
+    return (isinstance(issue, dict) and issue.keys() == {"code", "call"}
+            and type(issue["code"]) is str and issue["code"] in _TOOL_PROPOSAL_ISSUES
+            and type(issue["call"]) is int and 1 <= issue["call"] <= 128)
+
+
+def format_tool_proposal_issue(issue: dict) -> str:
+    return f"Call {issue['call']} {_TOOL_PROPOSAL_ISSUES[issue['code']]}."
 
 
 def max_tool_rounds_from_config(section: object) -> int:

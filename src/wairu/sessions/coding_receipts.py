@@ -105,7 +105,7 @@ from wairu.sessions.tool_outcomes import (
     TOOL_REJECTED, TOOL_STALLED, UNCHANGED_READ_TOOL_FAILURE_POLICY, local_read_round, repeated_local_reads,
     TOOL_SYNTHESIS_EMPTY, compact_search_feedback, empty_tool_synthesis, failed_tool_round, final_redraft_prompt,
     max_output_tokens_from_config, output_limited_answer, shell_result_summary, stalled_tool_response,
-    tool_error_summary, tool_failure, tool_outcome_ok,
+    tool_error_summary, tool_failure, tool_outcome_ok, valid_tool_proposal_issue,
 )
 from wairu.sessions.tool_routes import ToolRoute
 from wairu.sessions.turn_pausing import PAUSE_FENCED, require_no_pause
@@ -1452,7 +1452,7 @@ class CodingReceipts(JournalWriter):
                 rejected = body["tool_rejection"]
                 step = body["step"]
                 prior = any(step.get("tool_rejection", {}).get("repair") for step in self.steps.values())
-                if (not isinstance(rejected, dict) or set(rejected) != {"reason", "repair"}
+                if (not isinstance(rejected, dict) or not {"reason", "repair"} <= rejected.keys() <= {"reason", "repair", "issue"}
                         or rejected["reason"] not in ("malformed", "rejected", HOST_TOOL_REJECTION)
                         or type(rejected["repair"]) is not bool
                         or ((prior or step == self.check_reminder_step) and rejected["repair"])
@@ -1460,6 +1460,11 @@ class CodingReceipts(JournalWriter):
                         or body.get("tool_round_rejected") is not True
                         or type(step) is not int or step != self.inflight):
                     raise ValueError("Invalid rejected tool proposal receipt")
+                if "issue" in rejected and (
+                    self.opened.get("host_tool_validation") != HOST_TOOL_VALIDATION_POLICY
+                    or rejected["reason"] == "malformed" or not valid_tool_proposal_issue(rejected["issue"])
+                ):
+                    raise ValueError("Invalid recorded tool proposal diagnosis")
                 if rejected["reason"] == HOST_TOOL_REJECTION:
                     policy = self.opened.get("host_tool_validation")
                     limit = self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
