@@ -12,10 +12,11 @@ from wairu.sessions.trace_context import compare_contexts, context_progression
 from wairu.sessions.trace_links import model_start_link
 from wairu.sessions.trace_tools import inspect_tool_surfaces
 
-_CONTEXT_MARKS = {
+_CONTEXT_OUTCOMES = {
     "model.preflight_refused", "model.context_rejected", "model.context_limit",
-    "model.context_retry_prepared", "model.context_retry_stopped", "model.retry_scheduled",
+    "model.context_retry_stopped",
 }
+_CONTEXT_MARKS = _CONTEXT_OUTCOMES | {"model.context_retry_prepared", "model.retry_scheduled"}
 _TOOL_MARKS = {
     "tool.proposed", "tool.approval_requested", "tool.approval", "tool.started", "tool.settled",
     "tool.hook.started", "tool.hook.settled",
@@ -229,6 +230,11 @@ def report_activity(frames, trace=None, starts=(), *, retention=None):
             context_events.append(frame)
         if kind == "model.started":
             requests[turn, frame["at"]] = {"start": frame, "provider_attempts": [], "tool_calls": []}
+        elif kind in _CONTEXT_OUTCOMES:
+            if request := requests.get((turn, frame.get("attempt_at"))):
+                step = request["start"]["step"]
+                if frame.get("step", step) == step:
+                    request.setdefault("context_outcomes", []).append(frame)
         elif kind in ("model.settled", "model.progress") or "first_visible_s" in frame:
             if request := requests.get((turn, frame.get("attempt_at"))):
                 if kind == "model.settled":

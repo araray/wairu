@@ -1265,6 +1265,12 @@ class CodingReceipts(JournalWriter):
         elif kind == "context.retry.stopped" and self.reactive_context:
             step = body.get("step")
             retry = self.context_retry
+            attempt_sequence = body.get("attempt_sequence")
+            if "attempt_sequence" in body and (
+                type(attempt_sequence) is not int or self.inflight != step or body.get("not_sent") is not True
+                or attempt_sequence != (self.provider_attempt or {}).get("sequence")
+            ):
+                raise ValueError("Context retry stop does not bind its active model attempt")
             bound_continuation = (
                 retry and retry.get("target") and type(step) is int and step > retry["step"]
                 and self.inflight == step and body.get("not_sent") is True

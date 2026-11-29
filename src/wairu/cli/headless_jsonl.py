@@ -409,15 +409,20 @@ class CodingFrames:
             self.emit("model.retry_scheduled", step=body["step"], status_code=429,
                       retry_at_ms=body["retry_at_ms"], previous_attempt=body["attempt_sequence"], **origin)
         elif kind == "attempt.context_rejected":
-            self.emit("model.context_rejected", step=body["step"],
-                      input_tokens=body["rejection"]["input_tokens"], **origin)
+            proof = body["rejection"]
+            self.emit("model.context_rejected", step=body["step"], **origin, **self._request_link(body),
+                      **{key: proof[key] for key in ("input_tokens", "input_bytes", "context_window", "reserved_tokens")
+                         if key in proof},
+                      **({"request_not_sent": True} if body.get("request_not_sent") else {}))
         elif kind == "context.retry.prepared":
+            projection = "target" if "target" in body else "feedback" if "feedback" in body else "history"
             self.emit("model.context_retry_prepared", step=body["step"],
                       rejection_at=body["rejection_sequence"],
-                      projection="feedback" if "feedback" in body else "history", **origin)
+                      projection=projection, **origin)
         elif kind == "context.retry.stopped":
             self.emit("model.context_retry_stopped", step=body["step"],
-                      request_not_sent=body["not_sent"], **origin)
+                      request_not_sent=body["not_sent"], **origin,
+                      **({"attempt_at": body["attempt_sequence"]} if "attempt_sequence" in body else {}))
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             step = body["step"]
             self.emit("model.settled", step=step, recovered=kind == "attempt.reconciled",

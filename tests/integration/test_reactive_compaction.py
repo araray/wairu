@@ -507,8 +507,15 @@ def test_restart_reuses_the_saved_retry_after_a_process_kill(routes, monkeypatch
     [(_, wire)] = calls
     before, after = json.loads(rejected_wire.read_text()), _tool_projection(wire)
     if retry_target:
+        from wairu.cli.turn_watch import _WatchFrames
+
         assert prepared["target"] == retry_target + "#deepseek" and wire["model"] == "deepseek-fixture"
         _assert_native_exchange_preserved(before, after)
+        watch = _WatchFrames()
+        projected = [{**frame, "at": row["seq"]} for row in receipts for frame in watch.consume(row)]
+        [rejection] = [frame for frame in projected if frame["type"] == "model.context_rejected"]
+        [preparation] = [frame for frame in projected if frame["type"] == "model.context_retry_prepared"]
+        assert preparation["projection"] == "target" and preparation["rejection_at"] == rejection["at"]
     else:
         assert prepared["handoff"]["text"] in [m["content"] for m in wire["messages"]]
         if not guarded:

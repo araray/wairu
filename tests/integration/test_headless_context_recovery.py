@@ -375,6 +375,8 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     from llmcore.memory import context_builder
     from llmcore.memory.manager import MemoryManager
 
+    from benchmarks.chess_observations import report_activity
+
     config, calls = routes
     workspace = config.parent
     history = mode != "feedback"
@@ -511,8 +513,22 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
     if scoped:
         rules.write_text("Review every source file.")
     frames = _invoke(config, resume, expected=1 if exhausted else 0)
+    [rejected] = [frame for frame in frames if frame["type"] == "model.context_rejected"]
+    [prepared] = [frame for frame in frames if frame["type"] == "model.context_retry_prepared"]
+    assert rejected["replayed"] and prepared["replayed"] and prepared["rejection_at"] == rejected["at"]
+    measured_input = {key: before[key] for key in ("messages", "tools", "response_format") if key in before}
+    assert rejected["input_bytes"] == len(json.dumps(measured_input, ensure_ascii=False, sort_keys=True,
+                                                    separators=(",", ":")).encode("utf-8"))
+    assert 0 < rejected["input_tokens"] and 0 <= rejected["reserved_tokens"] < rejected["context_window"]
+    requests = {request["start"]["at"]: request for request in report_activity(frames)["model_requests"]}
+    assert requests[rejected["attempt_at"]]["context_outcomes"] == [rejected]
     if exhausted:
         assert frames[-1]["state"] == "context_recovery_stopped" and not calls
+        [refused] = [frame for frame in frames if frame["type"] == "model.context_retry_stopped"]
+        blocked = requests[refused["attempt_at"]]
+        assert refused["request_not_sent"] and refused["attempt_at"] != rejected["attempt_at"]
+        assert blocked["context_outcomes"] == [refused]
+        assert blocked["start"]["context_retry_sequence"] == prepared["at"]
         status = _command(["turn", "show", ident])
         stop = status["context_retry_stop"]
         assert stop["not_sent"] and "did not shrink" in stop["reason"]
@@ -520,11 +536,12 @@ def test_recorded_headless_retries_exact_tool_work_after_context_limit(routes, m
         assert len(attempts) == len(original_wires)
         again = _invoke(config, resume, expected=1)
         assert again[-1]["state"] == "context_recovery_stopped" and not calls
+        [replayed_stop] = [frame for frame in again if frame["type"] == refused["type"]]
+        assert replayed_stop["replayed"] and replayed_stop["attempt_at"] == refused["attempt_at"]
         assert (workspace / "checks").read_text() == "once\n"
         return
     assert frames[-1]["result"]["response"] == "Verified the workspace."
-    [prepared] = [frame for frame in frames if frame["type"] == "model.context_retry_prepared"]
-    assert prepared["replayed"] and prepared["projection"] == mode
+    assert prepared["projection"] == mode
     [(_, retry), (_, following)] = calls
     assert all(contains_task(wire) for wire in (before, retry, following))
     for wire in (before, retry):

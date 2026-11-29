@@ -72,7 +72,9 @@ async def bind_headless_context(client, receipts, budget_route):
 
 
 async def stop_context_retry(receipts, step, reason, *, not_sent=False):
-    await receipts.add("context.retry.stopped", str(step), step=step, reason=reason, not_sent=not_sent)
+    attempt = receipts.provider_attempt["sequence"] if not_sent and receipts.inflight == step else None
+    await receipts.add("context.retry.stopped", str(step), step=step, reason=reason, not_sent=not_sent,
+                       **({"attempt_sequence": attempt} if attempt is not None else {}))
     raise UnsettledTurn("context_recovery_stopped", reason)
 
 
