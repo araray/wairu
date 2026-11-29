@@ -98,11 +98,16 @@ def _recorded_tool_cutoff() -> bool:
 
 
 def _recorded_request_observers() -> bool:
-    from llmcore.routing.context_manifest import AttemptContextPolicy, capture_context_packing
+    from llmcore.routing.context_manifest import (
+        AttemptContextPolicy,
+        PreparedTextProbe,
+        capture_context_packing,
+    )
 
     policy = AttemptContextPolicy(
         b"0" * 32, capture_preparation=True, http_observer=lambda _: None,
         http_progress_observer=lambda _: None, stream_activity_observer=lambda _: None,
+        text_probe=PreparedTextProbe(None, None), prepared_query_observer=lambda *_: None,
     )
     return policy.capture_preparation and callable(capture_context_packing)
 

@@ -10,6 +10,7 @@ from wairu.sessions.trace_council_inputs import (
     validate_council_input_matches,
     validate_facilitator_input_basis,
 )
+from wairu.sessions.trace_council_wire import PREPARED_PASSAGES, validate_prepared_passages
 from wairu.sessions.trace_worker_inputs import validate_worker_input_matches
 
 _IDENTITY = re.compile(r"[0-9a-f]{32}")
@@ -222,6 +223,13 @@ class ProviderProjection:
                 matches = validate_council_input_matches(row[matches_key], event.get("messages"))
                 if self.include_context:
                     item[matches_key] = matches
+            if PREPARED_PASSAGES in row and scope.get("participant") == role:
+                if (phase != "adapter_entered" or matches_key not in row
+                        or row[matches_key]["query"]["status"] not in ("matched", "changed")):
+                    raise ValueError("Prepared passages require a checked adapter query")
+                passages = validate_prepared_passages(row[PREPARED_PASSAGES])
+                if self.include_context:
+                    item[PREPARED_PASSAGES] = passages
         context = None
         if "context_manifest" in row:
             if phase != "adapter_entered":

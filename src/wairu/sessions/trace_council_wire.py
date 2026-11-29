@@ -10,6 +10,7 @@ from wairu.sessions.trace_council_inputs import MAX_FINDINGS, MAX_PASSAGES
 WIRE_PASSAGES = "council_wire_passages"
 WIRE_GRANT_SCOPE = "council_wire_grant_scope"
 WIRE_FINDINGS = "council_wire_blind_findings"
+PREPARED_PASSAGES = "council_prepared_passages"
 WIRE_FIELDS = frozenset({WIRE_PASSAGES, WIRE_GRANT_SCOPE, WIRE_FINDINGS})
 MAX_WIRE_REQUEST = 1024 * 1024
 _UNAVAILABLE = ("unsupported_request", "unrecognized_brief", "incomplete_body")
@@ -107,7 +108,12 @@ def _findings(brief):
     return brief["review_evidence"]["findings"]
 
 
-def make_wire_probe(key, brief, admitted_count, *, finding_count=None):
+def _unavailable(state, finding_count):
+    return {field: {"state": state} for field in (WIRE_PASSAGES, WIRE_FINDINGS)
+            if field == WIRE_PASSAGES or finding_count is not None}
+
+
+def make_brief_probe(key, brief, admitted_count, *, finding_count=None):
     """Retain keyed expectations instead of admitted IDs or text."""
     def digest(value):
         encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
@@ -120,18 +126,13 @@ def make_wire_probe(key, brief, admitted_count, *, finding_count=None):
     if finding_count is not None:
         findings = _evidence_probe(digest, _findings(material), finding_count, "id", MAX_FINDINGS)
 
-    def unavailable(state):
-        return {field: {"state": state} for field in (WIRE_PASSAGES, WIRE_FINDINGS)
-                if field == WIRE_PASSAGES or findings is not None}
-
-    def compare(body, *, endpoint=None):
+    def compare(text):
         try:
-            request = json.loads(body, object_pairs_hook=_unique_object)
-            actual = json.loads(_request_user_text(request, endpoint), object_pairs_hook=_unique_object)
+            actual = json.loads(text, object_pairs_hook=_unique_object)
             if not hmac.compare_digest(digest(_brief_identity(actual)), scope):
-                return unavailable("unrecognized_brief")
+                return _unavailable("unrecognized_brief", finding_count)
         except (KeyError, TypeError, ValueError, RecursionError):
-            return unavailable("unsupported_request")
+            return _unavailable("unsupported_request", finding_count)
         fields = {}
         try:
             results, grant_scope = passages(actual.get("source_passages", []))
@@ -150,6 +151,48 @@ def make_wire_probe(key, brief, admitted_count, *, finding_count=None):
         return fields
 
     return compare
+
+
+def make_wire_probe(brief_probe, *, finding_count=None):
+    def compare(body, *, endpoint=None):
+        try:
+            request = json.loads(body, object_pairs_hook=_unique_object)
+            text = _request_user_text(request, endpoint)
+        except (KeyError, TypeError, ValueError, RecursionError):
+            return _unavailable("unsupported_request", finding_count)
+        return brief_probe(text)
+
+    return compare
+
+
+def prepared_passages(result):
+    evidence = result.get(WIRE_PASSAGES)
+    if evidence and evidence["state"] != "observed":
+        state = "unsupported_brief" if evidence["state"] == "unsupported_request" else evidence["state"]
+        return {"state": state}
+    grant_scope = result[WIRE_GRANT_SCOPE]
+    return {
+        "state": "observed", "prepared_count": grant_scope["wire_count"],
+        "passages": evidence["passages"] if evidence else [],
+        "unadmitted_count": grant_scope["unadmitted_count"], "positions": grant_scope["positions"],
+    }
+
+
+def validate_prepared_passages(value):
+    if not isinstance(value, dict):
+        raise ValueError("Invalid prepared council passage observation")
+    if value.keys() == {"state"} and value["state"] in ("unrecognized_brief", "unsupported_brief"):
+        return value
+    if (value.keys() != {"state", "prepared_count", "passages", "unadmitted_count", "positions"}
+            or value["state"] != "observed" or not isinstance(value["passages"], list)):
+        raise ValueError("Invalid prepared council passage coverage")
+    scope = {"wire_count": value["prepared_count"], "unadmitted_count": value["unadmitted_count"],
+             "positions": value["positions"]}
+    sample = {"state": "observed", "wire_count": value["prepared_count"], "passages": value["passages"]}
+    if value["passages"]:
+        validate_wire_passages(sample)
+    validate_wire_grant_scope(scope, sample if value["passages"] else None)
+    return value
 
 
 def validate_wire_passages(value):

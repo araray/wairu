@@ -185,7 +185,12 @@ def validate_council_input_matches(matches, message_count):
 
 
 def inspect_council_inputs(trace, selector: str) -> dict:
-    from wairu.sessions.trace_council_wire import WIRE_FINDINGS, WIRE_GRANT_SCOPE, WIRE_PASSAGES
+    from wairu.sessions.trace_council_wire import (
+        PREPARED_PASSAGES,
+        WIRE_FINDINGS,
+        WIRE_GRANT_SCOPE,
+        WIRE_PASSAGES,
+    )
 
     number, attempt = _select_attempt(trace.get("provider_attempts", ()), selector)
     participant = attempt.get("participant")
@@ -203,6 +208,23 @@ def inspect_council_inputs(trace, selector: str) -> dict:
         status = "adapter_entry_unobserved"
     else:
         status = "producer_match_unavailable"
+    prepared = attempt.get(PREPARED_PASSAGES)
+    if prepared is not None and prepared["state"] == "observed":
+        if basis is None:
+            prepared = {"state": "admission_unavailable"}
+        else:
+            rows = prepared["passages"]
+            if len(rows) != len(basis["passages"]):
+                raise ValueError("Prepared passage observations differ from the recorded grant coverage")
+            if (len(rows) == basis["passage_count"] and all(row["status"] != "ambiguous" for row in rows)
+                    and sum("position" in row for row in rows) + prepared["unadmitted_count"]
+                    != prepared["prepared_count"]):
+                raise ValueError("Prepared grant coverage leaves unaccounted passages")
+            if matches["query"]["status"] == "matched" and (
+                prepared["prepared_count"] != basis["passage_count"] or prepared["unadmitted_count"]
+                or any(row != {"status": "matched", "position": pos} for pos, row in enumerate(rows, 1))
+            ):
+                raise ValueError("Prepared passages conflict with the verified brief")
     wire = []
     wire_findings = []
     admitted_findings = basis.get("blind_findings") if basis else None
@@ -251,6 +273,7 @@ def inspect_council_inputs(trace, selector: str) -> dict:
         **{key: attempt[key] for key in ("round", "brief_revision", "attempt", "route_ordinal")},
         **({"participant": "facilitator"} if participant == "facilitator" else {"seat": attempt["seat"]}),
         "status": status, "basis": basis, "adapter_slots": matches,
+        **({"adapter_passages": prepared} if prepared is not None else {}),
         **({"wire_exchanges": wire} if wire else {}),
         **({"wire_blind_findings": wire_findings} if wire_findings else {}),
     }
@@ -395,6 +418,13 @@ def format_council_inputs(report: dict) -> str:
                 lines.append(f"    Search ranks {ranks}{rest}")
         if omitted := basis["passage_count"] - len(basis["passages"]):
             lines.append(f"  {omitted} more {description.lower()}s")
+    if prepared := report.get("adapter_passages"):
+        lines.append(f"Adapter passages · {prepared['state'].replace('_', ' ')}")
+        if prepared["state"] == "observed":
+            lines.append(f"  {prepared['prepared_count']} passages · {prepared['unadmitted_count']} outside admitted grant IDs")
+            for ordinal, row in enumerate(prepared["passages"], 1):
+                position = f" · prepared position {row['position']}" if "position" in row else ""
+                lines.append(f"  Admitted passage {ordinal} · {row['status']}{position}")
     for exchange in report.get("wire_exchanges", ()):
         state = exchange["state"].replace("_", " ")
         lines.append(f"HTTP request {exchange['exchange']} · {state}")

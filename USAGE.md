@@ -4165,6 +4165,13 @@ passages. The report shows the one-based prepared message positions, each
 sampled passage’s source byte range, and any recorded Semantiscan ranks. Each
 fallback route has its own result.
 
+The **Adapter passages** section checks each sampled grant within the prepared
+query. It shows matched, changed, absent and ambiguous entries, with positions
+for matches and changes. It also counts entries outside the complete admitted
+set. The section is available with `--trace-context` alone on a compatible
+llmcore. These observations describe the input at adapter entry. Use HTTP
+capture to see what serialization ultimately sent.
+
 For a facilitator attempt, the report identifies its exact start and the
 preceding round seal. It shows which prior ballots were included, withheld by
 source scope or unavailable, and the byte ranges of passages granted to every
@@ -4174,7 +4181,7 @@ timeline FILE --tree` follows the facilitator's start back to that source seal.
 
 Add `--trace-http` to the same recorded council to check individual passages
 in supported Chat Completions, Claude Messages and OpenAI Responses requests.
-This works even when the full brief differs at adapter entry. The report labels each sampled grant
+The report labels each sampled grant
 matched, changed, absent from the recognized passage list, or ambiguous due
 to a repeated entry ID. A match or change includes its one-based position in
 that request. It checks up to 24 grants per exchange and accepts buffered bodies

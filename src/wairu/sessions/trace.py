@@ -42,10 +42,13 @@ from wairu.sessions.trace_context import (
 )
 from wairu.sessions.trace_council_wire import (
     MAX_WIRE_REQUEST,
+    PREPARED_PASSAGES,
     WIRE_FIELDS,
     WIRE_FINDINGS,
     WIRE_PASSAGES,
+    make_brief_probe,
     make_wire_probe,
+    prepared_passages,
 )
 from wairu.sessions.trace_http import (
     HTTP_KIND,
@@ -477,6 +480,10 @@ class TraceRecorder:
         wire_probe = None
         finding_count = None
         wire_requests = {}
+        prepared = {}
+
+        def observe_query(attempt_id, text):
+            prepared[attempt_id] = prepared_passages(brief_probe(text))
 
         def observe_body(observation):
             if self._http_bodies is not None:
@@ -520,18 +527,22 @@ class TraceRecorder:
             else:
                 options = {}
                 supported = _trace_parameters(AttemptContextPolicy)
+                brief_probe = None
+                inspect_wire = self._http_key is not None and "http_body_observer" in supported
+                if (council_inputs is not None and self._context_key is not None
+                        and (inspect_wire or "prepared_query_observer" in supported)):
+                    basis, _, brief = council_inputs
+                    try:
+                        finding_count = basis.get("blind_findings", {}).get("count")
+                        brief_probe = make_brief_probe(self._context_key, brief, basis["passage_count"],
+                                                       finding_count=finding_count)
+                    except (KeyError, TypeError, ValueError, RecursionError):
+                        pass  # Unrecognized layouts still get whole-slot evidence.
                 if self._http_key is not None and "http_observer" in supported:
                     options = {"capture_manifest": self._context_key is not None, "http_observer": observe_http}
                     if "http_body_observer" in supported:
-                        if council_inputs is not None and self._context_key is not None:
-                            basis, _, brief = council_inputs
-                            try:
-                                finding_count = basis.get("blind_findings", {}).get("count")
-                                wire_probe = make_wire_probe(self._context_key, brief, basis["passage_count"],
-                                                             finding_count=finding_count)
-                            except (KeyError, TypeError, ValueError, RecursionError):
-                                pass  # Older or unsupported request layouts keep semantic evidence.
-                        if wire_probe is not None:
+                        if brief_probe is not None:
+                            wire_probe = make_wire_probe(brief_probe, finding_count=finding_count)
                             options["http_body_observer"] = observe_body
                         elif self._http_bodies is not None:
                             options["http_body_observer"] = self._http_bodies.submit
@@ -553,6 +564,8 @@ class TraceRecorder:
                             query=prepared_text_identity(self._context_key, brief),
                         )
                         options["text_probe"] = probe
+                        if brief_probe is not None and "prepared_query_observer" in supported:
+                            options["prepared_query_observer"] = observe_query
                 if worker_input is not None and worker_input.feedback and "feedback_probes" in supported:
                     from llmcore.routing.context_manifest import (
                         PreparedFeedbackProbe,
@@ -604,6 +617,8 @@ class TraceRecorder:
                                 row.source: {"position": row.position, "status": row.status}
                                 for row in manifest.prepared_text
                             }, fields.get("messages"))
+                            if (passages := prepared.pop(fields["provider_attempt"], None)) is not None:
+                                fields[PREPARED_PASSAGES] = passages
                     except (AttributeError, TypeError, ValueError):
                         pass
             return self._event("provider.observation", **context, **fields)
@@ -880,7 +895,7 @@ class TraceProjection:
             if "http_observation" in row and (self.schema != _HTTP_SCHEMA or kind != "provider.observation"):
                 raise ValueError("HTTP observation requires an opted-in provider trace")
             input_fields = {"council_input_basis", "council_input_matches",
-                            "facilitator_input_basis", "facilitator_input_matches"}
+                            "facilitator_input_basis", "facilitator_input_matches", PREPARED_PASSAGES}
             if (input_fields & row.keys()) and (
                 not self.context_comparison or not self.council_id or kind != "provider.observation"
             ):

@@ -50,6 +50,29 @@ AnthropicProvider._direct_messages = change_facilitator
 main()
 """
 
+_PREPARATION_EDIT = """
+import json
+from llmcore.routing.observations import ResolvedObservation
+from wairu.cli.main import main
+
+original = ResolvedObservation.enter_adapter
+
+def change_prepared(self, context, tools, details=None, **options):
+    [user] = [row for row in context if row.role == "user"]
+    brief = json.loads(user.content)
+    if "source_round" in brief:
+        first, second, _, duplicate = brief["source_passages"]
+        outside = {"entry_id": "outside-grant", "source": "outside-brief.md", "text": "injected-at-preparation"}
+        brief["source_passages"] = [
+            {**second, "text": "edited-at-preparation"}, first, duplicate, duplicate, outside,
+        ]
+        user.content = json.dumps(brief)
+    return original(self, context, tools, details, **options)
+
+ResolvedObservation.enter_adapter = change_prepared
+main()
+"""
+
 
 class CouncilScript:
     def __init__(self):
@@ -96,10 +119,17 @@ class CouncilScript:
         })
 
 
-@pytest.mark.parametrize("admit_common", [True, False], ids=["substitution", "empty-grant"])
-def test_installed_council_inspects_native_http_passages_without_retaining_bodies(tmp_path, admit_common):
+@pytest.mark.parametrize(("admit_common", "prepared_only"), [
+    (True, False), (False, False), (True, True),
+], ids=["wire-substitution", "empty-grant", "prepared-substitution"])
+def test_installed_council_inspects_passages_without_retaining_bodies(tmp_path, admit_common, prepared_only):
+    from llmcore.routing.context_manifest import AttemptContextPolicy
+
     pytest.importorskip("anthropic")
     pytest.importorskip("semantiscan.indexing.passages")
+    prepared_supported = hasattr(AttemptContextPolicy, "prepared_query_observer")
+    if prepared_only and not prepared_supported:
+        pytest.skip("Requires llmcore prepared query inspection")
     entry = Path(sys.executable).with_name("wairu")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu entry point")
@@ -107,6 +137,8 @@ def test_installed_council_inspects_native_http_passages_without_retaining_bodie
     workspace = tmp_path / "checkout"
     workspace.mkdir()
     common = ("common-first.md", "common-second.md", "common-third.md") if admit_common else ()
+    if prepared_only:
+        common += ("common-duplicate.md",)
     private = "private-note.md"
     for ordinal, filename in enumerate((*common, private), 1):
         (workspace / filename).write_text(f"fixture-scope-text-{ordinal}\n")
@@ -135,12 +167,15 @@ def test_installed_council_inspects_native_http_passages_without_retaining_bodie
             "--config", str(profile), "council", "run", "--question", "Fixture council question?",
             "--option", "A", "--option", "B", "--seat", f"claude=anthropic/{CLAUDE}",
             "--seat", f"reviewer=openai/{GPT}", "--facilitator", f"anthropic/{CLAUDE}", "--max-rounds", "2",
-            "--trace-file", str(trace_path), "--trace-context", "--trace-http",
+            "--trace-file", str(trace_path), "--trace-context",
         ]
+        if not prepared_only:
+            args.append("--trace-http")
         for seat, files in (("claude", common), ("reviewer", (*common, private))):
             for filename in files:
                 args.extend(("--cite", f"{seat}={filename}:1-1"))
-        result = subprocess.run([sys.executable, "-B", "-c", _ADAPTER_EDIT, *args], cwd=workspace, env=env,
+        program = _PREPARATION_EDIT if prepared_only else _ADAPTER_EDIT
+        result = subprocess.run([sys.executable, "-B", "-c", program, *args], cwd=workspace, env=env,
                                 capture_output=True, text=True, timeout=90)
         assert result.returncode == 0, (result.stdout, result.stderr)
         memo = json.loads(result.stdout)
@@ -151,9 +186,13 @@ def test_installed_council_inspects_native_http_passages_without_retaining_bodie
     assert not script.failures and len(script.requests) == 5
     assert sorted(request["path"] for request in script.requests) == ["/v1/messages"] * 3 + ["/v1/responses"] * 2
     [facilitator_brief] = [brief for _, brief in script.received if "source_round" in brief]
-    assert len(facilitator_brief["source_passages"]) == (3 if admit_common else 1)
-    assert facilitator_brief["source_passages"][-1]["text"] == "injected-on-wire"
-    if admit_common:
+    if prepared_only:
+        assert len(facilitator_brief["source_passages"]) == 5
+        assert facilitator_brief["source_passages"][-1]["text"] == "injected-at-preparation"
+    else:
+        assert len(facilitator_brief["source_passages"]) == (3 if admit_common else 1)
+        assert facilitator_brief["source_passages"][-1]["text"] == "injected-on-wire"
+    if admit_common and not prepared_only:
         assert facilitator_brief["source_passages"][0]["text"] == "edited-at-serialization"
 
     isolated = tmp_path / "offline"
@@ -170,15 +209,36 @@ def test_installed_council_inspects_native_http_passages_without_retaining_bodie
     (workspace / private).write_text("The current checkout diverged from the admitted source.\n")
     assert report["closed"] and len(report["provider_attempts"]) == 5
     for attempt in report["provider_attempts"]:
+        inputs = inspect("inputs", str(trace_path), attempt["provider_attempt"])
+        facilitator = attempt["participant"] == "facilitator"
+        count = len(common) + int(not facilitator and attempt["seat"] == 2)
+        assert "local_sources" not in inputs
+        assert inputs["basis"]["passage_count"] == count
+        if prepared_only and facilitator:
+            assert inputs["adapter_slots"]["query"]["status"] == "changed"
+            assert inputs["adapter_passages"] == {
+                "state": "observed", "prepared_count": 5, "unadmitted_count": 1, "positions": [5],
+                "passages": [{"status": "matched", "position": 2}, {"status": "changed", "position": 1},
+                             {"status": "absent"}, {"status": "ambiguous"}],
+            }
+        else:
+            assert inputs["adapter_slots"]["query"]["status"] == "matched"
+            if prepared_supported:
+                assert inputs["adapter_passages"] == {
+                    "state": "observed", "prepared_count": count, "unadmitted_count": 0, "positions": [],
+                    "passages": [{"status": "matched", "position": pos} for pos in range(1, count + 1)],
+                }
+            else:
+                assert "adapter_passages" not in inputs
+        if prepared_only:
+            assert "wire_exchanges" not in inputs
+            continue
         endpoint = "messages" if attempt["provider"] == "anthropic" else "responses"
         [exchange] = attempt["http"]["exchanges"]
         assert exchange["request"]["endpoint"] == endpoint
-        inputs = inspect("inputs", str(trace_path), attempt["provider_attempt"])
-        assert "local_sources" not in inputs
-        assert inputs["adapter_slots"]["query"]["status"] == "matched"
         [wire] = inputs["wire_exchanges"]
         assert wire["state"] == "observed"
-        if attempt["participant"] == "facilitator":
+        if facilitator:
             count = 3 if admit_common else 1
             assert inputs["basis"]["passage_count"] == len(common) and wire["wire_count"] == count
             expected_passages = [
@@ -209,7 +269,7 @@ def test_installed_council_inspects_native_http_passages_without_retaining_bodie
     with pytest.raises(ValueError, match="differs from the recorded seat grants"):
         inspect_local_council_inputs(altered, selector, journal=journal, workspace=workspace)
 
-    if admit_common:
+    if admit_common and not prepared_only:
         pytest.importorskip("avui")
         from tests.unit.test_avui_app import run_terminal_case
 
@@ -236,8 +296,11 @@ asyncio.run(WairuAvui(Session()).run())
     inspect("export", str(trace_path), "--output", str(portable))
     trace_text, shareable_text = trace_path.read_text(), portable.read_text()
     for value in (*common, private, "Fixture council question?", "fixture-scope-text-", "edited-at-serialization",
-                  "outside-grant", "outside-brief.md", "injected-on-wire", replacement.KEY):
+                  "outside-grant", "outside-brief.md", "injected-on-wire", "edited-at-preparation",
+                  "injected-at-preparation", replacement.KEY):
         assert value not in trace_text and value not in shareable_text
-    assert all(field not in shareable_text for field in ("council_wire_passages", "council_wire_grant_scope", '"endpoint"'))
+    assert all(field not in shareable_text for field in (
+        "council_prepared_passages", "council_wire_passages", "council_wire_grant_scope", '"endpoint"',
+    ))
     assert "http_bodies" not in report
     assert len(script.requests) == 5
