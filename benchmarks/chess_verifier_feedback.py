@@ -18,6 +18,28 @@ def failed_cases(cases, *, diagnostics):
     return [_failure(case, diagnostics) for case in cases if case.get("passed") is False]
 
 
+def perft_checkpoint_feedback(report: dict, *, expected: int) -> dict:
+    """Report the engine gate with positions that can be reproduced by its public CLI."""
+    status = report["status"]
+    cases = report["cases"]
+    outcome = {
+        "stage": "engine", "status": status, "expected": expected,
+        "passed": sum(case.get("passed") is True for case in cases),
+        "failed": [
+            {key: case[key] for key in ("case", "state", "fen", "depth", "expected", "observed", "exit_code")
+             if key in case}
+            for case in cases if case.get("passed") is False
+        ],
+    }
+    if status in ("missing_command", "invalid_command"):
+        outcome["required_declaration"] = {
+            "path": "perft-command.json",
+            "argv_placeholders": ["{fen}", "{depth}"],
+            "stdout": "one decimal node count",
+        }
+    return outcome
+
+
 def _failure(case, diagnostics):
     verdict = {field: case[field] for field in _VERDICT_FIELDS if field in case}
     if not diagnostics:

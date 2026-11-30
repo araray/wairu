@@ -1,7 +1,23 @@
 from benchmarks.chess_observations import _verification_invocation, report_activity
-from benchmarks.chess_verifier_feedback import project_test_feedback
+from benchmarks.chess_verifier_feedback import perft_checkpoint_feedback, project_test_feedback
 from wairu.cli.headless_jsonl import CodingFrames
 from wairu.sessions.pytest_output import pytest_summary_counts
+
+
+def test_engine_checkpoint_describes_missing_declaration_and_reproducible_failure():
+    missing = perft_checkpoint_feedback({"status": "missing_command", "cases": []}, expected=10)
+    assert missing == {
+        "stage": "engine", "status": "missing_command", "expected": 10, "passed": 0, "failed": [],
+        "required_declaration": {"path": "perft-command.json", "argv_placeholders": ["{fen}", "{depth}"],
+                                 "stdout": "one decimal node count"},
+    }
+    fen = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1"
+    case = {"case": "castling_and_checks", "state": "counted", "fen": fen, "depth": 3,
+            "observed": 97766, "expected": 97862}
+    report = {"status": "failed", "cases": [{"passed": True}, {**case, "passed": False, "elapsed_s": 0.1}]}
+    assert perft_checkpoint_feedback(report, expected=2) == {
+        "stage": "engine", "status": "failed", "expected": 2, "passed": 1, "failed": [case],
+    }
 
 
 def test_project_test_feedback_reports_rerunnable_nodes_without_raw_output():
