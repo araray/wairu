@@ -3896,6 +3896,9 @@ For compact build or test feedback, call the command directly with
 command's exit code and up to 20 final lines from each output stream. The
 current output cap still applies. In a recorded turn, use `read_tool_output`
 for retained direct-shell output or `read_job` for a supervised job.
+For a test you name in a task, ask Wairu to send the command exactly as
+written and take the exit code from the structured tool result. This keeps
+exit reporting in Wairu and lets the command focus on running the tests.
 
 #### Prefer native tools for source inspection
 
