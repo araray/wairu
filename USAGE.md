@@ -9923,6 +9923,13 @@ and final verification. A resumed turn uses its recorded setting.
 `wairu turn usage ID --json` shows `check_checkpoint`, and JSONL records
 `check.checkpoint` when Wairu requests the early check.
 
+Use `check_checkpoint_command` under `[wairu.protocol]` to run a separate
+smoke check at that checkpoint. For example, set it to
+`"python3 scripts/check_startup.py"` while keeping the full verifier selected
+with `/verify` or `--require-check`. Wairu records the early result separately
+under `check_checkpoint.result`. The final verification still uses the
+selected full command. Renewed profiles apply to new turns.
+
 When the selected verifier covers the whole task, set
 `finish_after_check = true` under `[wairu.protocol]` and reserve the final
 round. An early checkpoint still leaves ordinary tools available. A later

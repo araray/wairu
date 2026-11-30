@@ -234,6 +234,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     reserved_recheck = check_followup in ("reserved-edit", "reserved-failed-edit")
     early_check = workspace / "early-check"
     early_case = early_check.read_text() if early_check.exists() else None
+    opening_checkpoint = early_case in {"opening", "opening-smoke"}
     declined_checkpoint = early_case == "decline"
     legacy_checkpoint = (workspace / "legacy-checkpoint").exists()
     finish = workspace / "finish-after-check"
@@ -397,7 +398,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     "grep": "d9923a0f0837c7daff3c3aa836d479991d61c6eae484e31a7f3dd75edf664b5f",
                 },
             }[search_version]
-        if early_case == "opening":
+        if opening_checkpoint:
             assert sum(m.content.count(PROMPT) for m in context if m.role == "user") >= 1
         else:
             assert sum(m.role == "user" and m.content == PROMPT for m in context) == 1
@@ -731,9 +732,12 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 return {"message": {"role": "assistant", "content": text}}
             assert "This turn reached its tool round limit." in context[-1].content
             return {"message": {"role": "assistant", "content": "Inspected the file. The edit is pending."}}
-        if early_case == "opening":
+        if opening_checkpoint:
+            smoke = early_case == "opening-smoke"
             command = f"{shlex.quote(sys.executable)} verify.py"
             if len(feedback) in (0, 2):
+                if smoke and not feedback:
+                    command = f"{shlex.quote(sys.executable)} smoke.py"
                 [verifier] = tools
                 assert verifier.name == "run_command" and verifier.parameters["properties"]["command"]["enum"] == [command]
                 if not feedback:
@@ -743,10 +747,15 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     )
                 name, args = "run_command", {"command": command}
             elif len(feedback) == 1:
-                assert "Exit code: 7" in feedback[-1].content and any(tool.name == "patch_file" for tool in tools)
+                assert f"Exit code: {0 if smoke else 7}" in feedback[-1].content
+                assert any(tool.name == "patch_file" for tool in tools)
+                if smoke:
+                    assert "The separate required check still governs completion" in context[-1].content
                 name, args = "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
             else:
-                assert len(feedback) == 3 and "Exit code: 0" in feedback[-1].content and not tools
+                assert len(feedback) == 3 and f"Exit code: {8 if smoke else 0}" in feedback[-1].content and not tools
+                if smoke:
+                    return {"message": {"role": "assistant", "content": "The final verifier failed."}}
                 return {"message": {"role": "assistant", "content": "Verified the repair."}}
         elif not feedback:
             if crash == "model":
@@ -2789,8 +2798,39 @@ def test_headless_opening_check_runs_before_the_edit(workspace):
     assert (workspace / "checks").read_text() == "value = 1\nvalue = 2\n"
 
 
-@pytest.mark.parametrize(("checkpoint", "finish"), [(0, False), (0, True), (1, False), (1, True)])
-def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypatch, checkpoint, finish):
+def test_headless_smoke_pass_cannot_satisfy_failed_final_verifier(workspace):
+    (workspace / "early-check").write_text("opening-smoke")
+    (workspace / "smoke.py").write_text('from pathlib import Path\nPath("smoke-ran").write_text("once")\n')
+    (workspace / "verify.py").write_text('raise SystemExit(8)\n')
+    config = workspace / "fixture.toml"
+    standard = config.read_text()
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    smoke = f"{shlex.quote(sys.executable)} smoke.py"
+    config.write_text(standard + '\n[wairu.protocol]\ncheck_after_rounds=0\nfinish_after_check=true\n'
+                      + f"check_checkpoint_command={json.dumps(smoke)}\n")
+    turn = interrupted(workspace, "check-result", launch_options=[
+        "--require-check", command, "--reserve-check-round", "--max-tool-rounds", "3",
+    ])
+    assert (workspace / "smoke-ran").read_text() == "once"
+    (workspace / "smoke-ran").write_text("settled")
+    assert turn.opened["version"] == 42 and turn.check_checkpoint_step == 0
+    config.write_text(standard + '\n[wairu.protocol]\ncheck_after_rounds=0\ncheck_checkpoint_command="touch wrong"\n')
+    code, result, diagnostics = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 9 and result["response"] == "The final verifier failed.", (result, diagnostics)
+    assert result["required_check"]["status"] == "failed" and result["required_check"]["step"] == 2
+    turn.load()
+    assert turn.check_finish is None and (workspace / "smoke-ran").read_text() == "settled"
+    assert not (workspace / "wrong").exists()
+    checkpoint = turn.check_checkpoint_status()["result"]
+    assert checkpoint["status"] == "passed" and checkpoint["step"] == 0 and checkpoint["exit_code"] == 0
+    assert checkpoint["command_sha256"] != result["required_check"]["command_sha256"]
+    assert smoke not in json.dumps(checkpoint)
+
+
+@pytest.mark.parametrize(("checkpoint", "finish", "smoke"), [
+    (0, False, False), (0, True, False), (1, False, False), (1, True, False), (1, True, True),
+])
+def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypatch, checkpoint, finish, smoke):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -2809,6 +2849,11 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
         'raise SystemExit(status)\n'
     )
     verifier = "python3 -B verify.py"
+    smoke_verifier = "python3 -B smoke.py" if smoke else verifier
+    if smoke:
+        (workspace / "smoke.py").write_text(
+            'from pathlib import Path\nPath("smoke-ran").write_text("once")\nraise SystemExit(7)\n',
+        )
 
     class Script(fixture.CodingScript):
         def answer(self, body):
@@ -2821,11 +2866,12 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
                 assert any("Use it as a standalone command so the recorded exit belongs to the verifier" in row["content"]
                            for row in messages if row["role"] == "system")
             if step in {checkpoint, checkpoint + 2}:
+                selected = smoke_verifier if step == checkpoint else verifier
                 if step == checkpoint + 2 and finish:
                     assert "edit_file" in tools and "enum" not in tools["run_command"]["properties"]["command"]
                 else:
                     assert list(tools) == ["run_command"]
-                    assert tools["run_command"]["properties"]["command"]["enum"] == [verifier]
+                    assert tools["run_command"]["properties"]["command"]["enum"] == [selected]
                 if step:
                     previous = "read_file_lines" if step == checkpoint else "edit_file"
                     assert fixture.native_feedback(messages, f"step-{step - 1}")[0] == ("call", previous)
@@ -2833,15 +2879,18 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
                     assert sum(row.get("content", "").count(fixture.PROMPT) for row in messages
                                if row["role"] == "user") == 1
                     assert "Run the early verification checkpoint now." in json.dumps(messages)
-                reply = (f"step-{step}", "run_command", {"command": verifier})
+                reply = (f"step-{step}", "run_command", {"command": selected})
             elif step == 0:
                 assert "read_file_lines" in tools
-                assert any("When Wairu requests an early verification checkpoint" in row.get("content", "")
-                           for row in messages if row["role"] == "system")
+                if not smoke:
+                    assert any("When Wairu requests an early verification checkpoint" in row.get("content", "")
+                               for row in messages if row["role"] == "system")
                 reply = ("step-0", "read_file_lines", {"path": "quote.py"})
             elif step == checkpoint + 1:
                 assert "edit_file" in tools and "enum" not in tools["run_command"]["properties"]["command"]
-                assert f"Exit code: {0 if finish else 7}" in fixture.native_feedback(messages, f"step-{checkpoint}")[-1][1]
+                assert f"Exit code: {0 if finish and not smoke else 7}" in fixture.native_feedback(messages, f"step-{checkpoint}")[-1][1]
+                if smoke:
+                    assert "The separate required check still governs completion" in messages[-1]["content"]
                 if not finish:
                     assert "One ordinary tool round remains" in messages[-1]["content"]
                 reply = (f"step-{step}", "edit_file", self.steps[1][1])
@@ -2861,7 +2910,8 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
                    DEEPSEEK_API_KEY=fixture.KEY)
         config = Path(flags[1])
         profile = config.read_text()
-        config.write_text(profile + f"check_after_rounds={checkpoint}\n" + ("finish_after_check=true\n" if finish else ""))
+        config.write_text(profile + f"check_after_rounds={checkpoint}\n" + ("finish_after_check=true\n" if finish else "")
+                          + (f"check_checkpoint_command={json.dumps(smoke_verifier)}\n" if smoke else ""))
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         command = [str(entry), *flags[:2], "run", "--engine", "lite", "--tui-backend", "avui"]
         launch = [*command, "--session", "owner", "--model", f"deepseek:{fixture.MODEL}",
@@ -2894,11 +2944,16 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
             assert peer.process.wait(timeout=10) == 0
         usage = wairu_status(entry, env, tmp_path, workspace, 20, "usage", turn.id, "--json")
 
-    assert usage["check_checkpoint"] == {"after_rounds": checkpoint, **turn.check_checkpoint}
+    turn.load()
+    assert usage["check_checkpoint"] == turn.check_checkpoint_status()
     assert usage["required_check"]["step"] == checkpoint + 2
     assert usage["required_check"]["status"] == "passed"
     assert script.checks == list(range(checkpoint + 4)) and not script.failures
-    assert (workspace / "checks").read_text() == ("0\n0\n" if finish else "7\n0\n")
+    assert (workspace / "checks").read_text() == ("0\n" if smoke else "0\n0\n" if finish else "7\n0\n")
+    if smoke:
+        assert turn.opened["version"] == 43 and (workspace / "smoke-ran").read_text() == "once"
+        assert usage["check_checkpoint"]["result"]["status"] == "failed"
+        assert usage["check_checkpoint"]["result"]["exit_code"] == 7
     if finish:
         assert usage["check_finish"]["step"] == checkpoint + 3
         assert usage["check_finish"]["result_sequence"] == usage["required_check"]["result_sequence"]

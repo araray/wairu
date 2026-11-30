@@ -1523,7 +1523,9 @@ class REPLSession:
         config = self._config if config is None else config
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
-            frozen_keys = {"max_tool_rounds", "max_output_tokens", "check_after_rounds", "finish_after_check"}
+            frozen_keys = {
+                "max_tool_rounds", "max_output_tokens", "check_after_rounds", "check_checkpoint_command", "finish_after_check",
+            }
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
             if isinstance(protocol, dict) and frozen_keys.intersection(protocol):
@@ -1895,7 +1897,8 @@ class REPLSession:
                         raise UnsettledTurn("invalid_tool_round_limit", str(exc)) from exc
                     response_fields["reserve_check_round"] = True
                 runtime = self._require_grimoire_runtime()
-                check_spell = CHECKPOINT_SPELL if "check_after_rounds" in response_fields else CHECK_SPELL
+                check_spell = (CHECKPOINT_SPELL if "check_after_rounds" in response_fields
+                               and "check_checkpoint_command" not in response_fields else CHECK_SPELL)
                 system_prompt += "\n\n" + runtime.render(check_spell, command=json.dumps(self.required_check))
                 response_fields["required_check"] = self.required_check
             if planning and not self._tool_dispatcher.supports_planning():
@@ -3780,7 +3783,7 @@ class REPLSession:
     def _reserved_check_fields(self, rounds: int) -> dict:
         if rounds < 2:
             raise ValueError("A reserved check needs at least two tool rounds. Use /tools limit to raise the cap or /verify unreserve.")
-        return reserved_check_fields(self._wairu_config_section("protocol"), rounds)
+        return reserved_check_fields(self._wairu_config_section("protocol"), rounds, self.required_check)
 
     def draft_editor_command(self):
         return self._wairu_config_section("editor").get("command")

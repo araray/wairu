@@ -1451,6 +1451,10 @@ def _checkpoint_row(checkpoint):
         summary += f" · requested at journal #{sequence}"
     else:
         summary += " · no request recorded"
+    if result := checkpoint.get("result"):
+        summary += f" · {required_check_summary(result)}"
+        if result_sequence := result.get("result_sequence"):
+            summary += f" · shell result #{result_sequence}"
     return "Early verification", summary
 
 

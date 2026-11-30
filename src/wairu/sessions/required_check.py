@@ -17,10 +17,15 @@ HEADLESS_CHECKPOINT_TURN_VERSION = 38
 INTERACTIVE_CHECKPOINT_TURN_VERSION = 39
 HEADLESS_CHECK_FINISH_TURN_VERSION = 40
 INTERACTIVE_CHECK_FINISH_TURN_VERSION = 41
+HEADLESS_SMOKE_CHECK_TURN_VERSION = 42
+INTERACTIVE_SMOKE_CHECK_TURN_VERSION = 43
+SMOKE_CHECK_TURN_VERSIONS = (HEADLESS_SMOKE_CHECK_TURN_VERSION, INTERACTIVE_SMOKE_CHECK_TURN_VERSION)
 CHECK_FINISH_TURN_VERSIONS = (HEADLESS_CHECK_FINISH_TURN_VERSION, INTERACTIVE_CHECK_FINISH_TURN_VERSION)
-CHECKPOINT_TURN_VERSIONS = (36, 37, HEADLESS_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECKPOINT_TURN_VERSION)
+CHECKPOINT_TURN_VERSIONS = (36, 37, HEADLESS_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECKPOINT_TURN_VERSION,
+                            *SMOKE_CHECK_TURN_VERSIONS)
 CHECKPOINT_REPAIR_VERSIONS = (
     HEADLESS_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECKPOINT_TURN_VERSION, *CHECK_FINISH_TURN_VERSIONS,
+    *SMOKE_CHECK_TURN_VERSIONS,
 )
 RESERVED_CHECK_TURN_VERSIONS = (
     RESERVED_HEADLESS_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION, *CHECKPOINT_TURN_VERSIONS,
@@ -28,11 +33,12 @@ RESERVED_CHECK_TURN_VERSIONS = (
 )
 HEADLESS_CHECK_TURN_VERSIONS = (
     27, 29, REQUIRED_CHECK_TURN_VERSION, RESERVED_HEADLESS_CHECK_TURN_VERSION, 36, HEADLESS_CHECKPOINT_TURN_VERSION,
-    HEADLESS_CHECK_FINISH_TURN_VERSION,
+    HEADLESS_CHECK_FINISH_TURN_VERSION, HEADLESS_SMOKE_CHECK_TURN_VERSION,
 )
 INTERACTIVE_CHECK_TURN_VERSIONS = (
     28, 30, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
     37, INTERACTIVE_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECK_FINISH_TURN_VERSION,
+    INTERACTIVE_SMOKE_CHECK_TURN_VERSION,
 )
 CHECK_REMINDER_VERSIONS = (
     REQUIRED_CHECK_TURN_VERSION, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, *RESERVED_CHECK_TURN_VERSIONS,
@@ -46,6 +52,9 @@ CHECKPOINT_PROMPT = (
     "After seeing the result, continue working on the task."
 )
 CHECKPOINT_NO_RESULT_PROMPT = "The early verification checkpoint produced no shell result. Continue the task."
+SMOKE_CHECK_FEEDBACK = (
+    "Use the early checkpoint result to guide the task. The separate required check still governs completion."
+)
 CHECK_FINISH_PROMPT = (
     "The exact required check passed on the current work. Tools are disabled for this answer. "
     "Report what changed, the verified result, and any remaining work supported by the conversation."
@@ -70,7 +79,7 @@ def valid_check_after_rounds(value: object, tool_round_limit: int) -> bool:
     return type(value) is int and 0 <= value <= tool_round_limit - 3
 
 
-def reserved_check_fields(protocol: object, tool_round_limit: int) -> dict:
+def reserved_check_fields(protocol: object, tool_round_limit: int, required_command: str | None = None) -> dict:
     if not isinstance(protocol, dict):
         return {}
     fields = {}
@@ -82,6 +91,13 @@ def reserved_check_fields(protocol: object, tool_round_limit: int) -> dict:
                 "for the early check, ordinary repair and final check."
             )
         fields["check_after_rounds"] = rounds
+    if "check_checkpoint_command" in protocol:
+        command = protocol["check_checkpoint_command"]
+        if "check_after_rounds" not in fields or not valid_check_command(command):
+            raise ValueError("[wairu.protocol] check_checkpoint_command needs a nonempty shell command and check_after_rounds.")
+        if command == required_command:
+            raise ValueError("Omit check_checkpoint_command to run the required check at the checkpoint.")
+        fields["check_checkpoint_command"] = command
     finish = protocol.get("finish_after_check", False)
     if type(finish) is not bool:
         raise ValueError("[wairu.protocol] finish_after_check must be true or false.")
@@ -172,9 +188,6 @@ def _later_effect(turn, sequence: int) -> bool:
 
 
 def required_check_report(turn, *, pending: bool = False) -> dict | None:
-    from wairu.sessions.pytest_output import observed_pytest_output
-    from wairu.sessions.tool_outcomes import shell_exit_details
-
     command = turn.opened.get("required_check")
     if command is None:
         return None
@@ -193,7 +206,28 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     if latest is None:
         return report
     step, key = latest
-    report.update(step=step, status="unconfirmed")
+    return {**report, **_shell_check_result(turn, step, key, detect_stale=True)}
+
+
+def smoke_check_report(turn) -> dict | None:
+    command = turn.opened.get("check_checkpoint_command")
+    if command is None:
+        return None
+    report = {"command_sha256": contract_digest({"command": command}),
+              "status": "missing" if turn.closed else "pending"}
+    step = turn.check_checkpoint_step
+    calls = turn.steps.get(step, {}).get("calls", ())
+    if not calls:
+        return report
+    key = turn.call_key(step, calls[0]["id"])
+    return {**report, **_shell_check_result(turn, step, key, detect_stale=False)}
+
+
+def _shell_check_result(turn, step, key, *, detect_stale):
+    from wairu.sessions.pytest_output import observed_pytest_output
+    from wairu.sessions.tool_outcomes import shell_exit_details
+
+    report = {"step": step, "status": "unconfirmed"}
     if turn.approvals.get(key, {}).get("approved") is False:
         return {**report, "status": "denied"}
     saved = turn.results.get(key, {})
@@ -213,7 +247,7 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
         ):
             report["status"] = "inconsistent"
         else:
-            report["status"] = "superseded" if _later_effect(turn, sequence) else "passed"
+            report["status"] = "superseded" if detect_stale and _later_effect(turn, sequence) else "passed"
     return report
 
 

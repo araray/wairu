@@ -104,6 +104,7 @@ from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
 from wairu.sessions.required_check import (
     EXIT_REQUIRED_CHECK_FAILED,
     HEADLESS_CHECK_FINISH_TURN_VERSION,
+    HEADLESS_SMOKE_CHECK_TURN_VERSION,
     HEADLESS_CHECKPOINT_TURN_VERSION,
     REQUIRED_CHECK_EVIDENCE_VERSION,
     REQUIRED_CHECK_TURN_VERSION,
@@ -389,7 +390,7 @@ def print_command(
         tool_schema_budget = tool_schema_budget_from_config(protocol_section)
         max_tool_rounds = max_tool_rounds_from_config(round_settings)
         if reserve_check_round:
-            check_fields = reserved_check_fields(protocol_section, max_tool_rounds)
+            check_fields = reserved_check_fields(protocol_section, max_tool_rounds, require_check)
         output_limit = max_output_tokens_from_config(protocol_section) if record_turn and budget is None else None
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -625,7 +626,9 @@ def print_command(
                     raise UnsettledTurn("contract_changed", "Resume with the originally recorded required check")
                 require_check = receipts.opened.get("required_check")
                 reserve_check_round = receipts.check_round_reserved
-                check_fields = {key: receipts.opened[key] for key in ("check_after_rounds", "finish_after_check")
+                check_fields = {key: receipts.opened[key] for key in (
+                    "check_after_rounds", "check_checkpoint_command", "finish_after_check",
+                )
                                 if key in receipts.opened}
                 if tool_round_limit is not None and tool_round_limit != receipts.opened.get(
                     "max_tool_rounds", DEFAULT_TOOL_ROUNDS,
@@ -991,7 +994,9 @@ async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any])
     if "required_check" in opening:
         opening = dict(opening)
         if opening.pop("reserve_check_round", False):
-            if "finish_after_check" in opening:
+            if "check_checkpoint_command" in opening:
+                version = HEADLESS_SMOKE_CHECK_TURN_VERSION
+            elif "finish_after_check" in opening:
                 version = HEADLESS_CHECK_FINISH_TURN_VERSION
             elif "check_after_rounds" in opening:
                 version = HEADLESS_CHECKPOINT_TURN_VERSION
@@ -1215,7 +1220,7 @@ async def _run_headless(
             tools_text = _headless_tools_prompt(runtime, tools_for_prompt, native=native_tools)
             saved_prompt = capture_headless_prompt(
                 runtime, tools_text, command, response_schema, recall=recall,
-                checkpoint="check_after_rounds" in receipts.opened,
+                checkpoint=("check_after_rounds" in receipts.opened and "check_checkpoint_command" not in receipts.opened),
             )
         continuation = saved_prompt["spells"]["continuation"]["text"] if saved_prompt else runtime.render(CONTINUATION_SPELL)
         dispatcher = ToolDispatcher(

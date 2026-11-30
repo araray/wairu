@@ -2741,9 +2741,11 @@ class ToolDispatcher:
             CHECKPOINT_NO_RESULT_PROMPT,
             CHECKPOINT_PROMPT,
             REQUIRED_CHECK_EVIDENCE_VERSION,
+            SMOKE_CHECK_FEEDBACK,
             check_reminder_needed,
             checkpoint_repair_prompt,
             required_check_report,
+            smoke_check_report,
         )
 
         check_reminder_enabled = bool(
@@ -3327,12 +3329,7 @@ class ToolDispatcher:
         if check_reminder_enabled:
             bound, source = self._resolve_tool("run_command", tool_entries)
             if source is None and _is_builtin_shell(bound) and bound.execution_target != "remote":
-                schema = {
-                    "type": "object", "additionalProperties": False, "required": ["command"],
-                    "properties": {"command": {"type": "string", "enum": [receipts.opened["required_check"]]}},
-                }
-                if original := next((tool for tool in llmcore_tools or () if tool.name == "run_command"), None):
-                    check_tool = original.model_copy(update={"parameters": schema})
+                check_tool = next((tool for tool in llmcore_tools or () if tool.name == "run_command"), None)
         if reserves_check and check_tool is None:
             raise UnsettledTurn("contract_changed", "A reserved check requires the built-in local shell tool")
         if reserves_check and start == 0 and receipts.check_checkpoint_due(0):
@@ -3349,7 +3346,12 @@ class ToolDispatcher:
             if verifier_round:
                 if check_tool is None or not self._is_tool_allowed("run_command"):
                     raise UnsettledTurn("contract_changed", "The recorded verifier tool is no longer available")
-                llmcore_tools = [check_tool]
+                command = receipts.checkpoint_command if checkpoint_round else receipts.opened["required_check"]
+                schema = {
+                    "type": "object", "additionalProperties": False, "required": ["command"],
+                    "properties": {"command": {"type": "string", "enum": [command]}},
+                }
+                llmcore_tools = [check_tool.model_copy(update={"parameters": schema})]
                 if _round > 0 and not receipts.steps[_round - 1]["calls"]:
                     request_text, request_options = CHECK_REMINDER_PROMPT, {}
                 exclusive = {*exclusive, "run_command"}
@@ -3958,6 +3960,10 @@ class ToolDispatcher:
                     continuation = f"{continuation} {worker_signal}"
             elif reserves_check and (repair_guidance := checkpoint_repair_prompt(receipts, _round + 1)):
                 continuation = repair_guidance
+            if checkpoint_round and (smoke := smoke_check_report(receipts)):
+                continuation += f"\n\n{SMOKE_CHECK_FEEDBACK}"
+                if smoke["status"] == "inconsistent":
+                    continuation += " Pytest reported failures with shell exit 0. The early checkpoint is incomplete."
             if (
                 check_reminder_enabled
                 and receipts.opened.get("required_check_evidence") == REQUIRED_CHECK_EVIDENCE_VERSION
@@ -4886,7 +4892,8 @@ class ToolDispatcher:
             return None
         command = call["arguments"].get("command")
         key = receipts.call_key(step, call["id"])
-        if (command == receipts.opened.get("required_check") or key in receipts.requests
+        if (command in (receipts.opened.get("required_check"), receipts.opened.get("check_checkpoint_command"))
+                or key in receipts.requests
                 or key in receipts.approvals or key in receipts.effects):
             return None
         available = {
@@ -5449,6 +5456,8 @@ class ToolDispatcher:
                 **instruction_target,
             }
             required = receipts.opened.get("required_check")
+            if required is not None and step == receipts.check_checkpoint_step:
+                required = receipts.checkpoint_command
             recover_command = saved_commands_enabled(receipts.coding_rolling_policy)
             if ((recover_command or (required is not None and call["arguments"].get("command") == required))
                     and call["name"] == "run_command" and result.get("success") is True

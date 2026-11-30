@@ -69,12 +69,15 @@ from wairu.sessions.required_check import (
     INTERACTIVE_CHECKPOINT_TURN_VERSION,
     INTERACTIVE_CHECK_FINISH_TURN_VERSION,
     INTERACTIVE_REQUIRED_CHECK_TURN_VERSION,
+    INTERACTIVE_SMOKE_CHECK_TURN_VERSION,
     REQUIRED_CHECK_EVIDENCE_VERSION,
     RESERVED_CHECK_TURN_VERSIONS,
     RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
+    SMOKE_CHECK_TURN_VERSIONS,
     check_reminder_needed,
     matches_verifier_call,
     required_check_report,
+    smoke_check_report,
     valid_check_after_rounds,
     valid_check_command,
 )
@@ -633,8 +636,14 @@ class CodingReceipts(JournalWriter):
                         or not valid_check_after_rounds(body.get("check_after_rounds"), limit)):
                     raise ValueError("Invalid required-check checkpoint round")
             if "finish_after_check" in body or version in CHECK_FINISH_TURN_VERSIONS:
-                if version not in CHECK_FINISH_TURN_VERSIONS or body.get("finish_after_check") is not True:
+                if (version not in (*CHECK_FINISH_TURN_VERSIONS, *SMOKE_CHECK_TURN_VERSIONS)
+                        or body.get("finish_after_check") is not True):
                     raise ValueError("Invalid recorded finish-after-check policy")
+            if "check_checkpoint_command" in body or version in SMOKE_CHECK_TURN_VERSIONS:
+                if (version not in SMOKE_CHECK_TURN_VERSIONS
+                        or not valid_check_command(body.get("check_checkpoint_command"))
+                        or body["check_checkpoint_command"] == body.get("required_check")):
+                    raise ValueError("Invalid recorded smoke-check command")
             if version in HEADLESS_CHECK_TURN_VERSIONS:
                 version = body.get("required_check_profile_version")
                 if (
@@ -1525,7 +1534,7 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("A required-check reminder can only admit its exact verifier")
             if body["step"] == self.check_checkpoint_step and body["calls"]:
                 [call, *rest] = body["calls"]
-                if rest or not matches_verifier_call(call, self.opened["required_check"]):
+                if rest or not matches_verifier_call(call, self.checkpoint_command):
                     raise ValueError("An early verification checkpoint can only admit its exact verifier")
             if (("max_tool_rounds" in self.opened or self.opened.get("tool_limit_synthesis"))
                     and body["calls"] and body["step"] >= self.tool_round_limit):
@@ -2608,7 +2617,9 @@ class CodingReceipts(JournalWriter):
             body["required_check_profile_version"] = version
             body["required_check_evidence"] = REQUIRED_CHECK_EVIDENCE_VERSION
             if reserve_check_round:
-                if "finish_after_check" in body:
+                if "check_checkpoint_command" in body:
+                    version = INTERACTIVE_SMOKE_CHECK_TURN_VERSION
+                elif "finish_after_check" in body:
                     version = INTERACTIVE_CHECK_FINISH_TURN_VERSION
                 elif "check_after_rounds" in body:
                     version = INTERACTIVE_CHECKPOINT_TURN_VERSION
@@ -2847,9 +2858,14 @@ class CodingReceipts(JournalWriter):
     def check_checkpoint_step(self) -> int | None:
         return self.check_checkpoint["step"] if self.check_checkpoint is not None else None
 
-    def check_checkpoint_status(self) -> dict[str, int] | None:
+    @property
+    def checkpoint_command(self) -> str:
+        return self.opened.get("check_checkpoint_command") or self.opened["required_check"]
+
+    def check_checkpoint_status(self) -> dict[str, Any] | None:
         if (rounds := self.opened.get("check_after_rounds")) is not None:
-            return {"after_rounds": rounds, **(self.check_checkpoint or {})}
+            result = smoke_check_report(self)
+            return {"after_rounds": rounds, **(self.check_checkpoint or {}), **({"result": result} if result else {})}
         return None
 
     def check_checkpoint_due(self, step: object) -> bool:
