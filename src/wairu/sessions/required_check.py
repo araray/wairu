@@ -14,7 +14,11 @@ REQUIRED_CHECK_TAIL_EVIDENCE_VERSION = 2
 REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION = 3
 DEFERRED_CHECKPOINT_EVIDENCE_VERSION = 4
 POST_REJECTION_CHECK_EVIDENCE_VERSION = 5
-DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS = (DEFERRED_CHECKPOINT_EVIDENCE_VERSION, POST_REJECTION_CHECK_EVIDENCE_VERSION)
+POST_STALL_CHECK_EVIDENCE_VERSION = 6
+POST_REJECTION_CHECK_EVIDENCE_VERSIONS = (POST_REJECTION_CHECK_EVIDENCE_VERSION, POST_STALL_CHECK_EVIDENCE_VERSION)
+DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS = (
+    DEFERRED_CHECKPOINT_EVIDENCE_VERSION, *POST_REJECTION_CHECK_EVIDENCE_VERSIONS,
+)
 REQUIRED_CHECK_EVIDENCE_VERSIONS = (
     REQUIRED_CHECK_EVIDENCE_VERSION, REQUIRED_CHECK_TAIL_EVIDENCE_VERSION, REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION,
     *DEFERRED_CHECKPOINT_EVIDENCE_VERSIONS,
@@ -68,6 +72,7 @@ CHECK_REMINDER_PROMPT = (
     "The required check has no current passing result. Call run_command once with the exact command "
     "in its schema, then report the actual verification outcome. If you cannot run it, explain why."
 )
+STALL_CHECK_GUIDANCE = "The ordinary tool loop stopped. Verify the candidate left by that work."
 REJECTED_PROPOSAL_CHECK_GUIDANCE = (
     "The ordinary tool loop stopped after an invalid proposal. Verify the current candidate and report "
     "what remains unfinished even if the required check passes."
@@ -110,7 +115,7 @@ def valid_check_tail_lines(value: object) -> bool:
 
 def required_check_evidence_version(turn_version: int) -> int:
     if turn_version in RESERVED_CHECK_TURN_VERSIONS:
-        return POST_REJECTION_CHECK_EVIDENCE_VERSION
+        return POST_STALL_CHECK_EVIDENCE_VERSION
     if turn_version in CHECK_REMINDER_VERSIONS:
         return REQUIRED_CHECK_TEXT_READ_EVIDENCE_VERSION
     return REQUIRED_CHECK_EVIDENCE_VERSION
@@ -120,7 +125,7 @@ def valid_required_check_evidence(opening: dict) -> bool:
     policy = opening.get("required_check_evidence")
     if type(policy) is not int:
         return False
-    if policy == POST_REJECTION_CHECK_EVIDENCE_VERSION:
+    if policy in POST_REJECTION_CHECK_EVIDENCE_VERSIONS:
         return opening.get("version") in RESERVED_CHECK_TURN_VERSIONS
     if policy == DEFERRED_CHECKPOINT_EVIDENCE_VERSION:
         return opening.get("version") in EARLY_CHECK_TURN_VERSIONS
@@ -385,12 +390,22 @@ def check_reminder_needed(turn) -> bool:
 
 def check_follows_rejected_proposal(turn, step: int | None) -> bool:
     """Whether an exact verifier may follow this settled ordinary rejection."""
-    if (turn.opened.get("required_check_evidence") != POST_REJECTION_CHECK_EVIDENCE_VERSION
+    if (turn.opened.get("required_check_evidence") not in POST_REJECTION_CHECK_EVIDENCE_VERSIONS
             or step is None or not 1 <= step <= turn.ordinary_tool_round_limit
             or step - 1 in turn.checkpoints):
         return False
     previous = turn.steps.get(step - 1, {}).get("tool_rejection")
     return previous is not None and previous["repair"] is False
+
+
+def check_follows_tool_stall(turn, step: int | None) -> bool:
+    """Allow only the step immediately after a stopped ordinary tool round."""
+    stall = turn.tool_stall
+    return bool(
+        turn.opened.get("required_check_evidence") == POST_STALL_CHECK_EVIDENCE_VERSION
+        and stall and step == stall["step"] + 1 <= turn.ordinary_tool_round_limit
+        and stall["step"] not in turn.checkpoints
+    )
 
 
 def checkpoint_repair_prompt(turn, step: int) -> str | None:

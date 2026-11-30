@@ -79,6 +79,7 @@ from wairu.sessions.required_check import (
     RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
     SMOKE_CHECK_TURN_VERSIONS,
     check_follows_rejected_proposal,
+    check_follows_tool_stall,
     check_reminder_needed,
     matches_verifier_call,
     readiness_result_sequence,
@@ -1181,13 +1182,16 @@ class CodingReceipts(JournalWriter):
             step = body.get("step")
             previous = self.steps.get(max(self.steps, default=-1))
             after_calls = previous and previous["calls"]
+            after_stall = check_follows_tool_stall(self, step)
+            expected = {"step": step, **({"tool_stall_at": self.tool_stall["sequence"]} if after_stall else {})}
             reserved_after_calls = (
-                after_calls and step == self.ordinary_tool_round_limit < self.tool_round_limit
+                after_calls and (after_stall or step == self.ordinary_tool_round_limit < self.tool_round_limit)
                 and all(self.call_key(previous["step"], call["id"]) in self.results for call in after_calls)
             )
             if (
-                self.opened.get("version") not in CHECK_REMINDER_VERSIONS or set(body) != {"step"}
-                or self.check_reminder_step is not None or self.inflight is not None or self.closed or self.tool_stall
+                self.opened.get("version") not in CHECK_REMINDER_VERSIONS or body != expected
+                or self.check_reminder_step is not None or self.inflight is not None or self.closed
+                or (self.tool_stall and (not after_stall or type(body.get("tool_stall_at")) is not int))
                 or type(step) is not int or not 1 <= step < self.opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
                 or not previous or step != previous["step"] + 1 or (after_calls and not reserved_after_calls)
                 or (previous.get("tool_round_rejected") and not check_follows_rejected_proposal(self, step))
@@ -1567,8 +1571,10 @@ class CodingReceipts(JournalWriter):
             self.compact_sequences[step] = sequence
             self.last_preflight["compacted_feedback"] = True
         elif kind in {"attempt.settled", "attempt.reconciled"}:
-            if self.tool_stall and body["calls"]:
-                raise ValueError("A stalled coding turn cannot admit more tools")
+            if self.tool_stall and body["calls"] and (
+                self.check_reminder_step != body["step"] or not check_follows_tool_stall(self, body["step"])
+            ):
+                raise ValueError("A stalled coding turn can only admit its reserved verifier")
             if self.check_finish is not None and body["step"] >= self.check_finish["step"] and body["calls"]:
                 raise ValueError("Verification synthesis cannot admit more tools")
             if (self.check_round_reserved and body["calls"]
@@ -2858,6 +2864,11 @@ class CodingReceipts(JournalWriter):
                 or stall.get("reason", TOOL_STALLED) not in FAILURE_STALL_REASONS or self.inflight is not None
                 or stall["step"] != max(self.steps, default=-1)
                 or (self.provider_attempt or {}).get("step", -1) > stall["step"]):
+            return None
+        next_step = stall["step"] + 1
+        if check_follows_tool_stall(self, next_step) and (self.check_reminder_step == next_step or (
+            self.check_reminder_step is None and check_reminder_needed(self)
+        )):
             return None
         return stall["sequence"]
 

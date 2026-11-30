@@ -2721,6 +2721,44 @@ def test_recorded_avui_owner_explains_a_denial(workspace, monkeypatch):
     assert turn.results[turn.call_key(2, "read-instead")]["executed"] is True
 
 
+def test_recorded_avui_verifies_after_two_denials_and_owner_restart(workspace, monkeypatch):
+    import shlex
+
+    (workspace / "denied-stall-check").touch()
+    (workspace / "blocked.py").write_text('from pathlib import Path\nPath("blocked-ran").touch()\n')
+    (workspace / "verify.py").write_text('from pathlib import Path\nwith Path("checks").open("a") as out: out.write("once\\n")\n')
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    terminal = _recorded_avui_terminal(workspace, monkeypatch)
+    options = ("--require-check", command, "--reserve-check-round", "--check-tail-lines", "4", "--max-tool-rounds", "6")
+    with terminal("denied-stall.log", "--session", "owner", "--record-turns", *options) as peer:
+        peer.terminal(b"Enter sends")
+        peer.send(PROMPT.encode() + b"\r")
+        peer.terminal(b"/deny 1")
+        peer.send(b"/deny 1 The command scope is too broad.\r")
+        peer.terminal(b"/deny 2")
+        peer.send(b"/deny 2\r")
+        peer.terminal(b"/allow 3")
+        turn = _turn(workspace)
+        [pending] = turn.pending_approval_requests()
+        assert turn.tool_stall["step"] == 1 and pending["step"] == turn.check_reminder_step == 2
+        assert turn.steps[2]["calls"][0]["arguments"] == {"command": command, "output_tail_lines": 4}
+        assert not (workspace / "checks").exists()
+        peer.kill()
+    with terminal("denied-stall-resumed.log", "--resume-turn", turn.id) as peer:
+        peer.terminal(b"/allow 1")
+        turn.load()
+        assert list(turn.pending_approval_requests()) == [pending]
+        peer.send(b"/allow 1\r")
+        peer.terminal(b"Required shell check passed")
+        peer.terminal(b"two identical failed rounds")
+        peer.send(b"/quit\r")
+        assert peer.process.wait(timeout=10) == 0
+    turn.load()
+    assert turn.closed["tool_stop"] == "repeated_tool_failure"
+    assert turn.closed["required_check"]["status"] == "passed" and len(turn.effects) == 1
+    assert (workspace / "checks").read_text() == "once\n" and not (workspace / "blocked-ran").exists()
+
+
 def test_terminal_changes_the_limit_for_new_turns(workspace, monkeypatch):
     terminal = _recorded_avui_terminal(workspace, monkeypatch)
     (workspace / "one-tool-round").touch()

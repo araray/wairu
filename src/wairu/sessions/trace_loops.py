@@ -172,15 +172,22 @@ def _earlier_progress(turn, before_step):
 
 
 def _stall_resolution(db, turn, stop):
+    from wairu.sessions.required_check import check_follows_tool_stall, required_check_report
     from wairu.sessions.tool_inventory_receipts import _selected_outcome
 
+    check_step = turn.check_reminder_step
+    verification = (
+        {"step": check_step, "result": required_check_report(turn, pending=turn.closed is None)}
+        if check_follows_tool_stall(turn, check_step) else None
+    )
     starts = list(db.execute(
         "SELECT seq, json_extract(body,'$.step') AS step FROM events "
         "WHERE stream=? AND seq>? AND kind='attempt.started' ORDER BY seq DESC LIMIT ?",
         (turn.id, stop["sequence"], _RECOVERY_ROWS + 1),
     ))
     attempts = [
-        {"at": row["seq"], "step": row["step"], **_selected_outcome(db, turn.id, row["seq"], row["step"])[0]}
+        {"at": row["seq"], "step": row["step"], **_selected_outcome(db, turn.id, row["seq"], row["step"])[0],
+         **({"phase": "verification"} if verification and row["step"] == check_step else {})}
         for row in reversed(starts[:_RECOVERY_ROWS])
     ]
     closing = db.execute(
@@ -199,6 +206,7 @@ def _stall_resolution(db, turn, stop):
     else:
         state = "closed_after_model_attempt" if attempts else "closed"
     return {"state": state, "at": at, "model_attempts": attempts,
+            **({"verification": verification} if verification else {}),
             "older_attempts": len(starts) > _RECOVERY_ROWS}
 
 
@@ -272,6 +280,8 @@ def format_trace_loops(report):
 
 
 def _format_resolution(stop):
+    from wairu.sessions.required_check import required_check_summary
+
     progress, resolution = stop["earlier_progress"], stop["resolution"]
     lines = [f"Successful tool results before these rounds · {progress['count']}"]
     if len(progress["results"]) < progress["count"]:
@@ -285,9 +295,12 @@ def _format_resolution(stop):
         "paused": "Paused", "open": "Stop recorded · turn open",
     }[resolution["state"]]
     lines.append(label + (f" · receipt #{resolution['at']}" if resolution["at"] is not None else ""))
+    if check := resolution.get("verification"):
+        lines.append(f"  Reserved verification · step {check['step']} · {required_check_summary(check['result'])}")
     if resolution["older_attempts"]:
         lines.append("  Earlier synthesis attempts omitted")
     for attempt in resolution["model_attempts"]:
         receipt = f" #{attempt['outcome_sequence']}" if attempt["outcome_sequence"] is not None else ""
-        lines.append(f"  After stop · model attempt #{attempt['at']} · {attempt['outcome']}{receipt}")
+        phase = "Verification" if attempt.get("phase") == "verification" else "After stop"
+        lines.append(f"  {phase} · model attempt #{attempt['at']} · {attempt['outcome']}{receipt}")
     return lines

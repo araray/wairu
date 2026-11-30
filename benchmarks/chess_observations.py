@@ -248,10 +248,14 @@ def report_activity(frames, trace=None, starts=(), *, retention=None):
         if kind == "model.started":
             requests[turn, frame["at"]] = {"start": frame, "provider_attempts": [], "tool_calls": []}
             if stall := tool_stalls.get((turn, frame.get("tool_stall_at"))):
-                if frame["step"] == stall["stop"]["step"] + 1:
+                previous = stall.get("verification_step", stall["stop"]["step"])
+                if frame["step"] == previous + 1:
                     stall["synthesis_attempts"].append(frame["at"])
         elif kind == "tools.stalled":
             tool_stalls[turn, frame["at"]] = {"stop": frame, "synthesis_attempts": []}
+        elif kind == "check.reminder":
+            if stall := tool_stalls.get((turn, frame.get("tool_stall_at"))):
+                stall.update(verification_step=frame["step"], verification_sequence=frame["at"])
         elif kind == "tools.stall_closed":
             if stall := tool_stalls.get((turn, frame["tool_stall_at"])):
                 stall["closed_locally_at"] = frame["at"]
@@ -345,6 +349,8 @@ def _verification_steps(marks, requests, tool_calls):
             row["turn_id"] = turn
         if mark["type"] == "check.finish":
             row["result_sequence"] = mark["result_sequence"]
+        elif mark.get("tool_stall_at") is not None:
+            row["tool_stall_at"] = mark["tool_stall_at"]
         elif mark["type"] == "check.checkpoint":
             row.update({key: mark[key] for key in ("after_rounds", "ready_result_sequence") if key in mark})
         for _, request in attempts:

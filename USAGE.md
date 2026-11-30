@@ -9984,7 +9984,7 @@ and reports `status: incomplete` and `output_truncated: true`. This streaming
 option applies to plain answers without moderation or a response schema.
 
 In the Lite coding profile, two consecutive tool rounds with the same
-arguments and failures stop further tool calls for that turn. JSONL shows a
+arguments and failures stop ordinary tool calls for that turn. JSONL shows a
 `tools.stalled` receipt for recorded turns and a final `status: stalled`.
 The result has `tool_stop: repeated_tool_failure` and the process exits with
 code 6. Reopening a closed turn returns the same outcome.
@@ -9996,6 +9996,14 @@ incomplete. To request a final model synthesis for new turns, set
 For a failed shell command with output saved to disk, Wairu compares the
 digests of the complete stdout or stderr it retained. Output retained only
 in part cannot establish a repeated failure.
+
+When `--reserve-check-round` or `/verify reserve` is active and the current
+candidate still needs verification, Lite uses the next round for the exact
+required command. The command goes through its normal approval. The
+reservation takes precedence over local stall closure, and the turn retains
+its stall status after the check. `turn watch` links the verifier request to
+the original stop. `trace loops` shows the verifier verdict beside the
+recorded stall.
 
 Two consecutive rounds can also stop with
 `tool_stop: repeated_mixed_tool_round`. This happens when the failures

@@ -32,6 +32,7 @@ class ToolStallFrames:
     def __init__(self):
         self.rounds = deque(maxlen=_MAX_ROUNDS)
         self.closed_by = None
+        self.verification_step = None
 
     def proposal(self, step, at, attempt_at, call_count):
         if call_count:
@@ -63,6 +64,10 @@ class ToolStallFrames:
         }
 
     def synthesis(self, step):
-        if self.closed_by and step == self.closed_by[0] + 1:
+        if self.closed_by and step == (self.verification_step or self.closed_by[0]) + 1:
             return {"tool_stall_at": self.closed_by[1]}
         return {}
+
+    def verification(self, step, stop_at):
+        if self.closed_by == (step - 1, stop_at):
+            self.verification_step = step

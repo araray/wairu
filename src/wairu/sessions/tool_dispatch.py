@@ -2868,7 +2868,9 @@ class ToolDispatcher:
             REJECTED_PROPOSAL_CHECK_GUIDANCE,
             REQUIRED_CHECK_EVIDENCE_VERSIONS,
             SMOKE_CHECK_FEEDBACK,
+            STALL_CHECK_GUIDANCE,
             check_follows_rejected_proposal,
+            check_follows_tool_stall,
             check_reminder_needed,
             checkpoint_repair_prompt,
             readiness_guidance,
@@ -3490,7 +3492,9 @@ class ToolDispatcher:
                 exclusive = {*exclusive, "run_command"}
             if check_finish_step is not None and _round >= check_finish_step:
                 llmcore_tools = None
-            if tool_stall and _round > tool_stall["step"]:
+            if tool_stall and _round > tool_stall["step"] and not (
+                _round == check_step and check_follows_tool_stall(receipts, _round)
+            ):
                 llmcore_tools = None
             if repair_step is not None and _round >= repair_step:
                 llmcore_tools = None
@@ -4038,10 +4042,13 @@ class ToolDispatcher:
             if reserves_check and tool_stall is None and (finish := receipts.check_finish_candidate(_round + 1)):
                 await receipts.add("check.finish", str(_round + 1), **finish)
                 check_finish_step = finish["step"]
-            if (reserves_check and _round + 1 == ordinary_round_limit and check_step is None
-                    and tool_stall is None and check_reminder_needed(receipts)):
-                check_step = ordinary_round_limit
-                await receipts.add("check.reminder", str(check_step), step=check_step)
+            if reserves_check and check_step is None:
+                next_step = _round + 1
+                after_stall = check_follows_tool_stall(receipts, next_step)
+                if (after_stall or (tool_stall is None and next_step == ordinary_round_limit)) and check_reminder_needed(receipts):
+                    check_step = next_step
+                    linkage = {"tool_stall_at": receipts.tool_stall["sequence"]} if after_stall else {}
+                    await receipts.add("check.reminder", str(check_step), step=check_step, **linkage)
 
             if checkpoint_round:
                 llmcore_tools, exclusive = ordinary_tools, ordinary_exclusive
@@ -4101,12 +4108,14 @@ class ToolDispatcher:
                     prepare_reads, worker_inbox, self._session_id, request_id, round_results, feedback_messages[1:]
                 )
             continuation = self._continuation
-            if tool_stall:
+            if _round + 1 == check_step:
+                continuation = CHECK_REMINDER_PROMPT
+                if tool_stall:
+                    continuation += f"\n\n{STALL_CHECK_GUIDANCE}"
+            elif tool_stall:
                 continuation = TOOL_STALL_CONTINUATIONS[tool_stall.get("reason", TOOL_STALLED)]
             elif _round + 1 == check_finish_step:
                 continuation = CHECK_FINISH_PROMPT
-            elif _round + 1 == check_step:
-                continuation = CHECK_REMINDER_PROMPT
             elif check_reminder_enabled and _round + 1 in receipts.checkpoints:
                 continuation = CHECKPOINT_PROMPT
             elif limit_reached:

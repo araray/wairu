@@ -458,6 +458,28 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     }]
                 return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
+        if (workspace / "denied-stall-check").is_file():
+            step = len(feedback)
+            python = shlex.quote(sys.executable)
+            if step < 2:
+                if feedback:
+                    assert "The command scope is too broad." in feedback[0].content
+                arguments = {"command": f"{python} blocked.py"}
+            elif step == 2:
+                assert "denied" in feedback[0].content.lower() and "denied" in feedback[1].content.lower()
+                [verifier] = tools
+                properties = verifier.parameters["properties"]
+                command = f"{python} verify.py"
+                assert verifier.name == "run_command" and properties["command"]["enum"] == [command]
+                assert properties["output_tail_lines"]["enum"] == [4] and "ordinary tool loop stopped" in context[-1].content
+                arguments = {"command": command, "output_tail_lines": 4}
+            else:
+                assert step == 3 and not tools and "Exit code: 0" in feedback[-1].content
+                return {"message": {"role": "assistant", "content": "Verified the stopped candidate."}}
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": f"stop-check-{step}", "type": "function",
+                "function": {"name": "run_command", "arguments": json.dumps(arguments)},
+            }]}}
         if source_advice is not None:
             cat = source_advice.startswith("cat-")
             command = "cat answer.py support.txt" if cat else "sed -n '1p' answer.py"
@@ -819,6 +841,24 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                 assert [row.tool_call_id for row in feedback] == ["read-0", "read-1", "read-2"]
                 assert "value = 1" in feedback[2].content
                 return {"message": {"role": "assistant", "content": "Found the file."}}
+            if repeat_case.startswith("verify-stop"):
+                assert [row.tool_call_id for row in feedback[:2]] == ["read-0", "read-1"]
+                assert feedback[0].content == feedback[1].content and "missing.py" in feedback[0].content
+                if len(feedback) == 2:
+                    [verifier] = tools
+                    command = f"{shlex.quote(sys.executable)} verify.py"
+                    assert verifier.name == "run_command"
+                    assert verifier.parameters["properties"]["command"]["enum"] == [command]
+                    assert "The ordinary tool loop stopped." in context[-1].content
+                    if repeat_case == "verify-stop-wrong":
+                        command += " extra"
+                    return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "after-stop", "type": "function",
+                        "function": {"name": "run_command", "arguments": json.dumps({"command": command})},
+                    }]}}
+                assert not tools and feedback[-1].tool_call_id == "after-stop"
+                assert "The last two tool rounds failed in the same way." in context[-1].content
+                return {"message": {"role": "assistant", "content": "Checked the stopped candidate."}}
             assert [row.tool_call_id for row in feedback] == ["read-0", "read-1"]
             assert feedback[0].content == feedback[1].content and "missing.py" in feedback[0].content
             assert not tools
@@ -1320,6 +1360,11 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         from wairu.cli.commands import print_cmd
 
         print_cmd.required_check_evidence_version = lambda _: 1
+    if (workspace / "pre-stall-check-evidence").exists():
+        from wairu.cli.commands import print_cmd
+        from wairu.sessions.required_check import POST_REJECTION_CHECK_EVIDENCE_VERSION
+
+        print_cmd.required_check_evidence_version = lambda _: POST_REJECTION_CHECK_EVIDENCE_VERSION
     early_check = workspace / "early-check"
     if early_check.exists() and early_check.read_text() == "deferred-legacy":
         from wairu.cli.commands import print_cmd
@@ -1655,6 +1700,69 @@ print_cmd._create_llmcore = unexpected_provider
     code, replay, _ = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 6 and replay == payload
     assert (workspace / "requests").read_text().splitlines() == ["request"] * request_count
+
+
+@pytest.mark.parametrize(("case", "cut", "status"), [
+    ("verify-stop", "before-tool-stall", "passed"),
+    ("verify-stop", "tools.stalled", "passed"),
+    ("verify-stop-failed", "check-result", "failed"),
+    ("verify-stop-wrong", "check-reminder", "missing"),
+    ("verify-stop-legacy", "tools.stalled", "missing"),
+])
+def test_stalled_turn_recovers_only_its_reserved_verifier(workspace, monkeypatch, case, cut, status):
+    from benchmarks.chess_observations import report_activity
+    from wairu.cli.headless_jsonl import CodingFrames
+    from wairu.cli.turn_watch import format_watch_record, watch_turn
+    from wairu.sessions.trace_loops import inspect_trace_loops
+
+    (workspace / "repeat-failure").write_text(case)
+    if case == "verify-stop-legacy":
+        (workspace / "pre-stall-check-evidence").touch()
+    script = 'from pathlib import Path\nwith Path("checks").open("a") as out: out.write("once\\n")\n'
+    (workspace / "verify.py").write_text(script + ("raise SystemExit(6)\n" if status == "failed" else ""))
+    rounds = 3 if status == "failed" else 5
+    options = ("--require-check", f"{shlex.quote(sys.executable)} verify.py", "--reserve-check-round",
+               "--max-tool-rounds", str(rounds))
+    turn = interrupted(workspace, cut, launch_options=options)
+    assert (workspace / "checks").exists() is (cut == "check-result")
+    if cut == "tools.stalled" and case != "verify-stop-legacy":
+        assert turn.local_stall_at is None and turn.check_reminder_step is None
+    code, result, error = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 6 and result["tool_stop"] == "repeated_tool_failure", (result, error)
+    assert result["required_check"]["status"] == status
+    turn.load()
+    assert turn.tool_stall["step"] == 1
+    executed = status != "missing"
+    assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines"] * 2 + (["run_command"] if executed else [])
+    if executed:
+        assert (workspace / "checks").read_text() == "once\n"
+    if case == "verify-stop-legacy":
+        assert result["local_tool_stop_at"] == turn.tool_stall["sequence"]
+        assert turn.check_reminder_step is None
+    else:
+        assert turn.check_reminder_step == 2 and "local_tool_stop_at" not in result
+        frames = []
+        projection = CodingFrames(lambda kind, **fields: frames.append({"type": kind, **fields}))
+        for row in turn.journal.replay(str(workspace), "coding", turn.id):
+            projection.receipt(row["kind"], row["body"], row["seq"])
+        activity = report_activity(frames)
+        [stall] = activity["tool_stalls"]
+        [check] = activity["verification_steps"]
+        assert check["step"] == stall["verification_step"] == 2
+        assert check["tool_stall_at"] == turn.tool_stall["sequence"]
+        synthesis = [row["start"]["at"] for row in activity["model_requests"] if row["start"]["step"] == 3]
+        assert len(synthesis) == int(executed) and stall["synthesis_attempts"] == synthesis
+        watched = []
+        watch_turn(turn.journal, str(workspace), turn.id, watched.append, once=True)
+        reminder = next(row for row in watched if row.get("sequence") == check["sequence"])
+        assert "verification after tool stop" in format_watch_record(reminder)
+        with monkeypatch.context() as local:
+            local.chdir(workspace)
+            local.setattr("wairu.sessions.trace_loops.default_journal", lambda: turn.journal)
+            traced = inspect_trace_loops(turn_id=turn.id)["stop"]["resolution"]
+            assert traced["verification"]["result"] == result["required_check"]
+            assert traced["model_attempts"][0]["phase"] == "verification"
+    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
 
 
 def test_committed_stall_delivers_a_correction_queued_before_closure(workspace):

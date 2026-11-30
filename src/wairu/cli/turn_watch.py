@@ -375,7 +375,10 @@ def format_watch_record(record):
             if rounds := event["rounds"]:
                 label += " · proposals " + ", ".join(f"#{round_['proposal_at']}" for round_ in rounds)
         if stall := event.get("tool_stall_at"):
-            disposition = "closed locally after tool stop" if event["type"] == "tools.stall_closed" else "synthesis after tool stop"
+            disposition = {
+                "tools.stall_closed": "closed locally after tool stop",
+                "check.reminder": "verification after tool stop",
+            }.get(event["type"], "synthesis after tool stop")
             label += f" · {disposition} #{stall}"
         if event.get("exit_code") is not None:
             label += f" · exit {event['exit_code']}"
