@@ -72,6 +72,7 @@ from wairu.sessions.reference_dirs import read_reference_dirs
 from wairu.sessions.required_check import (
     RequiredCheckOverride,
     RequiredCheckSelection,
+    check_after_rounds_from_config,
     read_workspace_check_selection,
     required_check_failed,
     required_check_report,
@@ -1161,8 +1162,8 @@ class REPLSession:
         elif action in {"reserve", "unreserve"}:
             if not (selection := self._required_check_selection):
                 raise ValueError("Set a shell command with /verify COMMAND first.")
-            if action == "reserve" and self.tool_round_limit < 2:
-                raise ValueError("A reserved check needs at least two tool rounds. Use /tools limit to raise the cap.")
+            if action == "reserve":
+                self._verification_checkpoint(self.tool_round_limit)
             self._required_check_selection = self._required_check_override = replace(
                 selection, reserve_round=action == "reserve",
             )
@@ -1522,7 +1523,7 @@ class REPLSession:
         config = self._config if config is None else config
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
-            frozen_keys = {"max_tool_rounds", "max_output_tokens"}
+            frozen_keys = {"max_tool_rounds", "max_output_tokens", "check_after_rounds"}
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
             if isinstance(protocol, dict) and frozen_keys.intersection(protocol):
@@ -1866,6 +1867,7 @@ class REPLSession:
         from wairu.sessions.automatic_compaction import compaction_policy
         from wairu.sessions.coding_receipts import EDITOR_HANDOFF_VERSION
         from wairu.sessions.headless_compaction import interactive_compaction_policy
+        from wairu.sessions.headless_prompt import CHECK_SPELL, CHECKPOINT_SPELL
         from wairu.sessions.memory_recall import bind_recall
 
         receipts = CodingReceipts(
@@ -1887,14 +1889,16 @@ class REPLSession:
             max_tool_rounds = self.tool_round_limit
             if self.required_check is not None and not planning:
                 if self.reserve_check_round:
-                    if max_tool_rounds < 2:
-                        raise UnsettledTurn(
-                            "invalid_tool_round_limit", "A reserved check needs at least two tool rounds. "
-                            "Use /tools limit to raise the cap or /verify unreserve.",
-                        )
+                    try:
+                        checkpoint = self._verification_checkpoint(max_tool_rounds)
+                    except ValueError as exc:
+                        raise UnsettledTurn("invalid_tool_round_limit", str(exc)) from exc
+                    if checkpoint is not None:
+                        response_fields["check_after_rounds"] = checkpoint
                     response_fields["reserve_check_round"] = True
                 runtime = self._require_grimoire_runtime()
-                system_prompt += "\n\n" + runtime.render("wairu/headless/required_check", command=json.dumps(self.required_check))
+                check_spell = CHECKPOINT_SPELL if "check_after_rounds" in response_fields else CHECK_SPELL
+                system_prompt += "\n\n" + runtime.render(check_spell, command=json.dumps(self.required_check))
                 response_fields["required_check"] = self.required_check
             if planning and not self._tool_dispatcher.supports_planning():
                 raise UnsettledTurn(
@@ -3769,11 +3773,16 @@ class REPLSession:
     def set_tool_round_limit(self, limit: int | None) -> None:
         settings = self._wairu_config_section("protocol") if limit is None else {"max_tool_rounds": limit}
         rounds = max_tool_rounds_from_config(settings)
-        if self.reserve_check_round and rounds < 2:
-            raise ValueError("A reserved check needs at least two tool rounds. Use /verify unreserve first.")
+        if self.reserve_check_round:
+            self._verification_checkpoint(rounds)
         self._tool_round_limit = limit
         if self._tool_dispatcher is not None:
             self._tool_dispatcher.max_tool_rounds = rounds
+
+    def _verification_checkpoint(self, rounds: int) -> int | None:
+        if rounds < 2:
+            raise ValueError("A reserved check needs at least two tool rounds. Use /tools limit to raise the cap or /verify unreserve.")
+        return check_after_rounds_from_config(self._wairu_config_section("protocol"), rounds)
 
     def draft_editor_command(self):
         return self._wairu_config_section("editor").get("command")

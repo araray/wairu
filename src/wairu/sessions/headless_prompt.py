@@ -24,17 +24,19 @@ HEADLESS_PROMPT_EVENT = "prompt.headless_admitted"
 BASE_SPELL = "wairu/headless/system"
 CONTINUATION_SPELL = "wairu/turn/continuation_direct_answer"
 CHECK_SPELL = "wairu/headless/required_check"
+CHECKPOINT_SPELL = "wairu/headless/required_check_checkpoint"
 SCHEMA_SPELL = "wairu/headless/response_schema"
 REPAIR_SPELL = "wairu/headless/response_repair"
 
 
-def capture_headless_prompt(runtime, tools_text, command, schema, *, recall=None):
+def capture_headless_prompt(runtime, tools_text, command, schema, *, recall=None, checkpoint=False):
     spells = {
         "base": runtime.capture_spell(BASE_SPELL, system=True),
         "continuation": runtime.capture_spell(CONTINUATION_SPELL),
     }
     if command is not None:
-        spells["check"] = runtime.capture_spell(CHECK_SPELL, command=json.dumps(command))
+        spell = CHECKPOINT_SPELL if checkpoint else CHECK_SPELL
+        spells["check"] = runtime.capture_spell(spell, command=json.dumps(command))
     if schema is not None:
         spells["schema"] = runtime.capture_spell(SCHEMA_SPELL, schema=schema.text)
         spells["repair"] = runtime.capture_spell(REPAIR_SPELL)

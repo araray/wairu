@@ -9820,6 +9820,25 @@ resume. The `required_check` result includes `ordinary_round_limit` for
 these turns. Headless JSONL and `wairu turn watch` report `check.reminder`
 when Wairu requests the check.
 
+To leave room for repairs within the same turn, configure an early check.
+This applies when a new recorded Lite turn has a selected verifier and a
+reserved final round, including interactive turns using `/verify reserve`.
+
+```toml
+[wairu.protocol]
+max_tool_rounds = 5
+check_after_rounds = 2
+```
+
+After two settled tool rounds, Wairu requests the exact verifier if its
+result is missing or stale. The checkpoint uses one of the existing tool
+rounds and follows normal approval rules. Wairu restores the regular tools
+for repair and keeps the final reserved round for any necessary recheck.
+The setting must leave room for the checkpoint, an ordinary repair round,
+and final verification. A resumed turn uses its recorded setting.
+`wairu turn usage ID --json` shows `check_checkpoint`, and JSONL records
+`check.checkpoint` when Wairu requests the early check.
+
 ### Require a JSON Schema for the answer
 
 ```sh

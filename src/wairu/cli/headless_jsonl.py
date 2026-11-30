@@ -417,7 +417,7 @@ class CodingFrames:
             self.emit("tools.stall_closed", tool_stall_at=body["local_tool_stop_at"], **origin)
         elif kind == "response.repair_requested":
             self.emit(kind, step=body["step"], reason=body["reason"], **origin)
-        elif kind == "check.reminder":
+        elif kind in {"check.checkpoint", "check.reminder"}:
             self.emit(kind, step=body["step"], **origin)
         elif kind == "attempt.started":
             self._request_starts[body["step"]] = at

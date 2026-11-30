@@ -16,6 +16,7 @@ _BOUNDARIES = """
 PROTECTED_ADMISSIONS = frozenset({
     "attempt.started", "attempt.owner_retry", "attempt.capacity_retry", "attempt.undispatched_retry",
     "attempt.throttled_retry",
+    "check.checkpoint",
     "effect.started", "feedback.offloaded", "session_hook.started",
     HEADLESS_PROMPT_EVENT, HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED,
     INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED,

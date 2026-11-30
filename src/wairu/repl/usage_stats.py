@@ -699,6 +699,8 @@ def _read_recorded_provider_state(journal, workspace, parent, turn_id):
         rows = _turn_spending_rows(turn.budget_id, snapshot.get("spending"))
         if check := snapshot.get("required_check"):
             rows.append(("Required shell check", required_check_summary(check)))
+        if checkpoint := snapshot.get("check_checkpoint"):
+            rows.append(_checkpoint_row(checkpoint))
         if route := snapshot.get("recorded_route"):
             rows.insert(0, recorded_route_row(route))
         counts = model_request_counts(db, turn, snapshot)
@@ -1421,12 +1423,27 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
     rows.extend(_turn_spending_rows(report["budget_id"], report["spending"]))
     if parent:
         rows.extend(await asyncio.to_thread(_turn_swarm_rows, workspace, parent, report["turn_id"]))
+    checkpoint = report.get("check_checkpoint")
     if check := report.get("required_check"):
         summary = required_check_summary(check)
         if (ordinary := check.get("ordinary_round_limit")) is not None:
-            summary += f" · {ordinary} ordinary + 1 reserved round"
+            if checkpoint and "step" in checkpoint:
+                summary += f" · {ordinary - 1} ordinary + 1 early check + 1 reserved round"
+            else:
+                summary += f" · {ordinary} ordinary + 1 reserved round"
         rows.append(("Required shell check", summary))
+    if checkpoint:
+        rows.append(_checkpoint_row(checkpoint))
     return rows
+
+
+def _checkpoint_row(checkpoint):
+    summary = f"after {checkpoint['after_rounds']} tool rounds"
+    if sequence := checkpoint.get("sequence"):
+        summary += f" · requested at journal #{sequence}"
+    else:
+        summary += " · no request recorded"
+    return "Early verification", summary
 
 
 def _recorded_activity_rows(report) -> Rows:

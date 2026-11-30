@@ -93,6 +93,7 @@ _CODING_LABELS = {
     "attempt.settled": "Model response settled",
     "attempt.reconciled": "Saved model response adopted",
     "check.reminder": "Required shell check requested",
+    "check.checkpoint": "Early verification checkpoint requested",
     "feedback.compacted": "Feedback compacted",
     "feedback.offloaded": "Shell feedback offloaded",
     "context.pressure": "History compaction decision",

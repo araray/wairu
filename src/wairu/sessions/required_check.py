@@ -12,9 +12,19 @@ REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
 RESERVED_HEADLESS_CHECK_TURN_VERSION = 34
 RESERVED_INTERACTIVE_CHECK_TURN_VERSION = 35
-RESERVED_CHECK_TURN_VERSIONS = (RESERVED_HEADLESS_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION)
-HEADLESS_CHECK_TURN_VERSIONS = (27, 29, REQUIRED_CHECK_TURN_VERSION, RESERVED_HEADLESS_CHECK_TURN_VERSION)
-INTERACTIVE_CHECK_TURN_VERSIONS = (28, 30, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION)
+HEADLESS_CHECKPOINT_TURN_VERSION = 36
+INTERACTIVE_CHECKPOINT_TURN_VERSION = 37
+CHECKPOINT_TURN_VERSIONS = (HEADLESS_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECKPOINT_TURN_VERSION)
+RESERVED_CHECK_TURN_VERSIONS = (
+    RESERVED_HEADLESS_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION, *CHECKPOINT_TURN_VERSIONS,
+)
+HEADLESS_CHECK_TURN_VERSIONS = (
+    27, 29, REQUIRED_CHECK_TURN_VERSION, RESERVED_HEADLESS_CHECK_TURN_VERSION, HEADLESS_CHECKPOINT_TURN_VERSION,
+)
+INTERACTIVE_CHECK_TURN_VERSIONS = (
+    28, 30, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
+    INTERACTIVE_CHECKPOINT_TURN_VERSION,
+)
 CHECK_REMINDER_VERSIONS = (
     REQUIRED_CHECK_TURN_VERSION, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, *RESERVED_CHECK_TURN_VERSIONS,
 )
@@ -22,6 +32,11 @@ CHECK_REMINDER_PROMPT = (
     "The required check has no current passing result. Call run_command once with the exact command "
     "in its schema, then report the actual verification outcome. If you cannot run it, explain why."
 )
+CHECKPOINT_PROMPT = (
+    "Run the early verification checkpoint now. Call run_command once with the exact command in its schema. "
+    "After seeing the result, continue working on the task."
+)
+CHECKPOINT_NO_RESULT_PROMPT = "The early verification checkpoint produced no shell result. Continue the task."
 _WORKSPACE_CHECK = "workspace-required-check"
 
 
@@ -36,6 +51,22 @@ RequiredCheckOverride = RequiredCheckSelection | str | Literal[False] | None
 
 def valid_check_command(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip()) and "\0" not in value and len(value) <= 8192
+
+
+def valid_check_after_rounds(value: object, tool_round_limit: int) -> bool:
+    return type(value) is int and 1 <= value <= tool_round_limit - 3
+
+
+def check_after_rounds_from_config(protocol: object, tool_round_limit: int) -> int | None:
+    if not isinstance(protocol, dict) or "check_after_rounds" not in protocol:
+        return None
+    value = protocol["check_after_rounds"]
+    if not valid_check_after_rounds(value, tool_round_limit):
+        raise ValueError(
+            "[wairu.protocol] check_after_rounds must be a positive integer and leave three tool slots "
+            "for the early check, ordinary repair and final check."
+        )
+    return value
 
 
 def _workspace_check_row(db, workspace, stream):

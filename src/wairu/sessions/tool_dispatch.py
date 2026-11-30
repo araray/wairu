@@ -2620,7 +2620,13 @@ class ToolDispatcher:
             A :class:`ToolTurnResult`.
         """
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
-        from wairu.sessions.required_check import CHECK_REMINDER_PROMPT, CHECK_REMINDER_VERSIONS, check_reminder_needed
+        from wairu.sessions.required_check import (
+            CHECK_REMINDER_PROMPT,
+            CHECK_REMINDER_VERSIONS,
+            CHECKPOINT_NO_RESULT_PROMPT,
+            CHECKPOINT_PROMPT,
+            check_reminder_needed,
+        )
 
         check_reminder_enabled = bool(
             self.coding_loop and receipts and receipts.opened.get("version") in CHECK_REMINDER_VERSIONS
@@ -3210,15 +3216,18 @@ class ToolDispatcher:
         check_step = receipts.check_reminder_step if check_reminder_enabled else None
         for _round in range(start, round_limit):
             input_changed = False
+            checkpoint_round = check_reminder_enabled and _round == receipts.check_checkpoint_step
+            verifier_round = checkpoint_round or _round == check_step
             if check_step is not None and _round >= check_step:
                 llmcore_tools = None
-                if _round == check_step:
-                    if check_tool is None or not self._is_tool_allowed("run_command"):
-                        raise UnsettledTurn("contract_changed", "The recorded verifier tool is no longer available")
-                    llmcore_tools = [check_tool]
-                    if not receipts.steps[_round - 1]["calls"]:
-                        request_text, request_options = CHECK_REMINDER_PROMPT, {}
-                    exclusive = {*exclusive, "run_command"}
+            ordinary_tools, ordinary_exclusive = llmcore_tools, exclusive
+            if verifier_round:
+                if check_tool is None or not self._is_tool_allowed("run_command"):
+                    raise UnsettledTurn("contract_changed", "The recorded verifier tool is no longer available")
+                llmcore_tools = [check_tool]
+                if not receipts.steps[_round - 1]["calls"]:
+                    request_text, request_options = CHECK_REMINDER_PROMPT, {}
+                exclusive = {*exclusive, "run_command"}
             if tool_stall and _round > tool_stall["step"]:
                 llmcore_tools = None
             if repair_step is not None and _round >= repair_step:
@@ -3287,7 +3296,7 @@ class ToolDispatcher:
                 self._observe_result_ids = tuple(pending_reads)
                 provisional_check = (check_tool is not None and check_step is None and bool(llmcore_tools)
                                      and _round + 1 < max_tool_rounds and check_reminder_needed(receipts))
-                self._suppress_model_text = (tool_stall is not None or response_schema is not None
+                self._suppress_model_text = (tool_stall is not None or response_schema is not None or checkpoint_round
                                              or _round == redraft_step or provisional_check)
                 if repair_tools and llmcore_tools:
                     self._tool_proposal_validator = partial(
@@ -3370,7 +3379,7 @@ class ToolDispatcher:
                 rejection = metadata.get(_TOOL_PROPOSAL_REJECTION)
                 if rejection in ("malformed", "rejected"):
                     tool_rejection = {"reason": rejection, "repair": (
-                        _round != check_step and not repaired_tool_proposal and _round + 1 < ordinary_round_limit
+                        not verifier_round and not repaired_tool_proposal and _round + 1 < ordinary_round_limit
                     )}
                     response_text = "Tool round rejected before execution."
                     issue = metadata.get(_TOOL_PROPOSAL_ISSUE)
@@ -3439,7 +3448,7 @@ class ToolDispatcher:
                     tool_calls = []
                     rejected_round = True
                     if strict and host_validation_policy:
-                        repair = (_round != check_step and repair_flat_proposal
+                        repair = (not verifier_round and repair_flat_proposal
                                   and not repaired_tool_proposal and _round + 1 < ordinary_round_limit)
                         tool_rejection = {"reason": HOST_TOOL_REJECTION, "repair": repair}
                         if diagnose_proposals and isinstance(exc, _ToolProposalError) and valid_tool_proposal_issue(exc.issue):
@@ -3452,10 +3461,11 @@ class ToolDispatcher:
             redraft = final_redraft_prompt(
                 candidate, output_redraft=output_redraft, empty_limit=empty_limit, worker_signal=worker_signal,
             )
-            needs_check = (check_tool is not None and check_step in (None, _round + 1) and not tool_calls
+            needs_check = (check_tool is not None and not checkpoint_round
+                           and check_step in (None, _round + 1) and not tool_calls
                            and not rejected_round and not tool_stall and not redraft and not tool_rejection
                            and llmcore_tools and _round + 1 < max_tool_rounds and check_reminder_needed(receipts))
-            if saved_answer_only and (tool_calls or rejected_round or tool_rejection or redraft or needs_check):
+            if saved_answer_only and (tool_calls or rejected_round or tool_rejection or redraft or needs_check or checkpoint_round):
                 raise SavedAnswerNeedsReview
             tool_route = None
             if tool_calls:
@@ -3527,9 +3537,10 @@ class ToolDispatcher:
                     binding["worker_usage"] = worker_turn.usage_record(reply.usage)
                 if saved:
                     binding.update(attempt_sequence=recovered[0]["sequence"], assistant_id=saved.assistant.id)
-                elif (tool_calls or tool_rejection or steering_enabled or response_schema or redraft or needs_check) and reply is None:
+                elif (tool_calls or tool_rejection or steering_enabled or response_schema or redraft or needs_check
+                      or checkpoint_round) and reply is None:
                     history = await self._history_digest()
-                if receipts.interactive and not tool_calls and not rejected_round:
+                if receipts.interactive and not tool_calls and not rejected_round and not checkpoint_round:
                     from wairu.sessions.session_forks import capture_fork_boundary
 
                     boundary = await capture_fork_boundary(
@@ -3552,7 +3563,7 @@ class ToolDispatcher:
                         )} if worker_turn else {}),
                         runtime=runtime_digest,
                         history=history if (tool_calls or tool_rejection or worker_turn or steering_enabled
-                                            or response_schema or redraft or needs_check) else None,
+                                            or response_schema or redraft or needs_check or checkpoint_round) else None,
                         **({"tool_round_rejected": True} if rejected_round and (steering_enabled or tool_rejection) else {}),
                         **({"tool_rejection": tool_rejection} if tool_rejection else {}),
                         **({"unexpected_response_tool_call": True} if unexpected_response_call else {}),
@@ -3581,6 +3592,11 @@ class ToolDispatcher:
                         await self._emit_token(response_text)
             if not tool_calls:
                 recent_reads.clear()
+                if checkpoint_round and not rejected_round and not tool_rejection:
+                    llmcore_tools = [tool for tool in ordinary_tools or () if self._is_tool_allowed(tool.name)] or None
+                    exclusive = ordinary_exclusive
+                    request_text, request_options = CHECKPOINT_NO_RESULT_PROMPT, {}
+                    continue
                 if needs_check:
                     if check_step is None:
                         check_step = _round + 1
@@ -3727,10 +3743,15 @@ class ToolDispatcher:
             ):
                 break
 
+            if reserves_check and tool_stall is None and receipts.check_checkpoint_due(_round + 1):
+                await receipts.add("check.checkpoint", str(_round + 1), step=_round + 1)
             if (reserves_check and _round + 1 == ordinary_round_limit and check_step is None
                     and tool_stall is None and check_reminder_needed(receipts)):
                 check_step = ordinary_round_limit
                 await receipts.add("check.reminder", str(check_step), step=check_step)
+
+            if checkpoint_round:
+                llmcore_tools, exclusive = ordinary_tools, ordinary_exclusive
 
             # The legacy profile reserves feedback for the answer. A coding
             # turn can take dependent steps until its last execution round.
@@ -3790,6 +3811,8 @@ class ToolDispatcher:
                 continuation = TOOL_STALL_CONTINUATIONS[tool_stall.get("reason", TOOL_STALLED)]
             elif _round + 1 == check_step:
                 continuation = CHECK_REMINDER_PROMPT
+            elif check_reminder_enabled and _round + 1 == receipts.check_checkpoint_step:
+                continuation = CHECKPOINT_PROMPT
             elif limit_reached:
                 continuation = TOOL_LIMIT_SYNTHESIS
                 if worker_signal:
@@ -4537,6 +4560,7 @@ class ToolDispatcher:
         continuation = bool(previous and not previous["calls"] and (
             receipts.steering_enabled or receipts.is_response_repair(step) or receipts.is_final_redraft(step)
             or step == receipts.check_reminder_step
+            or step - 1 == receipts.check_checkpoint_step
             or previous.get("tool_rejection", {}).get("repair")
         ))
         if not self._can_pin_provider_input(receipts) or (

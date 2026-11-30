@@ -230,6 +230,10 @@ tool_loop = "coding"
 # Cap tool-capable steps per new Lite turn. Set 0 for replies without tools.
 # max_tool_rounds = 5
 
+# With a reserved required shell check, request an early check after this
+# many tool rounds. Leave three slots for the checkpoint, repair, and final check.
+# check_after_rounds = 2
+
 # Set the requested output-token limit for each model call in a new,
 # unbudgeted recorded Lite turn. Guarded runs use the selected budget's limit.
 # max_output_tokens = 8192
