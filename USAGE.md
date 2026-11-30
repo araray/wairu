@@ -3418,6 +3418,14 @@ across each file's hits. To reread a grouped hit, pass `read_defaults` to
 `column_offset`. With `view="lines"`, each flat hit carries its own
 `next_read` object. If the file has changed, run the search again.
 
+Set `before` and `after` from 0 to 24 to get numbered context in the same
+`grep` call. Grouped results put surrounding lines under the file's
+`context` and emit each line once per page. The flat view attaches
+context to each match. A context line shows up to 200 characters and
+marks a clipped preview with `truncated`. Use `read_file_lines` with the
+same revision for a longer range. `next_search` carries the selected
+context bounds.
+
 `glob` searches recursively for a basename pattern such as `*.py`, and
 `src/*.py` stays at one level. Directory searches include hidden and ignored
 files and skip VCS metadata and symbolic links. `truncated` reports omitted

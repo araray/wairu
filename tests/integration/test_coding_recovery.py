@@ -189,7 +189,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     reader_version = historic_reader.read_text() if historic_reader.exists() else None
     if crash and reader_version is not None:
         install_historic_reader(reader_version)
-    if crash and search_version is not None:
+    if crash and search_version is not None and search_version != "context":
         from wairu.plugins.builtin.files import FilesPlugin
 
         get_tools = FilesPlugin.get_tools
@@ -199,10 +199,15 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
             "flat": tool_dispatch._catalog_before_grouped_grep,
             "paged": tool_dispatch._catalog_before_search_ignores,
             "unpaged": tool_dispatch._catalog_before_search_pages,
-        }[search_version]
-        if search_version != "pre-dependencies":
+        }.get(search_version)
+        if search_version not in {"pre-context", "pre-dependencies"}:
             tool_dispatch._with_grouped_grep_default = lambda tool: tool
-        FilesPlugin.get_tools = lambda self: restore(tool_dispatch._catalog_before_tail_reads(get_tools(self)))
+
+        def historic_tools(self):
+            definitions = tool_dispatch._catalog_before_grep_context(get_tools(self))
+            return definitions if restore is None else restore(tool_dispatch._catalog_before_tail_reads(definitions))
+
+        FilesPlugin.get_tools = historic_tools
     get_context_window = MemoryManager._get_precise_context_length
     spill_fixture = (workspace / "feedback-spill").exists()
     reject_compact = (workspace / "reject-compact").exists()
@@ -345,12 +350,19 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
             reader = next(t for t in tools if t.name == "read_file_lines")
             assert contract_digest(reader.model_dump(mode="json")) == PREVIOUS_READER_DIGESTS[reader_version]
-        if search_version is not None and tools:
+        if search_version == "context" and tools:
+            properties = next(tool.parameters["properties"] for tool in tools if tool.name == "grep")
+            assert {"before", "after"} <= properties.keys() and properties["view"]["default"] == "grouped"
+        elif search_version is not None and tools:
             from wairu.sessions.journal import contract_digest
 
             assert {
                 tool.name: contract_digest(tool.model_dump(mode="json")) for tool in tools if tool.name in {"grep", "glob"}
             } == {
+                "pre-context": {
+                    "glob": "a59f67585b3c81846a5f1310965d0aa7155cd84e2bae452eb31ce073532bba73",
+                    "grep": "8521f13c7d2ae1aa20ec4bcc6b60260ea7261e4e3a6f9edc195046f0d0e46c67",
+                },
                 "pre-dependencies": {
                     "glob": "b7da0a421fe3f28a99bdccfe6b91250c185f19a8f6fc6c3a0e0c0ec2b9aa864a",
                     "grep": "c7df26c7ab47eb63a48a57dc480d4afed7788737fede17cc1e422f165de4dc3c",
@@ -777,14 +789,24 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     assert verifier_tool.parameters["properties"]["command"]["enum"] == [args["command"]]
                     if reminder_case == "wrong":
                         args["command"] += " --wrong"
-                if search_version is not None:
+                if search_version == "context":
+                    name, args = "grep", {"pattern": "ContextMarker", "path": "context.py", "before": 1, "after": 1,
+                                          "max_results": 1}
+                elif search_version is not None:
                     name, args = "grep", {"pattern": "value", "include": "*.py", "max_results": 1}
                 if Path("shell-timeout").exists():
                     args["timeout"] = 1
             elif search_version is not None and names[-1] == "grep":
                 page = json.loads(last.content)
                 assert page["truncated"] and ("next_search" in page) == (search_version != "unpaged")
-                if search_version == "pre-dependencies":
+                if search_version == "context":
+                    [group] = page["files"]
+                    assert group["matches"][0]["line"] == 2
+                    assert group["context"] == [{"line": 1, "content": "lead"}, {"line": 3, "content": "next"}]
+                    assert page["next_search"]["before"] == page["next_search"]["after"] == 1
+                elif search_version == "pre-context":
+                    assert page["files"][0]["file"] == str(workspace / "answer.py")
+                elif search_version == "pre-dependencies":
                     assert page["files"][0]["file"] == str(workspace / ".venv/history.py")
                 else:
                     assert page["matches"] and "files" not in page
@@ -3584,13 +3606,22 @@ def test_saved_coding_catalog_uses_its_previous_reader_after_upgrade(workspace, 
     assert (workspace / "handlers").read_text().splitlines() == ["read_file_lines", "patch_file", "run_command"]
 
 
-@pytest.mark.parametrize("version", ["unpaged", "paged", "flat", "opt-in", "pre-dependencies"])
+@pytest.mark.parametrize("version", ["unpaged", "paged", "flat", "opt-in", "pre-dependencies", "pre-context"])
 def test_saved_coding_catalog_uses_previous_search_schemas_after_upgrade(workspace, version):
     (workspace / "historic-search").write_text(version)
-    if version == "pre-dependencies":
+    if version in {"pre-context", "pre-dependencies"}:
         site_packages = workspace / ".venv"
         site_packages.mkdir()
         (site_packages / "history.py").write_text("value = 0\n")
+    turn = interrupted(workspace, "patch_file")
+    code, result, _ = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and result["response"] == "Verified the edit.", result
+    assert (workspace / "checks").read_text() == "file checked\n"
+
+
+def test_native_grep_returns_requested_context_after_restart(workspace):
+    (workspace / "historic-search").write_text("context")
+    (workspace / "context.py").write_text("lead\nContextMarker one\nnext\nContextMarker two\n")
     turn = interrupted(workspace, "patch_file")
     code, result, _ = run_host(workspace, ["--resume-turn", turn.id])
     assert code == 0 and result["response"] == "Verified the edit.", result

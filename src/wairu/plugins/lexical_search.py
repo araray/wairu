@@ -9,9 +9,9 @@ import json
 import os
 import re
 import stat
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Iterator
-from itertools import groupby
+from itertools import chain, groupby, islice
 from pathlib import Path
 from threading import Event
 from time import monotonic
@@ -29,6 +29,8 @@ _IGNORE_BYTES = 256 * 1024
 _MATCH_SECONDS = 0.5
 _SEARCH_EXPIRED = "The search ran out of time. Narrow the path or pattern and retry."
 _MATCH_READ_DEFAULTS = {"limit": 1, "max_chars": 1024}
+GREP_CONTEXT_LIMIT = 24
+_CONTEXT_LINE_CHARS = 200
 
 
 class SearchPageError(ValueError):
@@ -264,6 +266,31 @@ def display_lines(payload: bytes) -> Iterator[str]:
         yield text[start:]
 
 
+def grep_line_matches(payload, pattern, budget, before, after):
+    """Find matches and nearby lines in one scan of the same decoded snapshot."""
+    lines = enumerate(display_lines(payload), 1)
+    if not before and not after:
+        for number, line in lines:
+            if (match := budget.match(pattern, line)) is not None:
+                yield number, line, match, []
+        return
+
+    previous = deque(maxlen=before)
+    upcoming = deque(islice(lines, after + 1))
+    while upcoming:
+        number, line = upcoming.popleft()
+        if (match := budget.match(pattern, line)) is not None:
+            context = [
+                {"line": nearby, "content": text[:_CONTEXT_LINE_CHARS],
+                 **({"truncated": True} if len(text) > _CONTEXT_LINE_CHARS else {})}
+                for nearby, text in chain(previous, upcoming)
+            ]
+            yield number, line, match, context
+        previous.append((number, line))
+        if (following := next(lines, None)) is not None:
+            upcoming.append(following)
+
+
 def indexed_lines(data: bytes) -> list[str]:
     """The code index's inclusive UTF-8 line coordinate system."""
     text = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
@@ -301,17 +328,22 @@ def line_match(path: Path, line: int, text: str, revision: str, column: int, end
 def grouped_grep_page(page: dict) -> dict:
     """Share file and read coordinates without dropping or reordering matches."""
     result = {key: value for key, value in page.items() if key != "matches"}
-    result["files"] = [
-        {
+    files = []
+    for (path, revision), matches in groupby(page["matches"], key=lambda row: (row["file"], row["revision"])):
+        rows = list(matches)
+        group = {
             "file": path,
             "revision": revision,
             "matches": [
                 {key: row[key] for key in ("line", "column", "end_column", "content_offset", "content")}
-                for row in matches
+                for row in rows
             ],
         }
-        for (path, revision), matches in groupby(page["matches"], key=lambda row: (row["file"], row["revision"]))
-    ]
+        if context := {nearby["line"]: nearby for row in rows for nearby in row.get("context", ())}:
+            matched = {row["line"] for row in rows}
+            group["context"] = [context[number] for number in sorted(context.keys() - matched)]
+        files.append(group)
+    result["files"] = files
     result["read_defaults"] = dict(_MATCH_READ_DEFAULTS)
     if "next_search" in result:
         result["next_search"] = {**result["next_search"], "view": "grouped"}

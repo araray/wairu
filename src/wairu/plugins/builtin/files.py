@@ -45,13 +45,14 @@ import regex
 
 from wairu.plugins.base import WairuPlugin, tool
 from wairu.plugins.lexical_search import (
+    GREP_CONTEXT_LIMIT,
     IgnoreRules,
     SearchBudget,
     SearchPage,
     SearchPageError,
     SearchSkip,
     discover_files,
-    display_lines,
+    grep_line_matches,
     grouped_grep_page,
     inherited_ignore_rules,
     line_match,
@@ -99,6 +100,8 @@ _GROUPED_GREP_HELP = (
     " To read a grouped hit, pass read_defaults to read_file_lines with path=file,"
     " expected_revision=revision, offset=line and column_offset=content_offset."
 )
+PRE_CONTEXT_GREP_DESCRIPTION = FLAT_GREP_DESCRIPTION + _GROUPED_GREP_HELP
+GREP_CONTEXT_HELP = f" Set before and after (0–{GREP_CONTEXT_LIMIT} each) for surrounding numbered lines in the same result."
 AGENT_GREP_DESCRIPTION = FLAT_GREP_DESCRIPTION + (
     ' Omit view for the compact "grouped" format, including when you plan to reread a hit.'
     " Grouped results share one path and revision per file. For read_file_lines, use read_defaults plus path=file,"
@@ -309,7 +312,7 @@ class FilesPlugin(WairuPlugin):
         }
 
     @tool(
-        description=FLAT_GREP_DESCRIPTION + _GROUPED_GREP_HELP,
+        description=PRE_CONTEXT_GREP_DESCRIPTION + GREP_CONTEXT_HELP,
         risk_level="low",
         idempotent=True,
         owasp=["A01:2021-Broken Access Control"],
@@ -324,6 +327,8 @@ class FilesPlugin(WairuPlugin):
         include_ignored: bool = True,
         view: Literal["lines", "grouped"] = "lines",
         include_dependencies: bool = True,
+        before: int = 0,
+        after: int = 0,
     ) -> dict[str, Any]:
         """Search file contents with a regex.
 
@@ -336,6 +341,8 @@ class FilesPlugin(WairuPlugin):
             include_ignored: Search ignored paths as usual. False applies project ignore rules.
             view: Use grouped for a shared path and revision per file. The lines view returns flat matches.
             include_dependencies: Include installed dependency and tool cache directories.
+            before: Include up to 24 lines of context before each match.
+            after: Include up to 24 lines of context after each match.
 
         Returns:
             A page with flat ``matches`` or grouped ``files``, plus ``count``
@@ -343,8 +350,10 @@ class FilesPlugin(WairuPlugin):
         """
         if view not in ("lines", "grouped"):
             return {"error": "Grep view must be 'lines' or 'grouped'.", "code": "invalid_args"}
+        if any(type(count) is not int or not 0 <= count <= GREP_CONTEXT_LIMIT for count in (before, after)):
+            return {"error": f"Grep before and after must be integers from 0 to {GREP_CONTEXT_LIMIT}.", "code": "invalid_args"}
         page = await self._run_search(self._grep, pattern, path, include, max_results, cursor, include_ignored,
-                                      include_dependencies)
+                                      include_dependencies, before, after)
         return grouped_grep_page(page) if view == "grouped" and "matches" in page else page
 
     async def _run_search(self, operation, *args) -> dict[str, Any]:
@@ -360,7 +369,7 @@ class FilesPlugin(WairuPlugin):
             budget.stop.set()
 
     def _grep(self, pattern: str, path: str, include: str, max_results: int, cursor: str, include_ignored: bool,
-              include_dependencies: bool, budget: SearchBudget) -> dict[str, Any]:
+              include_dependencies: bool, before: int, after: int, budget: SearchBudget) -> dict[str, Any]:
         try:
             resolved = self._resolve(path)
         except PermissionError as exc:
@@ -390,6 +399,10 @@ class FilesPlugin(WairuPlugin):
             query["include_ignored"] = False
         if not include_dependencies:
             query["include_dependencies"] = False
+        if before:
+            query["before"] = before
+        if after:
+            query["after"] = after
         page = SearchPage("grep", query, cursor, count_limit=cap, byte_limit=_SEARCH_REPLY_BYTES)
         rules = None if include_ignored else self._ignore_rules(resolved, directory=directory, budget=budget)
         if not include_ignored and rules is None:
@@ -424,11 +437,12 @@ class FilesPlugin(WairuPlugin):
                 continue
 
             files_searched += 1
-            for lineno, line in enumerate(display_lines(payload), start=1):
-                if (found := budget.match(pattern_regex, line)) is None:
-                    continue
+            for lineno, line, found, context in grep_line_matches(payload, pattern_regex, budget, before, after):
                 revision = revision or byte_revision(payload)
-                if not page.add(line_match(file_path, lineno, line, revision, found.start(), found.end())):
+                hit = line_match(file_path, lineno, line, revision, found.start(), found.end())
+                if context:
+                    hit["context"] = context
+                if not page.add(hit):
                     break
             if page.truncated:
                 break

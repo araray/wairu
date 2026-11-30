@@ -636,14 +636,14 @@ def _catalog_before_search_ignores(definitions: list[Any]) -> list[Any]:
 
 
 def _catalog_before_grouped_grep(definitions: list[Any]) -> list[Any]:
-    from wairu.plugins.builtin.files import FLAT_GREP_DESCRIPTION, FilesPlugin
+    from wairu.plugins.builtin.files import FLAT_GREP_DESCRIPTION, PRE_CONTEXT_GREP_DESCRIPTION, FilesPlugin
 
     catalog = []
     for td in _catalog_before_grouped_grep_default(definitions):
         if (
             td.name == "grep"
             and getattr(getattr(td, "handler", None), "__func__", None) is FilesPlugin.grep
-            and td.description == FilesPlugin.grep._tool_definition.description
+            and td.description == PRE_CONTEXT_GREP_DESCRIPTION
             and isinstance(td.parameters, dict)
             and td.parameters.get("view") == FilesPlugin.grep._tool_definition.parameters["view"]
         ):
@@ -688,15 +688,33 @@ def _catalog_before_dependency_filter(definitions: list[Any]) -> list[Any]:
     ]
 
 
+def _catalog_before_grep_context(definitions: list[Any]) -> list[Any]:
+    from wairu.plugins.builtin.files import GREP_CONTEXT_HELP
+
+    return [
+        replace(td, description=td.description.removesuffix(GREP_CONTEXT_HELP), parameters={
+            name: schema for name, schema in td.parameters.items() if name not in {"before", "after"}
+        }) if _is_builtin_grep(td) and td.description.endswith(GREP_CONTEXT_HELP) else td
+        for td in definitions
+    ]
+
+
 def _with_grouped_grep_default(tool):
     if not _is_builtin_grep(tool):
         return tool
-    from wairu.plugins.builtin.files import AGENT_GREP_DESCRIPTION, FilesPlugin
+    from wairu.plugins.builtin.files import (
+        AGENT_GREP_DESCRIPTION,
+        GREP_CONTEXT_HELP,
+        PRE_CONTEXT_GREP_DESCRIPTION,
+        FilesPlugin,
+    )
 
     stock = FilesPlugin.grep._tool_definition
-    if tool.description != stock.description or tool.parameters.get("view") != stock.parameters["view"]:
+    if (tool.description not in (stock.description, PRE_CONTEXT_GREP_DESCRIPTION)
+            or tool.parameters.get("view") != stock.parameters["view"]):
         return tool
-    return replace(tool, description=AGENT_GREP_DESCRIPTION, parameters={
+    suffix = GREP_CONTEXT_HELP if tool.description == stock.description else ""
+    return replace(tool, description=AGENT_GREP_DESCRIPTION + suffix, parameters={
         **tool.parameters, "view": {
             **tool.parameters["view"], "default": "grouped",
             "description": "Omit for grouped results with exact read coordinates. Select lines for flat output.",
@@ -705,13 +723,13 @@ def _with_grouped_grep_default(tool):
 
 
 def _catalog_before_grouped_grep_default(definitions: list[Any]) -> list[Any]:
-    from wairu.plugins.builtin.files import AGENT_GREP_DESCRIPTION, FilesPlugin
+    from wairu.plugins.builtin.files import AGENT_GREP_DESCRIPTION, PRE_CONTEXT_GREP_DESCRIPTION, FilesPlugin
 
     return [
-        replace(td, description=FilesPlugin.grep._tool_definition.description, parameters={
+        replace(td, description=PRE_CONTEXT_GREP_DESCRIPTION, parameters={
             **td.parameters, "view": FilesPlugin.grep._tool_definition.parameters["view"],
         }) if _is_builtin_grep(td) and td.description == AGENT_GREP_DESCRIPTION else td
-        for td in _catalog_before_dependency_filter(definitions)
+        for td in _catalog_before_dependency_filter(_catalog_before_grep_context(definitions))
     ]
 
 
@@ -768,8 +786,9 @@ def _historical_file_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
 
 
 def _historical_search_and_read_catalogs(definitions: list[Any]) -> Iterable[list[Any]]:
+    old_grep = _catalog_before_grep_context(definitions)
     search_catalogs = (
-        definitions, _catalog_before_dependency_filter(definitions),
+        definitions, old_grep, _catalog_before_dependency_filter(old_grep),
         _catalog_before_grouped_grep_default(definitions), _catalog_before_grouped_grep(definitions),
         _catalog_before_search_ignores(definitions), _catalog_before_search_pages(definitions),
     )
