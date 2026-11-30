@@ -366,6 +366,8 @@ def _verification_outcome(call, proposal):
             outcome["approval_request_sequence"] = event["at"]
         elif kind == "tool.approval":
             outcome.update(approval_sequence=event["at"], approved=event["approved"])
+            if "approval_source" in event:
+                outcome["approval_source"] = event["approval_source"]
             if "approval_wait_us" in event:
                 outcome["approval_wait_us"] = event["approval_wait_us"]
         elif kind == "tool.started":
@@ -656,6 +658,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
         **({"verification_steps": activity["verification_steps"]} if activity["verification_steps"] else {}),
         **({"verification_invocations": evidence} if (evidence := activity["verification_invocations"]) else {}),
         "tools": usage["tool_activity"]["by_tool"], "local_reads": usage["tool_activity"]["local_reads"],
+        **({"approvals": approvals} if (approvals := usage["tool_activity"].get("approvals")) else {}),
         **({"saved_text_recovery": recovery} if (recovery := usage["tool_activity"].get("saved_text_recovery")) else {}),
         "slowest_tool_effect": slowest_tool,
         "tool_failures": [{"name": name, "error_code": code, "exit_code": exit_code, "count": count,

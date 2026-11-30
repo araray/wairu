@@ -1485,6 +1485,7 @@ def _checkpoint_row(checkpoint):
 
 def _recorded_activity_rows(report) -> Rows:
     from wairu.sessions.journal import format_elapsed_us
+    from wairu.sessions.tool_inventory_receipts import approval_activity_rows
 
     rows = []
     if (span := report["journal_span_us"]) is not None:
@@ -1523,6 +1524,7 @@ def _recorded_activity_rows(report) -> Rows:
                 total, longest = format_elapsed_us(timing["sum_us"]), format_elapsed_us(timing["longest_us"])
                 coverage += f" · {total} summed · {longest} longest"
             rows.append((label, coverage))
+    rows.extend(approval_activity_rows(tools.get("approvals", {})))
     wall = report["wall_timing"]
     categories = wall["categories"]
     if (covered := wall["covered_us"]) is not None:

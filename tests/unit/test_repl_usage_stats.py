@@ -981,6 +981,7 @@ async def test_tool_profile_reports_closed_turns_and_links_slowest_receipt(tmp_p
     assert rows["run_command"] == "2 calls · 1 failed · 1 succeeded"
     assert rows["Effect to result"] == "2/2 measured · p50 1.00 s · p95 8.00 s · 9.00 s summed"
     assert rows["Approval wait"] == "2/2 measured · p50 2.00 s · p95 2.00 s · 4.00 s summed"
+    assert rows["Approval · unattributed"] == "2 approved · 0 denied · 2/2 waits measured · 4.00 s summed"
     assert rows["Slowest call"] == f"8.00 s · /tools receipt {receipt} --turn {slow}"
     page = dict(await status_rows(terminal, "tools run_command --limit 1"))
     assert page["Older turns"] == f"/status tools run_command --limit 1 --before {slow}"
@@ -993,6 +994,34 @@ async def test_tool_profile_reports_closed_turns_and_links_slowest_receipt(tmp_p
     report = json.loads(cli.output)
     assert report["turns"] == [fast] and report["next_before"] is None
     assert report["tools"][0]["effect_to_result"]["p95_us"] == 1_000_000
+    assert report["tools"][0]["approvals"] == {
+        "unanswered_requests": 0,
+        "by_source": {"unattributed": {
+            "approved": 1, "denied": 0, "without_request": 0,
+            "wait_us": {"boundaries": 1, "measured": 1, "sum_us": 2_000_000, "longest_us": 2_000_000},
+        }},
+    }
+
+
+def test_approval_summary_preserves_unanswered_unmeasured_and_unattributed_decisions():
+    from wairu.sessions.tool_inventory_receipts import approval_activity, approval_activity_rows
+
+    grouped = approval_activity([
+        {"receipts": {"approval_request": 1, "approval_decision": 2}, "approval_granted": True,
+         "approval_source": "remembered-shell", "approval_wait_us": 20_000},
+        {"receipts": {"approval_request": 3, "approval_decision": 4}, "approval_granted": False},
+        {"receipts": {"approval_decision": 5}, "approval_granted": True},
+        {"receipts": {"approval_request": 6}},
+    ])
+    assert grouped["by_source"]["unattributed"] == {
+        "approved": 1, "denied": 1, "without_request": 1,
+        "wait_us": {"boundaries": 1, "measured": 0, "sum_us": None, "longest_us": None},
+    }
+    assert dict(approval_activity_rows(grouped)) == {
+        "Approval · remembered shell": "1 approved · 0 denied · 1/1 waits measured · 20.0 ms summed",
+        "Approval · unattributed": "1 approved · 1 denied · 1 without a request receipt · 0/1 waits measured",
+        "Unanswered approval requests": "1",
+    }
 
 
 async def test_recorded_usage_groups_requested_effort_on_the_same_serving_route(tmp_path, monkeypatch):

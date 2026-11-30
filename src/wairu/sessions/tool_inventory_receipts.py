@@ -13,6 +13,7 @@ from wairu.sessions.journal import contract_digest, format_elapsed_us, journal_e
 from wairu.sessions.pytest_output import observed_pytest_output, pytest_output_rows
 from wairu.sessions.recorded_provider import provider_outcomes_in
 from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL
+from wairu.sessions.shell_grants import SHELL_GRANT_SOURCE
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
 from wairu.sessions.tool_outcomes import (
     HOST_TOOL_REJECTION, REPEATABLE_READ_TOOLS, TOOL_ERROR_CODES, format_tool_proposal_issue, local_read_round,
@@ -189,7 +190,16 @@ def _call_outcome(turn, key, tool, *, live, ended):
 
 
 def _call_record(turn, step, call, *, live, ended):
+    from wairu.sessions.coding_receipts import WORKSPACE_EDIT_PERMISSION
+
     key = turn.call_key(step, call["id"])
+    decision = {}
+    if type((approval := turn.approvals.get(key, {})).get("approved")) is bool:
+        source = approval.get("source")
+        decision = {
+            "approval_granted": approval["approved"],
+            "approval_source": source if source in (SHELL_GRANT_SOURCE, WORKSPACE_EDIT_PERMISSION) else "unattributed",
+        }
     receipts = {
         "approval_request": turn.requests.get(key, {}).get("sequence"),
         "approval_decision": turn.approval_sequences.get(key),
@@ -198,6 +208,7 @@ def _call_record(turn, step, call, *, live, ended):
     }
     return {"tool": _label(call["name"]),
             "receipts": {name: seq for name, seq in receipts.items() if seq is not None},
+            **decision,
             **({"saved_text_page": page} if (page := turn.saved_text_pages.get(key)) else {}),
             **_call_outcome(turn, key, call["name"], live=live, ended=ended)}
 
@@ -330,11 +341,57 @@ def recorded_tool_activity_in(db, turn, *, live, stamps):
         "by_tool": {tool: dict(counts) for tool, counts in by_tool.items()},
         "rejected_groups": sum("tool_rejection" in step for step in turn.steps.values()),
         "local_reads": _local_read_repetition(turn),
+        **({"approvals": approvals} if (approvals := approval_activity(rows)) else {}),
         **({"saved_text_recovery": recovery} if pages else {}),
         "timings": {field: summarize_intervals(
             row.get(field) for row in rows for key, _, _ in _timing_pairs(row["receipts"]) if key == field
         ) for field in _TOOL_TIMINGS},
     }, windows
+
+
+def approval_activity(rows):
+    """Group verified decisions without inferring a person from an unlabelled receipt."""
+    pending = 0
+    by_source = {}
+    for row in rows:
+        receipts = row["receipts"]
+        if "approval_decision" not in receipts:
+            pending += "approval_request" in receipts
+            continue
+        source = row.get("approval_source", "unattributed")
+        group = by_source.setdefault(source, {"approved": 0, "denied": 0, "without_request": 0, "samples": []})
+        if type(granted := row.get("approval_granted")) is bool:
+            group["approved" if granted else "denied"] += 1
+        else:
+            group["unknown_outcomes"] = group.get("unknown_outcomes", 0) + 1
+        if "approval_request" in receipts:
+            group["samples"].append(row.get("approval_wait_us"))
+        else:
+            group["without_request"] += 1
+    if not (pending or by_source):
+        return {}
+    for group in by_source.values():
+        group["wait_us"] = summarize_intervals(group.pop("samples"))
+    return {"by_source": by_source, "unanswered_requests": pending}
+
+
+def approval_activity_rows(activity):
+    rows = []
+    for source, group in sorted(activity.get("by_source", {}).items()):
+        timing = group["wait_us"]
+        details = [f"{group['approved']:,} approved", f"{group['denied']:,} denied"]
+        if count := group.get("unknown_outcomes"):
+            details.append(f"{count:,} missing outcome")
+        if count := group["without_request"]:
+            details.append(f"{count:,} without a request receipt")
+        if timing["boundaries"]:
+            details.append(f"{timing['measured']:,}/{timing['boundaries']:,} waits measured")
+        if timing["measured"]:
+            details.append(f"{format_elapsed_us(timing['sum_us'])} summed")
+        rows.append((f"Approval · {source.replace('-', ' ')}", " · ".join(details)))
+    if count := activity.get("unanswered_requests"):
+        rows.append(("Unanswered approval requests", f"{count:,}"))
+    return rows
 
 
 def tool_execution_lines(execution):
@@ -354,6 +411,8 @@ def tool_execution_lines(execution):
                 details.append(shell_exit_label(call))
             if code := call.get("error_code"):
                 details.append(code.replace("_", " "))
+            if source := call.get("approval_source"):
+                details.append(f"approval {source.replace('-', ' ')}")
             details.extend(f"{name.replace('_', ' ')} #{seq}" for name, seq in call["receipts"].items())
             yield f"  {call['ordinal']}. {call['tool']} · " + " · ".join(details)
             if page := call.get("saved_text_page"):
@@ -614,6 +673,8 @@ def format_tool_receipt(report, *, command="/tools receipt", coordinate=None):
                        ("effect_start", "Effect started")):
         if key in report["receipts"]:
             lines.append(f"{label} · #{report['receipts'][key]}")
+    if source := report.get("approval_source"):
+        lines.append(f"Approval source · {source.replace('-', ' ')}")
     for key, label in (("approval_wait_us", "Approval wait"), ("effect_to_result_us", "Effect to result")):
         if key in report:
             lines.append(f"{label} · {format_elapsed_us(report[key])}")

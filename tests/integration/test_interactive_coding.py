@@ -3059,6 +3059,21 @@ def test_avui_remembered_shell_grant_reopens_with_exact_scope(workspace, monkeyp
         assert turn.results[shell_key]["executed"] is False
     else:
         assert (workspace / "checks").read_text() == "file checked\n"
+    if state == "active":
+        from wairu.sessions.tool_inventory_receipts import read_tool_receipt
+        from wairu.sessions.turn_comparison import read_tool_profile
+        from wairu.sessions.turn_usage import read_turn_usage
+
+        usage = read_turn_usage(journal, str(workspace), turn.id)
+        summary = usage["tool_activity"]["approvals"]
+        assert summary["unanswered_requests"] == 0
+        assert set(summary["by_source"]) == {"unattributed", "remembered-shell"}
+        granted = summary["by_source"]["remembered-shell"]
+        assert granted["approved"] == granted["wait_us"]["measured"] == 1
+        detail = read_tool_receipt(journal, str(workspace), turn.result_sequences[shell_key], turn_id=turn.id)
+        assert detail["approval_source"] == "remembered-shell"
+        [profile] = read_tool_profile(journal, str(workspace), parent, tool="run_command")["tools"]
+        assert profile["approvals"]["by_source"] == {"remembered-shell": granted}
 
 
 def test_avui_recovery_shows_the_committed_edit_and_failed_verifier(workspace, monkeypatch):

@@ -89,7 +89,7 @@ def read_tool_profile(journal, workspace, parent, *, tool=None, limit=TURN_HISTO
     """Profile recorded local tool activity across one page of closed Lite turns."""
     from wairu.sessions.coding_receipts import CodingReceipts
     from wairu.sessions.session_redaction import redact_known_secrets
-    from wairu.sessions.tool_inventory_receipts import recorded_tool_calls_in
+    from wairu.sessions.tool_inventory_receipts import approval_activity, recorded_tool_calls_in
 
     anchor = _history_anchor(before, limit)
     if tool is not None and (not isinstance(tool, str) or not 1 <= len(tool) <= 160 or not tool.isprintable()):
@@ -126,6 +126,7 @@ def read_tool_profile(journal, workspace, parent, *, tool=None, limit=TURN_HISTO
             "outcomes": dict(Counter(call["state"] for _, call in calls)),
             "approval_wait": _tool_timing(calls, "approval_wait_us", "approval_request", "approval_decision"),
             "effect_to_result": _tool_timing(calls, "effect_to_result_us", "effect_start", "result"),
+            **({"approvals": approvals} if (approvals := approval_activity(call for _, call in calls)) else {}),
         })
     tools.sort(key=lambda row: (-(row["effect_to_result"]["sum_us"] or 0), -row["calls"], row["tool"]))
     return {
@@ -164,6 +165,8 @@ def _tool_timing(calls, key, start, end):
 
 
 def tool_profile_rows(report, *, tool=None, limit=TURN_HISTORY_MAX):
+    from wairu.sessions.tool_inventory_receipts import approval_activity_rows
+
     row_count = len(report["turns"])
     rows = [("Scope", f"{row_count:,} closed Lite {'turn' if row_count == 1 else 'turns'} in this conversation")]
     if count := len(report["unavailable_turns"]):
@@ -190,6 +193,7 @@ def tool_profile_rows(report, *, tool=None, limit=TURN_HISTORY_MAX):
             if key == "effect_to_result" and (slowest := timing.get("slowest")):
                 rows.append(("Slowest call", f"{format_elapsed_us(slowest['elapsed_us'])} · "
                              f"/tools receipt {slowest['receipt']} --turn {slowest['turn_id']}"))
+        rows.extend(approval_activity_rows(summary.get("approvals", {})))
     if not report["tools"]:
         rows.append(("Tool activity", "No matching calls in the selected turns"))
     if cursor := report["next_before"]:

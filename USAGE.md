@@ -6612,7 +6612,11 @@ local tools ran, how they ended, and where they spent time across up to 20
 closed Lite turns in the current conversation. Choose an exact tool name to
 filter the report. The timings show p50, p95, and totals for recorded approval
 waits and effect-to-result intervals, with sample counts and a command to
-inspect the slowest call. Totals include overlapping intervals. For JSON, use
+inspect the slowest call. Approval rows show counts and summed wait by
+recorded source, including remembered shell grants and workspace edits.
+Unattributed decisions come from receipts with no source label. The view
+also shows requests without a decision and decisions without a request
+receipt. Totals include overlapping intervals. For JSON, use
 `wairu session tool-profile SESSION_ID [--tool TOOL] [--limit N] [--before TURN_ID]`.
 
 `/status routes` shows the current llmcore client's lanes, pools and per-route
@@ -6674,6 +6678,8 @@ each longest sample. The JSON view keeps the nanosecond values under
 `provider_latency`. The clocks overlap. Use the journal wall-time rows for
 the elapsed time of the whole turn. These measurements come from the
 recorded journal, so they remain available without trace capture files.
+Recorded turn usage also shows approval counts and summed wait by receipt
+source. The JSON report keeps that breakdown under `tool_activity.approvals`.
 
 Use `/usage last --attempts`, `/usage turn TURN_ID --attempts`, or
 `wairu turn usage TURN_ID --attempts [--json]` for a request-by-request view.
