@@ -414,7 +414,8 @@ def test_installed_provider_changes_apply_and_keep_the_conversation(tmp_path, mo
             peer.terminal(b"Wairu route verified.")
             peer.terminal(b"turn 1")
             peer.send(b"/provider edit lab --context 32768\r")
-            peer.terminal(b"Use /reload")
+            peer.terminal(b"Updated provider lab")
+            peer.terminal(b"/reload")
             peer.send(b"/status providers lab\r")
             peer.terminal(b"Pending reload")
             peer.terminal(b"context window")
@@ -523,6 +524,9 @@ def test_guided_provider_setup_keeps_the_key_off_disk(tmp_path, monkeypatch, bac
             peer.terminal(b"Save and select")
             assert profile.read_bytes() == before and not authorizations
             peer.send(b"\r" if backend == "avui" else b"y\r")
+            peer.terminal(b"API key for discovered")
+            peer.terminal(b"From file")
+            peer.send(b"\r")
             peer.terminal(b"Enter session-only key for discovered")
             peer.send(key + b"\r")
             if backend == "avui":
