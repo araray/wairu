@@ -144,6 +144,42 @@ def test_sustained_capture_can_read_exact_late_requests_after_the_raw_budget(tmp
         bodies._read_body(path, "request")
 
 
+def test_full_chess_turn_retains_late_verification_within_the_direction_limit(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(tmp_path)
+    capture = tmp_path / "trace.jsonl"
+    capture.touch(mode=0o600)
+    info = capture.stat()
+    expiry = int(time.time()) + 60
+    writer = bodies.HttpBodyWriter(uuid4().hex, info.st_dev, info.st_ino, expiry)
+    attempts = []
+    try:
+        for number in range(129):
+            attempt = uuid4().hex
+            request = json.dumps({"messages": [{"role": "user", "content": f"Check {number}"}]}).encode()
+            response = b'{"status":"observed"}'
+            for direction, data, outcome in (("request", request, "buffered"), ("response", response, "eof")):
+                _send(writer, attempt, 0, data, direction=direction)
+                _send(writer, attempt, len(data), None, outcome, direction=direction)
+            attempts.append({"provider_attempt": attempt, "http": {"status": "observed", "exchanges": [{
+                "exchange": 1,
+                "request": {"state": "buffered", "byte_count": len(request)},
+                "response": {"state": "eof", "byte_count": len(response)},
+            }]}})
+    finally:
+        writer.close()
+    trace = {"run": writer.run, "closed": True, "http_bodies": {"expires_at": expiry},
+             "provider_attempts": attempts}
+    audit = bodies.summarize_http_retention(trace, info, summarize_requests=True)
+    assert audit["counts"] == {"complete": 256}
+    assert audit["omitted_directions"] == 2 and audit["mismatched_transport_directions"] == 0
+    verification = [row for row in audit["directions"] if row["attempt"] == 92 and row["direction"] == "request"]
+    [late] = verification
+    assert late["wire_summary"]["message_count"] == 1 and late["transport_matches"]
+    beyond = bodies.summarize_http_retention(trace, info, selector="129")
+    assert beyond["counts"] == {"not_retained": 2}
+
+
 def test_incompressible_bytes_respect_the_disk_budget_after_pending_memory_is_released(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.chdir(tmp_path)
@@ -339,16 +375,16 @@ def test_retention_snapshot_caps_directions_and_reports_omissions(tmp_path, monk
             {"exchange": number, "request": {"state": "buffered"}, "response": {"state": "closed"}}
             for number in range(1, bodies.MAX_EXCHANGES + 1)
         ]},
-    } for _ in range(10)]
+    } for _ in range(18)]
     trace = {"run": run, "closed": True, "http_bodies": {"version": 1, "expires_at": expiry},
              "provider_attempts": [*attempts, {"http": {"status": "unsupported"}}],
              "unlinked_http_attempts": [{"exchanges": [{}]}]}
     audit = bodies.summarize_http_retention(trace, info)
-    assert audit["observed_directions"] == 160 and audit["omitted_directions"] == 32
-    assert len(audit["directions"]) == 128 and audit["unlinked_exchanges"] == 1
-    assert audit["attempt_http_states"] == {"observed": 10, "unsupported": 1}
-    selected = bodies.summarize_http_retention(trace, info, selector="10")
-    assert len(selected["directions"]) == 16 and all(row["attempt"] == 10 for row in selected["directions"])
+    assert audit["observed_directions"] == 288 and audit["omitted_directions"] == 32
+    assert len(audit["directions"]) == 256 and audit["unlinked_exchanges"] == 1
+    assert audit["attempt_http_states"] == {"observed": 18, "unsupported": 1}
+    selected = bodies.summarize_http_retention(trace, info, selector="18")
+    assert len(selected["directions"]) == 16 and all(row["attempt"] == 18 for row in selected["directions"])
     assert selected["omitted_directions"] == 0
 
 

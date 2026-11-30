@@ -4605,7 +4605,7 @@ failure or capture gap can produce a verified response prefix. Local seals use
 lossless compression when it saves space. `trace body` still verifies and reads
 the original bytes, including any provider content encoding. One capture can
 store up to 8 MiB of encoded payload. One direction can retain up to 1 MiB of
-original bytes, and the capture can seal up to 128 directions. Expiry blocks
+original bytes, and the capture can seal up to 256 directions. Expiry blocks
 new reads.
 Body retention starts a local cleanup process for the private store. It can
 outlive the capture host and reclaims expired bodies as soon as their writers
