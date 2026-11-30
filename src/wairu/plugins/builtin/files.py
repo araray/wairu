@@ -42,6 +42,7 @@ from threading import Event
 from typing import Any, ClassVar, Literal
 
 import regex
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from wairu.plugins.base import WairuPlugin, tool
 from wairu.plugins.lexical_search import (
@@ -78,6 +79,9 @@ _DEFAULT_MAX_GREP_FILE_BYTES: int = 5_000_000  # skip files larger than this in 
 _DEFAULT_MAX_GLOB: int = 1_000  # max paths returned by glob
 _SEARCH_REPLY_BYTES = 64 * 1024
 _SEARCH_SECONDS = 30.0
+READ_FILE_RANGES = "read_file_ranges"
+_RANGE_COUNT_LIMIT = 4
+_RANGE_CHAR_LIMIT = 4096
 _DEPENDENCY_DIRS = frozenset({
     ".venv", "venv", "node_modules", "__pycache__", ".tox", ".pytest_cache", ".mypy_cache", ".ruff_cache",
 })
@@ -119,6 +123,18 @@ FORWARD_LINE_READER_DESCRIPTION = (
 )
 
 
+class _FileRange(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    path: str = Field(min_length=1, max_length=4096)
+    offset: int = Field(default=1, ge=1)
+    limit: int = Field(default=500, ge=1)
+    column_offset: int = Field(default=0, ge=0)
+    expected_revision: str = Field(default="", max_length=71)
+    max_chars: int = Field(default=_RANGE_CHAR_LIMIT, ge=1, le=_RANGE_CHAR_LIMIT)
+    tail_lines: int = Field(default=0, ge=0, le=MAX_TAIL_LINES)
+
+
 class FilesPlugin(WairuPlugin):
     """Built-in plugin for precise filesystem navigation and editing.
 
@@ -129,6 +145,7 @@ class FilesPlugin(WairuPlugin):
         max_grep_results = 200        # max matching lines from grep
         max_glob_results = 1000       # max paths from glob
         search_timeout_seconds = 30  # wall time allowed for a native search page
+        batch_reads = false          # advertise read_file_ranges
     """
 
     name = "files"
@@ -139,6 +156,8 @@ class FilesPlugin(WairuPlugin):
 
     async def initialize(self) -> None:
         """Read configuration."""
+        if type(self.config.get("batch_reads", False)) is not bool:
+            raise ValueError("[wairu.plugins.files] batch_reads must be a boolean")
         self.allowed_dirs: list[str] = self.config.get("allowed_dirs", [])
         self.max_read_size: int = int(self.config.get("max_read_size", _DEFAULT_MAX_READ))
         self.max_grep_results: int = max(1, int(self.config.get("max_grep_results", _DEFAULT_MAX_GREP)))
@@ -147,6 +166,20 @@ class FilesPlugin(WairuPlugin):
         if not math.isfinite(self.search_timeout) or self.search_timeout <= 0:
             raise ValueError("search_timeout_seconds must be a positive finite duration")
         self._initialized = True
+
+    def _discover_tools(self):
+        definitions = super()._discover_tools()
+        if not self.config.get("batch_reads", False):
+            return [definition for definition in definitions if definition.name != READ_FILE_RANGES]
+        batch = next(definition for definition in definitions if definition.name == READ_FILE_RANGES)
+        batch.parameters["ranges"] = {
+            "type": "array",
+            "items": _FileRange.model_json_schema(),
+            "minItems": 1,
+            "maxItems": _RANGE_COUNT_LIMIT,
+            "required": True,
+        }
+        return definitions
 
     # ------------------------------------------------------------------
     # Helpers
@@ -527,6 +560,32 @@ class FilesPlugin(WairuPlugin):
         if max_chars and page.get("next_read"):
             page["next_read"]["max_chars"] = max_chars
         return page
+
+    @tool(
+        description="Read up to four independent source ranges in one call. Each range uses read_file_lines "
+                    "arguments with a 4096-character cap. Results stay in input order. Reuse next_read to continue.",
+        risk_level="low",
+        idempotent=True,
+    )
+    async def read_file_ranges(self, ranges: list[dict[str, Any]]) -> dict[str, Any]:
+        """Read independent bounded pages with the same grants as read_file_lines."""
+        if not isinstance(ranges, list) or not 1 <= len(ranges) <= _RANGE_COUNT_LIMIT:
+            return {"error": "Supply one to four source ranges.", "code": "invalid_args"}
+        requests = []
+        for index, item in enumerate(ranges, 1):
+            try:
+                request = _FileRange.model_validate(item)
+            except ValidationError:
+                return {"error": f"Invalid read arguments at range {index}.", "code": "invalid_args"}
+            if "\0" in request.path:
+                return {"error": f"Invalid path at range {index}.", "code": "invalid_args"}
+            if request.tail_lines and (request.offset, request.limit, request.column_offset) != (1, 500, 0):
+                return {"error": f"Use the default offset, limit and column_offset with tail_lines at range {index}.",
+                        "code": "invalid_args"}
+            requests.append(request.model_dump())
+        async with asyncio.TaskGroup() as group:
+            pages = [group.create_task(self.read_file_lines(**request)) for request in requests]
+        return {"results": [page.result() for page in pages]}
 
     def _read_line_page(
         self, path: str, offset: int, limit: int, column: int, expected: str, budget: int, stop: Event, tail_lines: int,

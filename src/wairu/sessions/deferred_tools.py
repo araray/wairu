@@ -7,7 +7,7 @@ from wairu.plugins.base import ToolDefinition
 
 FIND_TOOLS = "find_tools"
 EAGER_CODING_TOOLS = frozenset({
-    "list_dir", "glob", "grep", "read_file_lines", "patch_file", "edit_file", "patch_files", "write_file",
+    "list_dir", "glob", "grep", "read_file_lines", "read_file_ranges", "patch_file", "edit_file", "patch_files", "write_file",
     "run_command", "read_tool_output", "read_saved_text", "read_saved_command", "skill", "todo_read", "todo_write", "agent_swarm",
     "ask_user_question", "ask_user_questions", "ask_user_in_background",
 })

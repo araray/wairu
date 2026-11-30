@@ -81,7 +81,7 @@ TOOL_STALL_CONTINUATIONS = {
     ),
 }
 TOOL_STOP_DIAGNOSTICS = (*TOOL_STALL_CONTINUATIONS, TOOL_REJECTED, TOOL_SYNTHESIS_EMPTY)
-REPEATABLE_READ_TOOLS = frozenset({"read_file_lines", "glob", "grep", "list_dir"})
+REPEATABLE_READ_TOOLS = frozenset({"read_file_lines", "read_file_ranges", "glob", "grep", "list_dir"})
 TOOL_LIMIT_SYNTHESIS = (
     "This turn reached its tool round limit. Tools are disabled for this answer. "
     "Summarize the settled results and identify any work or verification that remains pending. "

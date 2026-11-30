@@ -149,6 +149,7 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
 
     from wairu.sessions import tool_dispatch
 
+    batch_read = (workspace / "batch-read").exists()
     legacy_edit = (workspace / "legacy-edit-batch").exists()
     if crash and legacy_edit:
         tool_dispatch._with_atomic_edit_default = lambda tool: tool_dispatch._catalog_before_atomic_edits([tool])[0]
@@ -407,6 +408,24 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     }]
                 return {"message": reply}
         feedback = [m for m in context if m.role == "tool"]
+        if batch_read:
+            schema = next(tool.parameters["properties"]["ranges"] for tool in tools if tool.name == "read_file_ranges")
+            assert schema["maxItems"] == 4 and schema["items"]["additionalProperties"] is False
+            if feedback:
+                [result] = feedback
+                assert result.tool_call_id == "source-batch"
+                assert [page["lines"] for page in json.loads(result.content)["results"]] == [
+                    ["1|value = 1"], ["2|original support"],
+                ]
+                return {"message": {"role": "assistant", "content": "Read both original source ranges."}}
+            return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "source-batch", "type": "function", "function": {
+                    "name": "read_file_ranges", "arguments": json.dumps({"ranges": [
+                        {"path": "answer.py", "limit": 1},
+                        {"path": "support.txt", "offset": 2, "limit": 1},
+                    ]}),
+                },
+            }]}}
         if legacy_edit:
             edit = next(tool for tool in tools if tool.name == "edit_file")
             assert "atomic" not in edit.parameters["properties"]
@@ -1040,6 +1059,8 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         allowed += ",patch_files"
     if (workspace / "legacy-edit-batch").exists():
         allowed += ",edit_file"
+    if (workspace / "batch-read").exists():
+        allowed += ",read_file_ranges"
     if any((workspace / name).exists() for name in ("repeat-failure", "repeat-read", "proposal-repair", "host-proposal", "handler-failure")):
         allowed += ",read_file_lines"
     response = CliRunner().invoke(
@@ -1112,6 +1133,25 @@ def interrupted(workspace, name, *, legacy_feedback=False, launch_options=()):
     turn.load()
     assert turn.closed is None
     return turn
+
+
+def test_native_batch_source_read_reopens_one_result_after_process_loss(workspace):
+    (workspace / "batch-read").touch()
+    support = workspace / "support.txt"
+    support.write_text("first line\noriginal support\n")
+    config = workspace / "fixture.toml"
+    config.write_text(config.read_text().replace("[wairu.plugins.files]\n", "[wairu.plugins.files]\nbatch_reads=true\n"))
+    turn = interrupted(workspace, "tool.result")
+    key = turn.call_key(0, "source-batch")
+    assert turn.effects[key]["proof"] == {"local_read": True}
+    original = turn.result_sequences[key]
+
+    support.write_text("first line\nchanged after read\n")
+    code, result, stderr = run_host(workspace, ["--resume-turn", turn.id])
+    assert code == 0 and result["response"] == "Read both original source ranges.", (result, stderr)
+    turn.load()
+    assert list(turn.result_sequences.values()) == [original]
+    assert not turn.approvals and (workspace / "requests").read_text().count("request\n") == 2
 
 
 @pytest.mark.parametrize("cut", ["response-saved/0", "tool.result", "response-saved/1"])

@@ -70,6 +70,51 @@ class TestPluginMetadata:
         meta = FilesPlugin().get_metadata()
         assert meta.name == "files"
 
+    def test_batched_read_catalog_is_opt_in(self):
+        assert "read_file_ranges" not in {tool.name for tool in FilesPlugin().get_tools()}
+        [batch] = [tool for tool in FilesPlugin(config={"batch_reads": True}).get_tools()
+                   if tool.name == "read_file_ranges"]
+        schema = batch.parameters["ranges"]
+        assert (schema["minItems"], schema["maxItems"]) == (1, 4)
+        assert schema["items"]["additionalProperties"] is False
+        assert batch.idempotent and not batch.requires_approval
+
+
+async def test_batch_source_ranges_keep_order_limits_revisions_and_grants(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = workspace / "source.txt"
+    source.write_text("x" * 4500 + "\nlast line\n")
+    outside = tmp_path / "private.txt"
+    outside.write_text("private bytes\n")
+    (workspace / "outside").symlink_to(outside)
+    plugin = FilesPlugin(config={"allowed_dirs": [str(workspace)], "batch_reads": True})
+    await plugin.initialize()
+
+    pages = (await plugin.read_file_ranges([
+        {"path": str(source), "limit": 1},
+        {"path": str(workspace / "outside")},
+        {"path": str(source), "tail_lines": 1},
+    ]))["results"]
+    assert len(pages[0]["lines"][0]) == 4096
+    assert "outside allowed directories" in pages[1]["error"] and "private bytes" not in str(pages)
+    assert pages[2]["lines"] == ["2|last line"]
+    continuation = pages[0]["next_read"]
+    [following] = (await plugin.read_file_ranges([continuation]))["results"]
+    assert following["revision"] == pages[0]["revision"] and following["lines"][0].endswith("x" * 100)
+    source.write_text("new source bytes\n")
+    [stale] = (await plugin.read_file_ranges([continuation]))["results"]
+    assert "error" in stale and "new source bytes" not in str(stale)
+
+
+async def test_batch_source_ranges_validate_all_items_before_reading(initialized_plugin, monkeypatch):
+    async def unexpected_read(**kwargs):
+        pytest.fail("Invalid batch started a read")
+
+    monkeypatch.setattr(initialized_plugin, "read_file_lines", unexpected_read)
+    result = await initialized_plugin.read_file_ranges([{"path": "valid.py"}, {"path": "other.py", "offset": True}])
+    assert result == {"error": "Invalid read arguments at range 2.", "code": "invalid_args"}
+
 
 class TestListDir:
     async def test_list_dir_basic(self, initialized_plugin, tmp_path):

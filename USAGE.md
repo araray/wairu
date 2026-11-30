@@ -3450,6 +3450,21 @@ position and the file revision. If another process changes the file, the
 continuation asks for a fresh read. The lite coding loop and its review
 workers can issue successive reads this way.
 
+Enable the combined source reader in the active profile to request several
+independent file ranges with one tool call.
+
+```toml
+[wairu.plugins.files]
+batch_reads = true
+```
+
+`read_file_ranges` accepts one to four entries in `ranges`. Each entry uses
+the same line, tail and continuation arguments as `read_file_lines` and a
+character limit of up to 4,096. The `results` array follows request order.
+Each page retains its own revision, and a path error occupies its original
+position. Pass a returned `next_read` object as a new range to continue that
+page. Resume a recorded batch read with the same profile.
+
 Each page scans the file in 64 KiB blocks. A short selection in a large file
 uses bounded memory and still reads through EOF to count lines and verify the
 complete revision. If the file changes during the scan, the tool returns an

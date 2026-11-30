@@ -4880,6 +4880,9 @@ class ToolDispatcher:
 
         def eligible(call):
             name = call["name"]
+            # The batch reader already uses the four local read slots itself.
+            if name == "read_file_ranges":
+                return False
             if not self._is_tool_allowed(name) or (advertised_names is not None and name not in advertised_names):
                 return False
             if receipts:
