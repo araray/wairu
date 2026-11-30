@@ -30,6 +30,7 @@ _SOURCE_LABELS = {
     "staged": "staged context", "active_item": "active context item", "retrieval": "retrieved context",
     "query": "current user query", "retrieval_query": "query with retrieval",
     "compacted_history": "saved history handoff",
+    "compacted_active_history": "active-turn handoff",
 }
 _ACTION_LABELS = {
     "history_policy": "Excluded by history policy",
@@ -39,15 +40,22 @@ _ACTION_LABELS = {
     "orphan_result": "Removed orphan tool result",
     "request_repaired": "Repaired tool declaration",
     "history_handoff": "Replaced by history handoff",
+    "active_history_handoff": "Replaced by active-turn handoff",
 }
 _HISTORY_SOURCES = frozenset({"history", "tool_exchange"})
 _ACTION_SOURCES = {
     "history_policy": _HISTORY_SOURCES,
     "history_budget": _HISTORY_SOURCES,
     "history_handoff": _HISTORY_SOURCES,
+    "active_history_handoff": _HISTORY_SOURCES,
     "item_clipped": {"staged", "active_item", "retrieval"},
 }
 _USAGE_FIELDS = ("prompt_tokens", "completion_tokens", "cached_prompt_tokens")
+_HANDOFF_SOURCES = {
+    "history_handoff": "compacted_history",
+    "active_history_handoff": "compacted_active_history",
+}
+_PREPARATION_KEYS = ("preparation_v3", "preparation_v2", "preparation")
 _PRESSURE_OUTCOMES = frozenset({
     "compacted", "below_watermark", "no_closed_source", "no_eligible_cut", "budget_unavailable",
     "compaction_unavailable", "no_reduction", "still_over_budget", "validated", "interrupted",
@@ -109,18 +117,22 @@ def manifest_fields(manifest):
                     "changes": [list(row) for row in preparation.changes],
                 }, result["messages"])
                 # Earlier readers can still open the base manifest for handoff traces.
-                key = "preparation_v2" if "compacted_history" in validated["source_counts"] else "preparation"
+                counts = validated["source_counts"]
+                key = ("preparation_v3" if "compacted_active_history" in counts else
+                       "preparation_v2" if "compacted_history" in counts else "preparation")
                 result[key] = validated
         except (AttributeError, TypeError, ValueError):
             pass  # Older or incompatible provenance must not hide the attempt or its base manifest.
-    if (handoff := getattr(manifest, "history_handoff", None)) is not None:
-        try:
-            result["history_handoff"] = _validate_handoff(
-                {name: getattr(handoff, name) for name in ("start", "end", "position", "identity")},
-                result["messages"], result.get("preparation_v2"),
-            )
-        except (AttributeError, TypeError, ValueError):
-            pass
+    for kind in _HANDOFF_SOURCES:
+        if (handoff := getattr(manifest, kind, None)) is not None:
+            try:
+                result[kind] = _validate_handoff(
+                    {name: getattr(handoff, name) for name in ("start", "end", "position", "identity")},
+                    result["messages"], next((result[key] for key in _PREPARATION_KEYS if key in result), None),
+                    kind=kind,
+                )
+            except (AttributeError, TypeError, ValueError):
+                pass
     return result
 
 
@@ -218,7 +230,7 @@ def context_packing_fields(manifest, messages):
         packing["estimated_budget"] = budget
     if (truncated := evidence["truncation_observed"]) is not None:
         packing["truncation_observed"] = truncated
-    if preparation := (evidence.get("preparation_v2") or evidence.get("preparation")):
+    if preparation := next((evidence[key] for key in _PREPARATION_KEYS if key in evidence), None):
         if _count(messages) and messages == evidence["messages"]["total"]:
             packing["preparation"] = {key: preparation[key] for key in ("source_counts", "changes")}
     return packing
@@ -271,10 +283,11 @@ def valid_context_packing(packing, messages):
     return True
 
 
-def _validate_handoff(handoff, messages, preparation):
+def _validate_handoff(handoff, messages, preparation, *, kind):
     if not isinstance(handoff, dict) or handoff.keys() != {"start", "end", "position", "identity"}:
         raise ValueError("Invalid prepared history range")
     start, end, position, identity = (handoff[key] for key in ("start", "end", "position", "identity"))
+    source = _HANDOFF_SOURCES[kind]
     if (
         not all(_count(value) for value in (start, end, position, messages["total"]))
         or end <= start or not 1 <= position <= messages["total"]
@@ -284,12 +297,12 @@ def _validate_handoff(handoff, messages, preparation):
     for index, block in enumerate(messages["blocks"]):
         if block[0] == position and (
             block[1:3] != ["assistant", identity]
-            or (preparation and preparation["positions"][index] != "compacted_history")
+            or (preparation and preparation["positions"][index] != source)
         ):
             raise ValueError("History replacement differs from its prepared message")
     if preparation and (
-        preparation["source_counts"].get("compacted_history") != 1
-        or sum(count for action, _, count in preparation["changes"] if action == "history_handoff") != end - start
+        preparation["source_counts"].get(source) != 1
+        or sum(count for action, _, count in preparation["changes"] if action == kind) != end - start
     ):
         raise ValueError("History range differs from preparation evidence")
     return handoff
@@ -310,15 +323,20 @@ def validate_manifest(manifest):
         "estimated_budget": budget,
         "truncation_observed": truncation,
     }
-    if "preparation" in manifest and "preparation_v2" in manifest:
+    if sum(key in manifest for key in _PREPARATION_KEYS) > 1:
         raise ValueError("Multiple context preparation representations")
-    for key in ("preparation", "preparation_v2"):
+    for key in _PREPARATION_KEYS:
         if key in manifest:
             result["preparation"] = _validate_preparation(manifest[key], result["messages"])
-    if "history_handoff" in manifest:
-        result["history_handoff"] = _validate_handoff(
-            manifest["history_handoff"], result["messages"], result.get("preparation"),
-        )
+    for kind in _HANDOFF_SOURCES:
+        if kind in manifest:
+            result[kind] = _validate_handoff(
+                manifest[kind], result["messages"], result.get("preparation"), kind=kind,
+            )
+    prior, active = (result.get(kind) for kind in _HANDOFF_SOURCES)
+    if prior and active and (prior["end"] >= active["start"] or prior["position"] >= active["position"]
+                             or prior["identity"] == active["identity"]):
+        raise ValueError("Invalid active-turn replacement order")
     return result
 
 
@@ -343,8 +361,8 @@ def context_summary(manifest):
         "estimated_budget": manifest["estimated_budget"],
         "truncation_observed": manifest["truncation_observed"],
         **({"preparation": preparation} if (preparation := _preparation_summary(manifest)) is not None else {}),
-        **({"history_handoff": {k: handoff[k] for k in ("start", "end", "position")}}
-           if (handoff := manifest.get("history_handoff")) is not None else {}),
+        **{kind: {key: handoff[key] for key in ("start", "end", "position")}
+           for kind in _HANDOFF_SOURCES if (handoff := manifest.get(kind)) is not None},
     }
 
 
@@ -700,6 +718,8 @@ def format_context_progression(report, *, capture_state=None):
                 lines.extend(f"  {line}" for line in format_preparation_changes(preparation))
             if handoff := evidence.get("history_handoff"):
                 lines.append(f"  Observed history handoff · {handoff['end'] - handoff['start']:,} saved messages replaced")
+            if handoff := evidence.get("active_history_handoff"):
+                lines.append(f"  Observed active-turn handoff · {handoff['end'] - handoff['start']:,} saved messages replaced")
         else:
             lines.append("  Preparation evidence unavailable")
         if transition := row.get("transition"):

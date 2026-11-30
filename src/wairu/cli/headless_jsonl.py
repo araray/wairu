@@ -13,7 +13,9 @@ from contextlib import contextmanager, redirect_stdout, suppress
 from functools import partial
 
 from wairu.sessions.coding_program_contract import EXIT_PROGRAM_APPROVAL_REQUIRED
-from wairu.sessions.headless_compaction import HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED, WORKER_COMPACTION_EVENT
+from wairu.sessions.headless_compaction import (
+    HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, ROLLING_SKIP_EVENTS, WORKER_COMPACTION_EVENT,
+)
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
 from wairu.sessions.live_response import VisibleResponse
 from wairu.sessions.process_usage import recorded_shell_usage
@@ -368,7 +370,7 @@ def _observations(body, context_field):
 
 
 def _context_links(body):
-    return {field: body[field] for field in ("pressure_sequence", "instruction_sequence", "context_retry_sequence",
+    return {field: body[field] for field in ("pressure_sequence", "rolling_cut_sequence", "instruction_sequence", "context_retry_sequence",
                                             "headless_prompt_sequence", "worker_synthesis")
             if body.get(field) is not None}
 
@@ -423,7 +425,7 @@ class CodingFrames:
                       **self._tool_stall.synthesis(body["step"]),
                       **({"steering_count": len(body["steering"])} if body.get("steering") else {}),
                       **({"task_pinned": True} if self._pin_task and body["step"] > 0 else {}))
-        elif kind in ("context.pressure", HEADLESS_COMPACTION_EVENT, HEADLESS_COMPACTION_SKIPPED):
+        elif kind in ("context.pressure", HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, *ROLLING_SKIP_EVENTS):
             self.emit(kind, **origin, **context_pressure_fields(body),
                       **({"step": body["step"]} if kind != "context.pressure" else {}))
         elif kind == HEADLESS_PROMPT_EVENT and (recall := headless_recall_summary(body)) is not None:

@@ -11,8 +11,11 @@ from wairu.sessions.saved_text_reads import (
 
 HEADLESS_COMPACTION_EVENT = "context.headless_compacted"
 HEADLESS_COMPACTION_SKIPPED = "context.headless_compaction_skipped"
+INTERACTIVE_COMPACTION_EVENT = "context.interactive_compacted"
+INTERACTIVE_COMPACTION_SKIPPED = "context.interactive_compaction_skipped"
 WORKER_COMPACTION_EVENT = "context.worker_compacted"
-ROLLING_COMPACTION_EVENTS = (HEADLESS_COMPACTION_EVENT, WORKER_COMPACTION_EVENT)
+ROLLING_COMPACTION_EVENTS = (HEADLESS_COMPACTION_EVENT, INTERACTIVE_COMPACTION_EVENT, WORKER_COMPACTION_EVENT)
+ROLLING_SKIP_EVENTS = (HEADLESS_COMPACTION_SKIPPED, INTERACTIVE_COMPACTION_SKIPPED)
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 ROLLING_READ_EVIDENCE = 1
 WORKTREE_ROLLING_READ_EVIDENCE = 2
@@ -22,15 +25,24 @@ _SKIP_OUTCOMES = {"no_eligible_cut", "compaction_unavailable", "no_reduction"}
 
 
 def headless_compaction_policy(settings):
+    return _coding_compaction_policy(settings, "headless")
+
+
+def interactive_compaction_policy(settings):
+    return _coding_compaction_policy(settings, "interactive")
+
+
+def _coding_compaction_policy(settings, scope):
     if not isinstance(settings, dict):
         return None
     thresholds = {
         f"threshold_{unit}": settings[key]
-        for unit in _WATERMARK_UNITS if (key := f"headless_threshold_{unit}") in settings
+        for unit in _WATERMARK_UNITS if (key := f"{scope}_threshold_{unit}") in settings
     }
-    reopen = settings.get("headless_reopen_text_reads", False)
+    reopen_setting = f"{scope}_reopen_text_reads"
+    reopen = settings.get(reopen_setting, False)
     if type(reopen) is not bool or (reopen and not thresholds):
-        raise ValueError("headless_reopen_text_reads requires a boolean and an enabled headless watermark")
+        raise ValueError(f"{reopen_setting} requires a boolean and an enabled {scope} watermark")
     if not thresholds:
         return None
     from wairu.sessions.coding_handoff import DEFAULT_KEEP_RECENT
@@ -38,7 +50,7 @@ def headless_compaction_policy(settings):
     policy = {**thresholds, "keep_recent": settings.get("keep_recent", DEFAULT_KEEP_RECENT),
               "rolling_read_evidence": SAVED_TEXT_READ_POLICY if reopen else ROLLING_READ_EVIDENCE}
     if not valid_headless_compaction_policy(policy):
-        raise ValueError("Headless compaction watermarks and keep_recent must be positive integers")
+        raise ValueError(f"{scope.capitalize()} compaction watermarks and keep_recent must be positive integers")
     return policy
 
 
@@ -70,6 +82,18 @@ def _rolling_watermarks(policy):
     return {unit: policy[key] for unit in _WATERMARK_UNITS if (key := f"threshold_{unit}") in policy}
 
 
+def describe_rolling_compaction(decision):
+    outcome = decision["outcome"].replace("_", " ")
+    parts = [f"step {decision['step'] + 1}", outcome, f"receipt {decision['sequence']}"]
+    for unit in ("tokens", "bytes"):
+        if f"before_{unit}" in decision:
+            size = f"{decision[f'before_{unit}']:,}"
+            if f"after_{unit}" in decision:
+                size += f" → {decision[f'after_{unit}']:,}"
+            parts.append(f"{size} estimated {unit}")
+    return " · ".join(parts)
+
+
 def _reduces_pressure(before, after, watermarks):
     exceeded = False
     for unit, watermark in watermarks.items():
@@ -82,21 +106,22 @@ def _reduces_pressure(before, after, watermarks):
     return exceeded
 
 
-def valid_rolling_skip(body, policy):
+def valid_rolling_skip(body, policy, *, interactive=False):
     watermarks = _rolling_watermarks(policy)
-    if ("bytes" not in watermarks or body.keys() != {
-        "step", "outcome", "before_tokens", "before_bytes", *(f"watermark_{unit}" for unit in watermarks),
+    units = _WATERMARK_UNITS if "bytes" in watermarks else ("tokens",)
+    if (not interactive and "bytes" not in watermarks) or (body.keys() != {
+        "step", "outcome", *(f"before_{unit}" for unit in units), *(f"watermark_{unit}" for unit in watermarks),
     } or not isinstance(body["outcome"], str) or body["outcome"] not in _SKIP_OUTCOMES):
         return False
     return (
-        all(type(body[f"before_{unit}"]) is int and 0 < body[f"before_{unit}"] < 2**53 for unit in _WATERMARK_UNITS)
+        all(type(body[f"before_{unit}"]) is int and 0 < body[f"before_{unit}"] < 2**53 for unit in units)
         and all(type(body[f"watermark_{unit}"]) is int and body[f"watermark_{unit}"] == bound
                 for unit, bound in watermarks.items())
         and any(body[f"before_{unit}"] >= bound for unit, bound in watermarks.items())
     )
 
 
-def valid_rolling_cut(body, policy, previous, *, worker=False):
+def valid_rolling_cut(body, policy, previous, *, worker=False, interactive=False):
     watermarks = _rolling_watermarks(policy)
     units = ("tokens", "bytes") if "bytes" in watermarks else ("tokens",)
     fields = {"step", "store", "source_ids", "source_digest", "text", "outcome"}
@@ -113,6 +138,12 @@ def valid_rolling_cut(body, policy, previous, *, worker=False):
             return False
     if not worker and saved_text_reads_enabled(policy):
         fields.add("saved_text_reads")
+    if interactive:
+        fields.update(("task_id", "history"))
+        task = body.get("task_id")
+        if (not isinstance(task, str) or not task or len(task) > 256
+                or (previous and previous["task_id"] != task)):
+            return False
     if body.keys() != fields or body["outcome"] != "compacted":
         return False
     before = {unit: body[f"before_{unit}"] for unit in units}
@@ -134,7 +165,7 @@ def valid_rolling_cut(body, policy, previous, *, worker=False):
     )
 
 
-async def rolling_compaction_options(client, receipts, step, request, options, policy, *, worker=False):
+async def rolling_compaction_options(client, receipts, step, request, options, policy, *, worker=False, interactive=False):
     """Bind a compacted prefix to this and later requests without rewriting saved history."""
     from llmcore.exceptions import LLMCoreError
 
@@ -148,8 +179,12 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
     store = storage_binding(client)
     if current and current["store"] != store:
         raise UnsettledTurn("handoff_changed", "The rolling compaction session store changed")
+    retry = receipts.context_retry
+    skipped = (receipts.rolling_skip or {}).get("step") == step
     if (
-        options.get("required_tool_result_ids") and not receipts.context_retry
+        options.get("required_tool_result_ids")
+        and (not retry or (interactive and retry["step"] < step))
+        and not (interactive and skipped)
         and (receipts.provider_attempt or {}).get("step", -1) < step
         and (current is None or current["step"] < step)
     ):
@@ -157,23 +192,28 @@ async def rolling_compaction_options(client, receipts, step, request, options, p
             session = await client.get_session(receipts.opened["llmcore_session_id"])
         except LLMCoreError as exc:
             raise UnsettledTurn("history_unavailable", "Could not read settled history for rolling compaction") from exc
-        if history_receipt(session.messages)["digest"] != receipts.steps[step - 1]["history"]:
+        history = receipts.steps[step - 1]["history"]
+        if history_receipt(session.messages)["digest"] != history:
             raise UnsettledTurn("history_changed", "The settled history changed before rolling compaction")
         checkout = receipts.worker.checkout if policy.get("preserve_worktree_reads") else None
-        diagnostic = not worker and "threshold_bytes" in policy and (receipts.rolling_skip or {}).get("step") != step
+        diagnostic = interactive or (not worker and "threshold_bytes" in policy and not skipped)
         decision = await _prepare_cut(
             session, policy, current, receipts.opened["prompt"], request, options,
-            worker=worker, checkout=checkout, diagnose_skip=diagnostic, receipts=receipts,
+            worker=worker, interactive=interactive, checkout=checkout, diagnose_skip=diagnostic, receipts=receipts,
         )
         if decision and decision["outcome"] == "compacted":
-            kind = WORKER_COMPACTION_EVENT if worker else HEADLESS_COMPACTION_EVENT
-            await receipts.add(kind, str(step), step=step, store=store, **decision)
+            kind = (INTERACTIVE_COMPACTION_EVENT if interactive else
+                    WORKER_COMPACTION_EVENT if worker else HEADLESS_COMPACTION_EVENT)
+            await receipts.add(kind, str(step), step=step, store=store,
+                               **({"history": history} if interactive else {}), **decision)
             current = receipts.rolling_cut
         elif decision:
-            await receipts.add(HEADLESS_COMPACTION_SKIPPED, str(step), step=step, **decision)
+            origin = INTERACTIVE_COMPACTION_SKIPPED if interactive else HEADLESS_COMPACTION_SKIPPED
+            await receipts.add(origin, str(step), step=step, **decision)
     if current is None:
         return options
-    prepared = {**options, "history_handoff": _handoff(current)}
+    key = "active_history_handoff" if interactive else "history_handoff"
+    prepared = {**options, key: _handoff(current)}
     if current.get("retain_assignment"):
         from wairu.sessions.turn_steering import MAX_GUIDANCE_BYTES
 
@@ -206,8 +246,8 @@ def _replay_bytes(messages):
     return size
 
 
-async def _prepare_cut(session, policy, current, task, request, options, *, worker=False, checkout=None, diagnose_skip=False,
-                       receipts=None):
+async def _prepare_cut(session, policy, current, task, request, options, *, worker=False, interactive=False,
+                       checkout=None, diagnose_skip=False, receipts=None):
     from llmcore.context.history_handoff import MAX_HANDOFF_BYTES, history_handoff_digest, resolve_history_handoff
     from llmcore.exceptions import ContextError
     from llmcore.models import Message, Role
@@ -222,11 +262,30 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                       if msg.role == Role.USER and (msg.content == task or (
                           worker and isinstance(msg.content, str) and msg.content.startswith(task + "\n\n")
                       )))
-    task_index = max(task_positions, default=len(messages)) if worker else next(task_positions, len(messages))
+    if interactive:
+        task_index = _interactive_task_index(messages, receipts.opened)
+    else:
+        task_index = max(task_positions, default=len(messages)) if worker else next(task_positions, len(messages))
     base = options.get("history_handoff") if worker else None
+    prior = None
+    if interactive:
+        if recovered := (receipts.context_retry or {}).get("handoff"):
+            prior = _handoff(recovered)
+        else:
+            prior = options.get("history_handoff")
     try:
         base_range = resolve_history_handoff(session, base) if base else None
-        active = resolve_history_handoff(session, _handoff(current)) if current else base_range
+        if interactive:
+            from llmcore.context.history_handoff import resolve_history_handoffs
+
+            prior_range, active = resolve_history_handoffs(session, prior, _handoff(current) if current else None)
+            if prior_range and prior_range.end > task_index:
+                raise ContextError("The saved conversation handoff covers the current task")
+            if active and (active.start != task_index + 1 or current["task_id"] != messages[task_index].id):
+                raise ContextError("The active history handoff changed its task occurrence")
+        else:
+            prior_range = None
+            active = resolve_history_handoff(session, _handoff(current)) if current else base_range
     except ContextError as exc:
         raise UnsettledTurn("handoff_changed", "The recorded history projection no longer matches the session") from exc
     # Keep the task at its original position unless extending an earlier handoff.
@@ -237,7 +296,7 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
     eligible = len(ids) > len(old) and ids[:len(old)] == old and task_index != len(messages)
     if not eligible and not diagnose_skip:
         return None
-    projected = [*messages[:active.start], active.message, *messages[active.end:]] if active else messages
+    projected = _project_replay(messages, prior_range, active)
     # The assistant declaration in extras repeats the last saved assistant message.
     feedback = options["extra_messages"][1:]
     guidance = options.get("request_guidance")
@@ -298,12 +357,40 @@ async def _prepare_cut(session, policy, current, task, request, options, *, work
                 cut["exact_read_pages"] = len(exact_pages)
             if text_policy:
                 cut["saved_text_reads"] = text_roster
-            candidate = resolve_history_handoff(session, _handoff(cut))
+            if interactive:
+                cut["task_id"] = messages[task_index].id
+                _, candidate = resolve_history_handoffs(session, prior, _handoff(cut))
+            else:
+                candidate = resolve_history_handoff(session, _handoff(cut))
         except (ValueError, ContextError):
             continue
-        after = await measures([*messages[:candidate.start], candidate.message, *messages[candidate.end:]], after_guidance)
+        after = await measures(_project_replay(messages, prior_range, candidate), after_guidance)
         if _reduces_pressure(before, after, watermarks):
             return {**cut, "outcome": "compacted", **observation,
                     **{f"after_{unit}": count for unit, count in after.items()}}
         declined = "no_reduction"
     return {"outcome": declined, **observation} if diagnose_skip else None
+
+
+def _project_replay(messages, prior, active):
+    if active:
+        messages = [*messages[:active.start], active.message, *messages[active.end:]]
+    if prior:
+        messages = [*messages[:prior.start], prior.message, *messages[prior.end:]]
+    return messages
+
+
+def _interactive_task_index(messages, opened):
+    from wairu.sessions.coding_archive import verified_prefix
+    from wairu.sessions.coding_receipts import UnsettledTurn
+
+    try:
+        prefix = verified_prefix(messages, opened)
+    except ValueError as exc:
+        raise UnsettledTurn("history_changed", "The admitted pre-turn history changed before rolling compaction") from exc
+    first_reply = next((index for index in range(len(prefix), len(messages))
+                        if messages[index].role == "assistant"), len(prefix))
+    index = first_reply - 1
+    if index < len(prefix) or messages[index].role != "user" or messages[index].content != opened["prompt"]:
+        raise UnsettledTurn("history_changed", "The saved first model step does not identify the admitted task")
+    return index

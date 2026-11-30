@@ -329,6 +329,13 @@ def turn_usage_in(db, journal, workspace, parent, turn_id, *, include_requests=F
         from wairu.sessions.session_tasks import headless_task_summary_in
 
         detail["task_list"] = headless_task_summary_in(db, workspace, turn.id)
+    if turn.opened.get("interactive_compaction") and (turn.rolling_cut or turn.rolling_skip):
+        from wairu.sessions.trace_context import context_pressure_fields
+
+        detail["interactive_compaction"] = [
+            {**context_pressure_fields(decision), "step": decision["step"], "sequence": decision["sequence"]}
+            for decision in (turn.rolling_cut, turn.rolling_skip) if decision
+        ]
     if include_provider_latency or include_requests:
         from wairu.sessions.provider_latency import provider_latency_profile
         from wairu.sessions.recorded_provider import provider_outcomes_for_turn_in

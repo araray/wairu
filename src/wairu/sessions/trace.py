@@ -173,6 +173,7 @@ def _encode_record(row):
     if len(encoded) > _RECORD_LIMIT and (manifest := row.get("context_manifest")):
         manifest.pop("preparation", None)
         manifest.pop("preparation_v2", None)
+        manifest.pop("preparation_v3", None)
         encoded = json.dumps(row, separators=(",", ":")) + "\n"
         if len(encoded) > _RECORD_LIMIT:
             row.pop("context_manifest")

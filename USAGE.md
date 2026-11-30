@@ -833,6 +833,29 @@ estimated input ceiling. `wairu turn show "$turn"` reports the decision,
 the estimates, and the handoff pinned for replay. The provider still applies
 its actual context limit.
 
+In a recorded interactive Lite turn, set a rolling watermark to shorten
+settled exchanges before the next dependent model request.
+
+```toml
+[wairu.compaction]
+interactive_threshold_bytes = 128000
+keep_recent = 8
+```
+
+Use `interactive_threshold_tokens` for an additional local token watermark.
+Wairu keeps the original task, the separately published conversation handoff,
+workspace guidance, delivered steering, recent history and the current tool
+result. It records the cut or the reason it could find no smaller projection.
+The original transcript remains available, and `/resume-turn` reuses the saved
+cut and admitted watermarks after a restart.
+
+Set `interactive_reopen_text_reads = true` to include receipt-backed historical
+`read_file` feedback in compacted history. This requires the direct file reader
+and the active read grants. The model can use `read_saved_text` while that tool
+is available. Use `/context --recovery`, `/usage last`, or `wairu turn watch ID`
+to see the local projection estimates. The serialized Chat Completions estimate,
+HTTP byte count and provider-reported token usage are separate observations.
+
 Add `reactive = true` under the same section to allow one context retry per
 recorded turn after a definitive native Kimi or DeepSeek chat completions
 rejection. This requires an llmcore build with native context recovery. Wairu

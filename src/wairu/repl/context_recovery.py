@@ -33,7 +33,8 @@ _TURN_SCOPE = f"""
 """
 _RECOVERY_EVENTS = """
     (e.kind IN ('attempt.not_sent', 'attempt.context_rejected', 'context.retry.prepared',
-                'context.retry.stopped', 'feedback.compacted')
+                'context.retry.stopped', 'feedback.compacted', 'context.interactive_compacted',
+                'context.interactive_compaction_skipped')
      OR (e.kind='context.pressure' AND json_extract(e.body,'$.outcome')='compacted'))
 """
 
@@ -113,6 +114,11 @@ def _turn_rows(turn):
         ceiling = _counts(pressure.get("budget", {}), ("prompt_tokens_available", "usable"))
         if counts or ceiling:
             yield "Local token estimates · " + " · ".join(part for part in (counts, ceiling) if part)
+    if turn.opened.get("interactive_compaction"):
+        from wairu.sessions.headless_compaction import describe_rolling_compaction
+
+        yield from (f"Active-turn compaction · {describe_rolling_compaction(decision)}"
+                    for decision in (turn.rolling_cut, turn.rolling_skip) if decision)
     if preflight := turn.last_preflight:
         source = _SOURCES.get(preflight.get("context_source"), "required native tool feedback")
         yield (f"Local preflight · step {preflight['step'] + 1} · {source} · request not sent"
@@ -173,7 +179,7 @@ def _format_recovery(turn, sequence, handoff):
         rows.append(" · ".join(parts))
     elif not turn:
         rows.append("No recorded context decisions or published handoff for this conversation.")
-    if turn and not any((turn.context_pressure, turn.last_preflight, turn.last_context_rejection,
+    if turn and not any((turn.context_pressure, turn.rolling_cut, turn.rolling_skip, turn.last_preflight, turn.last_context_rejection,
                          turn.context_retry_stop, turn.active_handoff)):
         rows.append("This turn has no recorded context decision.")
     return "\n".join(rows)

@@ -269,6 +269,7 @@ def turn_usage(
             payload["shell_feedback_offload"] = feedback
         if task_list := report.get("task_list"):
             payload["task_list"] = task_list
+        payload.update({key: report[key] for key in ("native_input", "interactive_compaction") if key in report})
         payload["rows"] = [{"metric": label, "value": value} for label, value in rows]
         typer.echo(json.dumps(payload, ensure_ascii=False))
     else:

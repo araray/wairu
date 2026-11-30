@@ -146,7 +146,7 @@ def observe_saved_text_page(turn, body, sequence):
     step, call_id = body.get("step"), execution.get("call_id")
     cut = turn.rolling_cut or {}
     attempt = turn.provider_attempt or {}
-    if "sequence" not in cut or attempt.get("pressure_sequence") != cut["sequence"] or attempt.get("step") != step:
+    if "sequence" not in cut or _projected_cut(attempt) != cut["sequence"] or attempt.get("step") != step:
         return None
     arguments = next((call["arguments"] for call in turn.steps.get(step, {}).get("calls", ())
                       if call["name"] == SAVED_TEXT_READ_TOOL and call["id"] == call_id), {})
@@ -163,6 +163,10 @@ def observe_saved_text_page(turn, body, sequence):
     return {"context_cut_sequence": cut["sequence"], "source_result_sequence": entry["receipt"],
             "result_sequence": sequence, "start": page["start"], "end": page["end"],
             "available_bytes": page["available_bytes"]}
+
+
+def _projected_cut(attempt):
+    return attempt.get("rolling_cut_sequence", attempt.get("pressure_sequence"))
 
 
 class SavedTextReader:
@@ -189,7 +193,7 @@ class SavedTextReader:
         if execution is None or not self.allowed(None):
             raise ValueError("Saved text selector is unavailable")
         # The cut is projected on the wire only after the next request starts.
-        if (self.turn.provider_attempt or {}).get("pressure_sequence") != cut["sequence"]:
+        if _projected_cut(self.turn.provider_attempt or {}) != cut["sequence"]:
             raise ValueError("Saved text selector is unavailable")
         source = execution["local_text_source"]
         if not await asyncio.to_thread(self.allowed, source):

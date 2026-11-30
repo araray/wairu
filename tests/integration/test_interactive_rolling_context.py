@@ -1,0 +1,194 @@
+"""Verify that a native AVUI turn reuses its recorded cut after process loss."""
+
+import inspect
+import json
+import sys
+from pathlib import Path
+from threading import Event
+from uuid import uuid4
+
+import pytest
+
+from tests.integration import test_interactive_handoff as conversation_fixture
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.headless_compaction import INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED
+from wairu.sessions.journal import SessionJournal
+from wairu.sessions.turn_steering import queue_steering
+
+
+def test_installed_avui_reuses_a_cut_before_reserved_verification(tmp_path, monkeypatch):
+    from llmcore.api import LLMCore
+
+    pytest.importorskip("avui")
+    entry = Path(sys.executable).with_name("wairu-next")
+    if not entry.is_file() or "active_history_handoff" not in inspect.signature(LLMCore.chat).parameters:
+        pytest.skip("Requires the installed Wairu and llmcore active handoffs")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    import replacement as fixture
+    from replacement_interactive import Peer, wairu_status
+
+    workspace = tmp_path / "checkout"
+    counter = tmp_path / "verification-runs"
+    fixture.seed(workspace, verifier_counter=counter)
+    guidance = "Scoped workspace instructions for this test."
+    (workspace / "AGENTS.md").write_text(guidance + "\n")
+    secret_middle = "Historical middle marker."
+    historical = "Old evidence row. " * 210 + secret_middle + " Retired row." * 210
+    (workspace / "history.txt").write_text(historical)
+    correction = "Keep the existing per-item arithmetic rule."
+    verifier = "python3 -B verify.py"
+    crash = """
+import os
+from wairu.cli.main import next_main
+from wairu.sessions.coding_receipts import CodingReceipts
+from wairu.sessions.headless_compaction import INTERACTIVE_COMPACTION_EVENT
+
+original = CodingReceipts.add
+async def stop_after_commit(self, kind, *args, **kwargs):
+    await original(self, kind, *args, **kwargs)
+    if kind == INTERACTIVE_COMPACTION_EVENT:
+        os._exit(74)
+
+CodingReceipts.add = stop_after_commit
+next_main()
+"""
+
+    class Script(fixture.CodingScript):
+        def __init__(self):
+            super().__init__("wairu", workspace)
+            self.admitted = Event()
+            self.release = Event()
+            self.prior = None
+            self.cut = None
+            self.archived = None
+
+        def answer(self, body):
+            try:
+                return self._answer(body)
+            except AssertionError as exc:
+                raise ValueError(str(exc)) from exc
+
+        def _answer(self, body):
+            messages = body["messages"]
+            if fixture.TITLE in json.dumps(messages) and not body.get("tools"):
+                return super().answer(body)
+            step = len(self.checks)
+            if step == 0:
+                assert messages[-1]["content"].endswith(f"\n\n{fixture.PROMPT}")
+            else:
+                assert sum(m["role"] == "user" and m["content"] == fixture.PROMPT for m in messages) == 1
+            assert self.prior in [m["content"] for m in messages]
+            assert guidance in messages[-1]["content"]
+            self.checks.append(step)
+            if step == 0:
+                self.admitted.set()
+                assert self.release.wait(15)
+                return "old-read", "read_file", {"path": "history.txt"}
+            assert correction in messages[-1]["content"]
+            if step == 1:
+                self.archived = fixture.native_feedback(messages, "old-read")[-1][1]
+                assert secret_middle in self.archived
+                return "current-edit", *self.steps[1]
+            if step == 2:
+                assert not fixture.native_feedback(messages, "old-read")
+                assert self.cut["text"] in [m["content"] for m in messages]
+                assert secret_middle not in self.cut["text"]
+                [reference] = self.cut["saved_text_reads"]
+                assert fixture.native_feedback(messages, "current-edit")[0] == ("call", self.steps[1][0])
+                assert fixture.NEW in workspace.joinpath("quote.py").read_text()
+                offset = self.archived.encode().index(secret_middle.encode())
+                return "saved-history", "read_saved_text", {"ref": reference["ref"], "offset": offset, "limit": 120}
+            if step == 3:
+                result = json.loads(fixture.native_feedback(messages, "saved-history")[-1][1])
+                assert result["data"].startswith(secret_middle)
+                assert (workspace / "history.txt").read_text() == "Current working copy.\n"
+                [tool] = body["tools"]
+                assert tool["function"]["name"] == "run_command"
+                assert tool["function"]["parameters"]["properties"]["command"] == {"type": "string", "enum": [verifier]}
+                return "exact-check", "run_command", {"command": verifier}
+            assert step == 4 and not body.get("tools")
+            assert fixture.VERIFIED in fixture.native_feedback(messages, "exact-check")[-1][1]
+            return fixture.FINAL
+
+    script = Script()
+    with fixture.serve(script) as endpoint:
+        env, flags = fixture.configure("wairu", tmp_path, endpoint)
+        env.update(TERM="xterm-256color", TIKTOKEN_CACHE_DIR=str(Path(sys.prefix) / "share/tiktoken"))
+        profile = Path(flags[1])
+        settings = ('\n[wairu.project]\nscoped_instructions=true\n'
+                    '\n[wairu.plugins.files]\nallowed_dirs=["."]\n'
+                    '\n[wairu.compaction]\ninteractive_threshold_bytes=3000\nkeep_recent=1\n'
+                    'interactive_reopen_text_reads=true\n')
+        profile.write_text(profile.read_text() + settings)
+        traces = tmp_path / "traces"
+        traces.mkdir()
+        store = tmp_path / "sessions"
+        store.mkdir()
+        transcript = conversation_fixture.conversation()
+        transcript.messages[1].content = fixture.PROMPT
+        (store / "owner.json").write_text(transcript.model_dump_json())
+        journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
+        monkeypatch.setattr(conversation_fixture, "default_journal", lambda: journal)
+        earlier = conversation_fixture._closed_turn(workspace, transcript.messages, "owner", "deepseek", fixture.MODEL)
+        handoff = [*flags[:2], "turn", "handoff", earlier.id, "--session", "owner", "--keep-recent", "2"]
+
+        def cli(arguments):
+            status, timeout, stdout, stderr = fixture.invoke(entry, arguments, env, workspace, 25)
+            assert status == 0 and not timeout, (stderr, stdout)
+            return json.loads(stdout)
+
+        prior = cli(handoff)
+        cli([*handoff, "--commit", prior["proposal"]])
+        script.prior = prior["text"]
+        command = [*flags[:2], "run", "--trace-dir", str(traces), "--trace-context"]
+        launch = [*command, "--session", "owner", "--provider", "deepseek", "--model", fixture.MODEL,
+                  "--max-tool-rounds", "4", "--require-check", verifier, "--reserve-check-round"]
+        with Peer([sys.executable, "-B", "-c", crash, *launch], env, workspace, 65, tmp_path / "first.log") as peer:
+            peer.terminal(b"Enter sends")
+            peer.send(fixture.PROMPT.encode() + b"\r")
+            assert script.admitted.wait(15), script.failures
+            stream, = [item for item in journal.streams(str(workspace), "coding") if item["id"] != earlier.id]
+            turn_id = stream["id"]
+            queue_steering(journal, str(workspace), turn_id, uuid4().hex, None, correction)
+            script.release.set()
+            peer.terminal(b"/allow 1")
+            peer.send(b"/allow 1\r")
+            assert peer.process.wait(timeout=20) == 74, script.failures
+        receipts = CodingReceipts(journal, str(workspace), turn_id, parent="owner")
+        receipts.load()
+        script.cut = receipts.rolling_cut
+        assert script.cut["step"] == 2 and script.cut["after_bytes"] < script.cut["before_bytes"]
+        assert receipts.rolling_skip["outcome"] == "no_eligible_cut" and receipts.rolling_skip["step"] == 1
+        assert len(script.requests) == 2 and not counter.exists()
+        assert receipts.provider_attempt["pressure_sequence"] == receipts.rolling_skip["sequence"]
+        assert workspace.joinpath("quote.py").read_text() == fixture.EXPECTED
+
+        # The restarted executable must use the admitted policy and exact command.
+        profile.write_text(profile.read_text().replace("interactive_threshold_bytes=3000", "interactive_threshold_bytes=90000")
+                           .replace("keep_recent=1", "keep_recent=12"))
+        (workspace / "history.txt").write_text("Current working copy.\n")
+        with Peer([str(entry), *command, "--resume-turn", turn_id], env, workspace, 55, tmp_path / "resumed.log") as peer:
+            peer.terminal(b"/allow 1")
+            assert not counter.exists()
+            peer.send(b"/allow 1\r")
+            peer.terminal(fixture.FINAL.encode())
+            peer.send(b"/context --recovery\r")
+            peer.terminal(b"estimated bytes")
+            peer.send(b"/quit\r")
+            assert peer.process.wait(timeout=10) == 0
+
+        events = list(journal.replay(str(workspace), "coding", turn_id))
+        cut, = [row for row in events if row["kind"] == INTERACTIVE_COMPACTION_EVENT and row["body"]["step"] == 2]
+        assert cut["seq"] == script.cut["sequence"]
+        start, = [row for row in events if row["kind"] == "attempt.started" and row["body"]["step"] == 2]
+        assert start["body"]["pressure_sequence"] == cut["seq"] < start["seq"]
+        assert start["body"]["rolling_cut_sequence"] == cut["seq"]
+        assert any(row["kind"] == INTERACTIVE_COMPACTION_SKIPPED for row in events)
+        usage = wairu_status(entry, env, tmp_path, workspace, 20, "usage", turn_id, "--json")
+        assert usage["required_check"]["status"] == "passed" and usage["interactive_compaction"]
+        reports = [cli(["trace", "show", str(path)]) for path in traces.glob(f"{turn_id}-*.jsonl")]
+        manifests = [attempt["context"] for report in reports for attempt in report["provider_attempts"]
+                     if "active_history_handoff" in attempt.get("context", {})]
+        assert manifests and all("history_handoff" in manifest for manifest in manifests)
+        assert counter.read_text() == "verified\n"
+        assert script.checks == [0, 1, 2, 3, 4] and not script.failures

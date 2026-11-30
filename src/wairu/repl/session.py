@@ -1502,6 +1502,7 @@ class REPLSession:
 
     def _recorded_binding(
         self, policy: str | None = None, *, managed_source: bool = False, frozen_swarm_preset: bool = False,
+        frozen_interactive_compaction: bool = False,
         config: dict[str, Any] | None = None,
         project_context: ProjectContextSnapshot | None = None,
         max_tool_rounds: int = DEFAULT_TOOL_ROUNDS,
@@ -1537,6 +1538,22 @@ class REPLSession:
                     config["wairu"] = wairu
                 else:
                     config.pop("wairu")
+        if (frozen_interactive_compaction and isinstance(config, dict)
+                and isinstance(settings := config.get("wairu"), dict)
+                and isinstance(compaction := settings.get("compaction"), dict)):
+            wairu = dict(settings)
+            admitted = {"interactive_threshold_tokens", "interactive_threshold_bytes",
+                        "interactive_reopen_text_reads", "keep_recent"}
+            other = {key: value for key, value in compaction.items() if key not in admitted}
+            if other:
+                wairu["compaction"] = other
+            else:
+                wairu.pop("compaction")
+            config = dict(config)
+            if wairu:
+                config["wairu"] = wairu
+            else:
+                config.pop("wairu")
         if (frozen_swarm_preset and isinstance(config, dict)
                 and isinstance(settings := config.get("wairu"), dict)
                 and isinstance(swarm := settings.get("swarm"), dict)):
@@ -1848,6 +1865,7 @@ class REPLSession:
     ):
         from wairu.sessions.automatic_compaction import compaction_policy
         from wairu.sessions.coding_receipts import EDITOR_HANDOFF_VERSION
+        from wairu.sessions.headless_compaction import interactive_compaction_policy
         from wairu.sessions.memory_recall import bind_recall
 
         receipts = CodingReceipts(
@@ -1886,7 +1904,11 @@ class REPLSession:
             observation = (
                 bind_recall(*memory_recall, prompt=prompt, system_prompt=system_prompt) if memory_recall else None
             )
-            compaction = compaction_policy(self._wairu_config_section("compaction"), admit_feedback_retry=True)
+            settings = self._wairu_config_section("compaction")
+            compaction = compaction_policy(settings, admit_feedback_retry=True)
+            rolling = interactive_compaction_policy(settings)
+            if rolling and not self._tool_dispatcher.supports_interactive_compaction():
+                raise UnsettledTurn("context_recovery_unavailable", "Interactive compaction requires llmcore active history handoffs")
             spending = None
             budget_fields = {}
             output_limit = (max_output_tokens_from_config(self._wairu_config_section("protocol"))
@@ -1981,7 +2003,7 @@ class REPLSession:
                 **tool_limits,
                 binding=self._recorded_binding(
                     RECORDED_PROJECT_BINDING, frozen_swarm_preset=frozen_swarm_preset,
-                    offload_shell_feedback=offload, **tool_limits,
+                    frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload, **tool_limits,
                 ),
                 archive_history_digest=history.pop("archive_digest"), history=history,
                 **steering,
@@ -1992,6 +2014,7 @@ class REPLSession:
                 **({"editor_edit_handoff": EDITOR_HANDOFF_VERSION}
                    if getattr(self._ui, "requires_editor_edit_handoff", False) is True else {}),
                 **({"compaction": compaction} if compaction else {}),
+                **({"interactive_compaction": rolling} if rolling else {}),
                 **context_options,
                 **instruction_options,
                 **budget_fields,
@@ -1999,7 +2022,7 @@ class REPLSession:
                 **({"program_profile": program_profile} if program_profile else {}),
                 **({"managed_source_binding": self._recorded_binding(
                     managed_source=True, frozen_swarm_preset=frozen_swarm_preset,
-                    offload_shell_feedback=offload, **tool_limits,
+                    frozen_interactive_compaction=bool(rolling), offload_shell_feedback=offload, **tool_limits,
                 )}
                    if not planning and self._tool_dispatcher.supports_managed_source() else {}),
                 **({"plan_policy": planning} if planning else {}),
@@ -2295,6 +2318,7 @@ class REPLSession:
         await self._refresh_reference_dirs()
         frozen_swarm_preset = bool(opened.get("swarm_scope", {}).get("worker_preset"))
         binding_options = {"frozen_swarm_preset": frozen_swarm_preset,
+                           "frozen_interactive_compaction": bool(opened.get("interactive_compaction")),
                            "max_tool_rounds": opened.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS),
                            "max_output_tokens": opened.get("max_output_tokens"),
                            "tool_limit_synthesis": opened.get("tool_limit_synthesis"),

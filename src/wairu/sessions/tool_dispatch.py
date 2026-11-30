@@ -2215,7 +2215,7 @@ class ToolDispatcher:
         return RecordedOutputReader(receipts, allowed) if allowed else None
 
     def _saved_text_reader(self, receipts, entries):
-        if not receipts or not saved_text_reads_enabled(receipts.opened.get("headless_compaction")):
+        if not receipts or not saved_text_reads_enabled(receipts.coding_rolling_policy):
             return None
         from wairu.plugins.workspace import resolve_workspace_path
 
@@ -3917,6 +3917,9 @@ class ToolDispatcher:
             if not self.supports_planning() or not supports_handoff(self._llmcore):
                 raise UnsettledTurn("context_recovery_unavailable", "Headless compaction needs native tool feedback and handoffs")
             options = await rolling_compaction_options(self._llmcore, receipts, step, request_text, options, policy)
+        interactive_compaction = receipts.opened.get("interactive_compaction")
+        if interactive_compaction and not self.supports_interactive_compaction():
+            raise UnsettledTurn("context_recovery_unavailable", "Interactive compaction requires llmcore active history handoffs")
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
         worker_compaction = worker_rolling_policy(receipts.opened) if worker_turn else None
         refusal = None
@@ -3976,7 +3979,11 @@ class ToolDispatcher:
                     def bind(db, selection=steering):
                         bind_steering(db, receipts, step, selection)
 
-                prepared_options = with_steering_guidance(prepared_options, steering)
+                delivered = [
+                    row for earlier_step in range(step) if earlier_step in receipts.steps
+                    for row in receipts.steering_steps.get(earlier_step, ())
+                ] if interactive_compaction else []
+                prepared_options = with_steering_guidance(prepared_options, [*delivered, *steering])
                 if len((prepared_options.get("request_guidance") or "").encode()) > MAX_GUIDANCE_BYTES:
                     raise UnsettledTurn("context_instructions_overflow", "Required workspace and steering guidance exceeds the byte limit")
             owner_retry = receipts.pending_provider_retry
@@ -3994,8 +4001,13 @@ class ToolDispatcher:
                 prepared_options = await rolling_compaction_options(
                     self._llmcore, receipts, step, attempt_text, prepared_options, worker_compaction, worker=True,
                 )
+            if interactive_compaction:
+                prepared_options = await rolling_compaction_options(
+                    self._llmcore, receipts, step, attempt_text, prepared_options, interactive_compaction, interactive=True,
+                )
             if reactive:
-                input_options = prepared_options if receipts.steering_enabled or reviews is not None else options
+                input_options = (prepared_options if receipts.steering_enabled or reviews is not None
+                                 or interactive_compaction else options)
                 request = request_fingerprint(request_text, runtime_digest, input_options)
                 compact_feedback = None
                 if receipts.feedback_context_retry and input_options.get("required_tool_result_ids"):
@@ -4011,8 +4023,8 @@ class ToolDispatcher:
                 prepared_options = self._project_feedback(prepared_options, feedback)
             retry_sequence = retry["sequence"] if retry else None
             attempt = receipts.attempt_key(step)
-            pressure = receipts.rolling_cut or receipts.context_pressure
-            pressure_sequence = pressure["sequence"] if pressure else None
+            pressure_sequence = (receipts.pressure_sequence(step) if interactive_compaction else
+                                 (receipts.rolling_cut or receipts.context_pressure or {}).get("sequence"))
             initial = await self._initial_provider_input(receipts) if step == 0 else None
             retired = (receipts.provider_attempt or {}).get("completion") if owner_retry else None
             previous = receipts.provider_attempt or {}
@@ -4029,8 +4041,8 @@ class ToolDispatcher:
                 self._tool_proposal_validator = None
             if (receipts.budget_id or worker_turn) and completion is None:
                 raise UnsettledTurn("contract_changed", "Recorded workers and budgeted coding require a saved input pin")
-            if (receipts.headless_context or receipts.opened.get("headless_compaction")) and completion is None:
-                raise UnsettledTurn("contract_changed", "Headless context compaction or recovery requires a saved input pin")
+            if (receipts.headless_context or receipts.coding_rolling_policy) and completion is None:
+                raise UnsettledTurn("contract_changed", "Recorded context compaction or recovery requires a saved input pin")
             if retired and (
                 not completion or any(completion[field] != retired[field] for field in ("session", "store"))
             ):
@@ -4100,6 +4112,8 @@ class ToolDispatcher:
                     **({"headless_prompt_sequence": receipts.headless_prompt_sequence}
                        if receipts.headless_prompt_sequence is not None else {}),
                     **({"pressure_sequence": pressure_sequence} if pressure_sequence else {}),
+                    **({"rolling_cut_sequence": receipts.rolling_cut["sequence"]}
+                       if interactive_compaction and receipts.rolling_cut else {}),
                     **({"context_retry_sequence": retry_sequence} if retry_sequence else {}),
                     **({"replay_pin": replay_pin} if replay_pin else {}),
                     **({"initial_input": initial} if initial is not None else {}),
@@ -4282,6 +4296,10 @@ class ToolDispatcher:
 
     def supports_planning(self) -> bool:
         return self.coding_loop and self._retains_tool_requests() and self._supports_required_feedback()
+
+    def supports_interactive_compaction(self) -> bool:
+        return (self.supports_planning() and self.supports_attached_steering()
+                and self._supports_chat_field("active_history_handoff"))
 
     def supports_managed_source(self) -> bool:
         return self.coding_loop and any(
@@ -6097,7 +6115,7 @@ class ToolDispatcher:
                     with observe_mcp_progress(observer) if publish or self._on_tool_activity else nullcontext():
                         exec_result = await execute_tool(tool_def, execution_arguments, retry_policy=tool_retry)
             elif (tool_source is None and receipts and call["name"] == "read_file"
-                  and saved_text_reads_enabled(receipts.opened.get("headless_compaction")) and _is_builtin_whole_file_reader(tool_def)):
+                  and saved_text_reads_enabled(receipts.coding_rolling_policy) and _is_builtin_whole_file_reader(tool_def)):
                 from wairu.plugins.builtin.shell import observe_text_read_source
 
                 token = observe_text_read_source.set(True)
@@ -6144,7 +6162,7 @@ class ToolDispatcher:
                 and valid_local_text_result(exec_result["result"])
             ):
                 exec_result["local_text_read"] = True
-                if saved_text_reads_enabled(receipts.opened.get("headless_compaction")):
+                if saved_text_reads_enabled(receipts.coding_rolling_policy):
                     from wairu.plugins.builtin.shell import LocalTextRead
 
                     result = exec_result["result"]
@@ -6660,6 +6678,7 @@ class ToolDispatcher:
         required_tool_result_ids: tuple[str, ...] = (),
         require_inline_images: bool = False,
         history_handoff: Any = None,
+        active_history_handoff: Any = None,
         request_guidance: str | None = None,
         context_recovery: Any = None,
         session_input_pin: Any = None,
@@ -6712,6 +6731,7 @@ class ToolDispatcher:
                 **({"required_tool_result_ids": required_tool_result_ids} if required_tool_result_ids else {}),
                 **({"require_inline_images": True} if require_inline_images else {}),
                 **({"history_handoff": history_handoff} if history_handoff is not None else {}),
+                **({"active_history_handoff": active_history_handoff} if active_history_handoff is not None else {}),
                 **({"request_guidance": request_guidance} if request_guidance is not None else {}),
                 **({"context_recovery": context_recovery} if context_recovery is not None else {}),
                 **({"session_input_pin": session_input_pin} if session_input_pin is not None else {}),
@@ -6720,7 +6740,7 @@ class ToolDispatcher:
             )
 
         if single_attempt or required_tool_result_ids or any(
-            value is not None for value in (history_handoff, request_guidance, context_recovery)
+            value is not None for value in (history_handoff, active_history_handoff, request_guidance, context_recovery)
         ):
             response = await _do_chat()
         else:
@@ -6748,6 +6768,7 @@ class ToolDispatcher:
         required_tool_result_ids: tuple[str, ...] = (),
         require_inline_images: bool = False,
         history_handoff: Any = None,
+        active_history_handoff: Any = None,
         request_guidance: str | None = None,
         context_recovery: Any = None,
         session_input_pin: Any = None,
@@ -6806,6 +6827,8 @@ class ToolDispatcher:
             kwargs["require_inline_images"] = True
         if history_handoff is not None:
             kwargs["history_handoff"] = history_handoff
+        if active_history_handoff is not None:
+            kwargs["active_history_handoff"] = active_history_handoff
         if request_guidance is not None:
             kwargs["request_guidance"] = request_guidance
         if context_recovery is not None:
@@ -6975,7 +6998,7 @@ class ToolDispatcher:
             and self._member_route is None and self._request_schedule is None and self._spend_guard is None
             and not options.get("required_tool_result_ids")
             and (recorded or "context_recovery" not in options)
-            and (recorded or not any(key in options for key in ("history_handoff", "request_guidance")))
+            and (recorded or not any(key in options for key in ("history_handoff", "active_history_handoff", "request_guidance")))
         )
 
     async def _chat_nonstreaming(self, kwargs: dict[str, Any]) -> Any:
@@ -6990,7 +7013,8 @@ class ToolDispatcher:
         """
         required_context = kwargs.get("required_tool_result_ids") or (
             any(key in kwargs for key in (
-                "history_handoff", "request_guidance", "context_recovery", "session_input_pin", "request_schedule",
+                "history_handoff", "active_history_handoff", "request_guidance", "context_recovery",
+                "session_input_pin", "request_schedule",
             ))
         )
         metered = _usage_method(self._llmcore)

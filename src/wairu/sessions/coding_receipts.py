@@ -27,8 +27,10 @@ from wairu.sessions.context_observation import valid_context_observation
 from wairu.sessions.editor_edit import valid_editor_apply
 from wairu.sessions.editor_line_reader import EDITOR_READER_VERSION, READ_EDITOR_TOOL
 from wairu.sessions.headless_compaction import (
-    HEADLESS_COMPACTION_SKIPPED,
+    INTERACTIVE_COMPACTION_EVENT,
+    INTERACTIVE_COMPACTION_SKIPPED,
     ROLLING_COMPACTION_EVENTS,
+    ROLLING_SKIP_EVENTS,
     WORKER_COMPACTION_EVENT,
     valid_headless_compaction_policy,
     valid_rolling_cut,
@@ -298,11 +300,14 @@ def history_receipt(messages, *, exclude_tokens=False) -> dict:
 
 
 def request_fingerprint(request, runtime, options):
+    active = options.get("active_history_handoff")
     return contract_digest({
         "request": request, "runtime": runtime, "guidance": options.get("request_guidance"),
         "extras": [m.model_dump(mode="json", exclude={"id", "timestamp", "session_id", "tokens"})
                    for m in options.get("extra_messages") or ()],
         **({"require_inline_images": True} if options.get("require_inline_images") else {}),
+        **({"active_history_handoff": [active.version, active.source_message_ids, active.source_digest, active.text]}
+           if active is not None else {}),
     })
 
 
@@ -740,6 +745,11 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid recorded headless compaction policy")
             elif "headless_compaction" in body:
                 raise ValueError("Unsupported headless compaction profile")
+            if "interactive_compaction" in body and (
+                self.stream_category != "coding" or not body.get("parent_session") or version not in _INTERACTIVE_VERSIONS
+                or not valid_headless_compaction_policy(body["interactive_compaction"])
+            ):
+                raise ValueError("Invalid interactive rolling compaction policy")
             if structured_interactive or version in STRUCTURED_CODING_VERSIONS.values():
                 self.response_schema = ResponseSchema.from_record(body.get("response_schema"))
             elif "response_schema" in body:
@@ -1112,6 +1122,15 @@ class CodingReceipts(JournalWriter):
                 not body.get("completion") or body.get("pressure_sequence") != (self.rolling_cut or {}).get("sequence")
             ):
                 raise ValueError("The headless model request did not bind its compaction state and saved input")
+            if self.opened.get("interactive_compaction") and (
+                not body.get("completion")
+                or body.get("pressure_sequence") != self.pressure_sequence(body["step"])
+                or body.get("rolling_cut_sequence") != (self.rolling_cut or {}).get("sequence")
+            ):
+                raise ValueError("The interactive model request did not bind its rolling decision and saved input")
+            if "rolling_cut_sequence" in body and (not self.opened.get("interactive_compaction")
+                                                   or type(body["rolling_cut_sequence"]) is not int):
+                raise ValueError("Unexpected active history cut binding")
             self._check_question_boundary(body)
             packet = body.get("review_notices")
             step = body["step"]
@@ -1201,7 +1220,7 @@ class CodingReceipts(JournalWriter):
                     raise ValueError("Invalid saved tool inventory")
             if self.opened.get("compaction") and (
                 not self.context_pressure
-                or body.get("pressure_sequence") != (self.rolling_cut or self.context_pressure)["sequence"]
+                or body.get("pressure_sequence") != self.pressure_sequence(step)
             ):
                 raise ValueError("The model step did not bind the recorded context decision")
             if self.tracks_file_instructions and body.get("instruction_sequence") != self.instruction_sequence:
@@ -1341,6 +1360,9 @@ class CodingReceipts(JournalWriter):
                 or (source == "request_guidance" and (
                     self.opened.get("workspace_instructions")
                     or (attempt.get("review_notices") or {}).get("records")
+                    or (self.opened.get("interactive_compaction") and type(step) is int and (
+                        attempt.get("steering") or any(self.steering_steps.get(i) for i in self.steps if i < step)
+                    ))
                     or (self.stream_category == "swarm-turn" and (
                         attempt.get("guarded_input") or (self.rolling_cut or {}).get("retain_assignment")
                         or "send_peer_message" in (attempt.get("peer_input") or {}).get("tools", ())
@@ -1387,27 +1409,33 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Invalid recorded automatic compaction decision")
             self.context_pressure = {**body, "sequence": sequence}
-        elif kind in (*ROLLING_COMPACTION_EVENTS, HEADLESS_COMPACTION_SKIPPED):
+        elif kind in (*ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS):
             worker = kind == WORKER_COMPACTION_EVENT
-            skipped = kind == HEADLESS_COMPACTION_SKIPPED
-            policy = worker_rolling_policy(self.opened) if worker else self.opened.get("headless_compaction")
+            interactive = kind in (INTERACTIVE_COMPACTION_EVENT, INTERACTIVE_COMPACTION_SKIPPED)
+            skipped = kind in ROLLING_SKIP_EVENTS
+            policy = (worker_rolling_policy(self.opened) if worker else
+                      self.opened.get("interactive_compaction" if interactive else "headless_compaction"))
             step = body.get("step")
             prior = self.steps.get(step - 1) if type(step) is int else None
+            retry = self.context_retry
             if (
                 worker != (self.stream_category == "swarm-turn") or (worker and self.context_pressure is None)
-                or not policy or not prior or self.inflight is not None or self.closed or self.cancelled or self.context_retry
+                or not policy or not prior or self.inflight is not None or self.closed or self.cancelled
+                or (retry and (not interactive or retry["step"] >= step))
                 or (self.provider_attempt or {}).get("step", -1) >= step
                 or (self.rolling_cut or {}).get("step", -1) >= step
-                or (skipped and (self.rolling_skip or {}).get("step", -1) >= step)
+                or ((interactive or skipped) and (self.rolling_skip or {}).get("step", -1) >= step)
                 or not prior["calls"] or any(self.call_key(step - 1, call["id"]) not in self.results for call in prior["calls"])
             ):
                 raise ValueError("Invalid rolling context compaction receipt")
             if skipped:
-                if not valid_rolling_skip(body, policy):
+                if not valid_rolling_skip(body, policy, interactive=interactive):
                     raise ValueError("Invalid rolling context skip receipt")
                 self.rolling_skip = {**body, "sequence": sequence}
             else:
-                if (not valid_rolling_cut(body, policy, self.rolling_cut, worker=worker)
+                if (not valid_rolling_cut(body, policy, self.rolling_cut, worker=worker, interactive=interactive)
+                        or (interactive and (not prior.get("history") or body["history"] != prior["history"]
+                                             or body["task_id"] in body["source_ids"]))
                         or (not worker and saved_text_reads_enabled(policy) and not valid_saved_text_roster(self, body))):
                     raise ValueError("Invalid rolling context compaction receipt")
                 self.rolling_cut = {**body, "sequence": sequence}
@@ -1851,7 +1879,7 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("Recorded text read does not match a settled local read_file invocation")
             if "local_text_source" in result and (
                 result.get("local_text_read") is not True
-                or not saved_text_reads_enabled(self.opened.get("headless_compaction"))
+                or not saved_text_reads_enabled(self.coding_rolling_policy)
                 or not valid_saved_text_source(result["local_text_source"])
             ):
                 raise ValueError("Invalid saved text read source")
@@ -2637,6 +2665,16 @@ class CodingReceipts(JournalWriter):
     @property
     def interactive(self) -> bool:
         return self.version in _INTERACTIVE_VERSIONS
+
+    @property
+    def coding_rolling_policy(self):
+        return self.opened.get("interactive_compaction") or self.opened.get("headless_compaction")
+
+    def pressure_sequence(self, step):
+        skipped = self.rolling_skip or {}
+        if self.opened.get("interactive_compaction") and skipped.get("step") == step:
+            return skipped["sequence"]
+        return (self.rolling_cut or self.context_pressure or {}).get("sequence")
 
     @property
     def headless_program(self) -> bool:

@@ -1529,6 +1529,10 @@ def _recorded_activity_rows(report) -> Rows:
                      f"latest measured #{latest['request_sequence']} · {format_native_input(latest)} · "
                      f"{native['measured_requests']:,}/{native['total_requests']:,} requests measured"))
         rows.append(("Peak measured native input", f"{peak['input_bytes']:,} B · request #{peak['request_sequence']}"))
+    if decisions := report.get("interactive_compaction"):
+        from wairu.sessions.headless_compaction import describe_rolling_compaction
+
+        rows.extend(("Active-turn compaction", describe_rolling_compaction(item)) for item in decisions)
     return rows
 
 

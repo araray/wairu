@@ -15,7 +15,10 @@ from wairu.sessions.conversation_index import INTERACTIVE_TURN, conversation_par
 from wairu.sessions.headless_compaction import (
     HEADLESS_COMPACTION_EVENT,
     HEADLESS_COMPACTION_SKIPPED,
+    INTERACTIVE_COMPACTION_EVENT,
+    INTERACTIVE_COMPACTION_SKIPPED,
     ROLLING_COMPACTION_EVENTS,
+    ROLLING_SKIP_EVENTS,
     WORKER_COMPACTION_EVENT,
 )
 from wairu.sessions.headless_prompt import HEADLESS_PROMPT_EVENT, headless_recall_summary
@@ -95,6 +98,8 @@ _CODING_LABELS = {
     "context.pressure": "History compaction decision",
     HEADLESS_COMPACTION_EVENT: "Headless history compacted",
     HEADLESS_COMPACTION_SKIPPED: "Headless history compaction skipped",
+    INTERACTIVE_COMPACTION_EVENT: "Active turn history compacted",
+    INTERACTIVE_COMPACTION_SKIPPED: "Active turn history compaction skipped",
     WORKER_COMPACTION_EVENT: "Worker history compacted",
     "context.retry.prepared": "Context retry prepared",
     "context.retry.stopped": "Context retry stopped",
@@ -332,14 +337,19 @@ def project_coding_timeline(rows, needed=()):
                 entry["original_attempt_sequence"] = source
                 if kind == "attempt.throttled_retry" and type(body.get("retry_at_ms")) is int:
                     entry["retry_at_ms"] = body["retry_at_ms"]
-        if kind in ("context.pressure", *ROLLING_COMPACTION_EVENTS, HEADLESS_COMPACTION_SKIPPED):
+        if kind in ("context.pressure", *ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS):
             entry.update(context_pressure_fields(body))
         if kind == "attempt.started":
             if body.get("worker_synthesis") in ("tool_limit", "empty_reply_redraft"):
                 entry["worker_synthesis"] = body["worker_synthesis"]
             pressure = body.get("pressure_sequence")
-            if type(pressure) is int and entries.get(pressure, {}).get("kind") in ("context.pressure", *ROLLING_COMPACTION_EVENTS):
+            if type(pressure) is int and entries.get(pressure, {}).get("kind") in (
+                "context.pressure", *ROLLING_COMPACTION_EVENTS, INTERACTIVE_COMPACTION_SKIPPED,
+            ):
                 entry["pressure_sequence"] = pressure
+            active_cut = body.get("rolling_cut_sequence")
+            if type(active_cut) is int and entries.get(active_cut, {}).get("kind") == INTERACTIVE_COMPACTION_EVENT:
+                entry["rolling_cut_sequence"] = active_cut
             retry_sequence = body.get("owner_retry_sequence")
             if type(retry_sequence) is int:
                 retry = entries.get(retry_sequence, {})
@@ -851,8 +861,8 @@ def format_timeline_entry(entry):
     if recall := entry.get("memory_recall"):
         detail = f" · {recall['retrieval_time_ms']:,} ms retrieval" if "retrieval_time_ms" in recall else ""
         lines.append(f"  Memory recall · {recall['status'].replace('_', ' ')} · {recall['selected_items']} items{detail}")
-    if entry["kind"] in ("context.pressure", *ROLLING_COMPACTION_EVENTS, HEADLESS_COMPACTION_SKIPPED):
-        if entry["kind"] == HEADLESS_COMPACTION_SKIPPED and "outcome" in entry:
+    if entry["kind"] in ("context.pressure", *ROLLING_COMPACTION_EVENTS, *ROLLING_SKIP_EVENTS):
+        if entry["kind"] in ROLLING_SKIP_EVENTS and "outcome" in entry:
             lines.append(f"  Outcome · {entry['outcome'].replace('_', ' ')}")
         if "summary_outcome" in entry:
             lines.append(f"  Summary · {entry['summary_outcome'].replace('_', ' ')}")
@@ -883,6 +893,7 @@ def format_timeline_entry(entry):
                        ("retry_sequence", "Retry authorization"), ("prior_start_sequence", "Prior request start"),
                        ("retry_authorized_sequence", "Retry authorized at"),
                        ("pressure_sequence", "History compaction decision"),
+                       ("rolling_cut_sequence", "Active history handoff"),
                        ("start_sequence", "Request start"), ("return_sequence", "Request result"),
                        ("facilitator_result_sequence", "Sealed facilitator receipt"),
                        ("voting_order_sequence", "Voting order receipt")):
