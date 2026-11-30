@@ -1,10 +1,17 @@
 import importlib
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 
-def test_chess_browser_reports_scoped_asset_failures_without_a_dom_snapshot(monkeypatch):
+@pytest.fixture
+def grader(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
-    grader = importlib.import_module("chess_browser_grade")
+    return importlib.import_module("chess_browser_grade")
+
+
+def test_chess_browser_reports_scoped_asset_failures_without_a_dom_snapshot(grader):
     origin = "http://127.0.0.1:4000/"
     page = grader._Page(None, origin)
     page.document_loader = "active"
@@ -41,3 +48,52 @@ def test_chess_browser_reports_scoped_asset_failures_without_a_dom_snapshot(monk
     assert "fixture-token" not in str(observations) and "private detail" not in str(observations)
     page.reset_observations()
     assert "static_asset_failures" not in page.failure_observations()
+
+
+@pytest.mark.parametrize(("points", "expected_side"), [
+    ({"e2": (120, 189, 0, 102), "e4": (120, 109, 0, 102)}, 48),
+    ({"e2": (120, 189, 0, 102), "e4": (120, 169, 0, 102)}, 20),
+    ({"e2": (6, 90, 0, 0), "e4": (6, 65, 0, 0)}, 12),
+])
+def test_canvas_clips_are_bounded_and_disjoint(grader, points, expected_side):
+    clips = grader._canvas_clips(points)
+    assert all(clip["width"] == clip["height"] == expected_side for clip in clips.values())
+    assert all(min(clip["x"], clip["y"]) >= 0 for clip in clips.values())
+    assert clips["e4"]["y"] + expected_side <= clips["e2"]["y"]
+
+
+def test_canvas_clips_reject_indistinguishable_square_centers(grader):
+    points = {"e2": (109.8, 120.2, 0, 0), "e4": (112.1, 124.2, 0, 0)}
+    with pytest.raises(grader.GradeFailure, match="canvas_square_clip_too_small"):
+        grader._canvas_clips(points)
+
+
+@pytest.mark.parametrize("origin_redrawn", [True, False])
+def test_canvas_move_requires_changes_in_both_regions(grader, monkeypatch, origin_redrawn):
+    image = pytest.importorskip("PIL.Image")
+    points = {"e2": (120, 189, 0, 102), "e4": (120, 109, 0, 102)}
+    clicks = []
+    page = grader._Page(None, "http://127.0.0.1:4000/")
+    page.canvas_point = points.__getitem__
+    page.call = lambda *args, **kwargs: None
+    page.click_at = lambda x, y: clicks.append((x, y))
+    page.canvas_draws = lambda: 604 if len(clicks) == 2 else 402
+
+    def screenshot(clip):
+        updated = len(clicks) == 2 and (origin_redrawn or clip["y"] < 250)
+        return image.new("RGB", (clip["width"], clip["height"]), "white" if updated else "black")
+
+    page.screenshot_patch = screenshot
+    ticks = iter((0, 1, 5))
+    monkeypatch.setattr(grader, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=lambda _: None))
+    if origin_redrawn:
+        assert grader._play_canvas_move(page, lambda: len(clicks) == 2)["sample_side_px"] == 48
+    else:
+        with pytest.raises(grader.GradeFailure, match="legal_move_did_not_render_on_canvas"):
+            grader._play_canvas_move(page, lambda: len(clicks) == 2)
+    assert page.failure_observations()["canvas_move"] == {
+        "sample_side_px": 48,
+        "server_committed": True,
+        "changed_pixels": {"e2": 2304 if origin_redrawn else 0, "e4": 2304},
+        "new_draw_calls": 202,
+    }

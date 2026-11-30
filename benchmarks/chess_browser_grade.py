@@ -34,6 +34,7 @@ _ACTIVE_GAME = "[data-chess-game]"
 _ASSET_PATH = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:js|mjs|cjs|css)\Z")
 _PENDING_ASSET_LIMIT = 64
 _ASSET_FAILURE_LIMIT = 8
+_MAX_CANVAS_CLIP_RADIUS = 24
 _FAILURE_SNAPSHOT = """
 (() => {
     const canvas = document.querySelector('canvas[data-chess-webgl]');
@@ -96,6 +97,7 @@ class _Page:
     def reset_observations(self):
         self.exceptions = 0
         self.first_static_exception = None
+        self.canvas_move = None
         self.game_requests = {}
         self.document_loader = None
         self.static_requests = {}
@@ -194,7 +196,7 @@ class _Page:
     def click(self, selector):
         x, y = self.find(selector, """
             if (!node || node.matches(':disabled, [aria-disabled="true"]') || !node.getClientRects().length) return null;
-            node.scrollIntoView({block: 'center', inline: 'center'});
+            node.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
             const box = node.getBoundingClientRect();
             const x = box.left + box.width / 2, y = box.top + box.height / 2;
             return node.contains(document.elementFromPoint(x, y)) ? [x, y] : null;
@@ -214,7 +216,7 @@ class _Page:
             if (!Array.isArray(point) || point.length !== 2
                 || !point.every(value => Number.isFinite(value) && value > 0 && value < 1))
                 return null;
-            node.scrollIntoView({{block: 'center', inline: 'center'}});
+            node.scrollIntoView({{block: 'center', inline: 'center', behavior: 'instant'}});
             const box = node.getBoundingClientRect();
             const x = box.left + box.width * point[0], y = box.top + box.height * point[1];
             return document.elementFromPoint(x, y) === node ? [x, y, scrollX, scrollY] : null;
@@ -232,15 +234,14 @@ class _Page:
         failures = [row for (loader, _), row in self.static_failures.items() if loader == self.document_loader]
         if failures:
             result["static_asset_failures"] = failures
+        if self.canvas_move is not None:
+            result["canvas_move"] = self.canvas_move
         return result
 
-    def screenshot_patch(self, point):
+    def screenshot_patch(self, clip):
         from PIL import Image
 
-        x, y, scroll_x, scroll_y = point
-        result = self.call("Page.captureScreenshot", clip={
-            "x": round(x + scroll_x) - 10, "y": round(y + scroll_y) - 10, "width": 20, "height": 20, "scale": 1,
-        })
+        result = self.call("Page.captureScreenshot", clip={**clip, "scale": 1})
         with Image.open(BytesIO(b64decode(result["data"], validate=True))) as image:
             return image.convert("RGB")
 
@@ -353,12 +354,27 @@ def _grade_page(page, client, origin, renderer):
     return checks
 
 
+def _canvas_clips(points):
+    """Keep both samples separate and inside the document's top and left edges."""
+    centers = {square: (round(x + scroll_x), round(y + scroll_y))
+               for square, (x, y, scroll_x, scroll_y) in points.items()}
+    (source_x, source_y), (target_x, target_y) = centers.values()
+    separation = max(abs(source_x - target_x), abs(source_y - target_y))
+    radius = min(_MAX_CANVAS_CLIP_RADIUS, separation // 2, source_x, source_y, target_x, target_y)
+    _require(radius >= 3, "canvas_square_clip_too_small")
+    return {square: {"x": x - radius, "y": y - radius, "width": 2 * radius, "height": 2 * radius}
+            for square, (x, y) in centers.items()}
+
+
 def _play_canvas_move(page, verify_move):
     from PIL import ImageChops
 
     points = {square: page.canvas_point(square) for square in ("e2", "e4")}
+    clips = _canvas_clips(points)
+    observation = {"sample_side_px": clips["e2"]["width"], "server_committed": False, "new_draw_calls": 0}
+    page.canvas_move = observation
     page.call("Input.dispatchMouseEvent", type="mouseMoved", x=0, y=0)
-    before = {square: page.screenshot_patch(point) for square, point in points.items()}
+    before = {square: page.screenshot_patch(clip) for square, clip in clips.items()}
     first_draws = page.canvas_draws()
     for square in points:
         page.click_at(*page.canvas_point(square)[:2])
@@ -367,15 +383,17 @@ def _play_canvas_move(page, verify_move):
     server_committed = False
     while time.monotonic() < deadline:
         server_committed = server_committed or verify_move()
+        observation["server_committed"] = server_committed
         if server_committed and (draws := page.canvas_draws()) > first_draws:
             changed = {
                 square: sum(max(pixel) >= 8 for pixel in ImageChops.difference(
-                    before[square], page.screenshot_patch(point),
+                    before[square], page.screenshot_patch(clip),
                 ).getdata())
-                for square, point in points.items()
+                for square, clip in clips.items()
             }
+            observation.update(changed_pixels=changed, new_draw_calls=draws - first_draws)
             if min(changed.values()) >= 6 and verify_move():
-                return {"changed_pixels": changed, "new_draw_calls": draws - first_draws}
+                return observation
         time.sleep(0.1)
     raise GradeFailure("legal_move_did_not_render_on_canvas" if server_committed else "canvas_move_missing_from_backend")
 
