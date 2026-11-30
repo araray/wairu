@@ -6,17 +6,20 @@ import json
 import re
 import secrets
 from base64 import b64encode
+from contextlib import AsyncExitStack
 from importlib.resources import files
 from pathlib import Path
 from uuid import UUID
 
 from aiohttp import web
 
+from wairu.host.browser_grants import BrowserGrant, BrowserGrants, share_address
 from wairu.host.client import HostConnectionError, attach_host, interaction_arguments
 from wairu.host.protocol import HostError, require_fields
 
 _LOCAL = "127.0.0.1"
 _DIGEST = re.compile(r"[0-9a-f]{64}")
+_GRANT = web.RequestKey("grant", BrowserGrant) if hasattr(web, "RequestKey") else "wairu_browser_grant"
 _WORKFLOW_DECIDE = "workflow.approval.decide"
 _ASSETS = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
            "/styles.css": ("styles.css", "text/css")}
@@ -63,7 +66,7 @@ def _artifact_scope(request):
 
 
 class BrowserCompanion:
-    def __init__(self, socket_path: Path, workspace: Path, *, control: bool):
+    def __init__(self, socket_path: Path, workspace: Path, *, control: bool, share_origin: str | None = None):
         self.socket_path = socket_path
         self.workspace = workspace
         self.control = control
@@ -71,25 +74,57 @@ class BrowserCompanion:
         self.review_key = secrets.token_bytes(32)
         self.origin = ""
         self.authority = ""
+        self.share = share_address(share_origin) if share_origin is not None else None
+        self.grants = BrowserGrants()
 
-    @web.middleware
-    async def guard(self, request, handler):
-        origin = request.headers.get("Origin")
+    @staticmethod
+    def revoked():
+        return _error(401, "token", "This share link is unavailable. Ask the owner for a new link.")
+
+    async def authorized(self, request, handler, remote):
+        if not request.path.startswith("/api/"):
+            return await handler(request)
+        credentials = request.headers.getall("Authorization", [])
+        bearer = credentials[0].removeprefix("Bearer ") if len(credentials) == 1 and credentials[0].startswith("Bearer ") else ""
+        if not remote:
+            if not _DIGEST.fullmatch(bearer) or not hmac.compare_digest(bearer, self.token):
+                return _error(401, "token", "Open the companion link printed by Wairu")
+            return await handler(request)
+        grant = self.grants.authenticate(bearer) if _DIGEST.fullmatch(bearer) else None
+        if grant is None:
+            return self.revoked()
+        key = "turn" if grant.kind == "turn" else "run"
+        if request.path != "/api/access" and request.match_info.get(key) != grant.record_id:
+            return _error(404, "not_found", "This record is outside the share link")
+        request[_GRANT] = grant
+        try:
+            response = await handler(request)
+        except (HostError, OSError, ValueError, web.HTTPException):
+            if not self.grants.active(grant):
+                return self.revoked()
+            raise
+        return response if self.grants.active(grant) else self.revoked()
+
+    async def guard(self, request, handler, remote):
+        expected_origin, authority = self.share if remote else (self.origin, self.authority)
+        origins = request.headers.getall("Origin", [])
+        origin = origins[0] if origins else None
+        # Link clicks from another site can load the inert HTML shell. API and
+        # other requests still have to be same-origin.
+        landing = (remote and request.path == "/" and request.method == "GET" and origin is None
+                   and request.headers.get("Sec-Fetch-Mode") == "navigate"
+                   and request.headers.get("Sec-Fetch-Dest") == "document")
         if (
-            request.headers.getall("Host", []) != [self.authority]
-            or (origin is not None and origin != self.origin)
-            or request.headers.get("Sec-Fetch-Site", "none") not in {"none", "same-origin"}
-            or (request.method == "POST" and origin != self.origin)
+            request.headers.getall("Host", []) != [authority]
+            or len(origins) > 1
+            or (origin is not None and origin != expected_origin)
+            or (not landing and request.headers.get("Sec-Fetch-Site", "none") not in {"none", "same-origin"})
+            or (request.method in {"POST", "DELETE"} and origin != expected_origin)
         ):
-            reply = _error(403, "origin", "Open the local companion link from Wairu")
-        elif request.path.startswith("/api/") and not hmac.compare_digest(
-            request.headers.get("Authorization", "").encode("utf-8", errors="surrogateescape"),
-            f"Bearer {self.token}".encode("ascii"),
-        ):
-            reply = _error(401, "token", "Open the companion link printed by Wairu")
+            reply = _error(403, "origin", "Open the link at the configured companion origin")
         else:
             try:
-                reply = await handler(request)
+                reply = await self.authorized(request, handler, remote)
             except web.HTTPException as exc:
                 reply = _error(exc.status, "http", exc.reason)
             except HostError as exc:
@@ -102,34 +137,87 @@ class BrowserCompanion:
         reply.headers.update(_HEADERS)
         return reply
 
-    def app(self):
-        app = web.Application(middlewares=[self.guard], client_max_size=4096)
+    def app(self, *, remote=False):
+        @web.middleware
+        async def guard(request, handler):
+            return await self.guard(request, handler, remote)
+
+        app = web.Application(middlewares=[guard], client_max_size=4096)
         for path in _ASSETS:
             app.router.add_get(path, self.asset)
+        app.router.add_get("/api/access", self.access, allow_head=False)
 
         turn = "/api/turns/{turn}"
         workflow = "/api/workflows/{run}"
         step = workflow + "/steps/{step}"
         for path, handler in (
-            ("/api/turns", self.turns), (turn, self.transcript),
-            (turn + "/text/{seq}", self.transcript_text), (turn + "/plan", self.plan),
-            (turn + "/diff", self.diff), (turn + "/jobs", self.jobs), (turn + "/jobs/{job}", self.job),
+            (turn, self.transcript), (turn + "/text/{seq}", self.transcript_text), (turn + "/diff", self.diff),
             (turn + "/artifacts", self.artifacts), (turn + "/artifacts/{artifact}", self.artifact),
             (turn + "/approvals/{approval}", self.approval),
-            ("/api/workflows", self.workflows), (workflow, self.workflow),
+            (workflow, self.workflow),
             (workflow + "/artifacts", self.artifacts), (workflow + "/artifacts/{artifact}", self.artifact),
             (step + "/approvals/{approval}", self.workflow_approval), (step + "/children/{child}", self.workflow_timeline),
         ):
             app.router.add_get(path, handler, allow_head=False)
         app.router.add_post(turn + "/approvals/{approval}", self.decide)
         app.router.add_post(step + "/approvals/{approval}", self.decide_workflow)
+        if not remote:
+            for path, handler in (
+                ("/api/turns", self.turns), ("/api/workflows", self.workflows), (turn + "/plan", self.plan),
+                (turn + "/jobs", self.jobs), (turn + "/jobs/{job}", self.job),
+            ):
+                app.router.add_get(path, handler, allow_head=False)
+            if self.share:
+                app.router.add_get("/api/share/grants", self.list_grants, allow_head=False)
+                app.router.add_post("/api/share/grants", self.create_grant)
+                app.router.add_delete("/api/share/grants/{grant_id}", self.revoke_grant)
         return app
 
     def attach(self):
         return attach_host(self.socket_path, workspace=self.workspace)
 
-    def can_decide(self, host, capability="interaction.decide"):
-        return self.control and capability in host.hello["capabilities"]
+    def approval_control(self, request):
+        grant = request.get(_GRANT)
+        return self.control and (grant is None or (grant.role == "controller" and self.grants.active(grant)))
+
+    def can_decide(self, request, host, capability="interaction.decide"):
+        return self.approval_control(request) and capability in host.hello["capabilities"]
+
+    async def access(self, request):
+        grant = request.get(_GRANT)
+        return web.json_response({"share_enabled": grant is None and self.share is not None,
+                                  "scope": grant.view() if grant is not None else None})
+
+    async def list_grants(self, request):
+        return web.json_response({"grants": self.grants.list()})
+
+    async def create_grant(self, request):
+        if request.content_type != "application/json":
+            raise web.HTTPUnsupportedMediaType(reason="Send a JSON grant request")
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise ValueError("Invalid grant")
+        require_fields(body, ("kind", "record_id", "role", "minutes"))
+        kind, role, minutes = (body[key] for key in ("kind", "role", "minutes"))
+        record = UUID(body["record_id"]).hex if isinstance(body["record_id"], str) else None
+        if record is None or kind not in ("turn", "workflow") or role not in ("observer", "controller"):
+            raise HostError("invalid_params", "Choose an exact turn or workflow and a share role")
+        if type(minutes) is not int or not 1 <= minutes <= 1440:
+            raise HostError("invalid_params", "Use a lifetime from one to 1440 minutes")
+        capability = "interaction.decide" if kind == "turn" else _WORKFLOW_DECIDE
+        async with self.attach() as host:
+            if role == "controller" and not self.can_decide(request, host, capability):
+                raise HostError("forbidden", "Start the browser with --control and use a writable host")
+            if kind == "turn":
+                await host.turn_transcript_snapshot(record, limit=1)
+            else:
+                await host.workflow_view(record)
+        grant, secret = self.grants.issue(kind, record, role, minutes)
+        return web.json_response({"grant": grant.view(), "link": f"{self.share[0]}/#{secret}"}, status=201)
+
+    async def revoke_grant(self, request):
+        self.grants.revoke(UUID(request.match_info["grant_id"]).hex)
+        return web.json_response({"grants": self.grants.list()})
 
     async def asset(self, request):
         name, mime = _ASSETS[request.path]
@@ -138,7 +226,7 @@ class BrowserCompanion:
     async def turns(self, request):
         async with self.attach() as host:
             result = await host.call("session.list", limit=60)
-            return web.json_response({**result, "workspace": str(self.workspace), "control": self.can_decide(host)})
+            return web.json_response({**result, "workspace": str(self.workspace), "control": self.can_decide(request, host)})
 
     async def transcript(self, request):
         options = {key: _integer(request.query[key]) for key in ("after", "through") if key in request.query}
@@ -147,6 +235,7 @@ class BrowserCompanion:
             view = await host.turn_transcript_snapshot(turn, **options)
             if "through" not in options and view["turn_state"] == "open" and "session.live" in host.hello["capabilities"]:
                 view["live"] = await host.read_live_response(turn)
+            view["control"] = self.can_decide(request, host)
             return web.json_response(view)
 
     async def transcript_text(self, request):
@@ -192,12 +281,13 @@ class BrowserCompanion:
                                                offset=offset, limit=8192, expected=expected)
             return web.json_response(view)
 
-    def review_tag(self, *coordinates):
-        message = json.dumps(coordinates, ensure_ascii=True, separators=(",", ":")).encode("ascii")
+    def review_tag(self, request, *coordinates):
+        grant = request.get(_GRANT)
+        message = json.dumps((grant.id if grant else "local", *coordinates), separators=(",", ":")).encode("ascii")
         return hmac.digest(self.review_key, message, "sha256").hex()
 
     async def decision_body(self, request, *fields):
-        if not self.control:
+        if not self.approval_control(request):
             raise HostError("forbidden", "This browser companion is read-only")
         if request.content_type != "application/json":
             raise web.HTTPUnsupportedMediaType(reason="Send a JSON approval decision")
@@ -218,9 +308,9 @@ class BrowserCompanion:
                 return web.json_response(record)
             view = {key: record[key] for key in ("tool", "state", "sequence", "request_id", "turn_id", "through_seq")}
             view.update(arguments=interaction_arguments(record), diff=record.get("diff"))
-            if self.can_decide(host):
+            if self.can_decide(request, host):
                 at, digest = record["through_seq"], _digest(record["arguments_sha256"])
-                view["review"] = {"at": at, "digest": digest, "tag": self.review_tag("turn", turn, approval, at, digest)}
+                view["review"] = {"at": at, "digest": digest, "tag": self.review_tag(request, "turn", turn, approval, at, digest)}
             return web.json_response(view)
 
     async def decide(self, request):
@@ -230,10 +320,10 @@ class BrowserCompanion:
         at, digest, tag, approved = body["at"], _digest(body["digest"]), _digest(body["tag"]), body["approved"]
         if type(at) is not int or not 0 < at < 2**63:
             raise ValueError("Invalid decision")
-        if not hmac.compare_digest(tag, self.review_tag("turn", turn, approval, at, digest)):
+        if not hmac.compare_digest(tag, self.review_tag(request, "turn", turn, approval, at, digest)):
             return _error(409, "review_changed", "Open the exact approval before deciding")
         async with self.attach() as host:
-            if not self.can_decide(host):
+            if not self.can_decide(request, host):
                 return _error(403, "forbidden", "The workspace host is read-only")
             decision = await host.call("interaction.decide", turn_id=turn, request_id=approval, at=at,
                                        arguments_sha256=digest, approved=approved)
@@ -242,12 +332,14 @@ class BrowserCompanion:
     async def workflows(self, request):
         async with self.attach() as host:
             return web.json_response({"streams": await host.workflow_catalog(limit=60), "workspace": str(self.workspace),
-                                      "control": self.can_decide(host, _WORKFLOW_DECIDE)})
+                                      "control": self.can_decide(request, host, _WORKFLOW_DECIDE)})
 
     async def workflow(self, request):
         async with self.attach() as host:
             graph = await host.workflow_view(request.match_info["run"])
-            return web.json_response({**graph, "control": self.can_decide(host, _WORKFLOW_DECIDE)})
+            if request.get(_GRANT) is not None:
+                graph.pop("coding_turn", None)
+            return web.json_response({**graph, "control": self.can_decide(request, host, _WORKFLOW_DECIDE)})
 
     async def workflow_timeline(self, request):
         scope = request.match_info
@@ -259,33 +351,41 @@ class BrowserCompanion:
         run, step, approval = UUID(scope["run"]).hex, scope["step"], _digest(scope["approval"])
         async with self.attach() as host:
             offer = await host.workflow_approval(run, step, approval, review=True)
-            if offer["state"] == "pending" and self.can_decide(host, _WORKFLOW_DECIDE):
-                offer["review"] = {"tag": self.review_tag("workflow", run, step, approval)}
+            if offer["state"] == "pending" and self.can_decide(request, host, _WORKFLOW_DECIDE):
+                offer["review"] = {"tag": self.review_tag(request, "workflow", run, step, approval)}
             return web.json_response(offer)
 
     async def decide_workflow(self, request):
         body = await self.decision_body(request)
         scope = request.match_info
         run, step, approval = UUID(scope["run"]).hex, scope["step"], _digest(scope["approval"])
-        if not hmac.compare_digest(_digest(body["tag"]), self.review_tag("workflow", run, step, approval)):
+        if not hmac.compare_digest(_digest(body["tag"]), self.review_tag(request, "workflow", run, step, approval)):
             return _error(409, "review_changed", "Open the exact workflow approval before deciding")
         async with self.attach() as host:
-            if not self.can_decide(host, _WORKFLOW_DECIDE):
+            if not self.can_decide(request, host, _WORKFLOW_DECIDE):
                 return _error(403, "forbidden", "The workspace host is read-only")
             return web.json_response(await host.decide_workflow(run, step, approval, approved=body["approved"]))
 
 
-async def serve_web(socket_path, workspace, port, control, announce):
-    companion = BrowserCompanion(socket_path, workspace, control=control)
+async def _listen(stack, app, port):
+    runner = web.AppRunner(app, access_log=None, keepalive_timeout=10)
+    await runner.setup()
+    stack.push_async_callback(runner.cleanup)
+    await web.TCPSite(runner, _LOCAL, port).start()
+    return f"{_LOCAL}:{runner.addresses[0][1]}"
+
+
+async def serve_web(socket_path, workspace, port, control, announce, *, share_origin=None, share_port=0):
+    if share_port and share_origin is None:
+        raise ValueError("Use --share-origin with --share-port")
+    companion = BrowserCompanion(socket_path, workspace, control=control, share_origin=share_origin)
     async with companion.attach():
         pass
-    runner = web.AppRunner(companion.app(), access_log=None, keepalive_timeout=10)
-    await runner.setup()
-    try:
-        await web.TCPSite(runner, _LOCAL, port).start()
-        companion.authority = f"{_LOCAL}:{runner.addresses[0][1]}"
+    async with AsyncExitStack() as stack:
+        companion.authority = await _listen(stack, companion.app(), port)
         companion.origin = f"http://{companion.authority}"
+        upstream = await _listen(stack, companion.app(remote=True), share_port) if companion.share else None
         announce(f"{companion.origin}/#{companion.token}")
+        if upstream is not None:
+            announce(f"Tunnel upstream http://{upstream} for {companion.share[0]}")
         await asyncio.Event().wait()
-    finally:
-        await runner.cleanup()

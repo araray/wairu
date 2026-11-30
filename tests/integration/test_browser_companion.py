@@ -51,11 +51,11 @@ _ENTRY = Path(sys.executable).with_name("wairu")
 
 
 @contextmanager
-def browser_bridge(workspace_path, endpoint, *flags):
+def browser_bridge(workspace_path, endpoint, *flags, on_share=None):
     assert _ENTRY.is_file(), "Install Wairu in the test environment"
     with subprocess.Popen(
         [str(_ENTRY), "web", "--socket", str(endpoint), *flags], cwd=workspace_path,
-        env={**os.environ, "HOME": str(workspace_path)}, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env={**os.environ, "HOME": str(workspace_path)}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
     ) as process:
         try:
             readable, _, _ = select.select([process.stdout], [], [], 15)
@@ -63,6 +63,12 @@ def browser_bridge(workspace_path, endpoint, *flags):
             link = process.stdout.readline().decode().strip()
             if not re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/#[a-f0-9]{64}", link):
                 pytest.fail("Browser companion did not announce a valid loopback link")
+            if on_share is not None:
+                assert select.select([process.stdout], [], [], 5)[0], "Tunnel upstream was not announced"
+                match = re.fullmatch(r"Tunnel upstream http://127\.0\.0\.1:([0-9]+) for https://[^ ]+",
+                                     process.stdout.readline().decode().strip())
+                assert match, "Tunnel upstream announcement differs from the expected format"
+                on_share(int(match.group(1)))
             yield urldefrag(link)
         finally:
             if process.poll() is None:
@@ -88,7 +94,7 @@ async def request(session, link, route, *, method="GET", data=None, headers=None
 
 
 @contextmanager
-def chrome_tab(home, link):
+def chrome_tab(home, link, *flags):
     chrome = shutil.which("google-chrome") or shutil.which("chromium")
     websocket = pytest.importorskip("websocket")
     if chrome is None:
@@ -98,7 +104,7 @@ def chrome_tab(home, link):
     env = {**os.environ, "HOME": str(profile), "XDG_CONFIG_HOME": str(profile), "XDG_CACHE_HOME": str(profile)}
     with subprocess.Popen(
         [chrome, "--headless", "--disable-gpu", "--no-first-run", "--disable-background-networking",
-         "--remote-debugging-port=0", "--user-data-dir=" + str(profile), "about:blank"],
+         "--remote-debugging-port=0", "--user-data-dir=" + str(profile), *flags, "about:blank"],
         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     ) as process:
         try:
@@ -161,8 +167,8 @@ def approve_in_chrome(evaluate):
     eventually(lambda: evaluate("document.querySelector('#inspector')?.innerText.includes('+value = 2')"))
 
 
-async def open_browser(stack, root, link):
-    tab = chrome_tab(root, link)
+async def open_browser(stack, root, link, *flags):
+    tab = chrome_tab(root, link, *flags)
     evaluate = await asyncio.to_thread(tab.__enter__)
     stack.push_async_callback(asyncio.to_thread, tab.__exit__, None, None, None)
     return evaluate

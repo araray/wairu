@@ -39,10 +39,17 @@ h3 { font-size: .95rem; }
 #workspace, #connection, #turn-state, small { color: var(--muted); font: .8rem/1.5 var(--mono); }
 #connection { text-align: right; }
 main { display: grid; grid-template-columns: minmax(14rem, 18rem) minmax(0, 1fr); min-height: calc(100dvh - 5.7rem); }
+.shared main { grid-template-columns: minmax(0, 1fr); }
+.shared .detail { width: min(100%, 80rem); justify-self: center; }
 .rail { padding: 1.15rem; border-right: 1px solid var(--line); }
 .rail form { margin: 1rem 0; }
 .rail label { color: var(--muted); font-size: .8rem; }
 .scope-switch { margin-bottom: .85rem; }
+#share-panel { margin-top: 1rem; }
+#share-panel form .row { margin-block: .45rem; }
+#share-link label { display: block; }
+#share-link input { width: 100%; margin-bottom: .4rem; }
+#active-shares li { border-top: 1px solid var(--line); padding-block: .45rem; }
 .live { border-left: .25rem solid var(--accent); }
 #live-offset { color: var(--muted); font: .8rem/1.5 var(--mono); }
 #workflow-source { margin-bottom: .7rem; }

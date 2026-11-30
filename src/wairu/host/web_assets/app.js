@@ -7,7 +7,7 @@ if (/^[0-9a-f]{64}$/.test(fragment)) {
   sessionStorage.setItem(tokenKey, fragment);
   history.replaceState(null, "", location.pathname + location.search);
 }
-const token = sessionStorage.getItem(tokenKey);
+let token = sessionStorage.getItem(tokenKey);
 const state = {scope: "turns", turn: null, run: null, cursor: null, start: null, control: false, generation: 0};
 
 function safe(value) {
@@ -43,16 +43,17 @@ function button(label, action) {
   return node;
 }
 
-async function api(path, data) {
+async function api(path, data, method = data === undefined ? "GET" : "POST") {
   if (!token) throw Error("Open the companion link printed by Wairu.");
   const headers = {Authorization: "Bearer " + token};
-  const options = {headers, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15000)};
+  const options = {headers, method, cache: "no-store", redirect: "error", signal: AbortSignal.timeout(15000)};
   if (data !== undefined) {
     headers["Content-Type"] = "application/json";
-    Object.assign(options, {method: "POST", body: JSON.stringify(data)});
+    options.body = JSON.stringify(data);
   }
   const response = await fetch("/api/" + path, options);
   const reply = await response.json();
+  if (response.status === 401 && token) endAccess(reply.error.message);
   if (!response.ok) throw Error(reply.error.message);
   return reply;
 }
@@ -65,9 +66,23 @@ const code = (id, suffix) => turnPath(id) + "/" + suffix;
 const pretty = value => String(value).replaceAll("_", " ");
 
 function status(text) {
+  if (!token && text !== "Access ended" && text !== "Link required") return;
   byId("connection").textContent = text;
   document.body.classList.toggle("offline", text === "Disconnected");
   if (text === "Disconnected") renderLive(null);
+}
+
+function endAccess(message) {
+  token = null;
+  sessionStorage.removeItem(tokenKey);
+  selectRecord(null);
+  byId("workspace-rail").hidden = true;
+  byId("workspace").textContent = "";
+  byId("turns").replaceChildren();
+  clearShareLink();
+  byId("active-shares").replaceChildren();
+  status("Access ended");
+  notice(message);
 }
 
 function rangeReader(container, load, {binary = false, more = page => page.next_offset} = {}) {
@@ -136,6 +151,7 @@ async function listWorkspace() {
   }
   markSelection();
   status(state.control ? "Connected · approval control" : "Connected · read-only");
+  updateShareTarget();
   if (!state.turn && !state.run && generation === state.generation && result.streams.length) {
     await openRecord(result.streams[0].id);
   }
@@ -198,10 +214,12 @@ async function pollTurn() {
   if (state.generation !== generation || state.cursor !== cursor) return;
   state.start ??= page.after;
   state.cursor = page.next_after;
+  state.control = page.control;
   byId("earlier").hidden = state.start === 0;
   byId("turn-state").textContent = safe(page.turn_state + " · through #" + page.through_seq);
   byId("records").append(...page.records.map(row => eventRow(row, turn)));
   approvals(page.pending.map(row => ({label: row.tool + " · #" + row.seq, path: code(turn, "approvals/" + row.request_id)})));
+  updateShareTarget();
   renderLive(page.live);
 }
 
@@ -248,6 +266,8 @@ function selectRecord(id) {
   const search = id ? "?" + (workflow ? "workflow" : "turn") + "=" + id : "";
   history.replaceState(null, "", location.pathname + search);
   markSelection();
+  updateShareTarget();
+  clearShareLink();
   notice();
   approvals([]);
   renderLive(null);
@@ -316,6 +336,7 @@ async function pollWorkflow() {
   const graph = await api(runPath(run));
   if (generation !== state.generation) return;
   state.control = graph.control;
+  updateShareTarget();
   byId("selection").textContent = safe(graph.plan.ritual);
   byId("turn-state").textContent = safe(pretty(graph.state) + " · through #" + graph.through_seq);
   const source = byId("workflow-source");
@@ -533,17 +554,111 @@ for (const id of ["views", "workflow-views"]) {
 }
 byId("earlier").addEventListener("click", () => earlier().catch(error => notice(error.message)));
 
+function updateShareTarget() {
+  const selected = state.turn || state.run;
+  byId("share-target").textContent = selected ? (state.run ? "Workflow " : "Turn ") + selected.slice(0, 12) : "Select a record to share.";
+  byId("create-share").disabled = !selected;
+  const role = byId("share-role");
+  role.querySelector('[value="controller"]').disabled = !state.control;
+  if (!state.control) role.value = "observer";
+}
+
+function clearShareLink() {
+  const target = byId("share-link");
+  target.replaceChildren();
+  delete target.dataset.grant;
+  target.hidden = true;
+}
+
+function showShareLink(grant, url) {
+  const target = byId("share-link");
+  const label = element("label", "Share link");
+  label.htmlFor = "new-share-link";
+  const input = element("input");
+  input.id = "new-share-link";
+  input.readOnly = true;
+  input.value = url;
+  const copy = button("Copy link", async () => {
+    input.select();
+    if (navigator.clipboard) await navigator.clipboard.writeText(input.value);
+  });
+  target.replaceChildren(label, input, copy);
+  target.dataset.grant = grant.id;
+  target.hidden = false;
+  input.select();
+}
+
+function showGrants(grants) {
+  const list = byId("active-shares");
+  list.replaceChildren(...grants.map(grant => {
+    const row = element("li");
+    const access = grant.role === "controller" ? "Reviewed approvals" : "Read only";
+    const expiry = new Date(grant.expires_at * 1000).toLocaleString();
+    row.append(element("p", access + " · " + grant.kind + " " + grant.record_id.slice(0, 12)),
+      element("small", "Expires " + expiry), button("Revoke link", async () => {
+        const result = await api("share/grants/" + grant.id, undefined, "DELETE");
+        if (byId("share-link").dataset.grant === grant.id) clearShareLink();
+        showGrants(result.grants);
+        notice("Link revoked.");
+      }));
+    return row;
+  }));
+}
+
+async function refreshGrants() {
+  showGrants((await api("share/grants")).grants);
+}
+
+byId("share-panel").addEventListener("toggle", () => {
+  if (byId("share-panel").open) refreshGrants().catch(error => notice(error.message));
+});
+byId("share-form").addEventListener("submit", async event => {
+  event.preventDefault();
+  const {run, turn, generation} = state;
+  if (!run && !turn) return;
+  byId("create-share").disabled = true;
+  try {
+    const result = await api("share/grants", {kind: run ? "workflow" : "turn", record_id: run || turn,
+      role: byId("share-role").value, minutes: byId("share-minutes").valueAsNumber});
+    if (generation === state.generation) showShareLink(result.grant, result.link);
+    await refreshGrants();
+  } catch (error) {
+    notice(error.message);
+  } finally {
+    updateShareTarget();
+  }
+});
+
+async function connectAccess() {
+  const access = await api("access");
+  byId("share-panel").hidden = !access.share_enabled;
+  if (!access.scope) return;
+  state.shared = true;
+  document.body.classList.add("shared");
+  byId("workspace-rail").hidden = true;
+  byId("workspace").textContent = "Shared with you";
+  byId("views").querySelector('[data-view="plan"]').hidden = true;
+  byId("views").querySelector('[data-view="jobs"]').hidden = true;
+  selectScope(access.scope.kind === "workflow" ? "workflows" : "turns");
+  selectRecord(access.scope.record_id);
+}
+
 async function follow() {
   let ticks = 0;
-  while (true) {
+  let access = false;
+  while (token) {
     try {
-      if (ticks % 5 === 0) await listWorkspace();
+      if (!access) {
+        await connectAccess();
+        access = true;
+      }
+      if (!state.shared && ticks % 5 === 0) await listWorkspace();
       await pollSelection();
       status(state.control ? "Connected · approval control" : "Connected · read-only");
       ticks++;
     } catch (error) {
-      status(token ? "Disconnected" : "Link required");
       if (!token) break;
+      status("Disconnected");
       ticks = 0;
     }
     await new Promise(resolve => setTimeout(resolve, 1500));
@@ -553,5 +668,8 @@ const params = new URLSearchParams(location.search);
 if (params.has("workflow")) selectScope("workflows");
 const fromLink = params.get(state.scope === "workflows" ? "workflow" : "turn");
 if (fromLink && /^[0-9a-f]{32}$/.test(fromLink)) selectRecord(fromLink);
-if (!token) notice("Open the companion link printed by Wairu.");
+if (!token) {
+  status("Link required");
+  notice("Open a Wairu companion link.");
+}
 follow();

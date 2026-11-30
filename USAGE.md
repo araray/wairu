@@ -10914,9 +10914,30 @@ the selected turn or workflow ID when you reload the tab.
 To approve or deny a reviewed proposal from the browser, start the bridge
 with `--control` and use a writable host. Decisions go to the same journal
 the terminal follows. The original turn or workflow runs the approved work.
-If the host disconnects, the browser keeps its transcript cursor and reconnects for
-reads. Check the transcript for a decision or reopen a still-pending proposal
-before acting again.
+If the host disconnects, the browser keeps its transcript cursor and reconnects
+for reads. Check the transcript for a decision or reopen a still-pending
+proposal before acting again.
+
+#### Share one turn or workflow through an HTTPS tunnel
+
+Configure your HTTPS tunnel to forward the public origin to the dedicated
+loopback upstream while preserving the public `Host` header. For example,
+forward `https://wairu.example.net` to `http://127.0.0.1:8791` and run
+
+```sh
+wairu web --socket /path/to/host.sock --share-origin https://wairu.example.net --share-port 8791
+```
+
+Open the local link printed by Wairu. Select a turn or workflow, open
+**Share a record**, and create a link with a lifetime from one minute to one
+day. Read-only links include the selected record's transcript or graph,
+live progress, review details, and artifacts. Start the bridge with
+`--control` and use a writable host to issue links that can decide reviewed
+approvals. The owner uses the local listener for grant management.
+
+Copy a link when you create it. A recipient can use it until it expires or
+you revoke it in **Share a record**. Stopping or restarting the bridge ends
+all its links.
 
 ### Tool approval policy
 

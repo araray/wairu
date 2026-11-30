@@ -17,7 +17,7 @@
     <p id="connection" role="status">Connecting</p>
   </header>
   <main>
-    <aside class="rail" aria-labelledby="turn-heading">
+    <aside id="workspace-rail" class="rail" aria-labelledby="turn-heading">
       <div id="scopes" class="row scope-switch" role="group" aria-label="Workspace views">
         <button type="button" data-scope="turns" aria-pressed="true">Coding turns</button>
         <button type="button" data-scope="workflows" aria-pressed="false">Workflows</button>
@@ -32,6 +32,26 @@
         </div>
       </form>
       <ul id="turns" class="list"></ul>
+      <details id="share-panel" class="panel" hidden>
+        <summary>Share a record</summary>
+        <form id="share-form">
+          <p id="share-target"></p>
+          <div class="row">
+            <label for="share-role">Access</label>
+            <select id="share-role">
+              <option value="observer">Read only</option>
+              <option value="controller">Reviewed approvals</option>
+            </select>
+          </div>
+          <div class="row">
+            <label for="share-minutes">Lifetime in minutes</label>
+            <input id="share-minutes" type="number" min="1" max="1440" value="60" required>
+          </div>
+          <button id="create-share">Create link</button>
+        </form>
+        <section id="share-link" hidden></section>
+        <ul id="active-shares" class="list" aria-label="Active share links"></ul>
+      </details>
     </aside>
     <section class="detail" aria-labelledby="selection">
       <header class="detail-header">

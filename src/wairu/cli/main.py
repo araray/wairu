@@ -1976,18 +1976,20 @@ def web_command(
     socket_path: Path = typer.Option(..., "--socket", help="Attach to an owner-private host in this workspace."),
     port: int = typer.Option(0, min=0, max=65535, help="Loopback port. Zero selects a free port."),
     control: bool = typer.Option(False, "--control", help="Allow reviewed approval decisions on a writable host."),
+    share_origin: str | None = typer.Option(None, help="Opt in to shares with this configured HTTPS tunnel origin."),
+    share_port: int = typer.Option(0, min=0, max=65535, help="Separate loopback port for the tunnel upstream."),
 ) -> None:
     """Open a local browser companion for recorded work."""
     import asyncio
 
-    from wairu.host.protocol import HostError
     from wairu.host.web import serve_web
 
     try:
-        asyncio.run(serve_web(socket_path, Path.cwd().resolve(), port, control, typer.echo))
+        asyncio.run(serve_web(socket_path, Path.cwd().resolve(), port, control, typer.echo,
+                              share_origin=share_origin, share_port=share_port))
     except KeyboardInterrupt:
         raise typer.Exit(130) from None
-    except (OSError, HostError) as exc:
+    except (OSError, ValueError) as exc:
         typer.echo(f"Wairu browser companion could not start. {exc}", err=True)
         raise typer.Exit(1) from None
 
