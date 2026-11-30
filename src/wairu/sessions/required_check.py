@@ -8,6 +8,7 @@ from uuid import NAMESPACE_URL, uuid5
 from wairu.sessions.journal import UninitializedJournal, contract_digest
 
 EXIT_REQUIRED_CHECK_FAILED = 9
+REQUIRED_CHECK_EVIDENCE_VERSION = 1
 REQUIRED_CHECK_TURN_VERSION = 31
 INTERACTIVE_REQUIRED_CHECK_TURN_VERSION = 32
 RESERVED_HEADLESS_CHECK_TURN_VERSION = 34
@@ -154,6 +155,8 @@ def required_check_failed(report: dict | None) -> bool:
 
 
 def required_check_summary(report: dict) -> str:
+    if report["status"] == "inconsistent":
+        return "inconsistent (pytest reported failures with shell exit 0)"
     state = report["status"].replace("_", " ")
     if "exit_code" in report:
         state += f" (exit {report['exit_code']})"
@@ -169,6 +172,7 @@ def _later_effect(turn, sequence: int) -> bool:
 
 
 def required_check_report(turn, *, pending: bool = False) -> dict | None:
+    from wairu.sessions.pytest_output import observed_pytest_output
     from wairu.sessions.tool_outcomes import shell_exit_details
 
     command = turn.opened.get("required_check")
@@ -204,7 +208,12 @@ def required_check_report(turn, *, pending: bool = False) -> dict | None:
     elif "exit_code" in outcome and outcome["exit_code"] != 0:
         report["status"] = "failed"
     elif outcome.get("exit_code") == 0:
-        report["status"] = "superseded" if _later_effect(turn, sequence) else "passed"
+        if turn.opened.get("required_check_evidence") == REQUIRED_CHECK_EVIDENCE_VERSION and (
+            observed_pytest_output("run_command", saved["result"]).get("pytest_output", {}).get("shell_exit_conflict")
+        ):
+            report["status"] = "inconsistent"
+        else:
+            report["status"] = "superseded" if _later_effect(turn, sequence) else "passed"
     return report
 
 
@@ -212,7 +221,7 @@ def check_reminder_needed(turn) -> bool:
     report = required_check_report(turn)
     return report is not None and (
         report["status"] in {"missing", "superseded"}
-        or (report["status"] == "failed" and _later_effect(turn, report["result_sequence"]))
+        or (report["status"] in {"failed", "inconsistent"} and _later_effect(turn, report["result_sequence"]))
     )
 
 

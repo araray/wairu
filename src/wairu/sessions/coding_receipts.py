@@ -69,6 +69,7 @@ from wairu.sessions.required_check import (
     INTERACTIVE_CHECKPOINT_TURN_VERSION,
     INTERACTIVE_CHECK_FINISH_TURN_VERSION,
     INTERACTIVE_REQUIRED_CHECK_TURN_VERSION,
+    REQUIRED_CHECK_EVIDENCE_VERSION,
     RESERVED_CHECK_TURN_VERSIONS,
     RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
     check_reminder_needed,
@@ -617,6 +618,12 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = body.get("version")
+            if "required_check_evidence" in body and (
+                version not in (*HEADLESS_CHECK_TURN_VERSIONS, *INTERACTIVE_CHECK_TURN_VERSIONS)
+                or type(body["required_check_evidence"]) is not int
+                or body["required_check_evidence"] != REQUIRED_CHECK_EVIDENCE_VERSION
+            ):
+                raise ValueError("Unsupported recorded required check evidence policy")
             limit = body.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
             if version in RESERVED_CHECK_TURN_VERSIONS:
                 if type(limit) is not int or limit < 2 or body.get("tool_limit_synthesis") not in TOOL_LIMIT_SYNTHESIS_POLICIES:
@@ -2599,6 +2606,7 @@ class CodingReceipts(JournalWriter):
             raise ValueError("A reserved check round requires an exact verifier")
         if "required_check" in body:
             body["required_check_profile_version"] = version
+            body["required_check_evidence"] = REQUIRED_CHECK_EVIDENCE_VERSION
             if reserve_check_round:
                 if "finish_after_check" in body:
                     version = INTERACTIVE_CHECK_FINISH_TURN_VERSION

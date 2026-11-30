@@ -2708,8 +2708,10 @@ class ToolDispatcher:
             CHECK_REMINDER_VERSIONS,
             CHECKPOINT_NO_RESULT_PROMPT,
             CHECKPOINT_PROMPT,
+            REQUIRED_CHECK_EVIDENCE_VERSION,
             check_reminder_needed,
             checkpoint_repair_prompt,
+            required_check_report,
         )
 
         check_reminder_enabled = bool(
@@ -3920,6 +3922,13 @@ class ToolDispatcher:
                     continuation = f"{continuation} {worker_signal}"
             elif reserves_check and (repair_guidance := checkpoint_repair_prompt(receipts, _round + 1)):
                 continuation = repair_guidance
+            if (
+                check_reminder_enabled
+                and receipts.opened.get("required_check_evidence") == REQUIRED_CHECK_EVIDENCE_VERSION
+                and (check := required_check_report(receipts, pending=True))["status"] == "inconsistent"
+                and check["step"] == _round
+            ):
+                continuation += "\n\nPytest reported failures with shell exit 0. The required check is incomplete."
             results_text = format_tool_results_as_message(
                 round_results, continuation=continuation, include_error_code=include_error_code,
             )

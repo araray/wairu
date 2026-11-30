@@ -102,9 +102,10 @@ from wairu.sessions.headless_prompt import (
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
 from wairu.sessions.required_check import (
+    EXIT_REQUIRED_CHECK_FAILED,
     HEADLESS_CHECK_FINISH_TURN_VERSION,
     HEADLESS_CHECKPOINT_TURN_VERSION,
-    EXIT_REQUIRED_CHECK_FAILED,
+    REQUIRED_CHECK_EVIDENCE_VERSION,
     REQUIRED_CHECK_TURN_VERSION,
     RESERVED_HEADLESS_CHECK_TURN_VERSION,
     required_check_report,
@@ -998,7 +999,11 @@ async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any])
                 version = RESERVED_HEADLESS_CHECK_TURN_VERSION
         else:
             version = REQUIRED_CHECK_TURN_VERSION
-        opening.update(required_check_profile_version=opening["version"], version=version)
+        opening.update(
+            required_check_profile_version=opening["version"],
+            required_check_evidence=REQUIRED_CHECK_EVIDENCE_VERSION,
+            version=version,
+        )
     before_insert = partial(install_steering_inbox, headless=True) if opening.get("headless_steering") else None
     await receipts.add("turn.opened", "", before_insert=before_insert, **opening)
     print(f"Recorded coding turn {receipts.id}", file=sys.stderr, flush=True)

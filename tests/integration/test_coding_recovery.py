@@ -845,6 +845,10 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     return {"message": {"role": "assistant", "content": "Verifier exited with code 7."}}
                 expected_exit = 7 if check_followup == "reserved-failed-edit" else 0
                 assert f"Exit code: {expected_exit}" in last.content
+                if finish_case == "inconsistent":
+                    assert tools and "1 failed in" in last.content
+                    assert "Pytest reported failures with shell exit 0" in context[-1].content
+                    return {"message": {"role": "assistant", "content": "The required check remains incomplete."}}
                 if finish_case:
                     assert not tools
                     if "The previous tools-disabled request returned no assistant text" in context[-1].content:
@@ -1020,6 +1024,15 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
         from wairu.cli.commands import print_cmd
 
         print_cmd.HEADLESS_CHECKPOINT_TURN_VERSION = 36
+    if (workspace / "legacy-check-evidence").exists():
+        add = CodingReceipts.add
+
+        async def legacy_check_evidence(self, kind, *args, **body):
+            if kind == "turn.opened":
+                body.pop("required_check_evidence", None)
+            await add(self, kind, *args, **body)
+
+        CodingReceipts.add = legacy_check_evidence
     allowed = "run_command,patch_file"
     if (workspace / "historic-search").exists():
         allowed += ",glob,grep"
@@ -2454,7 +2467,7 @@ def test_reserved_headless_tool_round_recovers_the_verifier_once(workspace, cut)
     assert (workspace / "checks").read_text() == "file checked\n"
 
 
-@pytest.mark.parametrize("case", ["passed", "resume", "redraft", "failed"])
+@pytest.mark.parametrize("case", ["passed", "resume", "redraft", "failed", "inconsistent", "legacy-conflict"])
 def test_finish_after_check_preserves_the_current_verifier_result(workspace, case):
     from benchmarks.chess_observations import report_trial
 
@@ -2466,6 +2479,16 @@ def test_finish_after_check_preserves_the_current_verifier_result(workspace, cas
         (workspace / "shell-nonzero").touch()
         with (workspace / "verify.py").open("a") as script:
             script.write("raise SystemExit(7)\n")
+    if case in {"inconsistent", "legacy-conflict"}:
+        (workspace / "check_case.py").write_text("def test_nonzero():\n    assert False\n")
+        with (workspace / "verify.py").open("a") as script:
+            script.write(
+                'import subprocess, sys\n'
+                'sys.stdout.flush()\n'
+                'subprocess.run([sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", "check_case.py"])\n'
+            )
+    if case == "legacy-conflict":
+        (workspace / "legacy-check-evidence").touch()
     command = f"{shlex.quote(sys.executable)} verify.py"
     flags = ["--require-check", command, "--reserve-check-round", "--max-tool-rounds", "8"]
     if case == "resume":
@@ -2477,8 +2500,9 @@ def test_finish_after_check_preserves_the_current_verifier_result(workspace, cas
     else:
         flags = [*flags, "-p", PROMPT]
     code, result, stderr = run_host(workspace, flags)
-    assert code == (9 if case == "failed" else 0), (result, stderr)
-    assert result["required_check"]["status"] == ("failed" if case == "failed" else "passed")
+    expected = case if case in {"failed", "inconsistent"} else "passed"
+    assert code == (0 if expected == "passed" else 9), (result, stderr)
+    assert result["required_check"]["status"] == expected
     assert "tool_round_limit_reached" not in result
     journal = SessionJournal(workspace / ".local/share/wairu/journal")
     turn = CodingReceipts(journal, str(workspace), result["turn_id"])
@@ -2488,8 +2512,12 @@ def test_finish_after_check_preserves_the_current_verifier_result(workspace, cas
     )
     assert (workspace / "checks").read_text() == "file checked\n"
     assert not (workspace / "unexpected").exists()
-    if case == "failed":
+    if expected != "passed":
         assert turn.check_finish is None
+        if case == "inconsistent":
+            assert result["required_check"]["exit_code"] == 0
+            assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
+            assert (workspace / "checks").read_text() == "file checked\n"
         return
     assert result["response"] == "Verified the edit."
     assert turn.check_finish["result_sequence"] == result["required_check"]["result_sequence"]
