@@ -224,6 +224,10 @@ class WairuAvui:
         self._closing = False
         self._quit_wait: asyncio.Task | None = None
         self.app = Application(id="wairu", title="Wairu", backend=backend)
+        from wairu.tui.theme_view import ThemeController
+
+        self.theme = ThemeController(self.app, getattr(session, "config_path", None))
+        self.theme_picker = None
         self.model = AgentTranscriptModel()
         self.transcript = AgentTranscript(
             WidgetConfig("conversation", focusable=False), model=self.model
@@ -798,6 +802,12 @@ class WairuAvui:
             self.inspection = asyncio.create_task(self._inspect_turn_diff(
                 parts[offset] if len(parts) > offset else "", worktree=worktree,
             ))
+        elif token == "theme":
+            if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
+                done(False, "Close the current inspection view first")
+                return
+            _, *args = command.split(maxsplit=1)
+            self.inspection = asyncio.create_task(self._theme_command(args[0] if args else ""))
         elif token == "settings":
             if self._inspection_open() or (self.inspection is not None and not self.inspection.done()):
                 done(False, "Close the current inspection view first")
@@ -1321,6 +1331,9 @@ class WairuAvui:
         done(False, message)
 
     def _interrupt_foreground(self):
+        if self.theme_picker is not None:
+            asyncio.get_running_loop().call_soon(self.theme_picker.restore)
+            return True
         if self.approval_view is not None:
             asyncio.get_running_loop().call_soon(self.approval_view.back)
             return True
@@ -1864,7 +1877,7 @@ class WairuAvui:
                                                 self.turn_diff_view, self.question_inbox,
                                                 self.swarm_board, self.job_output, self.managed_jobs, self.session_browser,
                                                 self.route_picker, self.side_chat, self.tower_batches, self.task_browser,
-                                                self.settings_view, self.swarm_picker, self.recovery_view,
+                                                self.settings_view, self.theme_picker, self.swarm_picker, self.recovery_view,
                                                 self.council_retry_view, self.rewind_view,
                                                 self.swarm_launch_view, self.swarm_comparison, self.swarm_assignment, self.swarm_history,
                                                 self.swarm_roster, self.council_history, self.artifact_browser,
@@ -2274,6 +2287,29 @@ class WairuAvui:
     def _open_rewound_session(self):
         if not self._closing:
             self.app.stop(reason="rewind conversation")
+
+    async def _theme_command(self, arguments):
+        try:
+            text = await self.theme.command(arguments, self._open_theme_picker)
+        except (OSError, ValueError, LifecycleError) as exc:
+            self._show_report(str(exc), TranscriptStatus.FAILED)
+        else:
+            if text:
+                self._show_report(text)
+
+    def _open_theme_picker(self):
+        from wairu.tui.theme_view import ThemePicker
+
+        view = ThemePicker(self.theme, self._close_theme_picker)
+        self._mount_view(view, view.choices)
+        self.theme_picker = view
+
+    def _close_theme_picker(self, view, text):
+        if self.theme_picker is view and self.surface.tree is not None:
+            self.theme_picker = None
+            self._unmount_view(view)
+            if text:
+                self._show_report(text)
 
     async def _open_settings(self, args):
         from wairu.repl.settings import inspect_settings

@@ -29,6 +29,7 @@ app = typer.Typer(help="Inspect, approve, archive and compact recorded coding tu
 
 @app.command("attach")
 def attach_turn(
+    ctx: typer.Context,
     turn_id: str,
     socket_path: Path = typer.Option(..., "--socket", help="Use this shared local Wairu host."),
     conversation: bool = typer.Option(False, "--conversation", help="Watch the whole recorded conversation."),
@@ -42,7 +43,8 @@ def attach_turn(
         raise typer.BadParameter("Turn attach requires AVUI with its Python agent widgets") from exc
     try:
         require_peer_credentials()
-        observer = TurnObserver(socket_path, str(Path.cwd().resolve()), UUID(turn_id).hex, conversation=conversation)
+        observer = TurnObserver(socket_path, str(Path.cwd().resolve()), UUID(turn_id).hex, conversation=conversation,
+                                config_path=(ctx.obj or {}).get("config_path"))
         asyncio.run(observer.run())
     except (OSError, ValueError) as exc:
         raise typer.BadParameter(str(exc)) from exc

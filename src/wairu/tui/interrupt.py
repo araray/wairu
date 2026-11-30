@@ -3,8 +3,10 @@
 from time import monotonic
 
 from avui.commands import KeyBinding, KeymapLayer
+from avui.core import Point, Rect
 from avui.input import make_chord
 from avui.layout import Length
+from avui.render import ColorKind
 from avui.widget import WidgetConfig
 from avui.widgets import Dialog, Stack
 
@@ -49,6 +51,11 @@ class InterruptSurface(Stack):
             self.tree.router.keymap.remove_binding(binding)
         self._bindings.clear()
         super().on_unmount()
+
+    def on_paint(self, painter):
+        style = self.resolved_style()
+        if style.bg is not None and style.bg.kind is not ColorKind.DEFAULT:
+            painter.fill(Rect(Point(), self.content_rect.size), style)
 
     def _interrupt_key(self, context):
         if getattr(context.focused, "has_selection", False):

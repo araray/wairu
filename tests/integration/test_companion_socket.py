@@ -701,6 +701,53 @@ async def test_goal_queue_socket_pages_exact_revisions_and_preserves_read_only_s
                 assert forbidden.value.error["code"] == "forbidden"
 
 
+async def test_attached_theme_picker_saves_and_reopens_the_explicit_profile(tmp_path, monkeypatch):
+    from wairu.repl.appearance import profile_theme
+
+    pytest.importorskip("avui")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "benchmarks"))
+    from replacement_interactive import Peer
+
+    workspace, home = tmp_path / "workspace", tmp_path / "home"
+    workspace.mkdir()
+    journal = SessionJournal(home / ".local/share/wairu/journal")
+    turn = uuid4().hex
+    journal.append(stream=turn, workspace=str(workspace), parent="owner", category="coding", expected_tail=0,
+                   command="open", kind="turn.opened", body={"parent_session": "owner", "display_prompt": "Recorded prompt."})
+    profile = tmp_path / "selected.toml"
+    profile.write_text('[wairu.interactive]\ntheme = "terminal" # owner preference\n')
+    launcher = str(Path(sys.executable).with_name("wairu"))
+    with TemporaryDirectory(prefix="wairu-theme-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, home, endpoint, "--read-only", command=(launcher, "host")) as process:
+            async with ready_socket(process, endpoint, workspace):
+                def drive():
+                    argv = [launcher, "--config", str(profile), "turn", "attach", turn, "--socket", str(endpoint)]
+                    env = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor", "HOME": str(home)}
+                    with Peer(argv, env, workspace, 25, tmp_path / "theme-selection.log") as terminal:
+                        terminal.terminal(b"Shared host connected")
+                        terminal.send(b"/theme\r")
+                        terminal.terminal(b"Terminal theme")
+                        terminal.send(b"\x1b[F")
+                        terminal.send(b"s")
+                        terminal.terminal(b"Theme high-contrast")
+                        terminal.send(b"/quit\r")
+                        assert terminal.process.wait(timeout=8) == 0
+                    assert profile_theme(profile) == "high-contrast"
+                    with Peer(argv, env, workspace, 25, tmp_path / "theme-reopened.log") as terminal:
+                        terminal.terminal(b"Shared host connected")
+                        terminal.send(b"/theme status\r")
+                        terminal.terminal(b"profile high-contrast")
+                        terminal.send(b"/theme auto\r")
+                        terminal.terminal(b"Theme terminal")
+                        terminal.send(b"/quit\r")
+                        assert terminal.process.wait(timeout=8) == 0
+                    assert profile_theme(profile) == "high-contrast"
+
+                await asyncio.to_thread(drive)
+                assert not (home / ".config/wairu/config.toml").exists()
+
+
 async def test_schedule_controls_survive_lost_reply_and_preserve_claimed_work(tmp_path, monkeypatch):
     import time
 

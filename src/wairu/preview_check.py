@@ -119,6 +119,7 @@ def _terminal() -> bool:
     from wairu.sessions.journal import SessionJournal
     from wairu.sessions.workflows import Workflows
     from wairu.tui.workflow_inspector import WorkflowInspector
+    from wairu.tui.theme_view import _palette_theme
 
     with TemporaryDirectory() as directory:
         root = Path(directory)
@@ -126,7 +127,12 @@ def _terminal() -> bool:
         fixture_id = "0" * 32
         backend = HeadlessBackend(HeadlessConfig(Size(80, 24)))
         inspector = WorkflowInspector(store, fixture_id, backend=backend)
-        return inspector.graph is not None and callable(getattr(inspector.app, "suspend_for", None))
+        if not callable(getattr(inspector.app, "set_theme", None)):
+            return False
+        theme = _palette_theme(inspector.app, "high-contrast")
+        inspector.app.set_theme(theme)
+        return (inspector.graph is not None and callable(getattr(inspector.app, "suspend_for", None))
+                and inspector.app.theme is theme)
 
 
 def _indexed_evidence() -> bool:

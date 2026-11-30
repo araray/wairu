@@ -7,7 +7,7 @@ from datetime import datetime
 from time import time_ns
 from uuid import uuid4
 
-from avui import Application
+from avui import Application, LifecycleError
 from avui.core import Visibility
 from avui.layout import Length
 from avui.widget import WidgetConfig
@@ -63,7 +63,7 @@ def _question_method(question, action):
 
 
 class TurnObserver:
-    def __init__(self, endpoint, workspace, turn_id, *, conversation=False, backend=None):
+    def __init__(self, endpoint, workspace, turn_id, *, conversation=False, backend=None, config_path=None):
         self.endpoint = endpoint
         self.workspace = workspace
         self.turn_id = turn_id
@@ -126,6 +126,10 @@ class TurnObserver:
         self.transcript = AgentTranscript(WidgetConfig("turn-transcript", tab_index=2), model=self.model)
         title = "Wairu conversation" if conversation else "Wairu recorded turn"
         self.app = Application(id="wairu-turn", title=title, backend=backend)
+        from wairu.tui.theme_view import ThemeController
+
+        self.theme = ThemeController(self.app, config_path)
+        self.theme_picker = None
         self.composer = DraftComposer(
             WidgetConfig("turn-command", focusable=True, tab_index=1),
             suspend=getattr(self.app, "suspend_for", None), notice=lambda message: self.notices.announce(message),
@@ -419,6 +423,9 @@ class TurnObserver:
                 self.client = None
 
     def _interrupt_foreground(self):
+        if self.theme_picker is not None:
+            asyncio.get_running_loop().call_soon(self.theme_picker.restore)
+            return True
         if self.goal_queue is not None:
             return True
         if self.text_view is not None:
@@ -481,6 +488,8 @@ class TurnObserver:
                 await self._goal_command(draft.split(maxsplit=2)[1:])
             elif command == "/schedule":
                 await self._schedule_command(draft.split(maxsplit=1)[1] if rest else "")
+            elif command == "/theme":
+                await self._theme_command(draft.split(maxsplit=1)[1] if rest else "")
             elif command == "/status" and rest[:1] == ["attempts"]:
                 await self._open_attempts(rest[1:])
             elif command == "/cancel" and not rest:
@@ -535,7 +544,7 @@ class TurnObserver:
             else:
                 coordinate = "position" if self.conversation else "sequence"
                 raise ValueError(f"Use /review [{coordinate}], /allow {coordinate}, /deny {coordinate}, or /quit")
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, LifecycleError) as exc:
             self.status.set_text(str(exc))
             done(False, str(exc))
         else:
@@ -598,6 +607,34 @@ class TurnObserver:
             view = await client.schedule_view(operation, **params)
         text = format_schedule_view(operation, view, params)
         self.model.append_block(TranscriptRole.SYSTEM, text, time_ns() // 1_000_000, TranscriptStatus.COMPLETE)
+
+    async def _theme_command(self, arguments):
+        text = await self.theme.command(arguments, self._open_theme_picker)
+        if text:
+            self.model.append_block(TranscriptRole.SYSTEM, text, time_ns() // 1_000_000, TranscriptStatus.COMPLETE)
+
+    def _open_theme_picker(self):
+        from wairu.tui.theme_view import ThemePicker
+
+        if self.root.visibility is not Visibility.VISIBLE:
+            raise ValueError("Close the current inspection view first")
+        view = ThemePicker(self.theme, self._close_theme_picker)
+        tree = self.surface.tree
+        tree.mount(self.surface, view)
+        self.theme_picker = view
+        self.surface.set_tracks([Length.cells(0), Length.cells(0), Length.fill()])
+        self.root.set_visibility(Visibility.HIDDEN)
+        tree.focus_manager.request_focus(view.choices, "theme-picker")
+
+    def _close_theme_picker(self, view, text):
+        if self.theme_picker is view and (tree := self.surface.tree) is not None:
+            self.theme_picker = None
+            self.root.set_visibility(Visibility.VISIBLE)
+            tree.focus_manager.request_focus(self.composer, "close-theme-picker")
+            tree.unmount(view.identifier)
+            self.surface.set_tracks([Length.fill(), Length.cells(0)])
+            if text:
+                self.model.append_block(TranscriptRole.SYSTEM, text, time_ns() // 1_000_000, TranscriptStatus.COMPLETE)
 
     async def upcoming_goals(self, action="list", identifier=None, value=None, *, expected=None):
         if action == "list" or self.goal_view is None:

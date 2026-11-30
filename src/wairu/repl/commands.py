@@ -32,6 +32,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from wairu.repl.appearance import THEME_HELP, THEME_NAMES, THEME_OPTIONS, parse_theme_command, profile_theme, save_theme
 from wairu.repl.mcp_commands import MCP_HELP, MCP_OPTIONS
 from wairu.repl.schedule_commands import SCHEDULE_HELP, SCHEDULE_OPTIONS
 from wairu.repl.skill_actions import (
@@ -2838,6 +2839,25 @@ class REPLCommandHandler:
             if swarm.enabled and (seconds := getattr(swarm, "member_timeout_seconds", None)) is not None:
                 console.print(f"Reviewer time limit {seconds:,} seconds after start.", markup=False)
             console.print(f"Local swarm {'on' if swarm.enabled else 'off'}.")
+        return True
+
+    @command("theme", options=THEME_OPTIONS, help=THEME_HELP)
+    async def _cmd_theme(self, args: str) -> bool:
+        try:
+            action, persist = parse_theme_command(args)
+            path = self.session.config_path
+            if persist:
+                saved = await asyncio.to_thread(save_theme, path, action)
+                text = f"Theme {action} · saved to {saved}"
+            elif action in {"pick", "list", "status"}:
+                text = f"AVUI theme preference · {profile_theme(path)}"
+                if action != "status":
+                    text += "\nThemes · " + " · ".join(THEME_NAMES) + "\nUse /theme NAME --save to change the preference."
+            else:
+                text = "Use an AVUI terminal for live selection or /theme NAME --save to store the preference."
+        except (OSError, ValueError) as exc:
+            text = str(exc)
+        console.print(Text(_escape_terminal_controls(text)), soft_wrap=True)
         return True
 
     @command("settings", options=("--disk", "--diff"),

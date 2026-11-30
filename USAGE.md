@@ -9447,6 +9447,24 @@ flags and queues the run for the idle AVUI owner. Use `/goal run status [ID]`
 to inspect its admission or `/goal run withdraw ID` to withdraw a request
 that is still queued.
 
+### Choose a terminal theme
+
+In the owner or attached AVUI terminal, `/theme` opens the picker. Use the
+arrow keys to preview, Enter to apply for this terminal, S to save, and Esc
+to restore the previous palette.
+
+```text
+/theme light
+/theme high-contrast --save
+/theme status
+/theme auto
+```
+
+`auto` uses the terminal's own colors. Saved choices go to
+`[wairu.interactive].theme` in the active profile, including a profile passed
+with `--config`. The classic REPL can save the same preference for the next
+AVUI launch.
+
 ### Other command forms
 
 ```

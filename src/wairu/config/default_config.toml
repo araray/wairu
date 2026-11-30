@@ -54,6 +54,7 @@ data_dir = ""
 # textual is absent the launch degrades to the standard REPL with a message.
 tui = false
 # tui_backend = "avui"  # Select AVUI when full screen is enabled.
+# theme = "terminal"    # terminal, dark, light, or high-contrast.
 
 # Keep recoverable Lite turns in the local journal. Use --no-record-turns
 # for a one-off override of an enabled profile.

@@ -36,6 +36,71 @@ async def wait_for(check):
             await asyncio.sleep(0.01)
 
 
+async def test_theme_preview_escape_and_save_keep_the_pending_approval(tmp_path):
+    from avui.backend.capabilities import CapabilityProfile, ColorCapabilities, ColorLevel
+    from avui.core import Point
+    from avui.render import Color
+    from avui.runtime import EventEmitter, VirtualClock
+
+    from wairu.repl.appearance import profile_theme
+
+    profile = tmp_path / "ui.toml"
+    original = '# owner profile\n[wairu.interactive]\ntheme = "dark" # palette\nrecord_turns = true\n'
+    profile.write_text(original)
+    profile.chmod(0o640)
+    session = ReviewSession()
+    session.config_path = profile
+    backend = HeadlessBackend(HeadlessConfig(Size(80, 24)), profile=CapabilityProfile(
+        color=ColorCapabilities(level=ColorLevel.TRUECOLOR),
+    ))
+    host = WairuAvui(session, backend)
+    run = asyncio.create_task(host.run())
+    emitter = EventEmitter(lambda: 1, VirtualClock(), "theme-test")
+
+    def press(key, *, text=False):
+        backend.push_event(emitter.emit("input.text" if text else "input.key.pressed",
+                                        {"text": key} if text else {"key": key}))
+
+    async def send(text):
+        await wait_for(lambda: not host.composer.submission_pending)
+        host.composer.set_text(text)
+        assert host.composer.submit()
+
+    def background():
+        return backend.committed_canvas.cell(Point(79, 0)).style.bg
+
+    try:
+        await wait_for(lambda: "Earlier message" in backend.plain_text())
+        assert host.theme.current == "dark" and background() == Color.rgb(20, 28, 36)
+        await send("source.py")
+        await wait_for(lambda: host.pending is not None and not host.pending.done())
+        decision, pending = host.decision_id, host.pending
+        await send("/theme")
+        await wait_for(lambda: host.theme_picker is not None and "Terminal theme" in backend.plain_text())
+        press("Down")
+        await wait_for(lambda: background() == Color.rgb(243, 246, 249))
+        assert host.theme.current == "dark" and profile.read_text() == original
+        press("Esc")
+        await wait_for(lambda: host.theme_picker is None and background() == Color.rgb(20, 28, 36))
+        assert host.pending is pending and host.decision_id == decision
+
+        await send("/theme")
+        await wait_for(lambda: host.theme_picker is not None)
+        press("End")
+        await wait_for(lambda: background() == Color.rgb(0, 0, 0))
+        press("s", text=True)
+        await wait_for(lambda: host.theme_picker is None and host.theme.current == "high-contrast")
+        assert profile_theme(profile) == "high-contrast" and profile.stat().st_mode & 0o777 == 0o640
+        assert profile.read_text() == original.replace('"dark"', '"high-contrast"')
+        assert WairuAvui(session, HeadlessBackend()).theme.current == "high-contrast"
+        assert host.pending is pending and not pending.done()
+        await send(f"/deny {decision}")
+        await wait_for(lambda: "Denied." in backend.plain_text())
+    finally:
+        host.app.stop(reason="test complete")
+        await run
+
+
 async def test_reopened_avui_recalls_only_user_prompts_and_restores_the_unsent_draft():
     class Session(ReviewSession):
         def get_transcript(self):
