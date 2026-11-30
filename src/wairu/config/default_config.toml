@@ -234,6 +234,9 @@ tool_loop = "coding"
 # many tool rounds. Leave three slots for the checkpoint, repair, and final check.
 # check_after_rounds = 2
 
+# Finish with a summary after a passing required check in a reserved-check turn.
+# finish_after_check = true
+
 # Set the requested output-token limit for each model call in a new,
 # unbudgeted recorded Lite turn. Guarded runs use the selected budget's limit.
 # max_output_tokens = 8192

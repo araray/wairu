@@ -267,6 +267,8 @@ def turn_usage(
             payload["required_check"] = check
         if checkpoint := report.get("check_checkpoint"):
             payload["check_checkpoint"] = checkpoint
+        if finish := report.get("check_finish"):
+            payload["check_finish"] = finish
         if feedback := report.get("shell_feedback_offload"):
             payload["shell_feedback_offload"] = feedback
         if task_list := report.get("task_list"):

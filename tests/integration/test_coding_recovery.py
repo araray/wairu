@@ -211,6 +211,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
     early_check = workspace / "early-check"
     declined_checkpoint = early_check.exists() and early_check.read_text() == "decline"
     legacy_checkpoint = (workspace / "legacy-checkpoint").exists()
+    finish = workspace / "finish-after-check"
+    finish_case = finish.read_text() if finish.exists() else ""
     reminder = workspace / "check-reminder"
     reminder_case = reminder.read_text() if reminder.exists() else None
     foreign_id = (workspace / "foreign-id").read_text() if reader_case == "foreign" else None
@@ -765,6 +767,8 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     return {"message": {"role": "assistant", "content": "Verifier timed out."}}
                 if Path("shell-nonzero").exists():
                     assert "Exit code: 7" in last.content
+                    if finish_case:
+                        assert tools and "Tools are disabled" not in context[-1].content
                     if Path("shell-excerpt").exists():
                         assert "verification start" in last.content and "AssertionError: résumé ✖" in last.content
                         assert "metric summary: one failure" in last.content
@@ -772,6 +776,18 @@ def install_coding_provider(workspace, crash, reached, *, legacy_feedback=False)
                     return {"message": {"role": "assistant", "content": "Verifier exited with code 7."}}
                 expected_exit = 7 if check_followup == "reserved-failed-edit" else 0
                 assert f"Exit code: {expected_exit}" in last.content
+                if finish_case:
+                    assert not tools
+                    if "The previous tools-disabled request returned no assistant text" in context[-1].content:
+                        assert finish_case == "redraft"
+                    else:
+                        assert "The exact required check passed on the current work" in context[-1].content
+                        if finish_case == "redraft":
+                            return {"message": {"role": "assistant", "content": " ", "tool_calls": [{
+                                "id": "unexpected-verification", "type": "function", "function": {
+                                    "name": "run_command", "arguments": json.dumps({"command": "touch unexpected"}),
+                                },
+                            }]}}
                 if spill_fixture:
                     assert len(last.content) < 1000 and "tail\n" in last.content
                     assert "Retained 60018 of 60018 bytes" in last.content
@@ -914,13 +930,14 @@ def invoke_host(workspace, flags, crash, reached, result, legacy_feedback):
     from wairu.cli.main import app
 
     install_coding_provider(workspace, crash, reached, legacy_feedback=legacy_feedback)
-    if crash in {"check-reminder", "check-result", "check-checkpoint"}:
+    if crash in {"check-reminder", "check-result", "check-checkpoint", "check-finish"}:
         original_add = CodingReceipts.add
 
         async def stop_after_check_boundary(self, kind, *args, **kwargs):
             await original_add(self, kind, *args, **kwargs)
             if ((crash == "check-reminder" and kind == "check.reminder")
                     or (crash == "check-checkpoint" and kind == "check.checkpoint")
+                    or (crash == "check-finish" and kind == "check.finish")
                     or (crash == "check-result" and kind == "tool.result" and "shell_completion" in kwargs)):
                 reached.set()
                 await asyncio.Event().wait()
@@ -2366,6 +2383,57 @@ def test_reserved_headless_tool_round_recovers_the_verifier_once(workspace, cut)
     assert (workspace / "checks").read_text() == "file checked\n"
 
 
+@pytest.mark.parametrize("case", ["passed", "resume", "redraft", "failed"])
+def test_finish_after_check_preserves_the_current_verifier_result(workspace, case):
+    from benchmarks.chess_observations import report_trial
+
+    (workspace / "finish-after-check").write_text(case)
+    config = workspace / "fixture.toml"
+    base = config.read_text()
+    config.write_text(base + '\n[wairu.protocol]\nfinish_after_check = true\n')
+    if case == "failed":
+        (workspace / "shell-nonzero").touch()
+        with (workspace / "verify.py").open("a") as script:
+            script.write("raise SystemExit(7)\n")
+    command = f"{shlex.quote(sys.executable)} verify.py"
+    flags = ["--require-check", command, "--reserve-check-round", "--max-tool-rounds", "8"]
+    if case == "resume":
+        turn = interrupted(workspace, "check-finish", launch_options=flags)
+        assert turn.check_finish["step"] == 3 and len(turn.steps) == 3
+        assert (workspace / "checks").read_text() == "file checked\n"
+        config.write_text(base)
+        flags = ["--resume-turn", turn.id]
+    else:
+        flags = [*flags, "-p", PROMPT]
+    code, result, stderr = run_host(workspace, flags)
+    assert code == (9 if case == "failed" else 0), (result, stderr)
+    assert result["required_check"]["status"] == ("failed" if case == "failed" else "passed")
+    assert "tool_round_limit_reached" not in result
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    turn = CodingReceipts(journal, str(workspace), result["turn_id"])
+    turn.load()
+    assert [entry["calls"][0]["name"] if entry["calls"] else "answer" for entry in turn.steps.values()] == (
+        ["read_file_lines", "patch_file", "run_command", "answer"] + (["answer"] if case == "redraft" else [])
+    )
+    assert (workspace / "checks").read_text() == "file checked\n"
+    assert not (workspace / "unexpected").exists()
+    if case == "failed":
+        assert turn.check_finish is None
+        return
+    assert result["response"] == "Verified the edit."
+    assert turn.check_finish["result_sequence"] == result["required_check"]["result_sequence"]
+    trial = workspace / "trial-evidence"
+    trial.mkdir()
+    (trial / "home").symlink_to(workspace, target_is_directory=True)
+    summary = report_trial(trial, workspace, summary=True)
+    assert summary["check_finish"] == turn.check_finish
+    [boundary] = summary["verification_steps"]
+    assert boundary["kind"] == "check.finish" and boundary["calls"] == []
+    assert boundary["result_sequence"] < boundary["sequence"] < boundary["request_sequences"][0]
+    assert run_host(workspace, ["--resume-turn", turn.id])[:2] == (code, result)
+    assert (workspace / "checks").read_text() == "file checked\n"
+
+
 @pytest.mark.parametrize("case", ["wrong", "denied", "already-passed"])
 def test_reserved_headless_round_preserves_exact_command_and_policy(workspace, case):
     if case != "already-passed":
@@ -2491,7 +2559,8 @@ def test_early_check_rejects_other_shell_arguments(workspace):
     assert not (workspace / "checks").exists()
 
 
-def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("finish", [False, True])
+def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypatch, finish):
     pytest.importorskip("avui")
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
@@ -2505,7 +2574,7 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
     (workspace / "verify.py").write_text(
         'from pathlib import Path\n'
         'from quote import quote\n'
-        'status = 0 if quote(10, 2, 3) == 14 else 7\n'
+        f'status = 0 if {finish!r} or quote(10, 2, 3) == 14 else 7\n'
         'with Path("checks").open("a") as out: out.write(f"{status}\\n")\n'
         'raise SystemExit(status)\n'
     )
@@ -2519,8 +2588,11 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
             step = len(self.checks)
             tools = {tool["function"]["name"]: tool["function"]["parameters"] for tool in body.get("tools") or []}
             if step in {1, 3}:
-                assert list(tools) == ["run_command"]
-                assert tools["run_command"]["properties"]["command"]["enum"] == [verifier]
+                if step == 3 and finish:
+                    assert "edit_file" in tools and "enum" not in tools["run_command"]["properties"]["command"]
+                else:
+                    assert list(tools) == ["run_command"]
+                    assert tools["run_command"]["properties"]["command"]["enum"] == [verifier]
                 previous = "read_file_lines" if step == 1 else "edit_file"
                 assert fixture.native_feedback(messages, f"step-{step - 1}")[0] == ("call", previous)
                 reply = (f"step-{step}", "run_command", {"command": verifier})
@@ -2531,12 +2603,15 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
                 reply = ("step-0", "read_file_lines", {"path": "quote.py"})
             elif step == 2:
                 assert "edit_file" in tools and "enum" not in tools["run_command"]["properties"]["command"]
-                assert "Exit code: 7" in fixture.native_feedback(messages, "step-1")[-1][1]
-                assert "One ordinary tool round remains" in messages[-1]["content"]
+                assert f"Exit code: {0 if finish else 7}" in fixture.native_feedback(messages, "step-1")[-1][1]
+                if not finish:
+                    assert "One ordinary tool round remains" in messages[-1]["content"]
                 reply = ("step-2", "edit_file", self.steps[1][1])
             else:
                 assert step == 4 and not tools
                 assert "Exit code: 0" in fixture.native_feedback(messages, "step-3")[-1][1]
+                if finish:
+                    assert "The exact required check passed on the current work" in messages[-1]["content"]
                 reply = fixture.FINAL
             self.checks.append(step)
             return reply
@@ -2548,11 +2623,11 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
                    DEEPSEEK_API_KEY=fixture.KEY)
         config = Path(flags[1])
         profile = config.read_text()
-        config.write_text(profile + "check_after_rounds=1\n")
+        config.write_text(profile + "check_after_rounds=1\n" + ("finish_after_check=true\n" if finish else ""))
         journal = SessionJournal(Path(env["XDG_DATA_HOME"]) / "wairu" / "journal")
         command = [str(entry), *flags[:2], "run", "--engine", "lite", "--tui-backend", "avui"]
         launch = [*command, "--session", "owner", "--model", f"deepseek:{fixture.MODEL}",
-                  "--require-check", verifier, "--reserve-check-round", "--max-tool-rounds", "4"]
+                  "--require-check", verifier, "--reserve-check-round", "--max-tool-rounds", "5" if finish else "4"]
         with Peer(launch, env, workspace, 45, tmp_path / "checkpoint.log") as peer:
             peer.terminal(b"Enter sends")
             peer.send(fixture.PROMPT.encode() + b"\r")
@@ -2585,7 +2660,12 @@ def test_next_reopens_early_verification_approval_and_repairs(tmp_path, monkeypa
     assert usage["required_check"]["step"] == 3
     assert usage["required_check"]["status"] == "passed"
     assert script.checks == [0, 1, 2, 3, 4] and not script.failures
-    assert (workspace / "checks").read_text() == "7\n0\n"
+    assert (workspace / "checks").read_text() == ("0\n0\n" if finish else "7\n0\n")
+    if finish:
+        assert usage["check_finish"]["step"] == 4
+        assert usage["check_finish"]["result_sequence"] == usage["required_check"]["result_sequence"]
+    else:
+        assert "check_finish" not in usage
 
 
 @pytest.mark.parametrize(("exit_code", "reservation"), [(0, None), (7, None), (0, "slash"), (7, "cli")])

@@ -701,6 +701,8 @@ def _read_recorded_provider_state(journal, workspace, parent, turn_id):
             rows.append(("Required shell check", required_check_summary(check)))
         if checkpoint := snapshot.get("check_checkpoint"):
             rows.append(_checkpoint_row(checkpoint))
+        if finish := snapshot.get("check_finish"):
+            rows.append(_check_finish_row(finish))
         if route := snapshot.get("recorded_route"):
             rows.insert(0, recorded_route_row(route))
         counts = model_request_counts(db, turn, snapshot)
@@ -1434,7 +1436,13 @@ async def recorded_turn_usage_rows(report, journal, workspace, *, client=None, t
         rows.append(("Required shell check", summary))
     if checkpoint:
         rows.append(_checkpoint_row(checkpoint))
+    if finish := report.get("check_finish"):
+        rows.append(_check_finish_row(finish))
     return rows
+
+
+def _check_finish_row(finish):
+    return "Verification summary", f"tools disabled after shell result #{finish['result_sequence']}"
 
 
 def _checkpoint_row(checkpoint):

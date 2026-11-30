@@ -94,6 +94,7 @@ _CODING_LABELS = {
     "attempt.reconciled": "Saved model response adopted",
     "check.reminder": "Required shell check requested",
     "check.checkpoint": "Early verification checkpoint requested",
+    "check.finish": "Final answer requested after a passing check",
     "feedback.compacted": "Feedback compacted",
     "feedback.offloaded": "Shell feedback offloaded",
     "context.pressure": "History compaction decision",
@@ -265,6 +266,10 @@ def project_coding_timeline(rows, needed=()):
         step = body.get("step")
         if type(step) is int and step >= 0:
             entry["step"] = step
+        if kind == "check.finish" and type(source := body.get("result_sequence")) is int and (
+            source < tail and entries.get(source, {}).get("kind") == "tool.result"
+        ):
+            entry["result_sequence"] = source
         if kind in ("attempt.settled", "attempt.reconciled") and "step" in entry:
             if body.get("stream_finish_reason") == "length":
                 entry["outcome"] = "output limit reached"

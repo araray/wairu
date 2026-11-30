@@ -163,6 +163,8 @@ def turn_recovery_in(db, turn, *, live, include_spending=True):
         snapshot["required_check"] = check
     if checkpoint := turn.check_checkpoint_status():
         snapshot["check_checkpoint"] = checkpoint
+    if turn.check_finish is not None:
+        snapshot["check_finish"] = turn.check_finish
     if (route := recorded_turn_route(turn)) and ("provider" in route or "pool" in route):
         snapshot["recorded_route"] = route
         startup = recorded_startup_provider(turn)

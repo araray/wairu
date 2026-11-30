@@ -18,7 +18,7 @@ _CONTEXT_OUTCOMES = {
     "model.context_retry_stopped",
 }
 _CONTEXT_MARKS = _CONTEXT_OUTCOMES | {"model.context_retry_prepared", "model.retry_scheduled"}
-_CHECK_MARKS = {"check.checkpoint", "check.reminder"}
+_CHECK_MARKS = {"check.checkpoint", "check.reminder", "check.finish"}
 _TOOL_MARKS = {
     "tool.proposed", "tool.approval_requested", "tool.approval", "tool.started", "tool.settled",
     "tool.hook.started", "tool.hook.settled",
@@ -332,6 +332,8 @@ def _verification_steps(marks, requests, tool_calls):
                "request_sequences": [at for at, _ in attempts], "calls": []}
         if turn is not None:
             row["turn_id"] = turn
+        if mark["type"] == "check.finish":
+            row["result_sequence"] = mark["result_sequence"]
         for _, request in attempts:
             for index in request["tool_calls"]:
                 call = tool_calls[index - 1]
@@ -595,7 +597,8 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
             "turn_id", "through_seq", "phase", "closed", "recorded_route", "serving_routes", "model_requests",
             "usage_sources", "metrics", "tool_stop", "output_truncated",
         )},
-        **{field: usage[field] for field in ("tool_round_limit_reached", "required_check", "check_checkpoint") if field in usage},
+        **{field: usage[field] for field in ("tool_round_limit_reached", "required_check", "check_checkpoint", "check_finish")
+           if field in usage},
         **({"verification_steps": activity["verification_steps"]} if activity["verification_steps"] else {}),
         "tools": usage["tool_activity"]["by_tool"], "local_reads": usage["tool_activity"]["local_reads"],
         **({"saved_text_recovery": recovery} if (recovery := usage["tool_activity"].get("saved_text_recovery")) else {}),
@@ -725,7 +728,8 @@ def report_trial(run, workspace, *, summary=False):
     usage_fields = ("phase", "closed", "recorded_route", "model_requests", "model_request_timing", "journal_span_us",
                     "wall_timing", "request_transitions", "first_stream_text_timing", "provider_latency", "tool_activity",
                     "output_truncated", "tool_stop", "steps",
-                    "shell_feedback_offload", "max_output_tokens", "task_list", "required_check", "check_checkpoint")
+                    "shell_feedback_offload", "max_output_tokens", "task_list", "required_check", "check_checkpoint",
+                    "check_finish")
     return {
         "schema": "wairu.chess.trial.v1", "trial": run.name, "turn_id": turn_id, "through_seq": usage["through_seq"],
         "usage": {field: usage[field] for field in usage_fields if field in usage},

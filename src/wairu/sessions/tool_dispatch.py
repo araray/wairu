@@ -2621,6 +2621,7 @@ class ToolDispatcher:
         """
         worker_turn = receipts if isinstance(receipts, RecordedWorkerTurn) else None
         from wairu.sessions.required_check import (
+            CHECK_FINISH_PROMPT,
             CHECK_REMINDER_PROMPT,
             CHECK_REMINDER_VERSIONS,
             CHECKPOINT_NO_RESULT_PROMPT,
@@ -3215,6 +3216,7 @@ class ToolDispatcher:
         if reserves_check and check_tool is None:
             raise UnsettledTurn("contract_changed", "A reserved check requires the built-in local shell tool")
         check_step = receipts.check_reminder_step if check_reminder_enabled else None
+        check_finish_step = receipts.check_finish["step"] if reserves_check and receipts.check_finish else None
         for _round in range(start, round_limit):
             input_changed = False
             checkpoint_round = check_reminder_enabled and _round == receipts.check_checkpoint_step
@@ -3229,6 +3231,8 @@ class ToolDispatcher:
                 if not receipts.steps[_round - 1]["calls"]:
                     request_text, request_options = CHECK_REMINDER_PROMPT, {}
                 exclusive = {*exclusive, "run_command"}
+            if check_finish_step is not None and _round >= check_finish_step:
+                llmcore_tools = None
             if tool_stall and _round > tool_stall["step"]:
                 llmcore_tools = None
             if repair_step is not None and _round >= repair_step:
@@ -3458,7 +3462,7 @@ class ToolDispatcher:
                         self._recorder.round_rejected(issue=(tool_rejection or {}).get("issue"))
             candidate = {"step": _round, "text": response_text, "calls": tool_calls, "stream_finish_reason": finish_reason,
                          "tool_round_rejected": rejected_round, "tool_rejection": tool_rejection}
-            empty_limit = limit_reached if repair_empty else None
+            empty_limit = (check_finish_step or limit_reached) if repair_empty else None
             redraft = final_redraft_prompt(
                 candidate, output_redraft=output_redraft, empty_limit=empty_limit, worker_signal=worker_signal,
             )
@@ -3748,6 +3752,9 @@ class ToolDispatcher:
 
             if reserves_check and tool_stall is None and receipts.check_checkpoint_due(_round + 1):
                 await receipts.add("check.checkpoint", str(_round + 1), step=_round + 1)
+            if reserves_check and tool_stall is None and (finish := receipts.check_finish_candidate(_round + 1)):
+                await receipts.add("check.finish", str(_round + 1), **finish)
+                check_finish_step = finish["step"]
             if (reserves_check and _round + 1 == ordinary_round_limit and check_step is None
                     and tool_stall is None and check_reminder_needed(receipts)):
                 check_step = ordinary_round_limit
@@ -3759,7 +3766,8 @@ class ToolDispatcher:
             # The legacy profile reserves feedback for the answer. A coding
             # turn can take dependent steps until its last execution round.
             # Honor any allowlist revocation since the previous advertisement.
-            if self.coding_loop and tool_stall is None and _round + 1 < ordinary_round_limit and _round != check_step:
+            if (self.coding_loop and tool_stall is None and check_finish_step is None
+                    and _round + 1 < ordinary_round_limit and _round != check_step):
                 if deferred and deferred.observe(round_results):
                     llmcore_tools = [
                         tool for tool in llmcore_tools or [] if tool.name not in deferred.definitions
@@ -3812,6 +3820,8 @@ class ToolDispatcher:
             continuation = self._continuation
             if tool_stall:
                 continuation = TOOL_STALL_CONTINUATIONS[tool_stall.get("reason", TOOL_STALLED)]
+            elif _round + 1 == check_finish_step:
+                continuation = CHECK_FINISH_PROMPT
             elif _round + 1 == check_step:
                 continuation = CHECK_REMINDER_PROMPT
             elif check_reminder_enabled and _round + 1 == receipts.check_checkpoint_step:

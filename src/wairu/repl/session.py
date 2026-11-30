@@ -72,10 +72,10 @@ from wairu.sessions.reference_dirs import read_reference_dirs
 from wairu.sessions.required_check import (
     RequiredCheckOverride,
     RequiredCheckSelection,
-    check_after_rounds_from_config,
     read_workspace_check_selection,
     required_check_failed,
     required_check_report,
+    reserved_check_fields,
     valid_check_command,
     write_workspace_check,
 )
@@ -1163,7 +1163,7 @@ class REPLSession:
             if not (selection := self._required_check_selection):
                 raise ValueError("Set a shell command with /verify COMMAND first.")
             if action == "reserve":
-                self._verification_checkpoint(self.tool_round_limit)
+                self._reserved_check_fields(self.tool_round_limit)
             self._required_check_selection = self._required_check_override = replace(
                 selection, reserve_round=action == "reserve",
             )
@@ -1523,7 +1523,7 @@ class REPLSession:
         config = self._config if config is None else config
         if isinstance(config, dict) and isinstance(settings := config.get("wairu"), dict):
             protocol = settings.get("protocol")
-            frozen_keys = {"max_tool_rounds", "max_output_tokens", "check_after_rounds"}
+            frozen_keys = {"max_tool_rounds", "max_output_tokens", "check_after_rounds", "finish_after_check"}
             if not legacy_shell_feedback_config:
                 frozen_keys.add("offload_shell_feedback")
             if isinstance(protocol, dict) and frozen_keys.intersection(protocol):
@@ -1890,11 +1890,9 @@ class REPLSession:
             if self.required_check is not None and not planning:
                 if self.reserve_check_round:
                     try:
-                        checkpoint = self._verification_checkpoint(max_tool_rounds)
+                        response_fields.update(self._reserved_check_fields(max_tool_rounds))
                     except ValueError as exc:
                         raise UnsettledTurn("invalid_tool_round_limit", str(exc)) from exc
-                    if checkpoint is not None:
-                        response_fields["check_after_rounds"] = checkpoint
                     response_fields["reserve_check_round"] = True
                 runtime = self._require_grimoire_runtime()
                 check_spell = CHECKPOINT_SPELL if "check_after_rounds" in response_fields else CHECK_SPELL
@@ -3774,15 +3772,15 @@ class REPLSession:
         settings = self._wairu_config_section("protocol") if limit is None else {"max_tool_rounds": limit}
         rounds = max_tool_rounds_from_config(settings)
         if self.reserve_check_round:
-            self._verification_checkpoint(rounds)
+            self._reserved_check_fields(rounds)
         self._tool_round_limit = limit
         if self._tool_dispatcher is not None:
             self._tool_dispatcher.max_tool_rounds = rounds
 
-    def _verification_checkpoint(self, rounds: int) -> int | None:
+    def _reserved_check_fields(self, rounds: int) -> dict:
         if rounds < 2:
             raise ValueError("A reserved check needs at least two tool rounds. Use /tools limit to raise the cap or /verify unreserve.")
-        return check_after_rounds_from_config(self._wairu_config_section("protocol"), rounds)
+        return reserved_check_fields(self._wairu_config_section("protocol"), rounds)
 
     def draft_editor_command(self):
         return self._wairu_config_section("editor").get("command")

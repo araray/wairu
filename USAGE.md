@@ -9839,6 +9839,15 @@ and final verification. A resumed turn uses its recorded setting.
 `wairu turn usage ID --json` shows `check_checkpoint`, and JSONL records
 `check.checkpoint` when Wairu requests the early check.
 
+When the selected verifier covers the whole task, set
+`finish_after_check = true` under `[wairu.protocol]` and reserve the final
+round. An early checkpoint still leaves ordinary tools available. A later
+current passing result sends its tool feedback to one final summary request
+with tools disabled. Further changes can start in a new turn. A failed or
+superseded result leaves the repair path available. The `check.finish` event
+and `check_finish` usage field link the summary step to the passing shell
+receipt, including after resume.
+
 ### Require a JSON Schema for the answer
 
 ```sh

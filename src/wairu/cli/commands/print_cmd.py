@@ -102,12 +102,13 @@ from wairu.sessions.headless_prompt import (
 from wairu.sessions.journal import contract_digest, default_journal
 from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION
 from wairu.sessions.required_check import (
+    HEADLESS_CHECK_FINISH_TURN_VERSION,
     HEADLESS_CHECKPOINT_TURN_VERSION,
     EXIT_REQUIRED_CHECK_FAILED,
     REQUIRED_CHECK_TURN_VERSION,
     RESERVED_HEADLESS_CHECK_TURN_VERSION,
-    check_after_rounds_from_config,
     required_check_report,
+    reserved_check_fields,
     valid_check_command,
 )
 from wairu.sessions.response_schema import EXIT_INVALID_RESPONSE, ResponseSchema
@@ -380,14 +381,14 @@ def print_command(
     round_settings = protocol_section if resume_turn is None else {}
     if tool_round_limit is not None:
         round_settings = {"max_tool_rounds": tool_round_limit}
-    check_after_rounds = None
+    check_fields = {}
     try:
         offload_policy = offload_shell_feedback_from_config(protocol_section)
         offload_shell_feedback = record_turn and offload_policy
         tool_schema_budget = tool_schema_budget_from_config(protocol_section)
         max_tool_rounds = max_tool_rounds_from_config(round_settings)
         if reserve_check_round:
-            check_after_rounds = check_after_rounds_from_config(protocol_section, max_tool_rounds)
+            check_fields = reserved_check_fields(protocol_section, max_tool_rounds)
         output_limit = max_output_tokens_from_config(protocol_section) if record_turn and budget is None else None
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -623,7 +624,8 @@ def print_command(
                     raise UnsettledTurn("contract_changed", "Resume with the originally recorded required check")
                 require_check = receipts.opened.get("required_check")
                 reserve_check_round = receipts.check_round_reserved
-                check_after_rounds = receipts.opened.get("check_after_rounds")
+                check_fields = {key: receipts.opened[key] for key in ("check_after_rounds", "finish_after_check")
+                                if key in receipts.opened}
                 if tool_round_limit is not None and tool_round_limit != receipts.opened.get(
                     "max_tool_rounds", DEFAULT_TOOL_ROUNDS,
                 ):
@@ -712,7 +714,7 @@ def print_command(
                     **({"headless_local_stall": local_stall} if local_stall is not None else {}),
                     **({"required_check": require_check} if require_check is not None else {}),
                     **({"reserve_check_round": True} if reserve_check_round else {}),
-                    **({"check_after_rounds": check_after_rounds} if check_after_rounds is not None else {}),
+                    **check_fields,
                     **tool_limits,
                     **({"mcp_sources": [source.server.binding_record() for source in mcp_sources]} if mcp_sources else {}),
                     **({"headless_route": asdict(saved_route)} if saved_route else {}),
@@ -793,7 +795,7 @@ def print_command(
                         **({"response_schema": response_schema.record} if response_schema else {}),
                         **({"required_check": require_check} if require_check is not None else {}),
                         **({"reserve_check_round": True} if reserve_check_round else {}),
-                        **({"check_after_rounds": check_after_rounds} if check_after_rounds is not None else {}),
+                        **check_fields,
                         **({"pin_task": True} if pin_task else {}),
                         **({"headless_steering": True} if allow_steering else {}),
                         **({"headless_cancellation": True} if headless_cancellation else {}),
@@ -988,8 +990,12 @@ async def _open_headless_turn(receipts: CodingReceipts, opening: dict[str, Any])
     if "required_check" in opening:
         opening = dict(opening)
         if opening.pop("reserve_check_round", False):
-            version = (HEADLESS_CHECKPOINT_TURN_VERSION if "check_after_rounds" in opening
-                       else RESERVED_HEADLESS_CHECK_TURN_VERSION)
+            if "finish_after_check" in opening:
+                version = HEADLESS_CHECK_FINISH_TURN_VERSION
+            elif "check_after_rounds" in opening:
+                version = HEADLESS_CHECKPOINT_TURN_VERSION
+            else:
+                version = RESERVED_HEADLESS_CHECK_TURN_VERSION
         else:
             version = REQUIRED_CHECK_TURN_VERSION
         opening.update(required_check_profile_version=opening["version"], version=version)

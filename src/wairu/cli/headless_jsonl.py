@@ -419,6 +419,8 @@ class CodingFrames:
             self.emit(kind, step=body["step"], reason=body["reason"], **origin)
         elif kind in {"check.checkpoint", "check.reminder"}:
             self.emit(kind, step=body["step"], **origin)
+        elif kind == "check.finish":
+            self.emit(kind, step=body["step"], result_sequence=body["result_sequence"], **origin)
         elif kind == "attempt.started":
             self._request_starts[body["step"]] = at
             self.emit("model.started", step=body["step"], **origin, **_context_links(body),

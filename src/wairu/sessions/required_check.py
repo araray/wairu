@@ -14,17 +14,24 @@ RESERVED_HEADLESS_CHECK_TURN_VERSION = 34
 RESERVED_INTERACTIVE_CHECK_TURN_VERSION = 35
 HEADLESS_CHECKPOINT_TURN_VERSION = 38
 INTERACTIVE_CHECKPOINT_TURN_VERSION = 39
-CHECKPOINT_REPAIR_VERSIONS = (HEADLESS_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECKPOINT_TURN_VERSION)
-CHECKPOINT_TURN_VERSIONS = (36, 37, *CHECKPOINT_REPAIR_VERSIONS)
+HEADLESS_CHECK_FINISH_TURN_VERSION = 40
+INTERACTIVE_CHECK_FINISH_TURN_VERSION = 41
+CHECK_FINISH_TURN_VERSIONS = (HEADLESS_CHECK_FINISH_TURN_VERSION, INTERACTIVE_CHECK_FINISH_TURN_VERSION)
+CHECKPOINT_TURN_VERSIONS = (36, 37, HEADLESS_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECKPOINT_TURN_VERSION)
+CHECKPOINT_REPAIR_VERSIONS = (
+    HEADLESS_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECKPOINT_TURN_VERSION, *CHECK_FINISH_TURN_VERSIONS,
+)
 RESERVED_CHECK_TURN_VERSIONS = (
     RESERVED_HEADLESS_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION, *CHECKPOINT_TURN_VERSIONS,
+    *CHECK_FINISH_TURN_VERSIONS,
 )
 HEADLESS_CHECK_TURN_VERSIONS = (
     27, 29, REQUIRED_CHECK_TURN_VERSION, RESERVED_HEADLESS_CHECK_TURN_VERSION, 36, HEADLESS_CHECKPOINT_TURN_VERSION,
+    HEADLESS_CHECK_FINISH_TURN_VERSION,
 )
 INTERACTIVE_CHECK_TURN_VERSIONS = (
     28, 30, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
-    37, INTERACTIVE_CHECKPOINT_TURN_VERSION,
+    37, INTERACTIVE_CHECKPOINT_TURN_VERSION, INTERACTIVE_CHECK_FINISH_TURN_VERSION,
 )
 CHECK_REMINDER_VERSIONS = (
     REQUIRED_CHECK_TURN_VERSION, INTERACTIVE_REQUIRED_CHECK_TURN_VERSION, *RESERVED_CHECK_TURN_VERSIONS,
@@ -38,6 +45,10 @@ CHECKPOINT_PROMPT = (
     "After seeing the result, continue working on the task."
 )
 CHECKPOINT_NO_RESULT_PROMPT = "The early verification checkpoint produced no shell result. Continue the task."
+CHECK_FINISH_PROMPT = (
+    "The exact required check passed on the current work. Tools are disabled for this answer. "
+    "Report what changed, the verified result, and any remaining work supported by the conversation."
+)
 _WORKSPACE_CHECK = "workspace-required-check"
 
 
@@ -58,16 +69,24 @@ def valid_check_after_rounds(value: object, tool_round_limit: int) -> bool:
     return type(value) is int and 1 <= value <= tool_round_limit - 3
 
 
-def check_after_rounds_from_config(protocol: object, tool_round_limit: int) -> int | None:
-    if not isinstance(protocol, dict) or "check_after_rounds" not in protocol:
-        return None
-    value = protocol["check_after_rounds"]
-    if not valid_check_after_rounds(value, tool_round_limit):
-        raise ValueError(
-            "[wairu.protocol] check_after_rounds must be a positive integer and leave three tool slots "
-            "for the early check, ordinary repair and final check."
-        )
-    return value
+def reserved_check_fields(protocol: object, tool_round_limit: int) -> dict:
+    if not isinstance(protocol, dict):
+        return {}
+    fields = {}
+    if "check_after_rounds" in protocol:
+        rounds = protocol["check_after_rounds"]
+        if not valid_check_after_rounds(rounds, tool_round_limit):
+            raise ValueError(
+                "[wairu.protocol] check_after_rounds must be a positive integer and leave three tool slots "
+                "for the early check, ordinary repair and final check."
+            )
+        fields["check_after_rounds"] = rounds
+    finish = protocol.get("finish_after_check", False)
+    if type(finish) is not bool:
+        raise ValueError("[wairu.protocol] finish_after_check must be true or false.")
+    if finish:
+        fields["finish_after_check"] = True
+    return fields
 
 
 def _workspace_check_row(db, workspace, stream):

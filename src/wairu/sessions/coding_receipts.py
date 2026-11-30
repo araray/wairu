@@ -61,11 +61,13 @@ from wairu.sessions.mcp_output import MCP_OUTPUT_VERSION, compact_mcp_feedback, 
 from wairu.sessions.mcp_recovery import MCP_OWNER_RESULT, validate_mcp_owner_result
 from wairu.sessions.process_usage import valid_resource_usage
 from wairu.sessions.required_check import (
+    CHECK_FINISH_TURN_VERSIONS,
     CHECK_REMINDER_VERSIONS,
     CHECKPOINT_TURN_VERSIONS,
     HEADLESS_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECK_TURN_VERSIONS,
     INTERACTIVE_CHECKPOINT_TURN_VERSION,
+    INTERACTIVE_CHECK_FINISH_TURN_VERSION,
     INTERACTIVE_REQUIRED_CHECK_TURN_VERSION,
     RESERVED_CHECK_TURN_VERSIONS,
     RESERVED_INTERACTIVE_CHECK_TURN_VERSION,
@@ -519,6 +521,7 @@ class CodingReceipts(JournalWriter):
         self.response_repair: dict[str, Any] | None = None
         self.check_reminder_step: int | None = None
         self.check_checkpoint: dict[str, int] | None = None
+        self.check_finish: dict[str, int] | None = None
         self.opened: dict[str, Any] = {}
         self.headless_prompt: dict[str, Any] | None = None
         self.headless_prompt_sequence: int | None = None
@@ -614,14 +617,17 @@ class CodingReceipts(JournalWriter):
             ):
                 raise ValueError("Unsupported host tool validation policy")
             version = body.get("version")
+            limit = body.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
             if version in RESERVED_CHECK_TURN_VERSIONS:
-                limit = body.get("max_tool_rounds", DEFAULT_TOOL_ROUNDS)
                 if type(limit) is not int or limit < 2 or body.get("tool_limit_synthesis") not in TOOL_LIMIT_SYNTHESIS_POLICIES:
                     raise ValueError("A reserved check requires ordinary tool rounds and final synthesis")
-                if version in CHECKPOINT_TURN_VERSIONS and not valid_check_after_rounds(body.get("check_after_rounds"), limit):
+            if "check_after_rounds" in body or version in CHECKPOINT_TURN_VERSIONS:
+                if (version not in (*CHECKPOINT_TURN_VERSIONS, *CHECK_FINISH_TURN_VERSIONS)
+                        or not valid_check_after_rounds(body.get("check_after_rounds"), limit)):
                     raise ValueError("Invalid required-check checkpoint round")
-            if "check_after_rounds" in body and version not in CHECKPOINT_TURN_VERSIONS:
-                raise ValueError("Unsupported required-check checkpoint round")
+            if "finish_after_check" in body or version in CHECK_FINISH_TURN_VERSIONS:
+                if version not in CHECK_FINISH_TURN_VERSIONS or body.get("finish_after_check") is not True:
+                    raise ValueError("Invalid recorded finish-after-check policy")
             if version in HEADLESS_CHECK_TURN_VERSIONS:
                 version = body.get("required_check_profile_version")
                 if (
@@ -1105,6 +1111,11 @@ class CodingReceipts(JournalWriter):
             if set(body) != {"step"} or not self.check_checkpoint_due(step):
                 raise ValueError("Invalid recorded required-check checkpoint")
             self.check_checkpoint = {"step": step, "sequence": sequence}
+        elif kind == "check.finish":
+            candidate = self.check_finish_candidate(body.get("step"))
+            if (candidate is None or body != candidate or type(body.get("result_sequence")) is not int):
+                raise ValueError("Verification synthesis requires its current passing shell result")
+            self.check_finish = {**body, "sequence": sequence}
         elif kind == "check.reminder":
             step = body.get("step")
             previous = self.steps.get(max(self.steps, default=-1))
@@ -1125,6 +1136,8 @@ class CodingReceipts(JournalWriter):
         elif kind == "attempt.started":
             if self.check_checkpoint_due(body["step"]):
                 raise ValueError("The model request requires its early verification checkpoint")
+            if self.check_finish_candidate(body["step"]) is not None:
+                raise ValueError("The model request requires its verified synthesis boundary")
             if self.opened.get("headless_prompt_version") and self.headless_prompt_sequence is None:
                 raise ValueError("The model request requires its saved headless prompt")
             prompt_cursor = body.get("headless_prompt_sequence")
@@ -1494,6 +1507,8 @@ class CodingReceipts(JournalWriter):
         elif kind in {"attempt.settled", "attempt.reconciled"}:
             if self.tool_stall and body["calls"]:
                 raise ValueError("A stalled coding turn cannot admit more tools")
+            if self.check_finish is not None and body["step"] >= self.check_finish["step"] and body["calls"]:
+                raise ValueError("Verification synthesis cannot admit more tools")
             if (self.check_round_reserved and body["calls"]
                     and body["step"] >= self.ordinary_tool_round_limit and body["step"] != self.check_reminder_step):
                 raise ValueError("The reserved tool round requires a reminder for the exact verifier")
@@ -2125,6 +2140,8 @@ class CodingReceipts(JournalWriter):
                 raise ValueError("The required-check reminder has no settled reply")
             if self.check_checkpoint is not None and self.check_checkpoint_step not in self.steps:
                 raise ValueError("The early verification checkpoint has no settled reply")
+            if self.check_finish is not None and self.check_finish["step"] not in self.steps:
+                raise ValueError("Verification synthesis has no settled reply")
             self._check_question_boundary(body)
             if self.response_schema:
                 self._check_structured_result(body)
@@ -2583,8 +2600,12 @@ class CodingReceipts(JournalWriter):
         if "required_check" in body:
             body["required_check_profile_version"] = version
             if reserve_check_round:
-                version = (INTERACTIVE_CHECKPOINT_TURN_VERSION if "check_after_rounds" in body
-                           else RESERVED_INTERACTIVE_CHECK_TURN_VERSION)
+                if "finish_after_check" in body:
+                    version = INTERACTIVE_CHECK_FINISH_TURN_VERSION
+                elif "check_after_rounds" in body:
+                    version = INTERACTIVE_CHECKPOINT_TURN_VERSION
+                else:
+                    version = RESERVED_INTERACTIVE_CHECK_TURN_VERSION
             else:
                 version = INTERACTIVE_REQUIRED_CHECK_TURN_VERSION
 
@@ -2829,12 +2850,27 @@ class CodingReceipts(JournalWriter):
                 or self.inflight is not None or self.closed or self.cancelled or self.tool_stall
                 or step != max(self.steps, default=-1) + 1):
             return False
-        previous = self.steps.get(step - 1, {})
-        calls = previous.get("calls")
-        return bool(calls and not previous.get("tool_round_rejected") and all(
-            (result := self.results.get(self.call_key(step - 1, call["id"]))) is not None
+        return self._settled_tool_group(step - 1) and check_reminder_needed(self)
+
+    def _settled_tool_group(self, step: int) -> bool:
+        group = self.steps.get(step, {})
+        calls = group.get("calls")
+        return bool(calls and not group.get("tool_round_rejected") and all(
+            (result := self.results.get(self.call_key(step, call["id"]))) is not None
             and result.get("pending") is None for call in calls
-        ) and check_reminder_needed(self))
+        ))
+
+    def check_finish_candidate(self, step: object) -> dict[str, int] | None:
+        if (self.opened.get("finish_after_check") is not True or self.check_finish is not None
+                or self.inflight is not None or self.closed or self.cancelled or self.tool_stall
+                or type(step) is not int or not 1 <= step <= self.tool_round_limit
+                or step != max(self.steps, default=-1) + 1 or step - 1 == self.check_checkpoint_step
+                or not self._settled_tool_group(step - 1)):
+            return None
+        check = required_check_report(self)
+        if check and check["status"] == "passed" and check["step"] == step - 1:
+            return {"step": step, "result_sequence": check["result_sequence"]}
+        return None
 
     @property
     def tool_round_limit_reached(self) -> int | None:
@@ -2850,6 +2886,8 @@ class CodingReceipts(JournalWriter):
     def empty_synthesis_limit(self) -> int | None:
         policy = self.opened.get("tool_limit_synthesis")
         if self.response_schema is None and policy in (TOOL_LIMIT_SYNTHESIS_POLICY, *WORKER_SYNTHESIS_POLICIES):
+            if self.check_finish is not None:
+                return self.check_finish["step"]
             return self.tool_round_limit_reached
         return None
 
@@ -3433,6 +3471,7 @@ class CodingReceipts(JournalWriter):
             ]} if self.opened.get("headless_review") else {}),
             **({"required_check": check} if (check := required_check_report(self, pending=self.closed is None)) else {}),
             **({"check_checkpoint": checkpoint} if (checkpoint := self.check_checkpoint_status()) else {}),
+            **({"check_finish": self.check_finish} if self.check_finish is not None else {}),
             **({"output_truncated": True} if self.closed and self.closed.get("output_truncated") else {}),
             **({"truncated_tool_stream": True} if self.truncated_tool_stream else {}),
             **({"headless_route": self.opened["headless_route"]["choice"]} if "headless_route" in self.opened else {}),
