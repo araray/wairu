@@ -373,6 +373,14 @@ def grade_chess_api(workspace, sandbox, scratch_parent):
     return {"schema": "wairu.chess.api.v1", **exercise_chess_app(workspace, sandbox, scratch_parent, _grade_cases)}
 
 
+def grade_chess_readiness(workspace, sandbox, scratch_parent):
+    """Boot the declared ASGI target and verify that it serves the browser entry."""
+    return {
+        "schema": "wairu.chess.readiness.v1",
+        **exercise_chess_app(workspace, sandbox, scratch_parent, lambda client: _grade_cases(client, (_web_entry,)), timeout=16),
+    }
+
+
 def sandboxed_project(sandbox, workspace, scratch, argv):
     return [*sandbox, "--unshare-net", "--tmpfs", "/usr/games", "--ro-bind", str(workspace), str(workspace),
             "--bind", scratch, "/tmp", "--chdir", str(workspace), "--", *argv]
