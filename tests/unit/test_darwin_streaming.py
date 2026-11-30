@@ -31,6 +31,27 @@ from wairu.sessions.darwin_stream import (
 from wairu.sessions.manager import AutonomousSession, SessionManager
 
 
+@pytest.mark.parametrize(("currency", "value", "expected"), [
+    ("USD", 0.0, 0.0), ("USD", 0.03, 0.03), ("EUR", 0.03, None), (None, 0.03, None), ("USD", "0.03", None),
+])
+def test_reported_darwin_fee_takes_precedence_over_model_estimate(monkeypatch, currency, value, expected):
+    from wairu.sessions.darwin_stream import DarwinUsage
+    from wairu.sessions.usage import UsageTally
+
+    monkeypatch.setattr("llmcore.agents.cognitive.phases.usage._pricing_for",
+                        lambda *args: SimpleNamespace(get_cost=lambda **kwargs: 0.1))
+    tally = UsageTally()
+    usage = DarwinUsage(tally)
+    usage.observe("fixture", "review-model", {"usage": {
+        "prompt_tokens": 20, "completion_tokens": 5, "cost": value,
+    }}, usage_currency=currency)
+    usage.observe("fixture", "review-model", {"usage": {"prompt_tokens": 10, "completion_tokens": 2}})
+    report = usage.summary()
+    assert report["estimated_cost_usd"] == 0.2 and report.get("reported_fees_usd") == expected
+    assert report["budget_cost_usd"] == pytest.approx(0.1 + (expected if expected is not None else 0.1))
+    assert tally.fee_calls == (expected is not None)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["before_dispatch", "before_return"])
 async def test_model_checkpoint_failure_fences_the_provider_boundary(tmp_path, failure):

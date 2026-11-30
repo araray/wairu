@@ -1041,9 +1041,10 @@ def _darwin_calls(saved) -> list[_Call]:
         if row.get("total_tokens") == 0 and not (row.get("prompt_tokens") or row.get("completion_tokens")):
             # llmcore stores missing attempt usage as zero-filled interaction fields.
             route = {key: row.get(key) for key in ("provider", "model")}
-            calls.append(_Call.from_record(route, row.get("timestamp"), source="unavailable"))
+            call = _Call.from_record(route, row.get("timestamp"), source="unavailable")
         else:
-            calls.append(_Call.from_record(row, row.get("timestamp"), source="Darwin phase"))
+            call = _Call.from_record(row, row.get("timestamp"), source="Darwin phase")
+        calls.append(replace(call, reported_usd=nonnegative_usd(row.get("reported_cost_usd"))))
     return calls
 
 
@@ -1383,6 +1384,8 @@ def _format_darwin_observation(record) -> str:
         parts.append(f"{_tokens(record.get('prompt_tokens'))} in / {_tokens(record.get('completion_tokens'))} out")
     else:
         parts.append("usage unavailable")
+    if (fee := nonnegative_usd(record.get("reported_cost_usd"))) is not None:
+        parts.append(f"${_money(fee)} USD provider fee")
     if (cost := nonnegative_usd(record.get("cost"))) is not None:
         parts.append(f"${_money(cost)} USD estimated")
     if failure := record.get("failure"):
@@ -1659,6 +1662,8 @@ def _recorded_workspace_usage_rows(report, *, client=None) -> Rows:
             rows.append((f"{label} unavailable", f"{unavailable:,} could not be verified"))
         if assignments := format_assignment_outcomes(group.get("assignments", {})):
             rows.append((f"{label} assignments", assignments))
+        if fees := format_reported_fees(group.get("reported_fees_usd"), group.get("fee_calls", 0), group["usage_entries"]):
+            rows.append((f"{label} fees", fees))
         if (estimate := group.get("estimated_cost_usd")) is not None:
             rows.append((f"{label} estimate", f"{_money(estimate)} USD · "
                          f"{group['priced_attempts']:,}/{group['usage_entries']:,} priced"))

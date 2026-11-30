@@ -10888,11 +10888,18 @@ after you inspect the workspace. The default checkpoint is
 `wairu/state/fly_state.json` under the same `XDG_DATA_HOME` as the journal.
 `--resume` requires an available checkpoint.
 
-Fly also checkpoints each Darwin model attempt before dispatch and saves the
-observed tokens and estimated cost when the adapter returns. On resume,
-those costs count toward `--max-cost`, including after a cut before the first
-iteration completes. Attempts with no usage receipt are reported separately.
-Darwin Fly requires llmcore's model admission hook for this accounting.
+Fly checkpoints each Darwin model attempt before dispatch and saves the
+observed usage when the adapter returns. Each attempt contributes one amount
+toward `--max-cost`. Fly uses the provider's reported USD fee when present and
+the catalog estimate otherwise. A reported zero is a fee. The same amounts
+count on resume, including after a cut before the first iteration finishes.
+Attempts with no usage receipt are reported separately. Darwin Fly requires
+llmcore's model admission hook for this accounting.
+
+Darwin headless JSON and JSONL include `reported_fees_usd` and `fee_calls`
+when the provider supplies a fee, separately from `estimated_cost_usd`.
+`budget_cost_usd` shows the basis used for the Fly limit. `/usage darwin`,
+`/usage session`, and the workspace report can reopen reported fees.
 
 In the REPL and `wairu -p`, Wairu can switch to Lite automatically if Darwin
 setup fails. Once the cycle starts, a stop without an answer ends the turn.

@@ -2268,7 +2268,7 @@ class AutonomousSession:
             remaining = (self.deadline - datetime.now(self.deadline.tzinfo)).total_seconds()
             if remaining <= 0:
                 raise DarwinStop("deadline")
-        cost = self._total_cost + self._research_check_cost + (unaccounted["estimated_cost_usd"] or 0.0)
+        cost = self._total_cost + self._research_check_cost + (unaccounted["budget_cost_usd"] or 0.0)
         if cost >= self.max_cost_usd:
             raise DarwinStop("cost_limit")
         return remaining
@@ -2312,7 +2312,7 @@ class AutonomousSession:
             return
         result["usage"] = usage
         result["tokens"] = result["tokens_used"] = usage["total_tokens"]
-        cost = usage["estimated_cost_usd"]
+        cost = usage["budget_cost_usd"]
         result["pricing_available"] = cost is not None
         result["cost"] = cost or 0.0
         self._total_cost += result["cost"]
@@ -2496,7 +2496,7 @@ class AutonomousSession:
                     self._llmcore, f"fly-{self.session_id}", getattr(self._agent_state, "iterations", None),
                     observed=usage, after_iteration=previous_iteration,
                 )
-                self._total_cost += usage.summary(accounted)["estimated_cost_usd"] or 0.0
+                self._total_cost += usage.summary(accounted)["budget_cost_usd"] or 0.0
 
     def _darwin_streaming_result(self, update: dict[str, Any]) -> dict[str, Any]:
         """Map one normalized streaming update onto the iteration-result shape.

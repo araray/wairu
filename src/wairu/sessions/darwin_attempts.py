@@ -46,7 +46,15 @@ def _attempt_fields(record: dict) -> dict:
             fields[key] = value
     if (cost := nonnegative_usd(record.get("cost"))) is not None:
         fields["cost"] = cost
+    if (fee := nonnegative_usd(record.get("reported_cost_usd"))) is not None:
+        fields["reported_cost_usd"] = fee
     return fields
+
+
+def attempt_budget_cost(record: dict) -> float | None:
+    """Use one amount per attempt, preferring the provider's USD fee."""
+    fee = nonnegative_usd(record.get("reported_cost_usd"))
+    return fee if fee is not None else nonnegative_usd(record.get("cost"))
 
 
 def attempt_total_tokens(record: dict) -> int:
@@ -127,7 +135,7 @@ class FlyDarwinAttempts:
                 raise DarwinStop(ATTEMPT_CHECKPOINT_FAILED, "Could not match the Darwin model attempt to its checkpoint.")
             fields = _attempt_fields(record)
             tokens = attempt_total_tokens(record)
-            cost = fields.get("cost")
+            cost = attempt_budget_cost(fields)
             row = {**recent[-1], "outcome": "unconfirmed", **fields}
             unmetered = self.unmetered - (tokens > 0 or cost is not None)
             snapshot = {**self._snapshot, "unmetered": unmetered, "recent": [*recent[:-1], row]}

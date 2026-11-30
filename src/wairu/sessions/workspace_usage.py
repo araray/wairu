@@ -62,6 +62,7 @@ def _summarize_darwin_attempts(rows):
 def _darwin_totals(rows):
     samples = [row for row in rows if "prompt_tokens" in row and "completion_tokens" in row]
     costs = [row["cost"] for row in rows if "cost" in row]
+    fees = [row["reported_cost_usd"] for row in rows if "reported_cost_usd" in row]
     return {
         "usage_entries": len(rows), "usage_samples": len(samples),
         "token_sources": {"recorded": len(samples)} if samples else {},
@@ -69,4 +70,5 @@ def _darwin_totals(rows):
         "input_tokens": sum(row["prompt_tokens"] for row in samples) if samples else None,
         "output_tokens": sum(row["completion_tokens"] for row in samples) if samples else None,
         "estimated_cost_usd": fsum(costs) if costs else None, "priced_attempts": len(costs),
+        **({"reported_fees_usd": fsum(fees), "fee_calls": len(fees)} if fees else {}),
     }

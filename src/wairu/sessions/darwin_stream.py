@@ -45,10 +45,11 @@ from contextvars import ContextVar
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from math import fsum
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Any, Optional
 
-from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, attempt_total_tokens
+from wairu.sessions.darwin_attempts import ATTEMPT_CHECKPOINT_FAILED, attempt_budget_cost, attempt_total_tokens
 from wairu.sessions.hooks import check_pre_tool_hook, observe_post_tool_hook
 from wairu.sessions.tool_outcomes import (
     shell_detached,
@@ -204,7 +205,8 @@ class _MeteredDarwinProvider:
         finally:
             try:
                 record = self._usage.observe(self._provider.get_name(), model, response, instance=self._instance,
-                                             phase=self._phase, elapsed_ns=monotonic_ns() - started, failure=failure)
+                                             phase=self._phase, elapsed_ns=monotonic_ns() - started, failure=failure,
+                                             usage_currency=getattr(self._provider, "usage_cost_currency", None))
                 if checkpoint is not None:
                     await checkpoint.finish(number, record)
                     self._usage.checkpointed = len(self._usage.records)
@@ -477,7 +479,8 @@ class DarwinUsage:
             _usage_observer.reset(token)
 
     def observe(self, provider: str, model: str, response: Any, *, instance: str | None = None,
-                phase: str = "", elapsed_ns: int = 0, failure: BaseException | None = None) -> dict[str, Any]:
+                phase: str = "", elapsed_ns: int = 0, failure: BaseException | None = None,
+                usage_currency: str | None = None) -> dict[str, Any]:
         # An exhausted retry or a cancelled request can lack usage evidence.
         from wairu.sessions.provider_failure import provider_failure_metadata
 
@@ -495,6 +498,14 @@ class DarwinUsage:
                 record.update(usage.model_dump())
         except Exception as exc:
             logger.debug("Could not read Darwin provider usage (%s)", type(exc).__name__)
+        try:
+            from llmcore.sessions.usage_observation import observed_provider_usage
+
+            observed = observed_provider_usage(response, provider, default_currency=usage_currency)
+            if observed is not None and (fee := nonnegative_usd(observed.get("reported_cost_usd"))) is not None:
+                record["reported_cost_usd"] = fee
+        except ImportError:
+            pass  # Older llmcore builds only expose phase estimates.
         self.add(record)
         return record
 
@@ -515,6 +526,7 @@ class DarwinUsage:
         if self._tally is None:
             return
         route = UsageRoute.observed(record["provider"], record["model"], record.get("configured_instance"))
+        self._tally.record_reported_fee(record.get("reported_cost_usd"), route=route)
         if "prompt_tokens" not in record or "completion_tokens" not in record:
             self._tally.record_unmetered(route=route)
             return
@@ -527,6 +539,8 @@ class DarwinUsage:
     def summary(self, start: int = 0) -> dict[str, int | float | None]:
         records = self.records[start:]
         costs = [cost for row in records if (cost := nonnegative_usd(row.get("cost"))) is not None]
+        fees = [fee for row in records if (fee := nonnegative_usd(row.get("reported_cost_usd"))) is not None]
+        budget_costs = [cost for row in records if (cost := attempt_budget_cost(row)) is not None]
         checkpointed = self.records[start:self.checkpointed]
         return {
             "model_attempts": len(records),
@@ -538,9 +552,11 @@ class DarwinUsage:
             "output_tokens": sum(row.get("completion_tokens", 0) for row in records),
             "total_tokens": sum(map(attempt_total_tokens, records)),
             "priced_attempts": len(costs),
-            "estimated_cost_usd": sum(costs) if costs else None,
+            "estimated_cost_usd": fsum(costs) if costs else None,
+            "budget_cost_usd": fsum(budget_costs) if budget_costs else None,
+            **({"reported_fees_usd": fsum(fees), "fee_calls": len(fees)} if fees else {}),
             **({"checkpointed_tokens": sum(map(attempt_total_tokens, checkpointed)),
-                "checkpointed_cost_usd": sum(nonnegative_usd(row.get("cost")) or 0.0 for row in checkpointed)}
+                "checkpointed_cost_usd": fsum(attempt_budget_cost(row) or 0.0 for row in checkpointed)}
                if checkpointed else {}),
         }
 

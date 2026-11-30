@@ -617,7 +617,7 @@ def test_headless_darwin_keeps_selected_effort_through_finalization(tmp_path, mo
     assert output["tokens_used"] == 165
     assert output["usage"] == {
         "model_attempts": 6, "unmetered_attempts": 1, "input_tokens": 140, "output_tokens": 25,
-        "total_tokens": 165, "priced_attempts": 0, "estimated_cost_usd": None,
+        "total_tokens": 165, "priced_attempts": 0, "estimated_cost_usd": None, "budget_cost_usd": None,
     }
     [stats] = saved
     assert stats.total_tokens == 165 and stats.interaction_count == 6
@@ -1247,7 +1247,8 @@ async def test_fly_darwin_deadline_bounds_provider_wait_and_retries(darwin_provi
     assert result["usage"]["unmetered_attempts"] == 1 and not result["goal_complete"]
 
 
-def test_installed_fly_recovers_budget_from_attempts_before_an_iteration_checkpoint(tmp_path):
+@pytest.mark.parametrize("fee", [None, 0.00023], ids=["estimate", "provider-fee"])
+def test_installed_fly_recovers_budget_from_attempts_before_an_iteration_checkpoint(tmp_path, monkeypatch, fee):
     import subprocess
     from threading import Event
 
@@ -1257,6 +1258,19 @@ def test_installed_fly_recovers_budget_from_attempts_before_an_iteration_checkpo
     entry = Path(sys.executable).with_name("wairu-next")
     if not entry.is_file():
         pytest.skip("Requires the installed Wairu NEXT entry point")
+
+    provider = "openrouter" if fee is not None else "openai"
+    model = "z-ai/glm-5.3-flash" if fee is not None else "gpt-4.1-mini"
+    if fee is not None:
+        completion = replacement.completion
+
+        def priced_completion(body, answer):
+            content_type, raw = completion(body, answer)
+            response = json.loads(raw)
+            response["usage"]["cost"] = fee
+            return content_type, json.dumps(response)
+
+        monkeypatch.setattr(replacement, "completion", priced_completion)
 
     state = tmp_path / "fly.json"
     started, release = Event(), Event()
@@ -1277,14 +1291,14 @@ def test_installed_fly_recovers_budget_from_attempts_before_an_iteration_checkpo
         env, _ = replacement.configure("wairu", tmp_path, endpoint)
         env["NO_PROXY"] = "127.0.0.1"
         profile = tmp_path / "wairu.toml"
-        profile.write_text(profile.read_text().replace(replacement.MODEL, "gpt-4.1-mini").replace(
-            'default_provider="deepseek"', 'default_provider="openai"',
-        ).replace('[providers.deepseek]', '[providers.openai]\ntransport="httpx"')
+        profile.write_text(profile.read_text().replace(replacement.MODEL, model).replace(
+            'default_provider="deepseek"', f'default_provider="{provider}"',
+        ).replace('[providers.deepseek]', f'[providers.{provider}]\ntransport="httpx"')
             .replace('thinking="disabled"', 'responses_api="never"') + (
             f'\n[autonomous.state]\npath={json.dumps(str(state))}\n'
         ))
         command = [str(entry), "--config", str(profile), "fly", "Private fixture prompt. Inspect the source.",
-                   "--engine", "darwin", "--provider", "openai", "--model", "gpt-4.1-mini",
+                   "--engine", "darwin", "--provider", provider, "--model", model,
                    "--max-iterations", "3", "--no-warm-up"]
         with subprocess.Popen([*command, "--max-cost", "1"], cwd=tmp_path, env=env, start_new_session=True,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as owner:
@@ -1303,7 +1317,12 @@ def test_installed_fly_recovers_budget_from_attempts_before_an_iteration_checkpo
         assert saved["iteration"] == 0 and observed_cost > 0 and tokens > 0
         assert (checkpoint["started"], checkpoint["unmetered"]) == (2, 1)
         assert [row["outcome"] for row in checkpoint["recent"]] == ["completed", "started"]
-        assert checkpoint["recent"][0]["cost"] == observed_cost
+        first = checkpoint["recent"][0]
+        if fee is None:
+            assert first["cost"] == observed_cost
+        else:
+            assert first["reported_cost_usd"] == observed_cost == fee
+            assert first["cost"] > 0 and first["cost"] != fee
         assert "Private fixture prompt" not in json.dumps(checkpoint)
         assert "Private unfinished provider reply" not in saved_text
 

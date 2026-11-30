@@ -1456,6 +1456,9 @@ async def test_repl_darwin_turn_persists_phase_usage_for_session_view(tmp_path, 
     retry = dict(await usage_rows(instance, "session"))
     assert retry["Saved Darwin attempts"] == "2 records · 1 Darwin phase, 1 incomplete"
     assert retry["Recorded input / output"] == rows["Recorded input / output"]
+    client.sessions["repl-darwin-owner"].metadata["interactions"][0]["reported_cost_usd"] = 0.003
+    fees = dict(await usage_rows(instance, "session"))["Provider-reported fees"]
+    assert fees == "$0.003000 USD · 1/2 reported"
 
 
 async def test_darwin_attempt_usage_pages_failures_and_keeps_serving_instance(tmp_path, monkeypatch):
@@ -1467,8 +1470,9 @@ async def test_darwin_attempt_usage_pages_failures_and_keeps_serving_instance(tm
     async def drive(*args, agent_state, usage, **kwargs):
         usage.observe("deepseek", "deepseek-v4-flash", None, instance="desk", phase="think",
                       failure=TimeoutError("private transport diagnostics"), elapsed_ns=120_000_000)
-        usage.observe("deepseek", "deepseek-v4-flash", {"usage": {"prompt_tokens": 11, "completion_tokens": 3}},
-                      instance="desk", phase="think", elapsed_ns=50_000_000)
+        usage.observe("deepseek", "deepseek-v4-flash", {"usage": {
+            "prompt_tokens": 11, "completion_tokens": 3, "cost": 0.003, "currency": "USD",
+        }}, instance="desk", phase="think", elapsed_ns=50_000_000)
         agent_state.final_answer = "settled"
         yield {"is_final": True}
 
@@ -1481,6 +1485,7 @@ async def test_darwin_attempt_usage_pages_failures_and_keeps_serving_instance(tm
     first = dict(await usage_rows(instance, "last --attempts --limit 1"))
     assert "desk:deepseek-v4-flash · THINK · completed" in first["#2"]
     assert "11 in / 3 out" in first["#2"]
+    assert "USD provider fee" in first["#2"]
     assert "#1" not in first
     second = dict(await usage_rows(instance, first["Older attempts"].removeprefix("/usage ")))
     assert "desk:deepseek-v4-flash · THINK · failed" in second["#1"]
@@ -1497,6 +1502,8 @@ async def test_darwin_attempt_usage_pages_failures_and_keeps_serving_instance(tm
     assert older["#1"] == second["#1"]
 
     assert dict(await status_rows(reopened))["Last saved Darwin attempt"] == first["#2"]
+    workspace = dict(await usage_rows(reopened, "workspace"))
+    assert "$0.003000 USD" in workspace["Workspace Darwin fees"]
     later = JournalWriter(default_journal(), str(tmp_path), "owner", DARWIN_ATTEMPTS)
     await save_darwin_attempt(later, 1, {
         "provider": "deepseek", "configured_instance": "desk", "model": "deepseek-v4-flash",
