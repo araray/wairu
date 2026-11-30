@@ -178,7 +178,7 @@ class _MeteredDarwinProvider:
         return getattr(self._provider, name)
 
     async def chat_completion(self, *, model: str, **kwargs: Any) -> Any:
-        self._usage.admit()
+        self._usage.admit_model_attempt()
         started = monotonic_ns()
         response = None
         failure = None
@@ -217,6 +217,7 @@ class _MeteredDarwinProviderManager:
         if usage is None:
             return await self._manager.chat_completion_with_retry(provider, **kwargs)
         remaining = usage.admit()
+        usage.require_model_capacity()
         trace = usage.trace
         phase = kwargs.get("operation", "").removeprefix("cognitive.")
         with trace.attempt(len(kwargs.get("tools") or ()), 0, 0, darwin_phase=phase) if trace else nullcontext():
@@ -246,13 +247,13 @@ class _MeteredDarwinProviderManager:
                 raise
 
 
-def keep_wairu_tool_catalog(manager: Any) -> None:
-    """Use Wairu's tool catalog and carry host outcomes into llmcore's ACT phase."""
+def keep_wairu_tool_catalog(manager: Any) -> bool:
+    """Use Wairu's tool catalog and report whether model calls are wrapped."""
     from llmcore.agents.tools import ToolManager
 
     registry = getattr(manager, "_tool_manager", None)
     if not isinstance(registry, ToolManager):
-        return
+        return False
     if registry.get_tool_definitions() or registry.get_tool_names():
         raise RuntimeError("Wairu needs a fresh Darwin tool registry before registering its tools")
 
@@ -288,6 +289,8 @@ def keep_wairu_tool_catalog(manager: Any) -> None:
     provider_manager = getattr(cycle, "provider_manager", None)
     if callable(getattr(type(provider_manager), "chat_completion_with_retry", None)):
         cycle.provider_manager = _MeteredDarwinProviderManager(provider_manager)
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -425,6 +428,7 @@ class DarwinUsage:
         admission: Callable[[], float | None] | None = None,
         effects: DarwinEffectCheckpoint | None = None,
         attempt_writer: JournalWriter | None = None,
+        max_model_attempts: int | None = None,
     ) -> None:
         self.records: list[dict[str, Any]] = []
         self._tally = tally
@@ -434,11 +438,22 @@ class DarwinUsage:
         self._admission = admission
         self.effects = effects
         self.attempt_writer = attempt_writer
+        self._max_model_attempts = max_model_attempts
+        self._started_model_attempts = 0
 
     def admit(self) -> float | None:
         if self.effects is not None:
             self.effects.ensure_resolved()
         return self._admission() if self._admission is not None else None
+
+    def require_model_capacity(self) -> None:
+        if self._max_model_attempts is not None and self._started_model_attempts >= self._max_model_attempts:
+            raise DarwinStop("model_attempt_limit")
+
+    def admit_model_attempt(self) -> None:
+        self.admit()
+        self.require_model_capacity()
+        self._started_model_attempts += 1
 
     @contextmanager
     def track(self):

@@ -178,6 +178,7 @@ from wairu.sessions.user_questions import QUESTION_FORM_VERSION
 if TYPE_CHECKING:
     from wairu.cli.headless_jsonl import HeadlessJsonl
     from wairu.plugins.mcp_bridge import MCPToolSource
+    from wairu.sessions.darwin_headless import DarwinHeadlessLimits
 
 logger = logging.getLogger(__name__)
 
@@ -419,6 +420,15 @@ def print_command(
     if key_from_dotenv is not None and (effective_engine not in ("lite", "darwin") or budget is not None or preview_context):
         print("Error: --key-from-dotenv requires a direct headless Lite or Darwin run, or a recorded Lite resume.", file=sys.stderr)
         return EXIT_FATAL
+    darwin_limits = None
+    if effective_engine in ("darwin", "auto"):
+        from wairu.sessions.darwin_headless import DarwinHeadlessLimits
+
+        try:
+            darwin_limits = DarwinHeadlessLimits.from_config(darwin_section)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return EXIT_FATAL
     if preview_context and effective_engine != "lite":
         print("Error: --preview-context requires --engine lite", file=sys.stderr)
         return EXIT_FATAL
@@ -863,6 +873,7 @@ def print_command(
                 engine=effective_engine,
                 permission_mode=permission_mode,
                 darwin_config=darwin_section,
+                **({"darwin_limits": darwin_limits} if darwin_limits is not None else {}),
                 grimoire_config=grimoire_section,
                 persona_tool_allow=persona_tool_allow,
                 mcp_sources=mcp_sources,
@@ -1036,6 +1047,7 @@ async def _run_headless(
     engine: str = "lite",
     permission_mode: str = "default",
     darwin_config: Optional[dict[str, Any]] = None,
+    darwin_limits: DarwinHeadlessLimits | None = None,
     grimoire_config: Optional[dict[str, Any]] = None,
     persona_tool_allow: Optional[list[str]] = None,
     coding_loop: bool = False,
@@ -1208,6 +1220,7 @@ async def _run_headless(
                 effort=route_options.get("effort"),
                 listed_effort=route_options.get("listed_effort", False),
                 pin_route=key_from_dotenv is not None,
+                limits=darwin_limits,
                 recorder=recorder,
             )
             if handled:
@@ -1626,6 +1639,7 @@ async def _run_headless_darwin(
     effort: str | None = None,
     listed_effort: bool = False,
     pin_route: bool = False,
+    limits: DarwinHeadlessLimits | None = None,
     recorder: TraceRecorder | None = None,
 ) -> tuple[bool, int]:
     """Run one headless Darwin turn and print the result.
@@ -1638,10 +1652,15 @@ async def _run_headless_darwin(
 
     Returns:
         ``(handled, exit_code)``. A started Darwin cycle is always handled.
-        Setup failures return ``False`` so the caller can try Lite.
+        Setup failures without host limits return ``False`` so the caller can try Lite.
     """
     from wairu.repl.session import clean_assistant_text
-    from wairu.sessions.darwin_headless import DarwinUnavailable, run_headless_darwin_turn
+    from wairu.sessions.darwin_headless import (
+        DARWIN_LIMIT_ERRORS,
+        DarwinHeadlessResult,
+        DarwinUnavailable,
+        run_headless_darwin_turn,
+    )
     from wairu.sessions.darwin_stream import DARWIN_INTERRUPTED_MESSAGE
 
     if attachments:
@@ -1683,16 +1702,22 @@ async def _run_headless_darwin(
             rune_catalog=rune_catalog,
             persona_tool_allow=persona_tool_allow,
             pin_route=pin_route,
+            limits=limits,
             **({"effort": effort, "listed_effort": listed_effort} if effort is not None else {}),
             **({"on_tool_outcome": stream.tool_outcome} if stream else {}),
             **({"trace": recorder} if recorder is not None else {}),
         )
     except DarwinUnavailable as e:
-        logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)
-        return False, EXIT_OK
+        if limits is None:
+            logger.warning("Headless darwin unavailable (%s) — falling back to lite", e)
+            return False, EXIT_OK
+        logger.warning("Bounded headless Darwin unavailable (%s)", e)
+        result = DarwinHeadlessResult("", 0, "interrupted", termination_reason="limits_unavailable")
 
     response = clean_assistant_text(result.response)
     failure = getattr(result, "provider_failure", None)
+    reason = getattr(result, "termination_reason", None)
+    interrupted = DARWIN_LIMIT_ERRORS.get(reason, DARWIN_INTERRUPTED_MESSAGE)
     if output_format in ("json", "jsonl"):
         usage = getattr(result, "usage", None)
         payload = {
@@ -1702,20 +1727,19 @@ async def _run_headless_darwin(
             "turns": 1,
             "iterations": result.iterations,
             "terminal_mode": result.terminal_mode,
-            # llmcore's raw stop signal (finish_tool / forced_finalize /
-            # max_iterations / ...) behind the terminal_mode mapping.
-            "termination_reason": getattr(result, "termination_reason", None),
+            # The host limit or llmcore stop signal behind terminal_mode.
+            "termination_reason": reason,
             "tokens_used": usage["total_tokens"] if usage else await _tokens_used(llmcore, session_id),
             **({"usage": usage} if usage else {}),
             "tool_calls": result.tool_calls,
         }
         if not response:
-            payload["error"] = DARWIN_INTERRUPTED_MESSAGE
+            payload["error"] = interrupted
             if failure:
                 payload["provider_failure"] = failure
         _emit_headless(payload, output_format, stream)
     elif not response:
-        print(DARWIN_INTERRUPTED_MESSAGE, file=sys.stderr)
+        print(interrupted, file=sys.stderr)
         if failure:
             from wairu.sessions.provider_failure import format_provider_failure
 

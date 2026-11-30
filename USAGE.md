@@ -9534,6 +9534,29 @@ wairu-next --config profile.toml --engine darwin --model openrouter:z-ai/glm-5.3
   -p 'Review the project and cite the relevant source ranges.'
 ```
 
+### Bound a headless Darwin cycle
+
+Add either of these optional settings to the launch profile.
+
+```toml
+[wairu.darwin]
+headless_max_model_attempts = 12
+headless_cycle_timeout_seconds = 120
+```
+
+The first setting is a positive integer. Each call into the provider adapter
+uses a slot, including retries and forced finalization. The second is a finite
+positive number of seconds measured from cycle entry after setup. It covers
+provider awaits, retry delays, and async tool execution. Client setup and
+cleanup have their normal time limits. With either setting active, Darwin
+requires provider admission support from llmcore.
+
+A stopped cycle exits 1. JSON contains `termination_reason` as
+`model_attempt_limit`, `deadline`, or `limits_unavailable` and keeps recorded
+usage and settled tool outcomes. A tool interrupted during execution may have
+had an effect. Its trace can retain `effect.started` without a final tool
+result, so check the workspace before launching a fresh turn.
+
 ### Preview the opening headless context
 
 Use `--preview-context` with a new Lite prompt to estimate the opening native

@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable, Optional, Sequence
@@ -54,6 +55,31 @@ logger = logging.getLogger(__name__)
 
 class DarwinUnavailable(RuntimeError):
     """Darwin could not be set up before entering its cycle."""
+
+
+DARWIN_LIMIT_ERRORS = {
+    "deadline": "Darwin reached its cycle deadline.",
+    "model_attempt_limit": "Darwin reached its model attempt limit.",
+    "limits_unavailable": "Darwin could not enforce the configured headless limits.",
+}
+
+
+@dataclass(frozen=True)
+class DarwinHeadlessLimits:
+    max_model_attempts: int | None
+    timeout_seconds: float | None
+
+    @classmethod
+    def from_config(cls, config: dict[str, Any]) -> DarwinHeadlessLimits | None:
+        attempts = config.get("headless_max_model_attempts")
+        timeout = config.get("headless_cycle_timeout_seconds")
+        if attempts is not None and (type(attempts) is not int or attempts <= 0):
+            raise ValueError("[wairu.darwin].headless_max_model_attempts must be a positive integer.")
+        if timeout is not None and (
+            type(timeout) not in (int, float) or not 0 < timeout < math.inf
+        ):
+            raise ValueError("[wairu.darwin].headless_cycle_timeout_seconds must be a finite positive number.")
+        return cls(attempts, timeout) if attempts is not None or timeout is not None else None
 
 
 @dataclass
@@ -103,6 +129,7 @@ async def run_headless_darwin_turn(
     effort: str | None = None,
     listed_effort: bool = False,
     pin_route: bool = False,
+    limits: DarwinHeadlessLimits | None = None,
     trace: TraceRecorder | None = None,
 ) -> DarwinHeadlessResult:
     """Run one Darwin cognitive-cycle turn headlessly.
@@ -134,6 +161,7 @@ async def run_headless_darwin_turn(
         effort: Optional validated reasoning effort for the selected route.
         listed_effort: Use the provider's catalog-specific effort parameter.
         pin_route: Require the selected provider and model even with default effort.
+        limits: Optional host limits on the cycle duration and actual model attempts.
         trace: Optional semantic recorder for provider and tool observations.
 
     Returns:
@@ -143,6 +171,7 @@ async def run_headless_darwin_turn(
         DarwinUnavailable: When setup fails before cycle entry.
     """
     from wairu.sessions.darwin_stream import (
+        DarwinStop,
         DarwinUsage,
         build_darwin_tool_handler,
         keep_wairu_tool_catalog,
@@ -160,11 +189,13 @@ async def run_headless_darwin_turn(
         manager = factory()
         if asyncio.iscoroutine(manager):
             manager = await manager
-        keep_wairu_tool_catalog(manager)
+        model_calls_wrapped = keep_wairu_tool_catalog(manager)
     except Exception as e:
         raise DarwinUnavailable("Could not initialize Darwin's agent manager") from e
     if not streaming_available(manager):
         raise DarwinUnavailable("llmcore cognitive-cycle streaming surface unavailable")
+    if limits and not model_calls_wrapped:
+        raise DarwinUnavailable("llmcore cognitive-cycle model admission unavailable")
 
     executed: list[dict[str, Any]] = []
 
@@ -221,8 +252,23 @@ async def run_headless_darwin_turn(
     iterations = 0
     final_error: Optional[str] = None
     final_reason: Optional[str] = None
+    host_stop: str | None = None
     stream_failed = False
-    usage = DarwinUsage(trace=trace)
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + limits.timeout_seconds if limits and limits.timeout_seconds is not None else None
+
+    def check_deadline() -> float | None:
+        if deadline is None:
+            return None
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise DarwinStop("deadline")
+        return remaining
+
+    usage = DarwinUsage(
+        trace=trace, admission=check_deadline if deadline is not None else None,
+        max_model_attempts=limits.max_model_attempts if limits else None,
+    )
     updates = stream_cognitive_updates(
         manager,
         agent_state=state,
@@ -237,22 +283,28 @@ async def run_headless_darwin_turn(
         pin_route=pin_route,
         usage=usage,
     )
+    cycle_timeout = asyncio.timeout_at(deadline)
     try:
-        async with aclosing(updates):
+        async with cycle_timeout, aclosing(updates):
             async for update in updates:
                 iterations = max(iterations, int(update.get("darwin_iteration", 0) or 0))
                 if update.get("is_final"):
                     final_error = update.get("error")
                     final_reason = update.get("termination_reason") or final_reason
+    except DarwinStop as stop:
+        host_stop = stop.reason
     except Exception as e:
         stream_failed = True
-        final_error = str(e)
-        logger.warning("Headless Darwin stream interrupted (%s)", type(e).__name__)
+        if cycle_timeout.expired():
+            host_stop = "deadline"
+        else:
+            final_error = str(e)
+            logger.warning("Headless Darwin stream interrupted (%s)", type(e).__name__)
     finally:
         await record_darwin_usage(llmcore, session_id, getattr(state, "iterations", None), observed=usage)
 
-    reason = getattr(state, "termination_reason", None) or final_reason
-    answer = "" if stream_failed else (getattr(state, "final_answer", None) or "").strip()
+    reason = host_stop or getattr(state, "termination_reason", None) or final_reason
+    answer = "" if stream_failed or host_stop else (getattr(state, "final_answer", None) or "").strip()
     if answer:
         mode = "forced" if terminal_mode_from_termination_reason(reason) == "forced" else "converged"
     else:

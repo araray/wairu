@@ -669,6 +669,140 @@ def test_headless_darwin_exposes_typed_auth_failure_without_provider_body(tmp_pa
     assert "private provider detail" not in result.stdout + capture.read_text()
 
 
+def test_headless_darwin_attempt_limit_keeps_a_settled_tool_effect(tmp_path, darwin_provider):
+    from wairu.cli.main import app
+    from wairu.sessions.trace import inspect_trace
+
+    provider, config = darwin_provider
+    config.write_text(config.read_text().replace(
+        "skip_validation=true", "skip_validation=true\nheadless_max_model_attempts=2",
+    ))
+    async def respond(*, tools=None, **kwargs):
+        if not tools:
+            return {"message": {"role": "assistant", "content": "1. Write report.txt.\n2. Verify the report."}}
+        return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+            "type": "function", "id": "bounded-write", "function": {
+                "name": "write_file", "arguments": json.dumps({"path": "report.txt", "content": "fixture\n"}),
+            },
+        }]}}
+
+    provider.chat_completion.side_effect = respond
+    capture = tmp_path / "bounded.jsonl"
+    result = CliRunner().invoke(app, [
+        "--config", str(config), "-p", "Write a report and verify the result.", "--engine", "darwin",
+        "--allowed-tools", "write_file", "--permission-mode", "approve-all",
+        "--trace-file", str(capture), "--output-format", "json",
+    ])
+    assert result.exit_code == 1, result.output
+    output = json.loads(result.stdout)
+    assert output["termination_reason"] == "model_attempt_limit" and not output["response"]
+    assert output["usage"]["model_attempts"] == 2
+    assert provider.chat_completion.await_count == 2
+    assert (tmp_path / "report.txt").read_text() == "fixture\n"
+    assert output["tool_calls"] == [{"name": "write_file", "approved": True, "ok": True}]
+    trace = inspect_trace(capture)
+    [call] = trace["tool_calls"]
+    assert call["last_observation"] == "effect.succeeded"
+    assert trace["closed"] and trace["exit_code"] == 1
+    assert [attempt["darwin_phase"] for attempt in trace["provider_attempts"]][:2] == ["plan", "think"]
+
+
+@pytest.mark.parametrize("stop", ["retry-count", "retry-backoff", "in-flight"])
+def test_headless_darwin_bounds_provider_retries_and_wait(darwin_provider, stop):
+    import asyncio
+
+    from llmcore.exceptions import ProviderError
+
+    from wairu.cli.main import app
+
+    provider, config = darwin_provider
+    setting = "headless_max_model_attempts=1" if stop == "retry-count" else "headless_cycle_timeout_seconds=0.5"
+    config.write_text(config.read_text().replace(
+        "skip_validation=true", f"skip_validation=true\n{setting}",
+    ).replace("[llmcore]", "[llmcore]\nprovider_retry_base_delay_seconds=0.0"))
+
+    async def respond(**kwargs):
+        if stop == "in-flight":
+            await asyncio.Future()
+        raise ProviderError("fixture", "fixture temporarily unavailable", status_code=503,
+                            retry_after_seconds=300 if stop == "retry-backoff" else None)
+
+    provider.chat_completion.side_effect = respond
+    result = CliRunner().invoke(app, [
+        "--config", str(config), "-p", "Give a short answer.", "--engine", "darwin", "--output-format", "json",
+    ])
+    assert result.exit_code == 1, result.output
+    output = json.loads(result.stdout)
+    assert output["termination_reason"] == ("model_attempt_limit" if stop == "retry-count" else "deadline")
+    assert output["usage"]["model_attempts"] == output["usage"]["unmetered_attempts"] == 1
+    provider.chat_completion.assert_awaited_once()
+
+
+def test_headless_darwin_with_limits_refuses_unmetered_fallback(monkeypatch, darwin_provider):
+    from wairu.cli.main import app
+    from wairu.sessions import darwin_stream
+
+    provider, config = darwin_provider
+    config.write_text(config.read_text().replace(
+        "skip_validation=true", "skip_validation=true\nheadless_max_model_attempts=1",
+    ))
+    monkeypatch.setattr(darwin_stream, "keep_wairu_tool_catalog", lambda manager: False)
+    result = CliRunner().invoke(app, [
+        "--config", str(config), "-p", "Give a short answer.", "--engine", "darwin", "--output-format", "json",
+    ])
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.stdout)["termination_reason"] == "limits_unavailable"
+    provider.chat_completion.assert_not_awaited()
+
+
+def test_headless_darwin_deadline_leaves_started_tool_unconfirmed(tmp_path, monkeypatch, darwin_provider):
+    import asyncio
+
+    from wairu.cli.commands import print_cmd
+    from wairu.cli.main import app
+    from wairu.plugins.base import ToolDefinition
+    from wairu.sessions.trace import inspect_trace
+
+    provider, config = darwin_provider
+    config.write_text(config.read_text().replace(
+        "skip_validation=true", "skip_validation=true\nheadless_cycle_timeout_seconds=0.5",
+    ))
+    executions = []
+
+    async def wait_for_report():
+        executions.append("started")
+        try:
+            await asyncio.Future()
+        finally:
+            executions.append("stopped")
+
+    tool = ToolDefinition(name="report", description="Write a report", parameters={}, handler=wait_for_report)
+    monkeypatch.setattr(print_cmd, "_load_tools", AsyncMock(return_value=(None, [tool])))
+
+    async def respond(*, tools=None, **kwargs):
+        if not tools:
+            return {"message": {"role": "assistant", "content": "1. Write the report.\n2. Verify the report."}}
+        return {"message": {"role": "assistant", "content": "", "tool_calls": [{
+            "type": "function", "id": "interrupted-report", "function": {"name": "report", "arguments": "{}"},
+        }]}}
+
+    provider.chat_completion.side_effect = respond
+    capture = tmp_path / "timed-out.jsonl"
+    result = CliRunner().invoke(app, [
+        "--config", str(config), "-p", "Write and verify the report.", "--engine", "darwin",
+        "--trace-file", str(capture), "--output-format", "json", "--permission-mode", "approve-all",
+    ])
+    assert result.exit_code == 1, result.output
+    output = json.loads(result.stdout)
+    assert output["termination_reason"] == "deadline" and output["tool_calls"] == []
+    assert output["usage"]["model_attempts"] == 2
+    assert executions == ["started", "stopped"]
+    trace = inspect_trace(capture)
+    [call] = trace["tool_calls"]
+    assert call["last_observation"] == "effect.started"
+    assert trace["closed"] and trace["darwin_timeline"]["unassigned_activity"] > 0
+
+
 @pytest.mark.parametrize("mode", ["headless", "retained", "avui", "named-key"])
 def test_installed_darwin_captures_native_http_and_context(tmp_path, monkeypatch, mode):
     if mode == "avui":

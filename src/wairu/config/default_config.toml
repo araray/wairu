@@ -155,6 +155,11 @@ engine = "lite"
 # run for minutes.  The Darwin-vs-Lite benchmark uses 5.
 headless_max_iterations = 10
 
+# Optional limits for a headless Darwin cycle after setup. Retries and forced
+# finalization share the model-attempt limit. Remove either line to omit it.
+# headless_max_model_attempts = 12
+# headless_cycle_timeout_seconds = 120
+
 # Bypass llmcore's internal VALIDATE safety phase for Darwin tool calls
 # (default true).  Wairu governs its plugin tools at the bridged handler —
 # HITL approval, moderation, the persona allowlist, and pre/post-tool hooks —
