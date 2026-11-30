@@ -2,16 +2,15 @@
 
 import re
 
+from wairu.sessions.pytest_output import PYTEST_TAIL_CHARS, pytest_shell_exit_conflict, pytest_summary_counts
+
 _VERDICT_FIELDS = ("case", "renderer", "reason", "expected", "observed")
 _PYTEST_NODE = re.compile(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.py(?:::[A-Za-z0-9_]+)*\Z")
-_PYTEST_COUNTS = re.compile(r"([0-9]{1,7}) (passed|failed|errors?|skipped)\b")
-_PYTEST_TOTAL = re.compile(r"^[= ]*([0-9].*) in [0-9]+(?:\.[0-9]+)?s[ =]*$")
 _PYTEST_EXCEPTIONS = (
     "AssertionError", "AttributeError", "ImportError", "KeyError", "ModuleNotFoundError",
     "RuntimeError", "SyntaxError", "TypeError", "ValueError",
 )
 _PYTEST_ROW_LIMIT = 8
-_PYTEST_TAIL_LIMIT = 64 * 1024
 
 
 def failed_cases(cases, *, diagnostics):
@@ -49,11 +48,11 @@ def project_test_feedback(output: str, exit_code: int | None) -> dict:
     result = {"status": "passed" if exit_code == 0 else "failed", "exit_code": exit_code}
     failures = {}
     summary = False
-    lines = output[-_PYTEST_TAIL_LIMIT:].rstrip().splitlines()
-    if lines and (total := _PYTEST_TOTAL.fullmatch(lines[-1])):
-        if counts := {("error" if label == "errors" else label): int(number)
-                      for number, label in _PYTEST_COUNTS.findall(total[1])}:
-            result["counts"] = counts
+    lines = output[-PYTEST_TAIL_CHARS:].rstrip().splitlines()
+    if counts := pytest_summary_counts(output):
+        result["counts"] = counts
+        if pytest_shell_exit_conflict(counts, exit_code):
+            result.update(status="inconsistent", shell_exit_conflict=True)
     for line in lines:
         if line.startswith("=") and " short test summary info " in line:
             summary = True

@@ -53,4 +53,4 @@ async def test_tool_repetition_reports_only_equal_settled_results_and_scoped_rec
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
     denied = runner.invoke(app, ["trace", "loops", str(capture)])
-    assert denied.exit_code != 0 and "Unknown stream in this workspace" in denied.output
+    assert denied.exit_code != 0 and "No recorded turn in this workspace" in denied.output

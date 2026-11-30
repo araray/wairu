@@ -3996,6 +3996,12 @@ job, the watcher also shows the job state and retained stdout and stderr byte
 counts. A direct call reports its receipt stage and age. A settled result
 removes the call from subsequent samples.
 
+When retained shell output ends with a pytest summary, `turn watch` and
+`/tools receipt` show the reported counts alongside the shell exit code.
+An exit of 0 with failed or errored tests is flagged in the text and in
+`pytest_output.shell_exit_conflict` in the JSON. Use the receipt's
+`--output` option to inspect the saved output.
+
 To see provider preparation and HTTP activity beside those receipts, attach
 the trace from the original run. Use `--recorded-captures` to follow private
 captures saved by the turn, including captures that a resumed interactive or

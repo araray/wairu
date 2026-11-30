@@ -609,6 +609,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
 
     slowest_tool = None
     tool_failures = Counter()
+    test_output = []
     hook_counts = defaultdict(Counter)
     slowest_hooks = {}
     for call in activity["tool_calls"]:
@@ -616,6 +617,9 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
         result = next((row for row in call["events"] if row["type"] == "tool.settled"), {})
         if call["outcome"] == "failed" and result.get("state") != "detached":
             tool_failures[result["name"], result.get("error_code"), result.get("exit_code"), result.get("timed_out") is True] += 1
+        if evidence := result.get("pytest_output"):
+            test_output.append({"step": call["step"], "result_sequence": result["at"], "exit_code": result.get("exit_code"),
+                                **evidence})
         if (elapsed := result.get("effect_to_result_us")) is not None and (
             slowest_tool is None or elapsed > slowest_tool["elapsed_us"]
         ):
@@ -656,6 +660,7 @@ def _trial_summary(trial, usage, activity, captures, omitted, outcomes):
                            **({"timed_out": True} if timed_out else {})}
                           for (name, code, exit_code, timed_out), count in tool_failures.most_common()],
         "tool_stalls": activity["tool_stalls"],
+        **({"pytest_output": test_output} if test_output else {}),
         **({"tool_proposal_rejections": rejections} if rejections else {}),
         **({"task_list": usage["task_list"]} if "task_list" in usage else {}),
         "request_transitions": usage["request_transitions"], "provider_latency": usage["provider_latency"],

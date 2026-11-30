@@ -711,7 +711,9 @@ async def test_last_turn_counts_local_tools_and_measures_completed_receipt_inter
 
     token = "sk-fixture_PRIVATEkey1234"
     await finish("read", executed=True, success=True, result={"content": f"fixture-source {token}"})
-    await finish("check", executed=True, success=True, result={"returncode": 2})
+    await finish("check", executed=True, success=True, result={
+        "returncode": 2, "stdout": "fixture-source\n= 1 failed, 2 passed in 0.1s =\n",
+    })
     await turn.add("approval.requested", "0/edit", step=0, call_id="edit", tool="patch_file", request_id="fixture", file=None)
     await turn.approval("edit", False, None)
     await finish("edit", executed=False, success=False, result={})
@@ -763,6 +765,9 @@ async def test_last_turn_counts_local_tools_and_measures_completed_receipt_inter
     assert "fixture-argument" not in result and "fixture-source" not in result
     shell = read_tool_receipt(journal, str(tmp_path), turn.result_sequences[turn.call_key(0, "check")], turn_id=turn.id)
     assert shell["state"] == "failed" and shell["exit_code"] == 2
+    assert shell["pytest_output"] == {"streams": {"stdout": {"failed": 1, "passed": 2}}, "shell_exit_conflict": False}
+    detail = inventory_report(SimpleNamespace(session_id="owner"), f"receipt #{shell['receipt']}")
+    assert "Pytest summary in stdout · 1 failed · 2 passed" in detail and "fixture-source" not in detail
     cli = await asyncio.to_thread(CliRunner().invoke, app, ["receipt", turn.id[:8], str(read_sequence), "--json"])
     assert cli.exit_code == 0, cli.output
     meta = json.loads(cli.output)

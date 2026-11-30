@@ -1,5 +1,7 @@
 from benchmarks.chess_observations import _verification_invocation
 from benchmarks.chess_verifier_feedback import project_test_feedback
+from wairu.cli.headless_jsonl import CodingFrames
+from wairu.sessions.pytest_output import pytest_summary_counts
 
 
 def test_project_test_feedback_reports_rerunnable_nodes_without_raw_output():
@@ -28,6 +30,30 @@ def test_project_test_feedback_preserves_pass_and_timeout_states():
         "status": "passed", "exit_code": 0, "counts": {"passed": 23},
     }
     assert project_test_feedback("partial output", None) == {"status": "timed_out"}
+
+
+def test_pytest_failure_counts_remain_visible_when_the_shell_pipeline_returns_zero():
+    output = "hidden diagnostic\n\x1b[31m= 9 failed, 18 passed, 1 warning in 0.72s =\x1b[0m\n"
+    counts = {"failed": 9, "passed": 18}
+    assert project_test_feedback(output, 0) == {
+        "status": "inconsistent", "exit_code": 0, "shell_exit_conflict": True, "counts": counts,
+    }
+    assert not pytest_summary_counts("9 failed, 18 passed in an unrelated job in 0.72s\n")
+    assert not pytest_summary_counts("9 failed, 18 passed in 0.72s\nstill running\n")
+    frames = []
+
+    def emit(kind, **fields):
+        frames.append((kind, fields))
+
+    projector = CodingFrames(emit)
+    projector.receipt("tool.result", {"step": 3, "executed": True, "result": {
+        "tool_name": "run_command", "call_id": "pytest", "success": True,
+        "result": {"returncode": 0, "stdout": output, "stderr": "", "timed_out": False},
+    }}, 19, replayed=True)
+    [(kind, frame)] = frames
+    assert kind == "tool.settled" and frame["ok"] and frame["exit_code"] == 0 and frame["replayed"]
+    assert frame["pytest_output"] == {"streams": {"stdout": counts}, "shell_exit_conflict": True}
+    assert "hidden diagnostic" not in str(frame)
 
 
 def test_verification_observer_distinguishes_exact_calls_from_recorded_shell_wrappers():

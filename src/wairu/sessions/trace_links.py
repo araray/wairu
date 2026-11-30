@@ -25,6 +25,7 @@ from wairu.sessions.process_jobs import (
     TERMINAL_CONTROL_TOOLS,
 )
 from wairu.sessions.process_usage import format_resource_usage, recorded_shell_usage
+from wairu.sessions.pytest_output import observed_pytest_output, pytest_output_rows
 from wairu.sessions.tool_outcomes import (
     shell_detached,
     shell_exit_details,
@@ -297,6 +298,8 @@ def verify_effect_link(event, link):
         if reason := payload.get("detach_reason"):
             detail["detach_reason"] = reason
     detail.update(shell_exit_details(name, result))
+    if body.get("executed") is True:
+        detail.update(observed_pytest_output(name, result))
     if body.get("shell_completion") == link.get("effect_sequence"):
         detail.update(recorded_shell_usage(body))
     return detail
@@ -369,6 +372,8 @@ def format_effect_link(detail):
     if "exit_code" in detail:
         timeout = " · timed out" if detail["timed_out"] else ""
         lines.append(f"Shell exit code {detail['exit_code']}{timeout}")
+    if evidence := detail.get("pytest_output"):
+        lines.extend(pytest_output_rows(evidence))
     if usage := detail.get("resource_usage"):
         lines.append(format_resource_usage(usage))
     return "\n".join(lines)

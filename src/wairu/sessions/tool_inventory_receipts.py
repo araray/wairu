@@ -10,6 +10,7 @@ from contextlib import nullcontext
 from uuid import UUID
 
 from wairu.sessions.journal import contract_digest, format_elapsed_us, journal_elapsed_us, summarize_intervals
+from wairu.sessions.pytest_output import observed_pytest_output, pytest_output_rows
 from wairu.sessions.recorded_provider import provider_outcomes_in
 from wairu.sessions.saved_text_reads import SAVED_TEXT_READ_TOOL
 from wairu.sessions.tool_artifacts import MODEL_RANGE_LIMIT
@@ -553,6 +554,9 @@ def read_tool_receipt_in(db, turn, sequence, *, output=False, offset=0, limit=TO
     _add_tool_timings(db, turn.id, [record])
     report = {"schema": "wairu.tool.result.v1", "turn_id": turn.id, "receipt": sequence,
               "proposal_sequence": turn.step_sequences[step], "tool_call": ordinal, **record}
+    result = turn.results[turn.call_key(step, call["id"])]["result"]
+    if record["executed"]:
+        report.update(observed_pytest_output(call["name"], result))
     draft_output = None
     source = getattr(getattr(turn, "worker", None), "draft_check", None)
     if source and record["state"] == "succeeded":
@@ -563,7 +567,6 @@ def read_tool_receipt_in(db, turn, sequence, *, output=False, offset=0, limit=TO
             report["draft_check"] = check
             draft_output = {"check": check["check"], "state": check["state"], **diagnostics}
     if output:
-        result = turn.results[turn.call_key(step, call["id"])]["result"]
         report["output"] = _tool_output_page(result, offset, limit, draft_check=draft_output)
     return report
 
@@ -611,6 +614,8 @@ def format_tool_receipt(report, *, command="/tools receipt", coordinate=None):
             lines.append(f"{label} · {format_elapsed_us(report[key])}")
     if "exit_code" in report:
         lines.append("Shell · " + shell_exit_label(report))
+    if evidence := report.get("pytest_output"):
+        lines.extend(pytest_output_rows(evidence))
     if error := report.get("error_code"):
         lines.append("Error · " + error.replace("_", " "))
     if not command:
