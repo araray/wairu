@@ -27,7 +27,10 @@ _TRANSITIONS = {
     "resume": ({"paused"}, "active"),
     "cancel": ({"active", "paused"}, "cancelled"),
 }
-VERIFIED_GOAL_ACTIONS = frozenset({"status", "track", "complete", "waive", "revoke-waiver", "history", *_TRANSITIONS})
+VERIFIED_CHANGE_FIELDS = {"track": ("assignment", "plan_revision", "digest"), "complete": ("base", "head"),
+                          "waive": ("criterion", "reason"), "revoke-waiver": ("criterion",),
+                          **dict.fromkeys(_TRANSITIONS, ())}
+VERIFIED_GOAL_ACTIONS = frozenset({"status", "history", *VERIFIED_CHANGE_FIELDS})
 _USAGE = (
     "Use /goal status, /goal track ASSIGNMENT PLAN_REVISION DIGEST, "
     "/goal pause AT, /goal resume AT, /goal cancel AT, /goal complete AT BASE HEAD, "
@@ -127,7 +130,7 @@ def _bind_criteria(criteria, names):
     return criteria
 
 
-def _track(journal, workspace, session, assignment, revision, digest):
+def _track(journal, workspace, session, assignment, revision, digest, *, at=None):
     worktrees = Worktrees(journal, Path(workspace))
     with worktrees.coordinator.claim(wait_seconds=10):
         candidate = worktrees.show(assignment)
@@ -136,6 +139,8 @@ def _track(journal, workspace, session, assignment, revision, digest):
             raise ValueError("Choose a ready worktree assignment with a pinned verifier profile")
         with journal.transaction(write=True) as db:
             goal = _goal_in(db, workspace, session)
+            if at is not None and goal["at"] != at:
+                raise GoalRevisionChanged("The goal changed. Use /goal status before tracking the plan.")
             _require_idle(db, workspace, session)
             plan = _require_plan(db, workspace, session, revision, digest)
             binding = {
@@ -414,30 +419,44 @@ def verified_goal_command(journal, workspace, session, arguments):
     return goal_view(_verified_goal_command(journal, workspace, session, arguments))
 
 
+def change_verified_goal(journal, workspace, session, action, at, *values):
+    """Apply a structured, reviewed action from a workspace companion."""
+    scope = journal, workspace, session
+    if action == "track":
+        result = _track(*scope, *values, at=at)
+    elif action in _TRANSITIONS:
+        result = _transition(*scope, action, at)
+    elif action == "complete":
+        result = _complete(*scope, at, *values)
+    elif action == "waive":
+        result = _waive(*scope, at, *values)
+    elif action == "revoke-waiver":
+        result = _revoke_waiver(*scope, at, *values)
+    else:
+        raise ValueError(_USAGE)
+    return result
+
+
 def _verified_goal_command(journal, workspace, session, arguments):
     action, *rest = (arguments.strip() or "status").split(maxsplit=1)
-    if action == "waive" and rest:
-        parts = rest[0].split(maxsplit=2)
-        if len(parts) == 3:
-            at, criterion, reason = parts
-            return _waive(journal, workspace, session, _revision(at), criterion, reason)
-        raise ValueError(_USAGE)
-    parts = rest[0].split() if rest else []
-    if action == "status" and not parts:
+    arguments = rest[0] if rest else ""
+    if action == "status" and not arguments:
         return read_verified_goal(journal, workspace, session)
-    if action == "track" and len(parts) == 3:
-        assignment, revision, digest = parts
-        if re.fullmatch(r"[0-9a-f]{64}", digest):
-            return _track(journal, workspace, session, assignment, _revision(revision), digest)
-    if action in _TRANSITIONS and len(parts) == 1:
-        return _transition(journal, workspace, session, action, _revision(parts[0]))
-    if action == "complete" and len(parts) == 3:
-        at, base, head = parts
-        return _complete(journal, workspace, session, _revision(at), base, head)
-    if action == "revoke-waiver" and len(parts) == 2:
-        return _revoke_waiver(journal, workspace, session, _revision(parts[0]), parts[1])
-    if action == "history" and len(parts) <= 1:
-        return _history(journal, workspace, session, _revision(parts[0]) if parts else 0)
+    if action == "history":
+        return _history(journal, workspace, session, _revision(arguments) if arguments else 0)
+    at, fields = parse_verified_goal_change(action, arguments)
+    return change_verified_goal(journal, workspace, session, action, at, *fields.values())
+
+
+def parse_verified_goal_change(action, arguments):
+    if action not in VERIFIED_CHANGE_FIELDS:
+        raise ValueError(_USAGE)
+    parts = arguments.split(maxsplit=2 if action == "waive" else -1)
+    fields = VERIFIED_CHANGE_FIELDS[action]
+    if action == "track" and len(parts) == 3 and re.fullmatch(r"[0-9a-f]{64}", parts[2]):
+        return None, dict(zip(fields, (parts[0], _revision(parts[1]), parts[2]), strict=True))
+    if action != "track" and len(parts) == len(fields) + 1:
+        return _revision(parts[0]), dict(zip(fields, parts[1:], strict=True))
     raise ValueError(_USAGE)
 
 

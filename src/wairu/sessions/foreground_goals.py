@@ -5,6 +5,8 @@ import logging
 import sqlite3
 from functools import partial
 
+from wairu.sessions.goal_run_requests import block_goal_run
+from wairu.sessions.journal import CoordinatorBusy
 from wairu.sessions.verified_goals import (
     GoalRevisionChanged,
     _revision,
@@ -18,7 +20,7 @@ _SWITCHES = {"--verify-rounds": "verify_rounds", "--fresh-rounds": "fresh_rounds
 _USAGE = "Use /goal run AT [--rounds N --route INSTANCE:MODEL --budget BUDGET --fresh-rounds --deadline-seconds N]"
 
 
-def _request(arguments):
+def parse_goal_run(arguments):
     positionals = iter(arguments.split())
     if (at := next(positionals, None)) is None:
         raise ValueError(_USAGE)
@@ -39,7 +41,8 @@ def _request(arguments):
 
 
 def format_goal_driver(view):
-    states = {"armed": "armed", "limit_reached": "reached its round limit", "disarmed": "disarmed",
+    states = {"armed": "armed", "waiting": "waiting for the coordinator",
+              "limit_reached": "reached its round limit", "disarmed": "disarmed",
               "failed": "stopped after a failed round", "pending": "needs recovery", "blocked": "blocked",
               "ready_for_review": "ready for review", "deadline_reached": "reached its deadline"}
     state = states.get(view["state"], "idle")
@@ -59,23 +62,33 @@ class ForegroundGoalDriver:
         self.view = {"state": "idle"}
 
     async def arm(self, arguments):
-        from wairu.sessions.goal_runner import select_goal_run
+        at, request = parse_goal_run(arguments)
+        return await self._arm(at, request)
 
-        if self.task is not None and not self.task.done():
+    async def arm_queued(self, submission):
+        return await self._arm(submission.at, submission.options, submission=submission)
+
+    @property
+    def running(self):
+        return self.task is not None and not self.task.done()
+
+    async def _arm(self, at, request, *, submission=None):
+        from wairu.sessions.goal_rounds import select_goal_run
+
+        if self.running:
             raise ValueError("This foreground goal runner is already armed")
-        at, request = _request(arguments)
         goal = await asyncio.to_thread(read_verified_goal, self.journal, self.workspace, self.session)
         if self.closed:
             raise ValueError("The foreground session has closed")
-        if self.task is not None and not self.task.done():
+        if self.running:
             raise ValueError("This foreground goal runner is already armed")
         _, _, outcome = select_goal_run(goal, at, **request)
         self.view = {"state": outcome or "armed", "goal_id": goal["id"], "requested_at": at}
         if outcome is None:
-            self.task = asyncio.create_task(self._run(at, request))
+            self.task = asyncio.create_task(self._run(at, request, submission))
         return goal_view(goal), self.view
 
-    async def _run(self, at, request):
+    async def _run(self, at, request, submission):
         from llmcore.exceptions import LLMCoreError
 
         from wairu.cli.main import _load_toml_config
@@ -85,7 +98,7 @@ class ForegroundGoalDriver:
             config = await asyncio.to_thread(_load_toml_config, self.config_path)
             result = await run_verified_goal(
                 partial(goal_model_client, self.config_path), self.journal, self.workspace, self.session, at,
-                config=config, local_idle=self.local_idle, **request,
+                config=config, local_idle=self.local_idle, submission=submission, **request,
             )
             settled = result["goal"]
             self.view = {**self.view, "state": result["outcome"],
@@ -93,6 +106,11 @@ class ForegroundGoalDriver:
                          **({"reason": result["reason"]} if result.get("reason") else {})}
         except GoalRevisionChanged:
             self.view = {**self.view, "state": "disarmed"}
+        except CoordinatorBusy as exc:
+            if submission is not None:
+                self.view = {**self.view, "state": "waiting"}
+                return
+            self.view = {**self.view, "state": "blocked", "reason": str(exc)}
         except LLMCoreError:
             self.view = {**self.view, "state": "blocked", "reason": "The goal worker model client could not be initialized or recovered"}
         except (ValueError, OSError, sqlite3.Error) as exc:
@@ -100,6 +118,11 @@ class ForegroundGoalDriver:
         except Exception:
             logger.exception("Foreground goal execution stopped")
             self.view = {**self.view, "state": "blocked", "reason": "The goal runner stopped. Inspect its durable status."}
+        if submission is not None and self.view["state"] == "blocked":
+            try:
+                await asyncio.to_thread(block_goal_run, self.journal, self.workspace, self.session, submission)
+            except (ValueError, OSError, sqlite3.Error):
+                logger.debug("Could not retain the blocked goal run receipt", exc_info=True)
         if self.notify is not None:
             try:
                 await self.notify(self.view)

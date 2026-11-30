@@ -26,6 +26,7 @@ from wairu.host.job_access import HostJobAccess, JobNotices, run_job_command
 from wairu.host.protocol import TRANSCRIPT_WINDOW_LIMIT, HostError
 from wairu.sessions.coding_archive import describe_archive
 from wairu.sessions.conversation_goals import format_conversation_goal, format_upcoming_goals, parse_upcoming_goal
+from wairu.sessions.goal_run_requests import format_goal_run_request, parse_goal_run_control
 from wairu.sessions.journal import JournalConflict
 from wairu.sessions.tool_outcomes import recorded_reply_notices, shell_exit_label
 from wairu.sessions.transcript_tool_text import TOOL_TEXT_KIND
@@ -73,6 +74,8 @@ class TurnObserver:
         self.history_view = None
         self.goal_queue = None
         self.goal_view = None
+        self.unconfirmed_goal_run = None
+        self.goal_run_watch = None
         self.text_view = None
         self.receipt_available = False
         self.receipt_output = None
@@ -370,6 +373,11 @@ class TurnObserver:
                                 current = await client.turn_submission(self.turn_id, self.submission["command_id"])
                                 if current != self.submission:
                                     self._show_submission(current)
+                            if self.goal_run_watch and "goal.verified.run.status" in methods and not self.action:
+                                receipt = await client.verified_goal_run_status(self.turn_id, self.goal_run_watch)
+                                if receipt["state"] != "queued":
+                                    self.goal_run_watch = None
+                                    self.notices.announce(format_goal_run_request(receipt))
                             if (
                                 "turn.cancel.status" in methods and self.cancellation and not self.action
                                 and self.cancellation["state"] in ("queued", "stopped")
@@ -538,8 +546,8 @@ class TurnObserver:
                 raise ValueError("Shared host is read-only")
             if method == "turn.submit":
                 raise ValueError("Prompt submission unavailable on this host")
-            if method.startswith("goal.queue."):
-                raise ValueError("Goal queue operations unavailable on this host")
+            if method.startswith("goal."):
+                raise ValueError("This host does not offer that goal operation")
             if method == "turn.cancel":
                 raise ValueError("Cancellation unavailable on this host")
             if method == "turn.pause":
@@ -584,17 +592,28 @@ class TurnObserver:
         return self.goal_view["entries"], None
 
     async def _goal_command(self, words):
+        from wairu.sessions.verified_goals import (
+            VERIFIED_CHANGE_FIELDS, _revision, format_verified_goal, parse_verified_goal_change,
+        )
+
         if not self.conversation:
             raise ValueError("Use /goal when attached with --conversation")
+        args = words[1].strip() if len(words) > 1 else ""
         if not words or words == ["status"]:
             await self.upcoming_goals()
             text = format_conversation_goal(self.goal_view["goal"], armed=None)
             if self.goal_view["start_requested"]:
                 text += "\nStart requested · waiting for the owner · /goal next withdraw"
+            methods = self._connected("goal.queue.read").hello["capabilities"]
+            if "goal.verified.read" in methods:
+                client = self._connected("goal.verified.read")
+                text += "\n\n" + format_verified_goal(await client.read_verified_goal(self.turn_id))
+                receipt = await client.verified_goal_run_status(self.turn_id) if "goal.verified.run.status" in methods else None
+                if receipt:
+                    text += "\n" + format_goal_run_request(receipt)
         elif words[0] == "next":
-            arguments = words[1].strip() if len(words) > 1 else ""
-            entries, _ = await self.upcoming_goals(*parse_upcoming_goal(arguments))
-            if arguments == "manage":
+            entries, _ = await self.upcoming_goals(*parse_upcoming_goal(args))
+            if args == "manage":
                 from wairu.tui.goal_queue import GoalQueue
 
                 read_only = "goal.queue.change" not in self._connected("goal.queue.read").hello["capabilities"]
@@ -607,9 +626,50 @@ class TurnObserver:
                 tree.focus_manager.request_focus(view.choices, "goal-queue")
                 return
             text = format_upcoming_goals(entries, start_requested=self.goal_view["start_requested"])
+        elif words[0] == "history":
+            view = await self._connected("goal.verified.history").verified_goal_history(
+                self.turn_id, after=_revision(args) if args else 0,
+            )
+            text = format_verified_goal(view)
+        elif words[0] == "run":
+            text = await self._goal_run_command(args)
+        elif words[0] in VERIFIED_CHANGE_FIELDS:
+            action = words[0]
+            at, fields = parse_verified_goal_change(action, args)
+            client = self._connected("goal.verified.change")
+            if at is None:
+                at = (await client.read_verified_goal(self.turn_id))["at"]
+            text = format_verified_goal(await client.change_verified_goal(self.turn_id, action, at=at, **fields))
         else:
-            raise ValueError("Use /goal status or /goal next [list|manage|start|withdraw|OBJECTIVE]")
+            raise ValueError("Use /goal status, /goal next, /goal history or /goal run AT")
         self.model.append_block(TranscriptRole.SYSTEM, text, time_ns() // 1_000_000, TranscriptStatus.COMPLETE)
+
+    async def _goal_run_command(self, args):
+        from wairu.sessions.foreground_goals import parse_goal_run
+
+        control = parse_goal_run_control(args)
+        if control and control[0] == "status":
+            receipt = await self._connected("goal.verified.run.status").verified_goal_run_status(
+                self.turn_id, control[1],
+            )
+        elif control:
+            receipt = await self._connected("goal.verified.run.withdraw").withdraw_verified_goal_run(self.turn_id, control[1])
+        else:
+            at, options = parse_goal_run(args)
+            client = self._connected("goal.verified.run.submit")
+            if self.unconfirmed_goal_run is None or self.unconfirmed_goal_run[:2] != (at, options):
+                self.unconfirmed_goal_run = at, options, uuid4().hex
+            try:
+                receipt = await client.submit_verified_goal_run(self.turn_id, self.unconfirmed_goal_run[2], at=at, **options)
+            except HostError:
+                self.unconfirmed_goal_run = None
+                raise
+            self.unconfirmed_goal_run = None
+        if receipt and receipt["state"] == "queued":
+            self.goal_run_watch = receipt["command_id"]
+        elif receipt and receipt["command_id"] == self.goal_run_watch:
+            self.goal_run_watch = None
+        return format_goal_run_request(receipt)
 
     def _close_goal_queue(self, view):
         if self.goal_queue is view and (tree := self.surface.tree) is not None:

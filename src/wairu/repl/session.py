@@ -1357,6 +1357,9 @@ class REPLSession:
         return result
 
     async def arm_goal(self, arguments):
+        return await self._foreground_goal_driver().arm(arguments)
+
+    def _foreground_goal_driver(self):
         from wairu.sessions.foreground_goals import ForegroundGoalDriver
 
         if not self._record_coding_turns or self.active_engine != "lite":
@@ -1366,7 +1369,22 @@ class REPLSession:
                 default_journal(), str(Path.cwd().resolve()), self.session_id, self.config_path,
                 local_idle=self._goal_idle, notify=self._goal_notice,
             )
-        return await self._goal_driver.arm(arguments)
+        return self._goal_driver
+
+    async def accept_queued_verified_goal(self):
+        from wairu.sessions.goal_run_requests import next_goal_run
+        from wairu.sessions.verified_goals import GoalRevisionChanged
+
+        if not self._goal_idle() or (self._goal_driver is not None and self._goal_driver.running):
+            return
+        request = await asyncio.to_thread(next_goal_run, default_journal(), str(Path.cwd().resolve()), self.session_id)
+        if request is not None and self._goal_idle() and self.accepts_attached_prompts:
+            driver = self._foreground_goal_driver()
+            if not driver.running:
+                try:
+                    await driver.arm_queued(request)
+                except GoalRevisionChanged:
+                    pass
 
     def _goal_idle(self):
         ready = getattr(self._ui, "goal_idle", None)

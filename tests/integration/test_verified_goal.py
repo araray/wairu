@@ -3,9 +3,12 @@
 import asyncio
 import json
 import os
+import socket
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -18,9 +21,13 @@ from tests.integration.test_acp_recorded import (
     _prompt,
     acp,
 )
+from tests.integration.test_companion_socket import local_host, ready_socket
 from tests.integration.test_managed_worktrees import approval_args, git, write_commit
 from tests.integration.test_reviewed_plan import DRAFT
 from tests.integration.test_reviewed_plan import plan_host as plan_host
+from wairu.host.protocol import HostError
+from wairu.sessions.goal_rounds import prepare_round
+from wairu.sessions.goal_run_requests import next_goal_run
 from wairu.sessions.journal import SessionJournal
 from wairu.sessions.verified_goals import read_verified_goal
 
@@ -665,6 +672,128 @@ async def test_avui_goal_controls_remain_available_during_a_foreground_round(pla
         assert view["wairu.dev/goal"]["state"] == "active"
         assert view["wairu.dev/goal"]["execution"]["round"]["ordinal"] == 1
     assert len(rounds) == 1
+
+
+@pytest.mark.skipif(not hasattr(socket, "SO_PEERCRED"), reason="Linux peer credentials")
+async def test_companion_queues_and_completes_the_exact_verified_goal(plan_host, candidate):
+    from replacement_interactive import Peer
+
+    pytest.importorskip("avui")
+    workspace, connect, model, transport, command, env = plan_host
+    cli, assignment, checkout, _, _ = candidate
+    config = Path(command[-1])
+    config.write_text(config.read_text().replace('[wairu.protocol]\n', '[wairu.protocol]\naccept_attached_prompts=true\n'))
+    session, goal = await _track_goal(plan_host, assignment)
+    journal = SessionJournal(workspace / ".local/share/wairu/journal")
+    anchor = next(row["id"] for row in journal.streams(str(workspace), "coding") if row["parent"] == session)
+    budget = await asyncio.to_thread(cli, "budget", "create", "--usd", "1", "--max-output-tokens", "240")
+    route = f"deepseek:{transport.MODEL}"
+    worker_requests = []
+
+    def answer(body):
+        messages = body["messages"]
+        assert "Round 1 of 2" in json.dumps(messages)
+        worker_requests.append(body)
+        if not transport.native_feedback(messages, "companion-edit"):
+            return "companion-edit", "patch_file", {"path": "answer.py", "old_string": "value = 1", "new_string": "value = 2"}
+        return "Candidate ready for review. GOAL_COMPLETE"
+
+    model.answer = answer
+    with TemporaryDirectory(prefix="verified-goal-") as directory:
+        endpoint = Path(directory) / "host.sock"
+        with local_host(workspace, workspace, endpoint, "--read-only", command=(*command, "host")) as process:
+            async with ready_socket(process, endpoint, workspace) as client:
+                assert await client.read_verified_goal(anchor) == _goal_snapshot(plan_host, session)
+                with pytest.raises(HostError) as forbidden:
+                    await client.submit_verified_goal_run(anchor, uuid4().hex, at=goal["at"], limit=2,
+                                                          route=route, budget=budget["budget_id"])
+                assert forbidden.value.error["code"] == "forbidden"
+
+        with local_host(workspace, workspace, endpoint, command=(*command, "host")) as process:
+            async with ready_socket(process, endpoint, workspace) as client:
+                obsolete = uuid4().hex
+                fields = {"limit": 2, "route": route, "budget": budget["budget_id"], "verify_rounds": True}
+                saved = await client.submit_verified_goal_run(anchor, obsolete, at=goal["at"], **fields)
+                assert saved == await client.submit_verified_goal_run(anchor, obsolete, at=goal["at"], **fields)
+                with pytest.raises(HostError) as changed:
+                    await client.submit_verified_goal_run(anchor, obsolete, at=goal["at"], **{**fields, "limit": 1})
+                assert changed.value.error["code"] == "conflict"
+                selection = next_goal_run(journal, str(workspace), session)
+                with patch("wairu.sessions.goal_rounds._append", side_effect=RuntimeError("cut before reservation")):
+                    with pytest.raises(RuntimeError, match="cut before reservation"):
+                        prepare_round(journal, str(workspace), session, goal["at"], {}, limit=2, submission=selection)
+                assert await client.verified_goal_run_status(anchor, obsolete) == saved
+                assert "execution" not in _goal_snapshot(plan_host, session)
+                async with connect(EditorClient(workspace)) as (editor, _):
+                    await _initialize(editor)
+                    await editor.load_session(session_id=session, cwd=str(workspace), mcp_servers=[])
+                    observed = await _prompt(editor, session, f"/goal run status {obsolete}")
+                    assert observed.field_meta["wairu.dev/goalRunRequest"] == saved
+                    withdrawn = await _prompt(editor, session, f"/goal run withdraw {obsolete}")
+                    assert withdrawn.field_meta["wairu.dev/goalRunRequest"]["state"] == "withdrawn"
+                    assert withdrawn.field_meta["wairu.dev/goalRunRequest"] == await client.withdraw_verified_goal_run(anchor, obsolete)
+                stale = await client.submit_verified_goal_run(anchor, uuid4().hex, at=goal["at"], **fields)
+                paused = await client.change_verified_goal(anchor, "pause", at=goal["at"])
+                assert (await client.verified_goal_run_status(anchor, stale["command_id"]))["state"] == "superseded"
+                with pytest.raises(HostError) as conflict:
+                    await client.change_verified_goal(anchor, "resume", at=goal["at"])
+                assert conflict.value.error["code"] == "conflict"
+                active = await client.change_verified_goal(anchor, "resume", at=paused["at"])
+
+                owner = [*command, "run", "--engine", "lite", "--record-turns", "--session", session,
+                         "--tui-backend", "avui", "--provider", "deepseek", "--model", transport.MODEL]
+                attached = [*command, "turn", "attach", anchor, "--socket", str(endpoint), "--conversation"]
+                terminal_env = {**env, "TERM": "xterm-256color"}
+
+                def queue_while_owner_holds_draft():
+                    with Peer(owner, terminal_env, workspace, 50, workspace.parent / "verified-owner.log") as terminal:
+                        terminal.terminal(b"Enter sends")
+                        terminal.send(b"Keep this owner draft")
+                        terminal.terminal(b"Keep this owner draft")
+                        with Peer(attached, terminal_env, workspace, 40, workspace.parent / "verified-attach.log") as peer:
+                            peer.terminal(b"Shared host connected")
+                            peer.send(b"/goal status\r")
+                            peer.terminal(f"revision {active['at']}".encode())
+                            peer.send((f"/goal run {active['at']} --rounds 2 --route {route} "
+                                       f"--budget {budget['budget_id']} --verify-rounds\r").encode())
+                            peer.terminal(b"Goal run queued")
+                            peer.send(b"/quit\r")
+                            assert peer.process.wait(timeout=8) == 0
+                        assert not worker_requests
+                        terminal.kill()
+
+                await asyncio.to_thread(queue_while_owner_holds_draft)
+                queued = await client.verified_goal_run_status(anchor)
+                assert queued["state"] == "queued" and queued["at"] == active["at"]
+                assert await client.read_verified_goal(anchor) == active
+
+                def recover_owner():
+                    with Peer(owner, terminal_env, workspace, 45, workspace.parent / "verified-resume.log") as terminal:
+                        terminal.terminal(b"Goal runner ready for review")
+                        terminal.send(b"/goal run status\r")
+                        terminal.terminal(b"Goal run admitted")
+                        terminal.send(b"/quit\r")
+                        assert terminal.process.wait(timeout=8) == 0
+
+                await asyncio.to_thread(recover_owner)
+                settled = await client.read_verified_goal(anchor)
+                round_ = settled["execution"]["round"]
+                receipt = await client.verified_goal_run_status(anchor, queued["command_id"])
+                assert receipt == {**queued, "state": "admitted", "batch_id": round_["batch"],
+                                   "ordinal": 1, "round_at": round_["at"]}
+                assert receipt == await client.submit_verified_goal_run(anchor, queued["command_id"], at=active["at"], **fields)
+                assert round_["verification"]["state"] == "passed" and len(worker_requests) == 2
+                assert (checkout / "answer.py").read_text() == "value = 2\n"
+                assert (workspace / "answer.py").read_text() == "value = 1\n"
+                head = await asyncio.to_thread(write_commit, checkout, "answer.py", "value = 2\n")
+                base = assignment["base"]
+                passed = await asyncio.to_thread(cli, "worktree", "verify-profile", assignment["assignment"],
+                                                 "--base", base, "--head", head)
+                complete = await client.change_verified_goal(anchor, "complete", at=settled["at"], base=base, head=head)
+                assert complete["state"] == "completed" and complete["evidence"] == passed
+                history = await client.verified_goal_history(anchor)
+                assert history["events"][-1]["event"] == "goal.completed"
+                assert [item["round"]["ordinal"] for item in history["events"] if item["event"] == "goal.round.opened"] == [1]
 
 
 @pytest.mark.skipif(os.name != "posix", reason="kills the goal coordinator across a native swarm settlement")

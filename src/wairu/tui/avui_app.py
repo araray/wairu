@@ -5062,6 +5062,7 @@ class WairuAvui:
 
         attempted, attempted_at, last_error = None, 0.0, None
         attempted_goal, attempted_goal_at, goal_error = None, 0.0, None
+        verified_checked_at, verified_error = 0.0, None
         while True:
             if self._idle_for_prompt() and (followup := self._ready_followup()) is not None:
                 self._start_foreground_chat(self._send_followup, followup, predict=True)
@@ -5097,6 +5098,19 @@ class WairuAvui:
                     if round_ and self.goal_idle() and (round_ != attempted_goal or now - attempted_goal_at >= 3):
                         attempted_goal, attempted_goal_at = round_, now
                         self._start_foreground_chat(self.session.accept_queued_goal_round, round_)
+            now = time.monotonic()
+            accept_goal = getattr(self.session, "accept_queued_verified_goal", None)
+            if (accept_goal is not None and getattr(self.session, "accepts_attached_prompts", False) is True
+                    and self.goal_idle() and now - verified_checked_at >= 1):
+                verified_checked_at = now
+                try:
+                    await accept_goal()
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    if str(exc) != verified_error:
+                        self.error(f"Could not admit the verified goal request: {exc}")
+                        verified_error = str(exc)
+                else:
+                    verified_error = None
             await asyncio.sleep(0.25)
 
     async def _send_followup(self, request):

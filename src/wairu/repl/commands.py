@@ -531,6 +531,9 @@ class REPLCommandHandler:
     async def _cmd_goal(self, args: str) -> bool:
         """Manage goals."""
         from wairu.sessions.foreground_goals import format_goal_driver
+        from wairu.sessions.goal_run_requests import (
+            control_goal_run, format_goal_run_request, goal_run_status, parse_goal_run_control,
+        )
         from wairu.sessions.journal import default_journal
         from wairu.sessions.verified_goals import VERIFIED_GOAL_ACTIONS, format_verified_goal, verified_goal_command
 
@@ -565,6 +568,12 @@ class REPLCommandHandler:
         elif action == "run" or action in VERIFIED_GOAL_ACTIONS:
             try:
                 if action == "run":
+                    if control := parse_goal_run_control(rest):
+                        receipt = await asyncio.to_thread(
+                            control_goal_run, default_journal(), str(Path.cwd().resolve()), self.session.session_id, *control,
+                        )
+                        console.print(format_goal_run_request(receipt), markup=False, highlight=False)
+                        return True
                     view, state = await self.session.arm_goal(args[len(action):])
                     console.print(format_goal_driver(state), markup=False, highlight=False)
                 else:
@@ -574,6 +583,11 @@ class REPLCommandHandler:
                     if action == "status":
                         console.print(await self.session.conversation_goal_command("status"), markup=False)
                         console.print(format_goal_driver(self.session.goal_driver_view()), markup=False, highlight=False)
+                        receipt = await asyncio.to_thread(
+                            goal_run_status, default_journal(), str(Path.cwd().resolve()), self.session.session_id,
+                        )
+                        if receipt:
+                            console.print(format_goal_run_request(receipt), markup=False, highlight=False)
                 console.print(format_verified_goal(view), markup=False, highlight=False)
             except (OSError, ValueError, sqlite3.Error) as exc:
                 console.print(str(exc), markup=False, highlight=False)

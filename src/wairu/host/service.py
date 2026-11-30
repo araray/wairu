@@ -112,6 +112,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "conversation.transcript", "conversation.usage", "conversation.usage.page",
          "conversation.history.list", "conversation.history.show", "conversation.history.page",
          "goal.queue.read", "goal.queue.page",
+         "goal.verified.read", "goal.verified.history", "goal.verified.page", "goal.verified.run.status",
          "turn.submit.status", "turn.cancel.target", "turn.cancel.status",
          "turn.pause.target", "turn.pause.status",
          "turn.steer.status", "turn.provider_retry.inspect", "turn.archive.inspect", "interaction.read",
@@ -131,6 +132,7 @@ _READ = ("session.list", "session.load", "session.read", "session.transcript", "
          "swarm.board.proposals", "swarm.board.proposal", "swarm.board.evidence")
 _CONTROL = ("turn.submit", "turn.cancel", "turn.pause", "turn.steer", "interaction.decide", "question.answer", "question.form.answer",
             "goal.queue.change",
+            "goal.verified.change", "goal.verified.run.submit", "goal.verified.run.withdraw",
             "job.stop", "job.detach",
             "question.background.answer", "question.background.withdraw", "turn.provider_retry.authorize", "turn.archive",
             "swarm.stop", "swarm.stop.members", "swarm.dispatch.set", "swarm.retry", "swarm.steer", "swarm.wake", "swarm.broadcast",
@@ -394,6 +396,14 @@ class HostService:
                 require_fields(params, ("snapshot_id", "offset"))
                 return self._view_page("goal queue", _stream_id(params["snapshot_id"], "snapshot_id"),
                                        _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
+            case "goal.verified.read" | "goal.verified.history" | "goal.verified.change":
+                return self._verified_goal(method, params)
+            case "goal.verified.page":
+                require_fields(params, ("snapshot_id", "offset"))
+                return self._view_page("verified goal", _stream_id(params["snapshot_id"], "snapshot_id"),
+                                       _number(params["offset"], "offset", 0, MAX_VIEW_BYTES))
+            case "goal.verified.run.submit" | "goal.verified.run.status" | "goal.verified.run.withdraw":
+                return self._verified_goal_run(method, params)
             case "session.transcript.text" | "conversation.transcript.text":
                 conversation = method == "conversation.transcript.text"
                 identity, index = ("anchor_turn_id", "position") if conversation else ("turn_id", "seq")
@@ -1007,6 +1017,89 @@ class HostService:
             except ValueError as exc:
                 raise HostError("rejected", str(exc)) from exc
         return self._open_view("goal queue", {"anchor_turn_id": anchor, **view})
+
+    def _verified_goal(self, method, params):
+        from wairu.sessions.verified_goals import (
+            VERIFIED_CHANGE_FIELDS, change_verified_goal, goal_view, verified_goal_command,
+        )
+
+        action = method.rsplit(".", 1)[-1]
+        if action == "read":
+            require_fields(params, ("anchor_turn_id",))
+        elif action == "history":
+            require_fields(params, ("anchor_turn_id",), ("after",))
+        else:
+            required = ("anchor_turn_id", "action", "at")
+            change = params.get("action")
+            if not isinstance(change, str) or change not in VERIFIED_CHANGE_FIELDS:
+                raise HostError("invalid_params", "Choose a verified goal change")
+            require_fields(params, required + VERIFIED_CHANGE_FIELDS[change])
+            at = _number(params["at"], "at", 0 if change == "track" else 1)
+            values = [params[key] for key in VERIFIED_CHANGE_FIELDS[change]]
+            if change == "track":
+                values = [_stream_id(values[0], "assignment"), _number(values[1], "plan_revision", 1),
+                          _digest(values[2], "digest")]
+            elif any(not isinstance(value, str) or not value.strip() for value in values):
+                raise HostError("invalid_params", "Verified goal arguments must be nonempty text")
+        anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
+        scope = self.journal, self.workspace, self._parent(anchor)
+        try:
+            if action == "change":
+                result = goal_view(change_verified_goal(*scope, change, at, *values))
+            elif action == "history":
+                after = _number(params.get("after", 0), "after", 0, 10**18 - 1)
+                result = verified_goal_command(*scope, f"history {after}" if after else "history")
+            else:
+                result = verified_goal_command(*scope, "status")
+        except (JournalConflict, CoordinatorBusy, HostError):
+            raise
+        except ValueError as exc:
+            raise HostError("rejected", str(exc)) from exc
+        return self._open_view("verified goal", {"anchor_turn_id": anchor, "view": result})
+
+    def _verified_goal_run(self, method, params):
+        from wairu.sessions.goal_rounds import MAX_DEADLINE_SECONDS, MAX_ROUNDS
+        from wairu.sessions.goal_run_requests import goal_run_status, queue_goal_run, withdraw_goal_run
+
+        action = method.rsplit(".", 1)[-1]
+        required = ("anchor_turn_id", "command_id")
+        if action == "submit":
+            require_fields(params, required + ("at",),
+                           ("limit", "route", "budget", "verify_rounds", "fresh_rounds", "deadline_seconds"))
+        elif action == "withdraw":
+            require_fields(params, required)
+        else:
+            require_fields(params, ("anchor_turn_id",), ("command_id",))
+        anchor = _stream_id(params["anchor_turn_id"], "anchor_turn_id")
+        command = _stream_id(params["command_id"], "command_id") if "command_id" in params else None
+        scope = self.journal, self.workspace, self._parent(anchor)
+        if action == "status":
+            receipt = goal_run_status(*scope, command)
+            if receipt is None and command is not None:
+                raise HostError("not_found", "Unknown run request in this conversation")
+        elif action == "withdraw":
+            receipt = withdraw_goal_run(*scope, command)
+        else:
+            options = dict.fromkeys(("limit", "route", "budget", "deadline_seconds"))
+            for field, maximum in (("limit", MAX_ROUNDS), ("deadline_seconds", MAX_DEADLINE_SECONDS)):
+                if field in params:
+                    options[field] = _number(params[field], field, 1, maximum)
+            for field in ("verify_rounds", "fresh_rounds"):
+                options[field] = _boolean(params.get(field, False), field)
+            if "route" in params:
+                route = params["route"]
+                if not isinstance(route, str) or not 1 <= len(route) <= 512 or not route.isprintable():
+                    raise HostError("invalid_params", "Choose a configured goal worker route")
+                options["route"] = route
+            if "budget" in params:
+                options["budget"] = _stream_id(params["budget"], "budget")
+            try:
+                receipt = queue_goal_run(*scope, command, _number(params["at"], "at", 1), options)
+            except (JournalConflict, CoordinatorBusy, HostError):
+                raise
+            except ValueError as exc:
+                raise HostError("rejected", str(exc)) from exc
+        return {"anchor_turn_id": anchor, "request": receipt}
 
     def _live(self, target, *, conversation):
         with self.journal.transaction() as db:

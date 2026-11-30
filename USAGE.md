@@ -9417,6 +9417,13 @@ recorded Lite session with `accept_attached_prompts = true` starts it once the
 conversation is idle. A read-only companion can browse the queue and use
 `/goal status`.
 
+The attachment also shows verified worktree goals with `/goal status` and
+`/goal history`. Use the same verified lifecycle and evidence commands as in
+the owner terminal. `/goal run AT` takes the same worker route, budget and round
+flags and queues the run for the idle AVUI owner. Use `/goal run status [ID]`
+to inspect its admission or `/goal run withdraw ID` to withdraw a request
+that is still queued.
+
 ### Other command forms
 
 ```

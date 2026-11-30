@@ -804,6 +804,64 @@ class HostClient:
             raise HostConnectionError("Invalid conversation goal queue snapshot")
         return view
 
+    async def read_verified_goal(self, anchor_turn_id: str) -> dict[str, Any]:
+        return await self._verified_goal("goal.verified.read", anchor_turn_id)
+
+    async def verified_goal_history(self, anchor_turn_id: str, *, after=0) -> dict[str, Any]:
+        return await self._verified_goal("goal.verified.history", anchor_turn_id, after=after)
+
+    async def change_verified_goal(self, anchor_turn_id: str, action: str, *, at: int, **fields) -> dict[str, Any]:
+        return await self._verified_goal("goal.verified.change", anchor_turn_id, action=action, at=at, **fields)
+
+    async def _verified_goal(self, method, anchor, **params):
+        result = await self._read_view(method, "goal.verified.page", anchor_turn_id=anchor, **params)
+        view = result.get("view")
+        if result.get("anchor_turn_id") != UUID(anchor).hex or not isinstance(view, dict):
+            raise HostConnectionError("Invalid verified goal snapshot")
+        if method == "goal.verified.history":
+            if not isinstance(view.get("events"), list) or "next_after" not in view:
+                raise HostConnectionError("Invalid verified goal history")
+        elif type(view.get("at")) is not int or view.get("state") not in (
+            "inactive", "active", "paused", "completed", "cancelled",
+        ):
+            raise HostConnectionError("Invalid verified goal status")
+        return view
+
+    async def submit_verified_goal_run(self, anchor_turn_id: str, command_id: str, *, at: int, **options):
+        return await self._verified_goal_run("submit", anchor_turn_id, command_id, at=at,
+                                             **{key: value for key, value in options.items() if value is not None})
+
+    async def verified_goal_run_status(self, anchor_turn_id: str, command_id: str | None = None):
+        return await self._verified_goal_run("status", anchor_turn_id, command_id)
+
+    async def withdraw_verified_goal_run(self, anchor_turn_id: str, command_id: str):
+        return await self._verified_goal_run("withdraw", anchor_turn_id, command_id)
+
+    async def _verified_goal_run(self, action, anchor, command, **params):
+        if command is not None:
+            params["command_id"] = command
+        reply = await self.call(f"goal.verified.run.{action}", anchor_turn_id=anchor, **params)
+        if reply.get("anchor_turn_id") != UUID(anchor).hex or "request" not in reply:
+            raise HostConnectionError("Invalid verified goal run response")
+        receipt = reply["request"]
+        if receipt is None and action == "status" and command is None:
+            return None
+        if (
+            not isinstance(receipt, dict)
+            or any(not isinstance(receipt.get(key), str) or not _HANDLE.fullmatch(receipt[key])
+                   for key in ("command_id", "goal_id"))
+            or (command is not None and receipt["command_id"] != UUID(command).hex)
+            or type(receipt.get("at")) is not int or receipt["at"] < 1
+            or ("at" in params and receipt["at"] != params["at"])
+            or receipt.get("state") not in ("queued", "admitted", "withdrawn", "blocked", "superseded")
+            or (receipt["state"] == "admitted" and (
+                not isinstance(receipt.get("batch_id"), str) or not _HANDLE.fullmatch(receipt["batch_id"])
+                or any(type(receipt.get(key)) is not int or receipt[key] < 1 for key in ("ordinal", "round_at"))
+            ))
+        ):
+            raise HostConnectionError("Invalid verified goal run receipt")
+        return receipt
+
     async def cancellation_target(self, turn_id: str, *, conversation: bool = False) -> dict[str, Any]:
         """Read the active turn and exact reviewed sequence for cancellation."""
         key = "anchor_turn_id" if conversation else "turn_id"

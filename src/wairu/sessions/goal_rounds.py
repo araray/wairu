@@ -8,6 +8,7 @@ from wairu.sessions.journal import JournalConflict, contract_digest
 from wairu.sessions.session_plans import plan_document
 from wairu.sessions.verified_goals import (
     _CATEGORY,
+    GoalConversationBusy,
     GoalRevisionChanged,
     _append,
     _body,
@@ -108,7 +109,28 @@ def round_outcome(execution):
     return None
 
 
-def stop_expired(journal, workspace, session, at):
+def select_goal_run(goal, at, *, limit, route, budget, verify_rounds=False, fresh_rounds=False, deadline_seconds=None):
+    from wairu.sessions.swarm_routes import canonical_worker_route, split_worker_route
+
+    if goal["at"] != at or goal["state"] != "active":
+        raise GoalRevisionChanged("The goal is not active at that revision. Use /goal status.")
+    if execution := goal.get("execution"):
+        if verify_rounds or fresh_rounds or any(value is not None for value in (limit, route, budget, deadline_seconds)):
+            raise ValueError("This goal already has a recorded round limit and route. Resume with its revision alone.")
+        route = execution["authority"]["route"]["grant"]
+        budget = execution["authority"]["budget"]
+        return route, budget, round_outcome(execution)
+    if limit is None or not route or not budget:
+        raise ValueError("The first run requires --rounds, --route INSTANCE:MODEL and --budget")
+    if type(limit) is not int or not 1 <= limit <= MAX_ROUNDS:
+        raise ValueError(f"Choose between 1 and {MAX_ROUNDS} goal rounds")
+    route = canonical_worker_route(route)
+    split_worker_route(route)
+    fresh_deadline_seconds(fresh_rounds, deadline_seconds, limit)
+    return route, budget, None
+
+
+def stop_expired(journal, workspace, session, at, *, submission=None):
     with journal.transaction(write=True) as db:
         goal = _goal_in(db, workspace, session)
         if goal["at"] != at or goal["state"] != "active":
@@ -116,6 +138,10 @@ def stop_expired(journal, workspace, session, at):
         run = goal["execution"]
         if round_outcome(run) or not deadline_reached(run):
             return goal
+        if submission is not None:
+            from wairu.sessions.goal_run_requests import admit_goal_run
+
+            admit_goal_run(journal, db, workspace, session, submission, goal, run["round"])
         return _end_at_deadline(journal, db, workspace, session, goal)
 
 
@@ -128,8 +154,18 @@ def _end_at_deadline(journal, db, workspace, session, goal):
                    {**_body(goal), "execution": {**run, "round": round_, "stop": "deadline_reached"}})
 
 
+def _admit_submission(journal, db, workspace, session, request, goal, round_):
+    from wairu.sessions.goal_run_requests import admit_goal_run
+    from wairu.sessions.turn_submissions import queued_submission_in
+
+    _require_idle(db, workspace, session)
+    if queued_submission_in(db, workspace, session):
+        raise GoalConversationBusy("The queued companion prompt takes precedence over the goal run")
+    admit_goal_run(journal, db, workspace, session, request, goal, round_)
+
+
 def prepare_round(journal, workspace, session, at, authority, *, limit=None, verify_rounds=False,
-                  fresh_rounds=False, deadline_seconds=None):
+                  fresh_rounds=False, deadline_seconds=None, submission=None):
     """Reserve the next ordinal or return the identical pending round after a restart."""
     with journal.transaction(write=True) as db:
         goal = _goal_in(db, workspace, session)
@@ -140,6 +176,8 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
             if round_outcome(execution):
                 return goal, None
             if deadline_reached(execution):
+                if submission is not None:
+                    _admit_submission(journal, db, workspace, session, submission, goal, execution["round"])
                 return _end_at_deadline(journal, db, workspace, session, goal), None
         plan = _live_plan(db, workspace, session, goal)
         handoff = None
@@ -156,6 +194,8 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
                                         previous.get("feedback"), fresh=fresh_rounds)
                 if digest != previous["request_sha256"]:
                     raise JournalConflict("The pending goal round prompt differs from its recorded request")
+                if submission is not None:
+                    _admit_submission(journal, db, workspace, session, submission, goal, previous)
                 return goal, args
             ordinal, source = previous["ordinal"] + 1, f"{previous['batch']}/1"
             feedback = previous.get("verification")
@@ -181,6 +221,8 @@ def prepare_round(journal, workspace, session, at, authority, *, limit=None, ver
             run.update(fresh_rounds=1, deadline=time.time() + seconds)
         if verify_rounds or fresh_rounds:
             run["verify_rounds"] = True
+        if submission is not None:
+            _admit_submission(journal, db, workspace, session, submission, goal, round_)
         goal = _append(journal, db, workspace, session, goal, "goal.round.opened", {**_body(goal), "execution": run})
         return goal, args
 

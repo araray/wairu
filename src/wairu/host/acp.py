@@ -1424,11 +1424,22 @@ class WairuAcp:
                     meta["wairu.dev/plan"] = plan_address(view)
                 return PromptResponse(stop_reason="end_turn", field_meta=meta)
             if command == "/goal":
+                from wairu.sessions.goal_run_requests import (
+                    control_goal_run, format_goal_run_request, goal_run_status, parse_goal_run_control,
+                )
+
                 action = parts[1] if len(parts) > 1 else "status"
-                driver = None
+                driver = run_request = None
                 try:
                     if action == "run":
-                        goal, driver = await self._goal_driver(session_id).arm(parts[2] if len(parts) > 2 else "")
+                        arguments = parts[2] if len(parts) > 2 else ""
+                        if control := parse_goal_run_control(arguments):
+                            run_request = await asyncio.to_thread(
+                                control_goal_run, self.journal, self.workspace, session_id, *control,
+                            )
+                            await bridge.send_text(format_goal_run_request(run_request))
+                            return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/goalRunRequest": run_request})
+                        goal, driver = await self._goal_driver(session_id).arm(arguments)
                     else:
                         goal = await asyncio.to_thread(
                             verified_goal_command, self.journal, self.workspace, session_id, " ".join(parts[1:]),
@@ -1436,15 +1447,19 @@ class WairuAcp:
                         if action == "status":
                             current = self.goal_drivers.get(session_id)
                             driver = current.view if current else {"state": "idle"}
+                            run_request = await asyncio.to_thread(goal_run_status, self.journal, self.workspace, session_id)
                 except (ValueError, OSError, sqlite3.Error) as exc:
                     raise _invalid(str(exc)) from exc
                 report = format_verified_goal(goal)
+                if run_request:
+                    report += "\n" + format_goal_run_request(run_request)
                 await bridge.send_text(f"{format_goal_driver(driver)}\n\n{report}" if driver else report)
                 if "events" in goal:
                     return PromptResponse(stop_reason="end_turn", field_meta={"wairu.dev/goalHistory": goal})
                 return PromptResponse(stop_reason="end_turn", field_meta={
                     "wairu.dev/goal": {key: value for key, value in goal.items() if key != "objective"},
                     **({"wairu.dev/goalDriver": driver} if driver is not None else {}),
+                    **({"wairu.dev/goalRunRequest": run_request} if run_request else {}),
                 })
             if name == "questions" and (command.startswith("/") or len(parts) == 1 or parts[1] == "page"
                                         or (len(parts) == 2 and _SESSION_ID.fullmatch(parts[1]))
